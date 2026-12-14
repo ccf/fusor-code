@@ -1,22 +1,12 @@
-//! Cache tiers per provider (plan 3, Ruling P4): how long each provider keeps a prefix for
-//! the short and the long tier, which tier a model gets by default, and the wire value
-//! each request builder sends for it.
-
-use std::time::Duration;
+//! Cache tiers per provider (plan 3, Ruling P4): model defaults and the wire values
+//! each request builder sends.
 
 use fusor_protocol::{
     CacheIntent, ContentBlock, Effort, Message, ModelRef, ProviderId, Role, ToolSpec,
 };
-use fusor_provider::cache::{default_intent, ttl_duration};
+use fusor_provider::cache::default_intent;
 use fusor_provider::{ModelRequest, SystemBlock, openai, openrouter};
 use serde_json::{Map, json};
-
-const MIN: u64 = 60;
-const HOUR: u64 = 60 * MIN;
-
-fn secs(provider: ProviderId, model: &str, intent: CacheIntent) -> u64 {
-    ttl_duration(provider, model, intent).as_secs()
-}
 
 fn model(provider: ProviderId, model: &str) -> ModelRef {
     ModelRef {
@@ -81,49 +71,6 @@ fn req(model: &str, intent: CacheIntent) -> ModelRequest {
         cache_intent: intent,
         session_key: Some("sess-1".to_owned()),
     }
-}
-
-#[test]
-fn ttl_durations_follow_the_provider() {
-    use CacheIntent::{Long, Short};
-    use ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
-    // Anthropic, direct or as an OpenRouter upstream: 5 minutes and 1 hour.
-    assert_eq!(secs(Anthropic, "claude-opus-5-5", Short), 5 * MIN);
-    assert_eq!(secs(Anthropic, "claude-opus-5-5", Long), HOUR);
-    assert_eq!(
-        secs(OpenRouter, "anthropic/claude-opus-5.5", Short),
-        5 * MIN
-    );
-    assert_eq!(secs(OpenRouter, "anthropic/claude-opus-5.5", Long), HOUR);
-    assert_eq!(
-        secs(OpenRouter, "~anthropic/claude-opus-latest", Long),
-        HOUR
-    );
-    // OpenAI models with `prompt_cache_options` (GPT-5.6 and later): 30 minutes and 12
-    // hours, direct or through OpenRouter.
-    for m in ["gpt-6-luna", "gpt-6-sol", "gpt-5.6"] {
-        assert_eq!(secs(OpenAi, m, Short), 30 * MIN, "{m}");
-        assert_eq!(secs(OpenAi, m, Long), 12 * HOUR, "{m}");
-        let routed = format!("openai/{m}");
-        assert_eq!(secs(OpenRouter, &routed, Short), 30 * MIN, "{m}");
-        assert_eq!(secs(OpenRouter, &routed, Long), 12 * HOUR, "{m}");
-    }
-    // An earlier OpenAI model, another upstream or a local model: no lifetime Fusor can
-    // set, so the shortest documented one (in-memory retention, 5 to 10 minutes) for both.
-    for (p, m) in [
-        (OpenAi, "gpt-5.5"),
-        (OpenAi, "gpt-4.1"),
-        (OpenRouter, "openai/gpt-5.1"),
-        (OpenRouter, "google/gemini-3-pro"),
-        (Local, "llama-3"),
-    ] {
-        assert_eq!(secs(p, m, Short), 5 * MIN, "{p:?} {m}");
-        assert_eq!(secs(p, m, Long), 5 * MIN, "{p:?} {m}");
-    }
-    assert_eq!(
-        ttl_duration(OpenAi, "gpt-6-luna", Long),
-        Duration::from_secs(12 * HOUR)
-    );
 }
 
 #[test]

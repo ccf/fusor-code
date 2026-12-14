@@ -4,6 +4,7 @@
 >
 > **As built, where it differs from the task text below:**
 > - **Cache tiers** default to short for `-p` without delegation. In chat and delegating runs, Claude models take the long tier and others the short one, including through OpenRouter. A `/model` switch takes the new model's tier. An explicit provider setting wins.
+> - **Cache output** has changed since Ruling P4. `fusor stats` shows one write column per tier with writes, JSON reports `cache_writes` by tier, and `cacheTtl` accepts provider tier names. See [Cache tiers](../../README.md#cache-tiers) for the short and long sums retained for one release in stats and `-p` JSON.
 > - **Sidekick waits** keep the child session open. After the supervisor waits out a rate limit, the sidekick retries the same request with its history intact.
 > - **Profiles** are version 2 (`name@2/level`), with Standard and Max levels chosen by `--level` or settings.
 > - **Routing** is rules only. A rule matches a protected directory itself, any path component and any ASCII case. The lead's override of the router's advice is journalled and shown in the task panel.

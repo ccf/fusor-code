@@ -11,9 +11,11 @@ use chrono::{DateTime, NaiveDate, Utc};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
-use fusor_protocol::{CacheIntent, LogEvent, ModelRef, ProviderId, Usage};
+use fusor_protocol::{CacheTier, LogEvent, ModelRef, ProviderId, TierFamily, Usage};
 use fusor_provider::cache;
-use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table, turn_cost};
+use fusor_provider::pricing::{
+    BUILTIN_PRICES, PriceTable, load_price_table, row_family, turn_cost,
+};
 use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore, StoreError};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -44,7 +46,9 @@ impl Tally {
         self.cost_usd = self.cost_usd.zip(cost).and_then(|(a, b)| a.checked_add(b));
     }
 
-    pub fn json(&self) -> Value {
+    /// The final stream-json line keeps this shape. Other JSON tallies also carry
+    /// the named tiers and retain these short and long sums for one release.
+    fn legacy_json(&self) -> Value {
         let u = &self.usage;
         json!({
             "input": u.input,
@@ -54,6 +58,12 @@ impl Tally {
             "output": u.output,
             "cost_usd": self.cost_usd.map(|c| c.to_string()),
         })
+    }
+
+    fn json(&self) -> Value {
+        let mut v = self.legacy_json();
+        v["cache_writes"] = json!(self.usage.cache_writes);
+        v
     }
 }
 
@@ -76,8 +86,8 @@ pub struct Miss {
     pub turn: u32,
     /// From the end of the previous turn to the start of this one.
     pub gap_ms: i64,
-    /// How long the request's provider keeps its tier's prefix (plan 3, Ruling P4).
-    pub ttl: std::time::Duration,
+    /// The request's logged tier, with legacy names resolved for this turn's model.
+    pub tier: CacheTier,
     pub prefix_changed: bool,
     /// The sidekick session whose log it is in; `None` for the session itself.
     pub session: Option<SessionId>,
@@ -103,8 +113,10 @@ pub struct Summary {
     pub edits: BTreeMap<String, EditCount>,
     /// Misses explained by an expired cache or a changed prefix.
     pub cold_resumes: Vec<Miss>,
-    /// Misses with the same prefix inside the TTL: the cache should have hit.
+    /// Same-prefix misses inside the TTL or with no stated lifetime.
     pub unexpected_misses: Vec<Miss>,
+    /// The first tier outside the model's family in each affected log.
+    unexpected_tiers: BTreeMap<SessionId, CacheTier>,
     /// Whether this was read from the log. If not, only `total.cost_usd` is known, and
     /// the counts and per-model figures are not.
     pub logged: bool,
@@ -137,7 +149,7 @@ impl Summary {
     /// Each completed turn counts at the `cost_usd` it logged. A failed attempt that was
     /// billed (a `ProviderError` with usage) is priced at its requested model, falling
     /// back to the initial model for older logs. A missing price leaves the cost unknown.
-    pub fn from_log(records: &[LogRecord], prices: &PriceTable) -> Self {
+    fn from_log(id: &SessionId, records: &[LogRecord], prices: &PriceTable) -> Self {
         let mut s = Self {
             logged: true,
             compaction_usd: Some(Decimal::ZERO),
@@ -186,7 +198,11 @@ impl Summary {
                         }
                     }
                 }
-                LogEvent::SessionStarted { meta } => requested = Some(meta.model.clone()),
+                LogEvent::SessionStarted { meta } => {
+                    let family = cache::family(meta.model.provider, &meta.model.model);
+                    s.logged_tier(id, family, meta.cache_tier);
+                    requested = Some(meta.model.clone());
+                }
                 // A resumed session's requests go to the model it was resumed with.
                 LogEvent::SessionResumed { model, .. } => requested = Some(model.clone()),
                 LogEvent::CompactionStarted { messages, .. } => {
@@ -211,7 +227,9 @@ impl Summary {
                     }
                     s.turns += 1;
                     let key = model_key(requested.as_ref(), model);
-                    s.add(&key, usage, Some(*cost_usd));
+                    let family = row_family(&key);
+                    let tier = s.logged_tier(id, family, request.cache_tier);
+                    s.add(id, &key, family, usage, Some(*cost_usd));
                     caller = Some(key);
                     // A duration too large to subtract leaves the start unknown, and no miss
                     // is classified for the turn.
@@ -230,11 +248,14 @@ impl Summary {
                                 .signed_duration_since(*ended)
                                 .num_milliseconds()
                                 .max(0),
-                            ttl: ttl_of(requested.as_ref(), model, request.cache_intent),
+                            tier,
                             prefix_changed: *prefix != request.prefix.sha256,
                         };
-                        let ttl_ms = i64::try_from(miss.ttl.as_millis()).unwrap_or(i64::MAX);
-                        if miss.prefix_changed || miss.gap_ms >= ttl_ms {
+                        if miss.prefix_changed
+                            || tier
+                                .lifetime()
+                                .is_some_and(|ttl| miss.gap_ms as u128 >= ttl.as_millis())
+                        {
                             s.cold_resumes.push(miss);
                         } else {
                             s.unexpected_misses.push(miss);
@@ -252,7 +273,7 @@ impl Summary {
                         .and_then(|m| prices.lookup_ref(m))
                         .map(|p| turn_cost(p, usage));
                     let key = model_key(model, model.map_or("", |m| &m.model));
-                    s.add(&key, usage, cost);
+                    s.add(id, &key, row_family(&key), usage, cost);
                     if summary {
                         s.compaction_usd = s
                             .compaction_usd
@@ -278,7 +299,7 @@ impl Summary {
         prices: &PriceTable,
     ) -> Result<Self, StoreError> {
         let lead_log = store.read_log(id)?;
-        let mut s = Self::from_log(&lead_log, prices);
+        let mut s = Self::from_log(id, &lead_log, prices);
         s.lead_models = s.models.clone();
         s.sidekick_usd = Some(Decimal::ZERO);
         let mut spend: Spend = BTreeMap::new();
@@ -292,7 +313,7 @@ impl Summary {
                     s.children += 1;
                     let (attempt, cost) = match store.read_log(&child) {
                         Ok(records) => {
-                            let c = Self::from_log(&records, prices);
+                            let c = Self::from_log(&child, &records, prices);
                             s.absorb(&child, &c);
                             (attempt_of(&records), c.total.cost_usd)
                         }
@@ -363,6 +384,7 @@ impl Summary {
         self.cold_resumes.extend(c.cold_resumes.iter().map(mark));
         self.unexpected_misses
             .extend(c.unexpected_misses.iter().map(mark));
+        self.unexpected_tiers.extend(&c.unexpected_tiers);
     }
 
     /// What is known when the log could not be read: the spend the session counted.
@@ -377,12 +399,41 @@ impl Summary {
         }
     }
 
-    fn add(&mut self, model: &str, usage: &Usage, cost: Option<Decimal>) {
+    /// Old logs used Anthropic's names for every model's short and long tiers.
+    /// Keep any other unexpected tier as logged so totals still account for it.
+    fn logged_tier(&mut self, id: &SessionId, family: TierFamily, tier: CacheTier) -> CacheTier {
+        if matches!(tier, CacheTier::M5 | CacheTier::H1) {
+            return family.resolve(tier.intent());
+        }
+        if !family.tiers().contains(&tier) {
+            self.unexpected_tiers.entry(*id).or_insert(tier);
+        }
+        tier
+    }
+
+    fn add(
+        &mut self,
+        id: &SessionId,
+        model: &str,
+        family: TierFamily,
+        usage: &Usage,
+        cost: Option<Decimal>,
+    ) {
+        // Resolve names only for display, after pricing the original usage. Multiple
+        // names can land on the same tier, particularly on a single-tier model.
+        let mut writes = fusor_protocol::CacheWrites::default();
+        for (tier, count) in usage.cache_writes.iter() {
+            writes.add(self.logged_tier(id, family, tier), count);
+        }
+        let usage = Usage {
+            cache_writes: writes,
+            ..*usage
+        };
         self.models
             .entry(model.to_owned())
             .or_default()
-            .add(usage, cost);
-        self.total.add(usage, cost);
+            .add(&usage, cost);
+        self.total.add(&usage, cost);
         if let Some(cost) = cost {
             self.known_usd = self.known_usd.saturating_add(cost);
         } else {
@@ -392,11 +443,15 @@ impl Summary {
     }
 
     /// Each model's tally, with its edit calls and failures beside it.
-    pub fn models_json(&self) -> Value {
+    pub fn models_json(&self, with_tiers: bool) -> Value {
         self.models
             .iter()
             .map(|(m, t)| {
-                let mut v = t.json();
+                let mut v = if with_tiers {
+                    t.json()
+                } else {
+                    t.legacy_json()
+                };
                 let e = self.edits.get(m).copied().unwrap_or_default();
                 v["edit_calls"] = json!(e.calls);
                 v["edit_failures"] = json!(e.failures);
@@ -582,15 +637,6 @@ fn wasted(
     total
 }
 
-/// How long the provider of `requested` keeps a prefix cached for `intent`; a log with no
-/// session start is read as Anthropic's, on the turn's `model`.
-fn ttl_of(requested: Option<&ModelRef>, model: &str, intent: CacheIntent) -> std::time::Duration {
-    match requested {
-        Some(m) => cache::ttl_duration(m.provider, &m.model, intent),
-        None => cache::ttl_duration(ProviderId::Anthropic, model, intent),
-    }
-}
-
 /// The price table: built-in, with `prices.json` in the Fusor home over it.
 pub fn prices(fusor_dir: &std::path::Path) -> Result<PriceTable, String> {
     load_price_table(BUILTIN_PRICES, Some(&fusor_dir.join("prices.json")))
@@ -690,7 +736,7 @@ fn miss_json(m: &Miss, with_prefix: bool) -> Value {
     let mut v = json!({
         "turn": m.turn,
         "gap_secs": m.gap_ms / 1000,
-        "ttl": ttl_label(m.ttl),
+        "ttl": m.tier.lifetime().map(|_| m.tier.as_str()),
     });
     if with_prefix {
         v["prefix_changed"] = json!(m.prefix_changed);
@@ -709,7 +755,7 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
     json!({
         "session_id": id.to_string(),
         "turns": s.turns,
-        "models": s.models_json(),
+        "models": s.models_json(true),
         // Each provider's subtotal.
         "providers": s
             .providers()
@@ -744,38 +790,51 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         "Session {id}: {} model turns, {} sidekick sessions",
         s.turns, s.children
     );
-    let show_writes = s.total.usage.cache_writes.total() != 0;
-    let _ = write!(out, "{:<32} {:>12}", "model", "input");
-    if show_writes {
-        let _ = write!(out, " {:>12} {:>12}", "write short", "write long");
+    let subtotals = s.providers();
+    let model_width = s
+        .models
+        .keys()
+        .map(|m| m.chars().count())
+        .chain(subtotals.keys().map(|p| "  subtotal ".len() + p.len()))
+        .fold("model".len(), usize::max);
+    let _ = write!(out, "{:<model_width$} {:>12}", "model", "input");
+    let mut columns = Vec::new();
+    for (tier, total) in s.total.usage.cache_writes.iter() {
+        let heading = format!("write {}", tier.as_str());
+        // The total is at least as wide as any model count or subtotal.
+        let width = heading.len().max(total.to_string().len());
+        let _ = write!(out, " {heading:>width$}");
+        columns.push((tier, width));
     }
     let _ = writeln!(
         out,
         " {:>12} {:>12} {:>14}",
         "cache read", "output", "cost (USD)"
     );
-    let row = |out: &mut String, name: &str, t: &Tally| {
+    let row = |out: &mut String, name: &str, t: &Tally, supported: &[CacheTier]| {
         let u = &t.usage;
         let cost = t
             .cost_usd
             .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
-        let _ = write!(out, "{name:<32} {:>12}", u.input);
-        if show_writes {
-            let _ = write!(
-                out,
-                " {:>12} {:>12}",
-                u.cache_writes.short(),
-                u.cache_writes.long()
-            );
+        let _ = write!(out, "{name:<model_width$} {:>12}", u.input);
+        for &(tier, width) in &columns {
+            let count = u.cache_writes.get(tier);
+            if count == 0 && !supported.contains(&tier) {
+                let _ = write!(out, " {:>width$}", "");
+            } else {
+                let _ = write!(out, " {count:>width$}");
+            }
         }
         let _ = writeln!(out, " {:>12} {:>12} {cost:>14}", u.cache_read, u.output);
     };
     // The rows are keyed `provider:model`, so each provider's rows are together; its
     // subtotal follows them.
-    let subtotals = s.providers();
+    let mut provider_tiers = Vec::new();
     let mut models = s.models.iter().peekable();
     while let Some((model, t)) = models.next() {
-        row(&mut out, model, t);
+        let tiers = row_family(model).tiers();
+        row(&mut out, model, t, tiers);
+        provider_tiers.extend_from_slice(tiers);
         let provider = model.split_once(':').map_or(model.as_str(), |(p, _)| p);
         let next = models
             .peek()
@@ -783,27 +842,24 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         if next != Some(provider)
             && let Some(sub) = subtotals.get(provider)
         {
-            row(&mut out, &format!("  subtotal {provider}"), sub);
+            row(
+                &mut out,
+                &format!("  subtotal {provider}"),
+                sub,
+                &provider_tiers,
+            );
+            provider_tiers.clear();
         }
     }
-    row(&mut out, "total", &s.total);
-    if show_writes {
-        // The log's 5m and 1h fields hold each provider's short and long tiers.
-        let legend = subtotals
-            .keys()
-            .map(|provider| {
-                let tiers = match provider.as_str() {
-                    "anthropic" => "5m / 1h",
-                    "openai" => "30m / 12h",
-                    "openrouter" => "the upstream model's tiers",
-                    _ => "unspecified",
-                };
-                format!("{provider}: {tiers}")
-            })
-            .collect::<Vec<_>>();
-        let _ = writeln!(out, "{}", legend.join(", "));
-    }
+    row(&mut out, "total", &s.total, &CacheTier::ALL);
     let _ = writeln!(out, "Prices {}", prices_as_of(prices));
+    for (session, tier) in &s.unexpected_tiers {
+        let _ = writeln!(
+            out,
+            "Session {session} logged an unexpected tier ({}).",
+            tier.as_str()
+        );
+    }
     if s.edits.values().any(|e| e.calls > 0) {
         out.push_str("Edit failures:\n");
         for (model, e) in &s.edits {
@@ -827,7 +883,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
             in_session(m),
             m.turn,
             m.gap_ms / 1000,
-            ttl_label(m.ttl)
+            m.tier.lifetime().map_or("not stated", |_| m.tier.as_str())
         );
     }
     let _ = writeln!(
@@ -836,13 +892,23 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         s.unexpected_misses.len()
     );
     for m in &s.unexpected_misses {
+        if m.tier.lifetime().is_none() {
+            let _ = writeln!(
+                out,
+                "  {}turn {}: unexpected cache miss, gap {} s, provider does not state a lifetime",
+                in_session(m),
+                m.turn,
+                m.gap_ms / 1000,
+            );
+            continue;
+        }
         let _ = writeln!(
             out,
             "  {}turn {}: unexpected cache miss, same prefix {} s after the last turn, inside the {} TTL",
             in_session(m),
             m.turn,
             m.gap_ms / 1000,
-            ttl_label(m.ttl)
+            m.tier.as_str()
         );
     }
     let usd = |d: Option<Decimal>| d.map_or_else(|| "unknown".to_owned(), |d| d.to_string());
@@ -886,16 +952,6 @@ fn in_session(m: &Miss) -> String {
         .unwrap_or_default()
 }
 
-/// A cache lifetime as `5m`, `30m`, `1h` or `12h`: whole hours in hours, else minutes.
-fn ttl_label(ttl: std::time::Duration) -> String {
-    let mins = ttl.as_secs() / 60;
-    if mins.is_multiple_of(60) {
-        format!("{}h", mins / 60)
-    } else {
-        format!("{mins}m")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -903,7 +959,7 @@ mod tests {
 
     use fusor_protocol::journal::{BranchState, LandMode};
     use fusor_protocol::task::GitSha;
-    use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId, SessionMeta};
+    use fusor_protocol::{AgentRole, CacheIntent, Effort, ModelRef, ProviderId, SessionMeta};
 
     use super::*;
 

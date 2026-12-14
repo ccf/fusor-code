@@ -1152,7 +1152,7 @@ fn print_result(
             }
         }
         OutputFormat::Json | OutputFormat::StreamJson => {
-            let v = output::result_json(outcome, id, duration_ms, summary, prices, run);
+            let v = output::result_json(format, outcome, id, duration_ms, summary, prices, run);
             let _ = writeln!(stdout, "{v}");
         }
     }
@@ -1297,7 +1297,7 @@ mod tests {
             landings: &[],
             pending: &[],
         };
-        let v = output::result_json(&outcome, &id, 5, &s, &prices, &run);
+        let v = output::result_json(OutputFormat::Json, &outcome, &id, 5, &s, &prices, &run);
         assert_eq!(v["total_cost_usd"], json!(0.0123), "{v:#}");
         assert_eq!(v["fusor"]["total_cost_usd"], "0.0123");
         assert_eq!(v["num_turns"], Value::Null);
