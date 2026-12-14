@@ -2,6 +2,7 @@
 //! mode (Ruling T11). A command never reaches the lead: what it says goes into the
 //! transcript, and why it did nothing into the notice.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use fusor_agent::ModelSwitch;
@@ -15,11 +16,14 @@ use crate::TuiText;
 use crate::app::App;
 use crate::status::SANDBOX;
 
+pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
+
 /// What the commands act on, set once the session exists.
 pub struct Controls {
     /// The lead's model, from its next request.
     pub model: ModelRef,
     pub switch: ModelSwitch,
+    pub tool_cwd: ToolCwd,
     /// The supervisor, which switches the mode for the lead and later tasks and journals it.
     pub sup: Option<Arc<Supervisor>>,
     /// The lead's own policy and overlay, through which the mode switches without one.

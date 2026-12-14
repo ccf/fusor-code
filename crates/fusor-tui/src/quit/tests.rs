@@ -138,6 +138,35 @@ fn wait_returns_to_the_session() {
     assert!(a.quit_dialog.is_none() && !a.quitting);
 }
 
+/// A paste while the dialog is open goes to the draft and chooses nothing, even when it
+/// holds the dialog's letters; Tab moves the dialog's choice, not the draft.
+#[test]
+fn a_paste_while_the_dialog_is_open_goes_to_the_draft() {
+    let (mut a, mut rx) = bare(true);
+    a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    command(&mut a, "/quit");
+    a.on_paste("c\np @src");
+    assert!(a.quit_dialog.is_some(), "the dialog stays open");
+    assert!(!a.quitting);
+    assert_eq!(a.end_choice, None);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(a.editor.text(), "c\np @src");
+    assert!(!a.files.open(), "a paste opens no file list");
+    press(&mut a, KeyCode::Tab);
+    assert!(
+        a.quit_dialog
+            .as_ref()
+            .unwrap()
+            .lines()
+            .iter()
+            .any(|l| l.starts_with("› Wait"))
+    );
+    assert_eq!(a.editor.text(), "c\np @src");
+    press(&mut a, KeyCode::Esc);
+    assert!(a.quit_dialog.is_none() && !a.quitting);
+    assert_eq!(a.editor.text(), "c\np @src");
+}
+
 /// While the run ends after Park, a second Ctrl+C switches to Cancel.
 #[test]
 fn ctrl_c_while_parking_switches_to_cancel() {

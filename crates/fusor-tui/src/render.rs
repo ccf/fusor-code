@@ -63,7 +63,8 @@ pub fn render(app: &App, frame: &mut Frame) {
         height: status_h,
         ..area
     };
-    let text_lines: Vec<&str> = app.editor.text().split('\n').collect();
+    let draft = app.editor.display();
+    let text_lines: Vec<&str> = draft.text().split('\n').collect();
     let editor_rows = text_lines
         .len()
         .min(EDITOR_ROWS)
@@ -164,6 +165,29 @@ pub fn render(app: &App, frame: &mut Frame) {
             Span::styled(what, Style::new().add_modifier(Modifier::DIM)),
         ]));
     }
+    if app.quit_dialog.is_none() && app.files.open() {
+        let files = &app.files;
+        if files.waiting() {
+            lines.push(Line::styled(
+                "Finding files…",
+                Style::new().add_modifier(Modifier::DIM),
+            ));
+        }
+        // Keep the selected path in view even on a three-line draft.
+        let room = usize::from(content.height).min(4);
+        let start = (files.selected + 1).saturating_sub(room);
+        for (i, path) in files.paths.iter().enumerate().skip(start).take(room) {
+            let (mark, style) = if i == files.selected {
+                (
+                    "› ",
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                ("  ", Style::new())
+            };
+            lines.push(Line::styled(format!("{mark}{path}"), style));
+        }
+    }
     let skip = lines.len().saturating_sub(usize::from(content.height));
     let shown: Vec<Line> = lines.into_iter().skip(skip).collect();
     let top = content.bottom() - u16::try_from(shown.len()).unwrap_or(content.height);
@@ -187,7 +211,7 @@ pub fn render(app: &App, frame: &mut Frame) {
 
     // The editor: a row per line, up to a few, scrolled to keep the cursor's line in view
     // and that line scrolled sideways to keep the cursor in view.
-    let (at_line, at_col) = app.editor.line_col();
+    let (at_line, at_col) = draft.line_col();
     let first = (at_line + 1).saturating_sub(editor_rows);
     for (row, i) in (first..first + editor_rows).enumerate() {
         let text: Vec<char> = text_lines[i].chars().collect();

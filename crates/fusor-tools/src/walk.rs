@@ -48,6 +48,18 @@ impl IgnoreMatcher {
         m
     }
 
+    /// The shared search walk for file completion under a canonical project root.
+    /// Honour git's excludes as well as the session's `.fusorignore` matcher.
+    pub fn completion_files(
+        root: &Path,
+        home: &Path,
+        fusor_dir: &Path,
+        ignored: Option<&Arc<dyn IgnoredPaths>>,
+        cancel: &CancellationToken,
+    ) -> Vec<PathBuf> {
+        files(root, Ignores::Honour, home, fusor_dir, ignored, cancel)
+    }
+
     /// Maps `root` as given and canonical, or canonical later when it does not exist yet.
     fn push_tasks_root(&mut self, root: &Path) {
         if !push_forms(&mut self.tasks_roots, root)

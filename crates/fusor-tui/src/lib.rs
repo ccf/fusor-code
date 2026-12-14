@@ -7,6 +7,7 @@ mod app;
 mod approvals;
 mod chat_inbox;
 mod commands;
+mod complete;
 mod diff;
 mod editor;
 mod highlight;
@@ -373,6 +374,7 @@ impl<B: Backend> Chat<B> {
         app.ctl = Some(commands::Controls {
             model,
             switch: session.model_switch(),
+            tool_cwd: session.tool_cwd(),
             sup: sup.clone(),
             policy,
             overlay,
@@ -545,6 +547,7 @@ impl<B: Backend> Chat<B> {
                     self.app.on_request(req, tx);
                     dirty = true;
                 }
+                _ = self.app.files.receive(&mut self.app.editor) => dirty = true,
                 _ = withdrawn.tick(), if !self.app.approvals.is_empty() => {
                     dirty |= self.app.withdraw();
                     dirty |= self.app.lift_guard(std::time::Instant::now());
