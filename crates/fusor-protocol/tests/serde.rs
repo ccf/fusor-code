@@ -374,6 +374,47 @@ fn log_events_match_golden_lines() {
     }
 }
 
+/// The two optional fields the resume fixes and the failed-attempt fix added: written when
+/// set, read back as written, and absent from the golden lines (older logs) as `None`.
+#[test]
+fn failed_attempt_model_and_pointer_source_round_trip() {
+    let lines = [
+        r#"{"type":"provider_error","class":"dropped","attempt":1,"model":{"provider":"anthropic","model":"claude-sonnet-5-5"},"usage":{"input":12,"cache_write_5m":0,"cache_write_1h":0,"cache_read":0,"output":0,"thinking":null}}"#,
+        r#"{"type":"tool_result","id":"toolu_1","content":"x","pointer":{"sha256":"00ff","len":42},"pointer_source":"WebFetch","is_error":false,"duration_ms":1}"#,
+    ];
+    let expected = [
+        LogEvent::ProviderError {
+            class: ErrorClass::Dropped,
+            attempt: 1,
+            model: Some(ModelRef {
+                provider: ProviderId::Anthropic,
+                model: "claude-sonnet-5-5".into(),
+            }),
+            usage: Some(Usage {
+                input: 12,
+                ..Usage::default()
+            }),
+            message: None,
+        },
+        LogEvent::ToolResult {
+            id: "toolu_1".into(),
+            content: "x".into(),
+            pointer: Some(BlobRef {
+                sha256: "00ff".into(),
+                len: 42,
+            }),
+            pointer_source: Some("WebFetch".into()),
+            is_error: false,
+            duration_ms: 1,
+        },
+    ];
+    for (line, want) in lines.into_iter().zip(expected) {
+        let got: LogEvent = serde_json::from_str(line).unwrap();
+        assert_eq!(got, want, "{line}");
+        assert_eq!(serde_json::to_string(&got).unwrap(), line);
+    }
+}
+
 #[test]
 fn ask_without_class_parses_as_person() {
     // A tool call as M0 and plan 1 logged it, before asks had a class.

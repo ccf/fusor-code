@@ -374,6 +374,8 @@ async fn restored_spend_counts_a_billed_failed_attempt() {
     let failed = |usage| LogEvent::ProviderError {
         class: ErrorClass::Dropped,
         attempt: 1,
+        // A log from before the field: the session's requested model prices it.
+        model: None,
         usage,
         message: None,
     };
@@ -396,6 +398,40 @@ async fn restored_spend_counts_a_billed_failed_attempt() {
     let session = Session::resume(l.deps, l.cfg).unwrap();
     // Two successful turns at $0.00075, then billed failures at $0.05 and $0.07.
     let expected = Decimal::new(1215, 4);
+    assert_eq!(
+        (session.spend_usd(), list[0].spend),
+        (expected, Some(expected))
+    );
+}
+
+/// A failed attempt made after `/model` logs the model it asked for: restored spend and the
+/// picker price it there, as `/cost` does, not at the model the session started on.
+#[tokio::test]
+async fn restored_spend_prices_a_failed_attempt_at_its_own_model() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
+    let lock = l.deps.session.as_ref().unwrap().lock();
+    let mut switched = l.cfg.model.clone();
+    let mut price = l.deps.prices.require_ref(&switched).unwrap().clone();
+    switched.model = "switched".into();
+    price.base.input = Decimal::from(7);
+    l.deps.prices.models.insert(switched.model.clone(), price);
+    let failed = LogEvent::ProviderError {
+        class: ErrorClass::Dropped,
+        attempt: 1,
+        model: Some(switched),
+        usage: Some(Usage {
+            input: 10_000,
+            ..Usage::default()
+        }),
+        message: None,
+    };
+    e.store.append(lock, &failed).unwrap();
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices);
+    let session = Session::resume(l.deps, l.cfg).unwrap();
+    // Two successful turns at $0.00075, then the failure at $7 per million: $0.07.
+    let expected = Decimal::new(715, 4);
     assert_eq!(
         (session.spend_usd(), list[0].spend),
         (expected, Some(expected))

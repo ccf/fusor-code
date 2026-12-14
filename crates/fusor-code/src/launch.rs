@@ -877,6 +877,97 @@ mod tests {
         assert_eq!(store.read_log(&id).unwrap(), before);
     }
 
+    /// A log written at this head reads back everywhere: it rebuilds, resumes and sums.
+    /// After a resume and a `/model` switch, a billed failed attempt is priced at the
+    /// switched model by the resumed session, the next resume, the meter and `fusor stats`.
+    #[tokio::test]
+    async fn a_resumed_log_round_trips_and_prices_a_failure_at_the_switched_model() {
+        use fusor_agent::{FakeProvider, ScriptedTurn, Session, billed_costs, rebuild_requests};
+        use fusor_protocol::{ErrorClass, LogEvent, Message, ModelRef, Role, StopReason, Usage};
+        use fusor_provider::ProviderError;
+        use fusor_provider::pricing::turn_cost;
+        use rust_decimal::Decimal;
+
+        let f = Fixture::new();
+        let args = args(&["--trust", "--no-delegate"]);
+        let kind = LaunchMode::Interactive;
+        let usage = Usage {
+            input: 10_000,
+            ..Usage::default()
+        };
+        let answer = Ok(ScriptedTurn {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![],
+            },
+            usage,
+            stop: StopReason::EndTurn,
+        });
+        let id = {
+            let mut launch = prepare_in(f.process(), &args, kind).await.unwrap();
+            launch.deps.provider = Arc::new(FakeProvider::new(vec![answer.clone()]));
+            let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+            session.run("start".into(), launch.cancel).await;
+            *session.id()
+        };
+        let sonnet = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-sonnet-5-5".into(),
+        };
+        let (spent, sonnet_cost) = {
+            let mut launch = prepare_resuming(f.process(), &args, kind, Some(id))
+                .await
+                .unwrap();
+            let failure = Err(ProviderError {
+                class: ErrorClass::Dropped,
+                status: None,
+                message: "dropped".into(),
+                usage: Some(usage),
+            });
+            launch.deps.provider = Arc::new(FakeProvider::new(vec![failure, answer]));
+            launch.cfg.retry.base = std::time::Duration::ZERO;
+            let price = launch.deps.prices.require_ref(&sonnet).unwrap().clone();
+            let opus = launch.deps.prices.require_ref(&launch.cfg.model).unwrap();
+            assert_ne!(turn_cost(&price, &usage), turn_cost(opus, &usage));
+            let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
+            session.set_model(sonnet.clone()).unwrap();
+            session.run("go on".into(), launch.cancel).await;
+            (session.spend_usd(), turn_cost(&price, &usage))
+        };
+        let mut launch = prepare_resuming(f.process(), &args, kind, Some(id))
+            .await
+            .unwrap();
+        let log = launch.store.read_log(&id).unwrap();
+        let failed: Vec<_> = log
+            .iter()
+            .filter_map(|r| match &r.event {
+                LogEvent::ProviderError { model, .. } => Some(model.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed, [Some(sonnet)]);
+        let turns: Decimal = log
+            .iter()
+            .filter_map(|r| match &r.event {
+                LogEvent::ModelTurn { cost_usd, .. } => Some(*cost_usd),
+                _ => None,
+            })
+            .sum();
+        let expected = turns + sonnet_cost;
+        assert_eq!(rebuild_requests(&launch.store, &id).unwrap().len(), 2);
+        let prices = launch.deps.prices.clone();
+        assert_eq!(
+            billed_costs(&log, &prices).flatten().sum::<Decimal>(),
+            expected
+        );
+        let summary = stats::Summary::from_session(&launch.store, &id, &prices).unwrap();
+        assert_eq!(summary.total.cost_usd, Some(expected));
+        assert_eq!(launch.meter.spent(), expected);
+        launch.deps.provider = Arc::new(FakeProvider::default());
+        let session = Session::resume(launch.deps, launch.cfg).unwrap();
+        assert_eq!((spent, session.spend_usd()), (expected, expected));
+    }
+
     #[tokio::test]
     async fn resumed_session_counts_earlier_spend_against_the_budget() {
         use fusor_agent::{FakeProvider, Session, TurnOutcome};

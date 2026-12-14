@@ -13,8 +13,9 @@ use rust_decimal::Decimal;
 use crate::compact::instruction;
 
 /// The lead's billed attempts in log order, as priced by `fusor stats`. A completed
-/// turn has its own logged cost. A failure with usage needs the model requested at
-/// the time, and its cost is unknown if that model has no price.
+/// turn has its own logged cost. A failure with usage is priced at the model it logged,
+/// or, in a log from before that field, at the model the session started or resumed on;
+/// its cost is unknown if that model has no price.
 pub fn billed_costs(
     log: &[LogRecord],
     prices: &PriceTable,
@@ -26,9 +27,14 @@ pub fn billed_costs(
             LogEvent::SessionResumed { model, .. } => requested = Some(model),
             LogEvent::ModelTurn { cost_usd, .. } => return Some(Some(*cost_usd)),
             LogEvent::ProviderError {
-                usage: Some(usage), ..
+                model,
+                usage: Some(usage),
+                ..
             } => {
-                let price = requested.and_then(|m| prices.lookup_ref(m));
+                let price = model
+                    .as_ref()
+                    .or(requested)
+                    .and_then(|m| prices.lookup_ref(m));
                 return Some(price.map(|p| turn_cost(p, usage)));
             }
             _ => {}
