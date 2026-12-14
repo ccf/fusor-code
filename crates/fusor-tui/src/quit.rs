@@ -2,10 +2,87 @@
 //! `/quit`, `/clear`, `/resume`, Ctrl+D and a second Ctrl+C ask first: Park and quit (the
 //! default), Wait, or Cancel the tasks. With nothing live the quit is immediate.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_supervisor::RunEnd;
+use fusor_store::{SessionId, SessionStore};
+use fusor_supervisor::{RunEnd, RunReport};
 
 use crate::app::App;
+use crate::landings::outstanding;
+
+/// Chats that left work behind in this process. Keep no supervisor or session lock.
+#[derive(Default)]
+pub struct PendingWork {
+    sessions: BTreeSet<SessionId>,
+    store: Option<Arc<SessionStore>>,
+}
+
+impl PendingWork {
+    pub(crate) fn remember(
+        &mut self,
+        id: SessionId,
+        store: Arc<SessionStore>,
+        report: Option<&RunReport>,
+    ) {
+        if report
+            .is_some_and(|r| !r.parked.is_empty() || !r.held.is_empty() || !r.tree_moved.is_empty())
+        {
+            self.sessions.insert(id);
+        } else {
+            self.sessions.remove(&id);
+        }
+        self.store = Some(store);
+    }
+
+    /// A resumed session shows its own current state. Other sessions need a way back.
+    pub(crate) fn show(&self, current: SessionId, app: &mut App) {
+        let Some(store) = &self.store else { return };
+        for &id in &self.sessions {
+            if id == current && app.delegating {
+                continue;
+            }
+            let Some(r) = outstanding(store, &id) else {
+                continue;
+            };
+            let mut parts = Vec::new();
+            if !r.parked.is_empty() {
+                let tasks = r
+                    .parked
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                parts.push(format!("{tasks} parked · `fusor --resume {id}`"));
+            }
+            // The current session already has its own /land instructions.
+            if id != current && (!r.held.is_empty() || !r.tree_moved.is_empty()) {
+                let tag = id.tag();
+                let held = r
+                    .held
+                    .iter()
+                    .chain(&r.tree_moved)
+                    .map(|l| format!("{tag}/{l}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                parts.push(format!("{held} held · `fusor land list`"));
+            }
+            if !parts.is_empty() {
+                app.transcript.note(&parts.join(" · "));
+            }
+        }
+    }
+
+    /// Check again even on picker cancellation. Work can be settled in another terminal.
+    pub fn needs_you(&self) -> bool {
+        self.store.as_ref().is_some_and(|store| {
+            self.sessions
+                .iter()
+                .any(|id| outstanding(store, id).is_some())
+        })
+    }
+}
 
 /// What follows the session's end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +163,7 @@ impl QuitDialog {
             let mark = if i == self.selected { "›" } else { " " };
             out.push(format!("{mark} {label}"));
         }
-        out.push("p park · w wait · c cancel · ↑↓ and Enter chooses · Esc waits".into());
+        out.push("p park · w wait · c cancel · ↑↓ and Enter chooses · Esc or Ctrl+C waits".into());
         out
     }
 

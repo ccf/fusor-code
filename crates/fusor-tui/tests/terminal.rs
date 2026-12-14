@@ -99,15 +99,30 @@ fn an_unparsable_input_sequence_does_not_freeze_the_chat() {
     rig.see("finished the tool");
 
     // A signal must also be able to end the chat without another key waking the reader.
-    let pid = rig.child.process_id().unwrap().to_string();
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
+    rig.terminate();
     rig.wait_for_exit(130);
+    assert_eq!(rig.master.get_termios().unwrap(), original);
+}
+
+#[test]
+fn exit_does_not_wait_for_a_terminal_that_never_answers() {
+    let pair = open(100);
+    let original = pair.master.get_termios().unwrap();
+    let mut rig = Rig::spawn(pair, false, vec![], false);
+    // The inline viewport is in place. From here the terminal sends no replies.
+    rig.parser.callbacks_mut().answer_cursor = false;
+    rig.output.clear();
+    rig.send("\x1b[999z");
+    // Give the reader time to get stuck in the terminal library.
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while rig.read(deadline).is_ok() {}
+    // A missed resize must not make the final draw query the cursor either.
+    let mut size = rig.master.get_size().unwrap();
+    size.cols -= 1;
+    rig.master.resize(size).unwrap();
+    rig.terminate();
+    rig.wait_for_exit(130);
+    assert!(!rig.output.contains("\x1b[6n"), "queried cursor on exit");
     assert_eq!(rig.master.get_termios().unwrap(), original);
 }
 
@@ -192,8 +207,7 @@ fn a_drag_resize_replays_once() {
     rig.quit();
 }
 
-/// `/clear` and `/resume` end the chat and start the next one in the same process: the
-/// input reader stops and starts again, and the picker in between reads keys too.
+/// One input reader serves both chats and the picker in between.
 #[test]
 fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
     let mut rig = Rig::start(100, false, vec![reply("firstReply"), reply("secondReply")]);
@@ -229,6 +243,101 @@ fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
     });
     rig.see("ready (");
     rig.quit();
+}
+
+#[test]
+fn the_exit_code_remembers_parked_work_across_a_relaunch() {
+    use fusor_protocol::journal::{BranchState, JournalEntry, LandMode};
+    use fusor_protocol::task::{GitSha, TaskId, TaskState};
+    use fusor_store::SessionStore;
+
+    let mut rig = Rig::start(120, false, vec![reply("firstReply")]);
+    rig.send("one\r");
+    rig.see("firstReply");
+    rig.see("ready (");
+    let store = SessionStore::open(&rig.home.path().join(".fusor")).unwrap();
+    let id = store.latest_lead().unwrap().unwrap();
+    rig.send("/clear\r");
+    rig.see("starting a new session");
+    rig.see("ready (");
+    // The rig runs without delegation. Give the closed session a recorded park
+    // before reopening it, then switch away from it again.
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    store
+        .journal_append(
+            &lock,
+            &JournalEntry::SessionInit {
+                repo: rig.project.clone(),
+                harness_repo: rig.home.path().join("harness"),
+                integration_ref: format!("refs/fusor/{id}"),
+                base: GitSha::parse(&"a".repeat(40)).unwrap(),
+                branch: BranchState::Branch("main".into()),
+                attended: true,
+                land: LandMode::Attended,
+                approve_exec_config: false,
+                policy_hashes: Default::default(),
+            },
+        )
+        .unwrap();
+    store
+        .journal_append(
+            &lock,
+            &JournalEntry::TaskMoved {
+                task: TaskId(1),
+                from: TaskState::Running,
+                to: TaskState::Parked,
+                event: "user_quit".into(),
+                attempt: 1,
+                elapsed: None,
+            },
+        )
+        .unwrap();
+    drop(lock);
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    rig.send("\r");
+    rig.see("resumed session");
+    rig.see("ready (");
+    rig.output.clear();
+    rig.send("/clear\r");
+    rig.wait_for("a new chat", |r| {
+        r.output.contains("starting a new session")
+    });
+    rig.see(&format!("fusor --resume {id}"));
+    rig.see("ready (");
+    rig.send("\x04");
+    rig.wait_for_exit(7);
+}
+
+#[test]
+fn unparsable_input_does_not_freeze_the_picker() {
+    let pair = open(100);
+    let original = pair.master.get_termios().unwrap();
+    let mut rig = Rig::spawn(pair, false, vec![reply("firstReply")], false);
+    rig.send("one\r");
+    rig.see("firstReply");
+    rig.see("ready (");
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    // A paste cannot choose or cancel. Check the picker is still drawing on resize.
+    rig.send("\x1b[200~q\r\x1b[201~");
+    rig.output.clear();
+    rig.resize(80, 24);
+    rig.wait_for("redrawn picker", |r| {
+        r.output.contains("Resume") && r.screen().contains("Resume a session")
+    });
+    // Even if the reader is stuck, the picker can still resize and handle a signal.
+    rig.send("\x1b[999z");
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while rig.read(deadline).is_ok() {}
+    rig.output.clear();
+    rig.resize(90, 24);
+    rig.wait_for("picker after junk", |r| {
+        r.output.contains("Resume") && r.screen().contains("Resume a session")
+    });
+    rig.terminate();
+    rig.wait_for_exit(130);
+    assert_eq!(rig.master.get_termios().unwrap(), original);
 }
 
 #[test]
@@ -446,6 +555,7 @@ fn open(cols: u16) -> PtyPair {
 // handle split escape sequences, and only assert against complete synchronized frames.
 struct Terminal {
     input: Box<dyn Write + Send>,
+    answer_cursor: bool,
     drawing: bool,
 }
 
@@ -459,7 +569,7 @@ impl vt100::Callbacks for Terminal {
         action: char,
     ) {
         match (prefix, params, action) {
-            (None, [[6]], 'n') => {
+            (None, [[6]], 'n') if self.answer_cursor => {
                 let (y, x) = screen.cursor_position();
                 write!(self.input, "\x1b[{};{}R", y + 1, x + 1).unwrap();
             }
@@ -471,7 +581,7 @@ impl vt100::Callbacks for Terminal {
 }
 
 struct Rig {
-    _home: TempDir,
+    home: TempDir,
     project: PathBuf,
     socket: Option<String>,
     master: Box<dyn MasterPty + Send>,
@@ -505,7 +615,18 @@ impl Rig {
         let bin = fusor();
         let home = tempfile::tempdir().unwrap();
         let project = home.path().join("project");
-        fs::create_dir(&project).unwrap();
+        // Keep --trust scoped below the rig's HOME even when TMPDIR is in a repo.
+        assert!(
+            Command::new("git")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", home.path())
+                .args(["init", "--quiet"])
+                .arg(&project)
+                .status()
+                .unwrap()
+                .success()
+        );
         let path = home.path().join("script.json");
         fs::write(&path, serde_json::to_vec(&(hold, script)).unwrap()).unwrap();
         // Keep the socket in tmux's own short directory, even with a long TMPDIR.
@@ -541,6 +662,7 @@ impl Rig {
         let size = pair.master.get_size().unwrap();
         let terminal = Terminal {
             input: pair.master.take_writer().unwrap(),
+            answer_cursor: true,
             drawing: false,
         };
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -557,7 +679,7 @@ impl Rig {
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let mut rig = Self {
-            _home: home,
+            home,
             project,
             socket,
             master: pair.master,
@@ -634,6 +756,17 @@ impl Rig {
     fn quit(&mut self) {
         self.send("\x04");
         self.wait_for_exit(0);
+    }
+
+    fn terminate(&self) {
+        let pid = self.child.process_id().unwrap().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-TERM", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     fn wait_for_exit(&mut self, code: u32) {

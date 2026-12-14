@@ -13,14 +13,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_protocol::journal::{LandingId, LandingKind};
+use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
+use fusor_protocol::task::TaskState;
 use fusor_store::{SessionId, SessionStore};
-use fusor_supervisor::Supervisor;
 use fusor_supervisor::events::hold_reason;
 use fusor_supervisor::landing::{
     LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver, RevertOutcome,
     journal_landings, reason_lines,
 };
+use fusor_supervisor::{RunReport, Supervisor};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -281,14 +282,51 @@ impl LandingView {
     }
 }
 
-/// A session's landings from its journal when delegation is off. `None` when it has none.
-fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
-    let entries: Vec<_> = store
+fn entries(store: &SessionStore, id: &SessionId) -> Result<Vec<JournalEntry>, String> {
+    Ok(store
         .read_journal(id)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|r| r.entry)
-        .collect();
+        .collect())
+}
+
+/// Without a live supervisor, check what is still parked or held. A later move
+/// supersedes a park, just as an apply or revert supersedes a hold.
+pub(crate) fn outstanding(store: &SessionStore, id: &SessionId) -> Option<RunReport> {
+    let entries = entries(store, id).ok()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut parked = BTreeSet::new();
+    for entry in &entries {
+        if let JournalEntry::TaskMoved { task, to, .. } = entry {
+            if *to == TaskState::Parked {
+                parked.insert(*task);
+            } else {
+                parked.remove(task);
+            }
+        }
+    }
+    let mut report = RunReport {
+        parked: parked.into_iter().collect(),
+        ..RunReport::default()
+    };
+    if let Ok(j) = journal_landings(&entries) {
+        for l in j.landings {
+            match l.state {
+                LandingState::Held(HoldReason::TreeMoved { .. }) => report.tree_moved.push(l.id),
+                LandingState::Held(_) => report.held.push(l.id),
+                _ => {}
+            }
+        }
+    }
+    report.needs_you().then_some(report)
+}
+
+/// A session's landings from its journal when delegation is off. `None` when it has none.
+fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
+    let entries = entries(store, id)?;
     if entries.is_empty() {
         return Ok(None);
     }

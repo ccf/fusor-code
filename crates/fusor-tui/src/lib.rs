@@ -48,6 +48,7 @@ use crate::app::App;
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
+pub use crate::quit::PendingWork;
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
 pub use crate::resume::Resumed;
 use crate::status::Status;
@@ -113,10 +114,48 @@ pub struct ChatEnd {
     pub resume: bool,
 }
 
+/// One input queue for the process, shared by every chat and the session picker.
+/// Start reading only after the first inline viewport has been placed.
+#[derive(Default)]
+pub struct Input {
+    events: Option<mpsc::Receiver<std::io::Result<Event>>>,
+}
+
+impl Input {
+    fn events(&mut self) -> &mut mpsc::Receiver<std::io::Result<Event>> {
+        self.events.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel(64);
+            // Short polls let inline resizes query the cursor between reads. Even poll
+            // can stall on an unknown escape sequence, so never join this thread. It
+            // only reads and sends. The UI restores the terminal before process exit.
+            std::thread::spawn(move || {
+                while !tx.is_closed() {
+                    let next = match event::poll(Duration::from_millis(15)) {
+                        Ok(false) => continue,
+                        Ok(true) => event::read(),
+                        Err(e) => Err(e),
+                    };
+                    let failed = next.is_err();
+                    if tx.blocking_send(next).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            rx
+        })
+    }
+}
+
 /// Runs the chat on this process's terminal until the person quits or the session ends,
 /// and returns how it ended. The terminal is restored on every way out, a panic included.
-pub async fn run(launch: TuiLaunch, updates: watch::Receiver<Option<String>>) -> ChatEnd {
+pub async fn run(
+    launch: TuiLaunch,
+    updates: watch::Receiver<Option<String>>,
+    input: &mut Input,
+    pending: &mut PendingWork,
+) -> ChatEnd {
     let text = launch.text;
+    let store = launch.deps.store.clone();
     let failed = |code| ChatEnd {
         code,
         report: None,
@@ -128,7 +167,7 @@ pub async fn run(launch: TuiLaunch, updates: watch::Receiver<Option<String>>) ->
         restore_terminal();
         return failed(1);
     }
-    let chat = match Chat::start(
+    let mut chat = match Chat::start(
         launch,
         CrosstermBackend::new(std::io::stdout()),
         true,
@@ -141,34 +180,12 @@ pub async fn run(launch: TuiLaunch, updates: watch::Receiver<Option<String>>) ->
             return failed(code);
         }
     };
-    // A partial or unknown escape sequence can block even poll() in crossterm.
-    // Short polls give inline resizes a chance to query the cursor between reads.
-    const POLL: Duration = Duration::from_millis(15);
-    let (tx, mut rx) = mpsc::channel(64);
-    let (stopped, done) = oneshot::channel();
-    let reader = std::thread::spawn(move || {
-        while !tx.is_closed() {
-            let next = match event::poll(POLL) {
-                Ok(false) => continue,
-                Ok(true) => event::read(),
-                Err(e) => Err(e),
-            };
-            let failed = next.is_err();
-            if tx.blocking_send(next).is_err() || failed {
-                break;
-            }
-        }
-        let _ = stopped.send(());
-    });
-    let events = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    pending.show(chat.id, &mut chat.app);
+    let rx = input.events();
+    let events = futures::stream::poll_fn(|cx| rx.poll_recv(cx));
     let ended = chat.run_loop(events).await;
-    // Dropping events stops the reader. If a signal ended the chat mid-read,
-    // the terminal's cursor reply supplies input without needing another key.
-    if tokio::time::timeout(POLL * 2, done).await.is_err() {
-        let _ = crossterm::cursor::position();
-    }
-    let _ = reader.join();
     leave(false);
+    pending.remember(ended.id, store, ended.report.as_ref());
     for line in ended.landing_outcomes {
         eprintln!("{line}");
     }
@@ -475,12 +492,14 @@ impl<B: Backend> Chat<B> {
 
     /// Reads the supervisor's task rows and its journal's new entries into the app.
     fn poll_tasks(&mut self) {
+        // The supervisor journals a hold before publishing it. Read in reverse order
+        // so a prompt's first hold note is seen before an apply can suppress a repeat.
+        if let Some(d) = &self.landings {
+            self.app.on_landings(d.list());
+        }
         if let Some(w) = &mut self.watcher {
             let (rows, notes) = w.poll();
             self.app.on_tasks(rows, notes);
-        }
-        if let Some(d) = &self.landings {
-            self.app.on_landings(d.list());
         }
     }
 
@@ -549,7 +568,6 @@ impl<B: Backend> Chat<B> {
             }
         }
         let area = self.term.get_frame().area();
-        let width = area.width;
         // A prompt too tall for the live region, or one with a diff, is written in full above
         // it, once.
         let diff = self
@@ -560,6 +578,13 @@ impl<B: Backend> Chat<B> {
         if diff || !prompt_fits(&self.app, area) {
             self.app.announce_prompt();
         }
+        self.flush_transcript(area.width)?;
+        let app = &self.app;
+        self.term.draw(|f| render(app, f)).map_err(io)?;
+        Ok(())
+    }
+
+    fn flush_transcript(&mut self, width: u16) -> std::io::Result<()> {
         let start = if self.replay_due() {
             self.replay_at = None;
             0
@@ -574,10 +599,8 @@ impl<B: Backend> Chat<B> {
             let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             self.term
                 .insert_before(height, |buf| draw_lines(&lines, buf))
-                .map_err(io)?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
-        let app = &self.app;
-        self.term.draw(|f| render(app, f)).map_err(io)?;
         Ok(())
     }
 
@@ -662,7 +685,7 @@ impl<B: Backend> Chat<B> {
                 }
             }
         };
-        // The key reader stops before the end is drawn.
+        // Release this chat's input stream before waiting for in-flight landings.
         drop(events);
         let panicked = joined.is_err();
         self.finish(joined.ok().flatten(), panicked, report).await
@@ -743,6 +766,8 @@ impl<B: Backend> Chat<B> {
                     r.tree_moved = now.tree_moved;
                 }
             }
+        } else if let Some(ctl) = &self.app.ctl {
+            report = landings::outstanding(&ctl.store, &self.id);
         }
         self.app.transcript.finish();
         let unfinished = self.app.tools.finish();
@@ -767,7 +792,10 @@ impl<B: Backend> Chat<B> {
             // `run` prints how it ended, with the session id, once the terminal is back.
             Some(o) => (self.text.exit_code)(o, report.as_ref()),
         };
-        let _ = self.draw();
+        // Use the existing viewport. Drawing it again after a missed resize would
+        // ask for the cursor position just as we are trying to leave.
+        let width = self.term.get_frame().area().width;
+        let _ = self.flush_transcript(width);
         // The live region is cleared from its top, where the shell's prompt then appears. Not
         // `Terminal::clear`, which asks the terminal where its cursor is.
         let top = self.term.get_frame().area().as_position();

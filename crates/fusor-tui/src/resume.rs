@@ -488,7 +488,10 @@ impl Picker {
 
 /// Lets the person choose one of `choices` on this process's terminal. `None` when they
 /// cancel, or when there is nothing to choose, which it says.
-pub fn pick(choices: Vec<Choice>) -> std::io::Result<Option<SessionId>> {
+pub async fn pick(
+    choices: Vec<Choice>,
+    input: &mut crate::Input,
+) -> std::io::Result<Option<SessionId>> {
     if choices.is_empty() {
         eprintln!("fusor: no earlier session in this folder to resume");
         return Ok(None);
@@ -498,16 +501,19 @@ pub fn pick(choices: Vec<Choice>) -> std::io::Result<Option<SessionId>> {
     let height =
         u16::try_from(picker.choices.len().min(Picker::ROWS) + notices.min(Picker::ROWS) + 1)
             .unwrap_or(1);
-    crate::enter()?;
-    let picked = (|| {
+    let picked = async {
+        crate::enter()?;
         let mut term = Terminal::with_options(
             CrosstermBackend::new(std::io::stdout()),
             TerminalOptions {
                 viewport: Viewport::Inline(height),
             },
         )?;
-        let picked = loop {
+        let events = input.events();
+        let mut resize = tokio::time::interval(Duration::from_millis(100));
+        let picked = 'picker: loop {
             let now = Utc::now();
+            let size = term.size()?;
             term.draw(|f| {
                 let lines: Vec<Line> = picker
                     .lines(f.area().width, now)
@@ -516,11 +522,21 @@ pub fn pick(choices: Vec<Choice>) -> std::io::Result<Option<SessionId>> {
                     .collect();
                 f.render_widget(Paragraph::new(lines), f.area());
             })?;
-            if let Event::Key(k) = crossterm::event::read()? {
-                match picker.on_key(k) {
-                    Picked::Open => {}
-                    Picked::Chosen(id) => break Some(id),
-                    Picked::Cancelled => break None,
+            // A stalled reader can miss SIGWINCH. Check the size independently too.
+            loop {
+                tokio::select! {
+                    ev = events.recv() => match ev.transpose()? {
+                        Some(Event::Key(k)) => match picker.on_key(k) {
+                            Picked::Open => break,
+                            Picked::Chosen(id) => break 'picker Some(id),
+                            Picked::Cancelled => break 'picker None,
+                        },
+                        Some(Event::Resize(..)) => break,
+                        // A paste is never a sequence of picker shortcuts.
+                        Some(_) => {}
+                        None => break 'picker None,
+                    },
+                    _ = resize.tick() => if term.size()? != size { break },
                 }
             }
         };
@@ -531,7 +547,8 @@ pub fn pick(choices: Vec<Choice>) -> std::io::Result<Option<SessionId>> {
         Backend::flush(term.backend_mut())?;
         std::io::stdout().flush()?;
         Ok(picked)
-    })();
+    }
+    .await;
     crate::leave(false);
     picked
 }

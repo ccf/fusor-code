@@ -179,6 +179,11 @@ impl App {
             self.interrupt();
             return;
         }
+        // A visible quit dialog owns Ctrl+C and Esc even while the lead works.
+        if self.quit_dialog.is_some() && self.approvals.current().is_none() {
+            crate::quit::on_key(self, key, ctrl);
+            return;
+        }
         if self.busy && ctrl && key.code == KeyCode::Char('c') {
             self.interrupt();
             return;
@@ -196,10 +201,6 @@ impl App {
         }
         if self.approvals.current().is_some() {
             self.prompt_key(key, ctrl);
-            return;
-        }
-        if self.quit_dialog.is_some() {
-            crate::quit::on_key(self, key, ctrl);
             return;
         }
         // A prompt comes first, then the command or file popup, then the held landing.

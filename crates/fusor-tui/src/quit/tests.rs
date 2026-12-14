@@ -138,6 +138,25 @@ fn wait_returns_to_the_session() {
     assert!(a.quit_dialog.is_none() && !a.quitting);
 }
 
+#[test]
+fn ctrl_c_with_the_quit_dialog_open_goes_to_the_dialog() {
+    let (mut a, mut rx) = bare(true);
+    a.busy = true;
+    a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    for key in [
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    ] {
+        command(&mut a, "/quit");
+        assert!(a.quit_dialog.is_some());
+        a.on_key(key);
+        assert!(!a.interrupting, "{key:?} interrupted the lead");
+        assert!(a.quit_dialog.is_none() && !a.quitting);
+        assert_eq!(a.end_choice, None);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 /// A paste while the dialog is open goes to the draft and chooses nothing, even when it
 /// holds the dialog's letters; Tab moves the dialog's choice, not the draft.
 #[test]
@@ -270,6 +289,38 @@ async fn park_and_quit_parks_live_tasks_and_exits_seven() {
     assert_eq!(sup.task_state(TaskId(1)), Some(TaskState::Parked));
     assert_eq!(parked_reasons(&journal(&fx, &sup)), ["user_quit"]);
     assert_eq!(ended.code, 7);
+}
+
+/// Park t1, then open another session in the same project.
+#[tokio::test(flavor = "multi_thread")]
+async fn parked_work_is_shown_after_clear() {
+    for cmd in ["/clear", "/resume"] {
+        let fx = fixture();
+        let (mut c, _side) = with_live_task(&fx, false).await;
+        c.send(cmd);
+        assert!(c.app.quit_dialog.is_some());
+        c.on_event(key(KeyCode::Char('p')));
+        let ended = run_to_end(c).await;
+        assert_eq!(ended.cleared, cmd == "/clear");
+        assert_eq!(ended.resume, cmd == "/resume");
+        assert_eq!(ended.report.as_ref().unwrap().parked, [TaskId(1)]);
+
+        let mut pending = super::PendingWork::default();
+        pending.remember(ended.id, fx.store.clone(), ended.report.as_ref());
+        let fake = Arc::new(FakeProvider::default());
+        let (launch, _) = delegating(&fx, fake.clone(), fake, None).await;
+        let mut next = chat(launch);
+        pending.show(next.id, &mut next.app);
+        next.draw().unwrap();
+        let lines = next.committed().join("");
+        assert!(lines.contains("t1 parked"), "{lines}");
+        assert!(
+            lines.contains(&format!("fusor --resume {}", ended.id)),
+            "{lines}"
+        );
+        assert_eq!(next.quit().await.code, 0);
+        assert!(pending.needs_you());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

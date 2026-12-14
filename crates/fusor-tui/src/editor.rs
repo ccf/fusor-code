@@ -126,7 +126,16 @@ impl Editor {
 
     pub fn backspace(&mut self) {
         if self.cursor > 0 {
-            self.replace(self.cursor - 1..self.cursor, "");
+            // At its right edge a folded paste is one unit. Inside it we edit by char.
+            let end = self.byte(self.cursor);
+            let start = self
+                .pastes
+                .iter()
+                .find(|(range, _)| range.end == end)
+                .map_or(self.cursor - 1, |(range, _)| {
+                    self.text[..range.start].chars().count()
+                });
+            self.replace(start..self.cursor, "");
         }
     }
 
@@ -463,6 +472,21 @@ mod tests {
         assert_eq!(e.display().text(), format!("{edited}[pasted 12 lines]"));
         assert_eq!(e.take(), edited + &second);
         assert_eq!(e.display().text(), "");
+    }
+
+    #[test]
+    fn backspace_after_a_folded_paste_removes_it_whole() {
+        let mut e = Editor::default();
+        e.set("é!");
+        e.left();
+        e.paste(&"二\n".repeat(12));
+        e.insert('x');
+        assert_eq!(e.display().text(), "é[pasted 12 lines]x!");
+        e.backspace();
+        assert_eq!(e.display().text(), "é[pasted 12 lines]!");
+        e.backspace();
+        assert_eq!((e.text(), e.cursor()), ("é!", 1));
+        assert_eq!(e.display().text(), "é!");
     }
 
     #[test]
