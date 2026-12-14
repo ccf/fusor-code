@@ -646,6 +646,66 @@ mod tests {
         c.quit().await;
     }
 
+    fn narrow_screen_with_notice(app: &mut App, height: u16) -> String {
+        app.update_notice = Some(UPDATE.into());
+        let mut term = ratatui::Terminal::new(TestBackend::new(63, height)).unwrap();
+        term.draw(|frame| render(app, frame)).unwrap();
+        term.backend().to_string()
+    }
+
+    #[tokio::test]
+    async fn the_notice_never_displaces_a_running_task() {
+        let e = env();
+        let launch = launch(&e, Arc::new(FakeProvider::default()), None);
+        let task = fusor_supervisor::TaskRow {
+            id: fusor_protocol::task::TaskId(1),
+            title: "task number 1".into(),
+            state: fusor_protocol::task::TaskState::Running,
+            model: launch.cfg.model.clone(),
+            spent: Default::default(),
+            since: std::time::SystemTime::now(),
+            paused: None,
+        };
+        let mut c = chat(launch);
+        c.app.on_tasks(vec![task], vec![]);
+        let screen = narrow_screen_with_notice(&mut c.app, 5);
+        assert!(screen.contains("task number 1"), "{screen}");
+        assert!(!screen.contains(UPDATE), "{screen}");
+        c.quit().await;
+    }
+
+    #[tokio::test]
+    async fn the_notice_never_shortens_an_approval_prompt() {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        c.app.on_request(
+            fusor_agent::ApprovalRequest {
+                tool: "Bash".into(),
+                input: serde_json::json!({"command": "cargo doc"}),
+                cwd: "/repo".into(),
+                reason: "build docs".into(),
+                asker: fusor_agent::Asker::Lead,
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        let screen = narrow_screen_with_notice(&mut c.app, LIVE_HEIGHT);
+        for text in [
+            "Allow Bash?",
+            "cargo doc",
+            "why: build docs",
+            "in: /repo",
+            "[y] yes",
+        ] {
+            assert!(screen.contains(text), "missing {text} in {screen}");
+        }
+        assert!(!screen.contains(UPDATE), "{screen}");
+        drop(rx);
+        c.app.withdraw();
+        c.quit().await;
+    }
+
     #[test]
     fn panel_leaves_room_for_both_the_prompt_and_a_taller_editor() {
         assert_eq!(panel_capacity(6, 3, false), 3);

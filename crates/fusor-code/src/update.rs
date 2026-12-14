@@ -30,26 +30,38 @@ pub(crate) fn start(
     index: &str,
     enabled: bool,
 ) -> watch::Receiver<Option<String>> {
+    let index = index.to_owned();
+    start_with(dir, clock, enabled, async move { fetch(&index).await })
+}
+
+fn start_with(
+    dir: &Path,
+    clock: &dyn Clock,
+    enabled: bool,
+    request: impl Future<Output = Option<Option<Version>>> + Send + 'static,
+) -> watch::Receiver<Option<String>> {
     let (tx, rx) = watch::channel(None);
     if enabled {
         let path = dir.join("update.json");
         let now = clock.utc_now().timestamp_millis();
-        let index = index.to_owned();
-        tokio::spawn(async move {
-            let cached = path.clone();
-            let sender = tx.clone();
-            let Ok(Some(lock)) =
-                tokio::task::spawn_blocking(move || reserve(&cached, now, sender)).await
+        // A blocking DNS lookup can outlive the request timeout. Keep it off
+        // the chat's runtime so quitting never waits for it.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let Some(lock) = reserve(&path, now, tx.clone()) else {
+                return;
+            };
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
             else {
                 return;
             };
-            if let Some(latest) = fetch(&index).await {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = save(&path, now, latest.as_ref());
-                    drop(lock);
-                    tx.send_replace(notice(latest.as_ref()));
-                })
-                .await;
+            let result = rt.block_on(request);
+            rt.shutdown_background();
+            if let Some(latest) = result {
+                let _ = save(&path, now, latest.as_ref());
+                drop(lock);
+                tx.send_replace(notice(latest.as_ref()));
             }
         });
     }
@@ -88,7 +100,7 @@ fn reserve(path: &Path, now: i64, tx: watch::Sender<Option<String>>) -> Option<C
     let lock = held?;
     if cached["checked_ms"]
         .as_i64()
-        .is_some_and(|t| now.saturating_sub(t) < DAY_MS)
+        .is_some_and(|t| (0..DAY_MS).contains(&now.saturating_sub(t)))
     {
         return None;
     }
@@ -102,7 +114,12 @@ fn save(path: &Path, now: i64, latest: Option<&Version>) -> Option<()> {
 }
 
 fn stable(s: &str) -> Option<Version> {
-    Version::parse(s).ok().filter(|v| v.pre.is_empty())
+    if s.len() > 64 {
+        return None;
+    }
+    let mut version = Version::parse(s).ok()?;
+    version.build = semver::BuildMetadata::EMPTY;
+    version.pre.is_empty().then_some(version)
 }
 
 fn notice(latest: Option<&Version>) -> Option<String> {
@@ -119,7 +136,6 @@ async fn fetch(index: &str) -> Option<Option<Version>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .user_agent(format!("fusor-code/{VERSION}"))
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()
@@ -198,11 +214,15 @@ mod tests {
             Self::new(ResponseTemplate::new(200).set_body_string(INDEX_ROWS)).await
         }
 
+        fn index(&self) -> String {
+            format!("{}/fu/so/fusor-code", self.server.uri())
+        }
+
         fn launch(&self, mode: LaunchMode, switch: &str) -> watch::Receiver<Option<String>> {
             start(
                 self.dir.path(),
                 &self.clock,
-                &format!("{}/fu/so/fusor-code", self.server.uri()),
+                &self.index(),
                 enabled(mode, true, Some(OsStr::new(switch))),
             )
         }
@@ -249,6 +269,125 @@ mod tests {
         f.clock.sleep(Duration::from_secs(1)).await;
         f.check().await;
         assert_eq!(f.requests().await, 2);
+    }
+
+    #[test]
+    fn quitting_does_not_wait_for_a_blocked_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started, blocked) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        // Model the resolver's getaddrinfo on the request runtime's blocking pool.
+        let request = async move {
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+            })
+            .await
+            .unwrap();
+            None
+        };
+        let _notices = rt.block_on(async {
+            let notices = start_with(dir.path(), &FakeClock::new(), true, request);
+            blocked.await.unwrap();
+            notices
+        });
+        drop(rt);
+        release
+            .send(())
+            .expect("the lookup should still be blocked after quitting");
+    }
+
+    #[test]
+    fn a_check_time_in_the_future_is_not_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        save(&path, 1, None).unwrap();
+        assert!(reserve(&path, 0, watch::channel(None).0).is_some());
+    }
+
+    #[tokio::test]
+    async fn the_check_uses_the_configured_proxy() {
+        // Only the child gets a proxy, so other tests can keep using their own servers.
+        const CHILD: &str = "FUSOR_TEST_UPDATE_PROXY";
+        if std::env::var_os(CHILD).is_some() {
+            let latest = fetch("http://127.0.0.1:0/fu/so/fusor-code").await;
+            assert_eq!(latest, Some(Some(Version::new(0, 10, 0))));
+            return;
+        }
+        let proxy = Fixture::releases().await;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update::tests::the_check_uses_the_configured_proxy",
+            ])
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", proxy.server.uri())
+            .env("NO_PROXY", "")
+            .env_remove("REQUEST_METHOD")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(proxy.requests().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_chunked_index_is_limited_to_two_mib() {
+        let limit = 2 * 1024 * 1024;
+        for size in [limit, limit + 1] {
+            // Padding keeps the last JSON row valid even one byte past the limit.
+            let mut body = INDEX_ROWS.as_bytes().to_vec();
+            body.resize(size, b' ');
+            let response = ResponseTemplate::new(200)
+                .insert_header("transfer-encoding", "chunked")
+                .set_body_bytes(body);
+            let f = Fixture::new(response).await;
+            let result = fetch(&f.index()).await;
+            assert_eq!(
+                result,
+                (size == limit).then_some(Some(Version::new(0, 10, 0)))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_not_followed() {
+        let target = Fixture::releases().await;
+        let location = target.index().replace("127.0.0.1", "localhost");
+        let source =
+            Fixture::new(ResponseTemplate::new(302).insert_header("location", location)).await;
+        assert_eq!(fetch(&source.index()).await, None);
+        assert_eq!(source.requests().await, 1);
+        assert_eq!(target.requests().await, 0);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_version_is_ignored() {
+        let oversized = format!("99.0.0+{}", "x".repeat(58));
+        let row = json!({"vers": oversized, "yanked": false});
+        let rows = format!("{INDEX_ROWS}\n{row}");
+        let f = Fixture::new(ResponseTemplate::new(200).set_body_string(rows)).await;
+        assert_eq!(f.check().await, Some(expected()));
+
+        let cache =
+            json!({"checked_ms": f.clock.utc_now().timestamp_millis(), "latest": oversized});
+        fs::write(f.dir.path().join("update.json"), cache.to_string()).unwrap();
+        assert_eq!(f.check().await, None);
+        assert_eq!(f.requests().await, 1);
+    }
+
+    #[tokio::test]
+    async fn build_metadata_is_neither_shown_nor_saved() {
+        let version = format!("0.10.0+{}", "x".repeat(57));
+        let row = json!({"vers": version, "yanked": false});
+        let f = Fixture::new(ResponseTemplate::new(200).set_body_string(row.to_string())).await;
+        assert_eq!(f.check().await, Some(expected()));
+        let bytes = fs::read(f.dir.path().join("update.json")).unwrap();
+        let cache: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cache["latest"], "0.10.0");
     }
 
     #[test]
