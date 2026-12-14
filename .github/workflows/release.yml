@@ -180,16 +180,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Only expose a boolean here. The npm token stays in the npm publish step.
+      # npm trusted publishing works from a private repository, but npm then
+      # publishes without provenance. Say so before anything is published.
       - name: Check npm provenance before publishing anything
-        if: github.event.repository.private
-        env:
-          NPM_ENABLED: ${{ secrets.NPM_TOKEN != '' }}
+        if: github.event.repository.private && vars.NPM_PUBLISH == 'true'
         run: |
-          if [[ "$NPM_ENABLED" == true ]]; then
-            echo "npm provenance requires a public repository. Make it public or remove NPM_TOKEN." >&2
-            exit 1
-          fi
+          echo "::warning::npm generates provenance only from a public repository. The npm packages will be published without provenance."
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
@@ -233,29 +229,35 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: python3 packaging/publish-crates.py "$VERSION"
 
+  # npm trusted publishing: each package trusts this file and the release
+  # environment, and npm exchanges the job's OIDC token for a short-lived
+  # publish token. No npm token is stored anywhere.
   npm:
     needs: [release, version]
-    if: github.ref_type == 'tag' && !inputs.dry-run
+    if: github.ref_type == 'tag' && !inputs.dry-run && vars.NPM_PUBLISH == 'true'
     runs-on: ubuntu-24.04
     environment: release
     permissions:
       id-token: write
-    env:
-      ENABLED: ${{ secrets.NPM_TOKEN != '' }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        if: env.ENABLED == 'true'
         with:
           name: npm
+      # No registry-url: it writes an .npmrc that sends a placeholder token,
+      # and the default registry is already registry.npmjs.org.
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
-        if: env.ENABLED == 'true'
         with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
+          node-version: 24.24.0
+      - name: Check the npm CLI supports trusted publishing
+        run: |
+          npm --version
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number);
+            process.exit(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))) ? 0 : 1)' "$(npm --version)" ||
+            { echo "Trusted publishing needs npm 11.5.1 or later" >&2; exit 1; }
+      # npm view stays anonymous; only npm publish uses the OIDC exchange.
+      # npm adds provenance itself when the repository is public.
       - name: Publish the four binaries before the launcher
-        if: env.ENABLED == 'true'
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           publish_package() {
@@ -264,7 +266,7 @@ jobs:
             if result=$(npm view "$name@$VERSION" version 2>&1); then
               echo "Skipping $name@$VERSION (already published)"
             elif [[ "$result" == *E404* ]]; then
-              npm publish "$pkg" --access public --provenance --ignore-scripts
+              npm publish "$pkg" --access public --ignore-scripts
             else
               echo "$result" >&2
               exit 1

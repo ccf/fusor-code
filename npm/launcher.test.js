@@ -15,6 +15,13 @@ test("the checked-in packages match the release script", () => {
   }
 });
 
+test("refuse the placeholder versions already on the registry", () => {
+  for (const version of ["0.0.0", "0.0.0-stage"]) {
+    assert.throws(() => manifests(version), /placeholder/);
+  }
+  assert.notEqual(main.version, "0.0.0");
+});
+
 for (const os of ["darwin", "linux"]) {
   for (const cpu of ["arm64", "x64"]) {
     test(`resolve the pinned binary for ${os}-${cpu}`, () => {

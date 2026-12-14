@@ -2,30 +2,44 @@
 
 ## Before the first release
 
-Confirm the crate names and the npm scope. Set the scope in `npm/stage.js`.
-Create the tap repository with a default branch. Set `TAP` in the tap job
-of `.github/workflows/release.yml`. Keep the README install command in sync.
+The npm scope is `@fusor-code` (set in `npm/stage.js`) and the Homebrew tap
+is `ccf/homebrew-fusor` (set as `TAP` in the tap job of
+`.github/workflows/release.yml`). Create the tap repository with a default
+branch before the first release. Keep the README install commands in sync.
 
 The repository owner creates a GitHub Actions environment named `release`.
 Under **Deployment branches and tags**, allow only tags matching `v*.*.*`
-and no branches. Add a tag ruleset for `v*` so only the owner can create,
-update or delete release tags. Optionally require a reviewer for deployments.
+and no branches. Add the owner as a required reviewer, so every live
+publish waits for approval. Add a tag ruleset for `v*` so only the owner can
+create, update or delete release tags.
 
-Store the three tokens below as **environment secrets** in `release`.
+Store the two tokens below as **environment secrets** in `release`.
 Remove any repository-level copies. Each token enables its own publishing
 steps. Leave a token unset to skip those steps.
 
 | Secret | Access |
 | --- | --- |
 | `CARGO_REGISTRY_TOKEN` | Publish all the crates below, including new names on the first release |
-| `NPM_TOKEN` | Granular access token with read and write access to `fusor-code` and permission to create and publish new packages in the `@fusor-code` scope |
 | `TAP_GITHUB_TOKEN` | Write contents and open pull requests in the tap repository only |
 
-Allow unattended publishing on the npm token (bypass 2FA). Make the source
-repository public before enabling npm. The npm job uses GitHub OIDC for
-provenance, so a live run with `NPM_TOKEN` set on a private repository stops
-before creating the GitHub release. The release job checks only whether the
-token is set and uses the built-in GitHub token to upload the archives.
+npm uses trusted publishing, so no npm token is stored. Each of the five
+packages, `fusor-code` and `@fusor-code/{darwin-arm64,darwin-x64,linux-x64,linux-arm64}`,
+has a trusted publisher on npmjs.com: GitHub Actions, user `ccf`, repository
+`fusor-code`, workflow file `release.yml`, environment `release`. Keep the
+workflow file name and the environment name unchanged, or npm refuses the
+publish. npm expires a trusted publisher that has not completed a publish
+within 48 hours of its creation; recreate it if the first release comes later.
+Set the repository **variable** `NPM_PUBLISH` to `true` to enable
+the npm job; leave it unset to skip npm. The job needs npm 11.5.1 or later
+and pins Node.js 24.24.0, which ships npm 11.21.3.
+
+The placeholder versions `0.0.0` and `0.0.0-stage` already exist for all
+five packages, and `npm/stage.js` refuses to stage either version.
+
+npm adds provenance only when the source repository is public. A live run
+from a private repository with `NPM_PUBLISH` set still publishes, without
+provenance, and the release job warns about it before anything is published.
+The release job uses the built-in GitHub token to upload the archives.
 
 Allow about 70 minutes for the first crates.io upload. After five new crates,
 the limit is one new crate every ten minutes. Alternatively, ask
@@ -71,7 +85,8 @@ The three enabled jobs can then run independently.
   `fusor-policy`, `fusor-provider`, `fusor-store`, `fusor-tools`,
   `fusor-agent`, `fusor-supervisor`, `fusor-tui`, `fusor-code`.
   `fusor-eval` and `fusor-sandbox` stay private.
-- npm publishes the four binaries with provenance, then the launcher.
+- npm publishes the four binaries, then the launcher, with provenance
+  when the repository is public.
 - The tap job opens a pull request. Review the URLs and checksums, run
   `brew test fusor-code` with the proposed formula installed, then merge it.
 
