@@ -312,6 +312,25 @@ pub fn held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
     }
 }
 
+/// What ending a session without delegation says of the landings its journal still holds:
+/// each one's address and the shell commands that resolve it once the session has ended.
+/// Nothing when it holds none or its journal cannot be read (the resume note said so).
+pub fn stays_held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
+    let Ok(Some(list)) = from_journal(store, id) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter(|l| matches!(l.state, LandingState::Held(_)))
+        .map(|l| {
+            let addr = format!("{}/{}", id.tag(), l.id);
+            format!(
+                "{addr} stays held: once this session ends, `fusor land apply {addr}` lands it \
+                 and `fusor land revert {addr}` reverts it"
+            )
+        })
+        .collect()
+}
+
 /// `/land` in a session without delegation: the landings its journal records, each held one
 /// with the commands that resolve it, or `None` when it has none.
 pub fn journal_lines(store: &SessionStore, id: &SessionId) -> Option<Vec<String>> {

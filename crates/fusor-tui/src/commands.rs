@@ -339,6 +339,15 @@ pub(crate) fn stays_held(app: &mut App) {
              land apply` lands it"
         ));
     }
+    // A session resumed without delegation: the landings its journal holds, which the
+    // resume note said to land from the shell once the session has ended.
+    if !app.delegating
+        && let Some(ctl) = &app.ctl
+    {
+        for line in crate::landings::stays_held_notes(&ctl.store, &ctl.id) {
+            app.transcript.aside_note(&line);
+        }
+    }
 }
 
 #[cfg(test)]

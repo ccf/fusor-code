@@ -727,3 +727,35 @@ async fn land_on_a_resumed_session_says_to_quit_first() {
     }
     c.quit().await;
 }
+
+/// A resumed session that quits with a landing its journal holds says, as it ends, how to
+/// land it from the shell: the resume note told the person to quit first. `/clear` and
+/// `/resume` end it the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_a_resumed_session_says_how_to_land_its_held_landing() {
+    for cmd in ["/quit", "/clear", "/resume"] {
+        let fx = fixture();
+        let (mut c, id) = resumed_with_held_landing(&fx).await;
+        c.draw().unwrap();
+        let before = c.committed().len();
+        c.send(cmd);
+        // Nothing here is live or held by a supervisor: no dialog.
+        assert!(c.app.quit_dialog.is_none() && c.app.quitting, "{cmd}");
+        c.draw().unwrap();
+        // The narrow test screen wraps the note: its rows are joined back.
+        let said = c.committed()[before..].join("");
+        let addr = format!("{}/L1", id.tag());
+        assert!(
+            said.contains(&format!("{addr} stays held"))
+                && said.contains(&format!("`fusor land apply {addr}`")),
+            "{cmd}: {said}"
+        );
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            c.run_loop(futures::stream::pending()),
+        )
+        .await
+        .expect("the chat ends");
+        assert_eq!(ended.code, 0, "{cmd}");
+    }
+}
