@@ -494,7 +494,7 @@ pub fn run_agent(
         && let Some((v, sha)) = parse_version(&String::from_utf8_lossy(&out.stdout))
     {
         row.fusor_version = Some(v);
-        row.fusor_git_sha = Some(sha);
+        row.fusor_git_sha = sha;
     }
     // After setup, which may have written settings, and before the agent can change them.
     row.permissions_sha256 = permissions_sha256(&spec.profile, &repo_settings(tb));
@@ -606,11 +606,14 @@ fn log_spend(
     Some(total)
 }
 
-/// `(version, git sha)` from `fusor <version> (<sha>)`.
-pub fn parse_version(s: &str) -> Option<(String, String)> {
+/// The version and optional commit printed by `fusor --version`.
+pub fn parse_version(s: &str) -> Option<(String, Option<String>)> {
     let rest = s.trim().strip_prefix("fusor ")?;
-    let (v, sha) = rest.split_once(" (")?;
-    Some((v.to_owned(), sha.strip_suffix(')')?.to_owned()))
+    match rest.split_once(" (") {
+        Some((v, sha)) => Some((v.to_owned(), Some(sha.strip_suffix(')')?.to_owned()))),
+        None if !rest.contains(char::is_whitespace) => Some((rest.to_owned(), None)),
+        None => None,
+    }
 }
 
 /// The `--output-format json` result object: the whole output, or its last line.
@@ -1035,6 +1038,16 @@ fn run_swebench_task(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn version_with_and_without_a_commit() {
+        assert_eq!(parse_version("fusor 0.1.0\n"), Some(("0.1.0".into(), None)));
+        assert_eq!(
+            parse_version("fusor 0.1.0 (0123456789ab)\n"),
+            Some(("0.1.0".into(), Some("0123456789ab".into())))
+        );
+        assert!(parse_version("fusor 0.1.0 (incomplete\n").is_none());
+    }
 
     #[test]
     fn a_result_that_needs_you_says_so_on_the_row() {

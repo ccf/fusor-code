@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Tool permissions and command policies for Fusor"
 
 [dependencies]
 fusor-config.workspace = true

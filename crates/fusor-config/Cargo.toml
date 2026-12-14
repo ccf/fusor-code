@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Configuration, instructions and trust settings for Fusor"
 
 [features]
 # Exposes `RecordingFs` to integration tests.

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Model clients, streaming responses and pricing for Fusor"
 
 [dependencies]
 async-trait.workspace = true

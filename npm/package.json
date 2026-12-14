@@ -1,0 +1,27 @@
+{
+  "name": "fusor-code",
+  "version": "0.0.1",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ccf/fusor-code.git"
+  },
+  "description": "Fusor terminal coding agent",
+  "engines": {
+    "node": "^22.15.0 || >=23.11.0"
+  },
+  "bin": {
+    "fusor": "bin/fusor.js"
+  },
+  "files": [
+    "bin/fusor.js",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "optionalDependencies": {
+    "@fusor-code/darwin-arm64": "0.0.1",
+    "@fusor-code/darwin-x64": "0.0.1",
+    "@fusor-code/linux-x64": "0.0.1",
+    "@fusor-code/linux-arm64": "0.0.1"
+  }
+}

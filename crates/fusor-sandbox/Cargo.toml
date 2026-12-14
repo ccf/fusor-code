@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Command sandbox policies for Fusor"
+publish = false
 
 [dependencies]
 fusor-config.workspace = true

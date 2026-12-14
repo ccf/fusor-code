@@ -10,6 +10,9 @@ mod setup;
 mod stats;
 mod trust_cmd;
 mod tui_cmd;
+#[cfg(test)]
+#[path = "../build.rs"]
+mod version;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -18,8 +21,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use fusor_config::{ConfigPaths, StdFs};
 
-/// `fusor <semver> (<git sha>)`, printed by `fusor --version`.
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("FUSOR_GIT_SHA"), ")");
+/// `fusor --version` includes the commit when its source is known.
+const VERSION: &str = env!("FUSOR_VERSION");
 
 /// Exit codes shared by every command.
 pub(crate) mod exit {

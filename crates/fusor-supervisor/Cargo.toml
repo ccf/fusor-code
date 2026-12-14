@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Task scheduling, review and integration for Fusor"
+# This integration test reads the architecture spec from the checkout.
+exclude = ["tests/machine.rs"]
 
 [dependencies]
 async-trait.workspace = true

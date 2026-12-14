@@ -1,0 +1,328 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build and check the packages without releasing them
+        type: boolean
+        default: true
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Match the tag to the workspace
+        id: check
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected tag v$version" >&2; exit 1; }
+          elif [[ "$DRY_RUN" != true ]]; then
+            echo "Select the release tag or enable dry-run" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h / /tmp
+      - run: rustup toolchain install
+      - name: Test on the native runner
+        run: |
+          rustc -vV | grep -Fx "host: $TARGET"
+          cargo test --locked --workspace
+          cargo test --locked -p fusor-tui --features test-rig --test terminal
+      - name: Build and archive fusor
+        run: |
+          cargo build --release --locked --target "$TARGET" -p fusor-code --bin fusor
+          bin="target/$TARGET/release"
+          "$bin/fusor" --version | grep -F "fusor $VERSION "
+          COPYFILE_DISABLE=1 tar -czf "fusor-$VERSION-$TARGET.tar.gz" LICENSE NOTICE -C "$bin" fusor
+      - name: Check the glibc requirement
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          required=$(objdump -T "target/$TARGET/release/fusor" |
+            grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -V | tail -1)
+          echo "$TARGET requires $required (maximum GLIBC_2.35)"
+          dpkg --compare-versions "${required#GLIBC_}" le 2.35
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: fusor-*.tar.gz
+          if-no-files-found: error
+
+  crate-source:
+    needs: version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Test the publish loop offline
+        run: python3 packaging/test_publish_crates.py
+      - name: Package and verify the publishable crates
+        run: cargo package --locked --workspace --exclude fusor-eval --exclude fusor-sandbox
+
+  assemble:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+      - name: Checksum the archives and render the formula
+        run: |
+          sha256sum fusor-"$VERSION"-*.tar.gz > SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+          sed "s/{{VERSION}}/$VERSION/g" packaging/homebrew/fusor-code.rb.tmpl > fusor-code.rb
+          while read -r digest archive; do
+            target=${archive#"fusor-$VERSION-"}
+            target=${target%.tar.gz}
+            sed -i "s/{{SHA256_$target}}/$digest/g" fusor-code.rb
+            mkdir -p "dist/$target"
+            tar -xzf "$archive" -C "dist/$target" fusor
+          done < SHA256SUMS
+          if grep -F '{{' fusor-code.rb; then exit 1; fi
+          ruby -c fusor-code.rb
+      - name: Prepare and test the npm packages
+        run: |
+          node npm/stage.js "$VERSION" dist
+          node --test npm/*.test.js
+          mkdir packages
+          for dir in npm/darwin-* npm/linux-* npm; do
+            npm pack "./$dir" --ignore-scripts --pack-destination packages
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-checksums
+          path: SHA256SUMS
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: formula
+          path: fusor-code.rb
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm
+          path: packages/*.tgz
+          if-no-files-found: error
+
+  release:
+    needs: [assemble, crate-source]
+    if: github.ref_type == 'tag' && !inputs.dry-run
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      # Only expose a boolean here. The npm token stays in the npm publish step.
+      - name: Check npm provenance before publishing anything
+        if: github.event.repository.private
+        env:
+          NPM_ENABLED: ${{ secrets.NPM_TOKEN != '' }}
+        run: |
+          if [[ "$NPM_ENABLED" == true ]]; then
+            echo "npm provenance requires a public repository. Make it public or remove NPM_TOKEN." >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --clobber fusor-*.tar.gz SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --generate-notes fusor-*.tar.gz SHA256SUMS
+          fi
+
+  crates:
+    needs: [release, version]
+    if: github.ref_type == 'tag' && !inputs.dry-run
+    runs-on: ubuntu-24.04
+    environment: release
+    # Allow eleven minutes of rate limiting per crate, plus setup and uploads.
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      ENABLED: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: env.ENABLED == 'true'
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+        if: env.ENABLED == 'true'
+      # The crate-source job already verified these packages without a token.
+      - name: Publish in Cargo dependency order
+        if: env.ENABLED == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: python3 packaging/publish-crates.py "$VERSION"
+
+  npm:
+    needs: [release, version]
+    if: github.ref_type == 'tag' && !inputs.dry-run
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      id-token: write
+    env:
+      ENABLED: ${{ secrets.NPM_TOKEN != '' }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: env.ENABLED == 'true'
+        with:
+          name: npm
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        if: env.ENABLED == 'true'
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish the four binaries before the launcher
+        if: env.ENABLED == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          publish_package() {
+            local pkg=$1 name result
+            name=$(tar -xOzf "$pkg" package/package.json | jq -er .name)
+            if result=$(npm view "$name@$VERSION" version 2>&1); then
+              echo "Skipping $name@$VERSION (already published)"
+            elif [[ "$result" == *E404* ]]; then
+              npm publish "$pkg" --access public --provenance --ignore-scripts
+            else
+              echo "$result" >&2
+              exit 1
+            fi
+          }
+          for pkg in ./*.tgz; do
+            if [[ "$pkg" != "./fusor-code-$VERSION.tgz" ]]; then
+              publish_package "$pkg"
+            fi
+          done
+          publish_package "./fusor-code-$VERSION.tgz"
+
+  tap:
+    needs: release
+    if: github.ref_type == 'tag' && !inputs.dry-run
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions: {}
+    env:
+      ENABLED: ${{ secrets.TAP_GITHUB_TOKEN != '' }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: env.ENABLED == 'true'
+        with:
+          name: formula
+      - name: Create or update the tap pull request
+        if: env.ENABLED == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          TAP: ccf/homebrew-fusor
+        run: |
+          base=$(gh api "repos/$TAP" --jq .default_branch)
+          branch="fusor-code-$GITHUB_REF_NAME"
+          title="Update fusor-code to $GITHUB_REF_NAME"
+          file="repos/$TAP/contents/Formula/fusor-code.rb"
+          desired=$(git hash-object fusor-code.rb)
+          if [[ "$(gh api "$file?ref=$base" --jq .sha 2>/dev/null)" == "$desired" ]]; then
+            echo "Formula already merged"
+            exit 0
+          fi
+          if ! gh api "repos/$TAP/git/ref/heads/$branch" --silent 2>/dev/null; then
+            head=$(gh api "repos/$TAP/git/ref/heads/$base" --jq .object.sha)
+            gh api "repos/$TAP/git/refs" -f ref="refs/heads/$branch" -f sha="$head" --silent
+          fi
+          # For updates the contents API needs the current blob on this branch.
+          args=()
+          if sha=$(gh api "$file?ref=$branch" --jq .sha 2>/dev/null); then
+            args=(-f sha="$sha")
+          fi
+          if [[ "$sha" != "$desired" ]]; then
+            gh api --method PUT "$file" -f branch="$branch" -f message="$title" \
+              -f content="$(base64 -w0 fusor-code.rb)" "${args[@]}" --silent
+          fi
+          pr=$(gh pr list --repo "$TAP" --base "$base" --head "$branch" --state all \
+            --limit 1 --json number,state --jq '.[0] | select(.) | "\(.state) \(.number)"')
+          case "$pr" in
+            OPEN*) echo "Updated $pr" ;;
+            CLOSED*) gh pr reopen "${pr#CLOSED }" --repo "$TAP" ;;
+            *) gh pr create --repo "$TAP" --base "$base" --head "$branch" --title "$title" \
+                 --body "Install the binaries from https://github.com/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME." ;;
+          esac

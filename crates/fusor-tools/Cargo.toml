@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "File, search and shell tools for Fusor agents"
 
 [dependencies]
 async-trait.workspace = true
