@@ -7,7 +7,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, PromptInput};
 use crate::approvals::{asker_label, lasting_choice, subject};
@@ -17,37 +17,49 @@ use crate::transcript::{Kind, Row};
 /// The live region's height, in rows. A narrow status can use more of this space.
 pub const LIVE_HEIGHT: u16 = 8;
 
-/// The status wraps between facts first. A single hint may still span several rows.
-fn status_rows(app: &App, width: u16) -> Vec<String> {
-    app.status_rows(width)
+/// Wrap between facts first, then within long hints. Mark a cut even on a full last row.
+fn render_status(app: &App, frame: &mut Frame, reserved: usize) -> Rect {
+    let area = frame.area();
+    let limit = usize::from(area.height).saturating_sub(reserved).max(1);
+    let mut rows: Vec<_> = app
+        .status_rows(area.width)
         .into_iter()
-        .flat_map(|row| wrap(&row, width))
-        .collect()
-}
-
-/// How many rows the status line takes at `width`.
-pub fn status_height(app: &App, width: u16) -> u16 {
-    u16::try_from(status_rows(app, width).len()).unwrap_or(1)
-}
-
-/// Draws the status line's rows into `area`, dimmed.
-fn render_status(app: &App, frame: &mut Frame, area: Rect) {
-    let lines: Vec<Line> = status_rows(app, area.width)
+        .flat_map(|row| wrap(&row, area.width))
+        .collect();
+    if rows.len() > limit {
+        rows.truncate(limit);
+        let last = &mut rows[limit - 1];
+        while last.width() >= usize::from(area.width) {
+            last.pop();
+        }
+        last.push('…');
+    }
+    let height = u16::try_from(rows.len()).unwrap_or(1);
+    let status = Rect {
+        y: area.bottom() - height,
+        height,
+        ..area
+    };
+    let lines: Vec<Line> = rows
         .into_iter()
         .map(|r| Line::styled(r, Style::new().add_modifier(Modifier::DIM)))
         .collect();
-    Paragraph::new(lines).render(area, frame.buffer_mut());
+    Paragraph::new(lines).render(status, frame.buffer_mut());
+    status
 }
 
 const PROMPT: &str = "› ";
 
 /// The most rows the editor takes; a longer message scrolls to keep the cursor's line shown.
 const EDITOR_ROWS: usize = 3;
+const FILE_ROWS: usize = 4;
+// Heading, command, scrollback pointer and choices.
+const COMPACT_PROMPT_ROWS: u16 = 4;
 
 fn panel_capacity(available: u16, editor_height: u16, has_prompt: bool) -> u16 {
     // Leave the heading, command, scrollback pointer and choices in view on short screens.
     let reserved = if has_prompt {
-        editor_height.max(4)
+        editor_height.max(COMPACT_PROMPT_ROWS)
     } else {
         editor_height
     };
@@ -60,22 +72,44 @@ pub fn render(app: &App, frame: &mut Frame) {
     if area.height < 2 || area.width < 4 {
         return;
     }
-    // On short terminals reserve a row for the selected choice before sizing the
-    // status, editor and panel. An approval prompt takes precedence over the dialog.
-    let dialog = app.quit_dialog.is_some() && app.approvals.current().is_none();
-    let available = area.height - u16::from(dialog);
-    let status_h = status_height(app, area.width).max(1).min(available - 1);
-    let status = Rect {
-        y: area.bottom() - status_h,
-        height: status_h,
-        ..area
-    };
     let draft = app.editor.display();
     let text_lines: Vec<&str> = draft.text().split('\n').collect();
-    let editor_rows = text_lines
-        .len()
-        .min(EDITOR_ROWS)
-        .min(usize::from(available - status_h));
+    let editor_rows = text_lines.len().min(EDITOR_ROWS);
+    let prompt = prompt_body(app, area.width);
+    let dialog = app
+        .quit_dialog
+        .as_ref()
+        .map(|d| (d.selected_row(), d.lines()));
+    let popup = app.popup();
+    let names: Vec<_> = popup.iter().map(|(name, _)| name.to_string()).collect();
+    let packed = crate::status::pack(&names, usize::from(area.width));
+    let landing = app
+        .landings
+        .row()
+        .map_or_else(Vec::new, |r| wrap(&r, area.width));
+
+    // Size the active controls before the status, including the panel when
+    // both fit. Otherwise the panel must still leave the selection visible.
+    let extra = if let Some((_, rows)) = &dialog {
+        rows.len()
+    } else if app.files.open() {
+        app.files.paths.len().clamp(1, FILE_ROWS)
+    } else if !popup.is_empty() {
+        packed.len()
+    } else {
+        landing.len()
+    };
+    let mut reserved = match &prompt {
+        Some(body) => body.rows(app, area),
+        None => editor_rows + extra,
+    };
+    let panel_height = usize::from(app.panel.height());
+    if reserved + panel_height < usize::from(area.height) {
+        reserved += panel_height;
+    }
+    let status = render_status(app, frame, reserved);
+    let available = area.height - status.height - u16::from(prompt.is_none() && extra > 0);
+    let editor_rows = editor_rows.min(usize::from(available));
     let editor = Rect {
         y: status.y - u16::try_from(editor_rows).unwrap_or(1),
         height: u16::try_from(editor_rows).unwrap_or(1),
@@ -84,16 +118,16 @@ pub fn render(app: &App, frame: &mut Frame) {
     // The task panel, above the input (Ruling T9); never so tall it leaves no room.
     let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
     panel.truncate(usize::from(panel_capacity(
-        available.saturating_sub(status_h),
+        available,
         editor.height,
-        app.approvals.current().is_some(),
+        prompt.is_some(),
     )));
     let panel_rows = u16::try_from(panel.len()).unwrap_or(0);
     let content = Rect {
         height: editor.y.saturating_sub(area.y).saturating_sub(panel_rows),
         ..area
     };
-    if app.approvals.current().is_some() {
+    if let Some(body) = prompt {
         // A prompt takes the input's place, with the panel at the top.
         Paragraph::new(panel).render(
             Rect {
@@ -107,11 +141,11 @@ pub fn render(app: &App, frame: &mut Frame) {
             frame,
             Rect {
                 y: area.y + panel_rows,
-                height: area.height.saturating_sub(status_h + panel_rows),
+                height: available - panel_rows,
                 ..area
             },
+            body,
         );
-        render_status(app, frame, status);
         return;
     }
 
@@ -142,38 +176,32 @@ pub fn render(app: &App, frame: &mut Frame) {
         }
     }
     // The quit dialog takes the place of the landing row and the popup (Ruling T13).
-    if let Some(d) = &app.quit_dialog {
+    if let Some((selected, mut rows)) = dialog {
         let room = usize::from(content.height);
-        let mut rows = d.lines();
         if rows.len() > room {
             // Drop the key hint first. Bottom alignment drops the heading next, so
             // leave fewer than a screenful of rows after the highlighted choice.
             rows.pop();
-            rows.truncate(d.selected_row() + room);
+            rows.truncate(selected + room);
         }
         for (i, row) in rows.into_iter().enumerate() {
             let style = match i {
                 0 => Style::new().fg(Color::Yellow),
-                _ if i == d.selected_row() => Style::new().add_modifier(Modifier::BOLD),
+                _ if i == selected => Style::new().add_modifier(Modifier::BOLD),
                 _ => Style::new(),
             };
             lines.push(Line::styled(row, style));
         }
-    }
-    // A held landing's prompt row, under the rest and above the command popup.
-    if app.quit_dialog.is_none()
-        && let Some(r) = app.landings.row()
-    {
-        for l in wrap(&r, content.width) {
+    } else {
+        // A held landing's prompt row, under the rest and above the command popup.
+        for l in landing {
             lines.push(Line::styled(l, Style::new().fg(Color::Yellow)));
         }
     }
     // The commands that complete what is typed, nearest the editor.
-    let popup = app.popup();
     let cyan = Style::new().fg(Color::Cyan);
     if popup.len() > usize::from(content.height) {
-        let names: Vec<_> = popup.iter().map(|(name, _)| name.to_string()).collect();
-        for row in crate::status::pack(&names, usize::from(content.width)) {
+        for row in packed {
             lines.push(Line::styled(row, cyan));
         }
     } else {
@@ -193,7 +221,7 @@ pub fn render(app: &App, frame: &mut Frame) {
             ));
         }
         // Keep the selected path in view even on a three-line draft.
-        let room = usize::from(content.height).min(4);
+        let room = usize::from(content.height).min(FILE_ROWS);
         let start = (files.selected + 1).saturating_sub(room);
         for (i, path) in files.paths.iter().enumerate().skip(start).take(room) {
             let (mark, style) = if i == files.selected {
@@ -257,8 +285,6 @@ pub fn render(app: &App, frame: &mut Frame) {
             frame.set_cursor_position(Position::new(x.min(editor.right() - 1), y));
         }
     }
-
-    render_status(app, frame, status);
 }
 
 /// One row's text after a `label` columns wide, scrolled sideways to keep `cursor` in view in
@@ -286,9 +312,31 @@ fn scrolled(text: &[char], cursor: usize, width: u16, label: usize) -> (String, 
     (visible, before)
 }
 
+struct PromptBody {
+    lines: Vec<Line<'static>>,
+    heading_rows: usize,
+    notice: Vec<String>,
+}
+
+impl PromptBody {
+    fn fits(&self, app: &App, area: Rect) -> bool {
+        // The answer and at least one status row must fit too.
+        self.lines.len() + self.notice.len() + 2 + usize::from(app.panel.height())
+            <= usize::from(area.height)
+    }
+
+    fn rows(&self, app: &App, area: Rect) -> usize {
+        if self.fits(app, area) {
+            self.lines.len() + self.notice.len() + 1
+        } else {
+            usize::from(COMPACT_PROMPT_ROWS) + self.notice.len()
+        }
+    }
+}
+
 /// The prompt on screen's lines above its answer line: who asks for what, the command (or
 /// what the tool acts on) in full, why, and where. `None` without a prompt.
-fn prompt_body(app: &App, width: u16) -> Option<Vec<Line<'static>>> {
+fn prompt_body(app: &App, width: u16) -> Option<PromptBody> {
     let req = app.approvals.current()?;
     let (n, m) = app.approvals.position()?;
     let mut out = Vec::new();
@@ -303,6 +351,7 @@ fn prompt_body(app: &App, width: u16) -> Option<Vec<Line<'static>>> {
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         ));
     }
+    let heading_rows = out.len();
     let inner = width.saturating_sub(2).max(1);
     let indented = |text: &str, style: Style, out: &mut Vec<Line<'static>>| {
         for l in wrap(text, inner) {
@@ -327,39 +376,39 @@ fn prompt_body(app: &App, width: u16) -> Option<Vec<Line<'static>>> {
             &mut out,
         );
     }
-    Some(out)
+    Some(PromptBody {
+        lines: out,
+        heading_rows,
+        notice: app
+            .notice
+            .as_deref()
+            .map_or_else(Vec::new, |n| wrap(n, width)),
+    })
 }
 
-/// Whether the prompt on screen, with any notice under it and its answer line, fits in `rows`
-/// rows at `width`. True without a prompt.
-pub fn prompt_fits(app: &App, width: u16, rows: u16) -> bool {
-    prompt_body(app, width)
-        .is_none_or(|b| b.len() + notice_lines(app, width).len() < usize::from(rows))
-}
-
-/// The notice's rows at `width`.
-fn notice_lines(app: &App, width: u16) -> Vec<String> {
-    app.notice
-        .as_deref()
-        .map_or_else(Vec::new, |n| wrap(n, width))
+/// Whether the full prompt fits in the live region. True without a prompt.
+pub fn prompt_fits(app: &App, area: Rect) -> bool {
+    prompt_body(app, area.width).is_none_or(|body| body.fits(app, area))
 }
 
 /// The prompt on screen in `area`, bottom-aligned, its answer line last. One too tall for it
 /// shows its heading, the command's first line where there is room, and a pointer to the
 /// full prompt written above.
-fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
-    let Some(mut lines) = prompt_body(app, area.width) else {
-        return;
-    };
-    // Why the comment was not sent, while the prompt stays open; never so long that it pushes
-    // out the heading.
-    let mut notice = notice_lines(app, area.width);
-    notice.truncate(usize::from(area.height).saturating_sub(3));
-    if !prompt_fits(app, area.width, area.height) {
-        // The heading and the command's first line, room allowing: the card written above
-        // may have scrolled away under a long diff.
-        let room = usize::from(area.height).saturating_sub(notice.len() + 2);
-        lines.truncate(room.clamp(1, 2));
+fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) {
+    let PromptBody {
+        mut lines,
+        heading_rows,
+        mut notice,
+    } = body;
+    if lines.len() + notice.len() >= usize::from(area.height) {
+        // Neither a wrapped heading nor a long notice should displace the command.
+        notice.truncate(usize::from(area.height.saturating_sub(COMPACT_PROMPT_ROWS)));
+        lines.drain(1..heading_rows);
+        lines.truncate(if area.height >= COMPACT_PROMPT_ROWS {
+            2
+        } else {
+            1
+        });
         lines.push(Line::styled(
             "  (shown in full above)",
             Style::new().add_modifier(Modifier::DIM),

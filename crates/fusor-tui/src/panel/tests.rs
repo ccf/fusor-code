@@ -1124,12 +1124,12 @@ fn a_sidekick_prompt_shows_the_same_diff_as_the_lead_s() {
     }
 }
 
-/// Draw the inline viewport on an 80-column terminal.
-fn layout(rows: u16) -> impl FnMut(&crate::app::App) -> Vec<String> {
+/// Draw the inline viewport on a terminal of the given size.
+fn layout(cols: u16, rows: u16) -> impl FnMut(&crate::app::App) -> Vec<String> {
     use ratatui::{Terminal, TerminalOptions, Viewport};
     let height = crate::render::LIVE_HEIGHT + MAX_ROWS as u16;
     let mut term = Terminal::with_options(
-        ratatui::backend::TestBackend::new(80, rows),
+        ratatui::backend::TestBackend::new(cols, rows),
         TerminalOptions {
             viewport: Viewport::Inline(height),
         },
@@ -1152,6 +1152,54 @@ fn layout(rows: u16) -> impl FnMut(&crate::app::App) -> Vec<String> {
 }
 
 #[test]
+fn a_narrow_terminal_keeps_the_quit_choices_in_view() {
+    let e = env();
+    let (mut a, _rx) = bare_app(&e, true);
+    for (height, tasks) in [(8, 1), (14, 6)] {
+        a.on_tasks(
+            (1..=tasks).map(|id| row(id, TaskState::Running)).collect(),
+            vec![],
+        );
+        type_and(&mut a, "/quit", KeyCode::Enter);
+        let s = layout(30, height)(&a);
+        for part in [
+            "still running",
+            "› Park and quit",
+            "Wait",
+            "Cancel the tasks",
+            "quit?",
+        ] {
+            assert!(has(&s, part), "{part} missing in {s:?}");
+        }
+        a.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    }
+}
+
+#[test]
+fn a_wrapped_sidekick_heading_leaves_the_command_in_view() {
+    let e = env();
+    let (mut a, _rx) = bare_app(&e, true);
+    a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    a.on_request(
+        sidekick_req(
+            Path::new("/repo"),
+            "Bash",
+            json!({"command": "touch marker"}),
+        ),
+        tx,
+    );
+    // Six prompt rows, one task and one status row fit exactly. One row
+    // shorter, the compact version must still include the command.
+    for (height, detail) in [(8, "in: /repo"), (7, "shown in full above")] {
+        let s = layout(30, height)(&a);
+        for part in ["Allow Bash? · t1", "touch marker", detail, "[y] yes"] {
+            assert!(has(&s, part), "{part} missing in {s:?}");
+        }
+    }
+}
+
+#[test]
 fn the_quit_dialog_keeps_its_selected_choice_in_view() {
     let e = env();
     let (mut a, _rx) = bare_app(&e, true);
@@ -1160,7 +1208,7 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
         vec![],
     );
     type_and(&mut a, "/quit", KeyCode::Enter);
-    let mut screen = layout(24);
+    let mut screen = layout(80, 24);
     // The full panel leaves five rows. A longer status and a pasted draft leave fewer.
     let labels = ["Park and quit", "Wait", "Cancel the tasks"];
     for (room, mode, draft) in [
@@ -1186,7 +1234,7 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
         }
     }
     // A short terminal could give every remaining row to the panel.
-    let s = layout(8)(&a);
+    let s = layout(80, 8)(&a);
     assert!(has(&s, "› Park and quit"), "{}", s.join("\n"));
 }
 
@@ -1231,7 +1279,7 @@ async fn a_short_terminal_with_a_full_panel_keeps_the_approval_command() {
 /// editor, then the prompt's command and its choices, stay in view.
 #[test]
 fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
-    let mut screen = layout(24);
+    let mut screen = layout(80, 24);
     let e = env();
     fs::write(e.root.join("a.txt"), "old\n").unwrap();
     let (mut a, _rx) = bare_app(&e, true);

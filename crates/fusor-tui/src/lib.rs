@@ -48,7 +48,7 @@ use crate::app::App;
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
-use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines, status_height};
+use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
 pub use crate::resume::Resumed;
 use crate::status::Status;
 
@@ -536,10 +536,7 @@ impl<B: Backend> Chat<B> {
             .approvals
             .current()
             .is_some_and(|r| diff::has_diff(&r.tool));
-        let rows = area
-            .height
-            .saturating_sub(status_height(&self.app, width) + self.app.panel.height());
-        if diff || !prompt_fits(&self.app, width, rows) {
+        if diff || !prompt_fits(&self.app, area) {
             self.app.announce_prompt();
         }
         let start = if self.replay_due() {

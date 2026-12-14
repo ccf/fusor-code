@@ -284,6 +284,55 @@ fn narrow_status_includes_the_sandbox() {
 }
 
 #[test]
+fn a_narrow_terminal_keeps_the_approval_command_in_view() {
+    let mut rig = Rig::start(30, false, ask());
+    rig.send("make it\r");
+    rig.see("waiting for your answer");
+    let screen = rig.screen();
+    // The command could also be in the card above the live prompt.
+    let (_, prompt) = screen
+        .split_once("Allow Bash?")
+        .unwrap_or_else(|| panic!("{screen}"));
+    for part in ["touch made.txt", "[y] yes", "waiting for your answer", "…"] {
+        assert!(prompt.contains(part), "{part} missing in {screen}");
+    }
+    rig.send("n\r");
+    rig.see("finished the tool");
+    rig.quit();
+}
+
+#[test]
+fn a_narrow_terminal_keeps_the_file_list_in_view() {
+    let mut rig = Rig::start(30, false, vec![]);
+    for name in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        fs::write(rig.project.join(name), "").unwrap();
+    }
+    rig.send("@");
+    rig.see("› a.rs");
+    let screen = rig.screen();
+    for part in ["b.rs", "c.rs", "d.rs", "› @", "↑↓ select", "…"] {
+        assert!(screen.contains(part), "{part} missing in {screen}");
+    }
+    rig.send("\t");
+    rig.see("› @a.rs");
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
+fn a_narrow_terminal_keeps_the_slash_popup_in_view() {
+    let mut rig = Rig::start(30, false, vec![]);
+    rig.send("/");
+    rig.see("› /");
+    let screen = rig.screen();
+    for part in ["/model", "/permissions", "/quit", "…"] {
+        assert!(screen.contains(part), "{part} missing in {screen}");
+    }
+    rig.send("\x7f");
+    rig.quit();
+}
+
+#[test]
 fn bare_slash_lists_all_commands_in_a_short_live_region() {
     let mut rig = Rig::start(80, false, vec![]);
     rig.send("/");
@@ -313,13 +362,20 @@ fn bare_slash_lists_all_commands_in_a_short_live_region() {
 #[test]
 fn the_rig_runs_the_binary_from_its_own_build() {
     let binary = fusor().canonicalize().unwrap();
-    let test = std::env::current_exe().unwrap().canonicalize().unwrap();
     assert!(
-        test.starts_with(binary.parent().unwrap()),
-        "test {} would run {}",
-        test.display(),
+        binary.ends_with("debug/fusor"),
+        "the scripted provider needs the dev build, got {}",
         binary.display()
     );
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(dir);
+        assert!(
+            binary.starts_with(target.canonicalize().unwrap()),
+            "{binary:?}"
+        );
+    }
 }
 
 // The binary is in a different package, so Cargo doesn't provide CARGO_BIN_EXE_fusor.
@@ -335,11 +391,15 @@ fn fusor() -> &'static Path {
                 cargo.env_remove(key);
             }
         }
-        let status = cargo
+        // Only the dev build has the scripted provider, even when testing in release.
+        let output = cargo
             .current_dir(&root)
             .args([
                 "build",
                 "--offline",
+                "--profile",
+                "dev",
+                "--message-format=json",
                 "-p",
                 "fusor-code",
                 "--features",
@@ -347,22 +407,28 @@ fn fusor() -> &'static Path {
                 "--bin",
                 "fusor",
             ])
-            .status()
-            .unwrap();
-        assert!(status.success(), "could not build the test-rig binary");
-        // The test is <profile>/deps/terminal-<hash>, even with a custom target dir.
-        let test = std::env::current_exe().expect("locate the terminal test executable");
-        let bin = test
-            .ancestors()
-            .nth(2)
-            .expect("expected the terminal test in a deps directory")
-            .join("fusor");
+            .output()
+            .expect("run cargo build for the test-rig binary");
         assert!(
-            bin.is_file(),
-            "cargo build succeeded but the test-rig binary is missing at {}",
-            bin.display()
+            output.status.success(),
+            "could not build the test-rig binary: {}",
+            String::from_utf8_lossy(&output.stderr)
         );
-        bin
+        output
+            .stdout
+            .split(|&b| b == b'\n')
+            .find_map(|line| {
+                let msg: Value = serde_json::from_slice(line).ok()?;
+                let target = &msg["target"];
+                if msg["reason"] == "compiler-artifact"
+                    && target["name"] == "fusor"
+                    && target["kind"] == json!(["bin"])
+                {
+                    return msg["executable"].as_str().map(PathBuf::from);
+                }
+                None
+            })
+            .expect("cargo build succeeded but reported no executable for the fusor bin")
     })
 }
 
