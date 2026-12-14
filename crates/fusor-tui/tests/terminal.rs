@@ -396,7 +396,7 @@ fn fusor() -> &'static Path {
             .current_dir(&root)
             .args([
                 "build",
-                "--offline",
+                "--locked",
                 "--profile",
                 "dev",
                 "--message-format=json",
