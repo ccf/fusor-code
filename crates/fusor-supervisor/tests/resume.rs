@@ -249,6 +249,15 @@ mod resume {
         let h = H::new(Opts::default()).await;
         h.add_step("one").await;
         h.add_step("two").await;
+        // A routing override is advisory: the fold passes over it.
+        append(
+            &h,
+            J::RouterOverride {
+                step: StepId(1),
+                advice: "the brief names src/auth/login.rs".into(),
+                reason: "a mechanical rename".into(),
+            },
+        );
         claim(&h, 1);
         claim(&h, 2);
         moved(&h, 1, S::Queued, S::Running, "SlotFree");
