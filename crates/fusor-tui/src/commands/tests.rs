@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{FakeProvider, LiveEvent, SpendMeter};
 use fusor_policy::PermissionMode;
+use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{ContentBlock, ErrorClass, LogEvent, StopReason};
 use fusor_store::SessionId;
 use ratatui::backend::TestBackend;
@@ -224,6 +225,102 @@ async fn permissions_command_switches_the_leads_mode() {
 }
 
 #[tokio::test]
+async fn a_saved_mode_switch_keeps_an_unrelated_notice() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.send("/frobnicate");
+    let notice = c.app.notice.clone().unwrap();
+    key(&mut c.app, KeyCode::BackTab);
+    assert_eq!(c.app.status.mode, PermissionMode::AcceptEdits);
+    assert_eq!(c.app.notice.as_ref(), Some(&notice));
+    c.send("/permissions plan");
+    assert_eq!(c.app.status.mode, PermissionMode::Plan);
+    assert_eq!(c.app.notice.as_ref(), Some(&notice));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_saved_mode_switch_clears_its_own_journal_warnings() {
+    for mode in ["acceptEdits", "plan"] {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        let journal = e.store.log_path(&c.id).with_file_name("journal.jsonl");
+        std::fs::create_dir(&journal).unwrap();
+        c.send(&format!("/permissions {mode}"));
+        assert!(c.app.notice.as_deref().unwrap().contains("journal"));
+        std::fs::remove_dir(journal).unwrap();
+        key(&mut c.app, KeyCode::BackTab);
+        assert_eq!(c.app.notice, None);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_solo_stricter_switch_applies_when_the_journal_cannot_be_written() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.deps.policy.mode = PermissionMode::AcceptEdits;
+    let (overlay, policy) = (l.deps.overlay.clone(), l.deps.policy.clone());
+    let mut c = chat(l);
+    std::fs::create_dir(e.store.log_path(&c.id).with_file_name("journal.jsonl")).unwrap();
+    c.send("/permissions plan");
+    assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Plan);
+    assert_eq!(c.app.status.mode, PermissionMode::Plan);
+    let notice = c.app.notice.as_deref().unwrap();
+    assert!(
+        notice.contains("journal") && notice.contains("resume"),
+        "{notice}"
+    );
+
+    // Compare against the live mode after the switch, even though it was not saved.
+    c.send("/permissions default");
+    assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Plan);
+    assert_eq!(c.app.status.mode, PermissionMode::Plan);
+    assert!(c.app.notice.as_deref().unwrap().contains("Mode unchanged"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_equally_strict_switch_warns_after_the_supervisor_stops() {
+    use crate::panel::tests::{delegating, fixture};
+
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (mut l, sup) = delegating(&fx, fake.clone(), fake, None).await;
+    sup.set_mode(PermissionMode::Auto);
+    l.deps.policy.mode = sup.mode();
+    let mut c = chat(l);
+    sup.stop_for_tests("journal failed");
+    // Shift+Tab from auto selects default. Both ask the person.
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(sup.mode(), PermissionMode::Default);
+    assert_eq!(c.app.status.mode, PermissionMode::Default);
+    let notice = c.app.notice.as_deref().unwrap();
+    assert!(
+        notice.contains("journal") && notice.contains("resume"),
+        "{notice}"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_solo_switch_requires_a_writable_journal() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let (overlay, policy) = (l.deps.overlay.clone(), l.deps.policy.clone());
+    let mut c = chat(l);
+    std::fs::create_dir(e.store.log_path(&c.id).with_file_name("journal.jsonl")).unwrap();
+    c.send("/permissions acceptEdits");
+    assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Default);
+    assert_eq!(c.app.status.mode, PermissionMode::Default);
+    assert!(c.app.notice.as_deref().unwrap().contains("journal"));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn shift_tab_cycles_default_accept_edits_plan() {
     let e = env();
     let write = ContentBlock::ToolUse {
@@ -260,6 +357,17 @@ async fn shift_tab_cycles_default_accept_edits_plan() {
         ]
     );
     shift_tab(&mut c);
+    let journal = e.store.read_journal(&c.id).unwrap();
+    let switches: Vec<_> = journal
+        .iter()
+        .filter_map(|r| match &r.entry {
+            JournalEntry::ModeChanged { mode } => Some(mode.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switches, ["acceptEdits", "plan", "default", "acceptEdits"]);
+    // A journal with only mode changes has no supervisor or landings.
+    assert_eq!(crate::landings::journal_lines(&e.store, &c.id), None);
     assert!(
         c.live_region().contains("mode: acceptEdits"),
         "{}",

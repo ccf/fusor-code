@@ -247,7 +247,7 @@ impl Supervisor {
             })
             .await
             .flatten()
-            .filter(|r| self.stored.remember_labelled(r, "transcript").is_ok());
+            .and_then(|r| self.label_blob(r, "transcript"));
             match stored {
                 Some(r) => out.push(format!("transcript of sidekick session {}: {r}", i + 1)),
                 None => out.push(format!(

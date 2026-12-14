@@ -20,7 +20,7 @@ use fusor_policy::{PermissionMode, Policy, parse_rule};
 use fusor_protocol::journal::{AnswerSource, JournalEntry};
 use fusor_protocol::task::{TaskId, TaskState};
 use fusor_provider::retry::FakeClock;
-use fusor_supervisor::{Limits, ReloadPolicy};
+use fusor_supervisor::{Limits, ModeSwitch, ReloadPolicy};
 use serde_json::{Value, json};
 
 // ---- helpers ----
@@ -1830,6 +1830,36 @@ fn a_mode_switch_during_a_reload_survives_it() {
             assert_eq!(h.sup.mode(), PermissionMode::Plan);
             assert_eq!(h.overlay.apply(&h.policy, None).mode, PermissionMode::Plan);
         });
+}
+
+#[tokio::test]
+async fn a_stricter_switch_applies_when_the_journal_cannot_be_written() {
+    let h = H::new(Opts::default()).await;
+    assert_eq!(
+        h.sup.set_mode(PermissionMode::AcceptEdits),
+        ModeSwitch::Saved
+    );
+    assert_eq!(h.sup.mode(), PermissionMode::AcceptEdits);
+    h.sup
+        .stop_for_tests("writing the journal failed: disk full");
+    assert_eq!(h.sup.set_mode(PermissionMode::Plan), ModeSwitch::Unsaved);
+    assert_eq!(h.sup.mode(), PermissionMode::Plan);
+    assert_eq!(h.overlay.apply(&h.policy, None).mode, PermissionMode::Plan);
+}
+
+#[tokio::test]
+async fn a_stopped_supervisor_cannot_apply_an_unrecorded_mode() {
+    let h = H::new(Opts::default()).await;
+    h.sup.stop_for_tests("journal failed");
+    assert_eq!(
+        h.sup.set_mode(PermissionMode::AcceptEdits),
+        ModeSwitch::Refused
+    );
+    assert_eq!(h.sup.mode(), PermissionMode::Default);
+    assert_eq!(
+        h.overlay.apply(&h.policy, None).mode,
+        PermissionMode::Default
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -553,6 +553,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::MergeIntent { .. } => "merge_intent",
             JournalEntry::Merged { .. } => "merged",
             JournalEntry::GateRun { .. } => "gate_run",
+            JournalEntry::BlobLabelled { .. } => "blob_labelled",
             JournalEntry::FinalGates { .. } => "final_gates",
             JournalEntry::SyncSkipped { .. } => "sync_skipped",
             JournalEntry::LandingQueued { .. } => "landing_queued",
@@ -577,7 +578,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::ModeChanged { .. } => "mode_changed",
         }
     }
-    const ALL: [&str; 37] = [
+    const ALL: [&str; 38] = [
         "session_init",
         "human_message",
         "plan",
@@ -593,6 +594,7 @@ fn journal_fixture_round_trips_every_variant() {
         "merge_intent",
         "merged",
         "gate_run",
+        "blob_labelled",
         "final_gates",
         "sync_skipped",
         "landing_queued",
@@ -630,6 +632,19 @@ fn journal_fixture_round_trips_every_variant() {
     }
     let missing: Vec<&str> = ALL.into_iter().filter(|n| !seen.contains(n)).collect();
     assert!(missing.is_empty(), "fixture lacks {missing:?}");
+}
+
+#[test]
+fn a_plain_blob_requires_an_explicit_null_source() {
+    use fusor_protocol::journal::JournalEntry;
+    let mut line = json!({
+        "type": "blob_labelled",
+        "blob": {"sha256": "a".repeat(64), "len": 123}
+    });
+    assert!(serde_json::from_value::<JournalEntry>(line.clone()).is_err());
+    line["source"] = Value::Null;
+    let entry: JournalEntry = serde_json::from_value(line.clone()).unwrap();
+    assert_eq!(serde_json::to_value(entry).unwrap(), line);
 }
 
 #[test]

@@ -34,13 +34,21 @@ use fusor_git::{HarnessRepo, TasksRoot, UserRepo, task_fs};
 use fusor_protocol::journal::{JournalEntry, LandingId};
 use fusor_protocol::task::{TaskId, TaskKind, TaskState};
 use fusor_secrets::Scanner;
-use fusor_store::{LiveLock, SessionId, SessionStore};
+use fusor_store::{JournalRecord, LiveLock, SessionId, SessionStore};
 use fusor_tools::cgroup::TaskCgroup;
 use fusor_tools::reap::{self, TaskMark};
 
 use crate::landing::{Landings, SettledIntent};
 use crate::machine::{self, Counters, Cx, Event};
 use crate::queue::{MergeQueue, QueueDeps};
+
+/// A lead can journal modes before it ever delegates. Any other record
+/// requires the supervisor's history, even if its SessionInit is missing.
+pub fn has_supervisor_records(journal: &[JournalRecord]) -> bool {
+    journal
+        .iter()
+        .any(|r| !matches!(r.entry, JournalEntry::ModeChanged { .. }))
+}
 
 /// A process reconcile found, killed or left.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +115,8 @@ impl SessionReconciled {
 /// What [`run`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
+    /// The effective permission mode and its reason, filled only for the lead being resumed.
+    pub resumed_mode: Option<(fusor_policy::PermissionMode, &'static str)>,
     pub sessions: Vec<SessionReconciled>,
     /// Sessions of this repo whose lock another process holds: live, so left alone.
     pub live: Vec<String>,
@@ -161,7 +171,7 @@ pub async fn run(
             continue;
         }
         let name = id.to_string();
-        // Only sessions that delegated in this repo: their journal starts with it.
+        // Only sessions whose SessionInit names this repo.
         let entries: Vec<JournalEntry> = match store.read_journal(&id) {
             Ok(r) => r.into_iter().map(|r| r.entry).collect(),
             Err(e) => {

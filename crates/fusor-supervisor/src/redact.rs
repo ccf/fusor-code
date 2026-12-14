@@ -257,6 +257,14 @@ mod tests {
         }
         for unchanged in [
             JournalEntry::HumanMessage { text: with() },
+            JournalEntry::BlobLabelled {
+                blob: fusor_protocol::BlobRef {
+                    sha256: t.clone(),
+                    len: 42,
+                },
+                source: Some(with()),
+            },
+            JournalEntry::ModeChanged { mode: with() },
             JournalEntry::StepRaised {
                 step: StepId(1),
                 usd: rust_decimal::Decimal::new(125, 2),

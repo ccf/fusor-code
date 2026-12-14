@@ -620,6 +620,42 @@ async fn a_delegating_chat_does_not_repeat_its_own_held_landings() {
     assert!(rows.is_empty(), "{rows:?}");
 }
 
+/// A lead that runs alone journals its mode switches. That is not delegated work.
+#[tokio::test]
+async fn a_journal_of_mode_switches_alone_leaves_nothing_outstanding() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let meta = l.cfg.meta(
+        &e.root,
+        &e.root,
+        false,
+        chrono::Utc::now(),
+        fusor_protocol::AgentRole::Lead,
+        None,
+    );
+    let session = CreatedSession::lead(&e.store, meta).unwrap();
+    let (id, lock) = (*session.id(), session.lock().clone());
+    l.deps.session = Some(session);
+    let entry = JournalEntry::ModeChanged {
+        mode: "plan".into(),
+    };
+    e.store.journal_append(&lock, &entry).unwrap();
+    assert!(
+        crate::landings::outstanding(&e.store, &id)
+            .unwrap()
+            .is_none()
+    );
+    let mut c = chat(l);
+    c.send("/clear");
+    let ended = run_to_end(c).await;
+    assert!(ended.cleared);
+    assert!(ended.report.is_none(), "{:?}", ended.report);
+    assert_eq!(ended.code, 0);
+    let mut pending = PendingWork::default();
+    pending.remember(ended.id, e.store.clone(), ended.report.as_ref());
+    assert!(!pending.needs_you());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_cancels_live_tasks() {
     let fx = fixture();

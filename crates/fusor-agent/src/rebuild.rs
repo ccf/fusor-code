@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
     BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, RequestMeta, Role,
 };
@@ -128,18 +129,21 @@ pub(crate) struct Replay {
 
 impl Replay {
     /// Rebuilds a session's state, including the allowlist shared with its tools.
-    /// Only structured result pointers grant access, even across compactions.
+    /// Only structured pointers in this session's log and journal grant access,
+    /// even across compactions.
     pub(crate) fn resume(
-        log: &[LogRecord],
+        store: &SessionStore,
+        id: &SessionId,
         prices: &PriceTable,
         stored: &StoredBlobs,
     ) -> Result<Self, StoreError> {
+        let log = store.read_log(id)?;
         let mut replay = Self {
-            spend: billed_costs(log, prices).flatten().sum(),
+            spend: billed_costs(&log, prices).flatten().sum(),
             ..Self::default()
         };
         for record in log {
-            replay.step(record)?;
+            replay.step(&record)?;
             if let LogEvent::ToolResult {
                 pointer: Some(blob),
                 pointer_source,
@@ -156,6 +160,36 @@ impl Replay {
                         .map_err(|e| StoreError::Corrupt(format!("seq {}: {e}", record.seq)))?,
                     None => stored.remember(blob),
                 }
+            }
+        }
+        // The lead can resume alone when delegation is off or its journal
+        // unreadable. In the latter case no supervisor pointer grants access.
+        for record in store.read_journal(id).unwrap_or_default() {
+            let remember = |blob: &BlobRef, source: &str| {
+                stored
+                    .remember_labelled(blob, source)
+                    .map_err(|e| StoreError::Corrupt(format!("journal seq {}: {e}", record.seq)))
+            };
+            match &record.entry {
+                JournalEntry::BlobLabelled { blob, source } => match source {
+                    Some(source) => remember(blob, source)?,
+                    None => stored.remember(blob),
+                },
+                // Older supervisors recorded these pointers with the result.
+                JournalEntry::TaskResult { result, .. } => {
+                    if let Some(patch) = &result.review.patch {
+                        remember(patch, "diff")?;
+                    }
+                    for blob in result.review.logs.values() {
+                        remember(blob, "gate_log")?;
+                    }
+                }
+                JournalEntry::FinalGates { logs, .. } => {
+                    for blob in logs {
+                        remember(blob, "gate_log")?;
+                    }
+                }
+                _ => {}
             }
         }
         Ok(replay)

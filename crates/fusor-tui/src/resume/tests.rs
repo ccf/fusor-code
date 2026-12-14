@@ -664,6 +664,6 @@ async fn resume_status_goes_on_from_the_log() {
     assert_eq!(c.app.status.context, Some(100));
     // `/cost` and `/stats` read the session's log by its id, which a resume keeps: they
     // cover the whole session.
-    assert_eq!(c.app.ctl.as_ref().map(|ctl| ctl.id), Some(id));
+    assert_eq!(c.app.ctl.as_ref().map(|ctl| *ctl.lock.id()), Some(id));
     c.quit().await;
 }

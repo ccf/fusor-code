@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
@@ -442,6 +442,170 @@ fn unparsable_input_does_not_freeze_the_picker() {
 }
 
 #[test]
+fn a_switch_without_delegation_is_restored_on_resume() {
+    let mut rig = Rig::start(120, false, vec![reply("done")]);
+    rig.send("one\r");
+    rig.see("done");
+    rig.see("ready (");
+    // The rig runs with --no-delegate. Resume twice to check that a later
+    // switch supersedes the more permissive one in the same session.
+    for mode in ["acceptEdits", "plan"] {
+        rig.send(&format!("/permissions {mode}\r"));
+        rig.see(&format!("mode: {mode}"));
+        rig.send("/resume\r");
+        rig.see("Resume a session");
+        rig.send("\r");
+        rig.see("ready (");
+        rig.assert_restored(mode);
+    }
+    rig.quit();
+}
+
+fn switch_from_launch_flag() -> Rig {
+    let home = Rig::home(false, vec![reply("done")]);
+    let mut rig = Rig::spawn_in(
+        open(120),
+        false,
+        home,
+        &["--permission-mode", "acceptEdits"],
+    );
+    rig.assert_mode("acceptEdits");
+    rig.send("first prompt\r");
+    rig.see("done");
+    rig.see("ready (");
+    rig.send("/permissions plan\r");
+    rig.see("mode: plan");
+    rig
+}
+
+#[test]
+fn an_in_chat_resume_keeps_a_stricter_switch_over_the_launch_flag() {
+    let mut rig = switch_from_launch_flag();
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    rig.send("\r");
+    rig.see("ready (");
+    rig.assert_restored("plan");
+    rig.quit();
+
+    // A stale launch flag must not have become the newest journal entry.
+    let mut fresh = Rig::spawn_in(open(120), false, rig.home.clone(), &["--continue"]);
+    fresh.assert_restored("plan");
+    fresh.quit();
+}
+
+fn resume_another_session(saved: &str, current: &str) -> (Rig, fusor_store::SessionId) {
+    let home = Rig::home(false, vec![reply("done")]);
+    let mut first = Rig::spawn_in(
+        open(120),
+        false,
+        home.clone(),
+        &["--permission-mode", saved],
+    );
+    first.assert_mode(saved);
+    first.send("earlier prompt\r");
+    first.see("done");
+    first.see("ready (");
+    first.quit();
+    let store = fusor_store::SessionStore::open(&home.path().join(".fusor")).unwrap();
+    let id = store.latest_lead().unwrap().unwrap();
+
+    let mut rig = Rig::spawn_in(open(120), false, home, &["--permission-mode", current]);
+    rig.assert_mode(current);
+    rig.send("current prompt\r");
+    rig.see("done");
+    rig.see("ready (");
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    // Down to the older session, then Enter.
+    rig.send("\x1b[B\r");
+    rig.see(&format!("resumed session {}", id.tag()));
+    rig.see("ready (");
+    (rig, id)
+}
+
+#[test]
+fn an_in_chat_resume_of_a_looser_session_keeps_the_current_mode() {
+    let (mut rig, id) = resume_another_session("acceptEdits", "plan");
+    rig.assert_mode("plan");
+    let screen = rig.screen();
+    assert!(
+        screen.contains("permission mode plan") && screen.contains("stricter"),
+        "{screen}"
+    );
+    rig.quit();
+
+    // The stricter mode must have been recorded in the session we picked.
+    let mut fresh = Rig::spawn_in(
+        open(120),
+        false,
+        rig.home.clone(),
+        &["--resume", &id.to_string()],
+    );
+    fresh.assert_restored("plan");
+    fresh.quit();
+}
+
+#[test]
+fn an_in_chat_resume_of_a_stricter_session_takes_its_mode() {
+    let (mut rig, _) = resume_another_session("plan", "acceptEdits");
+    rig.assert_restored("plan");
+    rig.quit();
+}
+
+#[test]
+fn a_clear_does_not_start_looser_than_a_stricter_setting() {
+    let home = Rig::home(false, vec![]);
+    let config = home.path().join(".fusor");
+    fs::create_dir(&config).unwrap();
+    fs::write(
+        config.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::spawn_in(
+        open(120),
+        false,
+        home,
+        &["--permission-mode", "acceptEdits"],
+    );
+    rig.assert_mode("acceptEdits");
+    rig.output.clear();
+    rig.send("/clear\r");
+    rig.wait_for("a new session", |r| {
+        r.output.contains("starting a new session")
+    });
+    rig.see("ready (");
+    rig.assert_mode("plan");
+    rig.quit();
+}
+
+#[test]
+fn a_clear_keeps_the_current_mode_not_the_launch_flag() {
+    let mut rig = switch_from_launch_flag();
+    rig.output.clear();
+    rig.send("/clear\r");
+    rig.wait_for("a new session", |r| {
+        r.output.contains("starting a new session")
+    });
+    rig.see("ready (");
+    rig.assert_mode("plan");
+    rig.send("second prompt\r");
+    rig.wait_for("the new session's reply", |r| r.output.contains("done"));
+    rig.see("ready (");
+    rig.quit();
+
+    let mut fresh = Rig::spawn_in(open(120), false, rig.home.clone(), &["--continue"]);
+    assert!(
+        fresh.screen().contains("second prompt"),
+        "{}",
+        fresh.screen()
+    );
+    fresh.assert_restored("plan");
+    fresh.quit();
+}
+
+#[test]
 fn ctrl_j_newline_in_tmux() {
     let Some(mut rig) = Rig::tmux(false, vec![reply("received the message")]) else {
         return;
@@ -710,7 +874,7 @@ impl vt100::Callbacks for Terminal {
 
 struct Rig {
     process: Process,
-    home: TempDir,
+    home: Arc<TempDir>,
     project: PathBuf,
     master: Box<dyn MasterPty + Send>,
     parser: vt100::Parser<Terminal>,
@@ -744,23 +908,21 @@ impl Rig {
     }
 
     fn spawn(pair: PtyPair, hold: bool, script: Vec<Value>, tmux: bool) -> Self {
-        Self::launch(pair, hold, script, tmux, None)
+        Self::launch(pair, tmux, Self::home(hold, script), &[], None)
     }
 
     fn shell(command: &str, script: Vec<Value>) -> Self {
-        Self::launch(open(100), false, script, false, Some(command))
+        Self::launch(
+            open(100),
+            false,
+            Self::home(false, script),
+            &[],
+            Some(command),
+        )
     }
 
-    fn launch(
-        pair: PtyPair,
-        hold: bool,
-        script: Vec<Value>,
-        tmux: bool,
-        shell: Option<&str>,
-    ) -> Self {
-        let bin = fusor();
+    fn home(hold: bool, script: Vec<Value>) -> Arc<TempDir> {
         let home = tempfile::tempdir().unwrap();
-        let project = home.path().join("project");
         // Keep --trust scoped below the rig's HOME even when TMPDIR is in a repo.
         assert!(
             Command::new("git")
@@ -768,13 +930,29 @@ impl Rig {
                 .env("PATH", std::env::var_os("PATH").unwrap())
                 .env("HOME", home.path())
                 .args(["init", "--quiet"])
-                .arg(&project)
+                .arg(home.path().join("project"))
                 .status()
                 .unwrap()
                 .success()
         );
         let path = home.path().join("script.json");
         fs::write(&path, serde_json::to_vec(&(hold, script)).unwrap()).unwrap();
+        Arc::new(home)
+    }
+
+    fn spawn_in(pair: PtyPair, tmux: bool, home: Arc<TempDir>, args: &[&str]) -> Self {
+        Self::launch(pair, tmux, home, args, None)
+    }
+
+    fn launch(
+        pair: PtyPair,
+        tmux: bool,
+        home: Arc<TempDir>,
+        args: &[&str],
+        shell: Option<&str>,
+    ) -> Self {
+        let bin = fusor();
+        let project = home.path().join("project");
         // Keep the socket in tmux's own short directory, even with a long TMPDIR.
         let socket = tmux.then(|| {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -802,6 +980,7 @@ impl Rig {
             "--model",
             "anthropic:claude-opus-5-5",
         ]);
+        cmd.args(args);
         cmd.cwd(&project);
         cmd.env_clear();
         cmd.env("PATH", std::env::var_os("PATH").unwrap());
@@ -809,7 +988,7 @@ impl Rig {
         cmd.env("HOME", home.path());
         cmd.env("FUSOR_HOME", home.path().join(".fusor"));
         cmd.env("CLAUDE_CONFIG_DIR", home.path().join(".claude"));
-        cmd.env("FUSOR_FAKE_PROVIDER", path);
+        cmd.env("FUSOR_FAKE_PROVIDER", home.path().join("script.json"));
         let size = pair.master.get_size().unwrap();
         let terminal = Terminal {
             input: pair.master.take_writer().unwrap(),
@@ -849,6 +1028,29 @@ impl Rig {
 
     fn screen(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    fn assert_mode(&self, mode: &str) {
+        let screen = self.screen();
+        let status = screen
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("ready ("))
+            .unwrap();
+        assert!(status.contains(&format!("mode: {mode}")), "{screen}");
+    }
+
+    fn assert_restored(&self, mode: &str) {
+        self.assert_mode(mode);
+        let screen = self.screen();
+        assert!(
+            !screen.contains("cannot read this session's landings"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("permission mode {mode} · restored")),
+            "{screen}"
+        );
     }
 
     fn send(&mut self, keys: &str) {

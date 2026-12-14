@@ -469,7 +469,8 @@ impl Session {
         };
         Self::check_resume_provider(created.meta(), cfg.model.provider)?;
         let replay = Replay::resume(
-            &deps.store.read_log(created.id())?,
+            &deps.store,
+            created.id(),
             &deps.prices,
             deps.stored.get_or_insert_with(Default::default),
         )?;

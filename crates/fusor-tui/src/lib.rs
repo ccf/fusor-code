@@ -549,7 +549,7 @@ impl<B: Backend> Chat<B> {
             policy,
             overlay,
             store,
-            id,
+            lock: session.lock().clone(),
             sidekick,
             profile,
             text,

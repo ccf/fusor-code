@@ -36,7 +36,7 @@ enum Target {
 
 /// Runs the chat. Without a terminal on stdin and stdout there is nobody to chat with, so it
 /// prints the usage instead (Ruling T14).
-pub fn run(args: RunArgs) -> u8 {
+pub fn run(mut args: RunArgs) -> u8 {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         eprintln!(
             "fusor: the interactive session needs a terminal. To run one prompt without one, \
@@ -82,7 +82,13 @@ pub fn run(args: RunArgs) -> u8 {
             Ok(None) => break exit::OK,
             Err(code) => break code,
         };
-        let (code, next) = rt.block_on(chat(&args, resume, &mut notices, &mut input, &mut pending));
+        let (code, next) = rt.block_on(chat(
+            &mut args,
+            resume,
+            &mut notices,
+            &mut input,
+            &mut pending,
+        ));
         match next {
             Some(next) => target = next,
             None => break code,
@@ -179,7 +185,7 @@ fn picker_provider(
 /// One chat, new or resuming `resume`, to its end: its exit code, and the session to run
 /// next when the person asked for `/clear` or `/resume`.
 async fn chat(
-    args: &RunArgs,
+    args: &mut RunArgs,
     resume: Option<SessionId>,
     notices: &mut Option<watch::Receiver<Option<String>>>,
     input: &mut Input,
@@ -208,6 +214,7 @@ async fn chat(
     // A resumed supervisor drives the same task panel and /land prompts as a new one.
     // Keep it through the exit summary so it can report what remains held.
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
+    let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
@@ -231,6 +238,13 @@ async fn chat(
         }),
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
+    let next = next(end.clear, end.resume);
+    if next.is_some() {
+        // The launch flag is spent. Carry the live mode as a floor, so the
+        // next session can still take a stricter setting or journalled mode.
+        args.permission_mode = None;
+        args.mode_floor = Some(overlay.apply(&policy, None).mode);
+    }
     // A restored sidekick can already be running if the terminal or the lead's
     // log could not be opened. The chat never got to its usual end_run in that case.
     if resume.is_some()
@@ -240,7 +254,6 @@ async fn chat(
     {
         end.report = Some(sup.end_run(RunEnd::Quit).await);
     }
-    let next = next(end.clear, end.resume);
     // What the end of the run left, once the terminal is back, as `-p` reports it.
     if let (Some(r), Some(sup)) = (&end.report, &sup)
         && let Ok(id) = sup.session_id().parse::<SessionId>()

@@ -995,7 +995,11 @@ pub mod sup {
 
         /// As [`H::lead_session`], with `env` as its Bash parent environment.
         pub fn lead_session_with_env(&self, env: Option<BTreeMap<String, String>>) -> Session {
-            let deps = SessionDeps {
+            Session::new(self.lead_deps(env), lead_cfg()).unwrap()
+        }
+
+        pub fn lead_deps(&self, env: Option<BTreeMap<String, String>>) -> SessionDeps {
+            SessionDeps {
                 provider: self.router.clone(),
                 tools: self
                     .sup
@@ -1028,8 +1032,7 @@ pub mod sup {
                 live: None,
                 compactor: None,
                 interrupt: None,
-            };
-            Session::new(deps, lead_cfg()).unwrap()
+            }
         }
 
         /// Runs the lead session on `prompt` within 120 s.

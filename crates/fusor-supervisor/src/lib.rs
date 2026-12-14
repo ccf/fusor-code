@@ -40,6 +40,7 @@ mod task;
 mod tools;
 
 pub use admit::{QUOTES_A_NONCE, Refusal};
+pub use approvals::{ModeSwitch, mode_is_stricter};
 pub use end_run::{RunEnd, RunReport};
 pub use limits::Limits;
 pub use supervisor::{

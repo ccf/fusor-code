@@ -8,9 +8,10 @@ use std::sync::Arc;
 use fusor_agent::ModelSwitch;
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::ModelRef;
+use fusor_protocol::journal::JournalEntry;
 use fusor_provider::models::parse_model_ref;
-use fusor_store::{SessionId, SessionStore};
-use fusor_supervisor::Supervisor;
+use fusor_store::{LiveLock, SessionStore};
+use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::TuiText;
 use crate::app::App;
@@ -30,7 +31,7 @@ pub struct Controls {
     pub policy: Policy,
     pub overlay: Arc<PolicyOverlay>,
     pub store: Arc<SessionStore>,
-    pub id: SessionId,
+    pub lock: Arc<LiveLock>,
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
     pub profile: String,
@@ -105,7 +106,10 @@ pub fn run(app: &mut App, line: &str) {
         Some((n, a)) => (n, a.trim()),
         None => (line, ""),
     };
-    app.notice = None;
+    // A mode switch, like Shift+Tab, dismisses only its own journal warning.
+    if name != "/permissions" || arg.is_empty() {
+        app.notice = None;
+    }
     match name {
         "/quit" | "/exit" => crate::quit::request(app, crate::quit::After::Quit),
         "/help" => help(app),
@@ -237,18 +241,38 @@ pub fn cycle_mode(app: &mut App) {
     set_mode(app, next);
 }
 
-/// Switches the lead's mode from its next tool call, and later tasks' through the
-/// supervisor, which journals it.
+impl Controls {
+    /// Try to record the switch before applying it, even when the lead runs alone.
+    fn switch_mode(&mut self, mode: PermissionMode) -> ModeSwitch {
+        if let Some(sup) = &self.sup {
+            return sup.set_mode(mode);
+        }
+        let entry = JournalEntry::ModeChanged {
+            mode: mode.name().to_owned(),
+        };
+        let saved = self.store.journal_append(&self.lock, &entry).is_ok();
+        ModeSwitch::apply(&mut self.policy, &self.overlay, mode, saved)
+    }
+}
+
 fn set_mode(app: &mut App, mode: PermissionMode) {
-    let Some(ctl) = &app.ctl else {
+    const UNSAVED: &str = "Mode applied but not saved to the journal. The next resume may \
+                           restore a different mode.";
+    const REFUSED: &str = "Could not save the permission mode to the journal. Mode unchanged.";
+
+    let Some(ctl) = &mut app.ctl else {
         return no_session(app);
     };
-    match &ctl.sup {
-        Some(sup) => sup.set_mode(mode),
-        None => {
-            let mut p = ctl.policy.clone();
-            p.mode = mode;
-            ctl.overlay.set_base(Some(p));
+    match ctl.switch_mode(mode) {
+        ModeSwitch::Saved => {
+            if matches!(app.notice.as_deref(), Some(UNSAVED | REFUSED)) {
+                app.notice = None;
+            }
+        }
+        ModeSwitch::Unsaved => app.notice = Some(UNSAVED.into()),
+        ModeSwitch::Refused => {
+            app.notice = Some(REFUSED.into());
+            return;
         }
     }
     app.status.mode = mode;
@@ -262,7 +286,7 @@ fn cost(app: &mut App) {
     let lines = vec![
         format!("spend so far: {}", app.status.spend()),
         format!("profile: {}", ctl.profile),
-        (ctl.text.cost)(&ctl.store, &ctl.id, ctl.switch.prices()),
+        (ctl.text.cost)(&ctl.store, ctl.lock.id(), ctl.switch.prices()),
         "an answer you interrupt is not counted: the provider reports a request's cost only \
          when its answer finishes"
             .into(),
@@ -274,7 +298,7 @@ fn stats(app: &mut App) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
-    let text = (ctl.text.stats)(&ctl.store, &ctl.id, ctl.switch.prices());
+    let text = (ctl.text.stats)(&ctl.store, ctl.lock.id(), ctl.switch.prices());
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
     notes(app, &lines);
 }
@@ -288,7 +312,7 @@ fn status(app: &mut App) {
         .window
         .map_or_else(String::new, |w| format!(" of {w} tokens"));
     let mut lines = vec![
-        format!("session: {}", ctl.id),
+        format!("session: {}", ctl.lock.id()),
         format!("model: {} · effort {}", ctl.model, s.effort),
         format!("profile: {}", ctl.profile),
         format!("{}{window}", s.context_use()),
@@ -319,7 +343,7 @@ fn land(app: &mut App) {
         // A session resumed without delegation still has the landings of its earlier run.
         app.ctl
             .as_ref()
-            .and_then(|c| crate::landings::journal_lines(&c.store, &c.id))
+            .and_then(|c| crate::landings::journal_lines(&c.store, c.lock.id()))
             .unwrap_or_else(|| vec!["delegation is off: this session has no landings".into()])
     };
     notes(app, &lines);
@@ -351,7 +375,7 @@ pub(crate) fn stays_held(app: &mut App) {
     if !app.delegating
         && let Some(ctl) = &app.ctl
     {
-        for line in crate::landings::stays_held_notes(&ctl.store, &ctl.id) {
+        for line in crate::landings::stays_held_notes(&ctl.store, ctl.lock.id()) {
             app.transcript.aside_note(&line);
         }
     }

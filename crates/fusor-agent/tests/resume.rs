@@ -568,6 +568,34 @@ async fn stored_output_is_readable_after_resume() {
 }
 
 #[tokio::test]
+async fn a_lead_resumed_alone_recovers_gate_logs_from_an_older_journal() {
+    let e = env();
+    let (d, _) = deps(&e, vec![], None);
+    let lead = Session::new(d, cfg()).unwrap();
+    let id = *lead.id();
+    let blob = e.store.put_blob(lead.lock(), b"older gate").unwrap();
+    e.store
+        .journal_append(
+            lead.lock(),
+            &fusor_protocol::journal::JournalEntry::FinalGates {
+                tip: fusor_protocol::task::GitSha::parse(&"a".repeat(40)).unwrap(),
+                passed: true,
+                checks: Default::default(),
+                logs: vec![blob.clone()],
+            },
+        )
+        .unwrap();
+    drop(lead);
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (d, _) = deps(&e, vec![], Some(created));
+    let resumed = Session::resume(d, cfg()).unwrap();
+    assert_eq!(
+        resumed.stored().get(&blob.sha256),
+        Some((blob, Some("gate_log".into())))
+    );
+}
+
+#[tokio::test]
 async fn stored_output_keeps_the_label_of_identical_untrusted_bytes() {
     let e = env();
     let (d, _) = deps(

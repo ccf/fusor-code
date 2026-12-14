@@ -15,7 +15,7 @@ use fusor_config::{OnDemand, TrustState, load_launch_instructions, load_settings
 use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
-use fusor_protocol::journal::LandMode;
+use fusor_protocol::journal::{JournalEntry, LandMode};
 use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId, SessionMeta};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::openai::OpenAiProvider;
@@ -24,9 +24,9 @@ use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
 use fusor_provider::{MissingProvider, Provider, Providers, SystemBlock};
 use fusor_secrets::{KnownSecrets, Scanner};
-use fusor_store::{SessionId, SessionStore};
+use fusor_store::{JournalRecord, SessionId, SessionStore};
 use fusor_supervisor::reconcile::{self, ReconcileReport};
-use fusor_supervisor::{SidekickConfig, Supervisor};
+use fusor_supervisor::{SidekickConfig, Supervisor, mode_is_stricter};
 use fusor_tools::{IgnoreMatcher, ProcessGroups};
 use secrecy::SecretString;
 use tokio::sync::{mpsc, oneshot};
@@ -48,6 +48,83 @@ pub(crate) enum LaunchMode {
     Print,
     /// The interactive session: attended, with no `--land`.
     Interactive,
+}
+
+/// Only an actual setting constrains a saved acceptEdits mode. The built-in
+/// default applies when there is no mode to restore.
+#[derive(Clone, Copy)]
+pub(crate) enum ModeOrigin {
+    Flag,
+    Setting,
+    BuiltIn,
+}
+
+impl ModeOrigin {
+    /// Resolve and persist overrides under the lead lock, before any task restarts.
+    pub(crate) fn on_resume(
+        self,
+        launch: PermissionMode,
+        floor: Option<PermissionMode>,
+        journal: Option<&[JournalRecord]>,
+        store: &SessionStore,
+        lead: &CreatedSession,
+    ) -> Result<(PermissionMode, &'static str), u8> {
+        let (mode, why, record) = match (self, recorded_mode(journal)) {
+            (Self::Flag, _) => (launch, "selected by --permission-mode", true),
+            (Self::Setting, Ok(saved)) if mode_is_stricter(launch, saved) => {
+                (launch, "permissions.defaultMode is stricter", true)
+            }
+            (_, Ok(saved)) => (saved, "restored the last recorded permission mode", false),
+            (_, Err(why)) => (launch, why, false),
+        };
+        // Persist only the final choice, even when both the setting and
+        // the current chat are stricter than the recorded mode.
+        if let Some(current) = floor
+            && mode_is_stricter(current, mode)
+        {
+            record_mode(store, lead, current)?;
+            return Ok((current, "kept the current mode because it is stricter"));
+        }
+        if record {
+            record_mode(store, lead, mode)?;
+        }
+        Ok((mode, why))
+    }
+}
+
+/// Inspect only the last mode. Falling back to an earlier one could silently
+/// grant permissions.
+fn recorded_mode(journal: Option<&[JournalRecord]>) -> Result<PermissionMode, &'static str> {
+    let journal = journal.ok_or("using launch mode because the journal could not be read")?;
+    let last = journal
+        .iter()
+        .rev()
+        .find_map(|r| match &r.entry {
+            JournalEntry::ModeChanged { mode } => Some(mode),
+            _ => None,
+        })
+        .ok_or("using launch mode because no mode was recorded")?;
+    let saved =
+        PermissionMode::parse(last).ok_or("using launch mode because the saved mode is unknown")?;
+    if saved == PermissionMode::BypassPermissions {
+        return Err("using launch mode because bypassPermissions is never restored");
+    }
+    Ok(saved)
+}
+
+fn record_mode(
+    store: &SessionStore,
+    lead: &CreatedSession,
+    mode: PermissionMode,
+) -> Result<(), u8> {
+    let entry = JournalEntry::ModeChanged {
+        mode: mode.name().to_owned(),
+    };
+    store.journal_append(lead.lock(), &entry).map_err(|e| {
+        eprintln!("fusor: cannot record the permission mode in the journal: {e}");
+        exit::FAILED
+    })?;
+    Ok(())
 }
 
 /// The approval requests the interactive session answers, each with its answer's sender.
@@ -295,14 +372,29 @@ async fn prepare_resuming(
         .or_else(|| settings.effort())
         .unwrap_or(level.lead_effort);
     let perms = settings.permissions();
-    let mode = flag_mode.unwrap_or_else(|| {
-        if let Some(m) = &perms.default_mode
-            && PermissionMode::parse(m).is_none()
-        {
-            eprintln!("fusor: ignoring unknown permissions.defaultMode {m:?}");
+    let (mut mode, mode_origin) = match (flag_mode, perms.default_mode.as_deref()) {
+        (Some(mode), _) => (mode, ModeOrigin::Flag),
+        (None, Some(m)) if PermissionMode::parse(m).is_some() => {
+            (PermissionMode::from_setting(Some(m)), ModeOrigin::Setting)
         }
-        PermissionMode::from_setting(perms.default_mode.as_deref())
-    });
+        (None, other) => {
+            if let Some(m) = other {
+                eprintln!("fusor: ignoring unknown permissions.defaultMode {m:?}");
+            }
+            (PermissionMode::from_setting(None), ModeOrigin::BuiltIn)
+        }
+    };
+    // /clear starts with the live mode unless a configured default is stricter.
+    // A resume compares the floor after reading the journal under the lead lock.
+    let mode_floor = args
+        .mode_floor
+        .filter(|&m| m != PermissionMode::BypassPermissions);
+    if resume.is_none()
+        && let Some(current) = mode_floor
+        && (matches!(mode_origin, ModeOrigin::BuiltIn) || mode_is_stricter(current, mode))
+    {
+        mode = current;
+    }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
     let reload = policy_loader(
@@ -316,7 +408,7 @@ async fn prepare_resuming(
             unattended: print,
         },
     );
-    let policy = reload().map_err(|e| {
+    let mut policy = reload().map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
@@ -504,6 +596,8 @@ async fn prepare_resuming(
                 providers: providers.clone(),
                 prices: prices.clone(),
                 policy: policy.clone(),
+                mode_origin,
+                mode_floor,
                 reload,
                 overlay: overlay.clone(),
                 meta: meta.clone(),
@@ -554,16 +648,39 @@ async fn prepare_resuming(
         // Delegation did not run: a session that delegated is still reconciled first, so
         // its tasks are parked rather than left as they were (Ruling T16).
         (None, Some(id)) => {
-            let journal = store.read_journal(&id).map(|j| j.len()).unwrap_or(0);
             if reconciled.is_none()
-                && journal > 0
                 && let Some(user) = &user_repo
+                && store
+                    .read_journal(&id)
+                    .is_ok_and(|j| reconcile::has_supervisor_records(&j))
             {
                 reconciled = Some(reconcile::run(&store, paths, user, None).await);
             }
             reopen(&store, &id, &prices, &meter)?
         }
     };
+    if let Some(id) = resume {
+        // Delegation already resolved the mode under this lock before
+        // restarting tasks. Do the same for a lead resuming on its own.
+        let report = reconciled.get_or_insert_default();
+        let decision = match report.resumed_mode {
+            Some(decision) => decision,
+            None => {
+                let journal = store.read_journal(&id).ok();
+                mode_origin.on_resume(
+                    mode,
+                    mode_floor,
+                    journal.as_deref(),
+                    &store,
+                    &lead_session,
+                )?
+            }
+        };
+        policy.mode = decision.0;
+        report.resumed_mode = Some(decision);
+    } else if flag_mode.is_some() || mode_floor.is_some() {
+        record_mode(&store, &lead_session, mode)?;
+    }
     let cwd_note = resume
         .and_then(|_| fusor_tui::resume::cwd_note(&lead_session.meta().cwd, &paths.cwd, &scanner));
     let tools = delegation.tools();
@@ -839,7 +956,6 @@ mod tests {
     use fusor_agent::{FakeProvider, ScriptedTurn, Session};
     use fusor_config::{ConfigPaths, StdFs};
     use fusor_protocol::ProviderId;
-    use fusor_protocol::journal::JournalEntry;
     use tempfile::TempDir;
 
     use super::*;
@@ -1420,17 +1536,16 @@ mod tests {
         assert_eq!(sup.lead_asks_for_tests(), 0, "the answer ends it");
     }
 
-    /// A delegating session resumed with its tasks' journal takes the same launch as a fresh
-    /// one: this launch's level, and the lead asking through the supervisor's lead approver.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn resumed_delegating_session_gets_the_level_and_the_lead_approver() {
-        let f = Fixture::new();
+    async fn delegated_session(f: &Fixture, switches: &[PermissionMode]) -> SessionId {
         let kind = LaunchMode::Interactive;
         let (store, id) = {
             let launch = prepare_in(f.process(), &args(&["--trust"]), kind)
                 .await
                 .unwrap();
-            assert!(launch.sup.is_some(), "{}", launch.delegation);
+            let sup = launch.sup.as_ref().expect("the run delegates");
+            for &mode in switches {
+                sup.set_mode(mode);
+            }
             launch.cancel.cancel();
             (
                 launch.store.clone(),
@@ -1439,6 +1554,210 @@ mod tests {
         };
         assert!(!store.read_journal(&id).unwrap().is_empty());
         wait_for_lead_lock(&store, &id).await;
+        id
+    }
+
+    async fn check_resume_mode(
+        f: &Fixture,
+        id: SessionId,
+        flags: &[&str],
+        expected: PermissionMode,
+        why: &str,
+    ) {
+        let args = args(flags);
+        let launch = prepare_resuming(f.process(), &args, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(launch.deps.policy.mode, expected);
+        assert_eq!(
+            launch.deps.overlay.apply(&launch.deps.policy, None).mode,
+            expected
+        );
+        if args.permission_mode.is_some() {
+            let journal = launch.store.read_journal(&id).unwrap();
+            assert!(matches!(
+                journal.last().map(|r| &r.entry),
+                Some(JournalEntry::ModeChanged { mode }) if mode == expected.name()
+            ));
+        }
+        if !args.no_delegate {
+            let sup = launch.sup.as_ref().unwrap();
+            assert_eq!(sup.mode(), expected);
+            let worker = sup
+                .worker_policy(fusor_protocol::task::TaskId(1), &Default::default())
+                .unwrap();
+            assert_eq!(worker.mode, expected);
+        }
+        let notes = fusor_tui::resume::resume_notes(
+            &id,
+            launch.reconciled,
+            crate::headless::reconcile_notes,
+            launch.sup.is_some(),
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains(expected.name()) && n.contains(why)),
+            "{notes:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_restores_the_last_switched_mode() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::Plan, PermissionMode::AcceptEdits]).await;
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust"],
+            PermissionMode::AcceptEdits,
+            "restored",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_applies_the_current_mode_before_restarting_tasks() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::AcceptEdits]).await;
+        let mut flags = args(&["--trust"]);
+        flags.mode_floor = Some(PermissionMode::Plan);
+        let launch = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        let sup = launch.sup.unwrap();
+        assert_eq!(sup.mode(), PermissionMode::Plan);
+        let worker = sup
+            .worker_policy(fusor_protocol::task::TaskId(1), &Default::default())
+            .unwrap();
+        assert_eq!(worker.mode, PermissionMode::Plan);
+        assert_eq!(launch.deps.policy.mode, PermissionMode::Plan);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mode_given_by_flag_is_remembered_for_the_next_resume() {
+        let f = Fixture::new();
+        let flags = args(&["--trust", "--no-delegate", "--permission-mode", "plan"]);
+        let id = {
+            let launch = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+                .await
+                .unwrap();
+            *launch.deps.session.as_ref().unwrap().id()
+        };
+        // A mode-only journal must still allow delegation to start for the first time.
+        check_resume_mode(&f, id, &["--trust"], PermissionMode::Plan, "restored").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_never_restores_an_older_more_permissive_mode() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::AcceptEdits]).await;
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust", "--no-delegate", "--permission-mode", "plan"],
+            PermissionMode::Plan,
+            "--permission-mode",
+        )
+        .await;
+        check_resume_mode(&f, id, &["--trust"], PermissionMode::Plan, "restored").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_never_restores_bypass() {
+        let f = Fixture::new();
+        let id = delegated_session(
+            &f,
+            &[PermissionMode::Plan, PermissionMode::BypassPermissions],
+        )
+        .await;
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust"],
+            PermissionMode::Default,
+            "bypassPermissions",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_explicit_mode_on_resume_wins() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::Plan]).await;
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust", "--permission-mode", "default"],
+            PermissionMode::Default,
+            "--permission-mode",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stricter_setting_on_resume_wins() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::AcceptEdits]).await;
+        fs::write(
+            f.process().paths.fusor_dir.join("settings.json"),
+            r#"{"permissions":{"defaultMode":"default"}}"#,
+        )
+        .unwrap();
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust"],
+            PermissionMode::Default,
+            "permissions.defaultMode",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stricter_setting_supersedes_an_older_switch() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::AcceptEdits]).await;
+        let settings = f.process().paths.fusor_dir.join("settings.json");
+        fs::write(&settings, r#"{"permissions":{"defaultMode":"plan"}}"#).unwrap();
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust", "--no-delegate"],
+            PermissionMode::Plan,
+            "permissions.defaultMode",
+        )
+        .await;
+        fs::remove_file(settings).unwrap();
+        check_resume_mode(&f, id, &["--trust"], PermissionMode::Plan, "restored").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_without_delegation_keeps_a_stricter_switch() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::Plan]).await;
+        fs::write(
+            f.process().paths.fusor_dir.join("settings.json"),
+            r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+        )
+        .unwrap();
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust", "--no-delegate"],
+            PermissionMode::Plan,
+            "restored",
+        )
+        .await;
+    }
+
+    /// A delegating session resumed with its tasks' journal takes the same launch as a fresh
+    /// one: this launch's level, and the lead asking through the supervisor's lead approver.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_delegating_session_gets_the_level_and_the_lead_approver() {
+        let f = Fixture::new();
+        let kind = LaunchMode::Interactive;
+        let id = delegated_session(&f, &[]).await;
         let argv = args(&["--trust", "--level", "max"]);
         let mut launch = prepare_resuming(f.process(), &argv, kind, Some(id))
             .await

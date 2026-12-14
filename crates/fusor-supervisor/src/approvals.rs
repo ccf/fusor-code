@@ -28,7 +28,7 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use fusor_agent::approval::nobody_can_answer;
 use fusor_agent::{Answer, Answered, ApprovalRequest, Approver, LeadEvent};
-use fusor_policy::{GrantScope, Policy, PolicyOverlay, hash_policy_files};
+use fusor_policy::{GrantScope, PermissionMode, Policy, PolicyOverlay, hash_policy_files};
 use fusor_protocol::journal::{AnswerSource, JournalEntry};
 use fusor_protocol::task::{TaskId, TaskState};
 
@@ -40,6 +40,46 @@ const REBUILD_TRIES: usize = 3;
 
 /// The policy files' hashes, by path (`hash_policy_files`).
 pub(crate) type PolicyHashes = BTreeMap<PathBuf, String>;
+
+/// The order used both when resuming and when a live switch cannot be saved.
+/// Plan forbids writes, dontAsk denies prompts, and auto currently asks like default.
+pub fn mode_is_stricter(mode: PermissionMode, than: PermissionMode) -> bool {
+    use PermissionMode::*;
+    let strictness = |mode| match mode {
+        Plan => 4,
+        DontAsk => 3,
+        Default | Auto => 2,
+        AcceptEdits => 1,
+        BypassPermissions => 0,
+    };
+    strictness(mode) > strictness(than)
+}
+
+/// Whether a permission switch took effect and will be available on resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeSwitch {
+    Saved,
+    Unsaved,
+    Refused,
+}
+
+impl ModeSwitch {
+    /// After attempting the journal write, apply the same rule with or without
+    /// delegation. A failed write must never prevent tightening the live policy.
+    pub fn apply(
+        base: &mut Policy,
+        overlay: &PolicyOverlay,
+        mode: PermissionMode,
+        saved: bool,
+    ) -> Self {
+        if !saved && mode_is_stricter(base.mode, mode) {
+            return Self::Refused;
+        }
+        base.mode = mode;
+        overlay.set_base(Some(base.clone()));
+        if saved { Self::Saved } else { Self::Unsaved }
+    }
+}
 
 /// A task's reviewer denials (Ruling 12).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -466,28 +506,26 @@ impl Supervisor {
     }
 
     /// The permission mode the lead and the tasks started next run under.
-    pub fn mode(&self) -> fusor_policy::PermissionMode {
+    pub fn mode(&self) -> PermissionMode {
         lock(&self.base_policy).mode
     }
 
     /// Switches the permission mode (Ruling T11): the lead's from its next tool call, through
     /// its overlay, and that of tasks started afterwards; tasks already running keep theirs.
-    /// Journalled as `ModeChanged`, and kept by every later rebuild, which pins the base
-    /// policy's mode.
-    pub fn set_mode(&self, mode: fusor_policy::PermissionMode) {
+    /// Only loosening requires a successful journal write.
+    pub fn set_mode(&self, mode: PermissionMode) -> ModeSwitch {
         // Order the policy update and its journal entry with rebuilds and task claims.
         let mut st = lock(&self.state);
-        {
-            let mut base = lock(&self.base_policy);
-            base.mode = mode;
-            self.lead_overlay.set_base(Some(base.clone()));
-        }
-        let _ = self.append(
-            &mut st,
-            &JournalEntry::ModeChanged {
-                mode: mode.name().to_owned(),
-            },
-        );
+        let entry = JournalEntry::ModeChanged {
+            mode: mode.name().to_owned(),
+        };
+        let saved = self.append(&mut st, &entry).is_ok();
+        ModeSwitch::apply(
+            &mut lock(&self.base_policy),
+            &self.lead_overlay,
+            mode,
+            saved,
+        )
     }
 
     /// A rebuilt policy keeps how the run approves: the session's `unattended` flag and

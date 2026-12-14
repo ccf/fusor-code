@@ -437,7 +437,7 @@ fn attempt_of(records: &[LogRecord]) -> Option<(TaskId, u8)> {
     })
 }
 
-/// Whether the journal belongs to a session that delegated: it starts with `SessionInit`.
+/// A lead may have recorded permission modes before its first `SessionInit`.
 fn delegated(journal: &[JournalRecord]) -> bool {
     journal
         .iter()
