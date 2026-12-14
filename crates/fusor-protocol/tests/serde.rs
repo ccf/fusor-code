@@ -576,7 +576,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::ModeChanged { .. } => "mode_changed",
         }
     }
-    const ALL: [&str; 35] = [
+    const ALL: [&str; 36] = [
         "session_init",
         "human_message",
         "plan",
