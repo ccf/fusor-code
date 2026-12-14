@@ -6,6 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+test-rig = []
+
+[[test]]
+name = "terminal"
+required-features = ["test-rig"]
+
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
@@ -34,4 +41,6 @@ tokio-util.workspace = true
 fusor-config.workspace = true
 fusor-provider = { workspace = true, features = ["test-util"] }
 fusor-git = { workspace = true, features = ["test-util"] }
+portable-pty.workspace = true
 tempfile.workspace = true
+vt100.workspace = true
