@@ -508,6 +508,14 @@ async fn prepare_resuming(
             })?
         }
     };
+    // With the lead locked, carry forward the same total as /cost, including sidekicks.
+    if let Some(id) = &resume
+        && let Some(spent) = stats::Summary::from_session(&store, id, &prices)
+            .ok()
+            .and_then(|s| s.total.cost_usd)
+    {
+        meter.charge(spent);
+    }
     let tools = delegation.tools();
     let on_demand = (view.state_for(root) == TrustState::Trusted)
         .then(|| OnDemand::new(paths, &instructions, &launch.fs));
@@ -749,6 +757,64 @@ mod tests {
             let paths = ConfigPaths::from_env(&env, &self.repo_path(), &fs);
             Process { env, fs, paths }
         }
+    }
+
+    #[tokio::test]
+    async fn resumed_session_counts_earlier_spend_against_the_budget() {
+        use fusor_agent::{FakeProvider, Session, TurnOutcome};
+        use fusor_protocol::task::TaskId;
+        use fusor_protocol::{LogEvent, Message, ParentRef, RequestMeta, Role, StopReason, Usage};
+
+        let f = Fixture::new();
+        let args = args(&["--trust", "--no-delegate", "--max-budget-usd", "1"]);
+        let kind = LaunchMode::Interactive;
+        let id = {
+            let launch = prepare_in(f.process(), &args, kind).await.unwrap();
+            let lead = launch.deps.session.unwrap();
+            let mut meta = lead.meta().clone();
+            meta.role = AgentRole::Sidekick;
+            meta.parent = Some(ParentRef {
+                session: lead.id().to_string(),
+                task: TaskId(1),
+                attempt: 1,
+            });
+            let child = CreatedSession::child(&launch.store, lead.lock(), meta).unwrap();
+            for session in [&lead, &child] {
+                let meta = session.meta().clone();
+                let turn = LogEvent::ModelTurn {
+                    model: meta.model.model.clone(),
+                    request: RequestMeta {
+                        effort: meta.effort,
+                        cache_ttl: meta.cache_ttl,
+                        max_tokens: 1000,
+                        prefix: launch.store.put_blob(session.lock(), b"prefix").unwrap(),
+                        message_count: 0,
+                    },
+                    message: Message {
+                        role: Role::Assistant,
+                        content: vec![],
+                    },
+                    usage: Usage::default(),
+                    cost_usd: "0.50".parse().unwrap(),
+                    stop: StopReason::EndTurn,
+                    duration_ms: 1,
+                };
+                for event in [LogEvent::SessionStarted { meta }, turn] {
+                    launch.store.append(session.lock(), &event).unwrap();
+                }
+            }
+            *lead.id()
+        };
+        let mut launch = prepare_resuming(f.process(), &args, kind, Some(id))
+            .await
+            .unwrap();
+        let fake = Arc::new(FakeProvider::default());
+        launch.deps.provider = fake.clone();
+        let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
+        let outcome = session.run("go on".into(), launch.cancel).await;
+        assert_eq!(fake.requests().len(), 0, "no request past the session cap");
+        assert_eq!(outcome, TurnOutcome::BudgetReached);
+        assert_eq!(launch.meter.spent(), rust_decimal::Decimal::ONE);
     }
 
     #[tokio::test(flavor = "multi_thread")]

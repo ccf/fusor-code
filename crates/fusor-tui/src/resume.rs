@@ -28,9 +28,6 @@ pub const TAIL_LINES: usize = 200;
 pub struct Resumed {
     /// What reconcile did before the session was reopened, when it ran (Ruling T16).
     pub reconciled: Option<ReconcileReport>,
-    /// What the session spent before this launch, its sidekicks included, as its logs
-    /// record it: the status line's spend goes on from it.
-    pub spent: Decimal,
 }
 
 /// The prompt of the last answered request in `records`, in tokens: the status line's

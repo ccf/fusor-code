@@ -72,7 +72,6 @@ fn status_line_shows_mode_spend_and_sandbox_off() {
         window: Some(1_000),
         context: Some(250),
         meter: Some(meter),
-        earlier: rust_decimal::Decimal::ZERO,
         mode: PermissionMode::AcceptEdits,
         delegating: true,
     };

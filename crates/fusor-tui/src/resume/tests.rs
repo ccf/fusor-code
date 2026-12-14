@@ -40,10 +40,7 @@ fn resumed(
 ) -> crate::TuiLaunch {
     let mut l = launch(e, fake, None);
     l.deps.session = Some(CreatedSession::reopen(&e.store, id).unwrap());
-    l.resume = Some(Resumed {
-        reconciled,
-        spent: Decimal::ZERO,
-    });
+    l.resume = Some(Resumed { reconciled });
     l
 }
 
@@ -252,11 +249,8 @@ async fn continue_skips_a_session_with_no_message() {
 async fn resume_status_goes_on_from_the_log() {
     let e = env();
     let id = one_exchange(&e, "done").await;
-    let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
-    l.resume = Some(Resumed {
-        reconciled: None,
-        spent: "0.42".parse().unwrap(),
-    });
+    let l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
+    l.deps.meter.charge("0.42".parse().unwrap());
     let c = chat(l);
     assert_eq!(c.app.status.spend(), "$0.42");
     assert_eq!(c.app.status.context, Some(100));

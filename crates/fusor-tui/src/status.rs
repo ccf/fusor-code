@@ -19,8 +19,6 @@ pub struct Status {
     pub context: Option<u64>,
     /// The session's meter: the lead's spend and its sidekicks'.
     pub meter: Option<Arc<SpendMeter>>,
-    /// What a resumed session spent before this launch, which the meter does not count.
-    pub earlier: Decimal,
     pub mode: PermissionMode,
     pub delegating: bool,
 }
@@ -33,7 +31,6 @@ impl Default for Status {
             window: None,
             context: None,
             meter: None,
-            earlier: Decimal::ZERO,
             mode: PermissionMode::Default,
             delegating: false,
         }
@@ -75,7 +72,7 @@ impl Status {
     /// The session's spend so far, in dollars and cents.
     pub fn spend(&self) -> String {
         let spent = self.meter.as_ref().map_or(Decimal::ZERO, |m| m.spent());
-        usd(self.earlier + spent)
+        usd(spent)
     }
 }
 
