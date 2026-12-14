@@ -50,8 +50,8 @@ pub(crate) enum LaunchMode {
     Interactive,
 }
 
-/// Only an actual setting constrains a switch to acceptEdits. The built-in
-/// default applies when there is no switch to restore.
+/// Only an actual setting constrains a saved acceptEdits mode. The built-in
+/// default applies when there is no mode to restore.
 #[derive(Clone, Copy)]
 pub(crate) enum ModeOrigin {
     Flag,
@@ -60,42 +60,46 @@ pub(crate) enum ModeOrigin {
 }
 
 impl ModeOrigin {
+    /// Resolve and persist overrides under the lead lock, before any task restarts.
     pub(crate) fn on_resume(
         self,
         launch: PermissionMode,
         journal: Option<&[JournalRecord]>,
-    ) -> (PermissionMode, &'static str) {
+        store: &SessionStore,
+        lead: &CreatedSession,
+    ) -> Result<(PermissionMode, &'static str), u8> {
         use PermissionMode::*;
 
         if matches!(self, Self::Flag) {
-            return (launch, "selected by --permission-mode");
+            record_mode(store, lead, launch)?;
+            return Ok((launch, "selected by --permission-mode"));
         }
         let Some(journal) = journal else {
-            return (
+            return Ok((
                 launch,
                 "using launch mode because the journal could not be read",
-            );
+            ));
         };
-        // Inspect the last switch even if it cannot be restored. Falling back
-        // to an earlier switch could silently grant permissions.
+        // Inspect the last mode even if it cannot be restored. Falling back
+        // to an earlier one could silently grant permissions.
         let last = journal.iter().rev().find_map(|r| match &r.entry {
             JournalEntry::ModeChanged { mode } => Some(mode),
             _ => None,
         });
         let Some(last) = last else {
-            return (launch, "using launch mode because no switch was recorded");
+            return Ok((launch, "using launch mode because no mode was recorded"));
         };
         let Some(saved) = PermissionMode::parse(last) else {
-            return (
+            return Ok((
                 launch,
                 "using launch mode because the saved mode is unknown",
-            );
+            ));
         };
         if saved == BypassPermissions {
-            return (
+            return Ok((
                 launch,
                 "using launch mode because bypassPermissions is never restored",
-            );
+            ));
         }
         // Plan forbids writes, dontAsk denies prompts, and auto currently
         // asks the person just like default.
@@ -107,10 +111,26 @@ impl ModeOrigin {
             BypassPermissions => 0,
         };
         if matches!(self, Self::Setting) && strictness(launch) > strictness(saved) {
-            return (launch, "permissions.defaultMode is stricter");
+            record_mode(store, lead, launch)?;
+            return Ok((launch, "permissions.defaultMode is stricter"));
         }
-        (saved, "restored the last permission switch")
+        Ok((saved, "restored the last recorded permission mode"))
     }
+}
+
+fn record_mode(
+    store: &SessionStore,
+    lead: &CreatedSession,
+    mode: PermissionMode,
+) -> Result<(), u8> {
+    let entry = JournalEntry::ModeChanged {
+        mode: mode.name().to_owned(),
+    };
+    store.journal_append(lead.lock(), &entry).map_err(|e| {
+        eprintln!("fusor: cannot record the permission mode in the journal: {e}");
+        exit::FAILED
+    })?;
+    Ok(())
 }
 
 /// The approval requests the interactive session answers, each with its answer's sender.
@@ -622,10 +642,11 @@ async fn prepare_resuming(
         // Delegation did not run: a session that delegated is still reconciled first, so
         // its tasks are parked rather than left as they were (Ruling T16).
         (None, Some(id)) => {
-            let journal = store.read_journal(&id).map(|j| j.len()).unwrap_or(0);
             if reconciled.is_none()
-                && journal > 0
                 && let Some(user) = &user_repo
+                && store
+                    .read_journal(&id)
+                    .is_ok_and(|j| reconcile::has_supervisor_records(&j))
             {
                 reconciled = Some(reconcile::run(&store, paths, user, None).await);
             }
@@ -636,11 +657,17 @@ async fn prepare_resuming(
         // Delegation already resolved the mode under this lock before
         // restarting tasks. Do the same for a lead resuming on its own.
         let report = reconciled.get_or_insert_default();
-        let (effective, _) = report.resumed_mode.get_or_insert_with(|| {
-            let journal = store.read_journal(&id).ok();
-            mode_origin.on_resume(mode, journal.as_deref())
-        });
-        policy.mode = *effective;
+        let decision = match report.resumed_mode {
+            Some(decision) => decision,
+            None => {
+                let journal = store.read_journal(&id).ok();
+                mode_origin.on_resume(mode, journal.as_deref(), &store, &lead_session)?
+            }
+        };
+        policy.mode = decision.0;
+        report.resumed_mode = Some(decision);
+    } else if let Some(mode) = flag_mode {
+        record_mode(&store, &lead_session, mode)?;
     }
     let cwd_note = resume
         .and_then(|_| fusor_tui::resume::cwd_note(&lead_session.meta().cwd, &paths.cwd, &scanner));
@@ -1534,6 +1561,13 @@ mod tests {
             launch.deps.overlay.apply(&launch.deps.policy, None).mode,
             expected
         );
+        if args.permission_mode.is_some() {
+            let journal = launch.store.read_journal(&id).unwrap();
+            assert!(matches!(
+                journal.last().map(|r| &r.entry),
+                Some(JournalEntry::ModeChanged { mode }) if mode == expected.name()
+            ));
+        }
         if !args.no_delegate {
             let sup = launch.sup.as_ref().unwrap();
             assert_eq!(sup.mode(), expected);
@@ -1568,6 +1602,35 @@ mod tests {
             "restored",
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mode_given_by_flag_is_remembered_for_the_next_resume() {
+        let f = Fixture::new();
+        let flags = args(&["--trust", "--no-delegate", "--permission-mode", "plan"]);
+        let id = {
+            let launch = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+                .await
+                .unwrap();
+            *launch.deps.session.as_ref().unwrap().id()
+        };
+        // A mode-only journal must still allow delegation to start for the first time.
+        check_resume_mode(&f, id, &["--trust"], PermissionMode::Plan, "restored").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_never_restores_an_older_more_permissive_mode() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::AcceptEdits]).await;
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust", "--no-delegate", "--permission-mode", "plan"],
+            PermissionMode::Plan,
+            "--permission-mode",
+        )
+        .await;
+        check_resume_mode(&f, id, &["--trust"], PermissionMode::Plan, "restored").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1619,6 +1682,24 @@ mod tests {
             "permissions.defaultMode",
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stricter_setting_supersedes_an_older_switch() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::AcceptEdits]).await;
+        let settings = f.process().paths.fusor_dir.join("settings.json");
+        fs::write(&settings, r#"{"permissions":{"defaultMode":"plan"}}"#).unwrap();
+        check_resume_mode(
+            &f,
+            id,
+            &["--trust", "--no-delegate"],
+            PermissionMode::Plan,
+            "permissions.defaultMode",
+        )
+        .await;
+        fs::remove_file(settings).unwrap();
+        check_resume_mode(&f, id, &["--trust"], PermissionMode::Plan, "restored").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

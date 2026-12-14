@@ -20,7 +20,7 @@ use fusor_supervisor::landing::{
     LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver, RevertOutcome,
     journal_landings, reason_lines,
 };
-use fusor_supervisor::{RunReport, Supervisor};
+use fusor_supervisor::{RunReport, Supervisor, reconcile};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -315,10 +315,11 @@ pub(crate) fn outstanding(
 
 /// A session's landings from its journal when delegation is off. `None` when it has none.
 fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
-    let entries = entries(store, id)?;
-    if entries.is_empty() {
+    let journal = store.read_journal(id).map_err(|e| e.to_string())?;
+    if !reconcile::has_supervisor_records(&journal) {
         return Ok(None);
     }
+    let entries: Vec<_> = journal.into_iter().map(|r| r.entry).collect();
     let j = journal_landings(&entries).map_err(|e| e.to_string())?;
     Ok((!j.landings.is_empty()).then_some(j.landings))
 }

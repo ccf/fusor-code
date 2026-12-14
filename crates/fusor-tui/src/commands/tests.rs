@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{FakeProvider, LiveEvent, SpendMeter};
 use fusor_policy::PermissionMode;
+use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{ContentBlock, ErrorClass, LogEvent, StopReason};
 use fusor_store::SessionId;
 use ratatui::backend::TestBackend;
@@ -224,6 +225,20 @@ async fn permissions_command_switches_the_leads_mode() {
 }
 
 #[tokio::test]
+async fn a_solo_switch_requires_a_writable_journal() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let (overlay, policy) = (l.deps.overlay.clone(), l.deps.policy.clone());
+    let mut c = chat(l);
+    std::fs::create_dir(e.store.log_path(&c.id).with_file_name("journal.jsonl")).unwrap();
+    c.send("/permissions acceptEdits");
+    assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Default);
+    assert_eq!(c.app.status.mode, PermissionMode::Default);
+    assert!(c.app.notice.as_deref().unwrap().contains("journal"));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn shift_tab_cycles_default_accept_edits_plan() {
     let e = env();
     let write = ContentBlock::ToolUse {
@@ -260,6 +275,17 @@ async fn shift_tab_cycles_default_accept_edits_plan() {
         ]
     );
     shift_tab(&mut c);
+    let journal = e.store.read_journal(&c.id).unwrap();
+    let switches: Vec<_> = journal
+        .iter()
+        .filter_map(|r| match &r.entry {
+            JournalEntry::ModeChanged { mode } => Some(mode.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(switches, ["acceptEdits", "plan", "default", "acceptEdits"]);
+    // A journal with only mode changes has no supervisor or landings.
+    assert_eq!(crate::landings::journal_lines(&e.store, &c.id), None);
     assert!(
         c.live_region().contains("mode: acceptEdits"),
         "{}",

@@ -325,11 +325,13 @@ pub enum JournalEntry {
         task: Option<TaskId>,
         commit: GitSha,
     },
-    /// A pointer the supervisor made for the lead's ReadStored. Its source
-    /// must survive a restart so every page stays wrapped as untrusted data.
+    /// A pointer the supervisor made for the lead's ReadStored. Only a runtime
+    /// header has an explicit null source. A missing label must never silently
+    /// turn untrusted data into plain text.
     BlobLabelled {
         blob: crate::BlobRef,
-        source: String,
+        #[serde(deserialize_with = "Deserialize::deserialize")]
+        source: Option<String>,
     },
     /// `logs`: the run's logs, stored in the lead session as blobs labelled `gate_log`
     /// (Ruling 83); absent in journals written before Task 19.
@@ -483,9 +485,9 @@ pub enum JournalEntry {
         tasks: Vec<TaskId>,
         reason: String,
     },
-    /// The person switched the permission mode mid-session (`/permissions` or Shift+Tab,
-    /// Ruling T11), by its settings name (`default`, `acceptEdits`, `plan`): it applies to the
-    /// lead from its next tool call and to tasks started afterwards.
+    /// The lead's permission mode by its settings name. Written for a switch
+    /// (`/permissions` or Shift+Tab), an explicit launch flag or a stricter
+    /// setting on resume, including when the lead runs without delegation.
     ModeChanged {
         mode: String,
     },

@@ -442,6 +442,40 @@ fn unparsable_input_does_not_freeze_the_picker() {
 }
 
 #[test]
+fn a_switch_without_delegation_is_restored_on_resume() {
+    let mut rig = Rig::start(120, false, vec![reply("done")]);
+    rig.send("one\r");
+    rig.see("done");
+    rig.see("ready (");
+    // The rig runs with --no-delegate. Resume twice to check that a later
+    // switch supersedes the more permissive one in the same session.
+    for mode in ["acceptEdits", "plan"] {
+        rig.send(&format!("/permissions {mode}\r"));
+        rig.see(&format!("mode: {mode}"));
+        rig.send("/resume\r");
+        rig.see("Resume a session");
+        rig.send("\r");
+        rig.see("ready (");
+        let screen = rig.screen();
+        assert!(
+            !screen.contains("cannot read this session's landings"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("permission mode {mode} · restored")),
+            "{screen}"
+        );
+        let status = screen
+            .lines()
+            .rev()
+            .find(|line| line.starts_with("ready ("))
+            .unwrap();
+        assert!(status.contains(&format!("mode: {mode}")), "{screen}");
+    }
+    rig.quit();
+}
+
+#[test]
 fn ctrl_j_newline_in_tmux() {
     let Some(mut rig) = Rig::tmux(false, vec![reply("received the message")]) else {
         return;

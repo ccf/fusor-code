@@ -635,6 +635,19 @@ fn journal_fixture_round_trips_every_variant() {
 }
 
 #[test]
+fn a_plain_blob_requires_an_explicit_null_source() {
+    use fusor_protocol::journal::JournalEntry;
+    let mut line = json!({
+        "type": "blob_labelled",
+        "blob": {"sha256": "a".repeat(64), "len": 123}
+    });
+    assert!(serde_json::from_value::<JournalEntry>(line.clone()).is_err());
+    line["source"] = Value::Null;
+    let entry: JournalEntry = serde_json::from_value(line.clone()).unwrap();
+    assert_eq!(serde_json::to_value(entry).unwrap(), line);
+}
+
+#[test]
 fn m0_session_meta_still_parses() {
     let meta: SessionMeta = serde_json::from_str(include_str!("fixtures/m0_meta.json")).unwrap();
     assert_eq!(meta.parent, None);

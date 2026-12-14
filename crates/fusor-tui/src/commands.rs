@@ -8,8 +8,9 @@ use std::sync::Arc;
 use fusor_agent::ModelSwitch;
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::ModelRef;
+use fusor_protocol::journal::JournalEntry;
 use fusor_provider::models::parse_model_ref;
-use fusor_store::{SessionId, SessionStore};
+use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::Supervisor;
 
 use crate::TuiText;
@@ -30,7 +31,7 @@ pub struct Controls {
     pub policy: Policy,
     pub overlay: Arc<PolicyOverlay>,
     pub store: Arc<SessionStore>,
-    pub id: SessionId,
+    pub lock: Arc<LiveLock>,
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
     pub profile: String,
@@ -237,19 +238,33 @@ pub fn cycle_mode(app: &mut App) {
     set_mode(app, next);
 }
 
-/// Switches the lead's mode from its next tool call, and later tasks' through the
-/// supervisor, which journals it.
+impl Controls {
+    /// Record the switch before applying it, even when the lead runs alone.
+    fn switch_mode(&self, mode: PermissionMode) -> bool {
+        if let Some(sup) = &self.sup {
+            return sup.set_mode(mode);
+        }
+        let entry = JournalEntry::ModeChanged {
+            mode: mode.name().to_owned(),
+        };
+        if self.store.journal_append(&self.lock, &entry).is_err() {
+            return false;
+        }
+        let mut p = self.policy.clone();
+        p.mode = mode;
+        self.overlay.set_base(Some(p));
+        true
+    }
+}
+
 fn set_mode(app: &mut App, mode: PermissionMode) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
-    match &ctl.sup {
-        Some(sup) => sup.set_mode(mode),
-        None => {
-            let mut p = ctl.policy.clone();
-            p.mode = mode;
-            ctl.overlay.set_base(Some(p));
-        }
+    if !ctl.switch_mode(mode) {
+        app.notice =
+            Some("Could not save the permission mode to the journal. Mode unchanged.".into());
+        return;
     }
     app.status.mode = mode;
     app.transcript.aside_note(&format!("mode: {}", mode.name()));
@@ -262,7 +277,7 @@ fn cost(app: &mut App) {
     let lines = vec![
         format!("spend so far: {}", app.status.spend()),
         format!("profile: {}", ctl.profile),
-        (ctl.text.cost)(&ctl.store, &ctl.id, ctl.switch.prices()),
+        (ctl.text.cost)(&ctl.store, ctl.lock.id(), ctl.switch.prices()),
         "an answer you interrupt is not counted: the provider reports a request's cost only \
          when its answer finishes"
             .into(),
@@ -274,7 +289,7 @@ fn stats(app: &mut App) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
-    let text = (ctl.text.stats)(&ctl.store, &ctl.id, ctl.switch.prices());
+    let text = (ctl.text.stats)(&ctl.store, ctl.lock.id(), ctl.switch.prices());
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
     notes(app, &lines);
 }
@@ -288,7 +303,7 @@ fn status(app: &mut App) {
         .window
         .map_or_else(String::new, |w| format!(" of {w} tokens"));
     let mut lines = vec![
-        format!("session: {}", ctl.id),
+        format!("session: {}", ctl.lock.id()),
         format!("model: {} · effort {}", ctl.model, s.effort),
         format!("profile: {}", ctl.profile),
         format!("{}{window}", s.context_use()),
@@ -319,7 +334,7 @@ fn land(app: &mut App) {
         // A session resumed without delegation still has the landings of its earlier run.
         app.ctl
             .as_ref()
-            .and_then(|c| crate::landings::journal_lines(&c.store, &c.id))
+            .and_then(|c| crate::landings::journal_lines(&c.store, c.lock.id()))
             .unwrap_or_else(|| vec!["delegation is off: this session has no landings".into()])
     };
     notes(app, &lines);
@@ -351,7 +366,7 @@ pub(crate) fn stays_held(app: &mut App) {
     if !app.delegating
         && let Some(ctl) = &app.ctl
     {
-        for line in crate::landings::stays_held_notes(&ctl.store, &ctl.id) {
+        for line in crate::landings::stays_held_notes(&ctl.store, ctl.lock.id()) {
             app.transcript.aside_note(&line);
         }
     }

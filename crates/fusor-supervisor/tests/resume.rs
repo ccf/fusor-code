@@ -10,6 +10,7 @@ mod resume {
 
     use crate::common::sup::*;
     use fusor_agent::{CreatedSession, Session};
+    use fusor_policy::PermissionMode;
     use fusor_protocol::Usage;
     use fusor_protocol::journal::{JournalEntry as J, LandingId};
     use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId, TaskState as S};
@@ -42,6 +43,9 @@ mod resume {
         edit: impl FnOnce(&mut Vec<fusor_store::JournalRecord>),
     ) -> H {
         let id = *h.lead.id();
+        // Launch supplies the effective mode before the supervisor folds the
+        // journal. These resumes have no flag or setting overriding the switch.
+        let mode = h.sup.mode();
         let H {
             repo,
             router,
@@ -61,8 +65,10 @@ mod resume {
         let lead = CreatedSession::reopen(&repo.store, &id).unwrap();
         let mut journal = repo.store.read_journal(&id).unwrap();
         edit(&mut journal);
-        let (d, nonces, stored, meter, overlay, policy, cancel, clock) =
+        let (mut d, nonces, stored, meter, overlay, mut policy, cancel, clock) =
             deps(&repo, &mut Opts::default(), &router, &approver, &lead);
+        d.base_policy.mode = mode;
+        policy.mode = mode;
         // Launch has already counted the lead and its children before resume.
         meter.charge(previous.spent());
         let fusorignore = d.fusorignore.clone();
@@ -135,6 +141,41 @@ mod resume {
     #[tokio::test]
     async fn a_resumed_lead_can_read_a_gate_log_from_before_the_quit() {
         read_takeover_pointer("gate log ", "gate_log", "done.txt").await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_lead_can_read_a_gate_log_that_never_reached_a_packet() {
+        // The diff is too large for a packet, so only BlobLabelled can restore the log.
+        let h = H::new(Opts {
+            allow: vec!["Bash(cat done.txt)".into()],
+            limits: Limits {
+                diff_max_lines: 0,
+                ..Limits::default()
+            },
+            ..Opts::default()
+        })
+        .await;
+        drop(h.lead_session());
+        h.router.sidekick("t1", writes_done("ready"));
+        let step = h.add_step("write done.txt").await;
+        let brief = crate::common::brief(&["done.txt"], &["cat done.txt"], false);
+        assert!(!h.start(&step, &brief).await.is_error);
+        let events = h.next_events().await.unwrap();
+        let pointer = events[0]
+            .text
+            .lines()
+            .find_map(|line| line.strip_prefix("gate log 1-1: "))
+            .unwrap_or_else(|| panic!("{events:?}"));
+        assert!(h.journal().iter().all(|e| match e {
+            J::TaskResult { result, .. } => result.review.logs.is_empty(),
+            J::FinalGates { logs, .. } => logs.is_empty(),
+            _ => true,
+        }));
+        let out = read_after_resume(h, pointer).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.untrusted.as_deref(), Some("gate_log"));
+        assert!(out.content.contains("source=\"gate_log\""));
+        assert!(out.content.contains("done\n"), "{}", out.content);
     }
 
     #[tokio::test]
@@ -804,6 +845,33 @@ mod resume {
     }
 
     #[tokio::test]
+    async fn a_restarted_task_runs_under_the_restored_mode() {
+        let h = running().await;
+        h.sup.set_mode(PermissionMode::Plan);
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+        h.router.sidekick(
+            "t1",
+            vec![
+                call(
+                    "w",
+                    "Write",
+                    json!({"file_path": "done.txt", "content": "done"}),
+                ),
+                pause(),
+            ],
+        );
+        let h = reopen(h).await;
+        assert_eq!(restarts(&h), [(S::Parked, S::Running)]);
+        assert!(h.next_events().await.is_some());
+        // The sidekick's own tool result exercises worker_policy_on for the
+        // restored claim, which was originally admitted under Default.
+        let requests = h.router.sidekick_requests("t1");
+        assert_eq!(requests.len(), 2);
+        assert!(request_text(&requests[1]).contains("plan mode does not change files"));
+        assert!(!h.task_dir(1).join("work/done.txt").exists());
+    }
+
+    #[tokio::test]
     async fn running_tasks_resume_up_to_the_cap() {
         let h = running().await;
         h.router.sidekick("t1", vec![pause()]);
@@ -929,5 +997,34 @@ mod resume {
         until(|| h.sup.task_rows().iter().all(|r| r.paused.is_some())).await;
         assert_eq!(h.router.sidekick_requests("t1").len(), 2);
         assert_eq!(h.router.sidekick_requests("t2").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_lead_can_read_a_stored_result_header_from_before_the_quit() {
+        let h = H::new(Opts::default()).await;
+        drop(h.lead_session());
+        let mut header = String::from("<fusor_event kind=\"task\" task=\"t1\">\nchecks:");
+        for n in 1..=100 {
+            header.push_str(&format!(" {n}=ok"));
+        }
+        header.push_str("\n</fusor_event>");
+        let event = fusor_supervisor::events::build(
+            &header,
+            TaskId(1),
+            vec![],
+            &h.nonces,
+            512,
+            h.sup.as_ref(),
+        );
+        let pointer = event
+            .split_once("are stored at ")
+            .and_then(|(_, rest)| rest.split_once(';'))
+            .unwrap_or_else(|| panic!("{event}"))
+            .0;
+        let out = read_after_resume(h, pointer).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.untrusted, None);
+        assert!(out.content.contains("2\tchecks: 1=ok"));
+        assert!(out.content.contains("100=ok"));
     }
 }

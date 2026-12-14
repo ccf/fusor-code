@@ -171,7 +171,10 @@ impl Replay {
                     .map_err(|e| StoreError::Corrupt(format!("journal seq {}: {e}", record.seq)))
             };
             match &record.entry {
-                JournalEntry::BlobLabelled { blob, source } => remember(blob, source)?,
+                JournalEntry::BlobLabelled { blob, source } => match source {
+                    Some(source) => remember(blob, source)?,
+                    None => stored.remember(blob),
+                },
                 // Older supervisors recorded these pointers with the result.
                 JournalEntry::TaskResult { result, .. } => {
                     if let Some(patch) = &result.review.patch {

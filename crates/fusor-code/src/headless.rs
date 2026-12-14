@@ -720,7 +720,9 @@ pub(crate) async fn start_delegation(
             };
             // The supervisor pins this mode on reload and copies it into
             // every claim while folding the journal, before any restart.
-            let decision = d.mode_origin.on_resume(base_policy.mode, Some(&journal));
+            let decision =
+                d.mode_origin
+                    .on_resume(base_policy.mode, Some(&journal), &d.store, &lead)?;
             base_policy.mode = decision.0;
             reconciled.resumed_mode = Some(decision);
             (lead, Some(reconciled), journal)
@@ -774,11 +776,12 @@ pub(crate) async fn start_delegation(
         scanner: d.scanner.clone(),
         fusorignore: d.fusorignore.clone(),
     };
-    // A lead that never delegated still needs its first snapshot and SessionInit.
-    let started = if journal.is_empty() {
-        Supervisor::start(deps).await
-    } else {
+    // A lead may already have mode changes but still need its first snapshot.
+    let delegated = reconcile::has_supervisor_records(&journal);
+    let started = if delegated {
         Supervisor::resume(deps, &journal).await
+    } else {
+        Supervisor::start(deps).await
     };
     match started {
         Ok((sup, inbox)) => Ok(Delegation {
@@ -800,7 +803,7 @@ pub(crate) async fn start_delegation(
             eprintln!("fusor: {e}");
             Err(exit::USAGE)
         }
-        Err(e) if !journal.is_empty() => Ok(Delegation {
+        Err(e) if delegated => Ok(Delegation {
             reconciled,
             ..Delegation::off(
                 format_args!("cannot resume the delegated tasks: {e}"),
@@ -1470,6 +1473,30 @@ mod tests {
         assert!(d.reconciled.is_some());
         // Its journal now starts the delegation.
         assert!(!input.store.read_journal(&id).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_supervisor_journal_missing_its_start_is_not_a_fresh_session() {
+        let fx = Fixture::new();
+        let mut input = fx.input();
+        let (id, lock) = input.store.create_session(&input.meta).unwrap();
+        input
+            .store
+            .journal_append(
+                &lock,
+                &fusor_protocol::journal::JournalEntry::SupervisorStopped {
+                    reason: "stopped".into(),
+                },
+            )
+            .unwrap();
+        drop(lock);
+        input.resume = Some(id);
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let d = start_delegation(&input, user, Limits::default())
+            .await
+            .unwrap();
+        assert!(d.on.is_none(), "{}", d.status);
+        assert!(d.status.contains("no session start"), "{}", d.status);
     }
 
     #[tokio::test(flavor = "multi_thread")]

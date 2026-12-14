@@ -1832,6 +1832,18 @@ fn a_mode_switch_during_a_reload_survives_it() {
         });
 }
 
+#[tokio::test]
+async fn a_stopped_supervisor_cannot_apply_an_unrecorded_mode() {
+    let h = H::new(Opts::default()).await;
+    h.sup.stop_for_tests("journal failed");
+    h.sup.set_mode(PermissionMode::AcceptEdits);
+    assert_eq!(h.sup.mode(), PermissionMode::Default);
+    assert_eq!(
+        h.overlay.apply(&h.policy, None).mode,
+        PermissionMode::Default
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_running_task_keeps_its_mode_across_a_reload() {
     let h = reloading(true, Limits::default()).await;
