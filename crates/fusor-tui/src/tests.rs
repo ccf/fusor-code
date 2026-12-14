@@ -1916,3 +1916,37 @@ fn ctrl_o_mid_line_keeps_the_answer_line_whole() {
     let twelve = rows.iter().position(|(t, _)| t == "  12").unwrap();
     assert!(twelve < at, "{rows:?}");
 }
+
+#[tokio::test]
+async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
+    let key = |c| {
+        Ok(Event::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::NONE,
+        )))
+    };
+    let (tx, rx) = mpsc::channel(8);
+    let mut input = Input {
+        events: Some(rx),
+        ..Input::default()
+    };
+    // The first chat reads one key and ends with two more still queued.
+    {
+        let mut first = input.events();
+        tx.send((1, key('a'))).await.unwrap();
+        tx.send((1, key('b'))).await.unwrap();
+        tx.send((1, key('c'))).await.unwrap();
+        assert!(
+            matches!(first.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('a'))
+        );
+    }
+    assert!(input.paused.load(Ordering::Acquire));
+    // A key the reader had already read lands after the next chat has started.
+    let mut second = input.events();
+    tx.send((1, key('d'))).await.unwrap();
+    tx.send((2, key('z'))).await.unwrap();
+    assert!(
+        matches!(second.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('z')),
+        "only a key typed for this chat arrives"
+    );
+}

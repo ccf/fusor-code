@@ -23,7 +23,7 @@ mod transcript;
 
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
@@ -118,14 +118,21 @@ pub struct ChatEnd {
 /// Start reading only after the first inline viewport has been placed.
 #[derive(Default)]
 pub struct Input {
-    events: Option<mpsc::Receiver<std::io::Result<Event>>>,
+    events: Option<mpsc::Receiver<Stamped>>,
     paused: Arc<AtomicBool>,
+    /// Which reader's turn it is. Each chat or picker takes the next number, and an
+    /// event read during an earlier turn is dropped, not handed to the next reader.
+    turn: Arc<AtomicU64>,
 }
+
+/// An input event and the turn it was read in.
+type Stamped = (u64, std::io::Result<Event>);
 
 /// A chat or picker's turn to read. Dropping it also covers a picker
 /// interrupted by a signal, before the terminal returns to cooked mode.
 struct Events<'a> {
-    rx: &'a mut mpsc::Receiver<std::io::Result<Event>>,
+    rx: &'a mut mpsc::Receiver<Stamped>,
+    turn: u64,
     paused: &'a AtomicBool,
     hangup: tokio::time::Interval,
 }
@@ -146,7 +153,17 @@ impl Stream for Events<'_> {
                 return std::task::Poll::Ready(None);
             }
         }
-        events.rx.poll_recv(cx)
+        loop {
+            match events.rx.poll_recv(cx) {
+                // Typed for a chat that has ended: a line queued behind `/clear` must
+                // not be sent to the new lead, nor pick a session in the picker.
+                std::task::Poll::Ready(Some((turn, Ok(_)))) if turn != events.turn => {}
+                std::task::Poll::Ready(next) => {
+                    return std::task::Poll::Ready(next.map(|(_, event)| event));
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
     }
 }
 
@@ -158,10 +175,12 @@ impl Drop for Events<'_> {
 
 impl Input {
     fn events(&mut self) -> Events<'_> {
+        let turn = self.turn.fetch_add(1, Ordering::AcqRel) + 1;
         self.paused.store(false, Ordering::Release);
         let rx = self.events.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel(64);
             let paused = self.paused.clone();
+            let turns = self.turn.clone();
             // Crossterm's poll itself reads bytes. Don't leave it waiting for
             // the next key across a pause. An input sequence crossterm can't
             // parse can leave the reader blocked inside a read. If the chat
@@ -185,6 +204,9 @@ impl Input {
                     if paused.load(Ordering::Acquire) || tx.is_closed() {
                         continue;
                     }
+                    // Stamp before reading: an event read in one turn and sent
+                    // after the next has started still belongs to the old one.
+                    let turn = turns.load(Ordering::Acquire);
                     // Even with no new bytes there may be a resize or more
                     // keys buffered by the last read or cursor query.
                     let next = match event::poll(Duration::ZERO) {
@@ -198,7 +220,7 @@ impl Input {
                     };
                     wait = Duration::ZERO;
                     let failed = next.is_err();
-                    if tx.blocking_send(next).is_err() || failed {
+                    if tx.blocking_send((turn, next)).is_err() || failed {
                         break;
                     }
                 }
@@ -209,6 +231,7 @@ impl Input {
         hangup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Events {
             rx,
+            turn,
             paused: &self.paused,
             hangup,
         }
