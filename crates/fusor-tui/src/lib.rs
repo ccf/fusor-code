@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream};
+use crossterm::event::{self, Event};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
 use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
@@ -132,7 +132,15 @@ pub async fn run(launch: TuiLaunch) -> ChatEnd {
             return failed(code);
         }
     };
-    let ended = chat.run_loop(EventStream::new()).await;
+    // Keep input and drawing on the same task. EventStream's background reader can
+    // hold the input lock while an inline resize waits for the cursor position.
+    let events = futures::stream::try_unfold((), |()| async {
+        while !event::poll(Duration::ZERO)? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(Some((event::read()?, ())))
+    });
+    let ended = chat.run_loop(Box::pin(events)).await;
     leave(false);
     for line in ended.landing_outcomes {
         eprintln!("{line}");
@@ -221,8 +229,9 @@ struct Ended {
 struct Chat<B: Backend> {
     app: App,
     term: Terminal<B>,
-    /// The live region's height.
-    height: u16,
+    /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
+    recent: Vec<transcript::Row>,
+    last_size: Option<ratatui::layout::Size>,
     /// The supervisor's tasks and journal, when the session delegates.
     watcher: Option<Watcher>,
     /// The supervisor, which ends the run when the session ends.
@@ -406,7 +415,8 @@ impl<B: Backend> Chat<B> {
         Ok(Self {
             app,
             term,
-            height,
+            recent: Vec::new(),
+            last_size: None,
             watcher,
             landings: sup.clone().map(landings::Driver::new),
             sup,
@@ -481,7 +491,14 @@ impl<B: Backend> Chat<B> {
 
     fn draw_inner(&mut self) -> std::io::Result<()> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
-        let width = self.term.size().map_err(io)?.width;
+        let size = self.term.size().map_err(io)?;
+        let resized = self.last_size.replace(size).is_some_and(|old| old != size);
+        if resized {
+            // insert_before needs the new viewport before draw's automatic resize.
+            self.term.autoresize().map_err(io)?;
+        }
+        let area = self.term.get_frame().area();
+        let width = area.width;
         // A prompt too tall for the live region, or one with a diff, is written in full above
         // it, once.
         let diff = self
@@ -489,15 +506,18 @@ impl<B: Backend> Chat<B> {
             .approvals
             .current()
             .is_some_and(|r| diff::has_diff(&r.tool));
-        let rows = self
+        let rows = area
             .height
             .saturating_sub(status_height(&self.app, width) + self.app.panel.height());
         if diff || !prompt_fits(&self.app, width, rows) {
             self.app.announce_prompt();
         }
-        let rows = self.app.transcript.take_pending();
-        if !rows.is_empty() {
-            let lines = row_lines(&rows, width);
+        let start = if resized { 0 } else { self.recent.len() };
+        self.recent.extend(self.app.transcript.take_pending());
+        if start < self.recent.len() {
+            let lines = row_lines(&self.recent[start..], width);
+            self.recent
+                .drain(..self.recent.len().saturating_sub(resume::TAIL_LINES));
             let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             self.term
                 .insert_before(height, |buf| draw_lines(&lines, buf))

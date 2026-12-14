@@ -1190,6 +1190,41 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
     assert!(has(&s, "› Park and quit"), "{}", s.join("\n"));
 }
 
+/// The chat requested fourteen rows, but the terminal has only ten. A short command
+/// must still be readable while answering, with the full card in scrollback.
+#[tokio::test]
+async fn a_short_terminal_with_a_full_panel_keeps_the_approval_command() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let height = crate::render::LIVE_HEIGHT + MAX_ROWS as u16;
+    c.term = ratatui::Terminal::with_options(
+        ratatui::backend::TestBackend::new(120, 10),
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Inline(height),
+        },
+    )
+    .unwrap();
+    c.app.on_tasks(
+        (1..=6).map(|i| row(i, TaskState::Running)).collect(),
+        vec![],
+    );
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    c.app.on_request(
+        sidekick_req(&e.root, "Bash", json!({"command": "touch marker"})),
+        tx,
+    );
+    c.draw().unwrap();
+    let committed = c.committed();
+    let live = c.live_region();
+    assert!(has(&committed, "touch marker"), "{committed:?}\n{live}");
+    assert!(
+        live.contains("touch marker") && live.contains("[y] yes"),
+        "{live}"
+    );
+    c.app.approvals.clear();
+    c.quit().await;
+}
+
 /// The live region with everything in it at once on an 80x24 terminal: a full panel, a
 /// running tool row, a half-streamed answer, a held landing's row, a two-row status line and
 /// a four-line draft, then the command popup, then a sidekick's prompt for an edit. The

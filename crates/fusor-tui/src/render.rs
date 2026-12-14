@@ -14,18 +14,15 @@ use crate::approvals::{asker_label, lasting_choice, subject};
 use crate::markdown::wrap_line;
 use crate::transcript::{Kind, Row};
 
-/// The live region's height, in rows: room for the status line's two rows (three on a
-/// narrow terminal) with the old five above it.
+/// The live region's height, in rows. A narrow status can use more of this space.
 pub const LIVE_HEIGHT: u16 = 8;
 
-/// The most rows the status line takes; past them it is cut.
-const STATUS_ROWS: usize = 3;
-
-/// The status line's rows at `width`, at most [`STATUS_ROWS`].
+/// The status wraps between facts first. A single hint may still span several rows.
 fn status_rows(app: &App, width: u16) -> Vec<String> {
-    let mut rows = app.status_rows(width);
-    rows.truncate(STATUS_ROWS);
-    rows
+    app.status_rows(width)
+        .into_iter()
+        .flat_map(|row| wrap(&row, width))
+        .collect()
 }
 
 /// How many rows the status line takes at `width`.
@@ -76,7 +73,13 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     // The task panel, above the input (Ruling T9); never so tall it leaves no room.
     let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
-    panel.truncate(usize::from(available - status_h - editor.height));
+    // Leave the heading, command, scrollback pointer and choices in view on short screens.
+    let reserved = if app.approvals.current().is_some() {
+        4
+    } else {
+        editor.height
+    };
+    panel.truncate(usize::from((available - status_h).saturating_sub(reserved)));
     let panel_rows = u16::try_from(panel.len()).unwrap_or(0);
     let content = Rect {
         height: editor.y - area.y - panel_rows,
@@ -158,12 +161,20 @@ pub fn render(app: &App, frame: &mut Frame) {
         }
     }
     // The commands that complete what is typed, nearest the editor.
-    for (name, what) in app.popup() {
-        let what = format!(" {what}");
-        lines.push(Line::from(vec![
-            Span::styled(format!("{name:<13}"), Style::new().fg(Color::Cyan)),
-            Span::styled(what, Style::new().add_modifier(Modifier::DIM)),
-        ]));
+    let popup = app.popup();
+    let cyan = Style::new().fg(Color::Cyan);
+    if popup.len() > usize::from(content.height) {
+        let names: Vec<_> = popup.iter().map(|(name, _)| name.to_string()).collect();
+        for row in crate::status::pack(&names, usize::from(content.width)) {
+            lines.push(Line::styled(row, cyan));
+        }
+    } else {
+        for (name, what) in popup {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{name:<13}"), cyan),
+                Span::styled(format!(" {what}"), Style::new().add_modifier(Modifier::DIM)),
+            ]));
+        }
     }
     if app.quit_dialog.is_none() && app.files.open() {
         let files = &app.files;

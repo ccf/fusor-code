@@ -344,6 +344,16 @@ async fn prepare_resuming(
     {
         used.push(m.provider);
     }
+    let mut providers = Providers::new();
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if !print && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER") {
+        // The terminal rig runs without keys and never constructs a network client.
+        used.clear();
+        providers = providers.with(Arc::new(ScanningProvider {
+            inner: scripted_provider(path),
+            scanner: scanner.clone(),
+        }));
+    }
     for p in &used {
         if keys.get(*p).is_none() {
             let (var, what) = key_var(*p);
@@ -388,7 +398,6 @@ async fn prepare_resuming(
         return Err(exit::FAILED);
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
-    let mut providers = Providers::new();
     for p in &used {
         let key = SecretString::from(keys.get(*p).unwrap_or_default().to_owned());
         let base_url = settings.base_url(p.as_str());
@@ -693,6 +702,39 @@ fn resumable(
         return Err(exit::USAGE);
     }
     Ok(meta)
+}
+
+/// The terminal rig writes [hold, blocks], one assistant content block per request.
+#[cfg(all(feature = "test-rig", debug_assertions))]
+fn scripted_provider(path: &str) -> Arc<dyn Provider> {
+    use fusor_agent::{FakeProvider, HeldProvider, ScriptedTurn};
+    use fusor_protocol::{ContentBlock, Message, Role, StopReason};
+
+    let file = std::fs::File::open(path).expect("open the terminal rig script");
+    let (hold, blocks): (bool, Vec<ContentBlock>) =
+        serde_json::from_reader(file).expect("read the terminal rig script");
+    let turns = blocks
+        .into_iter()
+        .map(|block| {
+            let stop = match block {
+                ContentBlock::ToolUse { .. } => StopReason::ToolUse,
+                _ => StopReason::EndTurn,
+            };
+            Ok(ScriptedTurn {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![block],
+                },
+                usage: Default::default(),
+                stop,
+            })
+        })
+        .collect();
+    if hold {
+        Arc::new(HeldProvider::new(turns))
+    } else {
+        Arc::new(FakeProvider::new(turns))
+    }
 }
 
 /// The client for `provider` at `base_url`, or at the provider's own endpoint when no
