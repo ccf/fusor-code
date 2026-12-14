@@ -711,6 +711,28 @@ fn names(cell: &str, s: S) -> bool {
 }
 
 #[test]
+fn security_doc_names_each_permission_mode() {
+    use fusor_policy::PermissionMode;
+
+    let security = include_str!("../../../SECURITY.md");
+    for mode in [
+        PermissionMode::Default,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Plan,
+        PermissionMode::DontAsk,
+        PermissionMode::BypassPermissions,
+        PermissionMode::Auto,
+    ] {
+        let name = mode.name();
+        assert_eq!(PermissionMode::parse(name), Some(mode));
+        assert!(
+            security.contains(&format!("`{name}`")),
+            "SECURITY.md must name the permission mode {name}"
+        );
+    }
+}
+
+#[test]
 fn every_row_of_the_spec_table_is_implemented() {
     let all = spec_rows();
     let landing = all

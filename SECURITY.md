@@ -1,0 +1,141 @@
+# Fusor security
+
+## Report a vulnerability
+
+Open the [Security tab](https://github.com/ccf/fusor-code/security) on GitHub
+and choose **Report a vulnerability**. Keep details out of public issues and
+pull requests.
+
+Include your Fusor version or commit, OS, permission mode, relevant flags and
+settings, and steps to reproduce. Describe what you expected, what happened
+and the impact. Use dummy keys and remove secrets and private code from logs.
+
+Maintainers will follow up privately to reproduce the issue and coordinate a
+fix and disclosure date. Please keep details private for 90 days from your
+report or until a fix is public, whichever comes first.
+
+## Scope
+
+Failures of folder trust, command approvals, file access, task checkouts,
+merges or landings are **in scope**, as are leaks through logs or provider
+requests.
+
+Poor model answers alone, bugs confined to third-party services or project
+scripts, and the limits below are **out of scope**. Report any new impact
+beyond those limits.
+
+## Known gaps in this build
+
+**This build has no OS sandbox or network proxy.** Enabling the sandbox in
+user settings stops the run.
+
+- Lead, sidekick and gate commands run as you and can access files outside
+  the checkout or send data that Fusor never scans. Use a disposable VM with
+  restricted networking for untrusted work.
+- Detached processes can survive cleanup. Discard the VM after the run.
+
+### Folder trust
+
+Interactive and `-p` sessions check folder trust before loading project
+settings and instructions or calling a model. `--trust` covers the project
+root and all subfolders for one run. `fusor trust` saves that grant.
+
+- Trust survives branch changes. Check project permission rules, instructions
+  and scripts before granting trust and after switching branches.
+- Files and tool output can mislead a model through prompt injection. The
+  planned sandbox, injection and safety scenario tests are missing, so review
+  proposed commands and changes yourself.
+
+### Permissions
+
+Fusor starts in `default` unless settings or `--permission-mode` override it.
+The interactive lead normally asks before editing. `acceptEdits` allows
+ordinary project edits. `plan` blocks edits and limits commands to those
+classified as read-only. `dontAsk` denies actions that need approval.
+
+- **There is no `auto` reviewer.** Run interactively to answer approval
+  prompts, since `-p` refuses tool calls that need approval even in `auto`.
+- `bypassPermissions` skips many prompts, including some for protected files.
+  Use it only in isolation.
+
+### Command approvals
+
+Fusor checks each parsed command against deny rules first, then ask rules,
+then allow rules. Read-only and explicitly allowed commands can run without
+a prompt.
+
+- **Wildcards** span spaces. Prefer a specific rule over `Bash(make *)` or
+  `Bash(make:*)`, which match `make` alone and with arguments.
+- **Lasting approvals** can grant each part of a compound command separately
+  for the task or session. Approve once if scripts could change.
+- A command in your message on its own line or in backticks can count as
+  approval for a delegated task's **acceptance check**. Quote only commands
+  you would approve.
+
+### What the parser can miss
+
+- If Fusor cannot parse a loop header, one prompt can hide a denial in the
+  body. Reject the loop and ask for separate commands.
+- Builds, tests, package scripts, Git hooks and configured diff or merge tools
+  can run unseen code, including a push or deployment. Inspect them first,
+  since changes can run before merge approval.
+- Fusor can miss directory changes with `make -C` or `env -C` and mistake
+  programs supplied through files or standard input for data. Check the
+  working directory, input files and redirections.
+- Deletion checks can miss protected files under `.git`, deep in a directory,
+  or targeted through variables, braces, `find -delete` or `xargs rm`.
+  Verify targets and back up first.
+- Deep or non-ASCII paths and malformed globs can slow checks, and large
+  trees of links can trigger prompts. Narrow the paths and retry.
+
+### Keys and secrets
+
+`fusor setup` saves accepted keys you enter in `~/.fusor/credentials.json`
+as plain text (mode `0600`, under `$FUSOR_HOME` if set). Fusor refuses to
+load the file if the group or others have any permissions. Environment keys
+take precedence and setup never saves them.
+
+- Programs running as you can read the key file. Use keys with spending limits.
+- Fusor strips provider keys and secret-named variables from command
+  environments, but on macOS other processes running as you can read Fusor's
+  starting environment. Remove unrelated secrets before launch.
+- `.fusorignore` filters tool reads and task checkouts, but scripts can reach
+  ignored files and committed copies in Git objects. Keep secrets outside the
+  repo and its history.
+- Fusor can miss a `.gitignore` exception that brings back a secret file.
+  Review `!` patterns with POSIX character classes by hand.
+- Git fetch, pull and push can reveal remote URLs even after stripping
+  credentials. Keep sensitive details out of those URLs.
+
+### Redaction
+
+Fusor masks known secrets, selected token formats and PEM private keys in
+tool results before logging or sending them. Known secrets are provider keys
+and values of secret-named environment variables, each at least eight
+characters long.
+
+- Short, unknown, split or encoded secrets can slip through. Keep them out
+  of command output.
+- Fusor can log model replies unchanged. Check logs before sharing them.
+- Fusor blocks known values in model requests, but a typed token can be saved
+  and sent if only its format matches. Never paste secrets into prompts.
+
+### Where code goes
+
+The lead provider gets your prompt and conversation. A sidekick provider gets
+the task brief and plan context. Both can receive instructions, paths, tool
+definitions and results, including source code and command output. OpenAI
+and OpenRouter also receive a session ID.
+
+With both direct keys, the default pairing sends lead requests to Anthropic
+and sidekick requests to OpenAI. Otherwise an OpenRouter key routes both
+through OpenRouter to those providers. With only an Anthropic key, Anthropic
+handles both.
+
+- Settings and flags can change providers without a separate confirmation.
+  Check both models before sending code or run only the lead with
+  `--no-delegate`.
+- A custom provider URL receives the key even during setup. Verify the endpoint
+  before running `fusor setup`.
+- OpenRouter requests set `data_collection` to `deny` but do not require zero
+  retention by default. Check provider policies before sharing private code.

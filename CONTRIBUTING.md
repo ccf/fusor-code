@@ -31,6 +31,7 @@ BSD-3-Clause, ISC, Unicode-3.0 or Zlib. `deny.toml` rejects anything else.
 
 ## Workflow
 
+- Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 - Every change lands through a pull request from a branch off an up-to-date
   `main`.
 - Write the failing test first, then the code that makes it pass.

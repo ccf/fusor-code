@@ -151,6 +151,8 @@ its sidekick sessions as well as the lead's.
 
 ## Security notes
 
+This build has no OS sandbox. See [SECURITY.md](SECURITY.md) to report a flaw.
+
 Fusor reads your Anthropic key from `ANTHROPIC_API_KEY`. Commands the agent runs
 never get it: they start with provider keys and secret-named variables removed
 from their environment.
