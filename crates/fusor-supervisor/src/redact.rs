@@ -255,8 +255,16 @@ mod tests {
                 "field {i}: {text}"
             );
         }
-        let typed = JournalEntry::HumanMessage { text: with() };
-        assert_eq!(super::journal_entry(&s, &typed), typed);
+        for unchanged in [
+            JournalEntry::HumanMessage { text: with() },
+            JournalEntry::StepRaised {
+                step: StepId(1),
+                usd: rust_decimal::Decimal::new(125, 2),
+                secs: 600,
+            },
+        ] {
+            assert_eq!(super::journal_entry(&s, &unchanged), unchanged);
+        }
     }
 
     /// A result with one of each free-text field, none holding anything to redact.

@@ -1,7 +1,8 @@
 //! Recovery of a delegated session after reconcile and the lead's reopen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use fusor_agent::Inbox;
 use fusor_git::task_fs::create_private_dir;
@@ -9,15 +10,58 @@ use fusor_protocol::LogEvent;
 use fusor_protocol::journal::{BranchState, JournalEntry as J, RecordedAnswer};
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{
-    CheckOutcome, ClaimedStatus, Flag, GitSha, SidekickReport, TaskId, TaskState as S,
+    CheckOutcome, ClaimedStatus, Flag, GitSha, SidekickReport, StepId, TaskId, TaskState as S,
     parse_model_input,
 };
 use fusor_store::JournalRecord;
 use fusor_tools::reap::TaskMark;
+use rust_decimal::Decimal;
 
-use super::{Next, State, Supervisor, SupervisorDeps, SupervisorError, lock};
+use super::{MoveError, Next, State, Supervisor, SupervisorDeps, SupervisorError, lock};
 use crate::admit::kind_name;
 use crate::machine::{self, Event};
+
+/// A step has one clock even when split siblings work concurrently. Open an
+/// interval on the first entry and close it on the last exit.
+#[derive(Default)]
+struct Intervals {
+    active: usize,
+    spans: Vec<(SystemTime, Option<SystemTime>)>,
+}
+
+impl Intervals {
+    fn moved(&mut self, was: bool, now: bool, at: SystemTime) {
+        if was == now {
+            return;
+        }
+        if now {
+            if self.active == 0 {
+                self.spans.push((at, None));
+            }
+            self.active += 1;
+        } else {
+            self.active -= 1;
+            if self.active == 0
+                && let Some(last) = self.spans.last_mut()
+            {
+                last.1 = Some(at);
+            }
+        }
+    }
+
+    fn elapsed(&self, now: SystemTime) -> Duration {
+        self.spans
+            .iter()
+            .map(|&(start, end)| end.unwrap_or(now).duration_since(start).unwrap_or_default())
+            .sum()
+    }
+
+    fn contains(&self, at: SystemTime) -> bool {
+        self.spans
+            .iter()
+            .any(|&(start, end)| start <= at && end.is_none_or(|t| at <= t))
+    }
+}
 
 impl Supervisor {
     /// Reopens delegation on the lead's existing integration branch. The caller runs
@@ -35,13 +79,21 @@ impl Supervisor {
         lock(&self.state).last_stop_reason.clone()
     }
 
-    /// Why a task remains parked, as recorded by the run that parked it.
+    /// Why a task remains parked, including a failed restart on this resume.
     pub fn parked_reason(&self, task: TaskId) -> Option<String> {
         let st = lock(&self.state);
         if st.tasks.get(&task)?.state != S::Parked {
             return None;
         }
         st.parked_reasons.get(&task).cloned()
+    }
+
+    /// A task left in the journal for reconcile, listed but not run.
+    pub fn unreconciled(&self, task: TaskId) -> bool {
+        lock(&self.state)
+            .tasks
+            .get(&task)
+            .is_some_and(|t| t.unreconciled)
     }
 }
 
@@ -103,16 +155,30 @@ impl Supervisor {
             + 1;
         let active = self.fold(&mut st, journal)?;
         let mut drivers = Vec::new();
+        let mut decisions = Vec::new();
         for id in active {
-            let state = st.tasks[&id].state;
-            let state = if matches!(state, S::Parked | S::Waiting | S::Running) {
-                self.move_locked(&mut st, id, Event::Restart)
-                    .map_err(|e| SupervisorError::Resume(self.move_error(&st, id, "restart", e)))?
-            } else {
-                state
+            // A Restart into MergeQueue already enqueues through move_locked.
+            if st.tasks[&id].state == S::MergeQueue {
+                self.enqueue_locked(&mut st, id);
+                continue;
+            }
+            let state = match self.move_locked(&mut st, id, Event::Restart) {
+                Ok(state) => state,
+                // A failed journal stops the entire supervisor (Ruling 63).
+                Err(MoveError::Stopped(e)) => return Err(SupervisorError::Resume(e.message())),
+                Err(e) => {
+                    let reason = match e {
+                        MoveError::Invalid(i) if i.why == machine::Why::NoSavedState => {
+                            "restart failed because the task has no valid saved state".into()
+                        }
+                        _ => self.move_error(&st, id, "restart", e),
+                    };
+                    st.parked_reasons.insert(id, reason);
+                    continue;
+                }
             };
             match state {
-                S::MergeQueue => self.enqueue_locked(&mut st, id),
+                S::LeadDecision => decisions.push((id, st.tasks[&id].cx.saved)),
                 S::Queued
                 | S::Setup
                 | S::Running
@@ -133,6 +199,19 @@ impl Supervisor {
         }
         self.sync_write_roots(&st);
         drop(st);
+        for (id, saved) in decisions {
+            let reason = if saved == Some(S::Running) {
+                "The retry for this attempt has already been used."
+            } else {
+                "The task was waiting for a lead decision when it was parked."
+            };
+            self.failure_event(
+                id,
+                S::LeadDecision,
+                "needs a decision after restart",
+                reason,
+            );
+        }
         for (id, state) in drivers {
             let sup = self.clone();
             self.spawn_driver(id, 0, async move { sup.resume_driver(id, state).await });
@@ -149,6 +228,10 @@ impl Supervisor {
     ) -> Result<Vec<TaskId>, SupervisorError> {
         let mut marks = BTreeMap::new();
         let mut spend = BTreeMap::new();
+        let mut unsettled = BTreeSet::new();
+        let mut splitting = BTreeSet::new();
+        let mut running = BTreeMap::<StepId, Intervals>::new();
+        let mut takeovers = BTreeMap::<StepId, Intervals>::new();
         for r in journal {
             match &r.entry {
                 J::Plan { entry } => {
@@ -169,7 +252,12 @@ impl Supervisor {
                     envelope,
                     brief,
                 } => {
-                    self.insert_claim(st, envelope.clone(), brief.clone(), None);
+                    // Split writes the children's shares into their briefs and
+                    // claims them all before the next move on the step.
+                    let share = splitting
+                        .contains(&envelope.plan_ref.step)
+                        .then(|| Decimal::new(i64::from(brief.budget.usd_cents), 2));
+                    self.insert_claim(st, envelope.clone(), brief.clone(), share);
                     if let Some(t) = st.tasks.get_mut(task) {
                         t.claimed_at = r.ts.into();
                         t.busy = false;
@@ -191,6 +279,29 @@ impl Supervisor {
                     event,
                     attempt,
                 } => {
+                    if let Some(t) = st.tasks.get(task) {
+                        // Slot and approval waits have no moves, so count all
+                        // of Running to err on the high side.
+                        let work = |s| matches!(s, S::Running | S::Gates);
+                        let takeover = |s| matches!(s, S::Takeover | S::TakeoverGates);
+                        running.entry(t.step).or_default().moved(
+                            work(t.state),
+                            work(*to),
+                            r.ts.into(),
+                        );
+                        if takeover(t.state) || takeover(*to) {
+                            takeovers.entry(t.step).or_default().moved(
+                                takeover(t.state),
+                                takeover(*to),
+                                r.ts.into(),
+                            );
+                        }
+                        if event == "Split" {
+                            splitting.insert(t.step);
+                        } else {
+                            splitting.remove(&t.step);
+                        }
+                    }
                     moved(st, *task, *from, *to, event, *attempt);
                 }
                 J::Parked { task, reason } => {
@@ -200,6 +311,7 @@ impl Supervisor {
                 J::StepSpend { step, usd } => {
                     spend.insert(*step, *usd);
                 }
+                J::StepRaised { step, usd, secs } => Self::apply_raise(st, *step, *usd, *secs),
                 J::TaskResult { task, result } => {
                     if let Some(t) = st.tasks.get_mut(task) {
                         t.delivered = true;
@@ -238,7 +350,11 @@ impl Supervisor {
                         yes: !matches!(answer.answer, RecordedAnswer::No { .. }),
                     });
                 }
+                J::MergeIntent { task, .. } => {
+                    unsettled.insert(*task);
+                }
                 J::Merged { task, commit } => {
+                    unsettled.remove(task);
                     if let Some(t) = st.tasks.get(task) {
                         let record = crate::queue::MergeRecord {
                             step: t.step,
@@ -257,6 +373,31 @@ impl Supervisor {
             if let Some(s) = st.steps.get(&step) {
                 s.meter.charge(usd);
                 self.session_meter.charge(-usd);
+            }
+        }
+        let now = self.clock.utc_now().into();
+        for (step, work) in running {
+            st.steps[&step].clock.add_elapsed(work.elapsed(now));
+        }
+        if !takeovers.is_empty() {
+            let log = self
+                .store
+                .read_log(self.lead.id())
+                .map_err(|e| SupervisorError::Resume(e.to_string()))?;
+            let seen = self.lead_spent(st);
+            for (step, periods) in takeovers {
+                let mut meter = self.takeover_meter(st.steps[&step].budget, seen);
+                meter.clock.add_elapsed(periods.elapsed(now));
+                // Each concurrent takeover pays the lead's usage in full.
+                // An unpriced billed attempt cannot safely leave budget free.
+                meter.spent = fusor_agent::billed_attempts(&log, &self.prices)
+                    .filter(|(r, _)| periods.contains(r.ts.into()))
+                    .map(|(_, cost)| cost)
+                    .sum::<Option<Decimal>>()
+                    .unwrap_or(meter.limit);
+                if let Some(s) = st.steps.get_mut(&step) {
+                    s.takeover = Some(meter);
+                }
             }
         }
         // Keep references to previous attempts for retry notes and takeovers. A
@@ -278,14 +419,29 @@ impl Supervisor {
         }
         let mut active = Vec::new();
         for (&id, task) in &mut st.tasks {
-            let state = task.state;
-            if state.is_terminal()
-                || (state == S::Parked
-                    && !matches!(
+            // Only reconcile can settle an intent or confirm that an orphan's
+            // processes are gone. Leave all other live states as it found them.
+            if task.state.is_terminal() {
+                continue;
+            }
+            let entering_queue = match task.state {
+                S::Parked => {
+                    if !matches!(
                         st.parked_reasons.get(&id).map(String::as_str),
                         Some("orphaned" | "user_quit")
-                    ))
-            {
+                    ) {
+                        continue;
+                    }
+                    task.cx.saved == Some(S::MergeQueue)
+                }
+                S::MergeQueue => true,
+                _ => {
+                    task.unreconciled = true;
+                    continue;
+                }
+            };
+            if entering_queue && unsettled.contains(&id) {
+                task.unreconciled = true;
                 continue;
             }
             let name = format!("{}/{id}", self.session);

@@ -122,6 +122,18 @@ impl ReconcileReport {
     pub fn session(&self, id: &str) -> Option<&SessionReconciled> {
         self.sessions.iter().find(|s| s.session == id)
     }
+
+    /// Failures during this session's recovery, or the error that prevented it
+    /// from being read or locked in the first place.
+    pub fn session_error(&self, id: &str) -> Option<String> {
+        if let Some(s) = self.session(id) {
+            return (!s.errors.is_empty()).then(|| s.errors.join("; "));
+        }
+        self.errors
+            .iter()
+            .find(|(session, _)| session == id)
+            .map(|(_, error)| error.clone())
+    }
 }
 
 /// Reconciles every lead session of `user`'s repo whose live lock is free (Ruling 38), as

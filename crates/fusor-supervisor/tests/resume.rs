@@ -12,8 +12,10 @@ mod resume {
     use fusor_agent::CreatedSession;
     use fusor_protocol::journal::{JournalEntry as J, LandingId};
     use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId, TaskState as S};
+    use fusor_provider::retry::Clock;
     use fusor_supervisor::landing::{LandingOutcome, LandingState, Resolution, Resolver};
     use fusor_supervisor::{RunEnd, Supervisor, reconcile};
+    use rust_decimal::Decimal;
     use serde_json::json;
 
     async fn until(mut ready: impl FnMut() -> bool) {
@@ -29,6 +31,14 @@ mod resume {
     // As in --continue, reconcile runs with the lock free. Only the new supervisor
     // holds the reopened lead, so a second restart exercises the journal again.
     async fn reopen(h: H) -> H {
+        resume_with(h, true, |_| {}).await
+    }
+
+    async fn resume_with(
+        h: H,
+        reconcile_first: bool,
+        edit: impl FnOnce(&mut [fusor_store::JournalRecord]),
+    ) -> H {
         let id = *h.lead.id();
         let H {
             repo,
@@ -41,10 +51,13 @@ mod resume {
         } = h;
         drop((sup, inbox, lead));
         until(|| repo.store.lock_session(&id).unwrap().is_some()).await;
-        let report = reconcile::run(&repo.store, &repo.paths(None), &repo.repo, None).await;
-        assert!(report.errors.is_empty(), "{report:?}");
+        if reconcile_first {
+            let report = reconcile::run(&repo.store, &repo.paths(None), &repo.repo, None).await;
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
         let lead = CreatedSession::reopen(&repo.store, &id).unwrap();
-        let journal = repo.store.read_journal(&id).unwrap();
+        let mut journal = repo.store.read_journal(&id).unwrap();
+        edit(&mut journal);
         let (d, nonces, stored, meter, overlay, policy, cancel, clock) =
             deps(&repo, &mut Opts::default(), &router, &approver, &lead);
         let fusorignore = d.fusorignore.clone();
@@ -72,7 +85,13 @@ mod resume {
     }
 
     fn claim(h: &H, n: u32) {
+        claim_on(h, n, n, 100);
+    }
+
+    fn claim_on(h: &H, n: u32, step: u32, cents: u32) {
         let task = TaskId(n);
+        let mut brief = done_brief();
+        brief.budget.usd_cents = cents;
         append(
             h,
             J::TaskClaimed {
@@ -86,11 +105,11 @@ mod resume {
                         .unwrap()
                         .unwrap(),
                     plan_ref: PlanRef {
-                        step: StepId(n),
+                        step: StepId(step),
                         version: 1,
                     },
                 },
-                brief: done_brief(),
+                brief,
             },
         );
     }
@@ -118,6 +137,111 @@ mod resume {
                 _ => None,
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_merge_intent_is_not_enqueued_again() {
+        let h = H::new(Opts::default()).await;
+        let tip = h
+            .repo
+            .harness
+            .resolve(h.sup.integration_ref())
+            .unwrap()
+            .unwrap();
+        for n in [1, 3] {
+            claim(&h, n);
+            moved(&h, n, S::Review, S::MergeQueue, "Accept");
+            append(
+                &h,
+                J::MergeIntent {
+                    task: TaskId(n),
+                    tip_before: tip.clone(),
+                    commit: tip.clone(),
+                    patch_id: "pending".into(),
+                },
+            );
+        }
+        // An advance that failed twice already left the queue. Its pending
+        // decision can still come back without retrying the merge.
+        moved(&h, 3, S::MergeQueue, S::MergeQueue, "MergeFlaky");
+        moved(&h, 3, S::MergeQueue, S::LeadDecision, "MergeFlaky");
+        // A later entry with no intent must still run. Neither synthetic task
+        // has a capture, so any merge attempt will send it to LeadDecision.
+        claim(&h, 2);
+        moved(&h, 2, S::Review, S::MergeQueue, "Accept");
+        let h = reopen(h).await;
+        h.until_state_within(2, S::LeadDecision, 60).await;
+        assert_eq!(h.sup.task_rows()[0].state, S::MergeQueue);
+        assert_eq!(h.sup.task_state(TaskId(3)), Some(S::LeadDecision));
+        let report = tokio::time::timeout(Duration::from_secs(5), h.sup.end_run(RunEnd::Quit))
+            .await
+            .unwrap();
+        assert_eq!(report.queued, [TaskId(1)]);
+    }
+
+    #[tokio::test]
+    async fn a_task_reconcile_left_running_is_not_restarted() {
+        let h = H::new(Opts::default()).await;
+        claim(&h, 1);
+        moved(&h, 1, S::Queued, S::Running, "SlotFree");
+        claim(&h, 2);
+        moved(&h, 2, S::Queued, S::Running, "SlotFree");
+        moved(&h, 2, S::Running, S::Waiting, "ProviderLimit");
+        // Reconcile failed before it could orphan either task.
+        let h = resume_with(h, false, |_| {}).await;
+        assert!(restarts(&h).is_empty());
+        assert_eq!(
+            h.sup
+                .task_rows()
+                .iter()
+                .map(|r| r.state)
+                .collect::<Vec<_>>(),
+            [S::Running, S::Waiting]
+        );
+        tokio::task::yield_now().await;
+        assert!(!h.sup.task_holds_slot(TaskId(1)));
+        assert!(h.router.sidekick_requests("t1").is_empty());
+        let out = h
+            .tool(
+                "Delegate",
+                json!({"action":"cancel","task":"t1","reason":"stop"}),
+            )
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(h.sup.end_run(RunEnd::Quit).await.parked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restart_into_lead_decision_tells_the_lead() {
+        let h = H::new(Opts::default()).await;
+        claim(&h, 1);
+        moved(&h, 1, S::Queued, S::Running, "SlotFree");
+        moved(&h, 1, S::Running, S::Running, "Crashed");
+        let h = reopen(h).await;
+        assert_eq!(restarts(&h), [(S::Parked, S::LeadDecision)]);
+        let events = h.inbox.at_safe_point().await.events;
+        assert!(
+            events.iter().any(|e| e
+                .text
+                .contains(r#"kind="task" task="t1" state="lead_decision" status="failed""#)),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_failed_restart_does_not_stop_the_others() {
+        let h = H::new(Opts::default()).await;
+        claim(&h, 1);
+        // Missing the move into Waiting, so there is no state to return to.
+        moved(&h, 1, S::Waiting, S::Parked, "Orphaned");
+        claim(&h, 2);
+        moved(&h, 2, S::Running, S::Review, "GatesPassed");
+        let h = reopen(h).await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Parked));
+        let reason = h.sup.parked_reason(TaskId(1)).unwrap();
+        assert!(reason.contains("saved state"), "{reason}");
+        assert_eq!(restarts(&h), [(S::Parked, S::Review)]);
+        assert_eq!(h.sup.task_state(TaskId(2)), Some(S::Review));
     }
 
     #[tokio::test]
@@ -223,6 +347,122 @@ mod resume {
         assert!(h.next_events().await.is_some());
         assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Running));
         h
+    }
+
+    #[tokio::test]
+    async fn a_raised_budget_survives_resume() {
+        let h = running().await;
+        moved(&h, 1, S::Running, S::LeadDecision, "BudgetEnded");
+        let h = reopen(h).await;
+        h.inbox.at_safe_point().await;
+        h.router.sidekick("t1", vec![pause()]);
+        let out = h
+            .tool(
+                "TaskReview",
+                json!({"action": "raise_budget", "task": "t1"}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(h.next_events().await.is_some());
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+        append(
+            &h,
+            J::StepSpend {
+                step: StepId(1),
+                usd: Decimal::ONE,
+            },
+        );
+        h.router.sidekick("t1", writes_done("finished"));
+        let h = resume_with(h, true, |journal| {
+            // Both the original dollar and the original 600 s have been spent.
+            let start = journal
+                .iter_mut()
+                .find(|r| matches!(r.entry, J::TaskMoved { to: S::Running, .. }))
+                .unwrap();
+            start.ts -= chrono::Duration::seconds(610);
+        })
+        .await;
+        let events = h.next_events().await.unwrap();
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Review), "{events:?}");
+        assert_eq!(h.router.sidekick_requests("t1").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_split_childs_share_survives_resume() {
+        let h = H::new(Opts::default()).await;
+        claim(&h, 1);
+        moved(&h, 1, S::LeadDecision, S::Cancelled, "Split");
+        claim_on(&h, 2, 1, 50);
+        claim_on(&h, 3, 1, 50);
+        moved(&h, 2, S::LeadDecision, S::Cancelled, "Rebrief");
+        claim_on(&h, 4, 1, 85);
+        moved(&h, 3, S::Gates, S::Review, "GatesPassed");
+        moved(&h, 4, S::Gates, S::Review, "GatesPassed");
+        let h = reopen(h).await;
+        for n in [2, 3] {
+            assert_eq!(h.sup.task_budget(TaskId(n)), Some(Decimal::new(50, 2)));
+        }
+        assert_eq!(
+            h.sup.task_budget(TaskId(4)),
+            None,
+            "a rebrief has no separate share"
+        );
+    }
+
+    #[tokio::test]
+    async fn step_and_takeover_clocks_continue_after_resume() {
+        let h = H::new(Opts {
+            lead: vec![end("done")],
+            ..Opts::default()
+        })
+        .await;
+        claim(&h, 1);
+        moved(&h, 1, S::Queued, S::Running, "SlotFree");
+        moved(&h, 1, S::Running, S::Gates, "ReportDone");
+        moved(&h, 1, S::Gates, S::LeadDecision, "GatesFailed");
+        moved(&h, 1, S::LeadDecision, S::Takeover, "TakeOver");
+        h.run_lead("finish").await;
+        let paid = h.meter.spent();
+        assert!(paid > Decimal::ZERO);
+        moved(&h, 1, S::Takeover, S::TakeoverGates, "TakeoverDone");
+        moved(&h, 1, S::TakeoverGates, S::Takeover, "TakeoverGatesFail");
+        let h = resume_with(h, true, |journal| {
+            // The lead's logged turn falls inside the takeover. The
+            // step ran for 90 s, then waited 20 s. Takeover used 590 of 600 s.
+            let end = journal.last().unwrap().ts;
+            for r in journal {
+                if let J::TaskMoved { to, event, .. } = &r.entry {
+                    let ago = match to {
+                        S::Running => 700,
+                        S::Gates => 640,
+                        S::LeadDecision => 610,
+                        S::Takeover if event == "TakeOver" => 590,
+                        S::TakeoverGates => 15,
+                        S::Takeover => 5,
+                        S::Parked => 0,
+                        _ => unreachable!(),
+                    };
+                    r.ts = end - chrono::Duration::seconds(ago);
+                }
+            }
+        })
+        .await;
+        let status = h
+            .tool("Delegate", json!({"action": "status", "task": "t1"}))
+            .await;
+        let rows: serde_json::Value = serde_json::from_str(&status.content).unwrap();
+        assert_eq!(rows[0]["elapsed_s"], 90);
+        assert_eq!(h.sup.takeover_spent(TaskId(1)), Some(paid));
+        h.clock.sleep(Duration::from_secs(9)).await;
+        h.inbox.at_safe_point().await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+        h.clock.sleep(Duration::from_secs(1)).await;
+        let events = h.inbox.at_safe_point().await.events;
+        assert_eq!(
+            h.sup.task_state(TaskId(1)),
+            Some(S::Abandoned),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]

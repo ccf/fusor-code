@@ -30,6 +30,8 @@ pub(crate) struct Task {
     pub brief: TaskBrief,
     pub envelope: TaskEnvelope,
     pub state: TaskState,
+    /// Reconcile left this task alone. No driver or queue entry owns it.
+    pub unreconciled: bool,
     pub counters: TaskCounters,
     pub cx: Cx,
     /// `<tasks root>/<session>/<task>`.
@@ -144,6 +146,9 @@ pub(crate) struct Task {
 impl Task {
     /// Whether the runtime advances the task without the lead (Ruling 51).
     pub fn runtime_advances(&self) -> bool {
+        if self.unreconciled {
+            return false;
+        }
         self.busy
             || self.paused.is_none()
                 && !self.merge_deferred
@@ -159,9 +164,9 @@ impl Task {
                 )
     }
 
-    /// Whether the task is not finished: neither terminal nor Parked.
+    /// Whether the supervisor is responsible for a nonterminal, unparked task.
     pub fn live(&self) -> bool {
-        !self.state.is_terminal() && self.state != TaskState::Parked
+        !self.unreconciled && !self.state.is_terminal() && self.state != TaskState::Parked
     }
 }
 

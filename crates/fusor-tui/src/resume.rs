@@ -170,7 +170,21 @@ pub fn resume_notes(
         }
         return reconcile_notes(&report);
     }
+    // Explain the fallback even when recovery stopped before it parked any tasks.
+    // Keep this session's errors out of the general notes to avoid showing them twice.
+    let error = report.session_error(&id);
+    if error.is_some() {
+        if let Some(s) = report.sessions.iter_mut().find(|s| s.session == id) {
+            s.errors.clear();
+        }
+        report.errors.retain(|(session, _)| *session != id);
+    }
     let mut out = reconcile_notes(&report);
+    if let Some(error) = error {
+        out.push(format!(
+            "delegation is off because this session could not be reconciled. {error}"
+        ));
+    }
     match report.session(&id).map_or(0, |s| s.orphaned.len()) {
         0 => {}
         1 => out.push("delegation is off. 1 task remains parked".into()),
@@ -184,6 +198,10 @@ pub(crate) fn task_note(sup: &Supervisor, row: &TaskRow) -> Option<String> {
     let id = row.id;
     if row.state.is_terminal() {
         return None;
+    }
+    if sup.unreconciled(id) {
+        let state = crate::panel::state_text(row.state, row.paused.as_ref());
+        return Some(format!("{id} left in {state} pending reconciliation"));
     }
     if row.state == TaskState::Parked {
         return Some(match sup.parked_reason(id) {

@@ -23,12 +23,21 @@ pub fn billed_costs(
     log: &[LogRecord],
     prices: &PriceTable,
 ) -> impl Iterator<Item = Option<Decimal>> {
+    billed_attempts(log, prices).map(|(_, cost)| cost)
+}
+
+/// As [`billed_costs`], retaining the record so a caller can attribute usage
+/// to a particular interval of the session.
+pub fn billed_attempts<'a>(
+    log: &'a [LogRecord],
+    prices: &PriceTable,
+) -> impl Iterator<Item = (&'a LogRecord, Option<Decimal>)> {
     let mut requested = None;
     log.iter().filter_map(move |r| {
         match &r.event {
             LogEvent::SessionStarted { meta } => requested = Some(&meta.model),
             LogEvent::SessionResumed { model, .. } => requested = Some(model),
-            LogEvent::ModelTurn { cost_usd, .. } => return Some(Some(*cost_usd)),
+            LogEvent::ModelTurn { cost_usd, .. } => return Some((r, Some(*cost_usd))),
             LogEvent::ProviderError {
                 model,
                 usage: Some(usage),
@@ -38,7 +47,7 @@ pub fn billed_costs(
                     .as_ref()
                     .or(requested)
                     .and_then(|m| prices.lookup_ref(m));
-                return Some(price.map(|p| turn_cost(p, usage)));
+                return Some((r, price.map(|p| turn_cost(p, usage))));
             }
             _ => {}
         }

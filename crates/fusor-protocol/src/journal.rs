@@ -281,6 +281,12 @@ pub enum JournalEntry {
         step: StepId,
         usd: Decimal,
     },
+    /// The actual increments, after applying the session and wall-clock caps.
+    StepRaised {
+        step: StepId,
+        usd: Decimal,
+        secs: u64,
+    },
     /// `exec_key` is set only on merge-time approvals.
     Approval {
         task: Option<TaskId>,

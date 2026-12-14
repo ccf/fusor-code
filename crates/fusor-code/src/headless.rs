@@ -686,6 +686,18 @@ pub(crate) async fn start_delegation(
         // parked orphaned tasks or recorded a held landing (Ruling T16).
         Some(id) => {
             let lead = launch::reopen(&d.store, &id, &d.prices, &d.meter)?;
+            if let Some(error) = reconciled.session_error(&id.to_string()) {
+                return Ok(Delegation {
+                    reconciled: Some(reconciled),
+                    ..Delegation::off(
+                        format_args!(
+                            "this session could not be reconciled. {}",
+                            d.scanner.redact(&error).text
+                        ),
+                        Some(lead),
+                    )
+                });
+            }
             let journal = match d.store.read_journal(&id) {
                 Ok(journal) => journal,
                 Err(e) => {
@@ -1454,6 +1466,51 @@ mod tests {
                 .count(),
             1,
             "a resume keeps the original integration branch and snapshot"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reconcile_error_resumes_without_delegation() {
+        let fx = Fixture::new();
+        let mut input = fx.input();
+        let user = || UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let first = start_delegation(&input, user(), Limits::default())
+            .await
+            .unwrap();
+        let id = *first.lead.as_ref().unwrap().id();
+        drop(first);
+
+        // A file in place of the gate logs directory blocks reconcile's cleanup.
+        let gates = fx.paths.tasks_dir.join(id.to_string()).join(".gates");
+        std::fs::create_dir_all(&gates).unwrap();
+        std::fs::write(gates.join("logs"), "").unwrap();
+
+        // The same repo-wide reconcile must still allow a different lead to delegate.
+        let (other, lock) = input.store.create_session(&input.meta).unwrap();
+        drop(lock);
+        input.resume = Some(other);
+        let clean = start_delegation(&input, user(), Limits::default())
+            .await
+            .unwrap();
+        assert!(clean.on.is_some(), "{}", clean.status);
+        drop(clean);
+
+        input.resume = Some(id);
+        let d = start_delegation(&input, user(), Limits::default())
+            .await
+            .unwrap();
+        let report = d.reconciled.unwrap();
+        let error = report.session(&id.to_string()).unwrap().errors[0].clone();
+        assert!(error.contains(".gates/logs"), "{error}");
+        assert_eq!(d.lead.as_ref().map(|lead| *lead.id()), Some(id));
+        assert!(d.on.is_none(), "{}", d.status);
+        assert!(d.status.contains(&error), "{}", d.status);
+        let notes = fusor_tui::resume::resume_notes(&id, Some(report), reconcile_notes, false);
+        assert!(
+            notes.iter().any(|line| line.contains("delegation is off")
+                && line.contains("could not be reconciled")
+                && line.contains(&error)),
+            "{notes:?}"
         );
     }
 

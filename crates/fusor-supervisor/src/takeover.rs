@@ -20,7 +20,7 @@ use rust_decimal::Decimal;
 
 use fusor_git::snapshot;
 use fusor_protocol::task::{
-    CheckOutcome, ClaimedStatus, Flag, SidekickReport, Status, StepId, TaskId, TaskState,
+    Budget, CheckOutcome, ClaimedStatus, Flag, SidekickReport, Status, StepId, TaskId, TaskState,
 };
 
 use crate::clock::StepClock;
@@ -51,14 +51,16 @@ impl TakeoverMeter {
 /// Whether any task of `step` is in Takeover or Takeover gates.
 fn in_takeover(st: &State, step: StepId) -> bool {
     st.tasks.values().any(|t| {
-        t.step == step && matches!(t.state, TaskState::Takeover | TaskState::TakeoverGates)
+        t.step == step
+            && !t.unreconciled
+            && matches!(t.state, TaskState::Takeover | TaskState::TakeoverGates)
     })
 }
 
 impl Supervisor {
     /// The lead's own spend: the session meter less every step's sidekick spend (Ruling 17's
     /// chain, where the lead charges the session meter directly).
-    fn lead_spent(&self, st: &State) -> Decimal {
+    pub(crate) fn lead_spent(&self, st: &State) -> Decimal {
         let sidekicks: Decimal = st.steps.values().map(|s| s.meter.spent()).sum();
         (self.session_meter.spent() - sidekicks).max(Decimal::ZERO)
     }
@@ -84,6 +86,19 @@ impl Supervisor {
         }
     }
 
+    /// A takeover always uses the original step budget, even after a raise.
+    pub(crate) fn takeover_meter(&self, b: Budget, seen: Decimal) -> TakeoverMeter {
+        TakeoverMeter {
+            limit: Decimal::new(i64::from(b.usd_cents), 2),
+            spent: Decimal::ZERO,
+            seen,
+            clock: Arc::new(StepClock::new(
+                self.clock.clone(),
+                Duration::from_secs(u64::from(b.wall_clock_s)),
+            )),
+        }
+    }
+
     /// After a move on `step`: makes its takeover meter on the first entry to Takeover, and
     /// runs its clock while the step is in Takeover or Takeover gates and no lead ask is
     /// pending at the approver (Ruling 44, as the step clock stops for a sidekick's ask).
@@ -95,16 +110,7 @@ impl Supervisor {
             return;
         };
         if live && s.takeover.is_none() {
-            let b = s.budget;
-            s.takeover = Some(TakeoverMeter {
-                limit: Decimal::new(i64::from(b.usd_cents), 2),
-                spent: Decimal::ZERO,
-                seen: now,
-                clock: Arc::new(StepClock::new(
-                    self.clock.clone(),
-                    Duration::from_secs(u64::from(b.wall_clock_s)),
-                )),
-            });
+            s.takeover = Some(self.takeover_meter(s.budget, now));
         }
         if let Some(m) = &s.takeover {
             if live && !asking {
@@ -143,7 +149,7 @@ impl Supervisor {
         let over: Vec<(TaskId, String)> = st
             .tasks
             .values()
-            .filter(|t| t.state == TaskState::Takeover)
+            .filter(|t| !t.unreconciled && t.state == TaskState::Takeover)
             .filter_map(|t| Some((t.id, self.budget_spent(st, t.id)?)))
             .collect();
         let mut done = Vec::new();
@@ -189,7 +195,7 @@ impl Supervisor {
         } else {
             st.tasks
                 .values()
-                .filter(|t| t.state == TaskState::Takeover)
+                .filter(|t| !t.unreconciled && t.state == TaskState::Takeover)
                 .map(|t| t.dir.join("work"))
                 .collect()
         };

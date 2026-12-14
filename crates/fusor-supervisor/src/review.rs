@@ -136,6 +136,9 @@ impl Supervisor {
             .tasks
             .get(&task)
             .ok_or_else(|| format!("there is no task {task}"))?;
+        if t.unreconciled {
+            return Err(format!("{task} is pending reconciliation"));
+        }
         // A decision that starts a new driver waits for the one in flight (review N1), and
         // so does a take_over, whose task the in-flight driver's late result would land on.
         if (starts_driver(d) || matches!(d, Decision::TakeOver)) && in_flight(t) {
@@ -195,7 +198,7 @@ impl Supervisor {
                     "The lead answered your report:\n{text}\nGo on with the task, and call Report \
                      again when it is done or you are blocked."
                 )),
-                Decision::RaiseBudget => Some(self.raise_locked(&mut st, task, secs)),
+                Decision::RaiseBudget => Some(self.raise_locked(&mut st, task, secs)?),
                 Decision::KeepSuperseded => {
                     let at = st.plan.len();
                     if let Some(t) = st.tasks.get_mut(&task) {
@@ -260,13 +263,9 @@ impl Supervisor {
     /// of the session ceiling's remainder, or `raise_pct_of_budget` of the step's first
     /// budget when no ceiling is set; the wall clock by `raise_pct_of_budget` of the step's
     /// first wall clock, bounded as `raise_time` says. Returns the note for the sidekick.
-    fn raise_locked(&self, st: &mut State, task: TaskId, secs: u64) -> String {
-        let Some(step) = st.tasks.get(&task).map(|t| t.step) else {
-            return String::new();
-        };
-        let Some(s) = st.steps.get(&step) else {
-            return String::new();
-        };
+    fn raise_locked(&self, st: &mut State, task: TaskId, secs: u64) -> Result<String, String> {
+        let step = st.tasks[&task].step;
+        let s = &st.steps[&step];
         let pct = |n: Decimal, p: u8| (n * Decimal::from(p) / Decimal::from(100)).round_dp(2);
         let usd = match self.limits.session_ceiling_cents {
             Some(c) => {
@@ -279,16 +278,24 @@ impl Supervisor {
                 self.limits.raise_pct_of_budget,
             ),
         };
-        s.meter.raise(usd);
-        s.clock.extend(Duration::from_secs(secs));
-        // A split task's own share is raised by the same amount, so the raise reaches it.
-        for t in st.tasks.values().filter(|t| t.step == step) {
-            t.share.raise(usd);
-        }
-        format!(
+        self.append(st, &JournalEntry::StepRaised { step, usd, secs })
+            .map_err(|e| e.message())?;
+        Self::apply_raise(st, step, usd, secs);
+        Ok(format!(
             "The lead raised the step's budget by ${usd} and {secs} s. Go on with the task, and \
              call Report when it is done or you are blocked."
-        )
+        ))
+    }
+
+    /// Apply a recorded raise to the step and the shares that existed at the time.
+    pub(crate) fn apply_raise(st: &State, step: StepId, usd: Decimal, secs: u64) {
+        if let Some(s) = st.steps.get(&step) {
+            s.meter.raise(usd);
+            s.clock.extend(Duration::from_secs(secs));
+            for t in st.tasks.values().filter(|t| t.step == step) {
+                t.share.raise(usd);
+            }
+        }
     }
 
     /// The seconds a raise adds to the step's wall clock (ruling m1): the new limit is
@@ -940,7 +947,7 @@ impl Supervisor {
         let on_step: Vec<(TaskId, TaskState, Option<usize>)> = st
             .tasks
             .values()
-            .filter(|t| t.step == step)
+            .filter(|t| t.step == step && !t.unreconciled)
             .map(|t| (t.id, t.state, t.kept_at))
             .collect();
         let mut stop = Vec::new();

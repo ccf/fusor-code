@@ -1162,7 +1162,11 @@ impl Supervisor {
     /// Running with the sidekick slot, and no sidekick on the step has an approval pending
     /// (Rulings 44 and 57).
     pub(crate) fn sync_clock(st: &State, step: StepId) {
-        let on_step = || st.tasks.values().filter(|t| t.step == step);
+        let on_step = || {
+            st.tasks
+                .values()
+                .filter(|t| t.step == step && !t.unreconciled)
+        };
         let asking = on_step().any(|t| t.asks_pending > 0);
         let runs = !asking
             && on_step().any(|t| {
@@ -1376,6 +1380,7 @@ impl Supervisor {
                 step,
                 envelope,
                 state: TaskState::Queued,
+                unreconciled: false,
                 counters: machine::TaskCounters {
                     attempt,
                     once: Default::default(),
@@ -3225,6 +3230,9 @@ impl Supervisor {
     /// `Delegate cancel` (and the interrupt): cancels the task, kills and reaps its processes
     /// and keeps its directory.
     pub(crate) async fn cancel_task(&self, task: TaskId, reason: &str) -> Result<String, String> {
+        if self.unreconciled(task) {
+            return Err(format!("{task} is pending reconciliation"));
+        }
         // A merge of the task past its `MergeIntent` finishes first; one before it stops at
         // its next step once the task is cancelled (Task 17).
         let moved = self
@@ -3356,7 +3364,7 @@ impl Supervisor {
                     let waiting: Vec<TaskId> = st
                         .tasks
                         .values()
-                        .filter(|t| t.state.awaits_lead())
+                        .filter(|t| !t.unreconciled && t.state.awaits_lead())
                         .map(|t| t.id)
                         .collect();
                     if waiting.is_empty() && self.attended {
