@@ -1,7 +1,7 @@
 //! The launch `fusor -p` and the interactive session share: the trust, the settings, the
 //! sandbox refusal, the models and their prices, the scanner, `.fusorignore`, the store, the
 //! signals and delegation, checked and built once, in that order. `-p` runs unattended and
-//! needs `--land`; the interactive session is attended, lands as the person decides, and
+//! needs `--land` for delegated work. The interactive session lands as the person decides and
 //! answers approvals through the receiver it keeps.
 
 use std::io::{IsTerminal, Read};
@@ -135,6 +135,8 @@ async fn prepare_resuming(
         (LaunchMode::Interactive, _) => LandMode::Attended,
         (LaunchMode::Print, Some(Land::InPlace)) => LandMode::InPlace,
         (LaunchMode::Print, Some(Land::Hold)) => LandMode::Hold,
+        // Only the supervisor uses this mode, and `--no-delegate` never starts one.
+        (LaunchMode::Print, None) if args.no_delegate => LandMode::Hold,
         (LaunchMode::Print, None) => {
             eprintln!("fusor: -p needs --land in-place or --land hold");
             return Err(exit::USAGE);
@@ -608,6 +610,15 @@ async fn prepare_resuming(
             // The prompt reaches the lead as its first message; the journal records it once.
             if let Some(prompt) = &prompt {
                 on.sup.record_human_message(prompt);
+                // Pin the selected mode in the delegation block for every turn, including
+                // the lead's last one, which precedes the final landing.
+                let mut system = lead_system_prompt(&deps.instructions, true);
+                system[1].text.push_str(match land {
+                    LandMode::InPlace => "- Selected mode: `--land in-place`\n",
+                    LandMode::Hold => "- Selected mode: `--land hold`\n",
+                    LandMode::Attended => unreachable!("only -p has a launch prompt"),
+                });
+                deps.system = Some(system);
             }
             Some(on.sup)
         }
@@ -1471,10 +1482,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn print_mode_without_delegation_needs_no_landing_mode() {
+        let f = Fixture::new();
+        let flags = args(&["-p", "hi", "--no-delegate", "--trust"]);
+        let launch = prepare_in(f.process(), &flags, LaunchMode::Print)
+            .await
+            .unwrap();
+        assert!(launch.sup.is_none());
+        assert!(launch.deps.tools.get("Delegate").is_none());
+        assert!(launch.deps.tools.get("Edit").is_some());
+        assert_eq!(launch.deps.cwd, f.repo_path());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn print_launch_is_unchanged() {
         let f = Fixture::new();
-        // `-p` still needs `--land`, and checks it before anything else.
+        // A delegating `-p` still needs `--land`, and checks it before anything else.
         let no_land = args(&["-p", "hi", "--trust"]);
         let refused = prepare_in(f.process(), &no_land, LaunchMode::Print).await;
         assert_eq!(refused.err(), Some(exit::USAGE));

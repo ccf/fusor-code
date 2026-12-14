@@ -19,7 +19,7 @@ use fusor_config::{ConfigPaths, MergedSettings, StdFs, TrustState, load_settings
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
-use fusor_protocol::journal::LandMode;
+use fusor_protocol::journal::{HoldReason, LandMode};
 use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId, SessionMeta};
 use fusor_provider::models::{Chosen, ModelRefError, choose_ref, openrouter_claude, opusplan_note};
 use fusor_provider::pairing::{NoPairing, default_pairing};
@@ -339,11 +339,11 @@ pub struct RunArgs {
     /// it is not given and stdin is not a terminal.
     #[arg(short = 'p', long = "print", value_name = "PROMPT", num_args = 0..=1)]
     pub print: Option<Option<String>>,
-    /// Where the run's work lands: `in-place` writes it into the working tree at the end of
-    /// the run; `hold` runs the same final gates and holds it for `fusor land apply`.
+    /// Where delegated work lands in `-p` mode. After final gates, `in-place` writes it
+    /// into the working tree and `hold` keeps it for `fusor land apply`.
     #[arg(long, value_enum)]
     pub(crate) land: Option<Land>,
-    /// Run the lead alone, as M0 does: no delegation tools and no delegation prompt.
+    /// Run the lead alone. It edits the working tree directly and needs no `--land`.
     #[arg(long)]
     pub(crate) no_delegate: bool,
     /// The sidekick model, an alias or `provider:model` (default: the `sidekick.model`
@@ -987,8 +987,8 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
             output::pause_line(class, lead_provider, &lead_model, max_wait, ended_at)
         );
     }
-    if let (Some(r), Some(sup)) = (&report, &sup) {
-        for line in report_notes(r, &sup.landings().list(), &id.tag(), &pending) {
+    if let Some(r) = &report {
+        for line in report_notes(LaunchMode::Print, r, &landings, &id.tag(), &pending) {
             eprintln!("fusor: {line}");
         }
     }
@@ -1008,10 +1008,11 @@ pub(crate) fn pending_merges(store: &SessionStore, id: &SessionId) -> Vec<Pendin
         .unwrap_or_default()
 }
 
-/// What the run left for a person, one line each, for stderr. `landings`: the
+/// What the run left for a person, plus completed landings in print mode. `landings`: the
 /// supervisor's, as it ended the run. `tag` is the lead session's, which addresses its
 /// landings (Ruling 60). `pending`: the merges no landing records.
 pub(crate) fn report_notes(
+    mode: LaunchMode,
     r: &RunReport,
     landings: &[LandingInfo],
     tag: &str,
@@ -1054,8 +1055,23 @@ pub(crate) fn report_notes(
     }
     for l in landings {
         let reported = r.held.contains(&l.id) || r.tree_moved.contains(&l.id);
+        let id = l.id;
         let why = match &l.state {
+            LandingState::Landed if mode == LaunchMode::Print => {
+                let n = l.landed.len();
+                let unit = if n == 1 { "file" } else { "files" };
+                out.push(format!("landed {id} in place: {n} {unit}"));
+                continue;
+            }
             _ if !reported => continue,
+            LandingState::Held(h) if mode == LaunchMode::Print => {
+                let mut line = format!("holding {id}; apply with fusor land apply {tag}/{id}");
+                if !matches!(h, HoldReason::Requested) {
+                    line.push_str(&format!(" ({})", hold_reason(h)));
+                }
+                out.push(line);
+                continue;
+            }
             LandingState::Held(h) => hold_reason(h),
             LandingState::Interrupted => "it was interrupted".into(),
             LandingState::Queued => "it did not run".into(),

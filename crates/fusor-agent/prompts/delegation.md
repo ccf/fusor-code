@@ -26,3 +26,4 @@ Changing the plan:
 Unattended runs (`-p`):
 
 - Merged work stays on the integration branch until the end of the run and is not in your working tree before then. Read it with ReadDiff, and do not edit the paths a task changed, because your edit would conflict with the merged work when it lands.
+- With `--land in-place`, report that Fusor will write merged work into the working tree when the run ends, after final gates pass, unless Fusor reports a hold. With `--land hold`, report that Fusor will hold merged work for `fusor land apply` after the same gates.

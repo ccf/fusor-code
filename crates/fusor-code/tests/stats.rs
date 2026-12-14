@@ -188,6 +188,66 @@ fn stats_flag_unexpected_cache_miss() {
 }
 
 #[test]
+fn a_provider_without_cache_write_tiers_shows_no_write_columns() {
+    let env = Env::new();
+    let luna = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let id = write_log_on(&env, luna, |t| vec![priced(t, "gpt-6-luna", "0.003")]);
+    let out = env.fusor().args(["stats", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !text.contains("write 5m") && !text.contains("write 1h"),
+        "{text}"
+    );
+    let row = text.lines().find(|l| l.starts_with("openai:")).unwrap();
+    assert_eq!(
+        row.split_whitespace().collect::<Vec<_>>(),
+        ["openai:gpt-6-luna", "100", "0", "10", "0.003"]
+    );
+}
+
+#[test]
+fn openrouter_write_totals_count_only_the_upstream_with_5m_and_1h_tiers() {
+    let env = Env::new();
+    let claude = ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: "anthropic/claude-opus-5.5".into(),
+    };
+    let id = write_log_on(&env, claude, |t| {
+        let turn = |model, count| {
+            turn_on(
+                model,
+                CacheTtl::OneHour,
+                t,
+                100,
+                prefix("a"),
+                Usage {
+                    cache_write_1h: count,
+                    ..Usage::default()
+                },
+            )
+        };
+        vec![
+            turn("anthropic/claude-opus-5.5", 12),
+            turn("openai/gpt-6-luna", 24),
+        ]
+    });
+    let out = env.fusor().args(["stats", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    for (prefix, long) in [
+        ("openrouter:anthropic/", "12"),
+        ("openrouter:openai/", "-"),
+        ("  subtotal openrouter", "12"),
+        ("total", "12"),
+    ] {
+        let row = text.lines().find(|l| l.starts_with(prefix)).unwrap();
+        assert_eq!(row.split_whitespace().nth_back(3), Some(long), "{text}");
+    }
+}
+
+#[test]
 fn stats_uses_provider_ttl_for_expected_misses() {
     // Plan 3, Ruling P4: a miss is expected only past the lifetime the request's provider
     // gives its tier. Luna keeps a short-tier prefix 30 minutes and a long-tier one 12
@@ -654,6 +714,7 @@ fn stats_sum_sidekick_sessions_and_report_wasted_spend() {
     assert!(text.contains("claude-haiku-5-5"), "{text}");
     assert!(text.contains("Wasted spend: 0.031"), "{text}");
     assert!(text.contains("Sidekick spend: 0.014"), "{text}");
+    assert!(!text.contains("Lead-only range"), "{text}");
 }
 
 #[test]
@@ -684,7 +745,7 @@ fn stats_count_router_overrides() {
     assert_eq!(v["delegation_share"], 0.75, "{v:#}");
     let text = env.fusor().args(["stats", &lead]).output().unwrap();
     let text = String::from_utf8_lossy(&text.stdout);
-    assert!(text.contains("Delegation share: 75%"), "{text}");
+    assert!(text.contains("Plan steps delegated: 75%"), "{text}");
     assert!(text.contains("Routing overrides: 2"), "{text}");
 }
 
@@ -1071,18 +1132,31 @@ fn stats_rows_are_per_provider_model() {
     let text = String::from_utf8_lossy(&out.stdout);
     let row = |name: &str| {
         text.lines()
-            .find(|l| l.split_whitespace().next() == Some(name))
+            .find(|l| l.starts_with(name))
             .unwrap_or_else(|| panic!("no row {name}: {text}"))
-            .to_owned()
     };
     assert!(
         row("anthropic:claude-opus-5-5").ends_with("0.010"),
         "{text}"
     );
     assert!(row("openai:gpt-6-luna").ends_with("0.003"), "{text}");
-    // A subtotal per provider, after its rows.
-    assert!(text.contains("  subtotal openai"), "{text}");
-    assert!(text.contains("  subtotal anthropic"), "{text}");
+    assert!(
+        text.contains("write 5m") && text.contains("write 1h"),
+        "{text}"
+    );
+    for (name, expected) in [
+        ("anthropic:claude-opus-5-5", "0"),
+        ("  subtotal anthropic", "0"),
+        ("openai:gpt-6-luna", "-"),
+        ("  subtotal openai", "-"),
+    ] {
+        let cells: Vec<_> = row(name).split_whitespace().collect();
+        assert_eq!(
+            &cells[cells.len() - 5..cells.len() - 3],
+            [expected; 2],
+            "{text}"
+        );
+    }
     assert!(text.contains("Prices as of 2026-11-11"), "{text}");
 }
 

@@ -85,6 +85,8 @@ pub struct TuiLaunch {
     pub cancel: CancellationToken,
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
+    /// The pairing profile and level, as in the headless JSON result.
+    pub profile: String,
     pub text: TuiText,
     /// The cache tier a model gets, as launch resolves it; a `/model` switch takes the new
     /// model's.
@@ -296,6 +298,7 @@ impl<B: Backend> Chat<B> {
             sup,
             cancel,
             sidekick,
+            profile,
             text,
             cache_tier,
             resume,
@@ -426,6 +429,7 @@ impl<B: Backend> Chat<B> {
             store,
             id,
             sidekick,
+            profile,
             text,
             cache_tier,
         });

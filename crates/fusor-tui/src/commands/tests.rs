@@ -408,6 +408,28 @@ fn land_is_a_listed_command() {
 }
 
 #[tokio::test]
+async fn status_shows_the_profile_and_level() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    c.send("/status");
+    let screen = c.screen();
+    assert!(screen.contains("profile: generic@2/standard"), "{screen}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn cost_shows_the_profile_and_level() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    l.profile = "opus-haiku@2/max".into();
+    let mut c = chat(l);
+    c.send("/cost");
+    let screen = c.screen();
+    assert!(screen.contains("profile: opus-haiku@2/max"), "{screen}");
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn status_and_cost_say_where_code_goes_and_what_it_cost() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end("one")]));

@@ -379,7 +379,7 @@ fn land_apply_lands_a_held_final() {
     let addr = format!("{tag}/L1");
     // The run's own note names the command, with the address this command takes.
     assert!(
-        stderr(&run_out).contains(&format!("`fusor land apply {addr}`")),
+        stderr(&run_out).contains(&format!("apply with fusor land apply {addr}")),
         "{}",
         stderr(&run_out)
     );

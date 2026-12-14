@@ -141,6 +141,7 @@ pub(crate) fn launch(
         sup: None,
         cancel: CancellationToken::new(),
         sidekick: None,
+        profile: "generic@2/standard".into(),
         text: test_text(),
         cache_tier: Arc::new(|_| CacheTtl::OneHour),
         resume: None,

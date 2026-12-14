@@ -33,6 +33,7 @@ pub struct Controls {
     pub id: SessionId,
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
+    pub profile: String,
     pub text: TuiText,
     pub cache_tier: crate::CacheTier,
 }
@@ -260,6 +261,7 @@ fn cost(app: &mut App) {
     };
     let lines = vec![
         format!("spend so far: {}", app.status.spend()),
+        format!("profile: {}", ctl.profile),
         (ctl.text.cost)(&ctl.store, &ctl.id, ctl.switch.prices()),
         "an answer you interrupt is not counted: the provider reports a request's cost only \
          when its answer finishes"
@@ -288,6 +290,7 @@ fn status(app: &mut App) {
     let mut lines = vec![
         format!("session: {}", ctl.id),
         format!("model: {} · effort {}", ctl.model, s.effort),
+        format!("profile: {}", ctl.profile),
         format!("{}{window}", s.context_use()),
         format!("spend so far: {}", s.spend()),
         format!("mode: {}", s.mode.name()),

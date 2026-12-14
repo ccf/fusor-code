@@ -620,6 +620,7 @@ pub(crate) async fn delegating_at(
         sup: Some(sup.clone()),
         cancel,
         sidekick: None,
+        profile: "generic@2/standard".into(),
         text: crate::tests::test_text(),
         cache_tier: Arc::new(|_| fusor_protocol::CacheTtl::OneHour),
         resume: resume.map(|_| crate::Resumed::default()),

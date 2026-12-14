@@ -185,6 +185,7 @@ async fn chat(
         sup: launch.sup,
         cancel: launch.cancel,
         sidekick: launch.sidekick,
+        profile: launch.profile,
         text: TuiText {
             describe: output::describe,
             exit_code: output::exit_code,
@@ -238,7 +239,7 @@ fn summary(
     tag: &str,
     pending: &[PendingMerge],
 ) -> Vec<String> {
-    let mut out = headless::report_notes(r, landings, tag, pending);
+    let mut out = headless::report_notes(LaunchMode::Interactive, r, landings, tag, pending);
     if !out.is_empty() {
         out.push("resume with `fusor --continue`".into());
     }
