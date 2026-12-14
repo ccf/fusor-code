@@ -37,8 +37,7 @@ use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
     DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_tier, cancel_on_signals,
     choose_models, destinations, key_var, parse_budget, policy_loader, provider_keys, run_limits,
-    run_profile,
-    start_delegation, stored_keys,
+    run_profile, start_delegation, stored_keys,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
@@ -995,7 +994,9 @@ mod tests {
             let opus = launch.deps.prices.require_ref(&launch.cfg.model).unwrap();
             assert_ne!(turn_cost(&price, &usage), turn_cost(opus, &usage));
             let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
-            session.set_model(sonnet.clone()).unwrap();
+            session
+                .set_model(sonnet.clone(), (launch.cache_tier)(&sonnet))
+                .unwrap();
             session.run("go on".into(), launch.cancel).await;
             (session.spend_usd(), turn_cost(&price, &usage))
         };
