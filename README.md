@@ -50,7 +50,7 @@ To run the checks CI runs:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo deny check licenses
+cargo deny check
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the development workflow.
@@ -169,6 +169,11 @@ no cost, so those attempts are priced from the current price table when the
 stats are read. If a price changed in between, their cost reflects the new
 price. A delegated run's cost, turn count (`num_turns`) and token usage include
 its sidekick sessions as well as the lead's.
+
+A `fusor -p` run without delegation uses the short cache tier (five minutes
+for Claude). Interactive chat and runs with delegation default to one hour
+for Claude and the short tier for other models. Set `providers.<id>.cacheTtl`
+to `short` or `long` in `~/.fusor/settings.json` to override either default.
 
 ## Security notes
 

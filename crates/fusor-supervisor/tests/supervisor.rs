@@ -3567,8 +3567,7 @@ async fn sidekick_rate_limit_waits_and_resumes() {
     let ev = run_one(&h, &done_brief()).await;
     assert!(header(&ev).contains("state=\"review\""), "{ev}");
     assert!(ev.contains("after the wait"));
-    // The session returned the limit at once; the supervisor waited 60 s, the first wait
-    // with no reset time.
+    // The supervisor waited 60 s, the first wait with no reset time.
     assert_eq!(h.clock.sleeps(), vec![Duration::from_secs(60)]);
     let m = moves(&h.journal());
     let i = m
@@ -3577,10 +3576,46 @@ async fn sidekick_rate_limit_waits_and_resumes() {
         .unwrap_or_else(|| panic!("{m:?}"));
     assert_eq!(m[i + 1].3, "LimitLifted", "{m:?}");
     assert_eq!(m[i + 1].2, TaskState::Running, "{m:?}");
-    // The second session is told why it starts again.
     let reqs = h.router.sidekick_requests("t1");
-    let last = serde_json::to_string(&reqs.last().unwrap().messages[0]).unwrap();
-    assert!(last.contains("limit has lifted"), "{last}");
+    assert_eq!(reqs[0], reqs[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidekick_continues_its_conversation_after_a_rate_limit_wait() {
+    use fusor_provider::prefix::prefix_bytes;
+
+    let h = H::new(Opts::default()).await;
+    let mut script = writes_done("after the wait");
+    // The Write has already succeeded when the request carrying its result hits the limit.
+    script.insert(1, limited(Some(Duration::from_secs(30))));
+    h.router.sidekick("t1", script);
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert_eq!(h.clock.sleeps(), [Duration::from_secs(30)]);
+    let reqs = h.router.sidekick_requests("t1");
+    assert_eq!(reqs.len(), 3);
+    let (before, after) = (&reqs[1], &reqs[2]);
+    assert_eq!(before.messages.len(), 3);
+    assert_eq!(after.messages, before.messages);
+    assert_eq!(prefix_bytes(after), prefix_bytes(before));
+    assert_eq!(after.session_key, before.session_key);
+
+    let children = h.repo.store.children(h.lead.id()).unwrap();
+    assert_eq!(children.ids.len(), 1);
+    let log = h.repo.store.read_log(&children.ids[0]).unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|r| matches!(r.event, LogEvent::SessionStarted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.journal()
+            .iter()
+            .filter(|e| matches!(e, JournalEntry::SessionInit { .. }))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3858,12 +3893,9 @@ async fn gpt_sidekick_resumed_after_a_rate_limit_still_gets_apply_patch() {
     let ev = run_one(&h, &done_brief()).await;
     assert!(header(&ev).contains("state=\"review\""), "{ev}");
     assert_eq!(h.clock.sleeps(), vec![Duration::from_secs(60)]);
-    // The session after the wait is a new one, and it is offered apply_patch, not Edit or
-    // Write.
     let sent = luna.requests();
-    let after = sent.last().unwrap();
-    let first = serde_json::to_string(&after.messages[0]).unwrap();
-    assert!(first.contains("limit has lifted"), "{first}");
+    let after = &sent[1];
+    assert_eq!(after, &sent[0]);
     let names: Vec<String> = after.tools.iter().map(|t| t.name.clone()).collect();
     assert!(names.contains(&"apply_patch".into()), "{names:?}");
     assert!(

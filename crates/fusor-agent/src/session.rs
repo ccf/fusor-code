@@ -996,6 +996,19 @@ impl Session {
                 (Ok(t), Some(Halt::Budget)) => t,
                 // The budget check above stops the run, or waits for a raise.
                 (Err(_), Some(Halt::Budget)) => continue,
+                // Let the supervisor release the slot while we keep the child session
+                // and the exact history of the failed request.
+                (Err(e), None)
+                    if self.cfg.role == AgentRole::Sidekick
+                        && let ErrorClass::RateLimited { retry_after } = e.class =>
+                {
+                    let why = Pause::RateLimited { retry_after };
+                    if let Some(o) = self.pause(why, stopped_by(e.class), cancel).await {
+                        return Ok(o);
+                    }
+                    resend = true;
+                    continue;
+                }
                 // A lead's overflow compacts what the last request that succeeded carried,
                 // once a step, and sends again. Sidekicks do not compact yet.
                 (Err(e), None)

@@ -186,7 +186,8 @@ pub(crate) struct StepState {
 /// change (Ruling 87), and reports the step's deadline, or a deadline at once when the task
 /// has left Running, so a parked or cancelled task sends no further request. A Blocked
 /// report and the budget or wall clock ending wait here for the lead's decision, so an answer
-/// or a raise resumes the same context (Ruling 67); every other pause ends the session.
+/// or a raise resumes the same context (Ruling 67). A rate limit waits here too, without
+/// adding a message to the conversation.
 pub(crate) struct TaskInbox {
     pub clock: Arc<StepClock>,
     pub sup: Weak<Supervisor>,

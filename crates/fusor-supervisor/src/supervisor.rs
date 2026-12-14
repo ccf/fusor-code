@@ -1896,8 +1896,8 @@ impl Supervisor {
             cache_ttl: self.sidekick.cache_ttl,
             max_turns: None,
             budget_usd: None,
-            // The supervisor waits out a rate limit (`after_run`), so the session returns it
-            // at once rather than holding the slot and the step clock.
+            // Hand rate limits to the inbox immediately so the wait releases the slot
+            // and stops the step clock.
             retry: RetryPolicy {
                 max_wait: Duration::ZERO,
                 ..RetryPolicy::default()
@@ -2000,9 +2000,6 @@ impl Supervisor {
             },
             TurnOutcome::Completed { .. } => (Event::Malformed, None),
             TurnOutcome::BudgetReached | TurnOutcome::Interrupted => (Event::BudgetEnded, None),
-            TurnOutcome::Paused {
-                class: ErrorClass::RateLimited { .. },
-            } => (Event::ProviderLimit, None),
             TurnOutcome::Paused { .. } => (Event::ProviderPause, None),
             _ => (Event::Crashed, None),
         };
@@ -2013,14 +2010,11 @@ impl Supervisor {
         if event != Event::ReportDone {
             self.reap_after_session(id).await;
         }
-        if event != Event::ProviderLimit
-            && let Some(t) = lock(&self.state).tasks.get_mut(&id)
-        {
+        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
             t.limit_waits = 0;
         }
         match event {
             Event::ReportDone => self.report_done(id, report, flags).await,
-            Event::ProviderLimit => self.wait_out_limit(id, class).await,
             Event::ProviderPause => {
                 // Only a person can fix it: the task keeps its state, the runtime no longer
                 // advances it, and the lead is told.
@@ -2065,36 +2059,37 @@ impl Supervisor {
         }
     }
 
-    /// A rate limit on task `id`'s sidekick (`class`): the task waits in Waiting, off the
-    /// slot and the step clock, for the reset time when the provider gave one, else 60 s
-    /// doubling to 15 min over waits in a row; then `LimitLifted` returns it to its state
-    /// and the sidekick runs again. The end of the run or a cancel stops the wait, and the
-    /// task stays where it is.
-    async fn wait_out_limit(&self, id: TaskId, class: Option<ErrorClass>) -> Next {
+    /// Wait off the slot and the step clock. Once the limit lifts, resume the same
+    /// request with no new messages. Ending the run leaves the task in Waiting.
+    pub(crate) async fn wait_out_limit(
+        &self,
+        id: TaskId,
+        retry_after: Option<Duration>,
+    ) -> Option<Vec<LeadEvent>> {
+        // No tool is running. Reap any leftover processes before giving up the slot.
+        self.reap_after_session(id).await;
         // The move to Waiting and the pause it records are one update under one lock: an end
         // of the run between them would find the task Waiting, leave it so, and report it
         // without the pause, so a lead that finished would not name it (PR review).
-        let Some((token, wait)) = ({
+        let (token, wait) = {
             let mut st = lock(&self.state);
-            if !matches!(
-                self.move_locked(&mut st, id, Event::ProviderLimit),
-                Ok(TaskState::Waiting)
-            ) {
-                return Next::Done;
+            let t = st.tasks.get(&id)?;
+            if t.state != TaskState::Running || t.cancel.is_cancelled() {
+                return None;
             }
-            st.tasks.get_mut(&id).map(|t| {
-                t.paused = class.clone();
-                t.limit_waits = t.limit_waits.saturating_add(1);
-                let wait = match &class {
-                    Some(ErrorClass::RateLimited {
-                        retry_after: Some(d),
-                    }) => (*d).max(LIMIT_WAIT_MIN),
-                    _ => limit_backoff(t.limit_waits),
-                };
-                (t.cancel.clone(), wait)
-            })
-        }) else {
-            return Next::Done;
+            let step = t.step;
+            let usd = st.steps[&step].meter.spent();
+            self.append(&mut st, &JournalEntry::StepSpend { step, usd })
+                .ok()?;
+            self.move_locked(&mut st, id, Event::ProviderLimit).ok()?;
+            let t = st.tasks.get_mut(&id)?;
+            t.paused = Some(ErrorClass::RateLimited { retry_after });
+            t.limit_waits = t.limit_waits.saturating_add(1);
+            let wait = match retry_after {
+                Some(d) => d.max(LIMIT_WAIT_MIN),
+                None => limit_backoff(t.limit_waits),
+            };
+            (t.cancel.clone(), wait)
         };
         tracing::info!(task = %id, ?wait, "the sidekick's provider is rate limited; waiting");
         let hook = lock(&self.limit_wait).as_ref().map(|h| h(id));
@@ -2106,8 +2101,8 @@ impl Supervisor {
         };
         tokio::select! {
             biased;
-            _ = token.cancelled() => return Next::Done,
-            _ = self.run_end.cancelled() => return Next::Done,
+            _ = token.cancelled() => return None,
+            _ = self.run_end.cancelled() => return None,
             _ = waited => {}
         }
         let after = lock(&self.after_limit_wait).as_ref().map(|h| h(id));
@@ -2116,19 +2111,20 @@ impl Supervisor {
         }
         // Left under the lock that marks the end of the run, so a timer that fired just
         // before the end starts no sidekick after the final report: the task stays Waiting.
-        let mut st = lock(&self.state);
-        if st.end.ending {
-            return Next::Done;
-        }
-        match self.move_locked(&mut st, id, Event::LimitLifted) {
-            Ok(TaskState::Running) => {
-                if let Some(t) = st.tasks.get_mut(&id) {
-                    t.paused = None;
-                }
-                Next::Again("The provider's limit has lifted; continue the task.".into())
+        {
+            let mut st = lock(&self.state);
+            if st.end.ending
+                || self.move_locked(&mut st, id, Event::LimitLifted).ok()? != TaskState::Running
+            {
+                return None;
             }
-            _ => Next::Done,
+            st.tasks.get_mut(&id)?.paused = None;
         }
+        if !self.hold_slot(id, &token).await {
+            return None;
+        }
+        self.check_policy().await;
+        (self.task_state(id) == Some(TaskState::Running)).then(Vec::new)
     }
 
     /// The report as the result carries it: `notes` cut to the limits (flagged

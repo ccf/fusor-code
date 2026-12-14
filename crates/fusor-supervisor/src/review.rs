@@ -616,7 +616,7 @@ impl Supervisor {
     /// clock ending, move the task to Lead decision with its result (the budget's after the
     /// partial work is captured) and wait there for the lead: an answer or a raise resumes
     /// the session in the same context (Ruling 67), and every other decision ends it.
-    /// Everything else ends the session at once, for the driver to act on.
+    /// A rate limit waits for the provider instead. Other pauses end the session.
     pub(crate) async fn sidekick_pause(
         self: &Arc<Self>,
         id: TaskId,
@@ -624,6 +624,9 @@ impl Supervisor {
         cancel: &CancellationToken,
     ) -> Option<Vec<LeadEvent>> {
         let (ev, report) = match why {
+            Pause::RateLimited { retry_after } => {
+                return self.wait_out_limit(id, retry_after).await;
+            }
             Pause::Reported(v) => match parse_model_input::<SidekickReport>(v) {
                 Ok(r) if r.claimed_status == ClaimedStatus::Blocked => {
                     (Event::ReportBlocked { window: false }, Some(r))
