@@ -11,8 +11,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use common::{Env, end_turn, events, tool_call, usage};
 use fusor_protocol::{
-    BlobRef, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId, RequestMeta,
-    Role, SessionMeta, StopReason, Usage,
+    BlobRef, CacheTier, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId,
+    RequestMeta, Role, SessionMeta, StopReason, Usage,
 };
 use fusor_store::{LogRecord, SCHEMA_VERSION, SessionStore};
 use rust_decimal::Decimal;
@@ -52,7 +52,14 @@ fn stats_totals_match_the_session_log() {
     let sum = |field: &str| -> u64 {
         turns
             .iter()
-            .map(|t| t["usage"][field].as_u64().unwrap())
+            .map(|t| {
+                let u = &t["usage"];
+                match field {
+                    "cache_write_5m" => u["cache_writes"]["5m"].as_u64().unwrap_or(0),
+                    "cache_write_1h" => u["cache_writes"]["1h"].as_u64().unwrap_or(0),
+                    _ => u[field].as_u64().unwrap(),
+                }
+            })
             .sum()
     };
 
@@ -109,9 +116,8 @@ fn stats_flag_unexpected_cache_miss() {
                 same.clone(),
                 Usage {
                     input: 10,
-                    cache_write_1h: 5000,
                     output: 20,
-                    ..Usage::default()
+                    ..Usage::with_write(CacheTier::H1, 5000)
                 },
             ),
             // Turn 2 starts 90 s after turn 1 ended, same prefix, under the 1 h TTL: the
@@ -215,17 +221,15 @@ fn openai_cache_writes_are_shown_and_totalled() {
         model: "gpt-6-luna".into(),
     };
     let id = write_log_on(&env, luna, |t| {
+        let mut usage = Usage::with_write(CacheTier::M30, 17);
+        usage.cache_writes.add(CacheTier::H12, 42);
         vec![turn_on(
             "gpt-6-luna",
             CacheTtl::OneHour,
             t,
             100,
             prefix("a"),
-            Usage {
-                cache_write_5m: 17,
-                cache_write_1h: 42,
-                ..Usage::default()
-            },
+            usage,
         )]
     });
     let out = env.fusor().args(["stats", &id]).output().unwrap();
@@ -269,22 +273,19 @@ fn openrouter_write_totals_count_all_upstreams() {
         model: "anthropic/claude-opus-5.5".into(),
     };
     let id = write_log_on(&env, claude, |t| {
-        let turn = |model, count| {
+        let turn = |model, tier, count| {
             turn_on(
                 model,
                 CacheTtl::OneHour,
                 t,
                 100,
                 prefix("a"),
-                Usage {
-                    cache_write_1h: count,
-                    ..Usage::default()
-                },
+                Usage::with_write(tier, count),
             )
         };
         vec![
-            turn("anthropic/claude-opus-5.5", 12),
-            turn("openai/gpt-6-luna", 24),
+            turn("anthropic/claude-opus-5.5", CacheTier::H1, 12),
+            turn("openai/gpt-6-luna", CacheTier::H12, 24),
         ]
     });
     let out = env.fusor().args(["stats", &id]).output().unwrap();
@@ -343,9 +344,8 @@ fn stats_uses_provider_ttl_for_expected_misses() {
                 at(1),
                 Usage {
                     input: 10,
-                    cache_write_5m: 5000,
                     output: 20,
-                    ..Usage::default()
+                    ..Usage::with_write(CacheTier::M30, 5000)
                 },
             ),
             // Turn 2, 10 minutes later: inside the 30 minutes, so the cache should have hit.
@@ -1150,10 +1150,7 @@ fn stats_rows_are_per_provider_model() {
                 at(10),
                 100,
                 prefix("a"),
-                Usage {
-                    cache_write_5m: 23,
-                    ..Usage::default()
-                },
+                Usage::with_write(CacheTier::M30, 23),
             ),
             priced(at(12), "gpt-6-luna", "0.002"),
         ],

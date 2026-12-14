@@ -1,7 +1,6 @@
 //! Cache tiers per provider (plan 3, Ruling P4).
 //!
-//! `CacheTtl` names a tier, short or long; each provider keeps a cached prefix for its own
-//! lifetime per tier, and its request builder sends its own wire value for it:
+//! `CacheTtl` selects short or long. Each provider has its own tiers and wire values:
 //!
 //! - Anthropic, direct or as an OpenRouter upstream: 5 minutes (the default, no `ttl`) and
 //!   1 hour (`cache_control.ttl: "1h"`). Checked against
@@ -13,48 +12,65 @@
 //!   30 minutes. Checked against
 //!   https://developers.openai.com/api/docs/guides/prompt-caching on 2026-11-16.
 //! - Any other model (an earlier OpenAI model, another OpenRouter upstream, a local model):
-//!   Fusor sets no lifetime, so both tiers read as five minutes, the low end of OpenAI's
-//!   in-memory retention. `fusor stats` then calls a miss after five minutes expected,
-//!   never one the cache should have caught.
+//!   Fusor sets no lifetime. Usage goes to `auto`, while `fusor stats` still assumes
+//!   five minutes when classifying a miss.
 
 use std::time::Duration;
 
-use fusor_protocol::{CacheTtl, ModelRef, ProviderId};
-
-/// How a model caches, by who serves it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-    /// Anthropic's `cache_control` tiers.
-    Claude,
-    /// OpenAI's `prompt_cache_options.ttl` tiers.
-    OpenAiTimed,
-    /// No lifetime Fusor can set.
-    Other,
-}
+use fusor_protocol::{
+    CacheIntent, CacheTier, CacheTtl, CacheWrites, ModelRef, ProviderId, TierFamily,
+};
 
 /// The OpenRouter slug without its `~` latest-alias mark.
 fn slug(model: &str) -> &str {
     model.strip_prefix('~').unwrap_or(model)
 }
 
-fn family(provider: ProviderId, model: &str) -> Family {
+/// The tiers a model supports, including the upstream for an OpenRouter slug.
+pub fn family(provider: ProviderId, model: &str) -> TierFamily {
     match provider {
-        ProviderId::Anthropic => Family::Claude,
-        ProviderId::OpenAi if takes_cache_options(model) => Family::OpenAiTimed,
+        ProviderId::Anthropic => TierFamily::Anthropic,
+        ProviderId::OpenAi if takes_cache_options(model) => TierFamily::OpenAiTimed,
         ProviderId::OpenRouter => {
             let model = slug(model);
             if model.starts_with("anthropic/") {
-                Family::Claude
+                TierFamily::Anthropic
             } else if model
                 .strip_prefix("openai/")
                 .is_some_and(takes_cache_options)
             {
-                Family::OpenAiTimed
+                TierFamily::OpenAiTimed
             } else {
-                Family::Other
+                TierFamily::ProviderDecided
             }
         }
-        _ => Family::Other,
+        _ => TierFamily::ProviderDecided,
+    }
+}
+
+/// Resolve once per request so the stream parser files writes against the requested
+/// model, even when the response names a different model or carries no model id.
+#[derive(Clone, Copy)]
+pub(crate) struct RequestCache {
+    family: TierFamily,
+    pub tier: CacheTier,
+}
+
+impl RequestCache {
+    pub fn new(provider: ProviderId, model: &str, ttl: CacheTtl) -> Self {
+        let family = family(provider, model);
+        Self {
+            family,
+            tier: family.resolve(ttl.into()),
+        }
+    }
+
+    /// A split from the provider. A model with just one tier gets both counts there.
+    pub fn split_writes(self, short: u64, long: u64) -> CacheWrites {
+        let mut writes = CacheWrites::default();
+        writes.add(self.family.resolve(CacheIntent::Short), short);
+        writes.add(self.family.resolve(CacheIntent::Long), long);
+        writes
     }
 }
 
@@ -77,17 +93,12 @@ fn takes_cache_options(model: &str) -> bool {
     major > 5 || (major == 5 && minor >= 6)
 }
 
-/// How long `provider` keeps a prefix that `model` cached on `tier`.
+/// The lifetime stats uses for this request, including its five-minute fallback.
 pub fn ttl_duration(provider: ProviderId, model: &str, tier: CacheTtl) -> Duration {
-    const MIN: u64 = 60;
-    let secs = match (family(provider, model), tier) {
-        (Family::Claude, CacheTtl::FiveMinutes) => 5 * MIN,
-        (Family::Claude, CacheTtl::OneHour) => 60 * MIN,
-        (Family::OpenAiTimed, CacheTtl::FiveMinutes) => 30 * MIN,
-        (Family::OpenAiTimed, CacheTtl::OneHour) => 12 * 60 * MIN,
-        (Family::Other, _) => 5 * MIN,
-    };
-    Duration::from_secs(secs)
+    RequestCache::new(provider, model, tier)
+        .tier
+        .lifetime()
+        .unwrap_or(Duration::from_secs(5 * 60))
 }
 
 /// The tier a model gets unless `providers.<id>.cacheTtl` pins one: the long tier for
@@ -97,8 +108,8 @@ pub fn ttl_duration(provider: ProviderId, model: &str, tier: CacheTtl) -> Durati
 /// costs twice the 30-minute one.
 pub fn default_tier(model: &ModelRef) -> CacheTtl {
     match family(model.provider, &model.model) {
-        Family::Claude => CacheTtl::OneHour,
-        Family::OpenAiTimed | Family::Other => CacheTtl::FiveMinutes,
+        TierFamily::Anthropic => CacheTtl::OneHour,
+        TierFamily::OpenAiTimed | TierFamily::ProviderDecided => CacheTtl::FiveMinutes,
     }
 }
 

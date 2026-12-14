@@ -1,0 +1,4 @@
+{"seq":0,"ts":"2026-11-16T12:00:00Z","schema":2,"event":{"type":"session_started","meta":{"created_at":"2026-11-16T12:00:00Z","cwd":"/repo","project_root":"/repo","model":{"provider":"openai","model":"gpt-6-luna"},"effort":"medium","cache_ttl":"1h","unattended":true,"fusor_version":"0.0.1","parent":null,"role":"lead","approve_exec_config":false}}}
+{"seq":1,"ts":"2026-11-16T12:00:01Z","schema":2,"event":{"type":"history_message","message":{"role":"user","content":[{"type":"text","text":"summarize the notes"}]}}}
+{"seq":2,"ts":"2026-11-16T12:02:00Z","schema":2,"event":{"type":"provider_error","class":"dropped","attempt":1,"model":{"provider":"openai","model":"gpt-6-luna"},"usage":{"input":20000,"cache_write_5m":160000,"cache_write_1h":40000,"cache_read":50000,"output":15000,"thinking":null}}}
+{"seq":3,"ts":"2026-11-16T12:02:01Z","schema":2,"event":{"type":"session_ended","outcome":{"failed":{"class":"dropped"}}}}

@@ -13,14 +13,14 @@ use fusor_agent::{
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::{
-    AgentRole, CacheTtl, ContentBlock, Decision, Effort, InstructionPlacement, LogEvent, Message,
-    ModelRef, ProviderId, RequestMeta, Role, StopReason, Usage,
+    AgentRole, CacheTier, CacheTtl, ContentBlock, Decision, Effort, InstructionPlacement, LogEvent,
+    Message, ModelRef, ProviderId, RequestMeta, Role, StopReason, Usage,
 };
 use fusor_provider::prefix::prefix_bytes;
-use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
+use fusor_provider::pricing::{BUILTIN_PRICES, ModelPrice, PriceTable, Rates, load_price_table};
 use fusor_provider::retry::{FakeClock, RetryPolicy};
 use fusor_provider::{ModelRequest, ProviderError};
-use fusor_store::{SessionId, SessionStore};
+use fusor_store::{LogRecord, SessionId, SessionStore};
 use fusor_tools::{ProcessGroups, ToolRegistry};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -65,8 +65,7 @@ fn prices() -> PriceTable {
                     input: d("5"),
                     output: d("25"),
                     cache_read: d("0.5"),
-                    cache_write_5m: d("6.25"),
-                    cache_write_1h: d("10"),
+                    cache_write: [(CacheTier::M5, d("6.25")), (CacheTier::H1, d("10"))].into(),
                 },
                 long_prompt: None,
                 context_window: None,
@@ -253,6 +252,43 @@ async fn resumed_session_sends_the_old_history() {
     let mut all = first.requests();
     all.extend(second.requests());
     assert_eq!(rebuilt, all);
+}
+
+#[test]
+fn an_old_openai_log_restores_the_same_spend() {
+    let e = env();
+    let log = include_str!("fixtures/old_openai.jsonl");
+    let first: LogRecord = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    let LogEvent::SessionStarted { meta } = first.event else {
+        panic!("missing session metadata");
+    };
+    let (id, lock) = e.store.create_session(&meta).unwrap();
+    fs::write(e.store.log_path(&id), log).unwrap();
+    drop(lock);
+
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (mut d, _) = deps(&e, vec![], Some(created));
+    d.provider = Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi));
+    d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    let session = Session::resume(
+        d,
+        LeadConfig {
+            model: meta.model,
+            ..cfg()
+        },
+    )
+    .unwrap();
+
+    // The failed attempt had a 270,000-token prompt, below Luna's 272,000 threshold.
+    // At the old base rates per million, 20,000*0.10 + 160,000*0.125 + 40,000*0.25
+    // + 50,000*0.01 + 15,000*0.50 = 40,000 microdollars, exactly four cents.
+    assert_eq!(session.spend_usd(), Decimal::new(4, 2));
+    // The stored counts keep their old names. Only pricing interprets them for OpenAI.
+    let failed = serde_json::to_value(&events(&e.store, &id)[2]).unwrap();
+    assert_eq!(
+        failed["usage"]["cache_writes"],
+        json!({"5m": 160000, "1h": 40000})
+    );
 }
 
 #[tokio::test]

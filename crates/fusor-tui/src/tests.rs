@@ -8,6 +8,7 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{FakeProvider, HeldProvider, ScriptedTurn, SpendMeter};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
+use fusor_protocol::CacheTier::{H1, M5};
 use fusor_protocol::{
     AgentRole, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId, Role,
     SessionOutcome, StopReason, Usage,
@@ -57,8 +58,7 @@ fn prices() -> PriceTable {
         input: d("5"),
         output: d("25"),
         cache_read: d("0.5"),
-        cache_write_5m: d("6.25"),
-        cache_write_1h: d("10"),
+        cache_write: [(M5, d("6.25")), (H1, d("10"))].into(),
     };
     PriceTable {
         as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),

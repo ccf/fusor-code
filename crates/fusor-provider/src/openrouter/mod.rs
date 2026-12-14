@@ -27,6 +27,7 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
+use crate::cache::RequestCache;
 use crate::errors::classify_openrouter;
 use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
 
@@ -36,7 +37,7 @@ fn provider_error(class: ErrorClass, status: Option<u16>, message: String) -> Pr
     ProviderError {
         class,
         status,
-        message,
+        message: message.into(),
         usage: None,
     }
 }
@@ -164,7 +165,8 @@ impl Provider for OpenRouterProvider {
                 format!("expected an event stream, got content-type {content_type:?}"),
             ));
         }
-        Ok(sse::events(resp.bytes_stream(), req.cache_ttl))
+        let cache = RequestCache::new(self.id(), &req.model, req.cache_ttl);
+        Ok(sse::events(resp.bytes_stream(), cache))
     }
 
     /// `GET /v1/key` tests the key, since the model list needs none; then `GET /v1/models`

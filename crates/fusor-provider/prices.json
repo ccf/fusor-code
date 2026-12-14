@@ -10,8 +10,7 @@
         "input": "0.10",
         "output": "0.50",
         "cache_read": "0.01",
-        "cache_write_5m": "0.125",
-        "cache_write_1h": "0.25"
+        "cache_write": {"30m": "0.125", "12h": "0.25"}
       },
       "long_prompt": {
         "threshold": 272000,
@@ -19,8 +18,7 @@
           "input": "0.20",
           "output": "0.75",
           "cache_read": "0.02",
-          "cache_write_5m": "0.25",
-          "cache_write_1h": "0.50"
+          "cache_write": {"30m": "0.25", "12h": "0.50"}
         }
       }
     },
@@ -31,8 +29,7 @@
         "input": "4.00",
         "output": "20.00",
         "cache_read": "0.20",
-        "cache_write_5m": "5.00",
-        "cache_write_1h": "8.00"
+        "cache_write": {"5m": "5.00", "1h": "8.00"}
       }
     },
     "openrouter:openai/gpt-6-luna": {
@@ -42,8 +39,7 @@
         "input": "0.10",
         "output": "0.50",
         "cache_read": "0.01",
-        "cache_write_5m": "0.125",
-        "cache_write_1h": "0.25"
+        "cache_write": {"30m": "0.125", "12h": "0.25"}
       },
       "long_prompt": {
         "threshold": 272000,
@@ -51,8 +47,7 @@
           "input": "0.20",
           "output": "0.75",
           "cache_read": "0.02",
-          "cache_write_5m": "0.25",
-          "cache_write_1h": "0.50"
+          "cache_write": {"30m": "0.25", "12h": "0.50"}
         }
       }
     },
@@ -63,8 +58,7 @@
         "input": "0.10",
         "output": "0.50",
         "cache_read": "0.01",
-        "cache_write_5m": "0.125",
-        "cache_write_1h": "0.20"
+        "cache_write": {"5m": "0.125", "1h": "0.20"}
       },
       "long_prompt": {
         "threshold": 100000,
@@ -72,8 +66,7 @@
           "input": "0.50",
           "output": "2.50",
           "cache_read": "0.05",
-          "cache_write_5m": "0.625",
-          "cache_write_1h": "1.00"
+          "cache_write": {"5m": "0.625", "1h": "1.00"}
         }
       }
     },
@@ -83,8 +76,7 @@
         "input": "8.00",
         "output": "40.00",
         "cache_read": "0.20",
-        "cache_write_5m": "10.00",
-        "cache_write_1h": "16.00"
+        "cache_write": {"5m": "10.00", "1h": "16.00"}
       }
     },
     "claude-fable-5-1": {
@@ -93,8 +85,7 @@
         "input": "10.00",
         "output": "50.00",
         "cache_read": "0.25",
-        "cache_write_5m": "12.50",
-        "cache_write_1h": "20.00"
+        "cache_write": {"5m": "12.50", "1h": "20.00"}
       }
     },
     "claude-opus-5-5": {
@@ -103,8 +94,7 @@
         "input": "4.00",
         "output": "20.00",
         "cache_read": "0.20",
-        "cache_write_5m": "5.00",
-        "cache_write_1h": "8.00"
+        "cache_write": {"5m": "5.00", "1h": "8.00"}
       }
     },
     "claude-sonnet-5-5": {
@@ -113,8 +103,7 @@
         "input": "2.00",
         "output": "10.00",
         "cache_read": "0.10",
-        "cache_write_5m": "2.50",
-        "cache_write_1h": "4.00"
+        "cache_write": {"5m": "2.50", "1h": "4.00"}
       }
     },
     "claude-haiku-5-5": {
@@ -123,8 +112,7 @@
         "input": "0.10",
         "output": "0.50",
         "cache_read": "0.01",
-        "cache_write_5m": "0.125",
-        "cache_write_1h": "0.20"
+        "cache_write": {"5m": "0.125", "1h": "0.20"}
       },
       "long_prompt": {
         "threshold": 100000,
@@ -132,8 +120,7 @@
           "input": "0.50",
           "output": "2.50",
           "cache_read": "0.05",
-          "cache_write_5m": "0.625",
-          "cache_write_1h": "1.00"
+          "cache_write": {"5m": "0.625", "1h": "1.00"}
         }
       }
     }

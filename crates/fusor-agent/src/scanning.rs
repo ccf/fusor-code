@@ -39,7 +39,7 @@ impl Provider for ScanningProvider {
             return Err(ProviderError {
                 class: ErrorClass::Invalid,
                 status: None,
-                message: format!("the request was not sent: {why}"),
+                message: format!("the request was not sent: {why}").into(),
                 usage: None,
             });
         }

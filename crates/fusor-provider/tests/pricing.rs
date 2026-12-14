@@ -3,11 +3,13 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use chrono::NaiveDate;
-use fusor_protocol::Usage;
+use fusor_protocol::{CacheTier, ProviderId, Usage};
+use fusor_provider::cache::family;
 use fusor_provider::pricing::{
     BUILTIN_PRICES, ModelPrice, PriceError, PriceTable, load_price_table, turn_cost,
 };
 use rust_decimal::Decimal;
+use serde_json::json;
 
 fn d(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
@@ -15,6 +17,126 @@ fn d(s: &str) -> Decimal {
 
 fn builtin() -> PriceTable {
     load_price_table(BUILTIN_PRICES, None).unwrap()
+}
+
+#[test]
+fn a_long_prompt_turn_is_priced_per_tier() {
+    let t = builtin();
+    let price = t.lookup("openai:gpt-6-luna").unwrap();
+    let mut usage = Usage::with_write(CacheTier::M30, 200_000);
+    usage.cache_writes.add(CacheTier::H12, 100_000);
+    // The writes alone cross 272,000. 200,000 * 0.25 + 100,000 * 0.50 = 100,000 µ$.
+    assert_eq!(turn_cost(price, &usage), d("0.10"));
+}
+
+#[test]
+fn a_price_row_with_a_tier_outside_the_family_is_refused() {
+    let bad = r#"{"as_of": "2026-11-11", "source": "s", "models": {
+        "openai:gpt-6-luna": {"base": {"input":"1", "output":"2", "cache_read":"0",
+            "cache_write":{"30m":"1", "12h":"2", "5m":"3"}}}}}"#;
+    let err = load_price_table(bad, None).unwrap_err();
+    assert!(err.to_string().contains("openai:gpt-6-luna"), "{err}");
+    assert!(err.to_string().contains("5m"), "{err}");
+}
+
+#[test]
+fn an_old_form_user_row_for_an_auto_only_model_still_loads() {
+    let dir = Scratch::new("old-auto");
+    let path = dir.0.join("prices.json");
+    fs::write(
+        &path,
+        r#"{"models": {
+        "openrouter:other/model": {"base": {"input":"1", "output":"2", "cache_read":"0",
+            "cache_write_5m":"1.25", "cache_write_1h":"2"}}}}"#,
+    )
+    .unwrap();
+    let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
+    let price = t.lookup("openrouter:other/model").unwrap();
+    // Even a pinned long intent in an old log resolves to the only tier.
+    let usage: Usage = serde_json::from_str(
+        r#"{"input":0, "output":0, "cache_read":0,
+        "cache_write_5m":0, "cache_write_1h":1000000}"#,
+    )
+    .unwrap();
+    assert_eq!(turn_cost(price, &usage), d("1.25"));
+}
+
+#[test]
+fn every_bundled_model_has_a_rate_for_each_tier_of_its_family() {
+    let file: serde_json::Value = serde_json::from_str(BUILTIN_PRICES).unwrap();
+    let table = builtin();
+    for (id, model) in &table.models {
+        let (provider, name) = id.split_once(':').unwrap_or(("anthropic", id));
+        let provider = ProviderId::ALL
+            .into_iter()
+            .find(|p| p.as_str() == provider)
+            .unwrap();
+        let tiers = family(provider, name).tiers();
+        let row = &file["models"][id];
+        let mut blocks = vec![(&model.base, &row["base"])];
+        if let Some((_, long)) = &model.long_prompt {
+            blocks.push((long, &row["long_prompt"]["rates"]));
+        }
+        for (rates, block) in blocks {
+            assert_eq!(rates.cache_write.len(), tiers.len(), "{id}");
+            for tier in tiers {
+                let raw = block["cache_write"][tier.as_str()].as_str().unwrap();
+                assert_eq!(rates.cache_write[tier], d(raw), "{id} {tier:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_replayed_tier_outside_the_family_is_priced_at_the_highest_write_rate() {
+    let t = builtin();
+    let price = t.lookup("claude-opus-5-5").unwrap();
+    let usage = Usage::with_write(CacheTier::M30, 1_000_000);
+    assert_eq!(turn_cost(price, &usage), d("8.00"));
+}
+
+#[test]
+fn long_prompt_rates_cannot_omit_a_tier_or_mix_write_formats() {
+    let id = "openrouter:~openai/gpt-6-luna";
+    let base =
+        json!({"input":"1", "output":"1", "cache_read":"1", "cache_write":{"30m":"1","12h":"2"}});
+    for mut rates in [
+        json!({"cache_write":{"30m":"1"}}),
+        json!({"cache_write":{"30m":"1","12h":"2","auto":"1"}}),
+        json!({"cache_write":{"30m":"1","12h":"2"}, "cache_write_1h":"2"}),
+        json!({"cache_write_5m":"1"}),
+    ] {
+        for key in ["input", "output", "cache_read"] {
+            rates[key] = json!("2");
+        }
+        let bad = json!({"as_of":"2026-11-11", "source":"s", "models":{
+            (id):{"base":base, "long_prompt":{"threshold":1, "rates":rates}}
+        }});
+        let err = load_price_table(&bad.to_string(), None).unwrap_err();
+        assert!(err.to_string().contains(id), "{err}");
+        assert!(err.to_string().contains("cache_write"), "{err}");
+    }
+}
+
+#[test]
+fn an_unknown_providers_auto_rate_defaults_to_input_unless_explicit() {
+    let table = r#"{"as_of":"2026-11-11","source":"s","models":{
+        "other:gpt-6-luna":{
+            "base":{"input":"2","output":"1","cache_read":"1"},
+            "long_prompt":{"threshold":1000000,"rates":{"input":"3","output":"2","cache_read":"2",
+                "cache_write":{"auto":"0"}}}
+        }
+    }}"#;
+    let t = load_price_table(table, None).unwrap();
+    let price = t.lookup("other:gpt-6-luna").unwrap();
+    assert_eq!(
+        turn_cost(price, &Usage::with_write(CacheTier::Auto, 1_000_000)),
+        d("2")
+    );
+    assert_eq!(
+        turn_cost(price, &Usage::with_write(CacheTier::Auto, 1_000_001)),
+        d("0")
+    );
 }
 
 fn date(y: i32, m: u32, day: u32) -> NaiveDate {
@@ -52,23 +174,23 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
     assert_eq!(opus.base.input, d("4.00"));
     assert_eq!(opus.base.output, d("20.00"));
     assert_eq!(opus.base.cache_read, d("0.20"));
-    assert_eq!(opus.base.cache_write_5m, d("5.00"));
-    assert_eq!(opus.base.cache_write_1h, d("8.00"));
+    assert_eq!(opus.base.cache_write[&CacheTier::M5], d("5.00"));
+    assert_eq!(opus.base.cache_write[&CacheTier::H1], d("8.00"));
     assert!(opus.long_prompt.is_none());
 
     let haiku = t.lookup("claude-haiku-5-5").unwrap();
     assert_eq!(haiku.base.input, d("0.10"));
     assert_eq!(haiku.base.output, d("0.50"));
     assert_eq!(haiku.base.cache_read, d("0.01"));
-    assert_eq!(haiku.base.cache_write_5m, d("0.125"));
-    assert_eq!(haiku.base.cache_write_1h, d("0.20"));
+    assert_eq!(haiku.base.cache_write[&CacheTier::M5], d("0.125"));
+    assert_eq!(haiku.base.cache_write[&CacheTier::H1], d("0.20"));
     let (threshold, tier) = haiku.long_prompt.as_ref().unwrap();
     assert_eq!(*threshold, 100_000);
     assert_eq!(tier.input, d("0.50"));
     assert_eq!(tier.output, d("2.50"));
     assert_eq!(tier.cache_read, d("0.05"));
-    assert_eq!(tier.cache_write_5m, d("0.625"));
-    assert_eq!(tier.cache_write_1h, d("1.00"));
+    assert_eq!(tier.cache_write[&CacheTier::M5], d("0.625"));
+    assert_eq!(tier.cache_write[&CacheTier::H1], d("1.00"));
 
     // OpenRouter passes the upstream's price through: its rows match the direct ones.
     for (via, direct) in [
@@ -104,8 +226,8 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
         assert_eq!(p.base.input, d(input), "{id}");
         assert_eq!(p.base.output, d(output), "{id}");
         assert_eq!(p.base.cache_read, d(read), "{id}");
-        assert_eq!(p.base.cache_write_5m, d(w5), "{id}");
-        assert_eq!(p.base.cache_write_1h, d(w1), "{id}");
+        assert_eq!(p.base.cache_write[&CacheTier::M5], d(w5), "{id}");
+        assert_eq!(p.base.cache_write[&CacheTier::H1], d(w1), "{id}");
         assert!(p.long_prompt.is_none(), "{id}");
     }
 }
@@ -116,10 +238,9 @@ fn opus_turn_cost_matches_hand_computed() {
     let opus = t.lookup("claude-opus-5-5").unwrap();
     let u = Usage {
         input: 2_000,
-        cache_write_1h: 10_000,
         cache_read: 80_000,
         output: 3_000,
-        ..Usage::default()
+        ..Usage::with_write(CacheTier::H1, 10_000)
     };
     // = 2000*4 + 10000*8 + 80000*0.20 + 3000*20 = 164_000 µ$ → $0.164
     assert_eq!(turn_cost(opus, &u), d("0.164"));
@@ -129,10 +250,7 @@ fn opus_turn_cost_matches_hand_computed() {
 fn opus_cache_write_5m_is_priced() {
     let t = builtin();
     let opus = t.lookup("claude-opus-5-5").unwrap();
-    let u = Usage {
-        cache_write_5m: 1_000_000,
-        ..Usage::default()
-    };
+    let u = Usage::with_write(CacheTier::M5, 1_000_000);
     assert_eq!(turn_cost(opus, &u), d("5.00"));
 }
 
@@ -155,14 +273,13 @@ fn haiku_tier_prices_every_component_and_counts_cached_prompt_tokens() {
     let haiku = t.lookup("claude-haiku-5-5").unwrap();
     // Prompt tokens 1_000 + 20_000 + 30_000 + 50_000 = 101_000 > 100_000: upper tier,
     // even though uncached input alone is far below the threshold.
-    let u = Usage {
+    let mut u = Usage {
         input: 1_000,
-        cache_write_5m: 20_000,
-        cache_write_1h: 30_000,
         cache_read: 50_000,
         output: 2_000,
-        thinking: None,
+        ..Usage::with_write(CacheTier::M5, 20_000)
     };
+    u.cache_writes.add(CacheTier::H1, 30_000);
     // 1000*0.50 + 20000*0.625 + 30000*1.00 + 50000*0.05 + 2000*2.50
     // = 500 + 12_500 + 30_000 + 2_500 + 5_000 = 50_500 µ$ → $0.0505
     assert_eq!(turn_cost(haiku, &u), d("0.0505"));
@@ -298,14 +415,14 @@ fn rate_above_ceiling_is_rejected() {
 fn turn_cost_at_ceiling_rate_and_max_tokens_does_not_panic() {
     let t = load_price_table(&table_with_rate(r#""10000""#), None).unwrap();
     let price = t.lookup("m").unwrap();
-    let u = Usage {
+    let mut u = Usage {
         input: u64::MAX,
-        cache_write_5m: u64::MAX,
-        cache_write_1h: u64::MAX,
         cache_read: u64::MAX,
         output: u64::MAX,
         thinking: Some(u64::MAX),
+        ..Usage::with_write(CacheTier::M5, u64::MAX)
     };
+    u.cache_writes.add(CacheTier::H1, u64::MAX);
     // 5 * u64::MAX tokens * $10,000 per million = u64::MAX * 5 / 100.
     let expected = Decimal::from(u64::MAX) * Decimal::from(5) / Decimal::from(100);
     assert_eq!(turn_cost(price, &u), expected);
@@ -406,14 +523,14 @@ fn override_with_table_fields_says_only_models_allowed() {
 fn haiku_turn_cost_at_max_tokens_does_not_panic_and_uses_the_tier() {
     let t = builtin();
     let haiku = t.lookup("claude-haiku-5-5").unwrap();
-    let u = Usage {
+    let mut u = Usage {
         input: u64::MAX,
-        cache_write_5m: u64::MAX,
-        cache_write_1h: u64::MAX,
         cache_read: u64::MAX,
         output: u64::MAX,
         thinking: None,
+        ..Usage::with_write(CacheTier::M5, u64::MAX)
     };
+    u.cache_writes.add(CacheTier::H1, u64::MAX);
     // Tier rates 0.50 + 0.625 + 1.00 + 0.05 + 2.50 = 4.675 per million.
     let expected = Decimal::from(u64::MAX) * d("4.675") / Decimal::from(1_000_000);
     assert_eq!(turn_cost(haiku, &u), expected);

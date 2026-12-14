@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fusor_protocol::{
-    CacheTtl, ContentBlock, Effort, ErrorClass, Message, ModelRef, ProviderId, Role, StopReason,
-    ToolSpec, Usage,
+    CacheTier, CacheTtl, ContentBlock, Effort, ErrorClass, Message, ModelRef, ProviderId, Role,
+    StopReason, ToolSpec, Usage,
 };
 use fusor_provider::errors::classify_openai;
 use fusor_provider::openai::{OpenAiProvider, build_body, effort_for};
@@ -208,22 +208,61 @@ async fn streams_text_and_tool_calls() {
 }
 
 #[tokio::test]
+async fn openai_writes_are_filed_under_30m_and_12h() {
+    let server = server_with(&fixture("tool_turn.sse")).await;
+    let (_, usage, _) = done(&run(&provider(&server), &req(vec![first_user()])).await);
+    assert_eq!(
+        serde_json::to_value(usage).unwrap()["cache_writes"],
+        json!({"30m": 3000, "12h": 4000})
+    );
+}
+
+#[tokio::test]
+async fn an_uncovered_openai_write_goes_to_30m() {
+    // The request asks for the long tier, but the split covers only 5000 of 7000 writes.
+    let sse =
+        fixture("tool_turn.sse").replace(r#""ttl_12h_tokens":4000"#, r#""ttl_12h_tokens":2000"#);
+    let server = server_with(&sse).await;
+    let (_, usage, _) = done(&run(&provider(&server), &req(vec![first_user()])).await);
+    assert_eq!(
+        serde_json::to_value(usage).unwrap()["cache_writes"],
+        json!({"30m": 5000, "12h": 2000})
+    );
+    assert_eq!(usage.input, 1000);
+}
+
+#[tokio::test]
+async fn an_earlier_openai_model_cannot_report_a_timed_write() {
+    let server = server_with(&fixture("tool_turn.sse")).await;
+    let mut request = req(vec![first_user()]);
+    request.model = "gpt-5.5".into();
+    let (_, usage, _) = done(&run(&provider(&server), &request).await);
+    assert_eq!(
+        serde_json::to_value(usage).unwrap()["cache_writes"],
+        json!({"auto": 7000})
+    );
+    assert_eq!(usage.input, 1000);
+}
+
+fn tool_turn_usage() -> Usage {
+    // 12000 input tokens, of which 4000 were read from the cache and 7000 written to it
+    // (3000 at the 30-minute tier, 4000 at the 12-hour tier): 1000 are ordinary input.
+    let mut usage = Usage {
+        input: 1000,
+        cache_read: 4000,
+        output: 2000,
+        thinking: Some(1500),
+        ..Usage::with_write(CacheTier::M30, 3000)
+    };
+    usage.cache_writes.add(CacheTier::H12, 4000);
+    usage
+}
+
+#[tokio::test]
 async fn usage_counts_reasoning_in_output_and_cached_as_read() {
     let server = server_with(&fixture("tool_turn.sse")).await;
     let (_, usage, _) = done(&run(&provider(&server), &req(vec![first_user()])).await);
-    // 12000 input tokens, of which 4000 were read from the cache and 7000 written to it
-    // (3000 at the 30-minute tier, 4000 at the 12-hour tier): 1000 are ordinary input.
-    assert_eq!(
-        usage,
-        Usage {
-            input: 1000,
-            cache_write_5m: 3000,
-            cache_write_1h: 4000,
-            cache_read: 4000,
-            output: 2000,
-            thinking: Some(1500),
-        }
-    );
+    assert_eq!(usage, tool_turn_usage());
     assert_eq!(usage.prompt_tokens(), 12000);
 
     // The older usage shape, with no cache-write fields: nothing is written.
@@ -233,11 +272,9 @@ async fn usage_counts_reasoning_in_output_and_cached_as_read() {
         usage,
         Usage {
             input: 50,
-            cache_write_5m: 0,
-            cache_write_1h: 0,
-            cache_read: 0,
             output: 3,
             thinking: Some(0),
+            ..Usage::default()
         }
     );
 }
@@ -497,14 +534,7 @@ fn turn_cost_prices_luna_from_the_table() {
     };
     let price = table.require_ref(&luna).unwrap();
     // The usage `tool_turn.sse` yields.
-    let usage = Usage {
-        input: 1000,
-        cache_write_5m: 3000,
-        cache_write_1h: 4000,
-        cache_read: 4000,
-        output: 2000,
-        thinking: Some(1500),
-    };
+    let usage = tool_turn_usage();
     // 1000 × 0.10 + 3000 × 0.125 + 4000 × 0.25 + 4000 × 0.01 + 2000 × 0.50, per million.
     assert_eq!(turn_cost(price, &usage), Decimal::new(2515, 6));
     // The 1500 reasoning tokens are inside `output` and priced once, at the output rate:
@@ -520,11 +550,7 @@ fn turn_cost_prices_luna_from_the_table() {
     // Over 272K input tokens, the long-context rates apply.
     let long = Usage {
         input: 300_000,
-        cache_write_5m: 0,
-        cache_write_1h: 0,
-        cache_read: 0,
-        output: 0,
-        thinking: None,
+        ..Usage::default()
     };
     assert_eq!(turn_cost(price, &long), Decimal::new(6, 2));
 }

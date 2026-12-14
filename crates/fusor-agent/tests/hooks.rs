@@ -21,8 +21,9 @@ use fusor_policy::{GrantScope, PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{AnswerSource, RecordedAnswer, RecordedScope};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, AskClass, CacheTtl, ContentBlock, Decision, Effort, LogEvent, Message, ModelRef,
-    ParentRef, ProviderId, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, Usage,
+    AgentRole, AskClass, CacheTier, CacheTtl, ContentBlock, Decision, Effort, LogEvent, Message,
+    ModelRef, ParentRef, ProviderId, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec,
+    Usage,
 };
 use fusor_provider::anthropic::build_body;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
@@ -71,8 +72,7 @@ fn price() -> ModelPrice {
             input: d("5"),
             output: d("25"),
             cache_read: d("0.5"),
-            cache_write_5m: d("6.25"),
-            cache_write_1h: d("10"),
+            cache_write: [(CacheTier::M5, d("6.25")), (CacheTier::H1, d("10"))].into(),
         },
         long_prompt: None,
         context_window: None,
@@ -2367,7 +2367,7 @@ async fn request_holding_a_known_value_is_refused() {
         let err = r.expect_err("refused");
         assert_eq!(err.class, fusor_protocol::ErrorClass::Invalid);
         assert_eq!(
-            err.message,
+            err.message.as_ref(),
             format!("the request was not sent: it held the value of {name}")
         );
         assert!(!err.to_string().contains(value));
@@ -2472,7 +2472,7 @@ async fn provider_error_message_holding_a_known_value_is_logged_with_the_marker(
         let fake = Arc::new(FakeProvider::new(vec![Err(ProviderError {
             class: fusor_protocol::ErrorClass::Invalid,
             status: Some(400),
-            message,
+            message: message.into(),
             usage: None,
         })]));
         let mut d = deps(&e, &fake, bypass(&e));

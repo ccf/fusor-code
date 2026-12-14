@@ -12,6 +12,7 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
+use crate::cache::RequestCache;
 use crate::errors::classify_anthropic;
 use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
 
@@ -34,7 +35,7 @@ fn provider_error(class: ErrorClass, status: Option<u16>, message: String) -> Pr
     ProviderError {
         class,
         status,
-        message,
+        message: message.into(),
         usage: None,
     }
 }
@@ -159,7 +160,8 @@ impl Provider for AnthropicProvider {
                 format!("expected an event stream, got content-type {content_type:?}"),
             ));
         }
-        Ok(sse::events(resp.bytes_stream(), req.cache_ttl))
+        let cache = RequestCache::new(self.id(), &req.model, req.cache_ttl);
+        Ok(sse::events(resp.bytes_stream(), cache))
     }
 
     /// `GET /v1/models`, which costs nothing and lists the models the key can use.

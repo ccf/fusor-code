@@ -6,8 +6,8 @@
 //!
 //! Keys are `provider:model`; a bare key is an Anthropic model, so the original rows and
 //! old logs price unchanged (Ruling P2). A row from another vendor names its own `source`.
-//! For OpenAI rows, `cache_write_5m` and `cache_write_1h` hold the 30-minute and 12-hour
-//! write rates, the short and long tiers (Ruling P4).
+//! Write rates use each model's cache tiers. Old files and logs use `5m` and `1h` for
+//! every provider's short and long tiers.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -15,9 +15,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
-use fusor_protocol::{ModelRef, ProviderId, Usage};
+use fusor_protocol::{CacheIntent, CacheTier, ModelRef, ProviderId, TierFamily, Usage};
 use rust_decimal::Decimal;
 use serde::Deserialize;
+
+use crate::cache;
 
 /// The built-in price table.
 pub const BUILTIN_PRICES: &str = include_str!("../prices.json");
@@ -31,21 +33,36 @@ const STALE_AFTER_DAYS: i64 = 60;
 /// tier check cannot panic or wrap either.
 const MAX_RATE: Decimal = Decimal::from_parts(10_000, 0, 0, false, 0);
 
-/// Rates in USD per million tokens. Price files must write each rate as a JSON string,
-/// so no rate passes through a float.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Rates in USD per million tokens, with exactly the model's cache tiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rates {
-    #[serde(with = "rust_decimal::serde::str")]
     pub input: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
     pub output: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
     pub cache_read: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub cache_write_5m: Decimal,
-    #[serde(with = "rust_decimal::serde::str")]
-    pub cache_write_1h: Decimal,
+    pub cache_write: BTreeMap<CacheTier, Decimal>,
+}
+
+impl Rates {
+    fn write_rate(&self, tier: CacheTier) -> Decimal {
+        if let Some(rate) = self.cache_write.get(&tier) {
+            return *rate;
+        }
+        // Older logs named every provider's tiers after Anthropic's. On replay,
+        // both old names map to the only rate of a single-tier model.
+        if matches!(tier, CacheTier::M5 | CacheTier::H1) {
+            for (&own, &rate) in &self.cache_write {
+                if own.intent() == tier.intent() || own == CacheTier::Auto {
+                    return rate;
+                }
+            }
+        }
+        // An unexpected tier on replay must not understate restored spend.
+        self.cache_write
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(self.input)
+    }
 }
 
 /// One model's price. When a turn's `prompt_tokens` is strictly greater than the
@@ -114,7 +131,7 @@ struct ModelEntry {
     /// Documentation only: it is not kept in the loaded table.
     #[serde(default, rename = "source")]
     _source: Option<String>,
-    base: Rates,
+    base: RateEntry,
     #[serde(default)]
     long_prompt: Option<TierEntry>,
     #[serde(default)]
@@ -125,7 +142,33 @@ struct ModelEntry {
 #[serde(deny_unknown_fields)]
 struct TierEntry {
     threshold: u64,
-    rates: Rates,
+    rates: RateEntry,
+}
+
+/// Even inside the write map each rate must be a JSON string, never a float.
+#[derive(Clone, Copy, Deserialize)]
+struct Rate(#[serde(with = "rust_decimal::serde::str")] Decimal);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RateEntry {
+    input: Rate,
+    output: Rate,
+    cache_read: Rate,
+    // Keep names until validation so an unknown tier's error can name the model.
+    #[serde(default, deserialize_with = "present")]
+    cache_write: Option<BTreeMap<String, Rate>>,
+    #[serde(default, deserialize_with = "present")]
+    cache_write_5m: Option<Rate>,
+    #[serde(default, deserialize_with = "present")]
+    cache_write_1h: Option<Rate>,
+}
+
+/// A write field may be absent, but an explicit null is invalid in either format.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -234,16 +277,20 @@ fn convert(
     entries
         .into_iter()
         .map(|(model, entry)| {
-            check_rates(&entry.base, &model, origin)?;
+            let family = row_family(&model);
+            let rates = |block: RateEntry| {
+                block.resolve(family).map_err(|reason| PriceError::Invalid {
+                    origin: origin.to_owned(),
+                    reason: format!("model `{model}` {reason}"),
+                })
+            };
+            let base = rates(entry.base)?;
             let long_prompt = match entry.long_prompt {
-                Some(tier) => {
-                    check_rates(&tier.rates, &model, origin)?;
-                    Some((tier.threshold, tier.rates))
-                }
+                Some(tier) => Some((tier.threshold, rates(tier.rates)?)),
                 None => None,
             };
             let price = ModelPrice {
-                base: entry.base,
+                base,
                 long_prompt,
                 context_window: entry.context_window,
             };
@@ -252,25 +299,65 @@ fn convert(
         .collect()
 }
 
-fn check_rates(rates: &Rates, model: &str, origin: &str) -> Result<(), PriceError> {
-    let all = [
-        rates.input,
-        rates.output,
-        rates.cache_read,
-        rates.cache_write_5m,
-        rates.cache_write_1h,
-    ];
-    let reason = if all.iter().any(Decimal::is_sign_negative) {
-        format!("model `{model}` has a negative rate")
-    } else if all.iter().any(|r| *r > MAX_RATE) {
-        format!("model `{model}` has a rate above {MAX_RATE} USD per million tokens")
-    } else {
-        return Ok(());
+fn row_family(key: &str) -> TierFamily {
+    let Some((provider, model)) = key.split_once(':') else {
+        return TierFamily::Anthropic;
     };
-    Err(PriceError::Invalid {
-        origin: origin.to_owned(),
-        reason,
-    })
+    ProviderId::ALL
+        .into_iter()
+        .find(|id| id.as_str() == provider)
+        .map_or(TierFamily::ProviderDecided, |id| cache::family(id, model))
+}
+
+impl RateEntry {
+    fn resolve(self, family: TierFamily) -> Result<Rates, String> {
+        if self.cache_write.is_some()
+            && (self.cache_write_5m.is_some() || self.cache_write_1h.is_some())
+        {
+            return Err("mixes cache_write with legacy write rates".into());
+        }
+        let mut named = self.cache_write.unwrap_or_default();
+        let mut cache_write = BTreeMap::new();
+        for &tier in family.tiers() {
+            let legacy = match tier.intent() {
+                CacheIntent::Short => self.cache_write_5m,
+                CacheIntent::Long => self.cache_write_1h,
+            };
+            let rate = named
+                .remove(tier.as_str())
+                .or(legacy)
+                .or((tier == CacheTier::Auto).then_some(self.input))
+                .ok_or_else(|| format!("is missing a cache_write rate for `{}`", tier.as_str()))?;
+            cache_write.insert(tier, rate.0);
+        }
+        if let Some(name) = named.keys().next() {
+            return Err(format!(
+                "has a cache_write rate for unsupported tier `{name}`"
+            ));
+        }
+        let input = self.input.0;
+        let output = self.output.0;
+        let cache_read = self.cache_read.0;
+        for rate in [input, output, cache_read]
+            .into_iter()
+            .chain(cache_write.values().copied())
+        {
+            if rate.is_sign_negative() {
+                return Err("has a negative rate".into());
+            }
+            if rate > MAX_RATE {
+                return Err(format!(
+                    "has a rate above {MAX_RATE} USD per million tokens"
+                ));
+            }
+        }
+        Ok(Rates {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        })
+    }
 }
 
 impl PriceTable {
@@ -322,9 +409,13 @@ pub fn turn_cost(price: &ModelPrice, usage: &Usage) -> Decimal {
         Some((threshold, tier)) if usage.prompt_tokens() > *threshold => tier,
         _ => &price.base,
     };
+    let writes: Decimal = usage
+        .cache_writes
+        .iter()
+        .map(|(tier, count)| Decimal::from(count) * rates.write_rate(tier))
+        .sum();
     let micro = Decimal::from(usage.input) * rates.input
-        + Decimal::from(usage.cache_write_5m) * rates.cache_write_5m
-        + Decimal::from(usage.cache_write_1h) * rates.cache_write_1h
+        + writes
         + Decimal::from(usage.cache_read) * rates.cache_read
         + Decimal::from(usage.output) * rates.output;
     (micro / Decimal::from(1_000_000u32)).normalize()
