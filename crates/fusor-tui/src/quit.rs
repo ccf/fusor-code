@@ -32,8 +32,7 @@ pub enum Choice {
 const CHOICES: [(Choice, &str); 3] = [
     (
         Choice::Park,
-        "Park and quit: running tasks stop and are kept, held landings stay held, for \
-         `fusor --continue`",
+        "Park and quit: save tasks and keep landings held for `fusor --continue`",
     ),
     (Choice::Wait, "Wait: go back to the session"),
     (
@@ -54,6 +53,11 @@ pub struct QuitDialog {
 }
 
 impl QuitDialog {
+    /// The highlighted row, counting the heading as row zero.
+    pub fn selected_row(&self) -> usize {
+        1 + self.selected
+    }
+
     /// The dialog's rows: what is live, the choices with the highlighted one marked, the
     /// keys.
     pub fn lines(&self) -> Vec<String> {
@@ -75,7 +79,7 @@ impl QuitDialog {
         let verb = match self.after {
             After::Quit => "quit",
             After::Clear => "clear",
-            After::Resume => "resume another session",
+            After::Resume => "switch sessions",
         };
         let mut out = vec![format!("{}. Before you {verb}:", what.join(" and "))];
         for (i, (_, label)) in CHOICES.iter().enumerate() {

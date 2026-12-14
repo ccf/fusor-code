@@ -768,6 +768,10 @@ impl App {
                 .note(&format!("{n} queued messages not sent: you quit")),
         }
         let _ = self.user.send(UserInput::Quit);
+        // The supervisor can cancel the tasks only once the lead stops and takes Quit.
+        if self.end_choice == Some(fusor_supervisor::RunEnd::Interrupted) {
+            self.interrupt();
+        }
     }
 
     /// As if the person had not pressed a key for [`PAUSE`].

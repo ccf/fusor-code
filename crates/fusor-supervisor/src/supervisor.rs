@@ -1164,10 +1164,9 @@ impl Supervisor {
     }
 
     /// Journals that `task` was parked and why.
-    pub(crate) fn parked(&self, task: TaskId, reason: &str) {
-        let mut st = lock(&self.state);
+    pub(crate) fn parked(&self, st: &mut State, task: TaskId, reason: &str) {
         let _ = self.append(
-            &mut st,
+            st,
             &JournalEntry::Parked {
                 task,
                 reason: reason.to_owned(),
@@ -2135,7 +2134,7 @@ impl Supervisor {
                 return Next::Done;
             };
             if state == TaskState::Parked {
-                self.parked(id, "foreign_process");
+                self.parked(&mut lock(&self.state), id, "foreign_process");
             }
             let mut pids: Vec<String> = reaped
                 .spared
@@ -2630,7 +2629,7 @@ impl Supervisor {
             return Next::Again(self.retry_note(id, &failure, &[]).await);
         }
         if state == TaskState::Parked {
-            self.parked(id, "gates");
+            self.parked(&mut lock(&self.state), id, "gates");
         }
         // No attempt is left: the lead takes over, and learns where and what to read.
         if state == TaskState::Takeover {
@@ -3245,7 +3244,7 @@ impl Supervisor {
     pub(crate) async fn interrupt(&self) {
         // Recorded first, once, so a later reconcile can say why nothing landed (re-review
         // N2): the supervisor's own record, which no lead text can stand in for (PR #54 N2b).
-        {
+        let tasks = {
             let mut st = lock(&self.state);
             if !st.end.interrupt_journalled {
                 st.end.interrupt_journalled = true;
@@ -3256,14 +3255,13 @@ impl Supervisor {
                     },
                 );
             }
-        }
-        let live: Vec<TaskId> = lock(&self.state)
-            .tasks
-            .values()
-            .filter(|t| t.live())
-            .map(|t| t.id)
-            .collect();
-        for id in live {
+            // Cancel this quit's parked tasks first: withdrawing the last queue entry
+            // lets end_run collect its report immediately.
+            let mut tasks = std::mem::take(&mut st.end.quit_parked);
+            tasks.extend(st.tasks.values().filter(|t| t.live()).map(|t| t.id));
+            tasks
+        };
+        for id in tasks {
             let _ = self.cancel_task(id, "interrupted").await;
         }
     }

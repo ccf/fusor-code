@@ -768,6 +768,41 @@ async fn quit_parks_live_tasks_with_reason_user_quit() {
     assert_eq!(reasons, vec!["user_quit"]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_after_park_cancels_the_tasks_it_parked() {
+    let h = H::new(Opts::default()).await;
+    h.sup.hold_queue_for_tests(true);
+    for (task, path) in [("t1", "one.txt"), ("t2", "two.txt")] {
+        to_review(&h, task, &[(path, "done\n")], &[], &[], &brief_for(&[path])).await;
+    }
+    let out = h
+        .tool("TaskReview", json!({"action": "accept", "task": "t1"}))
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+
+    // Park leaves t1 queued. Switch to Cancel once it has parked t2.
+    let sup = h.sup.clone();
+    let ending = tokio::spawn(async move { sup.end_run(RunEnd::Quit).await });
+    h.until_state_within(2, TaskState::Parked, 60).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::MergeQueue));
+    h.sup.cancel_tasks().await;
+    let report = tokio::time::timeout(END_BOUND, ending)
+        .await
+        .expect("the queue did not drain")
+        .unwrap();
+    let j = h.journal();
+    assert!(j.iter().any(|e| matches!(
+        e, JournalEntry::Parked { task: TaskId(2), reason } if reason == "user_quit"
+    )));
+    for id in [TaskId(1), TaskId(2)] {
+        assert_eq!(h.sup.task_state(id), Some(TaskState::Cancelled));
+        assert!(j.iter().any(|e| matches!(
+            e, JournalEntry::Cancelled { task, reason } if *task == id && reason == "interrupted"
+        )));
+    }
+    assert!(!report.needs_you(), "{report:?}");
+}
+
 // ---- -p sync conflicts (Ruling 86) ----
 
 #[tokio::test(flavor = "multi_thread")]

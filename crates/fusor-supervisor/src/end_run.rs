@@ -121,6 +121,8 @@ pub(crate) struct EndState {
     report: Option<RunReport>,
     /// Whether the interrupt's `SupervisorStopped` record is journalled.
     pub interrupt_journalled: bool,
+    /// Tasks parked by this quit, in case the person switches to Cancel.
+    pub quit_parked: Vec<TaskId>,
     /// `end_run` has begun: a provider-limit wait that ends now leaves its task Waiting.
     pub ending: bool,
 }
@@ -209,8 +211,8 @@ impl Supervisor {
     }
 
     /// The person asked, while the run ends after a quit that parks, to cancel the tasks
-    /// instead (Ruling T13): every live task is cancelled with reason `interrupted`, as at
-    /// an interrupt, and a merge queue the end of the run waits on empties.
+    /// instead (Ruling T13): every live task and those parked by this quit are cancelled
+    /// with reason `interrupted`, and a merge queue the end of the run waits on empties.
     pub async fn cancel_tasks(&self) {
         self.interrupt().await;
     }
@@ -577,13 +579,23 @@ impl Supervisor {
             .collect();
         for id in live {
             let moved = self
-                .when_not_committing(id, |st| self.move_locked(st, id, Event::RunLimit))
+                .when_not_committing(id, |st| {
+                    // Another reason to park may have won since the snapshot.
+                    if !st.tasks.get(&id).is_some_and(|t| t.live()) {
+                        return Err(MoveError::NoTask);
+                    }
+                    let to = self.move_locked(st, id, Event::RunLimit)?;
+                    if to == TaskState::Parked {
+                        self.parked(st, id, reason);
+                        if reason == "user_quit" {
+                            st.end.quit_parked.push(id);
+                        }
+                    }
+                    Ok(to)
+                })
                 .await;
             match moved {
-                Ok(TaskState::Parked) => {
-                    self.parked(id, reason);
-                    self.stop_processes(id).await;
-                }
+                Ok(TaskState::Parked) => self.stop_processes(id).await,
                 Ok(_) | Err(MoveError::Invalid(_)) | Err(MoveError::NoTask) => {}
                 Err(MoveError::Stopped(_)) => return false,
             }
@@ -635,8 +647,9 @@ impl Supervisor {
         }
     }
 
-    /// What the run left for the user.
-    fn run_report(&self) -> RunReport {
+    /// What needs attention now. Unlike the cached result of [`Self::end_run`], this
+    /// reflects cancellations and landing decisions that finished during shutdown.
+    pub fn run_report(&self) -> RunReport {
         let st = lock(&self.state);
         let mut r = RunReport {
             parked: st

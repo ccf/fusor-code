@@ -53,8 +53,11 @@ pub fn render(app: &App, frame: &mut Frame) {
     if area.height < 2 || area.width < 4 {
         return;
     }
-    // The status line's rows, leaving at least one for the editor.
-    let status_h = status_height(app, area.width).min(area.height - 1).max(1);
+    // On short terminals reserve a row for the selected choice before sizing the
+    // status, editor and panel. An approval prompt takes precedence over the dialog.
+    let dialog = app.quit_dialog.is_some() && app.approvals.current().is_none();
+    let available = area.height - u16::from(dialog);
+    let status_h = status_height(app, area.width).max(1).min(available - 1);
     let status = Rect {
         y: area.bottom() - status_h,
         height: status_h,
@@ -64,7 +67,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     let editor_rows = text_lines
         .len()
         .min(EDITOR_ROWS)
-        .min(usize::from(area.height - status_h));
+        .min(usize::from(available - status_h));
     let editor = Rect {
         y: status.y - u16::try_from(editor_rows).unwrap_or(1),
         height: u16::try_from(editor_rows).unwrap_or(1),
@@ -72,7 +75,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     // The task panel, above the input (Ruling T9); never so tall it leaves no room.
     let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
-    panel.truncate(usize::from(editor.y - area.y));
+    panel.truncate(usize::from(available - status_h - editor.height));
     let panel_rows = u16::try_from(panel.len()).unwrap_or(0);
     let content = Rect {
         height: editor.y - area.y - panel_rows,
@@ -128,15 +131,21 @@ pub fn render(app: &App, frame: &mut Frame) {
     }
     // The quit dialog takes the place of the landing row and the popup (Ruling T13).
     if let Some(d) = &app.quit_dialog {
-        for (i, row) in d.lines().iter().enumerate() {
+        let room = usize::from(content.height);
+        let mut rows = d.lines();
+        if rows.len() > room {
+            // Drop the key hint first. Bottom alignment drops the heading next, so
+            // leave fewer than a screenful of rows after the highlighted choice.
+            rows.pop();
+            rows.truncate(d.selected_row() + room);
+        }
+        for (i, row) in rows.into_iter().enumerate() {
             let style = match i {
                 0 => Style::new().fg(Color::Yellow),
-                _ if row.starts_with('›') => Style::new().add_modifier(Modifier::BOLD),
+                _ if i == d.selected_row() => Style::new().add_modifier(Modifier::BOLD),
                 _ => Style::new(),
             };
-            for l in wrap(row, content.width) {
-                lines.push(Line::styled(l, style));
-            }
+            lines.push(Line::styled(row, style));
         }
     }
     // A held landing's prompt row, under the rest and above the command popup.

@@ -261,6 +261,23 @@ async fn cancel_cancels_live_tasks() {
     assert_eq!(ended.code, 0);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_while_the_lead_is_busy_interrupts_it_and_cancels_the_tasks() {
+    let fx = fixture();
+    let (mut c, _side) = with_live_task(&fx, true).await;
+    let sup = c.sup.clone().unwrap();
+    // The lead's provider holds the stream after this first delta. Never release it.
+    c.pump_until(|c| c.live_region().contains("t1 is looking"))
+        .await;
+    c.send("/quit");
+    c.on_event(key(KeyCode::Char('c')));
+    assert!(c.app.interrupting, "Cancel must stop the lead's turn now");
+    let ended = run_to_end(c).await;
+    assert_eq!(ended.outcome, Some(fusor_agent::TurnOutcome::Interrupted));
+    assert_eq!(sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    assert_eq!(ended.code, 0);
+}
+
 /// Park is chosen while the lead still works; a second Ctrl+C switches to Cancel, and the
 /// lead's turn is interrupted so the session ends now.
 #[tokio::test(flavor = "multi_thread")]
@@ -280,6 +297,28 @@ async fn second_ctrl_c_while_parking_cancels() {
     assert_eq!(sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
     assert!(parked_reasons(&journal(&fx, &sup)).is_empty());
     assert!(ended.report.is_some_and(|r| r.parked.is_empty()));
+}
+
+/// The key and Park's report can both be ready on the same pass through the chat loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_as_park_finishes_waits_for_cancellation() {
+    let fx = fixture();
+    let (mut c, _side) = with_live_task(&fx, false).await;
+    let sup = c.sup.clone().unwrap();
+    c.send("/quit");
+    c.on_event(key(KeyCode::Enter));
+    let joined = (&mut c.session).await;
+    let report = c.end_run(&joined).unwrap().await.unwrap();
+    assert_eq!(report.parked, [TaskId(1)]);
+    // The loop takes the key before it collects the ready report.
+    c.on_event(crossterm::event::Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    let ended = c.finish(joined.unwrap(), false, Some(report)).await;
+    assert_eq!(ended.code, 0);
+    assert_eq!(sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    assert!(ended.report.unwrap().parked.is_empty());
 }
 
 /// The dialog draws in the live region with the panel's row above the editor.

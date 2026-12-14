@@ -226,6 +226,8 @@ struct Chat<B: Backend> {
     watcher: Option<Watcher>,
     /// The supervisor, which ends the run when the session ends.
     sup: Option<Arc<Supervisor>>,
+    /// A switch from Park to Cancel can outlast the merge queue Park is waiting on.
+    cancelling: Option<JoinHandle<()>>,
     /// The person's resolves of held landings, when the session delegates.
     landings: Option<landings::Driver>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
@@ -388,6 +390,7 @@ impl<B: Backend> Chat<B> {
             watcher,
             landings: sup.clone().map(landings::Driver::new),
             sup,
+            cancelling: None,
             live,
             requests,
             session,
@@ -425,7 +428,7 @@ impl<B: Backend> Chat<B> {
                     && self.app.ending
                     && let Some(sup) = self.sup.clone()
                 {
-                    tokio::spawn(async move { sup.cancel_tasks().await });
+                    self.cancelling = Some(tokio::spawn(async move { sup.cancel_tasks().await }));
                 }
                 if let Some(d) = &mut self.landings
                     && let Some(r) = self.app.landings.take_request()
@@ -608,10 +611,13 @@ impl<B: Backend> Chat<B> {
         mut self,
         outcome: Option<TurnOutcome>,
         panicked: bool,
-        report: Option<RunReport>,
+        mut report: Option<RunReport>,
     ) -> Ended {
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
+        }
+        if let Some(cancelling) = &mut self.cancelling {
+            let _ = cancelling.await;
         }
         self.poll_tasks();
         self.app.approvals.clear();
@@ -619,6 +625,17 @@ impl<B: Backend> Chat<B> {
         if let Some(driver) = &mut self.landings {
             while let Some(done) = driver.next().await {
                 landing_outcomes.push(self.app.landings.resolved(&done));
+            }
+        }
+        // Resolves can change either group of held landings. A late switch from
+        // Park to Cancel can also change the tasks in the report.
+        if let (Some(sup), Some(report)) = (&self.sup, &mut report) {
+            let now = sup.run_report();
+            if self.cancelling.is_some() {
+                *report = now;
+            } else {
+                report.held = now.held;
+                report.tree_moved = now.tree_moved;
             }
         }
         self.app.transcript.finish();
