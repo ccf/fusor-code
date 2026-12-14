@@ -107,6 +107,8 @@ impl SessionReconciled {
 /// What [`run`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
+    /// The effective permission mode and its reason, filled only for the lead being resumed.
+    pub resumed_mode: Option<(fusor_policy::PermissionMode, &'static str)>,
     pub sessions: Vec<SessionReconciled>,
     /// Sessions of this repo whose lock another process holds: live, so left alone.
     pub live: Vec<String>,

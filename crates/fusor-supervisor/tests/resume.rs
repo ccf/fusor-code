@@ -9,13 +9,14 @@ mod resume {
     use tokio::sync::Notify;
 
     use crate::common::sup::*;
-    use fusor_agent::CreatedSession;
+    use fusor_agent::{CreatedSession, Session};
     use fusor_protocol::Usage;
     use fusor_protocol::journal::{JournalEntry as J, LandingId};
     use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId, TaskState as S};
     use fusor_provider::retry::Clock;
     use fusor_supervisor::landing::{LandingOutcome, LandingState, Resolution, Resolver};
-    use fusor_supervisor::{RunEnd, Supervisor, reconcile};
+    use fusor_supervisor::{Limits, RunEnd, Supervisor, reconcile};
+    use fusor_tools::{ToolOutput, ToolRegistry};
     use rust_decimal::Decimal;
     use serde_json::json;
 
@@ -86,6 +87,93 @@ mod resume {
 
     fn append(h: &H, entry: J) {
         h.repo.store.journal_append(h.lead.lock(), &entry).unwrap();
+    }
+
+    async fn read_after_resume(h: H, pointer: &str) -> ToolOutput {
+        let h = reopen(h).await;
+        let _lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        ToolRegistry::m0_default()
+            .get("ReadStored")
+            .unwrap()
+            .call(json!({"pointer": pointer}), &h.ctx())
+            .await
+    }
+
+    // A failed gate with no retries left gives the lead both pointers at takeover.
+    async fn read_takeover_pointer(line: &str, source: &str, body: &str) {
+        let h = H::new(Opts {
+            allow: vec!["Bash(cat done.txt)".into()],
+            limits: Limits {
+                max_attempts: 1,
+                ..Limits::default()
+            },
+            ..Opts::default()
+        })
+        .await;
+        drop(h.lead_session());
+        h.router
+            .sidekick("t1", vec![call("r", "Report", report("did nothing"))]);
+        let step = h.add_step("write done.txt").await;
+        let brief = crate::common::brief(&["done.txt"], &["cat done.txt"], false);
+        assert!(!h.start(&step, &brief).await.is_error);
+        let events = h.next_events().await.unwrap();
+        let pointer = events[0]
+            .text
+            .lines()
+            .find(|l| l.starts_with(line))
+            .and_then(|l| l.split_whitespace().last())
+            .unwrap_or_else(|| panic!("{events:?}"));
+        assert!(pointer.starts_with("fusor://blob/"), "{pointer}");
+        let out = read_after_resume(h, pointer).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.untrusted.as_deref(), Some(source));
+        assert!(out.content.starts_with("<untrusted-data "));
+        assert!(out.content.contains(&format!("source=\"{source}\"")));
+        assert!(out.content.contains(body), "{}", out.content);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_lead_can_read_a_gate_log_from_before_the_quit() {
+        read_takeover_pointer("gate log ", "gate_log", "done.txt").await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_lead_can_read_a_sidekick_transcript_from_before_the_quit() {
+        read_takeover_pointer("transcript of sidekick ", "transcript", "did nothing").await;
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_still_cannot_read_another_sessions_blob() {
+        let h = H::new(Opts::default()).await;
+        let other = h.repo.lead(true, false);
+        let store = &h.repo.store;
+        let blob = store.put_blob(other.lock(), b"private").unwrap();
+        store
+            .journal_append(
+                other.lock(),
+                &J::FinalGates {
+                    tip: h
+                        .repo
+                        .harness
+                        .resolve(h.sup.integration_ref())
+                        .unwrap()
+                        .unwrap(),
+                    passed: true,
+                    checks: Default::default(),
+                    logs: vec![blob.clone()],
+                },
+            )
+            .unwrap();
+        // Identical bytes in this session's private store and a pasted pointer
+        // must not grant the other session's permission to read them.
+        assert_eq!(store.put_blob(h.lead.lock(), b"private").unwrap(), blob);
+        h.sup.record_human_message(&format!("gate log 1-1: {blob}"));
+        let out = read_after_resume(h, &blob.to_string()).await;
+        assert!(
+            out.is_error && out.content.contains("not a pointer"),
+            "{}",
+            out.content
+        );
     }
 
     fn claim(h: &H, n: u32) {

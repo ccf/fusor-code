@@ -2949,8 +2949,23 @@ impl Supervisor {
     /// Stores `bytes` in the lead session as a blob labelled `source` (Ruling 69).
     pub(crate) fn store_blob(&self, bytes: &[u8], source: &str) -> Option<fusor_protocol::BlobRef> {
         let r = self.store.put_blob(self.lead.lock(), bytes).ok()?;
-        self.stored.remember_labelled(&r, source).ok()?;
-        Some(r)
+        self.label_blob(r, source)
+    }
+
+    /// Persist the label before handing out the pointer, including for transcripts
+    /// streamed from a file and gate logs that never reach a review packet.
+    pub(crate) fn label_blob(
+        &self,
+        blob: fusor_protocol::BlobRef,
+        source: &str,
+    ) -> Option<fusor_protocol::BlobRef> {
+        self.stored.remember_labelled(&blob, source).ok()?;
+        self.journal(&JournalEntry::BlobLabelled {
+            blob: blob.clone(),
+            source: source.to_owned(),
+        })
+        .ok()?;
+        Some(blob)
     }
 
     fn result(

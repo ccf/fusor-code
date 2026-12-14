@@ -553,6 +553,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::MergeIntent { .. } => "merge_intent",
             JournalEntry::Merged { .. } => "merged",
             JournalEntry::GateRun { .. } => "gate_run",
+            JournalEntry::BlobLabelled { .. } => "blob_labelled",
             JournalEntry::FinalGates { .. } => "final_gates",
             JournalEntry::SyncSkipped { .. } => "sync_skipped",
             JournalEntry::LandingQueued { .. } => "landing_queued",
@@ -577,7 +578,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::ModeChanged { .. } => "mode_changed",
         }
     }
-    const ALL: [&str; 37] = [
+    const ALL: [&str; 38] = [
         "session_init",
         "human_message",
         "plan",
@@ -593,6 +594,7 @@ fn journal_fixture_round_trips_every_variant() {
         "merge_intent",
         "merged",
         "gate_run",
+        "blob_labelled",
         "final_gates",
         "sync_skipped",
         "landing_queued",

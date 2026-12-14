@@ -325,6 +325,12 @@ pub enum JournalEntry {
         task: Option<TaskId>,
         commit: GitSha,
     },
+    /// A pointer the supervisor made for the lead's ReadStored. Its source
+    /// must survive a restart so every page stays wrapped as untrusted data.
+    BlobLabelled {
+        blob: crate::BlobRef,
+        source: String,
+    },
     /// `logs`: the run's logs, stored in the lead session as blobs labelled `gate_log`
     /// (Ruling 83); absent in journals written before Task 19.
     FinalGates {

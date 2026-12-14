@@ -559,6 +559,7 @@ pub(crate) struct DelegationIn {
     pub(crate) prices: PriceTable,
     /// The lead's base policy, from `reload`.
     pub(crate) policy: Policy,
+    pub(crate) mode_origin: launch::ModeOrigin,
     pub(crate) reload: ReloadPolicy,
     pub(crate) overlay: Arc<PolicyOverlay>,
     /// The lead session's meta, created once reconcile has run.
@@ -686,7 +687,8 @@ pub(crate) async fn start_delegation(
         scanner: d.scanner.clone(),
         gate_reap_for_tests: None,
     };
-    let reconciled = reconcile::run(&d.store, &d.paths, &user, Some(&queue)).await;
+    let mut reconciled = reconcile::run(&d.store, &d.paths, &user, Some(&queue)).await;
+    let mut base_policy = d.policy.clone();
     let (lead, reconciled, journal) = match d.resume {
         // Read the settled journal under the lead's lock. Reconcile may just have
         // parked orphaned tasks or recorded a held landing (Ruling T16).
@@ -716,6 +718,11 @@ pub(crate) async fn start_delegation(
                     });
                 }
             };
+            // The supervisor pins this mode on reload and copies it into
+            // every claim while folding the journal, before any restart.
+            let decision = d.mode_origin.on_resume(base_policy.mode, Some(&journal));
+            base_policy.mode = decision.0;
+            reconciled.resumed_mode = Some(decision);
             (lead, Some(reconciled), journal)
         }
         None => {
@@ -744,7 +751,7 @@ pub(crate) async fn start_delegation(
         paths: d.paths.clone(),
         providers: d.providers.clone(),
         prices: d.prices.clone(),
-        base_policy: d.policy.clone(),
+        base_policy,
         reload_policy: d.reload.clone(),
         lead_overlay: d.overlay.clone(),
         approver: approver.clone(),
@@ -818,6 +825,9 @@ pub(crate) fn reconcile_notes(r: &ReconcileReport) -> Vec<String> {
             .join(", ")
     }
     let mut out = Vec::new();
+    if let Some((mode, why)) = r.resumed_mode {
+        out.push(format!("permission mode {} · {why}", mode.name()));
+    }
     for s in &r.sessions {
         let mut did = Vec::new();
         if !s.killed.is_empty() {
@@ -1413,6 +1423,7 @@ mod tests {
                 ))),
                 prices: stats::prices(Path::new("/nonexistent-fusor-home")).unwrap(),
                 policy,
+                mode_origin: launch::ModeOrigin::BuiltIn,
                 reload,
                 overlay: Arc::new(PolicyOverlay::new()),
                 meta,
