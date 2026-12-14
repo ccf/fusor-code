@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{FakeProvider, HeldProvider};
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
 use fusor_protocol::task::{Flag, GitSha, ProtectedClass, TaskId, TaskKind};
@@ -170,7 +170,67 @@ async fn apply_lands_and_the_row_clears() {
     );
     assert!(!c.live_region().contains("L1"), "{}", c.screen());
     assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
-    c.quit().await;
+    assert!(c.quit().await.landing_outcomes.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolve_in_flight_is_awaited_when_the_chat_ends() {
+    let fx = fixture();
+    let (mut c, _sup, side) = run(
+        &fx,
+        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+    )
+    .await;
+    until_held(&mut c, &side).await;
+    // Wait for a turn after the hold. An earlier pause can still be followed by the
+    // merge event resuming the lead, whose safe point needs the same lock as resolve.
+    c.send("thanks");
+    c.pump_until(|c| has(&c.committed(), "› thanks") && !c.app.busy)
+        .await;
+    let gate = fusor_git::LandingLock::for_tests(&fx.fusor, &fx.repo).unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("a");
+    assert_eq!(c.app.landings.row().as_deref(), Some("L1: applying…"));
+    c.send("/clear");
+    assert!(c.app.cleared, "{}", c.screen());
+    let said_held = has(&c.committed(), "L1 stays held");
+
+    // Dropping the key reader tells us the session has ended. The apply still needs the lock.
+    let (keys, mut reader) = tokio::sync::mpsc::unbounded_channel();
+    let events = futures::stream::poll_fn(move |cx| reader.poll_recv(cx));
+    let ending = c.run_loop(events);
+    tokio::pin!(ending);
+    tokio::select! {
+        biased;
+        _ = &mut ending => panic!("chat ended while the apply was blocked"),
+        closed = tokio::time::timeout(Duration::from_secs(30), keys.closed()) => {
+            closed.expect("the session ends and stops reading keys");
+        }
+    }
+    assert_eq!(user_file(&fx, "done.txt"), None);
+    drop(gate);
+    let ended = tokio::time::timeout(Duration::from_secs(30), ending)
+        .await
+        .expect("chat ends once the apply finishes");
+    assert!(ended.cleared);
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
+    assert_eq!(
+        ended.landing_outcomes,
+        ["↳ L1 landed in your working tree: build.rs, done.txt"]
+    );
+    assert!(!said_held, "an apply in progress may still land");
+}
+
+#[test]
+fn a_resolve_error_stays_on_one_terminal_line() {
+    use fusor_supervisor::landing::{LandingError, Resolution};
+    let mut view = super::LandingView::default();
+    let error = LandingError::Failed("restore failed\nfile changed".into());
+    assert_eq!(
+        view.resolved(&(LandingId(1), Resolution::Revert, Err(error))),
+        "↳ L1 not reverted: restore failed file changed"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -367,13 +427,9 @@ fn a_row_that_appears_while_typing_waits_for_a_pause() {
     assert!(!v.takes_key(&a, now), "and back to typing");
 }
 
-/// A held row stays up while the person goes on chatting: the letters of a new message go
-/// to the draft, not to the row, until they press Tab to act on it.
-#[tokio::test]
-async fn typing_a_message_under_a_held_row_resolves_nothing() {
-    let e = env();
+fn chat_with_held_row(e: &crate::tests::Env) -> Chat<TestBackend> {
     let mut c = chat(crate::tests::launch(
-        &e,
+        e,
         Arc::new(FakeProvider::new(vec![])),
         None,
     ));
@@ -384,6 +440,15 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
         LandingState::Held(HoldReason::Flagged(vec![])),
     )]);
     c.app.pause();
+    c
+}
+
+/// A held row stays up while the person goes on chatting: the letters of a new message go
+/// to the draft, not to the row, until they press Tab to act on it.
+#[tokio::test]
+async fn typing_a_message_under_a_held_row_resolves_nothing() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
     for msg in ["add a test", "really yes", "let's go"] {
         c.type_str(msg);
         assert_eq!(c.app.editor.text(), msg);
@@ -407,6 +472,56 @@ async fn typing_a_message_under_a_held_row_resolves_nothing() {
     c.quit().await;
 }
 
+#[tokio::test]
+async fn a_paste_returns_the_keys_to_the_draft() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(Event::Paste("draft ".into()));
+    c.type_str("avrl");
+    assert_eq!(c.app.editor.take(), "draft avrl");
+    assert_eq!(c.app.landings.take_request(), None);
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("a");
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(1), fusor_supervisor::landing::Resolution::Apply))
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_editor_shortcut_returns_the_keys_to_the_draft() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.type_str("draft");
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL,
+    )));
+    c.type_str("a");
+    assert_eq!(c.app.editor.take(), "adraft");
+    assert_eq!(c.app.landings.take_request(), None);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_approval_prompt_clears_landing_focus() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.on_event(key(KeyCode::Tab));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    c.app.on_request(approval_request(), tx);
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(rx.await.unwrap().answer, fusor_agent::Answer::Yes);
+    c.type_str("a");
+    assert_eq!(c.app.editor.take(), "a");
+    assert_eq!(c.app.landings.take_request(), None);
+    c.quit().await;
+}
+
 /// A resolve whose task dies without an outcome still reports one, so the row does not
 /// read "applying…" for good.
 #[tokio::test]
@@ -425,14 +540,27 @@ async fn a_resolve_that_panics_reports_an_error() {
     assert!(line.starts_with("↳ L1 not applied: "), "{line}");
 }
 
+fn approval_request() -> fusor_agent::ApprovalRequest {
+    fusor_agent::ApprovalRequest {
+        tool: "Bash".into(),
+        input: json!({"command": "cargo doc"}),
+        cwd: PathBuf::from("/repo"),
+        reason: "it runs a command".into(),
+        asker: fusor_agent::Asker::Sidekick {
+            task: TaskId(2),
+            model: "claude-haiku-5-5".into(),
+        },
+        class: fusor_protocol::AskClass::Person,
+    }
+}
+
 /// Tab has three users. An approval prompt on screen takes it first (its grant scope);
 /// else a command name being typed (the popup completes it); else the held-landing row.
 /// Shift+Tab always switches the mode.
 #[tokio::test]
 async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
-    use fusor_agent::{Answer, ApprovalRequest, Asker};
+    use fusor_agent::Answer;
     use fusor_policy::{GrantScope, PermissionMode};
-    use fusor_protocol::AskClass;
 
     let e = env();
     let l = crate::tests::launch(&e, Arc::new(FakeProvider::new(vec![])), None);
@@ -461,17 +589,7 @@ async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
     c.app.editor.take();
 
     // An approval prompt on screen: Tab switches its grant scope.
-    let ask = ApprovalRequest {
-        tool: "Bash".into(),
-        input: json!({"command": "cargo doc"}),
-        cwd: PathBuf::from("/repo"),
-        reason: "it runs a command".into(),
-        asker: Asker::Sidekick {
-            task: TaskId(2),
-            model: "claude-haiku-5-5".into(),
-        },
-        class: AskClass::Person,
-    };
+    let ask = approval_request();
     let a = approver.clone();
     let answer = tokio::spawn(async move { a.ask(ask).await });
     c.pump_until(|c| c.app.approvals.current().is_some()).await;

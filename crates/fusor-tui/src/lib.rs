@@ -121,6 +121,9 @@ pub async fn run(launch: TuiLaunch) -> ChatEnd {
     };
     let ended = chat.run_loop(EventStream::new()).await;
     leave(false);
+    for line in ended.landing_outcomes {
+        eprintln!("{line}");
+    }
     if let Some(o) = &ended.outcome
         && !matches!(o, TurnOutcome::Completed { .. })
         && !ended.quit
@@ -184,6 +187,8 @@ fn paste_mode(out: &mut impl Write, on: bool) -> std::io::Result<()> {
 /// How the chat ended.
 struct Ended {
     id: SessionId,
+    /// Resolves that finished after the chat stopped reading keys, for the restored terminal.
+    landing_outcomes: Vec<String>,
     /// `None` when the person quit before sending anything.
     outcome: Option<TurnOutcome>,
     code: u8,
@@ -360,7 +365,7 @@ impl<B: Backend> Chat<B> {
         match ev {
             Event::Key(k) => {
                 self.app.on_key(k);
-                if let Some(d) = &self.landings
+                if let Some(d) = &mut self.landings
                     && let Some(r) = self.app.landings.take_request()
                 {
                     d.start(r);
@@ -491,7 +496,7 @@ impl<B: Backend> Chat<B> {
         // The key reader stops before the end is drawn.
         drop(events);
         let panicked = joined.is_err();
-        let mut ended = self.finish(joined.ok().flatten(), panicked);
+        let mut ended = self.finish(joined.ok().flatten(), panicked).await;
         ended.report = report;
         ended
     }
@@ -523,12 +528,18 @@ impl<B: Backend> Chat<B> {
 
     /// Shows what is left of the session's events, then clears the live region, leaving the
     /// transcript in the scrollback.
-    fn finish(mut self, outcome: Option<TurnOutcome>, panicked: bool) -> Ended {
+    async fn finish(mut self, outcome: Option<TurnOutcome>, panicked: bool) -> Ended {
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
         }
         self.poll_tasks();
         self.app.approvals.clear();
+        let mut landing_outcomes = Vec::new();
+        if let Some(driver) = &mut self.landings {
+            while let Some(done) = driver.next().await {
+                landing_outcomes.push(self.app.landings.resolved(&done));
+            }
+        }
         self.app.transcript.finish();
         let unfinished = self.app.tools.finish();
         self.app.transcript.rows(unfinished);
@@ -556,6 +567,7 @@ impl<B: Backend> Chat<B> {
         let _ = self.term.backend_mut().flush();
         Ended {
             id: self.id,
+            landing_outcomes,
             outcome,
             code,
             quit,

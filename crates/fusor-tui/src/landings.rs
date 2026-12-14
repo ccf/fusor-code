@@ -21,6 +21,7 @@ use fusor_supervisor::landing::{
     reason_lines,
 };
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use crate::approvals::{PAUSE, typing};
 
@@ -79,9 +80,13 @@ impl LandingView {
             .filter(|l| matches!(l.state, LandingState::Held(_)))
     }
 
-    /// Every held landing, those put off with `l` too.
+    /// Held landings left for later on exit, including those put off with `l`. A resolve
+    /// in progress will report its own outcome.
     pub fn held_ids(&self) -> Vec<LandingId> {
-        self.held().map(|l| l.id).collect()
+        self.held()
+            .map(|l| l.id)
+            .filter(|id| self.running.is_none_or(|(running, _)| running != *id))
+            .collect()
     }
 
     /// The held landing the row shows: the oldest not put off.
@@ -132,6 +137,11 @@ impl LandingView {
             Some(LandingKind::Merge { task, .. }) => format!("{task}'s merge"),
             _ => "the landing".into(),
         }
+    }
+
+    /// The editor or an approval prompt took over. Tab must put the row in front again.
+    pub fn clear_focus(&mut self) {
+        self.focused = false;
     }
 
     /// Whether the row takes `key` now: a revert is waiting for its answer, the row is in
@@ -222,7 +232,12 @@ impl LandingView {
     pub fn resolved(&mut self, done: &Resolved) -> String {
         self.running = None;
         let (id, r, out) = done;
-        outcome_text(*id, *r, out)
+        // Paths and errors can contain control characters. This line also goes straight
+        // to the terminal when the chat ends.
+        outcome_text(*id, *r, out).replace(
+            |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+            " ",
+        )
     }
 
     /// `/land`: every landing with its state and the reasons it is held; the landings put
@@ -386,6 +401,7 @@ impl Drop for Report {
 /// Runs the person's resolves against the supervisor's landings, one task each.
 pub struct Driver {
     sup: Arc<Supervisor>,
+    tasks: JoinSet<()>,
     tx: mpsc::UnboundedSender<Resolved>,
     rx: mpsc::UnboundedReceiver<Resolved>,
 }
@@ -393,7 +409,12 @@ pub struct Driver {
 impl Driver {
     pub fn new(sup: Arc<Supervisor>) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        Self { sup, tx, rx }
+        Self {
+            sup,
+            tasks: JoinSet::new(),
+            tx,
+            rx,
+        }
     }
 
     /// Every landing of the session now.
@@ -402,17 +423,20 @@ impl Driver {
     }
 
     /// Starts resolving landing `id` as the person asked.
-    pub fn start(&self, (id, r): (LandingId, Resolution)) {
+    pub fn start(&mut self, (id, r): (LandingId, Resolution)) {
         let (sup, report) = (self.sup.clone(), Report::new(self.tx.clone(), id, r));
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let out = sup.landings().resolve(id, r, Resolver::User).await;
             report.send(out);
         });
     }
 
-    /// The next resolve to finish.
+    /// The next resolve to finish, or none when all have been reported.
     pub async fn next(&mut self) -> Option<Resolved> {
-        self.rx.recv().await
+        // Report sends once before each task exits, even on panic. Take its result
+        // without another await so a cancelled select branch cannot lose it.
+        let _ = self.tasks.join_next().await?;
+        Some(self.rx.try_recv().expect("each resolve reports once"))
     }
 }
 

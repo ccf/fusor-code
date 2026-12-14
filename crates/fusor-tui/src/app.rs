@@ -180,6 +180,7 @@ impl App {
                 return;
             }
         }
+        self.landings.clear_focus();
         if self.notice.as_deref() == Some(QUIT_AGAIN) {
             self.notice = None;
         }
@@ -376,6 +377,7 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
+        self.landings.clear_focus();
         if quiet_long_enough(self.last_key, now) {
             self.bell = true;
         }
@@ -521,6 +523,7 @@ impl App {
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
     /// Into a prompt's comment it goes on one line.
     pub fn on_paste(&mut self, text: &str) {
+        self.landings.clear_focus();
         // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
         let now = Instant::now();
         self.last_key = Some(now);
