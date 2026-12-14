@@ -289,6 +289,11 @@ impl JournalCursor {
             JournalEntry::Merged { task, .. } => {
                 format!("merged · {task} into the integration branch")
             }
+            JournalEntry::RouterOverride {
+                step,
+                advice,
+                reason,
+            } => format!("router override · {step}: {reason} (the router said: {advice})"),
             JournalEntry::LandingQueued { landing, kind } => {
                 if let LandingKind::Merge { task, .. } = kind {
                     self.landings.insert(*landing, *task);

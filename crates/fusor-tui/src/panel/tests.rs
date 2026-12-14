@@ -153,6 +153,11 @@ async fn gate_override_shows_as_a_labelled_row() {
             checks: BTreeMap::from([("cargo test".to_owned(), CheckOutcome::Flaky)]),
         },
         JournalEntry::HumanMessage { text: "hi".into() },
+        JournalEntry::RouterOverride {
+            step: fusor_protocol::task::StepId(2),
+            advice: "the brief names src/auth/login.rs, kept on the lead".into(),
+            reason: "a mechanical rename".into(),
+        },
         JournalEntry::LandingQueued {
             landing,
             kind: fusor_protocol::journal::LandingKind::Merge {
@@ -176,6 +181,8 @@ async fn gate_override_shows_as_a_labelled_row() {
         [
             "gate override · t1: the lead accepted it with failing checks: the test is known \
              to flake",
+            "router override · s2: a mechanical rename (the router said: the brief names \
+             src/auth/login.rs, kept on the lead)",
             "landed · L1 (t1) in your working tree",
         ]
     );
