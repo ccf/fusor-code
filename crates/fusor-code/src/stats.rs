@@ -113,7 +113,7 @@ pub struct Summary {
     pub edits: BTreeMap<String, EditCount>,
     /// Misses explained by an expired cache or a changed prefix.
     pub cold_resumes: Vec<Miss>,
-    /// Misses inside the TTL with the same prefix, or with no stated lifetime.
+    /// Same-prefix misses inside the TTL or with no stated lifetime.
     pub unexpected_misses: Vec<Miss>,
     /// The first tier outside the model's family in each affected log.
     unexpected_tiers: BTreeMap<SessionId, CacheTier>,
@@ -251,9 +251,11 @@ impl Summary {
                             tier,
                             prefix_changed: *prefix != request.prefix.sha256,
                         };
-                        if tier.lifetime().is_some_and(|ttl| {
-                            miss.prefix_changed || miss.gap_ms as u128 >= ttl.as_millis()
-                        }) {
+                        if miss.prefix_changed
+                            || tier
+                                .lifetime()
+                                .is_some_and(|ttl| miss.gap_ms as u128 >= ttl.as_millis())
+                        {
                             s.cold_resumes.push(miss);
                         } else {
                             s.unexpected_misses.push(miss);
@@ -788,48 +790,51 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         "Session {id}: {} model turns, {} sidekick sessions",
         s.turns, s.children
     );
-    let width = s
+    let subtotals = s.providers();
+    let model_width = s
         .models
         .keys()
         .map(|m| m.chars().count())
-        .fold(32, usize::max);
-    let tiers: Vec<_> = s
-        .total
-        .usage
-        .cache_writes
-        .iter()
-        .map(|(tier, _)| tier)
-        .collect();
-    let _ = write!(out, "{:<width$} {:>12}", "model", "input");
-    for tier in &tiers {
-        let _ = write!(out, " {:>12}", format!("write {}", tier.as_str()));
+        .chain(subtotals.keys().map(|p| "  subtotal ".len() + p.len()))
+        .fold("model".len(), usize::max);
+    let _ = write!(out, "{:<model_width$} {:>12}", "model", "input");
+    let mut columns = Vec::new();
+    for (tier, total) in s.total.usage.cache_writes.iter() {
+        let heading = format!("write {}", tier.as_str());
+        // The total is at least as wide as any model count or subtotal.
+        let width = heading.len().max(total.to_string().len());
+        let _ = write!(out, " {heading:>width$}");
+        columns.push((tier, width));
     }
     let _ = writeln!(
         out,
         " {:>12} {:>12} {:>14}",
         "cache read", "output", "cost (USD)"
     );
-    let row = |out: &mut String, name: &str, t: &Tally, family: Option<TierFamily>| {
+    let row = |out: &mut String, name: &str, t: &Tally, supported: &[CacheTier]| {
         let u = &t.usage;
         let cost = t
             .cost_usd
             .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
-        let _ = write!(out, "{name:<width$} {:>12}", u.input);
-        for &tier in &tiers {
-            if family.is_some_and(|f| !f.tiers().contains(&tier)) {
-                let _ = write!(out, " {:>12}", "");
+        let _ = write!(out, "{name:<model_width$} {:>12}", u.input);
+        for &(tier, width) in &columns {
+            let count = u.cache_writes.get(tier);
+            if count == 0 && !supported.contains(&tier) {
+                let _ = write!(out, " {:>width$}", "");
             } else {
-                let _ = write!(out, " {:>12}", u.cache_writes.get(tier));
+                let _ = write!(out, " {count:>width$}");
             }
         }
         let _ = writeln!(out, " {:>12} {:>12} {cost:>14}", u.cache_read, u.output);
     };
     // The rows are keyed `provider:model`, so each provider's rows are together; its
     // subtotal follows them.
-    let subtotals = s.providers();
+    let mut provider_tiers = Vec::new();
     let mut models = s.models.iter().peekable();
     while let Some((model, t)) = models.next() {
-        row(&mut out, model, t, Some(row_family(model)));
+        let tiers = row_family(model).tiers();
+        row(&mut out, model, t, tiers);
+        provider_tiers.extend_from_slice(tiers);
         let provider = model.split_once(':').map_or(model.as_str(), |(p, _)| p);
         let next = models
             .peek()
@@ -837,10 +842,16 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         if next != Some(provider)
             && let Some(sub) = subtotals.get(provider)
         {
-            row(&mut out, &format!("  subtotal {provider}"), sub, None);
+            row(
+                &mut out,
+                &format!("  subtotal {provider}"),
+                sub,
+                &provider_tiers,
+            );
+            provider_tiers.clear();
         }
     }
-    row(&mut out, "total", &s.total, None);
+    row(&mut out, "total", &s.total, &CacheTier::ALL);
     let _ = writeln!(out, "Prices {}", prices_as_of(prices));
     for (session, tier) in &s.unexpected_tiers {
         let _ = writeln!(
@@ -872,7 +883,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
             in_session(m),
             m.turn,
             m.gap_ms / 1000,
-            m.tier.as_str()
+            m.tier.lifetime().map_or("not stated", |_| m.tier.as_str())
         );
     }
     let _ = writeln!(

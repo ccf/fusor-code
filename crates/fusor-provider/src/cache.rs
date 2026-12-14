@@ -14,8 +14,6 @@
 //! - Any other model (an earlier OpenAI model, another OpenRouter upstream, a local model):
 //!   Fusor sets no lifetime. Usage goes to `auto`, which has no stated lifetime.
 
-use std::time::Duration;
-
 use fusor_protocol::{CacheIntent, CacheTier, CacheWrites, ModelRef, ProviderId, TierFamily};
 
 /// The OpenRouter slug without its `~` latest-alias mark.
@@ -88,15 +86,6 @@ fn takes_cache_options(model: &str) -> bool {
         .and_then(|(_, rest)| digits(rest))
         .unwrap_or(0);
     major > 5 || (major == 5 && minor >= 6)
-}
-
-/// The lifetime for an intent with the legacy five-minute fallback. To distinguish an
-/// unstated lifetime, use [`CacheTier::lifetime`] on the actual tier.
-pub fn ttl_duration(provider: ProviderId, model: &str, intent: CacheIntent) -> Duration {
-    family(provider, model)
-        .resolve(intent)
-        .lifetime()
-        .unwrap_or(Duration::from_secs(5 * 60))
 }
 
 /// The tier a model gets unless `providers.<id>.cacheTtl` pins one: the long tier for

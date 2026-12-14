@@ -182,15 +182,20 @@ or long tier. When the provider decides the lifetime, the only tier is `auto`.
 
 `fusor stats` shows one column for each tier with writes in the session, in
 the order `write 5m`, `write 1h`, `write 30m`, `write 12h`, `write auto`.
-A blank cell means the model doesn't support that tier. Provider subtotals
-and the total sum each column. Fusor reads older logs using the model's tier
-names, so a timed OpenAI model's `5m` and `1h` writes appear under `30m` and
-`12h`. If a tier still falls outside the model's family, `fusor stats` names
-the affected session.
+Every non-zero count is shown. A zero count is blank only if the model
+doesn't support that tier or, for a provider subtotal, if none of its models
+in the session support it. Provider subtotals and the total sum each column.
+The total row always shows numbers.
 
-Fusor uses the turn's logged tier to check for expiry. For `auto`, the
-provider states no lifetime, so misses count as unexpected and their JSON
-`ttl` is `null`.
+Fusor reads older logs using the model's tier names, so a timed OpenAI
+model's `5m` and `1h` writes appear under `30m` and `12h`. If a tier still
+falls outside the model's family, the text output names the affected
+session. `--json` omits this warning.
+
+A miss after a prefix change is a cold resume on any tier. With the same
+prefix, Fusor checks the logged tier for expiry. For `auto`, the provider
+states no lifetime, so same-prefix misses count as unexpected. In both
+cases the JSON `ttl` for `auto` is `null`.
 
 In `fusor stats --json`, each model, provider subtotal and total has a
 `cache_writes` object with token counts for non-zero tiers only, such as

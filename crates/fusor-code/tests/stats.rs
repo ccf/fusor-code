@@ -221,7 +221,7 @@ fn assert_cache_writes(text: &str, tiers: &[&str], rows: &[(&str, &[&str])]) {
         let mut cells = Vec::new();
         for heading in &headings {
             let right = header.find(heading).unwrap() + heading.len();
-            cells.push(row[left..right].trim());
+            cells.push(row[left..right].trim_start());
             left = right;
         }
         assert_eq!(cells, expected, "{name}: {text}");
@@ -301,13 +301,52 @@ fn a_total_across_three_providers_sums_every_tier() {
         &text,
         &["5m", "1h", "30m", "12h", "auto"],
         &[
-            ("  subtotal anthropic", &["2", "3", "0", "0", "0"]),
-            ("  subtotal openai", &["0", "0", "5", "7", "0"]),
+            ("  subtotal anthropic", &["2", "3", "", "", ""]),
+            ("  subtotal openai", &["", "", "5", "7", ""]),
             ("  subtotal openrouter", &["0", "11", "13", "0", "36"]),
             ("total", &["2", "14", "18", "7", "36"]),
         ],
     );
     assert_eq!(stats_of(&env, &id)["total"]["cost_usd"], "0.008");
+}
+
+#[test]
+fn a_subtotal_is_blank_for_tiers_none_of_its_models_have() {
+    let env = Env::new();
+    let luna = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let id = write_log_on(&env, luna, |t| {
+        let write =
+            |model, tier| turn_on(model, tier, t, 0, prefix("a"), Usage::with_write(tier, 5));
+        vec![
+            write("gpt-6-luna", CacheTier::M30),
+            write("gpt-5.5", CacheTier::Auto),
+            (
+                t,
+                LogEvent::SessionResumed {
+                    model: ModelRef {
+                        provider: ProviderId::OpenRouter,
+                        model: "anthropic/claude-opus-5.5".into(),
+                    },
+                    fusor_version: "0.0.1".into(),
+                },
+            ),
+            write("anthropic/claude-opus-5.5", CacheTier::H1),
+            // This upstream supports 30m even though it made no writes.
+            priced(t, "openai/gpt-6-luna", "0.002"),
+        ]
+    });
+    assert_cache_writes(
+        &stats_text_of(&env, &id),
+        &["1h", "30m", "auto"],
+        &[
+            ("  subtotal openai", &["", "5", "5"]),
+            ("  subtotal openrouter", &["5", "0", ""]),
+            ("total", &["5", "5", "5"]),
+        ],
+    );
 }
 
 #[test]
@@ -441,21 +480,59 @@ fn a_tier_with_no_stated_lifetime_gets_no_expected_miss_claim() {
         ]
     });
     let v = stats_of(&env, &id);
-    assert_eq!(v["cold_resumes"]["count"], 0);
+    assert_eq!(v["cold_resumes"]["count"], 1);
+    assert_eq!(
+        v["cold_resumes"]["turns"],
+        json!([{"turn":3,"gap_secs":3600,"ttl":null,"prefix_changed":true}])
+    );
     assert_eq!(
         v["unexpected_misses"],
-        json!([
-            {"turn":2,"gap_secs":3600,"ttl":null},
-            {"turn":3,"gap_secs":3600,"ttl":null}
-        ])
+        json!([{"turn":2,"gap_secs":3600,"ttl":null}])
     );
     let text = stats_text_of(&env, &id);
     assert_eq!(
         text.matches("provider does not state a lifetime").count(),
-        2,
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("turn 3: gap 3600 s, TTL not stated, prefix changed"),
         "{text}"
     );
     assert!(!text.contains("inside the"), "{text}");
+}
+
+#[test]
+fn a_changed_prefix_on_a_single_tier_model_is_a_cold_resume() {
+    let env = Env::new();
+    let model = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-5.5".into(),
+    };
+    let id = write_log_on(&env, model, |t| {
+        let turn = |at, tag| {
+            turn_on(
+                "gpt-5.5",
+                CacheTier::Auto,
+                at,
+                0,
+                prefix(tag),
+                Usage::default(),
+            )
+        };
+        vec![turn(t, "a"), turn(t + Duration::seconds(1), "b")]
+    });
+    let v = stats_of(&env, &id);
+    assert_eq!(
+        v["cold_resumes"]["turns"],
+        json!([{"turn":2,"gap_secs":1,"ttl":null,"prefix_changed":true}])
+    );
+    assert_eq!(v["unexpected_misses"], json!([]));
+    let text = stats_text_of(&env, &id);
+    assert!(
+        text.contains("turn 2: gap 1 s, TTL not stated, prefix changed"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -498,7 +575,7 @@ fn an_unexpected_tier_in_a_log_is_named_once() {
         &text,
         &["30m"],
         &[
-            ("anthropic:claude-haiku-5-5", &[""]),
+            ("anthropic:claude-haiku-5-5", &["200"]),
             ("  subtotal anthropic", &["200"]),
             ("total", &["200"]),
         ],
@@ -508,6 +585,34 @@ fn an_unexpected_tier_in_a_log_is_named_once() {
     // The completed turn keeps its logged cost. Only the failed attempt is priced
     // at the highest write rate (100 tokens at $0.20 per million).
     assert_eq!(v["total"]["cost_usd"], "0.00102");
+}
+
+#[test]
+fn a_write_under_a_tier_outside_the_family_is_still_shown() {
+    let env = Env::new();
+    let id = write_log(&env, |t| {
+        vec![
+            turn(t, 0, prefix("a"), Usage::with_write(CacheTier::M30, 100)),
+            turn_on(
+                "claude-haiku-5-5",
+                CacheTier::H1,
+                t,
+                0,
+                prefix("a"),
+                Usage::with_write(CacheTier::H1, 20),
+            ),
+        ]
+    });
+    assert_cache_writes(
+        &stats_text_of(&env, &id),
+        &["1h", "30m"],
+        &[
+            ("anthropic:claude-opus-5-5", &["0", "100"]),
+            ("anthropic:claude-haiku-5-5", &["20", ""]),
+            ("  subtotal anthropic", &["20", "100"]),
+            ("total", &["20", "100"]),
+        ],
+    );
 }
 
 #[test]
@@ -1411,10 +1516,8 @@ fn stats_default_session_is_the_lead() {
     assert!(v["sidekick_usd"].is_string(), "{v:#}");
 }
 
-#[test]
-fn stats_rows_are_per_provider_model() {
-    // An Anthropic lead with one OpenAI sidekick session.
-    let env = Env::new();
+/// An Anthropic lead with one OpenAI sidekick session, both using both tiers.
+fn mixed_provider_log(env: &Env) -> String {
     let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
     let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
     let at = |s: i64| t0 + Duration::seconds(s);
@@ -1426,29 +1529,63 @@ fn stats_rows_are_per_provider_model() {
     m.cache_tier = CacheTier::H12;
     let (child, l) = store.create_child_session(&lock, &m).unwrap();
     drop(l);
+    let mut luna = Usage::with_write(CacheTier::M30, 23);
+    luna.cache_writes.add(CacheTier::H12, 12_000);
     write_records(
-        &env,
+        env,
         &child.to_string(),
         &m,
         vec![
-            turn_on(
-                "gpt-6-luna",
-                CacheTier::M30,
-                at(10),
-                100,
-                prefix("a"),
-                Usage::with_write(CacheTier::M30, 23),
-            ),
+            turn_on("gpt-6-luna", CacheTier::M30, at(10), 100, prefix("a"), luna),
             priced(at(12), "gpt-6-luna", "0.002"),
         ],
     );
     drop(lock);
-    write_records(
-        &env,
-        &lead,
-        &lead_meta,
-        vec![priced(at(20), "claude-opus-5-5", "0.010")],
+    let mut opus = priced(at(20), "claude-opus-5-5", "0.010");
+    if let LogEvent::ModelTurn { usage, .. } = &mut opus.1 {
+        usage.cache_writes.add(CacheTier::M5, 1_234_567);
+        usage.cache_writes.add(CacheTier::H1, 8_000);
+    }
+    write_records(env, &lead, &lead_meta, vec![opus]);
+    lead
+}
+
+#[test]
+fn a_four_tier_table_fits_in_120_columns() {
+    let env = Env::new();
+    let text = stats_text_of(&env, &mixed_provider_log(&env));
+    let mut table = text.lines().skip_while(|l| !l.starts_with("model"));
+    let header = table.next().unwrap();
+    assert!(
+        header.contains("write 5m write 1h write 30m write 12h"),
+        "{text}"
     );
+    assert!(header.len() <= 120, "{} columns: {text}", header.len());
+    for row in table.take_while(|l| !l.starts_with("Prices ")) {
+        assert_eq!(row.len(), header.len(), "{text}");
+    }
+}
+
+#[test]
+fn a_write_column_expands_to_fit_its_total() {
+    let env = Env::new();
+    let id = write_log(&env, |t| {
+        let usage = Usage::with_write(CacheTier::H1, 500_000_000_000);
+        vec![
+            turn(t, 0, prefix("a"), usage),
+            turn(t, 0, prefix("a"), usage),
+        ]
+    });
+    let text = stats_text_of(&env, &id);
+    assert_cache_writes(&text, &["1h"], &[("total", &["1000000000000"])]);
+    let header = text.lines().find(|l| l.starts_with("model")).unwrap();
+    assert!(header.contains("input      write 1h"), "{text}");
+}
+
+#[test]
+fn stats_rows_are_per_provider_model() {
+    let env = Env::new();
+    let lead = mixed_provider_log(&env);
     let v = stats_of(&env, &lead);
     let models: Vec<&str> = v["models"]
         .as_object()
@@ -1490,13 +1627,13 @@ fn stats_rows_are_per_provider_model() {
     assert!(row("openai:gpt-6-luna").ends_with("0.003"), "{text}");
     assert_cache_writes(
         &text,
-        &["30m"],
+        &["5m", "1h", "30m", "12h"],
         &[
-            ("anthropic:claude-opus-5-5", &[""]),
-            ("  subtotal anthropic", &["0"]),
-            ("openai:gpt-6-luna", &["23"]),
-            ("  subtotal openai", &["23"]),
-            ("total", &["23"]),
+            ("anthropic:claude-opus-5-5", &["1234567", "8000", "", ""]),
+            ("  subtotal anthropic", &["1234567", "8000", "", ""]),
+            ("openai:gpt-6-luna", &["", "", "23", "12000"]),
+            ("  subtotal openai", &["", "", "23", "12000"]),
+            ("total", &["1234567", "8000", "23", "12000"]),
         ],
     );
     assert!(text.contains("Prices as of 2026-11-11"), "{text}");
