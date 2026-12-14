@@ -75,6 +75,16 @@ pub struct App {
     pub ctl: Option<Controls>,
     /// `/clear` ended the session: `fusor` starts a new one (Ruling T12).
     pub cleared: bool,
+    /// The quit dialog, while it asks what to do with live work (Ruling T13).
+    pub quit_dialog: Option<crate::quit::QuitDialog>,
+    /// How the supervisor ends the run after the person quit: Park (`Quit`) or Cancel
+    /// (`Interrupted`); `None` when nothing was live.
+    pub end_choice: Option<fusor_supervisor::RunEnd>,
+    /// A second Ctrl+C asked to cancel the tasks while the run ends after Park.
+    pub cancel_asked: bool,
+    /// The session has ended and the supervisor is ending the run: nothing typed reaches
+    /// anyone now.
+    pub ending: bool,
     /// The approval prompts, the oldest on screen.
     pub approvals: ApprovalQueue,
     /// How the person is answering the prompt on screen.
@@ -129,6 +139,10 @@ impl App {
             status,
             ctl: None,
             cleared: false,
+            quit_dialog: None,
+            end_choice: None,
+            cancel_asked: false,
+            ending: false,
             approvals: ApprovalQueue::default(),
             prompt: PromptInput::default(),
             last_key: None,
@@ -153,6 +167,12 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let chord = std::mem::take(&mut self.chord);
         let armed = std::mem::take(&mut self.quit_armed);
+        // After Park, a second Ctrl+C cancels the tasks instead, and stops the lead's turn so
+        // the session ends now (Ruling T13).
+        if ctrl && key.code == KeyCode::Char('c') && crate::quit::cancel_instead(self) {
+            self.interrupt();
+            return;
+        }
         if self.busy && ctrl && key.code == KeyCode::Char('c') {
             self.interrupt();
             return;
@@ -169,6 +189,10 @@ impl App {
         }
         if self.approvals.current().is_some() {
             self.prompt_key(key, ctrl);
+            return;
+        }
+        if self.quit_dialog.is_some() {
+            crate::quit::on_key(self, key, ctrl);
             return;
         }
         // Tab's users in order: the prompt above, then a command name being typed, then the
@@ -193,7 +217,7 @@ impl App {
                     self.editor.take();
                     self.notice = None;
                 } else if armed {
-                    self.quit();
+                    crate::quit::request(self, crate::quit::After::Quit);
                 } else {
                     self.quit_armed = true;
                     self.notice = Some(QUIT_AGAIN.into());
@@ -201,7 +225,7 @@ impl App {
             }
             KeyCode::Char('d') if ctrl => {
                 if self.editor.is_empty() {
-                    self.quit();
+                    crate::quit::request(self, crate::quit::After::Quit);
                 }
             }
             KeyCode::Char('x') if ctrl => self.chord = true,
@@ -693,8 +717,8 @@ impl App {
         }
     }
 
-    /// The editor's message, if it can be sent: `/quit` quits instead, another `/` command
-    /// is refused, nothing is sent once quitting, and a message with a known secret stays in
+    /// The editor's message, if it can be sent: a `/` command runs instead, nothing is sent
+    /// once quitting or once the run is ending (it stays in the editor), and a message with a known secret stays in
     /// the editor with the reason (Ruling T5).
     fn checked(&mut self) -> Option<String> {
         let text = self.editor.text().trim().to_owned();
@@ -708,7 +732,7 @@ impl App {
             commands::run(self, &text);
             return None;
         }
-        if self.quitting {
+        if self.quitting || self.ending {
             self.notice = Some("not sent: the session is ending".into());
             return None;
         }
@@ -720,6 +744,11 @@ impl App {
         }
         self.notice = None;
         Some(text)
+    }
+
+    /// A second Ctrl+C asked to cancel the tasks while the run ends: taken once.
+    pub fn take_cancel_asked(&mut self) -> bool {
+        std::mem::take(&mut self.cancel_asked)
     }
 
     /// Ends the session at its next stop. Messages still queued for the lead are dropped,
@@ -739,6 +768,10 @@ impl App {
                 .note(&format!("{n} queued messages not sent: you quit")),
         }
         let _ = self.user.send(UserInput::Quit);
+        // The supervisor can cancel the tasks only once the lead stops and takes Quit.
+        if self.end_choice == Some(fusor_supervisor::RunEnd::Interrupted) {
+            self.interrupt();
+        }
     }
 
     /// As if the person had not pressed a key for [`PAUSE`].
@@ -759,7 +792,7 @@ impl App {
 
     /// The commands the popup offers for what is typed, while no prompt is on screen.
     pub fn popup(&self) -> Vec<(&'static str, &'static str)> {
-        if self.approvals.current().is_some() {
+        if self.approvals.current().is_some() || self.quit_dialog.is_some() {
             return Vec::new();
         }
         commands::popup(self.editor.text())
@@ -796,6 +829,9 @@ impl App {
                 }
             };
             return keys.to_owned();
+        }
+        if let Some(s) = crate::quit::state(self) {
+            return s.to_owned();
         }
         let state = match (self.quitting, self.busy) {
             (true, true) => "quitting after this turn",

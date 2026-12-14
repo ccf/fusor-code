@@ -10,6 +10,8 @@ use fusor_provider::models::{Chosen, choose_ref};
 use fusor_provider::pairing::default_pairing;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
+use fusor_supervisor::RunReport;
+use fusor_supervisor::landing::{LandingInfo, PendingMerge};
 use fusor_tui::{Resumed, TuiLaunch, TuiText};
 
 use crate::headless::{self, RunArgs};
@@ -164,7 +166,7 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
         sidekick: launch.sidekick,
         text: TuiText {
             describe: output::describe,
-            exit_code: |o| output::exit_code(o, None),
+            exit_code: output::exit_code,
             stats: stats_text,
             cost: cost_text,
             destinations: headless::destinations,
@@ -176,17 +178,40 @@ async fn chat(args: &RunArgs, resume: Option<SessionId>) -> (u8, Option<Target>)
         }),
     })
     .await;
+    let next = next(end.clear, end.resume);
     // What the end of the run left, once the terminal is back, as `-p` reports it.
-    if let (Some(r), Some(sup)) = (&end.report, &sup) {
-        for line in headless::end_notes(r, sup, &store) {
+    if let (Some(r), Some(sup)) = (&end.report, &sup)
+        && let Ok(id) = sup.session_id().parse::<SessionId>()
+    {
+        let pending = headless::pending_merges(&store, &id);
+        let mut lines = summary(r, &sup.landings().list(), &id.tag(), &pending);
+        // Another session starts here: `--continue` would open that one, not this.
+        if next.is_some() && !lines.is_empty() {
+            lines.pop();
+        }
+        for line in lines {
             eprintln!("fusor: {line}");
         }
     }
-    let next = next(end.clear, end.resume);
     if matches!(next, Some(Target::New)) {
         eprintln!("fusor: cleared; starting a new session");
     }
     (end.code, next)
+}
+
+/// What the end of the run left for a person, one line each, ending with how to take it up
+/// again: what was parked, held or left pending (Ruling T13). Empty when nothing was left.
+fn summary(
+    r: &RunReport,
+    landings: &[LandingInfo],
+    tag: &str,
+    pending: &[PendingMerge],
+) -> Vec<String> {
+    let mut out = headless::report_notes(r, landings, tag, pending);
+    if !out.is_empty() {
+        out.push("resume with `fusor --continue`".into());
+    }
+    out
 }
 
 /// The session after one that ended: a new one after `/clear`, one the person picks after
@@ -236,6 +261,42 @@ mod tests {
         assert!(matches!(next(true, false), Some(Target::New)));
         assert!(matches!(next(false, true), Some(Target::Pick)));
         assert!(next(false, false).is_none());
+    }
+
+    /// The summary after a quit that parked a task with a landing held names both, how to
+    /// settle the landing, and ends with how to resume (Ruling T13).
+    #[test]
+    fn summary_names_pending_landings() {
+        use fusor_protocol::journal::{HoldReason, LandingId, LandingKind};
+        use fusor_protocol::task::{GitSha, TaskId};
+        use fusor_supervisor::RunReport;
+        use fusor_supervisor::landing::{LandingInfo, LandingState};
+        let r = RunReport {
+            parked: vec![TaskId(2)],
+            held: vec![LandingId(1)],
+            ..RunReport::default()
+        };
+        let landings = vec![LandingInfo {
+            id: LandingId(1),
+            kind: LandingKind::Merge {
+                task: TaskId(1),
+                commit: GitSha::parse(&"a".repeat(40)).unwrap(),
+            },
+            state: LandingState::Held(HoldReason::Requested),
+            flags: vec![],
+            landed: vec![],
+        }];
+        let lines = summary(&r, &landings, "abcd1234", &[]);
+        let all = lines.join("\n");
+        assert!(all.contains("parked for you: t2"), "{all}");
+        assert!(all.contains("landing abcd1234/L1 is held for you"), "{all}");
+        assert!(all.contains("`fusor land apply abcd1234/L1`"), "{all}");
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some("resume with `fusor --continue`")
+        );
+        // Nothing left: no summary at all.
+        assert!(summary(&RunReport::default(), &[], "abcd1234", &[]).is_empty());
     }
 
     /// `/cost` and `/stats` read the session's log as `-p` and `fusor stats` do.

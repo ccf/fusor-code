@@ -151,7 +151,10 @@ pub(crate) fn launch(
 pub(crate) fn test_text() -> TuiText {
     TuiText {
         describe: |o| format!("{o:?}"),
-        exit_code: |o| match o {
+        // As `fusor`'s: anything the run left for a person is 7.
+        exit_code: |o, r| match o {
+            TurnOutcome::Interrupted => 130,
+            _ if r.is_some_and(RunReport::needs_you) => 7,
             TurnOutcome::Completed { .. } => 0,
             _ => 1,
         },
@@ -287,9 +290,16 @@ impl Chat<TestBackend> {
         all
     }
 
-    /// Quits and runs the chat to its end.
+    /// Quits, parking what is live when the quit dialog asks (Ruling T13), and runs the chat
+    /// to its end.
     pub(crate) async fn quit(mut self) -> Ended {
         self.send("/quit");
+        if self.app.quit_dialog.is_some() {
+            self.on_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
+        }
         tokio::time::timeout(
             Duration::from_secs(10),
             self.run_loop(futures::stream::pending()),

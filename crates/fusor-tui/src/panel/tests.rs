@@ -1107,13 +1107,79 @@ fn a_sidekick_prompt_shows_the_same_diff_as_the_lead_s() {
     }
 }
 
+/// Draw the inline viewport on an 80-column terminal.
+fn layout(rows: u16) -> impl FnMut(&crate::app::App) -> Vec<String> {
+    use ratatui::{Terminal, TerminalOptions, Viewport};
+    let height = crate::render::LIVE_HEIGHT + MAX_ROWS as u16;
+    let mut term = Terminal::with_options(
+        ratatui::backend::TestBackend::new(80, rows),
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
+    )
+    .unwrap();
+    move |a| {
+        term.draw(|f| crate::render::render(a, f)).unwrap();
+        let buf = term.backend().buffer();
+        // The viewport is the terminal's top rows.
+        (0..height.min(rows))
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn the_quit_dialog_keeps_its_selected_choice_in_view() {
+    let e = env();
+    let (mut a, _rx) = bare_app(&e, true);
+    a.on_tasks(
+        (1..=8).map(|i| row(i, TaskState::Running)).collect(),
+        vec![],
+    );
+    type_and(&mut a, "/quit", KeyCode::Enter);
+    let mut screen = layout(24);
+    // The full panel leaves five rows. A longer status and a pasted draft leave fewer.
+    let labels = ["Park and quit", "Wait", "Cancel the tasks"];
+    for (room, mode, draft) in [
+        (4, PermissionMode::Auto, ""),
+        (5, PermissionMode::Default, ""),
+        (3, PermissionMode::Default, "a\nb\nc"),
+        (2, PermissionMode::Auto, "a\nb\nc"),
+    ] {
+        a.status.mode = mode;
+        a.editor.set(draft);
+        for choice in labels {
+            let s = screen(&a);
+            let all = s.join("\n");
+            assert!(has(&s, "+3 more"), "{all}");
+            assert!(has(&s, &format!("› {choice}")), "{all}");
+            assert_eq!(has(&s, "8 tasks are still running"), room >= 4, "{all}");
+            if room >= 3 {
+                for label in labels {
+                    assert!(has(&s, label), "{all}");
+                }
+            }
+            a.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+    }
+    // A short terminal could give every remaining row to the panel.
+    let s = layout(8)(&a);
+    assert!(has(&s, "› Park and quit"), "{}", s.join("\n"));
+}
+
 /// The live region with everything in it at once on an 80x24 terminal: a full panel, a
 /// running tool row, a half-streamed answer, a held landing's row, a two-row status line and
 /// a four-line draft, then the command popup, then a sidekick's prompt for an edit. The
 /// editor, then the prompt's command and its choices, stay in view.
 #[test]
 fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
-    use ratatui::{Terminal, TerminalOptions, Viewport};
+    let mut screen = layout(24);
     let e = env();
     fs::write(e.root.join("a.txt"), "old\n").unwrap();
     let (mut a, _rx) = bare_app(&e, true);
@@ -1136,28 +1202,6 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
             a.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
     }
-    let height = crate::render::LIVE_HEIGHT + MAX_ROWS as u16;
-    let mut term = Terminal::with_options(
-        ratatui::backend::TestBackend::new(80, 24),
-        TerminalOptions {
-            viewport: Viewport::Inline(height),
-        },
-    )
-    .unwrap();
-    let screen = |term: &mut Terminal<ratatui::backend::TestBackend>, a: &crate::app::App| {
-        term.draw(|f| crate::render::render(a, f)).unwrap();
-        let buf = term.backend().buffer().clone();
-        // The viewport is the terminal's top rows.
-        (0..height)
-            .map(|y| {
-                (0..buf.area.width)
-                    .map(|x| buf[(x, y)].symbol().to_owned())
-                    .collect::<String>()
-                    .trim_end()
-                    .to_owned()
-            })
-            .collect::<Vec<_>>()
-    };
     // A held landing's row too.
     a.on_landings(vec![fusor_supervisor::landing::LandingInfo {
         id: fusor_protocol::journal::LandingId(1),
@@ -1171,7 +1215,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
         flags: vec![],
         landed: vec![],
     }]);
-    let s = screen(&mut term, &a);
+    let s = screen(&a);
     let all = s.join("\n");
     assert!(has(&s, "⋯ Bash  cargo test --workspace"), "{all}");
     assert!(has(&s, "+3 more"), "{all}");
@@ -1188,7 +1232,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     // The command popup: it fills the rows above the input, and the editor stays.
     let draft = a.editor.take();
     a.on_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
-    let s = screen(&mut term, &a);
+    let s = screen(&a);
     let all = s.join("\n");
     assert!(has(&s, "/quit"), "{all}");
     assert!(has(&s, "+3 more"), "{all}");
@@ -1202,7 +1246,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let file = format!("{}/a.txt", "nested".repeat(14));
     let edit = json!({"file_path": file, "old_string": "old", "new_string": "new"});
     a.on_request(sidekick_req(&e.root, "Edit", edit), tx);
-    let s = screen(&mut term, &a);
+    let s = screen(&a);
     let all = s.join("\n");
     assert!(has(&s, "+3 more"), "{all}");
     // Its card and diff are written above, but a long diff scrolls the card away: the
@@ -1212,24 +1256,4 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "(shown in full above)"), "{all}");
     assert!(has(&s, "[y] yes"), "{all}");
     assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
-}
-
-/// `/clear` and `/resume` while a delegated task runs are refused and say why: the next
-/// session could not see the task.
-#[test]
-fn clear_and_resume_are_refused_while_a_task_runs() {
-    for (cmd, not) in [("/clear", "not cleared"), ("/resume", "not resumed")] {
-        let e = env();
-        let (mut a, _rx) = bare_app(&e, true);
-        a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
-        for ch in cmd.chars() {
-            a.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-        }
-        a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(!a.cleared && !a.resume && !a.quitting, "{cmd}");
-        assert_eq!(
-            a.notice.as_deref(),
-            Some(format!("{not}: 1 task is still running; wait for it or /quit").as_str())
-        );
-    }
 }

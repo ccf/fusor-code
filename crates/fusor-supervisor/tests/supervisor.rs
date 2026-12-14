@@ -3663,6 +3663,54 @@ async fn ending_the_run_cancels_waits() {
     assert_eq!(h.router.sidekick_requests("t1").len(), 1);
 }
 
+/// A rate-limit wait's timer fires just before the run ends: the driver, leaving the wait
+/// after the end, keeps the task Waiting and starts no sidekick after the final report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_that_ends_as_the_run_ends_starts_no_sidekick() {
+    let h = H::new(Opts::default()).await;
+    let (fired_tx, fired_rx) = mpsc::channel::<TaskId>();
+    let fired_tx = std::sync::Mutex::new(fired_tx);
+    let go = Arc::new(tokio::sync::Notify::new());
+    let g = go.clone();
+    // Runs once the timer has fired and the wait is over, before the driver leaves it.
+    h.sup
+        .set_after_limit_wait_for_tests(Some(Box::new(move |id| {
+            let _ = fired_tx.lock().unwrap().send(id);
+            let g = g.clone();
+            Box::pin(async move { g.notified().await })
+        })));
+    let (idle_tx, idle_rx) = mpsc::channel::<TaskId>();
+    let idle_tx = std::sync::Mutex::new(idle_tx);
+    h.sup.set_before_idle(Box::new(move |id| {
+        let _ = idle_tx.lock().unwrap().send(id);
+        Box::pin(async {})
+    }));
+    let mut script = vec![limited(Some(Duration::from_secs(30)))];
+    script.extend(writes_done("after the wait"));
+    h.router.sidekick("t1", script);
+    let s = h.add_step("the step").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    let fired = tokio::task::spawn_blocking(move || fired_rx.recv_timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    assert_eq!(fired, Ok(TaskId(1)));
+    let r = tokio::time::timeout(
+        Duration::from_secs(60),
+        h.sup.end_run(fusor_supervisor::RunEnd::Limit),
+    )
+    .await
+    .expect("end_run finished");
+    go.notify_one();
+    let idle = tokio::task::spawn_blocking(move || idle_rx.recv_timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    assert_eq!(idle, Ok(TaskId(1)));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Waiting));
+    assert!(!moves(&h.journal()).iter().any(|x| x.3 == "LimitLifted"));
+    assert_eq!(r.paused.len(), 1, "{r:?}");
+    assert_eq!(h.router.sidekick_requests("t1").len(), 1);
+}
+
 // ---- compaction (plan 3, Task 7) ----
 
 #[tokio::test(flavor = "multi_thread")]

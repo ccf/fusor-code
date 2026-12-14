@@ -102,10 +102,7 @@ pub fn run(app: &mut App, line: &str) {
     };
     app.notice = None;
     match name {
-        "/quit" | "/exit" => {
-            stays_held(app);
-            app.quit();
-        }
+        "/quit" | "/exit" => crate::quit::request(app, crate::quit::After::Quit),
         "/help" => help(app),
         "/model" => model(app, arg),
         "/permissions" => permissions(app, arg),
@@ -321,50 +318,35 @@ fn land(app: &mut App) {
     notes(app, &lines);
 }
 
-/// Ends this session as `/quit` would and has `fusor` start a new one (Ruling T12); refused
-/// while delegated tasks are live, which the new session could not see.
+/// Ends this session as `/quit` would, asking first about live work, and has `fusor` start
+/// a new one (Rulings T12 and T13).
 fn clear(app: &mut App) {
-    if refused_while_live(app, "not cleared") {
-        return;
-    }
-    stays_held(app);
-    app.cleared = true;
-    app.quit();
+    crate::quit::request(app, crate::quit::After::Clear);
 }
 
-/// Ends this session as `/quit` would and has `fusor` open the session picker next; refused,
-/// as `/clear` is, while delegated tasks are live.
+/// Ends this session as `/quit` would, asking first about live work, and has `fusor` open
+/// the session picker next.
 fn resume(app: &mut App) {
-    if refused_while_live(app, "not resumed") {
-        return;
-    }
-    stays_held(app);
-    app.resume = true;
-    app.quit();
-}
-
-/// Refuses, saying `not` and why, while delegated tasks are live: the next session could
-/// not see them.
-fn refused_while_live(app: &mut App, not: &str) -> bool {
-    let live = app.panel.live();
-    if live > 0 {
-        app.notice = Some(format!(
-            "{not}: {live} task{} still running; wait for {} or /quit",
-            if live == 1 { " is" } else { "s are" },
-            if live == 1 { "it" } else { "them" },
-        ));
-    }
-    live > 0
+    crate::quit::request(app, crate::quit::After::Resume);
 }
 
 /// Ending the session leaves its held landings held: says so, and where they are found
 /// after it.
-fn stays_held(app: &mut App) {
+pub(crate) fn stays_held(app: &mut App) {
     for id in app.landings.held_ids() {
         app.transcript.aside_note(&format!(
             "{id} stays held: once this session ends, `fusor land list` shows it and `fusor \
              land apply` lands it"
         ));
+    }
+    // A session resumed without delegation: the landings its journal holds, which the
+    // resume note said to land from the shell once the session has ended.
+    if !app.delegating
+        && let Some(ctl) = &app.ctl
+    {
+        for line in crate::landings::stays_held_notes(&ctl.store, &ctl.id) {
+            app.transcript.aside_note(&line);
+        }
     }
 }
 

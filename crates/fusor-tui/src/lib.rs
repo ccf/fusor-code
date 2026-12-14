@@ -13,6 +13,7 @@ mod highlight;
 mod landings;
 mod markdown;
 mod panel;
+mod quit;
 mod render;
 pub mod resume;
 mod status;
@@ -58,8 +59,9 @@ pub type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>
 pub struct TuiText {
     /// How a session ended, in a few words.
     pub describe: fn(&TurnOutcome) -> String,
-    /// The exit code for how the session ended.
-    pub exit_code: fn(&TurnOutcome) -> u8,
+    /// The exit code for how the session ended and what the end of the run left, as `-p`
+    /// has it: anything left for a person is `NEEDS_YOU`.
+    pub exit_code: fn(&TurnOutcome, Option<&RunReport>) -> u8,
     /// `/stats`: the session's usage and cost per model, as `fusor stats` prints it.
     pub stats: fn(&SessionStore, &SessionId, &PriceTable) -> String,
     /// `/cost`: the session's cost per `provider:model`, as `-p`'s cost line has it.
@@ -97,8 +99,8 @@ pub type CacheTier = Arc<dyn Fn(&ModelRef) -> CacheTtl + Send + Sync>;
 pub struct ChatEnd {
     /// The exit code.
     pub code: u8,
-    /// What the supervisor's end of the run left, when it ended the run; `fusor` reports it
-    /// once the terminal is back.
+    /// What the supervisor left after pending landings settled. `fusor` reports it once
+    /// the terminal is back.
     pub report: Option<RunReport>,
     /// `/clear` ended it: `fusor` starts a new session (Ruling T12).
     pub clear: bool,
@@ -206,7 +208,7 @@ struct Ended {
     /// The person quit after interrupting the lead: the session's last turn was interrupted,
     /// but the session ended as they asked.
     quit: bool,
-    /// What the supervisor's end of the run left, when it ended the run.
+    /// What the supervisor left after pending landings settled.
     report: Option<RunReport>,
     /// `/clear` ended the session.
     cleared: bool,
@@ -224,6 +226,8 @@ struct Chat<B: Backend> {
     watcher: Option<Watcher>,
     /// The supervisor, which ends the run when the session ends.
     sup: Option<Arc<Supervisor>>,
+    /// A switch from Park to Cancel can outlast the merge queue Park is waiting on.
+    cancelling: Option<JoinHandle<()>>,
     /// The person's resolves of held landings, when the session delegates.
     landings: Option<landings::Driver>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
@@ -386,6 +390,7 @@ impl<B: Backend> Chat<B> {
             watcher,
             landings: sup.clone().map(landings::Driver::new),
             sup,
+            cancelling: None,
             live,
             requests,
             session,
@@ -417,6 +422,14 @@ impl<B: Backend> Chat<B> {
         match ev {
             Event::Key(k) => {
                 self.app.on_key(k);
+                // A second Ctrl+C while the run ends after Park: the tasks are cancelled
+                // instead, and the merge queue the end waits on empties (Ruling T13).
+                if self.app.take_cancel_asked()
+                    && self.app.ending
+                    && let Some(sup) = self.sup.clone()
+                {
+                    self.cancelling = Some(tokio::spawn(async move { sup.cancel_tasks().await }));
+                }
                 if let Some(d) = &mut self.landings
                     && let Some(r) = self.app.landings.take_request()
                 {
@@ -548,41 +561,63 @@ impl<B: Backend> Chat<B> {
         // The key reader stops before the end is drawn.
         drop(events);
         let panicked = joined.is_err();
-        let mut ended = self.finish(joined.ok().flatten(), panicked).await;
-        ended.report = report;
-        ended
+        self.finish(joined.ok().flatten(), panicked, report).await
     }
 
-    /// Starts the supervisor's end of the run, as `-p` ends one, for every way the session
-    /// can end but the person quitting, which leaves the run as it is (Task 22 decides that
-    /// exit). `None` without delegation.
+    /// Starts the supervisor's end of the run, as `-p` ends one. A quit ends it as the
+    /// person chose in the quit dialog (Ruling T13): parked, or cancelled; a quit with
+    /// nothing live leaves the run as it is, unless a task started since, which is parked.
+    /// `None` without delegation, or when nothing is left to end.
     fn end_run(
         &mut self,
         joined: &Result<Option<TurnOutcome>, tokio::task::JoinError>,
     ) -> Option<JoinHandle<RunReport>> {
+        // Nothing typed from here on reaches anyone (it stays in the editor).
+        self.app.ending = true;
         let sup = self.sup.clone()?;
-        if self.app.quitting && !self.cancel.is_cancelled() {
-            return None;
-        }
         let why = match joined {
             _ if self.cancel.is_cancelled() => RunEnd::Interrupted,
+            _ if self.app.quitting => match self.app.end_choice {
+                Some(why) => why,
+                None => {
+                    self.poll_tasks();
+                    if self.app.panel.live() == 0 {
+                        return None;
+                    }
+                    self.app.end_choice = Some(RunEnd::Quit);
+                    RunEnd::Quit
+                }
+            },
             Ok(Some(o)) => RunEnd::of(o),
             // No message was sent: only a signal or a lost terminal ends it so.
             Ok(None) => RunEnd::Interrupted,
             // The session task panicked: as at a limit, live work is stopped.
             Err(_) => RunEnd::Limit,
         };
-        self.app
-            .transcript
-            .note("the session ended; stopping its tasks and finishing their merges");
+        let note = match why {
+            RunEnd::Quit => "parking the live tasks; a merge in progress finishes first",
+            RunEnd::Interrupted if self.app.quitting && !self.cancel.is_cancelled() => {
+                "cancelling the live tasks"
+            }
+            _ => "the session ended; stopping its tasks and finishing their merges",
+        };
+        self.app.transcript.note(note);
         Some(tokio::spawn(async move { sup.end_run(why).await }))
     }
 
     /// Shows what is left of the session's events, then clears the live region, leaving the
     /// transcript in the scrollback.
-    async fn finish(mut self, outcome: Option<TurnOutcome>, panicked: bool) -> Ended {
+    async fn finish(
+        mut self,
+        outcome: Option<TurnOutcome>,
+        panicked: bool,
+        mut report: Option<RunReport>,
+    ) -> Ended {
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
+        }
+        if let Some(cancelling) = &mut self.cancelling {
+            let _ = cancelling.await;
         }
         self.poll_tasks();
         self.app.approvals.clear();
@@ -592,23 +627,41 @@ impl<B: Backend> Chat<B> {
                 landing_outcomes.push(self.app.landings.resolved(&done));
             }
         }
+        // A quit with only a resolve in flight skipped end_run. The landing may still
+        // be held. A late switch from Park to Cancel can also change the reported tasks.
+        if let Some(sup) = &self.sup {
+            let now = sup.run_report();
+            match &mut report {
+                None => report = now.needs_you().then_some(now),
+                Some(r) if self.cancelling.is_some() => *r = now,
+                Some(r) => {
+                    r.held = now.held;
+                    r.tree_moved = now.tree_moved;
+                }
+            }
+        }
         self.app.transcript.finish();
         let unfinished = self.app.tools.finish();
         self.app.transcript.rows(unfinished);
         let quit = self.app.quitting
             && !self.cancel.is_cancelled()
             && outcome == Some(TurnOutcome::Interrupted);
+        // The exit code follows what the end of the run left, as `-p`'s does: a quit that
+        // parked tasks or left landings held exits `NEEDS_YOU`.
+        let done = TurnOutcome::Completed {
+            text: String::new(),
+        };
         let code = match &outcome {
-            _ if quit => 0,
             _ if panicked => {
                 self.app.transcript.note("the session stopped unexpectedly");
                 1
             }
             // A signal before the first message.
             None if self.cancel.is_cancelled() => 130,
-            None => 0,
+            _ if quit => (self.text.exit_code)(&done, report.as_ref()),
+            None => (self.text.exit_code)(&done, report.as_ref()),
             // `run` prints how it ended, with the session id, once the terminal is back.
-            Some(o) => (self.text.exit_code)(o),
+            Some(o) => (self.text.exit_code)(o, report.as_ref()),
         };
         let _ = self.draw();
         // The live region is cleared from its top, where the shell's prompt then appears. Not
@@ -623,7 +676,7 @@ impl<B: Backend> Chat<B> {
             outcome,
             code,
             quit,
-            report: None,
+            report,
             cleared: self.app.cleared,
             resume: self.app.resume,
         }

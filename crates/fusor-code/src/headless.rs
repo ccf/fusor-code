@@ -29,7 +29,7 @@ use fusor_provider::{MissingProvider, Providers};
 use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore, StoreError};
 use fusor_supervisor::events::{hold_reason, not_landed};
-use fusor_supervisor::landing::{self, LandingState, PendingMerge};
+use fusor_supervisor::landing::{self, LandingInfo, LandingState, PendingMerge};
 use fusor_supervisor::profile::{self, LevelName, Profile};
 use fusor_supervisor::queue::QueueDeps;
 use fusor_supervisor::reconcile::{self, ReconcileReport};
@@ -962,7 +962,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         );
     }
     if let (Some(r), Some(sup)) = (&report, &sup) {
-        for line in report_notes(r, sup, &id.tag(), &pending) {
+        for line in report_notes(r, &sup.landings().list(), &id.tag(), &pending) {
             eprintln!("fusor: {line}");
         }
     }
@@ -972,7 +972,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
 /// The merges the session `id`'s journal records with no landing to cover them, as `fusor
 /// land list` lists them. None when the journal cannot be read: the run's own notes then
 /// still say why nothing landed.
-fn pending_merges(store: &SessionStore, id: &SessionId) -> Vec<PendingMerge> {
+pub(crate) fn pending_merges(store: &SessionStore, id: &SessionId) -> Vec<PendingMerge> {
     let Ok(records) = store.read_journal(id) else {
         return Vec::new();
     };
@@ -982,21 +982,12 @@ fn pending_merges(store: &SessionStore, id: &SessionId) -> Vec<PendingMerge> {
         .unwrap_or_default()
 }
 
-/// What the interactive run `sup` ended left for a person, as `-p` reports it: one line each,
-/// for stderr.
-pub(crate) fn end_notes(r: &RunReport, sup: &Supervisor, store: &SessionStore) -> Vec<String> {
-    let Ok(id) = sup.session_id().parse::<SessionId>() else {
-        return Vec::new();
-    };
-    report_notes(r, sup, &id.tag(), &pending_merges(store, &id))
-}
-
-/// What the run left for a person, one line each, for stderr.
-/// `tag` is the lead session's, which addresses its landings (Ruling 60). `pending`: the
-/// merges no landing records.
-fn report_notes(
+/// What the run left for a person, one line each, for stderr. `landings`: the
+/// supervisor's, as it ended the run. `tag` is the lead session's, which addresses its
+/// landings (Ruling 60). `pending`: the merges no landing records.
+pub(crate) fn report_notes(
     r: &RunReport,
-    sup: &Supervisor,
+    landings: &[LandingInfo],
     tag: &str,
     pending: &[PendingMerge],
 ) -> Vec<String> {
@@ -1035,7 +1026,7 @@ fn report_notes(
             ids(&tasks)
         ));
     }
-    for l in sup.landings().list() {
+    for l in landings {
         let reported = r.held.contains(&l.id) || r.tree_moved.contains(&l.id);
         let why = match &l.state {
             _ if !reported => continue,

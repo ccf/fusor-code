@@ -355,6 +355,9 @@ pub struct Supervisor {
     pub(crate) run_end: CancellationToken,
     /// Run inside each provider-limit wait, after the clock's sleep, for tests.
     limit_wait: Mutex<Option<IdleHook>>,
+    /// Run once a provider-limit wait's timer has fired, before the driver leaves the wait,
+    /// for tests.
+    after_limit_wait: Mutex<Option<IdleHook>>,
 }
 
 /// The shortest provider-limit wait, so a reset time of zero cannot spin.
@@ -647,6 +650,7 @@ impl Supervisor {
             gate_cleanup_hook: Mutex::new(None),
             run_end: CancellationToken::new(),
             limit_wait: Mutex::new(None),
+            after_limit_wait: Mutex::new(None),
             lead: deps.lead,
         });
         sup.spawn_queue();
@@ -739,6 +743,13 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_limit_wait_for_tests(&self, hook: Option<IdleHook>) {
         *lock(&self.limit_wait) = hook;
+    }
+
+    /// Runs `hook` once a provider-limit wait's timer has fired, before the driver leaves
+    /// the wait, for tests of an end of the run in between.
+    #[doc(hidden)]
+    pub fn set_after_limit_wait_for_tests(&self, hook: Option<IdleHook>) {
+        *lock(&self.after_limit_wait) = hook;
     }
 
     /// Marks a new driver for `task`, as a decision that starts one does, so the driver
@@ -1153,10 +1164,9 @@ impl Supervisor {
     }
 
     /// Journals that `task` was parked and why.
-    pub(crate) fn parked(&self, task: TaskId, reason: &str) {
-        let mut st = lock(&self.state);
+    pub(crate) fn parked(&self, st: &mut State, task: TaskId, reason: &str) {
         let _ = self.append(
-            &mut st,
+            st,
             &JournalEntry::Parked {
                 task,
                 reason: reason.to_owned(),
@@ -2052,9 +2062,19 @@ impl Supervisor {
             _ = self.run_end.cancelled() => return Next::Done,
             _ = waited => {}
         }
-        match self.move_task(id, Event::LimitLifted) {
+        let after = lock(&self.after_limit_wait).as_ref().map(|h| h(id));
+        if let Some(after) = after {
+            after.await;
+        }
+        // Left under the lock that marks the end of the run, so a timer that fired just
+        // before the end starts no sidekick after the final report: the task stays Waiting.
+        let mut st = lock(&self.state);
+        if st.end.ending {
+            return Next::Done;
+        }
+        match self.move_locked(&mut st, id, Event::LimitLifted) {
             Ok(TaskState::Running) => {
-                if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                if let Some(t) = st.tasks.get_mut(&id) {
                     t.paused = None;
                 }
                 Next::Again("The provider's limit has lifted; continue the task.".into())
@@ -2114,7 +2134,7 @@ impl Supervisor {
                 return Next::Done;
             };
             if state == TaskState::Parked {
-                self.parked(id, "foreign_process");
+                self.parked(&mut lock(&self.state), id, "foreign_process");
             }
             let mut pids: Vec<String> = reaped
                 .spared
@@ -2609,7 +2629,7 @@ impl Supervisor {
             return Next::Again(self.retry_note(id, &failure, &[]).await);
         }
         if state == TaskState::Parked {
-            self.parked(id, "gates");
+            self.parked(&mut lock(&self.state), id, "gates");
         }
         // No attempt is left: the lead takes over, and learns where and what to read.
         if state == TaskState::Takeover {
@@ -3224,7 +3244,7 @@ impl Supervisor {
     pub(crate) async fn interrupt(&self) {
         // Recorded first, once, so a later reconcile can say why nothing landed (re-review
         // N2): the supervisor's own record, which no lead text can stand in for (PR #54 N2b).
-        {
+        let tasks = {
             let mut st = lock(&self.state);
             if !st.end.interrupt_journalled {
                 st.end.interrupt_journalled = true;
@@ -3235,14 +3255,13 @@ impl Supervisor {
                     },
                 );
             }
-        }
-        let live: Vec<TaskId> = lock(&self.state)
-            .tasks
-            .values()
-            .filter(|t| t.live())
-            .map(|t| t.id)
-            .collect();
-        for id in live {
+            // Cancel this quit's parked tasks first: withdrawing the last queue entry
+            // lets end_run collect its report immediately.
+            let mut tasks = std::mem::take(&mut st.end.quit_parked);
+            tasks.extend(st.tasks.values().filter(|t| t.live()).map(|t| t.id));
+            tasks
+        };
+        for id in tasks {
             let _ = self.cancel_task(id, "interrupted").await;
         }
     }
