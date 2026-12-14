@@ -188,6 +188,84 @@ fn stats_flag_unexpected_cache_miss() {
 }
 
 #[test]
+fn stats_uses_provider_ttl_for_expected_misses() {
+    // Plan 3, Ruling P4: a miss is expected only past the lifetime the request's provider
+    // gives its tier. Luna keeps a short-tier prefix 30 minutes and a long-tier one 12
+    // hours, where Anthropic's would have lapsed at 5 minutes and 1 hour.
+    let env = Env::new();
+    let luna = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let miss = Usage {
+        input: 5000,
+        output: 20,
+        ..Usage::default()
+    };
+    let id = write_log_on(&env, luna, |t0| {
+        let at = |s: i64| t0 + Duration::seconds(s);
+        let short = |end, usage| {
+            turn_on(
+                "gpt-6-luna",
+                CacheTtl::FiveMinutes,
+                end,
+                1_000,
+                prefix("a"),
+                usage,
+            )
+        };
+        let long = |end, usage| {
+            turn_on(
+                "gpt-6-luna",
+                CacheTtl::OneHour,
+                end,
+                1_000,
+                prefix("a"),
+                usage,
+            )
+        };
+        vec![
+            short(
+                at(1),
+                Usage {
+                    input: 10,
+                    cache_write_5m: 5000,
+                    output: 20,
+                    ..Usage::default()
+                },
+            ),
+            // Turn 2, 10 minutes later: inside the 30 minutes, so the cache should have hit.
+            short(at(1 + 601), miss),
+            // Turn 3, 40 minutes later: past them, a cold resume.
+            short(at(1 + 601 + 2_401), miss),
+            // Turn 4, 2 hours later on the long tier: inside its 12 hours.
+            long(at(1 + 601 + 2_401 + 7_201), miss),
+        ]
+    });
+
+    let out = env.fusor().args(["stats", &id, "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(
+        v["unexpected_misses"],
+        json!([
+            {"turn": 2, "gap_secs": 600, "ttl": "30m"},
+            {"turn": 4, "gap_secs": 7200, "ttl": "12h"}
+        ]),
+        "{v:#}"
+    );
+    assert_eq!(
+        v["cold_resumes"]["turns"],
+        json!([{"turn": 3, "gap_secs": 2400, "ttl": "30m", "prefix_changed": false}]),
+        "{v:#}"
+    );
+    let text = env.fusor().args(["stats", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("inside the 30m TTL"), "{text}");
+    assert!(text.contains("gap 2400 s, TTL 30m"), "{text}");
+}
+
+#[test]
 fn stats_survive_a_duration_too_large_to_subtract() {
     let env = Env::new();
     let id = write_log(&env, |t0| {
@@ -262,11 +340,30 @@ fn prefix(tag: &str) -> BlobRef {
 
 /// A `ModelTurn` that ended at `ended` after `ms` milliseconds.
 fn turn(ended: DateTime<Utc>, ms: u64, prefix: BlobRef, usage: Usage) -> (DateTime<Utc>, LogEvent) {
+    turn_on(
+        "claude-opus-5-5",
+        CacheTtl::OneHour,
+        ended,
+        ms,
+        prefix,
+        usage,
+    )
+}
+
+/// [`turn`] on `model` with the cache tier `ttl`.
+fn turn_on(
+    model: &str,
+    ttl: CacheTtl,
+    ended: DateTime<Utc>,
+    ms: u64,
+    prefix: BlobRef,
+    usage: Usage,
+) -> (DateTime<Utc>, LogEvent) {
     let event = LogEvent::ModelTurn {
-        model: "claude-opus-5-5".into(),
+        model: model.into(),
         request: RequestMeta {
             effort: Effort::Medium,
-            cache_ttl: CacheTtl::OneHour,
+            cache_ttl: ttl,
             max_tokens: 64_000,
             prefix,
             message_count: 1,
@@ -291,16 +388,26 @@ fn write_log(
     env: &Env,
     turns: impl FnOnce(DateTime<Utc>) -> Vec<(DateTime<Utc>, LogEvent)>,
 ) -> String {
+    let opus = ModelRef {
+        provider: ProviderId::Anthropic,
+        model: "claude-opus-5-5".into(),
+    };
+    write_log_on(env, opus, turns)
+}
+
+/// [`write_log`] for a session on `model`.
+fn write_log_on(
+    env: &Env,
+    model: ModelRef,
+    turns: impl FnOnce(DateTime<Utc>) -> Vec<(DateTime<Utc>, LogEvent)>,
+) -> String {
     let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
     let t0: DateTime<Utc> = "2026-11-01T10:00:00Z".parse().unwrap();
     let meta = SessionMeta {
         created_at: t0,
         cwd: PathBuf::from("/tmp"),
         project_root: PathBuf::from("/tmp"),
-        model: ModelRef {
-            provider: ProviderId::Anthropic,
-            model: "claude-opus-5-5".into(),
-        },
+        model,
         effort: Effort::Medium,
         cache_ttl: CacheTtl::OneHour,
         unattended: true,

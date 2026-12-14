@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fusor_protocol::Effort;
+use fusor_protocol::{CacheTtl, Effort};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -626,6 +626,17 @@ impl MergedSettings {
             && self.value.pointer(POINTER).and_then(Value::as_bool) == Some(true)
     }
 
+    /// From `providers.<provider>.cacheTtl`, honoured only from `~/.fusor/settings.json`:
+    /// `short` or `long` pins that provider's cache tier over the model's default (plan 3,
+    /// Ruling P4).
+    pub fn cache_ttl(&self, provider: &str) -> Option<CacheTtl> {
+        let pointer = format!("/providers/{}/cacheTtl", escape(provider));
+        if self.sources.get(&pointer)?.0 != Scope::FusorUser {
+            return None;
+        }
+        cache_tier(self.value.pointer(&pointer)?)
+    }
+
     /// From `lead.model`, set in a Fusor-layer file; `fusor setup` writes it (plan 3,
     /// Ruling P9).
     pub fn lead_model(&self) -> Option<String> {
@@ -1171,11 +1182,20 @@ fn check_keys(
     }
 }
 
+/// A `cacheTtl` value: `short` or `long`.
+fn cache_tier(v: &Value) -> Option<CacheTtl> {
+    match v.as_str()? {
+        "short" => Some(CacheTtl::FiveMinutes),
+        "long" => Some(CacheTtl::OneHour),
+        _ => None,
+    }
+}
+
 /// The leaves the typed getters read. A mistyped one is reported and dropped, so it cannot
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 12] = [
+    let checks: [(&[&str], &str, Check); 15] = [
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -1212,6 +1232,19 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             &["providers", "openrouter", "zdr"],
             "a boolean",
             Value::is_boolean,
+        ),
+        (
+            &["providers", "anthropic", "cacheTtl"],
+            "short or long",
+            |v| cache_tier(v).is_some(),
+        ),
+        (&["providers", "openai", "cacheTtl"], "short or long", |v| {
+            cache_tier(v).is_some()
+        }),
+        (
+            &["providers", "openrouter", "cacheTtl"],
+            "short or long",
+            |v| cache_tier(v).is_some(),
         ),
         (&["lead", "model"], "a string", Value::is_string),
         (&["sidekick", "model"], "a string", Value::is_string),

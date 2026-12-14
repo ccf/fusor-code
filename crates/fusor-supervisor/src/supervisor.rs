@@ -88,6 +88,9 @@ pub type ReloadPolicy = Arc<dyn Fn() -> Result<Policy, String> + Send + Sync>;
 pub struct SidekickConfig {
     pub model: ModelRef,
     pub effort: Effort,
+    /// The sidekick's cache tier, from its own provider (`cache::default_tier`) or a pinned
+    /// `providers.<id>.cacheTtl`; never the lead's (plan 3, Ruling P4).
+    pub cache_ttl: CacheTtl,
     /// `sidekick.keepRemoteCredentials` (Ruling 16).
     pub keep_remote: bool,
 }
@@ -300,7 +303,6 @@ pub struct Supervisor {
     /// The session's `.fusorignore` matcher.
     pub(crate) fusorignore: Arc<SessionIgnore>,
     integration_ref: String,
-    cache_ttl: CacheTtl,
     pub(crate) state: Mutex<State>,
     pub(crate) notify: Notify,
     /// The one Running sidekick (Ruling 9).
@@ -537,7 +539,6 @@ impl Supervisor {
                     .with_ignore(deps.fusorignore.clone()),
             ) as Arc<dyn CheckoutFactory>
         });
-        let cache_ttl = deps.lead.meta().cache_ttl;
         let landing_ctx = crate::landing::Ctx {
             h: deps.harness.clone(),
             user: deps.user.clone(),
@@ -597,7 +598,6 @@ impl Supervisor {
             scanner: deps.scanner,
             fusorignore: deps.fusorignore,
             integration_ref,
-            cache_ttl,
             state: Mutex::new(State {
                 plan: Vec::new(),
                 next_step: 1,
@@ -1813,7 +1813,7 @@ impl Supervisor {
             model: self.sidekick.model.clone(),
             effort: self.sidekick.effort,
             max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-            cache_ttl: self.cache_ttl,
+            cache_ttl: self.sidekick.cache_ttl,
             max_turns: None,
             budget_usd: None,
             // The supervisor waits out a rate limit (`after_run`), so the session returns it

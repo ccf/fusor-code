@@ -16,7 +16,7 @@ use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
 use fusor_protocol::journal::LandMode;
-use fusor_protocol::{AgentRole, CacheTtl, Effort, ProviderId};
+use fusor_protocol::{AgentRole, Effort, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::openai::OpenAiProvider;
 use fusor_provider::openrouter::OpenRouterProvider;
@@ -34,7 +34,7 @@ use url::Url;
 
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
-    DelegationIn, Land, LoadOptions, RunArgs, built, cancel_on_signals, choose_models,
+    DelegationIn, Land, LoadOptions, RunArgs, built, cache_tier, cancel_on_signals, choose_models,
     destinations, key_var, policy_loader, provider_keys, run_limits, start_delegation, stored_keys,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
@@ -351,10 +351,10 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         settings.auto_compact_window(),
     );
     let mut cfg = LeadConfig {
+        cache_ttl: cache_tier(&settings, &model),
         model,
         effort,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-        cache_ttl: CacheTtl::OneHour,
         max_turns: args.max_turns,
         budget_usd: args.max_budget_usd,
         // The lead waits out a rate limit up to `providers.maxWaitMinutes` (Ruling P12).
@@ -411,6 +411,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
                 overlay: overlay.clone(),
                 meta: meta.clone(),
                 sidekick: SidekickConfig {
+                    cache_ttl: cache_tier(&settings, &sidekick),
                     model: sidekick,
                     effort: Effort::Medium,
                     keep_remote: settings.keep_remote_credentials(),

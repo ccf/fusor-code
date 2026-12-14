@@ -11,6 +11,7 @@ use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
 use fusor_protocol::{CacheTtl, LogEvent, ModelRef, ProviderId, Usage};
+use fusor_provider::cache;
 use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table, turn_cost};
 use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore, StoreError};
 use rust_decimal::Decimal;
@@ -73,7 +74,8 @@ pub struct Miss {
     pub turn: u32,
     /// From the end of the previous turn to the start of this one.
     pub gap_ms: i64,
-    pub ttl: CacheTtl,
+    /// How long the request's provider keeps its tier's prefix (plan 3, Ruling P4).
+    pub ttl: std::time::Duration,
     pub prefix_changed: bool,
     /// The sidekick session whose log it is in; `None` for the session itself.
     pub session: Option<SessionId>,
@@ -206,10 +208,11 @@ impl Summary {
                                 .signed_duration_since(*ended)
                                 .num_milliseconds()
                                 .max(0),
-                            ttl: request.cache_ttl,
+                            ttl: ttl_of(requested.as_ref(), model, request.cache_ttl),
                             prefix_changed: *prefix != request.prefix.sha256,
                         };
-                        if miss.prefix_changed || miss.gap_ms >= ttl_ms(miss.ttl) {
+                        let ttl_ms = i64::try_from(miss.ttl.as_millis()).unwrap_or(i64::MAX);
+                        if miss.prefix_changed || miss.gap_ms >= ttl_ms {
                             s.cold_resumes.push(miss);
                         } else {
                             s.unexpected_misses.push(miss);
@@ -520,10 +523,12 @@ fn wasted(
     total
 }
 
-fn ttl_ms(ttl: CacheTtl) -> i64 {
-    match ttl {
-        CacheTtl::FiveMinutes => 5 * 60 * 1000,
-        CacheTtl::OneHour => 60 * 60 * 1000,
+/// How long the provider of `requested` keeps a prefix cached on `tier`; a log with no
+/// session start is read as Anthropic's, on the turn's `model`.
+fn ttl_of(requested: Option<&ModelRef>, model: &str, tier: CacheTtl) -> std::time::Duration {
+    match requested {
+        Some(m) => cache::ttl_duration(m.provider, &m.model, tier),
+        None => cache::ttl_duration(ProviderId::Anthropic, model, tier),
     }
 }
 
@@ -793,10 +798,13 @@ fn in_session(m: &Miss) -> String {
         .unwrap_or_default()
 }
 
-fn ttl_label(ttl: CacheTtl) -> &'static str {
-    match ttl {
-        CacheTtl::FiveMinutes => "5m",
-        CacheTtl::OneHour => "1h",
+/// A cache lifetime as `5m`, `30m`, `1h` or `12h`: whole hours in hours, else minutes.
+fn ttl_label(ttl: std::time::Duration) -> String {
+    let mins = ttl.as_secs() / 60;
+    if mins.is_multiple_of(60) {
+        format!("{}h", mins / 60)
+    } else {
+        format!("{mins}m")
     }
 }
 

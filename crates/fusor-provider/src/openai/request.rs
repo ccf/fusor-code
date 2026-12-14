@@ -159,7 +159,8 @@ fn push_items(m: &Message, items: &mut Vec<Value>, patch_calls: &mut HashSet<Str
 /// `max_output_tokens` and the effort as `reasoning.effort`, clamped to the model. It is
 /// stateless (`store: false`) and asks for the encrypted reasoning so it can be replayed.
 /// A model outside the reasoning families gets neither field.
-/// `session_key`, when set, is sent as `prompt_cache_key`.
+/// `session_key`, when set, is sent as `prompt_cache_key`. The long cache tier asks for the
+/// 12-hour lifetime (`prompt_cache_options`); the short tier is the API's 30-minute default.
 pub fn build_body(req: &ModelRequest) -> Value {
     let instructions = req
         .system
@@ -203,6 +204,9 @@ pub fn build_body(req: &ModelRequest) -> Value {
     }
     if let Some(key) = &req.session_key {
         body["prompt_cache_key"] = json!(key);
+    }
+    if let Some(options) = crate::cache::openai_cache_options(&req.model, req.cache_ttl) {
+        body["prompt_cache_options"] = options;
     }
     body
 }

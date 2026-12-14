@@ -815,10 +815,14 @@ pub mod sup {
                 }
                 l
             },
-            sidekick: SidekickConfig {
-                model: o.sidekick_model.clone().unwrap_or_else(model),
-                effort: Effort::Medium,
-                keep_remote: o.keep_remote,
+            sidekick: {
+                let model = o.sidekick_model.clone().unwrap_or_else(model);
+                SidekickConfig {
+                    cache_ttl: fusor_provider::cache::default_tier(&model),
+                    model,
+                    effort: Effort::Medium,
+                    keep_remote: o.keep_remote,
+                }
             },
             attended: o.attended,
             land: o.land,

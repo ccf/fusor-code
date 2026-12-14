@@ -1096,6 +1096,70 @@ fn p_delegates_to_an_openai_sidekick_and_reports_its_cost() {
 }
 
 #[test]
+fn pinned_ttl_setting_wins() {
+    // Plan 3, Ruling P4: `providers.<id>.cacheTtl` in ~/.fusor/settings.json pins each
+    // provider's tier over its default (Anthropic long, OpenAI short); the same key in
+    // Claude Code's settings is not Fusor's and changes nothing.
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.write_fusor_settings(json!({"providers": {
+        "anthropic": {"baseUrl": env.mock.uri(), "cacheTtl": "short"},
+        "openai": {"baseUrl": env.openai.uri(), "cacheTtl": "long"},
+    }}));
+    env.script(vec![(
+        LEAD,
+        lead_delegates(&brief(&["a.txt"], &[CHECK], false)),
+    )]);
+    env.script_openai(openai_sidekick(&[("a.txt", "broken", "fixed")]));
+    let out = run_with_openai(&env, "in-place", &["--sidekick-model", "openai:gpt-6-luna"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+
+    // The lead writes Anthropic's five-minute tier.
+    let lead_reqs: Vec<Value> = env.requests().iter().map(body).collect();
+    assert!(!lead_reqs.is_empty());
+    for b in &lead_reqs {
+        assert_eq!(
+            b["cache_control"],
+            json!({"type": "ephemeral", "ttl": "5m"}),
+            "{b:#}"
+        );
+    }
+    // Luna asks OpenAI for the 12-hour lifetime.
+    let side_reqs: Vec<Value> = env.openai_requests().iter().map(body).collect();
+    assert!(!side_reqs.is_empty());
+    for b in &side_reqs {
+        assert_eq!(b["prompt_cache_options"], json!({"ttl": "12h"}), "{b:#}");
+    }
+    // Each session's log records its own tier.
+    let lead_log = read_log(&env.lead_dir());
+    assert_eq!(
+        events(&lead_log, "session_started")[0]["meta"]["cache_ttl"],
+        "5m"
+    );
+    let child = read_log(&env.child_dirs()[0]);
+    assert_eq!(
+        events(&child, "session_started")[0]["meta"]["cache_ttl"],
+        "1h"
+    );
+}
+
+#[test]
+fn a_cache_ttl_in_claude_settings_is_not_fusors() {
+    let env = fix_repo();
+    env.write_claude_settings(json!({"providers": {"anthropic": {"cacheTtl": "short"}}}));
+    env.script(vec![(LEAD, vec![end("done")])]);
+    let out = run(&env, "in-place", &["--no-delegate"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    for b in env.requests().iter().map(body) {
+        assert_eq!(
+            b["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"}),
+            "{b:#}"
+        );
+    }
+}
+
+#[test]
 fn p_openai_sidekick_without_key_exits_2_naming_it() {
     let env = fix_repo();
     let out = env

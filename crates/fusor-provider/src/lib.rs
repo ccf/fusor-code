@@ -2,6 +2,7 @@
 //! OpenRouter implementations.
 
 pub mod anthropic;
+pub mod cache;
 pub mod errors;
 pub mod models;
 pub mod openai;

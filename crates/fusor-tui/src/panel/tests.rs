@@ -531,6 +531,7 @@ async fn delegating(
         sidekick: SidekickConfig {
             model: model(SIDEKICK),
             effort: Effort::Medium,
+            cache_ttl: fusor_protocol::CacheTtl::OneHour,
             keep_remote: false,
         },
         attended: true,
