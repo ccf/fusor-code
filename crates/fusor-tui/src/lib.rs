@@ -23,7 +23,7 @@ mod transcript;
 
 use std::io::Write;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
@@ -48,6 +48,7 @@ use crate::app::App;
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
+pub use crate::quit::PendingWork;
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
 pub use crate::resume::Resumed;
 use crate::status::Status;
@@ -113,10 +114,151 @@ pub struct ChatEnd {
     pub resume: bool,
 }
 
+/// One input queue for the process, shared by every chat and the session picker.
+/// Start reading only after the first inline viewport has been placed.
+#[derive(Default)]
+pub struct Input {
+    events: Option<mpsc::Receiver<Stamped>>,
+    paused: Arc<AtomicBool>,
+    /// Which reader's turn it is. Each chat or picker takes the next number, and an
+    /// event read during an earlier turn is dropped, not handed to the next reader.
+    turn: Arc<AtomicU64>,
+}
+
+/// An input event and the turn it was read in.
+type Stamped = (u64, std::io::Result<Event>);
+
+/// A chat or picker's turn to read. Dropping it also covers a picker
+/// interrupted by a signal, before the terminal returns to cooked mode.
+struct Events<'a> {
+    rx: &'a mut mpsc::Receiver<Stamped>,
+    turn: u64,
+    paused: &'a AtomicBool,
+    hangup: tokio::time::Interval,
+}
+
+impl Stream for Events<'_> {
+    type Item = std::io::Result<Event>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let events = self.get_mut();
+        // A malformed sequence can strand crossterm inside poll. A hangup
+        // must still reach the chat or picker even if the reader can't send.
+        // Poll through to Pending to register the next wakeup on an idle tty.
+        while events.hangup.poll_tick(cx).is_ready() {
+            if fusor_tools::poll_input(&std::io::stdin(), Duration::ZERO).is_err() {
+                return std::task::Poll::Ready(None);
+            }
+        }
+        loop {
+            match events.rx.poll_recv(cx) {
+                // Typed for a chat that has ended: a line queued behind `/clear` must
+                // not be sent to the new lead, nor pick a session in the picker.
+                std::task::Poll::Ready(Some((turn, Ok(_)))) if turn != events.turn => {}
+                std::task::Poll::Ready(next) => {
+                    return std::task::Poll::Ready(next.map(|(_, event)| event));
+                }
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+    }
+}
+
+impl Drop for Events<'_> {
+    fn drop(&mut self) {
+        self.paused.store(true, Ordering::Release);
+    }
+}
+
+impl Input {
+    fn events(&mut self) -> Events<'_> {
+        let turn = self.turn.fetch_add(1, Ordering::AcqRel) + 1;
+        self.paused.store(false, Ordering::Release);
+        let rx = self.events.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel(64);
+            let paused = self.paused.clone();
+            let turns = self.turn.clone();
+            // Crossterm's poll itself reads bytes. Don't leave it waiting for
+            // the next key across a pause. An input sequence crossterm can't
+            // parse can leave the reader blocked inside a read. If the chat
+            // then ends without another key (for example, on a signal), the
+            // next bytes typed are consumed and lost. Never join this thread
+            // on exit.
+            std::thread::spawn(move || {
+                const IDLE: Duration = Duration::from_millis(15);
+                let stdin = std::io::stdin();
+                let mut wait = Duration::ZERO;
+                while !tx.is_closed() {
+                    if paused.load(Ordering::Acquire) {
+                        std::thread::sleep(IDLE);
+                        continue;
+                    }
+                    // Wait outside crossterm so a hangup closes the channel
+                    // without entering its read loop on an EOF-ready tty.
+                    if fusor_tools::poll_input(&stdin, wait).is_err() {
+                        break;
+                    }
+                    if paused.load(Ordering::Acquire) || tx.is_closed() {
+                        continue;
+                    }
+                    // Stamp before reading: an event read in one turn and sent
+                    // after the next has started still belongs to the old one.
+                    let turn = turns.load(Ordering::Acquire);
+                    // Even with no new bytes there may be a resize or more
+                    // keys buffered by the last read or cursor query.
+                    let next = match event::poll(Duration::ZERO) {
+                        Ok(false) => {
+                            wait = IDLE;
+                            continue;
+                        }
+                        Ok(true) if paused.load(Ordering::Acquire) => continue,
+                        Ok(true) => event::read(),
+                        Err(e) => Err(e),
+                    };
+                    wait = Duration::ZERO;
+                    let failed = next.is_err();
+                    if tx.blocking_send((turn, next)).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            rx
+        });
+        let mut hangup = tokio::time::interval(Duration::from_millis(100));
+        hangup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Events {
+            rx,
+            turn,
+            paused: &self.paused,
+            hangup,
+        }
+    }
+}
+
+// Stand in for a slow landing or launch so the rig can type in the gap.
+#[cfg(all(feature = "test-rig", debug_assertions))]
+async fn rig_wait(stage: &str) {
+    if std::env::var("FUSOR_RIG_WAIT").as_deref() == Ok(stage) {
+        eprintln!("[rig {stage}]");
+        // Don't let a slow rig type after the gap has closed.
+        assert!(fusor_tools::poll_input(&std::io::stdin(), Duration::from_secs(5)).unwrap());
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+}
+
 /// Runs the chat on this process's terminal until the person quits or the session ends,
 /// and returns how it ended. The terminal is restored on every way out, a panic included.
-pub async fn run(launch: TuiLaunch, updates: watch::Receiver<Option<String>>) -> ChatEnd {
+pub async fn run(
+    launch: TuiLaunch,
+    updates: watch::Receiver<Option<String>>,
+    input: &mut Input,
+    pending: &mut PendingWork,
+) -> ChatEnd {
     let text = launch.text;
+    let store = launch.deps.store.clone();
     let failed = |code| ChatEnd {
         code,
         report: None,
@@ -128,7 +270,7 @@ pub async fn run(launch: TuiLaunch, updates: watch::Receiver<Option<String>>) ->
         restore_terminal();
         return failed(1);
     }
-    let chat = match Chat::start(
+    let mut chat = match Chat::start(
         launch,
         CrosstermBackend::new(std::io::stdout()),
         true,
@@ -141,34 +283,14 @@ pub async fn run(launch: TuiLaunch, updates: watch::Receiver<Option<String>>) ->
             return failed(code);
         }
     };
-    // A partial or unknown escape sequence can block even poll() in crossterm.
-    // Short polls give inline resizes a chance to query the cursor between reads.
-    const POLL: Duration = Duration::from_millis(15);
-    let (tx, mut rx) = mpsc::channel(64);
-    let (stopped, done) = oneshot::channel();
-    let reader = std::thread::spawn(move || {
-        while !tx.is_closed() {
-            let next = match event::poll(POLL) {
-                Ok(false) => continue,
-                Ok(true) => event::read(),
-                Err(e) => Err(e),
-            };
-            let failed = next.is_err();
-            if tx.blocking_send(next).is_err() || failed {
-                break;
-            }
-        }
-        let _ = stopped.send(());
-    });
-    let events = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
-    let ended = chat.run_loop(events).await;
-    // Dropping events stops the reader. If a signal ended the chat mid-read,
-    // the terminal's cursor reply supplies input without needing another key.
-    if tokio::time::timeout(POLL * 2, done).await.is_err() {
-        let _ = crossterm::cursor::position();
-    }
-    let _ = reader.join();
+    pending.show(chat.id, &mut chat.app);
+    let ended = chat.run_loop(input.events()).await;
     leave(false);
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if ended.cleared {
+        rig_wait("between").await;
+    }
+    pending.remember(ended.id, store, ended.report.as_ref());
     for line in ended.landing_outcomes {
         eprintln!("{line}");
     }
@@ -475,12 +597,21 @@ impl<B: Backend> Chat<B> {
 
     /// Reads the supervisor's task rows and its journal's new entries into the app.
     fn poll_tasks(&mut self) {
+        self.poll_tasks_with(landings::Driver::list);
+    }
+
+    fn poll_tasks_with(
+        &mut self,
+        list: impl FnOnce(&landings::Driver) -> Vec<fusor_supervisor::landing::LandingInfo>,
+    ) {
+        // The supervisor journals a hold before publishing it. Read in reverse order
+        // so a prompt's first hold note is seen before an apply can suppress a repeat.
+        if let Some(d) = &self.landings {
+            self.app.on_landings(list(d));
+        }
         if let Some(w) = &mut self.watcher {
             let (rows, notes) = w.poll();
             self.app.on_tasks(rows, notes);
-        }
-        if let Some(d) = &self.landings {
-            self.app.on_landings(d.list());
         }
     }
 
@@ -549,7 +680,6 @@ impl<B: Backend> Chat<B> {
             }
         }
         let area = self.term.get_frame().area();
-        let width = area.width;
         // A prompt too tall for the live region, or one with a diff, is written in full above
         // it, once.
         let diff = self
@@ -560,6 +690,13 @@ impl<B: Backend> Chat<B> {
         if diff || !prompt_fits(&self.app, area) {
             self.app.announce_prompt();
         }
+        self.flush_transcript(area.width)?;
+        let app = &self.app;
+        self.term.draw(|f| render(app, f)).map_err(io)?;
+        Ok(())
+    }
+
+    fn flush_transcript(&mut self, width: u16) -> std::io::Result<()> {
         let start = if self.replay_due() {
             self.replay_at = None;
             0
@@ -574,10 +711,8 @@ impl<B: Backend> Chat<B> {
             let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             self.term
                 .insert_before(height, |buf| draw_lines(&lines, buf))
-                .map_err(io)?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
-        let app = &self.app;
-        self.term.draw(|f| render(app, f)).map_err(io)?;
         Ok(())
     }
 
@@ -662,7 +797,8 @@ impl<B: Backend> Chat<B> {
                 }
             }
         };
-        // The key reader stops before the end is drawn.
+        // Pause before waiting for in-flight landings. Leave typeahead in
+        // the tty for the shell or the next chat or picker.
         drop(events);
         let panicked = joined.is_err();
         self.finish(joined.ok().flatten(), panicked, report).await
@@ -717,6 +853,8 @@ impl<B: Backend> Chat<B> {
         panicked: bool,
         mut report: Option<RunReport>,
     ) -> Ended {
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        rig_wait("finish").await;
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
         }
@@ -743,6 +881,15 @@ impl<B: Backend> Chat<B> {
                     r.tree_moved = now.tree_moved;
                 }
             }
+        } else if let Some(ctl) = &self.app.ctl {
+            report = match landings::outstanding(&ctl.store, &self.id) {
+                Ok(Some(work)) if work.report.needs_you() => Some(work.report),
+                Ok(_) => None,
+                Err(_) => Some(RunReport {
+                    journal_unreadable: true,
+                    ..RunReport::default()
+                }),
+            };
         }
         self.app.transcript.finish();
         let unfinished = self.app.tools.finish();
@@ -767,7 +914,10 @@ impl<B: Backend> Chat<B> {
             // `run` prints how it ended, with the session id, once the terminal is back.
             Some(o) => (self.text.exit_code)(o, report.as_ref()),
         };
-        let _ = self.draw();
+        // Use the existing viewport. Drawing it again after a missed resize would
+        // ask for the cursor position just as we are trying to leave.
+        let width = self.term.get_frame().area().width;
+        let _ = self.flush_transcript(width);
         // The live region is cleared from its top, where the shell's prompt then appears. Not
         // `Terminal::clear`, which asks the terminal where its cursor is.
         let top = self.term.get_frame().area().as_position();

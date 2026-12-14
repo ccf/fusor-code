@@ -43,7 +43,9 @@ pub use cap::{Captured, cap_output};
 pub use edit::edit_strings;
 pub use env::{child_env, is_secret_name};
 pub use preview::{MAX_FILE_BYTES, file_before};
-pub use process::{Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups, log_cut_note};
+pub use process::{
+    Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups, log_cut_note, poll_input,
+};
 pub use registry::ToolRegistry;
 pub use stored::StoredBlobs;
 pub use walk::IgnoreMatcher;

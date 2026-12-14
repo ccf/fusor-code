@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,29 @@ use tokio::process::{Child, Command};
 
 use crate::lock;
 use crate::reap::TaskMark;
+
+/// Wait for input without consuming it. A closed terminal can be reported as
+/// both readable and hung up, in which case a read would keep returning EOF.
+pub fn poll_input(fd: &impl AsFd, timeout: Duration) -> io::Result<bool> {
+    let mut p = libc::pollfd {
+        fd: fd.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: p is a single valid pollfd and fd stays borrowed across poll.
+    if unsafe { libc::poll(&mut p, 1, ms) } < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    if p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(p.revents & libc::POLLIN != 0)
+}
 
 /// How long a process group has to exit after SIGTERM before it gets SIGKILL.
 pub(crate) const GRACE: Duration = Duration::from_secs(2);

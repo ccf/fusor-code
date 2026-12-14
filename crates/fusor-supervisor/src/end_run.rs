@@ -31,7 +31,7 @@ use fusor_protocol::{BlobRef, ErrorClass};
 use crate::gates::{
     Baseline, GateMode, GateReport, GateRun, GateSet, LogAt, LogBlobs, LogSink, run_gates,
 };
-use crate::landing::{LandingState, RefusedFinal};
+use crate::landing::{LandingInfo, LandingState, RefusedFinal};
 use crate::machine::Event;
 use crate::supervisor::{MoveError, Supervisor, lock};
 
@@ -78,6 +78,8 @@ pub struct RunReport {
     pub final_gates_failed: bool,
     /// The supervisor stopped on a journal failure (Ruling 63): `-p` exits `FAILED`.
     pub stopped: bool,
+    /// A session without a live supervisor could not check what its journal left.
+    pub journal_unreadable: bool,
     /// Why the `Final` landing was refused before it was queued, when it was (Task 19).
     pub final_refused: Option<String>,
     /// Tasks left in Merge queue: an entry waiting on an approval nobody could give.
@@ -93,6 +95,7 @@ impl RunReport {
     /// which the CLI checks first.
     pub fn needs_you(&self) -> bool {
         self.stopped
+            || self.journal_unreadable
             || !self.parked.is_empty()
             || !self.held.is_empty()
             || !self.tree_moved.is_empty()
@@ -100,6 +103,64 @@ impl RunReport {
             || self.final_refused.is_some()
             || !self.queued.is_empty()
             || !self.paused.is_empty()
+    }
+
+    fn record_task(
+        &mut self,
+        id: TaskId,
+        state: TaskState,
+        paused: Option<&ErrorClass>,
+        park_unfinished: bool,
+    ) {
+        if state.is_terminal() {
+            return;
+        }
+        match state {
+            TaskState::MergeQueue => self.queued.push(id),
+            TaskState::Waiting if paused.is_none() => {
+                // The journal records the wait, but not the provider's reset time.
+                self.paused
+                    .push((id, ErrorClass::RateLimited { retry_after: None }));
+            }
+            _ if state == TaskState::Parked || park_unfinished => self.parked.push(id),
+            _ => {}
+        }
+        if let Some(class) = paused {
+            self.paused.push((id, class.clone()));
+        }
+    }
+
+    fn record_landings(&mut self, landings: &[LandingInfo]) {
+        for l in landings {
+            match l.state {
+                LandingState::Held(HoldReason::TreeMoved { .. }) => self.tree_moved.push(l.id),
+                LandingState::Held(_) | LandingState::Interrupted | LandingState::Queued => {
+                    self.held.push(l.id)
+                }
+                LandingState::Landed | LandingState::Reverted => {}
+            }
+        }
+    }
+
+    /// What an ended interactive session left, using its journal and the landings
+    /// folded from it by [`crate::landing::journal_landings`].
+    pub fn from_journal(entries: &[JournalEntry], landings: &[LandingInfo]) -> Self {
+        let mut states = BTreeMap::new();
+        for entry in entries {
+            match entry {
+                JournalEntry::TaskClaimed { task, .. } => states.insert(*task, TaskState::Queued),
+                JournalEntry::TaskMoved { task, to, .. } => states.insert(*task, *to),
+                _ => continue,
+            };
+        }
+        let mut report = Self::default();
+        for (id, state) in states {
+            // No driver is running. Treat any other unfinished task as parked
+            // until the session can be reconciled.
+            report.record_task(id, state, None, true);
+        }
+        report.record_landings(landings);
+        report
     }
 }
 
@@ -659,39 +720,16 @@ impl Supervisor {
     pub fn run_report(&self) -> RunReport {
         let st = lock(&self.state);
         let mut r = RunReport {
-            parked: st
-                .tasks
-                .values()
-                .filter(|t| t.state == TaskState::Parked)
-                .map(|t| t.id)
-                .collect(),
             final_gates_failed: st.end.gates_failed,
             stopped: st.stopped.is_some(),
             final_refused: st.end.refused.clone(),
-            queued: st
-                .tasks
-                .values()
-                .filter(|t| t.state == TaskState::MergeQueue)
-                .map(|t| t.id)
-                .collect(),
-            paused: st
-                .tasks
-                .values()
-                .filter(|t| !t.state.is_terminal())
-                .filter_map(|t| t.paused.clone().map(|c| (t.id, c)))
-                .collect(),
             ..RunReport::default()
         };
-        drop(st);
-        for l in self.landings.list() {
-            match l.state {
-                LandingState::Held(HoldReason::TreeMoved { .. }) => r.tree_moved.push(l.id),
-                LandingState::Held(_) | LandingState::Interrupted | LandingState::Queued => {
-                    r.held.push(l.id)
-                }
-                LandingState::Landed | LandingState::Reverted => {}
-            }
+        for t in st.tasks.values() {
+            r.record_task(t.id, t.state, t.paused.as_ref(), false);
         }
+        drop(st);
+        r.record_landings(&self.landings.list());
         r
     }
 }

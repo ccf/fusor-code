@@ -301,6 +301,61 @@ fn info(id: u32, task: u32, state: LandingState) -> LandingInfo {
 }
 
 #[tokio::test]
+async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
+    use fusor_supervisor::landing::{LandingOutcome, Resolution};
+
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, _) = delegating(&fx, fake.clone(), fake, None).await;
+    let lock = launch.deps.session.as_ref().unwrap().lock().clone();
+    let mut c = chat(launch);
+    let landing = LandingId(1);
+    let hold = |reason| {
+        fx.store
+            .journal_append(
+                &lock,
+                &JournalEntry::LandingHeld {
+                    landing,
+                    reason,
+                    stage_kept: None,
+                },
+            )
+            .unwrap();
+    };
+
+    // Publish just as the list is read. A journal poll before this read would miss
+    // the first hold and leave both notes to be suppressed by the apply outcome.
+    c.poll_tasks_with(|_| {
+        hold(HoldReason::Requested);
+        vec![info(1, 1, LandingState::Held(HoldReason::Requested))]
+    });
+    for code in [KeyCode::Tab, KeyCode::Char('a')] {
+        c.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((landing, Resolution::Apply))
+    );
+    let reason = HoldReason::GateOverride;
+    hold(reason.clone());
+    c.on_resolved((
+        landing,
+        Resolution::Apply,
+        Ok(LandingOutcome::Held {
+            landing,
+            reason,
+            stage_kept: None,
+        }),
+    ));
+    c.draw().unwrap();
+    let notes = c.committed().join("\n");
+    assert!(notes.contains("↳ L1 is still held"), "{notes}");
+    assert_eq!(notes.matches("held · L1").count(), 1, "{notes}");
+    assert!(notes.contains("held · L1: held as asked"), "{notes}");
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn land_command_lists_every_landing() {
     let e = env();
     let mut c = chat(crate::tests::launch(
@@ -681,7 +736,19 @@ async fn quit_with_held_landing(fx: &Fx) -> fusor_store::SessionId {
 async fn resumed_chat_offers_and_applies_a_held_landing() {
     let fx = fixture();
     let id = quit_with_held_landing(&fx).await;
+    let mut pending = crate::PendingWork::default();
+    let work = super::outstanding(&fx.store, &id).unwrap().unwrap();
+    pending.remember(id, fx.store.clone(), Some(&work.report));
+    assert!(pending.needs_you());
     let fake = Arc::new(FakeProvider::default());
+    let (other, _) = delegating(&fx, fake.clone(), fake.clone(), None).await;
+    let mut other = chat(other);
+    pending.show(other.id, &mut other.app);
+    other.draw().unwrap();
+    let note = other.committed().join("");
+    assert!(note.contains(&format!("{}/L1 held", id.tag())), "{note}");
+    assert!(note.contains("fusor land list"), "{note}");
+    other.quit().await;
     let (l, sup) =
         crate::panel::tests::delegating_at(&fx, fake.clone(), fake, None, Some(id)).await;
     let mut c = chat(l);
@@ -703,7 +770,8 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
     assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(has(&c.committed(), "landed · L1 (t1)"), "{}", c.screen());
-    c.quit().await;
+    assert_eq!(c.quit().await.code, 0);
+    assert!(!pending.needs_you(), "the earlier hold was resolved");
 }
 
 async fn resumed_without_supervisor(fx: &Fx) -> (Chat<TestBackend>, fusor_store::SessionId) {
@@ -772,7 +840,7 @@ async fn land_on_a_resumed_session_without_a_supervisor_says_to_quit_first() {
 /// land it from the shell: the resume note told the person to quit first. `/clear` and
 /// `/resume` end it the same way.
 #[tokio::test(flavor = "multi_thread")]
-async fn quitting_a_resumed_session_says_how_to_land_its_held_landing() {
+async fn a_resumed_session_with_held_landings_exits_needs_you() {
     for cmd in ["/quit", "/clear", "/resume"] {
         let fx = fixture();
         let (mut c, id) = resumed_without_supervisor(&fx).await;
@@ -796,7 +864,7 @@ async fn quitting_a_resumed_session_says_how_to_land_its_held_landing() {
         )
         .await
         .expect("the chat ends");
-        assert_eq!(ended.code, 0, "{cmd}");
+        assert_eq!(ended.code, 7, "{cmd}");
     }
 }
 

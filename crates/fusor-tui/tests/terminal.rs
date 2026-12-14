@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtyPair, PtySize, native_pty_system};
@@ -99,16 +99,68 @@ fn an_unparsable_input_sequence_does_not_freeze_the_chat() {
     rig.see("finished the tool");
 
     // A signal must also be able to end the chat without another key waking the reader.
-    let pid = rig.child.process_id().unwrap().to_string();
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &pid])
-            .status()
-            .unwrap()
-            .success()
-    );
+    rig.terminate();
     rig.wait_for_exit(130);
     assert_eq!(rig.master.get_termios().unwrap(), original);
+}
+
+#[test]
+fn exit_does_not_wait_for_a_terminal_that_never_answers() {
+    let pair = open(100);
+    let original = pair.master.get_termios().unwrap();
+    let mut rig = Rig::spawn(pair, false, vec![], false);
+    // The inline viewport is in place. From here the terminal sends no replies.
+    rig.parser.callbacks_mut().answer_cursor = false;
+    rig.output.clear();
+    rig.stall_reader();
+    // A missed resize must not make the final draw query the cursor either.
+    let mut size = rig.master.get_size().unwrap();
+    size.cols -= 1;
+    rig.master.resize(size).unwrap();
+    rig.terminate();
+    rig.wait_for_exit(130);
+    assert!(!rig.output.contains("\x1b[6n"), "queried cursor on exit");
+    assert_eq!(rig.master.get_termios().unwrap(), original);
+}
+
+#[test]
+fn a_closed_terminal_with_hangup_ignored_ends_the_chat() {
+    for stalled in [false, true] {
+        let mut rig = Rig::shell(r#"trap '' HUP; exec "$@""#, vec![]);
+        if stalled {
+            rig.stall_reader();
+        }
+        // Close every master handle while the child is stopped so it can't
+        // read the Ctrl+D portable-pty writes on drop. Wake the rig's reader
+        // from the slave end and wait for it to close the last handle.
+        let mut tty = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(rig.master.tty_name().unwrap())
+            .unwrap();
+        rig.process.signal("-STOP");
+        drop(rig.bytes);
+        tty.write_all(b"x").unwrap();
+        drop(rig.parser);
+        drop(rig.master);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fusor_tools::poll_input(&tty, Duration::ZERO).is_ok() {
+            assert!(Instant::now() < deadline, "master still open");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        rig.process.signal("-CONT");
+        loop {
+            if let Some(status) = rig.process.child.try_wait().unwrap() {
+                assert_eq!(status.exit_code(), 130, "{status}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "still running after tty hangup (stalled={stalled})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[test]
@@ -192,8 +244,7 @@ fn a_drag_resize_replays_once() {
     rig.quit();
 }
 
-/// `/clear` and `/resume` end the chat and start the next one in the same process: the
-/// input reader stops and starts again, and the picker in between reads keys too.
+/// One input reader serves both chats and the picker in between.
 #[test]
 fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
     let mut rig = Rig::start(100, false, vec![reply("firstReply"), reply("secondReply")]);
@@ -229,6 +280,165 @@ fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
     });
     rig.see("ready (");
     rig.quit();
+}
+
+#[test]
+fn a_line_typed_while_quitting_reaches_the_shell() {
+    let mut rig = Rig::shell(
+        r#"FUSOR_RIG_WAIT=finish "$@" && { printf 'shell ready\n'; read l; printf 'GOT[%s]' "$l"; }"#,
+        vec![],
+    );
+    rig.send("\x04");
+    rig.see("[rig finish]");
+    rig.send("hello\n");
+    rig.see("shell ready");
+    // Unblock read even if fusor swallowed the first line.
+    rig.send("second\n");
+    rig.wait_for_exit(0);
+    assert!(rig.output.contains("GOT[hello]"), "{}", rig.screen());
+}
+
+#[test]
+fn a_line_typed_between_chats_is_not_sent() {
+    let mut rig = Rig::shell(
+        r#"FUSOR_RIG_WAIT=between exec "$@""#,
+        vec![reply("sentToLead")],
+    );
+    rig.send("/clear\r");
+    rig.see("[rig between]");
+    rig.send("typed between\r");
+    rig.see("starting a new session");
+    rig.see("ready (");
+    // The cooked newline should be Ctrl+J in the new draft. Add a second
+    // line so we can distinguish it from the tty's echo and the transcript.
+    rig.send("still editing");
+    rig.see("still editing");
+    let screen = rig.screen();
+    assert!(!rig.output.contains("sentToLead"), "{screen}");
+    assert!(
+        screen.contains("› typed between\n  still editing"),
+        "{screen}"
+    );
+    rig.send("\x03");
+    rig.quit();
+}
+
+fn after_clear_with_parked_work() -> (Rig, fusor_store::SessionId) {
+    use fusor_protocol::journal::{BranchState, JournalEntry, LandMode};
+    use fusor_protocol::task::{GitSha, TaskId, TaskState};
+    use fusor_store::SessionStore;
+
+    let mut rig = Rig::start(120, false, vec![reply("firstReply")]);
+    rig.send("one\r");
+    rig.see("firstReply");
+    rig.see("ready (");
+    let store = SessionStore::open(&rig.home.path().join(".fusor")).unwrap();
+    let id = store.latest_lead().unwrap().unwrap();
+    rig.send("/clear\r");
+    rig.see("starting a new session");
+    rig.see("ready (");
+    // The rig runs without delegation. Give the closed session a recorded park
+    // before reopening it, then switch away from it again.
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    store
+        .journal_append(
+            &lock,
+            &JournalEntry::SessionInit {
+                repo: rig.project.clone(),
+                harness_repo: rig.home.path().join("harness"),
+                integration_ref: format!("refs/fusor/{id}"),
+                base: GitSha::parse(&"a".repeat(40)).unwrap(),
+                branch: BranchState::Branch("main".into()),
+                attended: true,
+                land: LandMode::Attended,
+                approve_exec_config: false,
+                policy_hashes: Default::default(),
+            },
+        )
+        .unwrap();
+    store
+        .journal_append(
+            &lock,
+            &JournalEntry::TaskMoved {
+                task: TaskId(1),
+                from: TaskState::Running,
+                to: TaskState::Parked,
+                event: "user_quit".into(),
+                attempt: 1,
+                elapsed: None,
+            },
+        )
+        .unwrap();
+    drop(lock);
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    rig.send("\r");
+    rig.see("resumed session");
+    rig.see("ready (");
+    rig.output.clear();
+    rig.send("/clear\r");
+    rig.wait_for("a new chat", |r| {
+        r.output.contains("starting a new session")
+    });
+    rig.see(&format!("fusor --resume {id}"));
+    rig.see("ready (");
+    (rig, id)
+}
+
+#[test]
+fn the_exit_code_remembers_parked_work_across_a_relaunch() {
+    let (mut rig, _) = after_clear_with_parked_work();
+    rig.send("\x04");
+    rig.wait_for_exit(7);
+}
+
+#[test]
+fn exit_names_the_session_whose_journal_could_not_be_checked() {
+    let (mut rig, id) = after_clear_with_parked_work();
+    fs::remove_file(
+        rig.home
+            .path()
+            .join(format!(".fusor/sessions/{id}/journal.jsonl")),
+    )
+    .unwrap();
+    rig.output.clear();
+    rig.send("\x04");
+    rig.wait_for_exit(7);
+    assert!(
+        rig.output
+            .contains(&format!("could not check session {id}")),
+        "{}",
+        rig.output
+    );
+}
+
+#[test]
+fn unparsable_input_does_not_freeze_the_picker() {
+    let pair = open(100);
+    let original = pair.master.get_termios().unwrap();
+    let mut rig = Rig::spawn(pair, false, vec![reply("firstReply")], false);
+    rig.send("one\r");
+    rig.see("firstReply");
+    rig.see("ready (");
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    // A paste cannot choose or cancel. Check the picker is still drawing on resize.
+    rig.send("\x1b[200~q\r\x1b[201~");
+    rig.output.clear();
+    rig.resize(80, 24);
+    rig.wait_for("redrawn picker", |r| {
+        r.output.contains("Resume") && r.screen().contains("Resume a session")
+    });
+    // Even if the reader is stuck, the picker can still resize and handle a signal.
+    rig.stall_reader();
+    rig.output.clear();
+    rig.resize(90, 24);
+    rig.wait_for("picker after junk", |r| {
+        r.output.contains("Resume") && r.screen().contains("Resume a session")
+    });
+    rig.terminate();
+    rig.wait_for_exit(130);
+    assert_eq!(rig.master.get_termios().unwrap(), original);
 }
 
 #[test]
@@ -403,7 +613,7 @@ fn fusor() -> &'static Path {
                 "-p",
                 "fusor-code",
                 "--features",
-                "test-rig",
+                "test-rig,fusor-tui/test-rig",
                 "--bin",
                 "fusor",
             ])
@@ -433,19 +643,47 @@ fn fusor() -> &'static Path {
 }
 
 fn open(cols: u16) -> PtyPair {
-    native_pty_system()
-        .openpty(PtySize {
+    open_with(|| {
+        native_pty_system().openpty(PtySize {
             rows: 24,
             cols,
             ..PtySize::default()
         })
-        .unwrap()
+    })
+}
+
+fn open_with<E: std::fmt::Debug>(mut allocate: impl FnMut() -> Result<PtyPair, E>) -> PtyPair {
+    // Parallel openpty calls sometimes fail with -6 on macOS. Other processes
+    // can be allocating too, so give a transient failure a few short retries.
+    static OPEN: Mutex<()> = Mutex::new(());
+    let _guard = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    for ms in [10, 20, 40] {
+        if let Ok(pair) = allocate() {
+            return pair;
+        }
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+    allocate().expect("openpty failed after retries")
+}
+
+#[test]
+fn openpty_retries_transient_failures() {
+    let mut attempts = 0;
+    let _pair = open_with(|| {
+        attempts += 1;
+        if attempts < 3 {
+            return Err(std::io::Error::from_raw_os_error(-6).into());
+        }
+        native_pty_system().openpty(PtySize::default())
+    });
+    assert!(attempts >= 3);
 }
 
 // Ratatui asks for the cursor position when it places an inline viewport. Let vt100
 // handle split escape sequences, and only assert against complete synchronized frames.
 struct Terminal {
     input: Box<dyn Write + Send>,
+    answer_cursor: bool,
     drawing: bool,
 }
 
@@ -459,7 +697,7 @@ impl vt100::Callbacks for Terminal {
         action: char,
     ) {
         match (prefix, params, action) {
-            (None, [[6]], 'n') => {
+            (None, [[6]], 'n') if self.answer_cursor => {
                 let (y, x) = screen.cursor_position();
                 write!(self.input, "\x1b[{};{}R", y + 1, x + 1).unwrap();
             }
@@ -471,14 +709,18 @@ impl vt100::Callbacks for Terminal {
 }
 
 struct Rig {
-    _home: TempDir,
+    process: Process,
+    home: TempDir,
     project: PathBuf,
-    socket: Option<String>,
     master: Box<dyn MasterPty + Send>,
-    child: Box<dyn Child + Send + Sync>,
     parser: vt100::Parser<Terminal>,
     bytes: mpsc::Receiver<Vec<u8>>,
     output: String,
+}
+
+struct Process {
+    socket: Option<String>,
+    child: Box<dyn Child + Send + Sync>,
 }
 
 impl Rig {
@@ -502,10 +744,35 @@ impl Rig {
     }
 
     fn spawn(pair: PtyPair, hold: bool, script: Vec<Value>, tmux: bool) -> Self {
+        Self::launch(pair, hold, script, tmux, None)
+    }
+
+    fn shell(command: &str, script: Vec<Value>) -> Self {
+        Self::launch(open(100), false, script, false, Some(command))
+    }
+
+    fn launch(
+        pair: PtyPair,
+        hold: bool,
+        script: Vec<Value>,
+        tmux: bool,
+        shell: Option<&str>,
+    ) -> Self {
         let bin = fusor();
         let home = tempfile::tempdir().unwrap();
         let project = home.path().join("project");
-        fs::create_dir(&project).unwrap();
+        // Keep --trust scoped below the rig's HOME even when TMPDIR is in a repo.
+        assert!(
+            Command::new("git")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", home.path())
+                .args(["init", "--quiet"])
+                .arg(&project)
+                .status()
+                .unwrap()
+                .success()
+        );
         let path = home.path().join("script.json");
         fs::write(&path, serde_json::to_vec(&(hold, script)).unwrap()).unwrap();
         // Keep the socket in tmux's own short directory, even with a long TMPDIR.
@@ -519,6 +786,11 @@ impl Rig {
             cmd.args(["-u", "-f", "/dev/null", "-L"]);
             cmd.arg(socket);
             cmd.arg("new-session");
+            cmd.arg(bin);
+            cmd
+        } else if let Some(command) = shell {
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.args(["-c", command, "sh"]);
             cmd.arg(bin);
             cmd
         } else {
@@ -541,6 +813,7 @@ impl Rig {
         let size = pair.master.get_size().unwrap();
         let terminal = Terminal {
             input: pair.master.take_writer().unwrap(),
+            answer_cursor: true,
             drawing: false,
         };
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -557,11 +830,10 @@ impl Rig {
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let mut rig = Self {
-            _home: home,
+            home,
             project,
-            socket,
             master: pair.master,
-            child,
+            process: Process { socket, child },
             bytes,
             parser: vt100::Parser::new_with_callbacks(
                 size.rows.try_into().unwrap(),
@@ -636,6 +908,26 @@ impl Rig {
         self.wait_for_exit(0);
     }
 
+    fn terminate(&self) {
+        self.process.signal("-TERM");
+    }
+
+    fn stall_reader(&mut self) {
+        let tty = fs::File::open(self.master.tty_name().unwrap()).unwrap();
+        // Keep the reader from racing the initial readiness check.
+        self.process.signal("-STOP");
+        self.send("\x1b[999z");
+        assert!(fusor_tools::poll_input(&tty, Duration::from_secs(1)).unwrap());
+        self.process.signal("-CONT");
+        // Only the reader can consume the bytes. This sequence produces no
+        // event, so once the tty is empty crossterm is waiting for more.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fusor_tools::poll_input(&tty, Duration::ZERO).unwrap() {
+            assert!(Instant::now() < deadline, "reader has not taken the junk");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn wait_for_exit(&mut self, code: u32) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -646,7 +938,7 @@ impl Rig {
             }
         }
         assert_eq!(
-            self.child.wait().unwrap().exit_code(),
+            self.process.child.wait().unwrap().exit_code(),
             code,
             "{}",
             self.screen()
@@ -654,7 +946,20 @@ impl Rig {
     }
 }
 
-impl Drop for Rig {
+impl Process {
+    fn signal(&self, signal: &str) {
+        let pid = self.child.process_id().unwrap().to_string();
+        assert!(
+            Command::new("kill")
+                .args([signal, &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+impl Drop for Process {
     fn drop(&mut self) {
         if let Some(socket) = &self.socket {
             let _ = Command::new("tmux")

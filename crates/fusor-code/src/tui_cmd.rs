@@ -13,7 +13,8 @@ use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::landing::{LandingInfo, PendingMerge};
 use fusor_supervisor::{RunEnd, RunReport};
-use fusor_tui::{Resumed, TuiLaunch, TuiText};
+use fusor_tui::{Input, PendingWork, Resumed, TuiLaunch, TuiText};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
 use crate::headless::{self, RunArgs};
@@ -71,26 +72,38 @@ pub fn run(args: RunArgs) -> u8 {
     // `/clear` and `/resume` end a session and start the next one here, each with a fresh
     // launch.
     let mut notices = None;
+    let mut input = Input::default();
+    let mut pending = PendingWork::default();
     let code = loop {
-        let resume = match find(target, args.model.as_deref()) {
+        let resume = match rt.block_on(find(target, args.model.as_deref(), &mut input)) {
             Ok(Some(id)) => Some(id),
             Ok(None) if matches!(target, Target::New) => None,
             // The picker was cancelled, or offered nothing.
             Ok(None) => break exit::OK,
             Err(code) => break code,
         };
-        let (code, next) = rt.block_on(chat(&args, resume, &mut notices));
+        let (code, next) = rt.block_on(chat(&args, resume, &mut notices, &mut input, &mut pending));
         match next {
             Some(next) => target = next,
             None => break code,
         }
     };
+    drop(input);
     rt.shutdown_timeout(Duration::from_secs(5));
-    code
+    // Report every unreadable session even when the last chat already exits 7.
+    let needs_you = pending.needs_you();
+    match code {
+        exit::OK | exit::LIMIT | exit::PAUSED | exit::REFUSED if needs_you => exit::NEEDS_YOU,
+        _ => code,
+    }
 }
 
 /// The session `target` names: `None` for a new one, or when the person cancels the picker.
-fn find(target: Target, model_flag: Option<&str>) -> Result<Option<SessionId>, u8> {
+async fn find(
+    target: Target,
+    model_flag: Option<&str>,
+    input: &mut Input,
+) -> Result<Option<SessionId>, u8> {
     let (store, process) = match target {
         Target::New => return Ok(None),
         Target::Id(id) => return Ok(Some(id)),
@@ -130,10 +143,25 @@ fn find(target: Target, model_flag: Option<&str>) -> Result<Option<SessionId>, u
         exit::USAGE
     })?;
     let choices = fusor_tui::resume::choices(&store, root, &scanner, &prices, provider);
-    fusor_tui::resume::pick(choices).map_err(|e| {
-        eprintln!("fusor: cannot show the session picker: {e}");
-        exit::FAILED
-    })
+    // Between chats there is no active session to cancel on a signal.
+    let listen = |kind| {
+        signal(kind).map_err(|e| {
+            eprintln!("fusor: cannot listen for signals: {e}");
+            exit::FAILED
+        })
+    };
+    let mut int = listen(SignalKind::interrupt())?;
+    let mut term = listen(SignalKind::terminate())?;
+    tokio::select! {
+        picked = fusor_tui::resume::pick(choices, input) => return picked.map_err(|e| {
+            eprintln!("fusor: cannot show the session picker: {e}");
+            exit::FAILED
+        }),
+        _ = int.recv() => {}
+        _ = term.recv() => {}
+    }
+    fusor_tui::restore_terminal();
+    Err(exit::INTERRUPTED)
 }
 
 /// Only an explicit --model constrains the picker. Alias overrides can change
@@ -154,6 +182,8 @@ async fn chat(
     args: &RunArgs,
     resume: Option<SessionId>,
     notices: &mut Option<watch::Receiver<Option<String>>>,
+    input: &mut Input,
+    pending: &mut PendingWork,
 ) -> (u8, Option<Target>) {
     let prepared = match resume {
         Some(id) => launch::prepare_resumed(args, id).await,
@@ -200,7 +230,7 @@ async fn chat(
             reconciled: launch.reconciled,
         }),
     };
-    let mut end = fusor_tui::run(tui, updates).await;
+    let mut end = fusor_tui::run(tui, updates, input, pending).await;
     // A restored sidekick can already be running if the terminal or the lead's
     // log could not be opened. The chat never got to its usual end_run in that case.
     if resume.is_some()

@@ -13,14 +13,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_protocol::journal::{LandingId, LandingKind};
+use fusor_protocol::journal::{JournalEntry, LandingId, LandingKind};
 use fusor_store::{SessionId, SessionStore};
-use fusor_supervisor::Supervisor;
 use fusor_supervisor::events::hold_reason;
 use fusor_supervisor::landing::{
     LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver, RevertOutcome,
     journal_landings, reason_lines,
 };
+use fusor_supervisor::{RunReport, Supervisor};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
@@ -281,14 +281,41 @@ impl LandingView {
     }
 }
 
-/// A session's landings from its journal when delegation is off. `None` when it has none.
-fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
-    let entries: Vec<_> = store
+fn entries(store: &SessionStore, id: &SessionId) -> Result<Vec<JournalEntry>, String> {
+    Ok(store
         .read_journal(id)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|r| r.entry)
-        .collect();
+        .collect())
+}
+
+/// Keep the states for the way back: a report groups queued and interrupted
+/// landings with the held ones.
+pub(crate) struct Outstanding {
+    pub report: RunReport,
+    pub landings: Vec<LandingInfo>,
+}
+
+/// A session that never delegated has no journal. A remembered session must have one.
+pub(crate) fn outstanding(
+    store: &SessionStore,
+    id: &SessionId,
+) -> Result<Option<Outstanding>, String> {
+    let entries = entries(store, id)?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let landings = journal_landings(&entries)
+        .map_err(|e| e.to_string())?
+        .landings;
+    let report = RunReport::from_journal(&entries, &landings);
+    Ok(Some(Outstanding { report, landings }))
+}
+
+/// A session's landings from its journal when delegation is off. `None` when it has none.
+fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
+    let entries = entries(store, id)?;
     if entries.is_empty() {
         return Ok(None);
     }
