@@ -263,18 +263,9 @@ impl App {
             KeyCode::Delete => self.editor.delete(),
             KeyCode::Left => self.editor.left(),
             KeyCode::Right => self.editor.right(),
-            KeyCode::Up if self.editor.on_first_line() => {
-                if let Some(t) = self.history.prev(self.editor.text()) {
-                    let t = t.to_owned();
-                    self.editor.set(&t);
-                }
-            }
+            KeyCode::Up if self.editor.on_first_line() => self.history.prev(&mut self.editor),
             KeyCode::Up => self.editor.up(),
-            KeyCode::Down if self.editor.on_last_line() => {
-                if let Some(t) = self.history.next() {
-                    self.editor.set(&t);
-                }
-            }
+            KeyCode::Down if self.editor.on_last_line() => self.history.next(&mut self.editor),
             KeyCode::Down => self.editor.down(),
             KeyCode::Home => self.editor.home(),
             KeyCode::End => self.editor.end(),
@@ -312,8 +303,7 @@ impl App {
         let Some(text) = self.checked() else {
             return;
         };
-        self.editor.take();
-        self.history.push(&text);
+        self.history.push(&text, &mut self.editor);
         self.send_after = Some(text);
         self.interrupt();
     }
@@ -663,13 +653,8 @@ impl App {
                 // (Ruling T7).
                 let back = self.steer.take_back();
                 if !back.is_empty() {
-                    let mut text = back.join("\n");
-                    if !self.editor.is_empty() {
-                        text.push('\n');
-                        text.push_str(self.editor.text());
-                    }
                     self.files.close();
-                    self.editor.set(&text);
+                    self.editor.prepend_messages(&back);
                 }
                 if let Some(text) = self.send_after.take() {
                     self.send(text);
@@ -684,13 +669,8 @@ impl App {
                 reason,
                 waiting,
             } => {
-                let mut text = texts.join("\n");
-                if !self.editor.is_empty() {
-                    text.push('\n');
-                    text.push_str(self.editor.text());
-                }
                 self.files.close();
-                self.editor.set(&text);
+                self.editor.prepend_messages(&texts);
                 self.notice = Some(format!("not sent: {reason}"));
                 if waiting {
                     self.steer.resumed();
@@ -721,8 +701,7 @@ impl App {
         let Some(text) = self.checked() else {
             return;
         };
-        self.editor.take();
-        self.history.push(&text);
+        self.history.push(&text, &mut self.editor);
         if self.busy {
             self.steer.push(text);
             self.panel.prompt_sent();
@@ -742,8 +721,7 @@ impl App {
         if text.starts_with('/') {
             // A command, never a message: it goes into the history, so Up recalls it.
             let text = text.to_owned();
-            self.editor.take();
-            self.history.push(&text);
+            self.history.push(&text, &mut self.editor);
             commands::run(self, &text);
             return None;
         }

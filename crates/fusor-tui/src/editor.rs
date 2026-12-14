@@ -16,7 +16,9 @@ pub struct Editor {
     text: String,
     /// In chars, `0..=text.chars().count()`.
     cursor: usize,
-    /// Pastes in text order: byte range in the full text and number of lines.
+    /// Survives edits that expand a paste and history recall without fold ranges.
+    has_paste: bool,
+    /// Foldable pastes in text order: byte range in the full text and number of lines.
     pastes: Vec<(Range<usize>, usize)>,
 }
 
@@ -27,10 +29,10 @@ impl Editor {
 
     /// Keep trailing whitespace in drafts containing a paste, even a single line.
     pub fn message(&self) -> &str {
-        if self.pastes.is_empty() {
-            self.text.trim_end()
-        } else {
+        if self.has_paste {
             &self.text
+        } else {
+            self.text.trim_end()
         }
     }
 
@@ -57,25 +59,24 @@ impl Editor {
             return;
         }
         let bytes = self.replace(self.cursor..self.cursor, text);
-        self.pastes.push((bytes, text.lines().count()));
-        self.pastes.sort_by_key(|(range, _)| range.start);
+        self.has_paste = true;
+        let lines = text.lines().count();
+        if lines > 10 {
+            self.pastes.push((bytes, lines));
+            self.pastes.sort_by_key(|(range, _)| range.start);
+        }
     }
 
     /// Only the renderer sees the labels. Moving inside a paste reveals it for editing.
     pub fn display(&self) -> Cow<'_, Self> {
-        let mut folded = self
-            .pastes
-            .iter()
-            .filter(|(_, lines)| *lines > 10)
-            .peekable();
-        if folded.peek().is_none() {
+        if self.pastes.is_empty() {
             return Cow::Borrowed(self);
         }
         let at = self.byte(self.cursor);
         let mut cursor = at;
         let mut text = String::new();
         let mut start = 0;
-        for (range, lines) in folded {
+        for (range, lines) in &self.pastes {
             if range.start < at && at < range.end {
                 continue;
             }
@@ -91,6 +92,7 @@ impl Editor {
         Cow::Owned(Self {
             cursor: text[..cursor].chars().count(),
             text,
+            has_paste: self.has_paste,
             pastes: Vec::new(),
         })
     }
@@ -113,6 +115,9 @@ impl Editor {
                 range.end <= start
             }
         });
+        if start == 0 && end == self.text.len() {
+            self.has_paste = false;
+        }
         self.text.replace_range(start..end, text);
         let after = self.cursor.saturating_sub(chars.end);
         self.cursor = chars.start + text.chars().count() + after;
@@ -149,9 +154,22 @@ impl Editor {
 
     /// Replaces the text with `text`, the cursor at its end.
     pub fn set(&mut self, text: &str) {
+        self.has_paste = false;
         self.pastes.clear();
         self.text = text.to_owned();
         self.cursor = self.len();
+    }
+
+    /// Put unsent messages back before the current draft. Typed messages were already
+    /// trimmed on submission, so trailing whitespace here came from a paste.
+    pub fn prepend_messages(&mut self, messages: &[String]) {
+        let mut prefix = messages.join("\n");
+        if !self.is_empty() {
+            prefix.push('\n');
+        }
+        self.replace(0..0, &prefix);
+        self.end();
+        self.has_paste |= messages.iter().any(|m| m.ends_with(char::is_whitespace));
     }
 
     /// Whether the cursor is on the text's first line.
@@ -234,17 +252,20 @@ pub fn history_path(fusor_dir: &Path, project_root: &Path) -> PathBuf {
     fusor_dir.join("history").join(format!("{name}.jsonl"))
 }
 
+/// Sent text and whether it contained a paste. Only the editor needs fold ranges.
+type Entry = (String, bool);
+
 /// The messages the person sent in this repo, oldest first, and where Up and Down are in
-/// them. Saved as one JSON string per line after every message; a file that cannot be read
+/// them. Saved as one JSON value per line after every message; a file that cannot be read
 /// or written leaves the history to this session.
 #[derive(Debug, Default)]
 pub struct History {
-    entries: Vec<String>,
+    entries: Vec<Entry>,
     path: Option<PathBuf>,
     /// The entry shown, while the person walks the history.
     at: Option<usize>,
     /// What the editor held before the walk began.
-    draft: String,
+    draft: Editor,
 }
 
 impl History {
@@ -256,55 +277,70 @@ impl History {
         }
     }
 
-    /// A message just sent. The walk ends; a repeat of the last entry is not kept twice.
+    /// Keep the submitted text and clear the editor. The walk ends and a repeat of the
+    /// last entry is not kept twice.
     /// Saved on top of what other chats in the repo have saved since, which this chat then
     /// sees too.
-    pub fn push(&mut self, text: &str) {
+    pub fn push(&mut self, text: &str, editor: &mut Editor) {
+        let has_paste = editor.has_paste;
+        editor.take();
         self.at = None;
+        self.draft = Editor::default();
         if let Some(path) = &self.path
-            && let Ok(entries) = save(path, text)
+            && let Ok(entries) = save(path, text, has_paste)
         {
             self.entries = entries;
             return;
         }
         // History is a convenience: a failed save leaves it to this session.
-        add(&mut self.entries, text);
+        add(&mut self.entries, text, has_paste);
     }
 
-    /// The entry before the one shown, the draft `current` kept when the walk begins.
-    /// `None` with nothing older.
-    pub fn prev(&mut self, current: &str) -> Option<&str> {
-        let i = match self.at {
-            None => {
-                self.draft = current.to_owned();
-                self.entries.len().checked_sub(1)?
-            }
-            Some(i) => i.checked_sub(1)?,
+    /// Show the previous entry, keeping the draft when the walk begins.
+    pub fn prev(&mut self, editor: &mut Editor) {
+        let Some(i) = self.at.unwrap_or(self.entries.len()).checked_sub(1) else {
+            return;
         };
-        self.at = Some(i);
-        Some(&self.entries[i])
+        if self.at.is_none() {
+            self.draft = std::mem::take(editor);
+        }
+        self.recall(i, editor);
     }
 
-    /// The entry after the one shown, or past the newest the draft again. `None` when no
-    /// walk is under way.
-    pub fn next(&mut self) -> Option<String> {
-        let i = self.at? + 1;
-        if i < self.entries.len() {
-            self.at = Some(i);
-            Some(self.entries[i].clone())
+    /// Show the next entry, or past the newest the draft again.
+    pub fn next(&mut self, editor: &mut Editor) {
+        let Some(i) = self.at else { return };
+        if i + 1 < self.entries.len() {
+            self.recall(i + 1, editor);
         } else {
             self.at = None;
-            Some(std::mem::take(&mut self.draft))
+            *editor = std::mem::take(&mut self.draft);
+            editor.end();
         }
+    }
+
+    fn recall(&mut self, i: usize, editor: &mut Editor) {
+        self.at = Some(i);
+        let (text, has_paste) = &self.entries[i];
+        editor.set(text);
+        editor.has_paste = *has_paste;
     }
 }
 
 /// The entries saved at `path`, oldest first, the last [`HISTORY_KEEP`].
-fn read(path: &Path) -> Vec<String> {
-    let mut entries: Vec<String> = fs::read_to_string(path)
+fn read(path: &Path) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = fs::read_to_string(path)
         .map(|s| {
             s.lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
+                .filter_map(|line| {
+                    // Older histories stored only strings. Only pastes could end in whitespace.
+                    if let Ok(text) = serde_json::from_str::<String>(line) {
+                        let has_paste = text.ends_with(char::is_whitespace);
+                        Some((text, has_paste))
+                    } else {
+                        serde_json::from_str(line).ok()
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -314,11 +350,14 @@ fn read(path: &Path) -> Vec<String> {
 }
 
 /// Adds `text` unless it repeats the last entry, keeping the last [`HISTORY_KEEP`].
-fn add(entries: &mut Vec<String>, text: &str) {
-    if entries.last().map(String::as_str) == Some(text) {
+fn add(entries: &mut Vec<Entry>, text: &str, has_paste: bool) {
+    if let Some((last, pasted)) = entries.last_mut()
+        && last == text
+    {
+        *pasted = has_paste;
         return;
     }
-    entries.push(text.to_owned());
+    entries.push((text.to_owned(), has_paste));
     let extra = entries.len().saturating_sub(HISTORY_KEEP);
     entries.drain(..extra);
 }
@@ -326,7 +365,7 @@ fn add(entries: &mut Vec<String>, text: &str) {
 /// Adds `text` to the history at `path` and returns the history saved. Under a lock on a file
 /// beside it, so chats in the same repo add to it in turn; written through a mode 0600
 /// temporary file and a rename, so a reader sees the old file or the whole new one.
-fn save(path: &Path, text: &str) -> std::io::Result<Vec<String>> {
+fn save(path: &Path, text: &str, has_paste: bool) -> std::io::Result<Vec<Entry>> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut lock_name = path.as_os_str().to_owned();
@@ -339,10 +378,16 @@ fn save(path: &Path, text: &str) -> std::io::Result<Vec<String>> {
         .open(PathBuf::from(lock_name))?;
     lock.lock()?;
     let mut entries = read(path);
-    add(&mut entries, text);
+    add(&mut entries, text, has_paste);
     let mut body = String::new();
-    for e in &entries {
-        if let Ok(line) = serde_json::to_string(e) {
+    for (text, pasted) in &entries {
+        // Keep the old string format whenever the text alone tells us how to trim it.
+        let line = if *pasted && !text.ends_with(char::is_whitespace) {
+            serde_json::to_string(&(text, pasted))
+        } else {
+            serde_json::to_string(text)
+        };
+        if let Ok(line) = line {
             body.push_str(&line);
             body.push('\n');
         }
@@ -444,14 +489,15 @@ mod tests {
         let path = tmp.path().join("history").join("repo.jsonl");
         let mut a = History::load(Some(path.clone()));
         let mut b = History::load(Some(path.clone()));
-        a.push("from a");
-        b.push("from b");
-        a.push("again a");
+        let mut editor = Editor::default();
+        a.push("from a", &mut editor);
+        b.push("from b", &mut editor);
+        a.push("again a", &mut editor);
         let mut c = History::load(Some(path.clone()));
-        assert_eq!(c.prev(""), Some("again a"));
-        assert_eq!(c.prev(""), Some("from b"));
-        assert_eq!(c.prev(""), Some("from a"));
-        assert_eq!(c.prev(""), None);
+        for expected in ["again a", "from b", "from a", "from a"] {
+            c.prev(&mut editor);
+            assert_eq!(editor.text(), expected);
+        }
         use std::os::unix::fs::PermissionsExt;
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

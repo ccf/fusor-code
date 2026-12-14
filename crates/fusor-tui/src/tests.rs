@@ -869,6 +869,100 @@ fn a_typed_message_is_trimmed_and_a_paste_is_not() {
     assert_eq!(a.queued(), ["  pasted  \n", "next"]);
 }
 
+#[test]
+fn a_recalled_paste_keeps_its_trailing_whitespace() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    type_into(&mut a, "first");
+    press(&mut a, key(KeyCode::Enter));
+    let paste = "pasted  \n";
+    a.on_paste(paste);
+    press(&mut a, key(KeyCode::Enter));
+    press(&mut a, key(KeyCode::Up));
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(a.queued(), [paste, paste]);
+
+    // Walk back to the same paste with Down in a new session.
+    let (mut b, mut rx) = app(&e);
+    press(&mut b, key(KeyCode::Up));
+    press(&mut b, key(KeyCode::Home));
+    press(&mut b, key(KeyCode::Up));
+    press(&mut b, key(KeyCode::Down));
+    press(&mut b, key(KeyCode::Enter));
+    assert_eq!(rx.try_recv().unwrap(), UserInput::Message(paste.into()));
+}
+
+#[test]
+fn editing_inside_a_paste_keeps_its_trailing_whitespace() {
+    let e = env();
+    let (mut a, mut rx) = app(&e);
+    a.on_paste("pste  \n");
+    press(&mut a, key(KeyCode::Home));
+    press(&mut a, key(KeyCode::Right));
+    type_into(&mut a, "a");
+    press(&mut a, key(KeyCode::Enter));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UserInput::Message("paste  \n".into())
+    );
+}
+
+#[test]
+fn history_remembers_a_paste_even_before_trailing_spaces_are_added() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    a.on_paste("pasted");
+    press(&mut a, key(KeyCode::Enter));
+    let (mut b, mut rx) = app(&e);
+    press(&mut b, key(KeyCode::Up));
+    type_into(&mut b, "  ");
+    press(&mut b, key(KeyCode::Enter));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UserInput::Message("pasted  ".into())
+    );
+}
+
+#[test]
+fn walking_history_keeps_the_drafts_trimming_behavior() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    type_into(&mut a, "sent");
+    press(&mut a, key(KeyCode::Enter));
+    a.on_paste("draft  ");
+    press(&mut a, key(KeyCode::Up));
+    type_into(&mut a, "  ");
+    assert_eq!(a.editor.message(), "sent");
+    press(&mut a, key(KeyCode::Down));
+    assert_eq!(a.editor.message(), "draft  ");
+
+    press(&mut a, ctrl('u'));
+    type_into(&mut a, "typed  ");
+    press(&mut a, key(KeyCode::Up));
+    press(&mut a, key(KeyCode::Down));
+    assert_eq!(a.editor.message(), "typed");
+}
+
+#[test]
+fn returning_messages_to_the_editor_keeps_pasted_whitespace() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    a.busy = true;
+    a.on_paste("queued  \n");
+    press(&mut a, key(KeyCode::Enter));
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::Interrupted));
+    assert_eq!(a.editor.message(), "queued  \n");
+
+    press(&mut a, ctrl('u'));
+    a.on_paste("draft  ");
+    a.on_live(LiveEvent::Refused {
+        texts: vec!["refused".into()],
+        reason: "busy".into(),
+        waiting: false,
+    });
+    assert_eq!(a.editor.message(), "refused\ndraft  ");
+}
+
 #[tokio::test]
 async fn long_paste_is_sent_in_full() {
     let e = env();
