@@ -7,6 +7,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::sup::*;
@@ -375,6 +376,72 @@ async fn takeover_budget_in_wall_seconds_abandons_the_step() {
     assert!(h.overlay.write_roots().is_empty());
     let ev = h.next_events().await.unwrap();
     assert!(budget_event(&ev, "t1").contains("600 s"), "{ev:?}");
+}
+
+/// A lead ask through the supervisor's lead approver, held unanswered at the user until the
+/// returned notify fires; returns once the user has it, with the ask's handle.
+async fn held_lead_ask(
+    h: &H,
+) -> (
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<fusor_agent::Answered>,
+) {
+    let hold = Arc::new(tokio::sync::Notify::new());
+    *h.approver.hold_next.lock().unwrap() = Some(hold.clone());
+    let approver = h.sup.lead_approver(h.approver.clone());
+    let asked = h.approver.asked().len();
+    let ask = tokio::spawn(async move {
+        approver
+            .ask(fusor_agent::ApprovalRequest {
+                tool: "Bash".into(),
+                input: json!({"command": "cargo test"}),
+                cwd: PathBuf::from("/"),
+                reason: "asks".into(),
+                asker: fusor_agent::Asker::Lead,
+                class: fusor_protocol::AskClass::Person,
+            })
+            .await
+    });
+    while h.approver.asked().len() == asked {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (hold, ask)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_lead_answer_stops_the_takeover_clock() {
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    let (hold, ask) = held_lead_ask(&h).await;
+    use fusor_provider::retry::Clock;
+    // The person takes ten minutes to answer; the step's takeover wall clock is 600 s.
+    futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(600))).unwrap();
+    hold.notify_one();
+    assert_eq!(ask.await.unwrap().answer, fusor_agent::Answer::Yes);
+    assert!(lead_spends(&h, "0").await.is_empty());
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_clock_runs_again_after_the_answer() {
+    let h = H::new(Opts::default()).await;
+    blocked_task(&h, "t1").await;
+    take_over(&h, "t1").await;
+    use fusor_provider::retry::Clock;
+    futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(300))).unwrap();
+    let (hold, ask) = held_lead_ask(&h).await;
+    futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(1000))).unwrap();
+    hold.notify_one();
+    ask.await.unwrap();
+    // 300 s before the ask and none during it: 299 s more leaves the takeover in place.
+    futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(299))).unwrap();
+    assert!(lead_spends(&h, "0").await.is_empty());
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Takeover));
+    futures::FutureExt::now_or_never(h.clock.sleep(Duration::from_secs(1))).unwrap();
+    let ev = lead_spends(&h, "0").await;
+    assert!(budget_event(&ev, "t1").contains("600 s of 600 s"), "{ev:?}");
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Abandoned));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -9,7 +9,8 @@
 //! runs Takeover gates under the gate slot; a pass enters the merge queue flagged
 //! `SelfReviewed`, and a failure goes back to Takeover, using a cycle, until the cycle cap
 //! abandons the task. The lead works in Takeover, so no sidekick slot is held and the step
-//! clock does not run (Ruling 44).
+//! clock does not run (Ruling 44); the takeover's own clock stops while a lead ask waits at
+//! the approver, so a slow answer spends none of the takeover budget.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,9 +85,11 @@ impl Supervisor {
     }
 
     /// After a move on `step`: makes its takeover meter on the first entry to Takeover, and
-    /// runs its clock while the step is in Takeover or Takeover gates.
+    /// runs its clock while the step is in Takeover or Takeover gates and no lead ask is
+    /// pending at the approver (Ruling 44, as the step clock stops for a sidekick's ask).
     pub(crate) fn sync_takeover(&self, st: &mut State, step: StepId) {
         let live = in_takeover(st, step);
+        let asking = st.lead_asks > 0;
         let now = self.lead_spent(st);
         let Some(s) = st.steps.get_mut(&step) else {
             return;
@@ -104,11 +107,19 @@ impl Supervisor {
             });
         }
         if let Some(m) = &s.takeover {
-            if live {
+            if live && !asking {
                 m.clock.start();
             } else {
                 m.clock.stop();
             }
+        }
+    }
+
+    /// Runs or stops every step's takeover clock, after a lead ask begins or ends.
+    pub(crate) fn sync_takeover_clocks(&self, st: &mut State) {
+        let steps: Vec<StepId> = st.steps.keys().copied().collect();
+        for step in steps {
+            self.sync_takeover(st, step);
         }
     }
 

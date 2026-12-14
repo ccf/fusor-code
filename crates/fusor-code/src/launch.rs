@@ -480,10 +480,12 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         project_root: root.clone(),
         session: Some(lead_session),
         // Unattended: the policy turns every Ask into a Deny, except a reviewable ask in
-        // `auto`, which reaches this and is refused. Attended: the person answers.
-        approver: match kind {
-            LaunchMode::Print => Arc::new(DenyAll),
-            LaunchMode::Interactive => approver,
+        // `auto`, which reaches this and is refused. Attended: the person answers, through
+        // the supervisor when the run delegates, so a takeover's clock stops meanwhile.
+        approver: match (kind, &delegation.on) {
+            (LaunchMode::Print, _) => Arc::new(DenyAll),
+            (LaunchMode::Interactive, Some(on)) => on.sup.lead_approver(approver),
+            (LaunchMode::Interactive, None) => approver,
         },
         overlay,
         inbox: None,
@@ -505,7 +507,6 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
     };
     let sup = match delegation.on {
         Some(on) => {
-            deps.approver = on.approver;
             deps.inbox = Some(on.inbox);
             deps.stored = Some(on.stored);
             deps.nonces = Some(on.nonces);
@@ -696,6 +697,43 @@ mod tests {
             })
             .unwrap();
         assert_eq!(init, (true, LandMode::Attended));
+    }
+
+    /// An attended delegated launch's lead asks through the supervisor's lead approver, so
+    /// an ask awaiting the person counts as pending and stops every takeover clock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attended_delegated_lead_asks_through_the_lead_approver() {
+        let f = Fixture::new();
+        let Ok(mut launch) =
+            prepare_in(f.process(), &args(&["--trust"]), LaunchMode::Interactive).await
+        else {
+            panic!("the interactive launch failed");
+        };
+        let sup = launch.sup.clone().expect("the run delegates");
+        let approver = launch.deps.approver.clone();
+        let ask = tokio::spawn(async move {
+            approver
+                .ask(ApprovalRequest {
+                    tool: "Bash".into(),
+                    input: serde_json::json!({"command": "cargo test"}),
+                    cwd: std::path::PathBuf::from("/"),
+                    reason: "asks".into(),
+                    asker: fusor_agent::Asker::Lead,
+                    class: fusor_protocol::AskClass::Person,
+                })
+                .await
+        });
+        let requests = launch.requests.as_mut().unwrap();
+        let (_, answer) = requests.recv().await.expect("the person gets the ask");
+        assert_eq!(sup.lead_asks_for_tests(), 1, "the ask is pending");
+        answer
+            .send(Answered {
+                answer: fusor_agent::Answer::Yes,
+                source: fusor_protocol::journal::AnswerSource::User,
+            })
+            .unwrap();
+        assert_eq!(ask.await.unwrap().answer, fusor_agent::Answer::Yes);
+        assert_eq!(sup.lead_asks_for_tests(), 0, "the answer ends it");
     }
 
     #[tokio::test(flavor = "multi_thread")]

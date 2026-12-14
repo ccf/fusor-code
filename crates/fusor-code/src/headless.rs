@@ -573,7 +573,6 @@ pub(crate) struct DelegationIn {
 pub(crate) struct On {
     pub(crate) sup: Arc<Supervisor>,
     pub(crate) inbox: Arc<dyn Inbox>,
-    pub(crate) approver: Arc<dyn Approver>,
     pub(crate) nonces: Arc<Nonces>,
     pub(crate) stored: Arc<StoredBlobs>,
 }
@@ -722,7 +721,6 @@ pub(crate) async fn start_delegation(
             on: Some(On {
                 sup,
                 inbox,
-                approver,
                 nonces,
                 stored,
             }),

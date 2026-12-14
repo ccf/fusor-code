@@ -181,6 +181,8 @@ impl Supervisor {
                      run; an allow rule for it admits it"
                 )));
             }
+            // The lead waits on this answer, so its takeover clocks stop meanwhile.
+            let pending = self.lead_ask_pending();
             let answered = self
                 .approver
                 .ask(ApprovalRequest {
@@ -192,6 +194,7 @@ impl Supervisor {
                     class,
                 })
                 .await;
+            drop(pending);
             let _ = self.journal_approval(c, &answered);
             match answered.answer {
                 Answer::Yes | Answer::YesRule { .. } => asked.push(c),

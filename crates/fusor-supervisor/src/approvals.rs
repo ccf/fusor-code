@@ -1,6 +1,8 @@
 //! Approvals and policy changes (Task 16).
 //!
-//! **Approver wrapping.** Each sidekick session asks through a [`SidekickApprover`], which
+//! **Approver wrapping.** The lead's session asks through [`Supervisor::lead_approver`],
+//! which counts the ask as pending while the person answers, so every takeover clock stops
+//! (Ruling 44). Each sidekick session asks through a [`SidekickApprover`], which
 //! counts the ask as pending on its task while it waits, so the step clock stops (Ruling
 //! 44), and sends it to the stub reviewer in front of the session approver when there is
 //! one (Ruling 12). A `No` from [`AnswerSource::Reviewer`] counts toward the task's denial
@@ -62,6 +64,39 @@ impl Approver for SidekickApprover {
     }
 }
 
+/// The approver the lead's session asks through: it counts each ask as pending while the
+/// person answers, so every takeover clock stops (Ruling 44, as the step clock stops for a
+/// sidekick's ask), and passes it to the session approver.
+struct LeadApprover {
+    sup: Weak<Supervisor>,
+    inner: Arc<dyn Approver>,
+}
+
+#[async_trait]
+impl Approver for LeadApprover {
+    async fn ask(&self, req: ApprovalRequest) -> Answered {
+        let Some(sup) = self.sup.upgrade() else {
+            return self.inner.ask(req).await;
+        };
+        let _pending = sup.lead_ask_pending();
+        self.inner.ask(req).await
+    }
+}
+
+/// A lead ask pending at the approver: every takeover clock stays stopped until it is
+/// dropped, which happens also when the session drops the ask on a cancel.
+pub(crate) struct LeadPending<'a> {
+    sup: &'a Supervisor,
+}
+
+impl Drop for LeadPending<'_> {
+    fn drop(&mut self) {
+        let mut st = lock(&self.sup.state);
+        st.lead_asks = st.lead_asks.saturating_sub(1);
+        self.sup.sync_takeover_clocks(&mut st);
+    }
+}
+
 /// An ask pending on a task: the step clock stays stopped until it is dropped, which
 /// happens also when the session drops the ask on a cancel.
 struct Pending<'a> {
@@ -81,6 +116,24 @@ impl Drop for Pending<'_> {
 }
 
 impl Supervisor {
+    /// `inner`, the session approver, as the lead's session asks through it: while a lead
+    /// ask waits for its answer every takeover clock is stopped, so a slow answer spends none
+    /// of a takeover's wall-clock budget.
+    pub fn lead_approver(self: &Arc<Self>, inner: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        Arc::new(LeadApprover {
+            sup: Arc::downgrade(self),
+            inner,
+        })
+    }
+
+    /// Counts a lead ask as pending until the guard drops, stopping every takeover clock.
+    pub(crate) fn lead_ask_pending(&self) -> LeadPending<'_> {
+        let mut st = lock(&self.state);
+        st.lead_asks += 1;
+        self.sync_takeover_clocks(&mut st);
+        LeadPending { sup: self }
+    }
+
     /// One ask of task `id`'s sidekick: pending (the step clock stops) until answered, by
     /// the reviewer unless the task's asks have gone to the user, and counted.
     pub(crate) async fn sidekick_ask(&self, id: TaskId, req: ApprovalRequest) -> Answered {
