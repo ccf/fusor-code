@@ -306,12 +306,18 @@ pub(crate) fn stored_keys(fusor_dir: &Path) -> Keys {
     })
 }
 
-/// The cache tier `model` asks for: `providers.<id>.cacheTtl` when pinned, else its
-/// provider's default (plan 3, Ruling P4). The lead and the sidekick each get their own.
-pub(crate) fn cache_tier(settings: &MergedSettings, model: &ModelRef) -> CacheTtl {
-    settings
-        .cache_ttl(model.provider.as_str())
-        .unwrap_or_else(|| fusor_provider::cache::default_tier(model))
+/// A solo `-p` lead waits only on tools, so it defaults to the short tier. Chat and
+/// delegating runs use each model's own default. A provider pin wins in either case.
+pub(crate) fn cache_tier(
+    settings: &MergedSettings,
+    model: &ModelRef,
+    solo_print: bool,
+) -> CacheTtl {
+    match settings.cache_ttl(model.provider.as_str()) {
+        Some(tier) => tier,
+        None if solo_print => CacheTtl::FiveMinutes,
+        None => fusor_provider::cache::default_tier(model),
+    }
 }
 
 /// Where the run sends code, one provider each: `anthropic (lead claude-opus-5-5), openai

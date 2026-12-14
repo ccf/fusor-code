@@ -536,6 +536,7 @@ fn p_in_non_git_dir_runs_without_delegation() {
     let out = run(&env, "in-place", &[]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     let reqs = env.requests_for(LEAD);
+    assert_eq!(reqs[0]["cache_control"]["ttl"], "5m");
     assert_eq!(tool_names(&reqs[0]), m0_tool_names());
     assert_eq!(system_texts(&reqs[0]), m0_system());
     let e = stderr(&out);
@@ -1257,20 +1258,64 @@ fn pinned_ttl_setting_wins() {
     );
 }
 
+fn check_lead_tier(env: &Env, flags: &[&str], ttl: &str) -> Output {
+    env.script(vec![(LEAD, vec![end("done")])]);
+    let out = run(env, "in-place", flags);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(env, &out));
+    let reqs = env.requests_for(LEAD);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": ttl})
+    );
+    let log = read_log(&env.lead_dir());
+    assert_eq!(events(&log, "session_started")[0]["meta"]["cache_ttl"], ttl);
+    assert_eq!(env.metas()[0].1["cache_ttl"], ttl);
+    out
+}
+
+#[test]
+fn a_headless_run_without_delegation_uses_the_short_tier() {
+    check_lead_tier(&fix_repo(), &["--no-delegate"], "5m");
+
+    // The repo supports delegation, but the harness copy cannot be made.
+    let env = fix_repo();
+    fs::write(env.fusor_dir().join("repos"), "blocked").unwrap();
+    check_lead_tier(&env, &[], "5m");
+}
+
+#[test]
+fn the_recorded_cache_tier_matches_the_requests_after_a_delegation_fallback() {
+    let env = fix_repo();
+    // A root attributes file over the 1 MiB cap fails the first snapshot after
+    // the harness copy and lead session have been created.
+    fs::File::create(env.repo_path().join(".gitattributes"))
+        .unwrap()
+        .set_len((1 << 20) + 1)
+        .unwrap();
+    let err = stderr(&check_lead_tier(&env, &[], "5m"));
+    assert!(err.contains("the first snapshot failed"), "{err}");
+}
+
+#[test]
+fn a_headless_run_with_delegation_keeps_the_long_tier() {
+    check_lead_tier(&fix_repo(), &[], "1h");
+}
+
+#[test]
+fn an_explicit_cache_setting_wins() {
+    let env = fix_repo();
+    env.write_fusor_settings(json!({"providers": {
+        "anthropic": {"baseUrl": env.mock.uri(), "cacheTtl": "long"}
+    }}));
+    check_lead_tier(&env, &["--no-delegate"], "1h");
+}
+
 #[test]
 fn a_cache_ttl_in_claude_settings_is_not_fusors() {
     let env = fix_repo();
-    env.write_claude_settings(json!({"providers": {"anthropic": {"cacheTtl": "short"}}}));
-    env.script(vec![(LEAD, vec![end("done")])]);
-    let out = run(&env, "in-place", &["--no-delegate"]);
-    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
-    for b in env.requests().iter().map(body) {
-        assert_eq!(
-            b["cache_control"],
-            json!({"type": "ephemeral", "ttl": "1h"}),
-            "{b:#}"
-        );
-    }
+    env.write_claude_settings(json!({"providers": {"anthropic": {"cacheTtl": "long"}}}));
+    check_lead_tier(&env, &["--no-delegate"], "5m");
 }
 
 #[test]

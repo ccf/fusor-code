@@ -3567,8 +3567,7 @@ async fn sidekick_rate_limit_waits_and_resumes() {
     let ev = run_one(&h, &done_brief()).await;
     assert!(header(&ev).contains("state=\"review\""), "{ev}");
     assert!(ev.contains("after the wait"));
-    // The session returned the limit at once; the supervisor waited 60 s, the first wait
-    // with no reset time.
+    // The supervisor waited 60 s, the first wait with no reset time.
     assert_eq!(h.clock.sleeps(), vec![Duration::from_secs(60)]);
     let m = moves(&h.journal());
     let i = m
@@ -3577,10 +3576,49 @@ async fn sidekick_rate_limit_waits_and_resumes() {
         .unwrap_or_else(|| panic!("{m:?}"));
     assert_eq!(m[i + 1].3, "LimitLifted", "{m:?}");
     assert_eq!(m[i + 1].2, TaskState::Running, "{m:?}");
-    // The second session is told why it starts again.
     let reqs = h.router.sidekick_requests("t1");
-    let last = serde_json::to_string(&reqs.last().unwrap().messages[0]).unwrap();
-    assert!(last.contains("limit has lifted"), "{last}");
+    assert_eq!(reqs[0], reqs[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidekick_continues_its_conversation_after_a_rate_limit_wait() {
+    use fusor_provider::prefix::prefix_bytes;
+
+    let h = H::new(Opts::default()).await;
+    let mut script = writes_done("after the wait");
+    // The Write has already succeeded when the request carrying its result hits the limit.
+    script.insert(1, limited(Some(Duration::from_secs(30))));
+    h.router.sidekick("t1", script);
+    let ev = run_one(&h, &done_brief()).await;
+    assert!(header(&ev).contains("state=\"review\""), "{ev}");
+    assert_eq!(h.clock.sleeps(), [Duration::from_secs(30)]);
+    let reqs = h.router.sidekick_requests("t1");
+    assert_eq!(reqs.len(), 3);
+    let (before, after) = (&reqs[1], &reqs[2]);
+    assert_eq!(after.messages, before.messages);
+    assert_eq!(after.messages.len(), 3);
+    assert_eq!(after.messages[..1], reqs[0].messages);
+    assert!(matches!(
+        &after.messages[1].content[..],
+        [ContentBlock::ToolUse { id, name, .. }] if name == "Write" && id == "w1"
+    ));
+    assert!(matches!(
+        &after.messages[2].content[..],
+        [ContentBlock::ToolResult { tool_use_id, is_error: false, .. }] if tool_use_id == "w1"
+    ));
+    assert_eq!(prefix_bytes(after), prefix_bytes(before));
+
+    let children = h.repo.store.children(h.lead.id()).unwrap();
+    assert_eq!(children.ids.len(), 1);
+    let key = children.ids[0].to_string();
+    assert!(reqs.iter().all(|r| r.session_key.as_ref() == Some(&key)));
+    let log = h.repo.store.read_log(&children.ids[0]).unwrap();
+    assert_eq!(
+        log.iter()
+            .filter(|r| matches!(r.event, LogEvent::SessionStarted { .. }))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3663,8 +3701,52 @@ async fn ending_the_run_cancels_waits() {
     assert_eq!(h.router.sidekick_requests("t1").len(), 1);
 }
 
-/// A rate-limit wait's timer fires just before the run ends: the driver, leaving the wait
-/// after the end, keeps the task Waiting and starts no sidekick after the final report.
+// On a single thread the driver cannot unwind between end_run returning and the log reads.
+#[tokio::test]
+async fn a_task_waiting_on_a_rate_limit_is_closed_cleanly_when_the_run_ends() {
+    use fusor_supervisor::RunEnd;
+
+    for why in [RunEnd::Limit, RunEnd::Quit, RunEnd::Done] {
+        let h = H::new(Opts {
+            attended: why == RunEnd::Quit,
+            ..Opts::default()
+        })
+        .await;
+        h.sup
+            .set_limit_wait_for_tests(Some(Box::new(|_| Box::pin(std::future::pending()))));
+        let mut script = writes_done("never reached");
+        script.insert(1, limited(None));
+        h.router.sidekick("t1", script);
+        let s = h.add_step("the step").await;
+        assert!(!h.start(&s, &done_brief()).await.is_error);
+        until_state(&h, 1, TaskState::Waiting).await;
+        // The checkpoint on entering Waiting must not stand in for the final spend.
+        let checkpoint = h.journal().len();
+        let spent = h.meter.spent();
+        assert!(spent > rust_decimal::Decimal::ZERO);
+
+        h.sup.end_run(why).await;
+        let children = h.repo.store.children(h.lead.id()).unwrap();
+        let log = h.repo.store.read_log(&children.ids[0]).unwrap();
+        assert!(
+            matches!(
+                log.last().map(|r| &r.event),
+                Some(LogEvent::SessionEnded { .. })
+            ),
+            "{why:?} returned before the child logged its end"
+        );
+        assert!(
+            h.journal()[checkpoint..].iter().any(|e|
+                matches!(e, JournalEntry::StepSpend { step, usd } if step.to_string() == s && *usd == spent)
+            ),
+            "{why:?} returned before the final step spend"
+        );
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Waiting));
+    }
+}
+
+/// A rate-limit wait's timer fires just before the run ends. The driver leaves the task
+/// Waiting and starts no sidekick while the run is ending.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wait_that_ends_as_the_run_ends_starts_no_sidekick() {
     let h = H::new(Opts::default()).await;
@@ -3694,13 +3776,14 @@ async fn a_wait_that_ends_as_the_run_ends_starts_no_sidekick() {
         .await
         .unwrap();
     assert_eq!(fired, Ok(TaskId(1)));
-    let r = tokio::time::timeout(
-        Duration::from_secs(60),
-        h.sup.end_run(fusor_supervisor::RunEnd::Limit),
-    )
-    .await
-    .expect("end_run finished");
+    // Start shutdown before releasing the driver, which end_run now waits for.
+    let ending = h.sup.end_run(fusor_supervisor::RunEnd::Limit);
+    tokio::pin!(ending);
+    assert!(futures::FutureExt::now_or_never(ending.as_mut()).is_none());
     go.notify_one();
+    let r = tokio::time::timeout(Duration::from_secs(60), ending)
+        .await
+        .expect("end_run finished");
     let idle = tokio::task::spawn_blocking(move || idle_rx.recv_timeout(Duration::from_secs(60)))
         .await
         .unwrap();
@@ -3858,12 +3941,9 @@ async fn gpt_sidekick_resumed_after_a_rate_limit_still_gets_apply_patch() {
     let ev = run_one(&h, &done_brief()).await;
     assert!(header(&ev).contains("state=\"review\""), "{ev}");
     assert_eq!(h.clock.sleeps(), vec![Duration::from_secs(60)]);
-    // The session after the wait is a new one, and it is offered apply_patch, not Edit or
-    // Write.
     let sent = luna.requests();
-    let after = sent.last().unwrap();
-    let first = serde_json::to_string(&after.messages[0]).unwrap();
-    assert!(first.contains("limit has lifted"), "{first}");
+    let after = &sent[1];
+    assert_eq!(after, &sent[0]);
     let names: Vec<String> = after.tools.iter().map(|t| t.name.clone()).collect();
     assert!(names.contains(&"apply_patch".into()), "{names:?}");
     assert!(

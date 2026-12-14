@@ -89,8 +89,10 @@ jobs:
           FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-supervisor --test reconcile \
             -- --exact reconcile_kills_a_journalled_cgroups_members 2>&1 | tee "$RUNNER_TEMP/reconcile.log"
           grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/reconcile.log"
-      - name: Licenses
-        run: cargo deny check licenses
+      - name: Dependency checks
+        # As intended, a newly published advisory fails every open pull request
+        # until it is fixed or ignored in deny.toml with a reason.
+        run: cargo deny check
       - name: Disk left
         if: always()
         run: df -h / || true

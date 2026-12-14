@@ -2,6 +2,7 @@
 //! waits on when it would otherwise stop.
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -44,6 +45,8 @@ pub enum Pause {
     BudgetReached,
     /// A safe point reported the step's deadline.
     Deadline,
+    /// The supervisor can wait out a sidekick's rate limit and retry the same request.
+    RateLimited { retry_after: Option<Duration> },
     /// The person interrupted the turn (Ruling T6). Calls left unanswered have an
     /// "interrupted by the user" result; the session goes on if the wait returns events.
     Interrupted,

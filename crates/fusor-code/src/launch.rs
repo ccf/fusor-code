@@ -447,7 +447,7 @@ async fn prepare_resuming(
         settings.auto_compact_window(),
     );
     let mut cfg = LeadConfig {
-        cache_ttl: cache_tier(&settings, &model),
+        cache_ttl: cache_tier(&settings, &model, print && !may_delegate),
         model,
         effort,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
@@ -508,7 +508,7 @@ async fn prepare_resuming(
                 overlay: overlay.clone(),
                 meta: meta.clone(),
                 sidekick: SidekickConfig {
-                    cache_ttl: cache_tier(&settings, &sidekick),
+                    cache_ttl: cache_tier(&settings, &sidekick, false),
                     model: sidekick,
                     effort: level.sidekick_effort,
                     keep_remote: settings.keep_remote_credentials(),
@@ -529,6 +529,11 @@ async fn prepare_resuming(
                 start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?;
             if d.on.is_none() {
                 eprintln!("fusor: delegation {}", d.status);
+                // Delegation can still fall back after discovering a usable repo.
+                if print {
+                    cfg.cache_ttl = cache_tier(&settings, &cfg.model, true);
+                    meta.cache_ttl = cfg.cache_ttl;
+                }
             }
             d
         }
@@ -670,7 +675,7 @@ async fn prepare_resuming(
         sidekick: sidekick_model,
         cache_tier: {
             let settings = settings.clone();
-            Arc::new(move |m: &ModelRef| cache_tier(&settings, m))
+            Arc::new(move |m: &ModelRef| cache_tier(&settings, m, false))
         },
         resumed: resume.is_some(),
         reconciled,

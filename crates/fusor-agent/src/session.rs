@@ -543,6 +543,11 @@ impl Session {
                 model: cfg.model.clone(),
                 fusor_version: env!("CARGO_PKG_VERSION").to_owned(),
             },
+            // Delegation can fall back after creating the lead. Keep meta.json and
+            // SessionStarted on the tier the requests will use.
+            None if meta.cache_ttl != cfg.cache_ttl => LogEvent::SessionStarted {
+                meta: deps.store.set_initial_cache_ttl(&lock, cfg.cache_ttl)?,
+            },
             None => LogEvent::SessionStarted { meta },
         };
         deps.store.append(&lock, &start)?;
@@ -996,6 +1001,19 @@ impl Session {
                 (Ok(t), Some(Halt::Budget)) => t,
                 // The budget check above stops the run, or waits for a raise.
                 (Err(_), Some(Halt::Budget)) => continue,
+                // Let the supervisor release the slot while we keep the child session
+                // and the exact history of the failed request.
+                (Err(e), None)
+                    if self.cfg.role == AgentRole::Sidekick
+                        && let ErrorClass::RateLimited { retry_after } = e.class =>
+                {
+                    let why = Pause::RateLimited { retry_after };
+                    if let Some(o) = self.pause(why, stopped_by(e.class), cancel).await {
+                        return Ok(o);
+                    }
+                    resend = true;
+                    continue;
+                }
                 // A lead's overflow compacts what the last request that succeeded carried,
                 // once a step, and sends again. Sidekicks do not compact yet.
                 (Err(e), None)
