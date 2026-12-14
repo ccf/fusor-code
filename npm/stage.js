@@ -1,8 +1,10 @@
 "use strict";
 
-// Edit the scope here and run `node npm/stage.js VERSION` to regenerate the manifests.
+// Run `node npm/stage.js VERSION` to regenerate the manifests.
 // The release workflow also supplies a directory with <target>/fusor for each target.
 const scope = "@fusor-code";
+// The owner published these to claim the five names; npm never accepts a version twice.
+const placeholders = ["0.0.0", "0.0.0-stage"];
 const targets = {
   "darwin-arm64": "aarch64-apple-darwin",
   "darwin-x64": "x86_64-apple-darwin",
@@ -13,6 +15,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 function manifests(version) {
+  if (placeholders.includes(version)) {
+    throw new Error(`${version} is a placeholder already on the registry`);
+  }
   const common = {
     version,
     license: "Apache-2.0",
