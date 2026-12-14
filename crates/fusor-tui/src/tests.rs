@@ -142,6 +142,7 @@ pub(crate) fn launch(
         cancel: CancellationToken::new(),
         sidekick: None,
         text: test_text(),
+        cache_tier: Arc::new(|_| CacheTtl::OneHour),
     }
 }
 

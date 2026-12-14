@@ -59,6 +59,7 @@ pub fn run(args: RunArgs) -> u8 {
                     cost: cost_text,
                     destinations: headless::destinations,
                 },
+                cache_tier: launch.cache_tier,
             })
             .await;
             // What the end of the run left, once the terminal is back, as `-p` reports it.

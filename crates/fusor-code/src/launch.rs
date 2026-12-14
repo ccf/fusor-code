@@ -77,6 +77,8 @@ pub(crate) struct Launch {
     pub profile: String,
     /// The sidekicks' model, when the run delegates.
     pub sidekick: Option<ModelRef>,
+    /// The cache tier a model gets from these settings, for a `/model` switch.
+    pub cache_tier: fusor_tui::CacheTier,
 }
 
 /// Checks the arguments, the trust, the config, the prices and the key, in that order, then
@@ -539,6 +541,10 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         requests,
         profile: profile.label(level_name),
         sidekick: sidekick_model,
+        cache_tier: {
+            let settings = settings.clone();
+            Arc::new(move |m: &ModelRef| cache_tier(&settings, m))
+        },
     })
 }
 

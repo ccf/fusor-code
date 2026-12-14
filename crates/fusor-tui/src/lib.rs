@@ -28,7 +28,7 @@ use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
     TurnInterrupt, TurnOutcome,
 };
-use fusor_protocol::ModelRef;
+use fusor_protocol::{CacheTtl, ModelRef};
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::{RunEnd, RunReport, Supervisor};
@@ -77,7 +77,13 @@ pub struct TuiLaunch {
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
     pub text: TuiText,
+    /// The cache tier a model gets, as launch resolves it; a `/model` switch takes the new
+    /// model's.
+    pub cache_tier: CacheTier,
 }
+
+/// Resolves a model's cache tier from the settings, as launch does.
+pub type CacheTier = Arc<dyn Fn(&ModelRef) -> CacheTtl + Send + Sync>;
 
 /// How the chat ended, for `fusor`.
 pub struct ChatEnd {
@@ -222,6 +228,7 @@ impl<B: Backend> Chat<B> {
             cancel,
             sidekick,
             text,
+            cache_tier,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
@@ -291,6 +298,7 @@ impl<B: Backend> Chat<B> {
             id,
             sidekick,
             text,
+            cache_tier,
         });
         let c = cancel.clone();
         let session = tokio::spawn(async move {

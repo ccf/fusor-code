@@ -1979,7 +1979,9 @@ async fn switched_model_is_used_from_the_next_request() {
         model: OTHER.into(),
     };
     // The handle a UI keeps while the session runs elsewhere.
-    s.model_switch().set(other.clone()).unwrap();
+    s.model_switch()
+        .set(other.clone(), CacheTtl::OneHour)
+        .unwrap();
     let out = s.run("hi".into(), CancellationToken::new()).await;
     assert_eq!(out, completed("ok"));
     assert_eq!(fake.requests()[0].model, OTHER);
@@ -2012,8 +2014,12 @@ async fn switch_to_an_unpriced_model_is_refused() {
         provider: ProviderId::Anthropic,
         model: "claude-unknown-9".into(),
     };
-    assert!(s.model_switch().set(unknown.clone()).is_err());
-    assert!(s.set_model(unknown).is_err());
+    assert!(
+        s.model_switch()
+            .set(unknown.clone(), CacheTtl::OneHour)
+            .is_err()
+    );
+    assert!(s.set_model(unknown, CacheTtl::OneHour).is_err());
     s.run("hi".into(), CancellationToken::new()).await;
     assert_eq!(b.fake.requests()[0].model, MODEL);
 }

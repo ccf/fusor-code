@@ -131,6 +131,37 @@ async fn model_switch_applies_to_the_next_request() {
     c.quit().await;
 }
 
+/// The switched model gets its own cache tier, as launch would give it, from the next
+/// request: the tier is per model, not the launch model's.
+#[tokio::test]
+async fn model_switch_takes_the_new_models_cache_tier() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let mut l = launch_with_other(&e, fake.clone());
+    l.cache_tier = Arc::new(|m: &fusor_protocol::ModelRef| {
+        if m.model == OTHER {
+            fusor_protocol::CacheTtl::FiveMinutes
+        } else {
+            fusor_protocol::CacheTtl::OneHour
+        }
+    });
+    let mut c = chat(l);
+    c.send("first");
+    c.idle().await;
+    c.send(&format!("/model {OTHER}"));
+    c.send("second");
+    c.idle().await;
+    let tiers: Vec<_> = fake.requests().into_iter().map(|r| r.cache_ttl).collect();
+    assert_eq!(
+        tiers,
+        [
+            fusor_protocol::CacheTtl::OneHour,
+            fusor_protocol::CacheTtl::FiveMinutes
+        ]
+    );
+    c.quit().await;
+}
+
 #[tokio::test]
 async fn unpriced_model_is_refused() {
     let e = env();

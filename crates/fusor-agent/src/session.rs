@@ -308,19 +308,20 @@ impl From<PriceError> for SessionError {
 /// A handle that switches a running session's model from its next request (Ruling T11), for
 /// a UI that does not own the session while it runs. A model with no price is refused, as
 /// at launch. The model must be one the session's provider serves: the session keeps its
-/// provider.
+/// provider. The new model brings its own cache tier, which the caller resolves as launch
+/// does.
 #[derive(Clone)]
 pub struct ModelSwitch {
     prices: Arc<PriceTable>,
-    next: Arc<Mutex<Option<(ModelRef, ModelPrice)>>>,
+    next: Arc<Mutex<Option<(ModelRef, ModelPrice, CacheTtl)>>>,
 }
 
 impl ModelSwitch {
-    /// Sets the model the next request uses, or refuses one with no price and changes
-    /// nothing.
-    pub fn set(&self, model: ModelRef) -> Result<(), PriceError> {
+    /// Sets the model the next request uses, with its cache tier, or refuses one with no
+    /// price and changes nothing.
+    pub fn set(&self, model: ModelRef, cache_ttl: CacheTtl) -> Result<(), PriceError> {
         let price = self.prices.require_ref(&model)?.clone();
-        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, price));
+        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, price, cache_ttl));
         Ok(())
     }
 
@@ -329,7 +330,7 @@ impl ModelSwitch {
         &self.prices
     }
 
-    fn take(&self) -> Option<(ModelRef, ModelPrice)> {
+    fn take(&self) -> Option<(ModelRef, ModelPrice, CacheTtl)> {
         self.next.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
@@ -540,10 +541,10 @@ impl Session {
         &self.stored
     }
 
-    /// Switches the model from the next request; a model with no price is refused and
-    /// changes nothing (Ruling T11).
-    pub fn set_model(&mut self, model: ModelRef) -> Result<(), PriceError> {
-        self.switch.set(model)?;
+    /// Switches the model, with its cache tier, from the next request; a model with no price
+    /// is refused and changes nothing (Ruling T11).
+    pub fn set_model(&mut self, model: ModelRef, cache_ttl: CacheTtl) -> Result<(), PriceError> {
+        self.switch.set(model, cache_ttl)?;
         self.apply_switch();
         Ok(())
     }
@@ -555,9 +556,10 @@ impl Session {
 
     /// Takes up a waiting model switch, before a request is built.
     fn apply_switch(&mut self) {
-        if let Some((model, price)) = self.switch.take() {
+        if let Some((model, price, cache_ttl)) = self.switch.take() {
             self.cfg.model = model;
             self.price = price;
+            self.cfg.cache_ttl = cache_ttl;
         }
     }
 

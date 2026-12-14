@@ -833,6 +833,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         requests: _,
         profile,
         sidekick: _,
+        cache_tier: _,
     } = launch;
     // `-p` always has its prompt.
     let prompt = prompt.unwrap_or_default();

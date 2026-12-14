@@ -30,6 +30,7 @@ pub struct Controls {
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
     pub text: TuiText,
+    pub cache_tier: crate::CacheTier,
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
@@ -177,7 +178,7 @@ fn model(app: &mut App, arg: &str) {
         ));
         return;
     }
-    if let Err(e) = ctl.switch.set(next.clone()) {
+    if let Err(e) = ctl.switch.set(next.clone(), (ctl.cache_tier)(&next)) {
         app.notice = Some(format!("not switched: {e}"));
         return;
     }
