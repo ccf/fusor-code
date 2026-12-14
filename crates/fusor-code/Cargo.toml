@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "A terminal coding agent that delegates work to other models"
+readme = "../../README.md"
 
 [[bin]]
 name = "fusor"
@@ -45,7 +47,7 @@ test-rig = []
 
 [dev-dependencies]
 # Self-dependency so this crate's integration tests run a binary built with `test-util`.
-fusor-code = { path = ".", features = ["test-util"] }
+fusor-code = { workspace = true, features = ["test-util"] }
 fusor-git = { workspace = true, features = ["test-util"] }
 assert_cmd.workspace = true
 chrono.workspace = true

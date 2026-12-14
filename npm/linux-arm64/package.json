@@ -1,0 +1,24 @@
+{
+  "name": "@fusor-code/linux-arm64",
+  "version": "0.0.1",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ccf/fusor-code.git"
+  },
+  "description": "Fusor binary for linux-arm64",
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "libc": [
+    "glibc"
+  ],
+  "files": [
+    "bin/fusor",
+    "LICENSE",
+    "NOTICE"
+  ]
+}

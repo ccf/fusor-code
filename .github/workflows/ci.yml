@@ -20,6 +20,18 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
+  launcher:
+    name: npm launcher
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: 24
+      - run: node --test npm/*.test.js
+
   check:
     name: check (${{ matrix.os }})
     strategy:
@@ -28,7 +40,9 @@ jobs:
         os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
       # The hosted Linux image ships toolchains this job never uses. Removing them frees
       # tens of gibibytes; a run that ended with under 1 GiB free failed the tests whose
       # harness repo requires that much.
@@ -41,8 +55,8 @@ jobs:
       # rustup installs the toolchain and components pinned in rust-toolchain.toml.
       - name: Install toolchain
         run: rustup toolchain install && rustup show active-toolchain
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+      - uses: taiki-e/install-action@0abfcd587b70a713fdaa7fb502c885e2112acb15 # v2.75.7
         with:
           tool: cargo-deny
       - name: Format
@@ -68,8 +82,8 @@ jobs:
           set -euo pipefail
           G=/sys/fs/cgroup/fusor-ci
           sudo mkdir $G
-          sudo chown -R $USER $G
-          sudo chown $USER $G/cgroup.procs $G/cgroup.subtree_control
+          sudo chown -R "$USER" $G
+          sudo chown "$USER" $G/cgroup.procs $G/cgroup.subtree_control
           echo $$ | sudo tee $G/cgroup.procs
           FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-tools --test cgroup
           FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-supervisor --test reconcile \

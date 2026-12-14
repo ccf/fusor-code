@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Command sandbox policies for Fusor"
+publish = false
 
 [dependencies]
 fusor-config.workspace = true
@@ -17,5 +19,5 @@ test-util = []
 
 [dev-dependencies]
 # Self-dependency so this crate's own integration tests get `test-util`.
-fusor-sandbox = { path = ".", features = ["test-util"] }
+fusor-sandbox = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

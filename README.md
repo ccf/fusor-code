@@ -16,6 +16,21 @@ here is stable yet, and there are no releases.
 
 Fusor runs on macOS and Linux only.
 
+## Install
+
+Until the first release, [build from source](#building). Once the packages
+are available, choose one of these commands. Each installs `fusor`.
+
+```sh
+cargo install fusor-code --locked
+npm install -g fusor-code
+brew install ccf/fusor/fusor-code
+```
+
+The prebuilt binaries support macOS and Linux with glibc on arm64 and x64.
+For npm, use Node.js 22.15 LTS or Node.js 24 or later and keep optional
+dependencies enabled. Check the install with `fusor --version`.
+
 ## Building
 
 Fusor is written in Rust. Install [rustup](https://rustup.rs); the toolchain

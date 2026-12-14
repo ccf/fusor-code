@@ -5,10 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Session logs and storage for Fusor"
 
 [dependencies]
 chrono.workspace = true
-fusor-protocol = { path = "../fusor-protocol" }
+fusor-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -20,5 +21,5 @@ test-util = []
 
 [dev-dependencies]
 # Self-dependency so this crate's own integration tests get `test-util`.
-fusor-store = { path = ".", features = ["test-util"] }
+fusor-store = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

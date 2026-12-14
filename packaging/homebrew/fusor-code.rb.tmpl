@@ -1,0 +1,39 @@
+class FusorCode < Formula
+  desc "Terminal coding agent that delegates work to other models"
+  homepage "https://github.com/ccf/fusor-code"
+  version "{{VERSION}}"
+  license "Apache-2.0"
+
+  release = "https://github.com/ccf/fusor-code/releases/download/v#{version}"
+
+  on_macos do
+    on_arm do
+      url "#{release}/fusor-#{version}-aarch64-apple-darwin.tar.gz"
+      sha256 "{{SHA256_aarch64-apple-darwin}}"
+    end
+    on_intel do
+      url "#{release}/fusor-#{version}-x86_64-apple-darwin.tar.gz"
+      sha256 "{{SHA256_x86_64-apple-darwin}}"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "#{release}/fusor-#{version}-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "{{SHA256_aarch64-unknown-linux-gnu}}"
+    end
+    on_intel do
+      url "#{release}/fusor-#{version}-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "{{SHA256_x86_64-unknown-linux-gnu}}"
+    end
+  end
+
+  def install
+    bin.install "fusor"
+    doc.install "LICENSE", "NOTICE"
+  end
+
+  test do
+    assert_match "fusor #{version} ", shell_output("#{bin}/fusor --version")
+  end
+end
