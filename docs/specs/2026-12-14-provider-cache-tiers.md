@@ -119,7 +119,7 @@ An old OpenAI log therefore carries `5m` and `1h` for a model whose tiers are `3
 
 > **Legacy names.** When a tier is not in the model's family and it is `5m` or `1h`, it means the family's short or long tier. `1h` for a family with no long tier means its short tier.
 
-Completed turns keep the cost that was logged with them, so the rule only prices billed failed attempts in old logs. For Anthropic, timed OpenAI and their OpenRouter upstreams the result is the same to the cent. The one exception: an old OpenRouter log for an upstream with no long tier, written while a long tier was pinned, has `1h` writes that were priced at the row's `1h` rate and are now priced at its `auto` rate.
+Completed turns keep the cost that was logged with them, so the rule only prices billed failed attempts in old logs. For Anthropic, timed OpenAI and their OpenRouter upstreams the result is the same to the cent. The one exception is a single-tier model used while a long tier is pinned, which only a person's own price row can describe (no bundled row is single-tier). Its writes were filed under `1h` and priced at the row's `cache_write_1h` rate; they are now `auto` writes priced at the `auto` rate, which an old-form row takes from `cache_write_5m`. This applies to new turns and to billed failed attempts in old logs alike. Fusor sends no lifetime to such a model, so the single rate is the accurate one.
 
 ### 5. Prices are keyed by tier
 
@@ -134,10 +134,10 @@ A rate block's two fixed write rates become a map, in `base` and in `long_prompt
 }
 ```
 
-- The bundled table moves to this form.
+- The bundled table moves to this form. A tier named twice in one `cache_write` map is refused.
 - A row's key names its model as today: a bare id is an Anthropic model, `provider:id` otherwise. A key whose provider Fusor does not know is loaded as it is and treated as `ProviderDecided`.
 - **Loading makes pricing total.** For each row the loader builds a rate for every tier of the model's family, in both rate blocks, and refuses the file with a message naming the row when it cannot: a rate for a tier outside the family, or a missing rate for a tier in it. For a `ProviderDecided` model, a missing `auto` rate defaults to the row's input rate, because OpenRouter subtracts written tokens from input and a free default would undercount; an explicit `"0"` is allowed.
-- **A person's own `~/.fusor/prices.json` may keep the old keys.** `cache_write_5m` and `cache_write_1h` are read as the family's short and long tiers. For a `ProviderDecided` model, `cache_write_5m` becomes the `auto` rate and `cache_write_1h` is ignored, so every existing file still loads. A block with both the old keys and `cache_write` is refused.
+- **A person's own `~/.fusor/prices.json` may keep the old keys.** `cache_write_5m` and `cache_write_1h` are read as the family's short and long tiers. For a `ProviderDecided` model, `cache_write_5m` becomes the `auto` rate and `cache_write_1h` is not used, though it is still checked like any other rate, so every file that loaded before still loads. A block with both the old keys and `cache_write` is refused.
 - `turn_cost` keeps its signature and stays infallible. The resolved price carries its family's rates, and a live turn's usage only ever holds tiers of that family (section 3).
 - **Replay is the only place a tier can be outside the family**, after the legacy rule: a hand-edited log, or a price row whose family changed. Restored spend and `fusor stats` then price those tokens at the highest write rate of the row, so a resumed budget never undercounts, and stats prints one line saying which session held an unexpected tier.
 
@@ -156,6 +156,7 @@ Any other value is a settings error that lists the valid values for that provide
 - **Cache-miss explanation.** The expected lifetime comes from the logged tier, through the legacy rule. When the tier has no stated lifetime, the miss is counted with the unexpected ones, its `ttl` in JSON is `null`, and the text says the provider does not state a lifetime. This replaces today's assumed five minutes.
 - **`fusor stats --json` and `fusor.model_usage` in `-p` JSON.** Every tally (each model, each provider subtotal and the total) gains `cache_writes: {"<tier>": tokens}`. The keys `cache_write_5m` and `cache_write_1h` stay for one release: `cache_write_1h` is the sum of the long tiers (`1h`, `12h`) and `cache_write_5m` is the sum of the rest (`5m`, `30m`, `auto`), so a script that adds them keeps getting the right number. One split moves: writes to a single-tier model made while a long tier was pinned are counted under `cache_write_1h` today and will be under `cache_write_5m`, because that model has no long tier. The keys are then removed together, and the changelog says all of this in both releases.
 - **`-p` JSON `usage`.** `cache_creation_input_tokens` is the total across tiers. `cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens` are computed the same way as those two keys, so they still add up to the total. This block mirrors Anthropic's response shape and is kept as it is; the real tier names are in `fusor.model_usage`.
+- **`-p --output-format stream-json`.** Each event line is the log record itself, byte for byte, so the `usage` on `model_turn` and `provider_error` lines takes the new form (`cache_writes`) as soon as the log does, with no overlap of the old keys. Putting the old keys back would mean writing them to the log, where an older binary must not find them. The final result line is unchanged. The changelog says so.
 - **`/cost` and `/status`.** No change; they show money.
 
 ## What does not change
@@ -176,7 +177,7 @@ Any other value is a settings error that lists the valid values for that provide
 
 Each step is one pull request that builds and passes on its own.
 
-1. **Types, usage and prices.** `CacheTier`, `CacheIntent`, `TierFamily`; `Usage.cache_writes` with the old fields readable; the price table's new form with the old form readable; the parsers, which are handed the model's family and the request's resolved tier; `turn_cost`. `CacheTtl` stays for this step as the request's field, bridged by `From<CacheTtl> for CacheIntent`. Stats and `-p` output read through `short()` and `long()`, so what a person sees is unchanged in this step, except the one split described in section 7.
+1. **Types, usage and prices.** `CacheTier`, `CacheIntent`, `TierFamily`; `Usage.cache_writes` with the old fields readable; the price table's new form with the old form readable; the parsers, which are handed the model's family and the request's resolved tier; `turn_cost`. `CacheTtl` stays for this step as the request's field, bridged by `From<CacheTtl> for CacheIntent`. Stats and `-p` output read through `short()` and `long()`, so what a person sees is unchanged in this step, except the one split described in section 7 and the `stream-json` event lines, which follow the log.
    Tests:
    - `an_old_usage_line_reads_as_named_tiers`
    - `a_usage_line_with_one_old_field_or_both_forms_is_refused`
