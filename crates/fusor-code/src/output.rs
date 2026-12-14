@@ -17,6 +17,7 @@ use rust_decimal::prelude::ToPrimitive;
 use serde_json::{Value, json};
 
 use crate::exit;
+use crate::headless::OutputFormat;
 use crate::stats::{Summary, Tally, prices_as_of, prices_json};
 
 /// The exit code for how the run ended. With delegation, `r` is what the run left: a
@@ -279,6 +280,7 @@ pub struct RunInfo<'a> {
 /// The `-p --output-format json` result. Top-level fields use the documented `-p` result
 /// names; everything Fusor adds is under `fusor`.
 pub fn result_json(
+    format: OutputFormat,
     o: &TurnOutcome,
     id: &SessionId,
     duration_ms: u64,
@@ -338,7 +340,7 @@ pub fn result_json(
         })),
         "fusor": {
             "total_cost_usd": cost.map(|c| c.to_string()),
-            "model_usage": known(s.models_json()),
+            "model_usage": known(s.models_json(format == OutputFormat::Json)),
             // `provider:model` to USD; the values sum to `total_cost_usd`.
             "cost_by_model": known(
                 s.models

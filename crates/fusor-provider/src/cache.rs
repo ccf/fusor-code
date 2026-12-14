@@ -12,8 +12,7 @@
 //!   30 minutes. Checked against
 //!   https://developers.openai.com/api/docs/guides/prompt-caching on 2026-11-16.
 //! - Any other model (an earlier OpenAI model, another OpenRouter upstream, a local model):
-//!   Fusor sets no lifetime. Usage goes to `auto`, while `fusor stats` still assumes
-//!   five minutes when classifying a miss.
+//!   Fusor sets no lifetime. Usage goes to `auto`, which has no stated lifetime.
 
 use std::time::Duration;
 
@@ -91,7 +90,8 @@ fn takes_cache_options(model: &str) -> bool {
     major > 5 || (major == 5 && minor >= 6)
 }
 
-/// The lifetime stats uses for this request, including its five-minute fallback.
+/// The lifetime for an intent with the legacy five-minute fallback. To distinguish an
+/// unstated lifetime, use [`CacheTier::lifetime`] on the actual tier.
 pub fn ttl_duration(provider: ProviderId, model: &str, intent: CacheIntent) -> Duration {
     family(provider, model)
         .resolve(intent)

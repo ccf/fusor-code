@@ -353,7 +353,9 @@ fn convert(
         .collect()
 }
 
-fn row_family(key: &str) -> TierFamily {
+/// The cache family of a `provider:model` row in prices or stats. Bare price keys are
+/// Anthropic models.
+pub fn row_family(key: &str) -> TierFamily {
     let Some((provider, model)) = key.split_once(':') else {
         return TierFamily::Anthropic;
     };

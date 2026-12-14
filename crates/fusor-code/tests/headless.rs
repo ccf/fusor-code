@@ -158,6 +158,47 @@ fn json_output_has_cost_and_per_model_usage() {
 }
 
 #[test]
+fn print_json_cache_creation_still_adds_up() {
+    let env = Env::new();
+    let response = openai_end_turn("done", openai_usage(12000, 4000, 5, 0)).replace(
+        r#""cached_tokens":4000"#,
+        r#""cached_tokens":4000,"cache_write_tokens":7000,"cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}"#,
+    );
+    env.script_openai(vec![response.into()]);
+    let out = env
+        .fusor()
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(RUN)
+        .args([
+            "--trust",
+            "--no-delegate",
+            "--model",
+            "openai:gpt-6-luna",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let v = json_out(&out.stdout);
+    let usage = &v["usage"];
+    let creation = &usage["cache_creation"];
+    assert_eq!(usage["cache_creation_input_tokens"], 7000);
+    assert_eq!(creation["ephemeral_5m_input_tokens"], 3000);
+    assert_eq!(creation["ephemeral_1h_input_tokens"], 4000);
+    let model = &v["fusor"]["model_usage"]["openai:gpt-6-luna"];
+    assert_eq!(
+        model["cache_write_5m"],
+        creation["ephemeral_5m_input_tokens"]
+    );
+    assert_eq!(
+        model["cache_write_1h"],
+        creation["ephemeral_1h_input_tokens"]
+    );
+    assert_eq!(model["cache_writes"], json!({"30m":3000,"12h":4000}));
+}
+
+#[test]
 fn stream_json_prints_one_line_per_log_event_then_the_result() {
     let env = Env::new();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
@@ -177,7 +218,18 @@ fn stream_json_prints_one_line_per_log_event_then_the_result() {
     assert_eq!(lines.len(), log.len() + 1, "{lines:#?}");
     assert_eq!(&lines[..log.len()], &log[..]);
     assert_eq!(lines[0]["event"]["type"], "session_started");
-    assert_eq!(lines.last().unwrap()["type"], "result");
+    let turns = events(&log, "model_turn");
+    let usage = &turns[0]["usage"];
+    assert_eq!(usage["cache_writes"], json!({}));
+    assert!(usage.get("cache_write_5m").is_none());
+    assert!(usage.get("cache_write_1h").is_none());
+    let result = lines.last().unwrap();
+    assert_eq!(result["type"], "result");
+    // The final stream line keeps its existing result schema.
+    let model = &result["fusor"]["model_usage"]["anthropic:claude-opus-5-5"];
+    assert_eq!(model["cache_write_5m"], 0);
+    assert_eq!(model["cache_write_1h"], 0);
+    assert!(model.get("cache_writes").is_none());
 }
 
 #[test]

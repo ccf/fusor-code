@@ -193,24 +193,321 @@ fn stats_flag_unexpected_cache_miss() {
     assert!(text.contains("7200"), "{text}");
 }
 
-fn assert_cache_writes(text: &str, rows: &[(&str, &str, &str)], legend: &str) {
+fn stats_text_of(env: &Env, id: &str) -> String {
+    let out = env.fusor().args(["stats", id]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn assert_cache_writes(text: &str, tiers: &[&str], rows: &[(&str, &[&str])]) {
     let header = text.lines().find(|l| l.starts_with("model")).unwrap();
-    assert!(
-        header.contains("write short") && header.contains("write long"),
+    let headings = tiers
+        .iter()
+        .map(|t| format!("write {t}"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        header.split_whitespace().collect::<Vec<_>>().join(" "),
+        format!(
+            "model input {} cache read output cost (USD)",
+            headings.join(" ")
+        ),
         "{text}"
     );
-    for &(name, short, long) in rows {
+    // Use the column boundaries so a blank in one tier cannot stand for a zero in another.
+    let start = header.find("input").unwrap() + "input".len();
+    for &(name, expected) in rows {
         let row = text.lines().find(|l| l.starts_with(name)).unwrap();
-        let cells: Vec<_> = row.split_whitespace().collect();
-        assert_eq!(
-            &cells[cells.len() - 5..cells.len() - 3],
-            [short, long],
-            "{text}"
-        );
+        let mut left = start;
+        let mut cells = Vec::new();
+        for heading in &headings {
+            let right = header.find(heading).unwrap() + heading.len();
+            cells.push(row[left..right].trim());
+            left = right;
+        }
+        assert_eq!(cells, expected, "{name}: {text}");
     }
     let mut lines = text.lines().skip_while(|l| !l.starts_with("total"));
-    assert_eq!(lines.nth(1), Some(legend), "{text}");
-    assert!(lines.next().unwrap().starts_with("Prices "), "{text}");
+    assert!(lines.nth(1).unwrap().starts_with("Prices "), "{text}");
+}
+
+/// A lead resumed on OpenAI and then OpenRouter, switching upstreams within OpenRouter.
+fn three_provider_log(env: &Env) -> String {
+    use CacheTier::{Auto, H1, H12, M5, M30};
+    write_log(env, |t| {
+        let resume = |provider, model: &str| {
+            (
+                t,
+                LogEvent::SessionResumed {
+                    model: ModelRef {
+                        provider,
+                        model: model.into(),
+                    },
+                    fusor_version: "0.0.1".into(),
+                },
+            )
+        };
+        let writes = |model, tier, tokens| {
+            let mut usage = Usage::with_write(tier, tokens);
+            usage.cache_read = 1;
+            turn_on(model, tier, t, 0, prefix("a"), usage)
+        };
+        vec![
+            writes("claude-opus-5-5", M5, 2),
+            writes("claude-opus-5-5", H1, 3),
+            resume(ProviderId::OpenAi, "gpt-6-luna"),
+            writes("gpt-6-luna", M30, 5),
+            writes("gpt-6-luna", H12, 7),
+            resume(ProviderId::OpenRouter, "anthropic/claude-opus-5.5"),
+            writes("anthropic/claude-opus-5.5", H1, 11),
+            writes("~openai/gpt-6-luna", M30, 13),
+            // Legacy 1h and current writes belong in the same auto bucket.
+            writes("google/gemini-3-pro", H1, 17),
+            writes("google/gemini-3-pro", Auto, 19),
+        ]
+    })
+}
+
+#[test]
+fn stats_heads_each_write_column_with_the_tier_name() {
+    let env = Env::new();
+    let text = stats_text_of(&env, &three_provider_log(&env));
+    assert_cache_writes(&text, &["5m", "1h", "30m", "12h", "auto"], &[]);
+    assert!(!text.contains("unexpected tier"), "{text}");
+}
+
+#[test]
+fn a_model_outside_a_tiers_family_shows_a_blank_cell() {
+    let env = Env::new();
+    let text = stats_text_of(&env, &three_provider_log(&env));
+    assert_cache_writes(
+        &text,
+        &["5m", "1h", "30m", "12h", "auto"],
+        &[
+            ("anthropic:claude-opus-5-5", &["2", "3", "", "", ""]),
+            ("openai:gpt-6-luna", &["", "", "5", "7", ""]),
+            ("openrouter:anthropic/", &["0", "11", "", "", ""]),
+            ("openrouter:~openai/", &["", "", "13", "0", ""]),
+            ("openrouter:google/", &["", "", "", "", "36"]),
+        ],
+    );
+}
+
+#[test]
+fn a_total_across_three_providers_sums_every_tier() {
+    let env = Env::new();
+    let id = three_provider_log(&env);
+    let text = stats_text_of(&env, &id);
+    assert_cache_writes(
+        &text,
+        &["5m", "1h", "30m", "12h", "auto"],
+        &[
+            ("  subtotal anthropic", &["2", "3", "0", "0", "0"]),
+            ("  subtotal openai", &["0", "0", "5", "7", "0"]),
+            ("  subtotal openrouter", &["0", "11", "13", "0", "36"]),
+            ("total", &["2", "14", "18", "7", "36"]),
+        ],
+    );
+    assert_eq!(stats_of(&env, &id)["total"]["cost_usd"], "0.008");
+}
+
+#[test]
+fn the_old_json_keys_keep_their_sums_on_models_subtotals_and_total() {
+    let env = Env::new();
+    let v = stats_of(&env, &three_provider_log(&env));
+    let check = |t: &Value, writes: Value, short: u64, long: u64| {
+        assert_eq!(t["cache_writes"], writes, "{t}");
+        assert_eq!(t["cache_write_5m"], short, "{t}");
+        assert_eq!(t["cache_write_1h"], long, "{t}");
+    };
+    let models = &v["models"];
+    let providers = &v["providers"];
+    for t in [
+        &models["anthropic:claude-opus-5-5"],
+        &providers["anthropic"],
+    ] {
+        check(t, json!({"5m":2,"1h":3}), 2, 3);
+    }
+    for t in [&models["openai:gpt-6-luna"], &providers["openai"]] {
+        check(t, json!({"30m":5,"12h":7}), 5, 7);
+    }
+    check(
+        &models["openrouter:anthropic/claude-opus-5.5"],
+        json!({"1h":11}),
+        0,
+        11,
+    );
+    check(
+        &models["openrouter:~openai/gpt-6-luna"],
+        json!({"30m":13}),
+        13,
+        0,
+    );
+    check(
+        &models["openrouter:google/gemini-3-pro"],
+        json!({"auto":36}),
+        36,
+        0,
+    );
+    check(
+        &providers["openrouter"],
+        json!({"1h":11,"30m":13,"auto":36}),
+        49,
+        11,
+    );
+    check(
+        &v["total"],
+        json!({"5m":2,"1h":14,"30m":18,"12h":7,"auto":36}),
+        56,
+        21,
+    );
+}
+
+#[test]
+fn an_old_openai_session_is_shown_under_30m_and_12h() {
+    let env = Env::new();
+    let luna = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let id = write_log_on(&env, luna, |t| {
+        vec![
+            priced(t, "gpt-6-luna", "0.010"),
+            failed(t + Duration::seconds(1), 0),
+            priced(t + Duration::seconds(7201), "gpt-6-luna", "0.003"),
+        ]
+    });
+    // Replay actual old request and usage fields, including a billed failure.
+    let mut log = env.log();
+    let mut lines = String::new();
+    for record in &mut log {
+        let e = &mut record["event"];
+        for field in ["meta", "request"] {
+            if let Some(obj) = e[field].as_object_mut() {
+                obj.remove("cache_intent");
+                obj.remove("cache_tier");
+                obj.insert("cache_ttl".into(), json!("1h"));
+            }
+        }
+        if let Some(u) = e["usage"].as_object_mut() {
+            u.remove("cache_writes");
+            u.insert("cache_write_5m".into(), json!(10));
+            u.insert("cache_write_1h".into(), json!(20));
+        }
+        lines.push_str(&record.to_string());
+        lines.push('\n');
+    }
+    fs::write(env.lead_dir().join("log.jsonl"), lines).unwrap();
+    let text = stats_text_of(&env, &id);
+    assert_cache_writes(
+        &text,
+        &["30m", "12h"],
+        &[("openai:gpt-6-luna", &["30", "60"])],
+    );
+    assert!(!text.contains("unexpected tier"), "{text}");
+    let v = stats_of(&env, &id);
+    assert_eq!(v["total"]["cache_writes"], json!({"30m":30,"12h":60}));
+    assert_eq!(
+        v["unexpected_misses"],
+        json!([{"turn":2,"gap_secs":7200,"ttl":"12h"}])
+    );
+    assert_eq!(
+        decimal(&v["total"]["cost_usd"]),
+        Decimal::from_str("0.01300625").unwrap()
+    );
+}
+
+#[test]
+fn a_tier_with_no_stated_lifetime_gets_no_expected_miss_claim() {
+    let env = Env::new();
+    let router = ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: "openai/gpt-6-luna".into(),
+    };
+    let id = write_log_on(&env, router, |t| {
+        let miss = |s, tier, tag| {
+            turn_on(
+                "google/gemini-3-pro",
+                tier,
+                t + Duration::seconds(s),
+                0,
+                prefix(tag),
+                Usage::default(),
+            )
+        };
+        vec![
+            priced(t, "openai/gpt-6-luna", "0.001"),
+            miss(3600, CacheTier::Auto, "a"),
+            miss(7200, CacheTier::H1, "b"),
+        ]
+    });
+    let v = stats_of(&env, &id);
+    assert_eq!(v["cold_resumes"]["count"], 0);
+    assert_eq!(
+        v["unexpected_misses"],
+        json!([
+            {"turn":2,"gap_secs":3600,"ttl":null},
+            {"turn":3,"gap_secs":3600,"ttl":null}
+        ])
+    );
+    let text = stats_text_of(&env, &id);
+    assert_eq!(
+        text.matches("provider does not state a lifetime").count(),
+        2,
+        "{text}"
+    );
+    assert!(!text.contains("inside the"), "{text}");
+}
+
+#[test]
+fn an_unexpected_tier_in_a_log_is_named_once() {
+    let env = Env::new();
+    let lead = one_task_fixture(&env, "claude-opus-5-5", &[(1, "0.002")], vec![], |_| vec![]);
+    let child = env.child_dirs().pop().unwrap();
+    let child_id = child.file_name().unwrap().to_str().unwrap();
+    let meta: SessionMeta =
+        serde_json::from_slice(&fs::read(child.join("meta.json")).unwrap()).unwrap();
+    let usage = Usage::with_write(CacheTier::M30, 100);
+    let mut failed = failed(meta.created_at, 0);
+    if let LogEvent::ProviderError { usage: u, .. } = &mut failed.1 {
+        *u = Some(usage);
+    }
+    write_records(
+        &env,
+        child_id,
+        &meta,
+        vec![
+            failed,
+            turn_on(
+                &meta.model.model,
+                CacheTier::H1,
+                meta.created_at,
+                0,
+                prefix("a"),
+                usage,
+            ),
+        ],
+    );
+    let text = stats_text_of(&env, &lead);
+    let warnings: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("unexpected tier"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{text}");
+    assert!(warnings[0].contains(child_id), "{text}");
+    assert_cache_writes(
+        &text,
+        &["30m"],
+        &[
+            ("anthropic:claude-haiku-5-5", &[""]),
+            ("  subtotal anthropic", &["200"]),
+            ("total", &["200"]),
+        ],
+    );
+    let v = stats_of(&env, &lead);
+    assert_eq!(v["total"]["cache_writes"], json!({"30m":200}));
+    // The completed turn keeps its logged cost. Only the failed attempt is priced
+    // at the highest write rate (100 tokens at $0.20 per million).
+    assert_eq!(v["total"]["cost_usd"], "0.00102");
 }
 
 #[test]
@@ -236,12 +533,12 @@ fn openai_cache_writes_are_shown_and_totalled() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_cache_writes(
         &text,
+        &["30m", "12h"],
         &[
-            ("openai:gpt-6-luna", "17", "42"),
-            ("  subtotal openai", "17", "42"),
-            ("total", "17", "42"),
+            ("openai:gpt-6-luna", &["17", "42"]),
+            ("  subtotal openai", &["17", "42"]),
+            ("total", &["17", "42"]),
         ],
-        "openai: 30m / 12h",
     );
     let v = stats_of(&env, &id);
     assert_eq!(v["total"]["cache_write_5m"], 17);
@@ -249,7 +546,7 @@ fn openai_cache_writes_are_shown_and_totalled() {
 }
 
 #[test]
-fn zero_cache_writes_hide_both_columns_and_the_legend() {
+fn a_session_with_no_writes_shows_no_write_columns() {
     let env = Env::new();
     let id = write_log(&env, |t| vec![priced(t, "claude-opus-5-5", "0.003")]);
     let out = env.fusor().args(["stats", &id]).output().unwrap();
@@ -263,6 +560,14 @@ fn zero_cache_writes_hide_both_columns_and_the_legend() {
         row.split_whitespace().collect::<Vec<_>>(),
         ["anthropic:claude-opus-5-5", "100", "0", "10", "0.003"]
     );
+    let v = stats_of(&env, &id);
+    for tally in [
+        &v["models"]["anthropic:claude-opus-5-5"],
+        &v["providers"]["anthropic"],
+        &v["total"],
+    ] {
+        assert_eq!(tally["cache_writes"], json!({}));
+    }
 }
 
 #[test]
@@ -292,13 +597,13 @@ fn openrouter_write_totals_count_all_upstreams() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert_cache_writes(
         &text,
+        &["1h", "12h"],
         &[
-            ("openrouter:anthropic/", "0", "12"),
-            ("openrouter:openai/", "0", "24"),
-            ("  subtotal openrouter", "0", "36"),
-            ("total", "0", "36"),
+            ("openrouter:anthropic/", &["12", ""]),
+            ("openrouter:openai/", &["", "24"]),
+            ("  subtotal openrouter", &["12", "24"]),
+            ("total", &["12", "24"]),
         ],
-        "openrouter: the upstream model's tiers",
     );
 }
 
@@ -1185,14 +1490,14 @@ fn stats_rows_are_per_provider_model() {
     assert!(row("openai:gpt-6-luna").ends_with("0.003"), "{text}");
     assert_cache_writes(
         &text,
+        &["30m"],
         &[
-            ("anthropic:claude-opus-5-5", "0", "0"),
-            ("  subtotal anthropic", "0", "0"),
-            ("openai:gpt-6-luna", "23", "0"),
-            ("  subtotal openai", "23", "0"),
-            ("total", "23", "0"),
+            ("anthropic:claude-opus-5-5", &[""]),
+            ("  subtotal anthropic", &["0"]),
+            ("openai:gpt-6-luna", &["23"]),
+            ("  subtotal openai", &["23"]),
+            ("total", &["23"]),
         ],
-        "anthropic: 5m / 1h, openai: 30m / 12h",
     );
     assert!(text.contains("Prices as of 2026-11-11"), "{text}");
 }
