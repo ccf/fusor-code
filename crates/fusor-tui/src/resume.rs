@@ -14,6 +14,7 @@ use fusor_secrets::Scanner;
 use fusor_store::{LogRecord, SessionId, SessionStore};
 use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{Supervisor, TaskRow};
+use futures::StreamExt;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
@@ -509,7 +510,7 @@ pub async fn pick(
                 viewport: Viewport::Inline(height),
             },
         )?;
-        let events = input.events();
+        let mut events = input.events();
         let mut resize = tokio::time::interval(Duration::from_millis(100));
         let picked = 'picker: loop {
             let now = Utc::now();
@@ -525,7 +526,7 @@ pub async fn pick(
             // A stalled reader can miss SIGWINCH. Check the size independently too.
             loop {
                 tokio::select! {
-                    ev = events.recv() => match ev.transpose()? {
+                    ev = events.next() => match ev.transpose()? {
                         Some(Event::Key(k)) => match picker.on_key(k) {
                             Picked::Open => break,
                             Picked::Chosen(id) => break 'picker Some(id),

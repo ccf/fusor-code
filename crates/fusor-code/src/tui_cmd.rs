@@ -90,10 +90,10 @@ pub fn run(args: RunArgs) -> u8 {
     };
     drop(input);
     rt.shutdown_timeout(Duration::from_secs(5));
+    // Report every unreadable session even when the last chat already exits 7.
+    let needs_you = pending.needs_you();
     match code {
-        exit::OK | exit::LIMIT | exit::PAUSED | exit::REFUSED if pending.needs_you() => {
-            exit::NEEDS_YOU
-        }
+        exit::OK | exit::LIMIT | exit::PAUSED | exit::REFUSED if needs_you => exit::NEEDS_YOU,
         _ => code,
     }
 }

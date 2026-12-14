@@ -5,16 +5,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use fusor_agent::{FakeProvider, HeldProvider};
-use fusor_protocol::journal::JournalEntry;
-use fusor_protocol::task::{TaskId, TaskKind, TaskState};
+use fusor_agent::{CreatedSession, FakeProvider, HeldProvider};
+use fusor_protocol::journal::{
+    BranchState, HoldReason, JournalEntry, LandMode, LandingId, LandingKind,
+};
+use fusor_protocol::task::{GitSha, TaskId, TaskKind, TaskState};
+use fusor_store::{LiveLock, SessionId};
 use fusor_supervisor::{RunEnd, TaskRow};
 use ratatui::backend::TestBackend;
 
 use crate::Chat;
+use crate::PendingWork;
 use crate::app::App;
 use crate::panel::tests::{Fx, brief, call, delegate, delegating, fixture, journal, key, report};
-use crate::tests::{chat, end, env, has};
+use crate::tests::{Env, chat, end, env, has, launch};
 
 fn row(id: u32, state: TaskState) -> TaskRow {
     TaskRow {
@@ -321,6 +325,267 @@ async fn parked_work_is_shown_after_clear() {
         assert_eq!(next.quit().await.code, 0);
         assert!(pending.needs_you());
     }
+}
+
+async fn way_back(pending: &PendingWork, current: Option<SessionId>) -> String {
+    let e = env();
+    let mut next = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    pending.show(current.unwrap_or(next.id), &mut next.app);
+    next.draw().unwrap();
+    let lines = next.committed().join("");
+    assert_eq!(next.quit().await.code, 0);
+    lines
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_task_left_by_park_is_remembered_after_clear() {
+    let fx = fixture();
+    let mut script = delegate(&brief(TaskKind::Query, "find the readme", &[]));
+    script.push(end("t1 is looking"));
+    let side = FakeProvider::new(vec![Err(fusor_provider::ProviderError {
+        class: fusor_protocol::ErrorClass::RateLimited { retry_after: None },
+        status: Some(429),
+        message: "rate limited".into(),
+        usage: None,
+    })]);
+    let (l, sup) = delegating(
+        &fx,
+        Arc::new(FakeProvider::new(script)),
+        Arc::new(side),
+        None,
+    )
+    .await;
+    sup.set_limit_wait_for_tests(Some(Box::new(|_| Box::pin(std::future::pending()))));
+    let mut c = chat(l);
+    c.send("where is the readme?");
+    c.pump_until(|c| !c.app.busy && c.live_region().contains("waiting: rate limit"))
+        .await;
+    c.send("/clear");
+    assert!(c.app.quit_dialog.is_some());
+    c.on_event(key(KeyCode::Enter));
+    let ended = run_to_end(c).await;
+    assert!(ended.cleared);
+    let report = ended.report.unwrap();
+    assert_eq!(report.paused[0].0, TaskId(1));
+    let work = crate::landings::outstanding(&fx.store, &ended.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.report, report);
+    let mut pending = PendingWork::default();
+    pending.remember(ended.id, fx.store.clone(), Some(&report));
+    assert!(pending.needs_you());
+    let lines = way_back(&pending, None).await;
+    assert!(lines.contains("t1 waiting"), "{lines}");
+    assert!(
+        lines.contains(&format!("fusor --resume {}", ended.id)),
+        "{lines}"
+    );
+}
+
+/// A chat without a live supervisor. Keep the journal writable to model
+/// another terminal resolving work after /clear.
+fn journal_session(e: &Env) -> (Chat<TestBackend>, Arc<LiveLock>) {
+    let mut l = launch(e, Arc::new(FakeProvider::default()), None);
+    let meta = l.cfg.meta(
+        &e.root,
+        &e.root,
+        false,
+        chrono::Utc::now(),
+        fusor_protocol::AgentRole::Lead,
+        None,
+    );
+    let session = CreatedSession::lead(&e.store, meta).unwrap();
+    let (id, lock) = (*session.id(), session.lock().clone());
+    l.deps.session = Some(session);
+    e.store
+        .journal_append(
+            &lock,
+            &JournalEntry::SessionInit {
+                repo: e.root.clone(),
+                harness_repo: e.base.join("harness"),
+                integration_ref: format!("refs/fusor/{id}"),
+                base: GitSha::parse(&"a".repeat(40)).unwrap(),
+                branch: BranchState::Branch("main".into()),
+                attended: true,
+                land: LandMode::Attended,
+                approve_exec_config: false,
+                policy_hashes: Default::default(),
+            },
+        )
+        .unwrap();
+    (chat(l), lock)
+}
+
+async fn clear(e: &Env, mut c: Chat<TestBackend>) -> PendingWork {
+    c.send("/clear");
+    let ended = run_to_end(c).await;
+    assert!(ended.cleared);
+    assert_eq!(ended.code, 7);
+    let mut pending = PendingWork::default();
+    pending.remember(ended.id, e.store.clone(), ended.report.as_ref());
+    pending
+}
+
+fn moved(to: TaskState) -> JournalEntry {
+    JournalEntry::TaskMoved {
+        task: TaskId(1),
+        from: TaskState::Running,
+        to,
+        event: "test".into(),
+        attempt: 1,
+        elapsed: None,
+    }
+}
+
+fn final_landing() -> LandingKind {
+    LandingKind::Final {
+        tip: GitSha::parse(&"b".repeat(40)).unwrap(),
+        tasks: vec![],
+    }
+}
+
+#[tokio::test]
+async fn a_queued_landing_left_by_park_is_remembered_after_clear() {
+    let e = env();
+    let (c, lock) = journal_session(&e);
+    let id = c.id;
+    let append = |entry| e.store.journal_append(&lock, &entry).unwrap();
+    let queued = |landing| JournalEntry::LandingQueued {
+        landing,
+        kind: final_landing(),
+    };
+    let (first, second) = (LandingId(1), LandingId(2));
+    append(queued(first));
+    append(JournalEntry::LandingHeld {
+        landing: first,
+        reason: HoldReason::Requested,
+        stage_kept: None,
+    });
+    append(queued(second));
+    let pending = clear(&e, c).await;
+    let landed = |landing| JournalEntry::Landed {
+        landing,
+        fallback: vec![],
+        stage_kept: None,
+        not_landed: vec![],
+    };
+    append(landed(first));
+    assert!(pending.needs_you(), "L2 is still queued");
+    let lines = way_back(&pending, None).await;
+    assert!(
+        lines.contains(&format!("{}/L2 queued", id.tag())),
+        "{lines}"
+    );
+    assert!(
+        lines.contains("fusor land list") && !lines.contains("/L1"),
+        "{lines}"
+    );
+    // An open intent needs attention too, until the write finishes.
+    append(JournalEntry::LandingIntent {
+        landing: second,
+        kind: final_landing(),
+        files: vec![],
+        stage: "stage".into(),
+        stage_nonce: "nonce".into(),
+        branch: BranchState::Branch("main".into()),
+    });
+    assert!(pending.needs_you());
+    let lines = way_back(&pending, None).await;
+    assert!(lines.contains("/L2 interrupted"), "{lines}");
+    append(landed(second));
+    assert!(!pending.needs_you());
+}
+
+#[tokio::test]
+async fn a_merge_queue_task_is_remembered_until_it_finishes() {
+    let e = env();
+    let (c, lock) = journal_session(&e);
+    e.store
+        .journal_append(&lock, &moved(TaskState::MergeQueue))
+        .unwrap();
+    let pending = clear(&e, c).await;
+    assert!(pending.needs_you());
+    let lines = way_back(&pending, None).await;
+    assert!(lines.contains("t1 in the merge queue"), "{lines}");
+    e.store
+        .journal_append(&lock, &moved(TaskState::Merged))
+        .unwrap();
+    assert!(!pending.needs_you());
+}
+
+#[tokio::test]
+async fn an_unreadable_journal_at_exit_is_not_success() {
+    let e = env();
+    let (c, lock) = journal_session(&e);
+    let id = c.id;
+    e.store
+        .journal_append(&lock, &moved(TaskState::Parked))
+        .unwrap();
+    let pending = clear(&e, c).await;
+    // A single bad final line would be recovered as a torn append.
+    let corrupt = |id| {
+        std::fs::write(
+            e.base.join(format!("fusor/sessions/{id}/journal.jsonl")),
+            "bad record\nanother record\n",
+        )
+        .unwrap()
+    };
+    corrupt(id);
+    assert!(e.store.read_journal(&id).is_err());
+    assert!(pending.needs_you());
+    let lines = way_back(&pending, None).await;
+    assert!(
+        lines.contains(&format!("could not check session {id}")),
+        "{lines}"
+    );
+    let c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    corrupt(c.id);
+    assert_eq!(c.quit().await.code, 7);
+
+    // Reopening the remembered session without a supervisor may give
+    // finish no report at all if its journal has disappeared.
+    std::fs::remove_file(e.base.join(format!("fusor/sessions/{id}/journal.jsonl"))).unwrap();
+    let mut pending = pending;
+    pending.remember(id, e.store.clone(), None);
+    assert!(pending.needs_you());
+}
+
+#[tokio::test]
+async fn the_current_session_names_its_work_without_a_resume_command() {
+    let e = env();
+    let (c, lock) = journal_session(&e);
+    let id = c.id;
+    e.store
+        .journal_append(&lock, &moved(TaskState::Parked))
+        .unwrap();
+    e.store
+        .journal_append(
+            &lock,
+            &JournalEntry::LandingQueued {
+                landing: LandingId(1),
+                kind: final_landing(),
+            },
+        )
+        .unwrap();
+    let pending = clear(&e, c).await;
+    let lines = way_back(&pending, Some(id)).await;
+    assert!(lines.contains("t1 parked"), "{lines}");
+    assert!(!lines.contains("fusor --resume"), "{lines}");
+    assert!(lines.contains("fusor land list"), "{lines}");
+
+    // A delegating resume already describes the live task. A journal
+    // snapshot must not describe that running task as parked.
+    e.store
+        .journal_append(&lock, &moved(TaskState::Running))
+        .unwrap();
+    let mut live = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    live.app.delegating = true;
+    pending.show(id, &mut live.app);
+    live.draw().unwrap();
+    let lines = live.committed().join("");
+    assert!(!lines.contains("parked"), "{lines}");
+    assert!(lines.contains("fusor land list"), "{lines}");
+    live.quit().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

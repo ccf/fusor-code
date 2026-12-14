@@ -6,11 +6,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use fusor_protocol::journal::HoldReason;
 use fusor_store::{SessionId, SessionStore};
+use fusor_supervisor::landing::LandingState;
 use fusor_supervisor::{RunEnd, RunReport};
 
 use crate::app::App;
-use crate::landings::outstanding;
+use crate::landings::{Outstanding, outstanding};
 
 /// Chats that left work behind in this process. Keep no supervisor or session lock.
 #[derive(Default)]
@@ -26,47 +28,68 @@ impl PendingWork {
         store: Arc<SessionStore>,
         report: Option<&RunReport>,
     ) {
-        if report
-            .is_some_and(|r| !r.parked.is_empty() || !r.held.is_empty() || !r.tree_moved.is_empty())
-        {
-            self.sessions.insert(id);
-        } else {
-            self.sessions.remove(&id);
+        // No report can also mean that a remembered journal disappeared.
+        // In that case keep the id for the exit check.
+        if let Some(report) = report {
+            if report.needs_you() {
+                self.sessions.insert(id);
+            } else {
+                self.sessions.remove(&id);
+            }
         }
         self.store = Some(store);
     }
 
-    /// A resumed session shows its own current state. Other sessions need a way back.
+    /// A remembered session had a journal. If it disappeared, we cannot tell
+    /// whether the work was settled.
+    fn check(store: &SessionStore, id: &SessionId) -> Result<Outstanding, String> {
+        match outstanding(store, id) {
+            Ok(Some(work)) => Ok(work),
+            _ => Err(format!(
+                "could not check session {id} because its journal is unreadable"
+            )),
+        }
+    }
+
+    /// Name the work left behind, and how to get back to other sessions.
     pub(crate) fn show(&self, current: SessionId, app: &mut App) {
         let Some(store) = &self.store else { return };
         for &id in &self.sessions {
-            if id == current && app.delegating {
-                continue;
-            }
-            let Some(r) = outstanding(store, &id) else {
-                continue;
+            let work = match Self::check(store, &id) {
+                Ok(work) => work,
+                Err(note) => {
+                    app.transcript.note(&note);
+                    continue;
+                }
             };
+            let r = work.report;
             let mut parts = Vec::new();
-            if !r.parked.is_empty() {
-                let tasks = r
-                    .parked
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                parts.push(format!("{tasks} parked · `fusor --resume {id}`"));
+            // Chat::start already described a live supervisor's resumed
+            // tasks. Only an ended session can be treated as parked.
+            if id != current || !app.delegating {
+                parts.extend(r.parked.iter().map(|t| format!("{t} parked")));
+                parts.extend(r.queued.iter().map(|t| format!("{t} in the merge queue")));
+                parts.extend(
+                    r.paused
+                        .iter()
+                        .map(|(t, _)| format!("{t} waiting on a rate limit")),
+                );
+                if id != current && !parts.is_empty() {
+                    parts.push(format!("`fusor --resume {id}`"));
+                }
             }
-            // The current session already has its own /land instructions.
-            if id != current && (!r.held.is_empty() || !r.tree_moved.is_empty()) {
-                let tag = id.tag();
-                let held = r
-                    .held
-                    .iter()
-                    .chain(&r.tree_moved)
-                    .map(|l| format!("{tag}/{l}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                parts.push(format!("{held} held · `fusor land list`"));
+            if !r.held.is_empty() || !r.tree_moved.is_empty() {
+                for l in work.landings {
+                    let state = match l.state {
+                        LandingState::Held(HoldReason::TreeMoved { .. }) => "held (tree moved)",
+                        LandingState::Held(_) => "held",
+                        LandingState::Interrupted => "interrupted",
+                        LandingState::Queued => "queued",
+                        LandingState::Landed | LandingState::Reverted => continue,
+                    };
+                    parts.push(format!("{}/{} {state}", id.tag(), l.id));
+                }
+                parts.push("`fusor land list`".into());
             }
             if !parts.is_empty() {
                 app.transcript.note(&parts.join(" · "));
@@ -76,11 +99,21 @@ impl PendingWork {
 
     /// Check again even on picker cancellation. Work can be settled in another terminal.
     pub fn needs_you(&self) -> bool {
-        self.store.as_ref().is_some_and(|store| {
-            self.sessions
-                .iter()
-                .any(|id| outstanding(store, id).is_some())
-        })
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let mut needed = false;
+        // Check every session, so an earlier match never hides an unreadable one.
+        for id in &self.sessions {
+            match Self::check(store, id) {
+                Ok(work) => needed |= work.report.needs_you(),
+                Err(note) => {
+                    eprintln!("fusor: {note}");
+                    needed = true;
+                }
+            }
+        }
+        needed
     }
 }
 

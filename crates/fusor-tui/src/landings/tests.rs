@@ -301,6 +301,61 @@ fn info(id: u32, task: u32, state: LandingState) -> LandingInfo {
 }
 
 #[tokio::test]
+async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
+    use fusor_supervisor::landing::{LandingOutcome, Resolution};
+
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, _) = delegating(&fx, fake.clone(), fake, None).await;
+    let lock = launch.deps.session.as_ref().unwrap().lock().clone();
+    let mut c = chat(launch);
+    let landing = LandingId(1);
+    let hold = |reason| {
+        fx.store
+            .journal_append(
+                &lock,
+                &JournalEntry::LandingHeld {
+                    landing,
+                    reason,
+                    stage_kept: None,
+                },
+            )
+            .unwrap();
+    };
+
+    // Publish just as the list is read. A journal poll before this read would miss
+    // the first hold and leave both notes to be suppressed by the apply outcome.
+    c.poll_tasks_with(|_| {
+        hold(HoldReason::Requested);
+        vec![info(1, 1, LandingState::Held(HoldReason::Requested))]
+    });
+    for code in [KeyCode::Tab, KeyCode::Char('a')] {
+        c.app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((landing, Resolution::Apply))
+    );
+    let reason = HoldReason::GateOverride;
+    hold(reason.clone());
+    c.on_resolved((
+        landing,
+        Resolution::Apply,
+        Ok(LandingOutcome::Held {
+            landing,
+            reason,
+            stage_kept: None,
+        }),
+    ));
+    c.draw().unwrap();
+    let notes = c.committed().join("\n");
+    assert!(notes.contains("↳ L1 is still held"), "{notes}");
+    assert_eq!(notes.matches("held · L1").count(), 1, "{notes}");
+    assert!(notes.contains("held · L1: held as asked"), "{notes}");
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn land_command_lists_every_landing() {
     let e = env();
     let mut c = chat(crate::tests::launch(
@@ -682,11 +737,8 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
     let fx = fixture();
     let id = quit_with_held_landing(&fx).await;
     let mut pending = crate::PendingWork::default();
-    pending.remember(
-        id,
-        fx.store.clone(),
-        super::outstanding(&fx.store, &id).as_ref(),
-    );
+    let work = super::outstanding(&fx.store, &id).unwrap().unwrap();
+    pending.remember(id, fx.store.clone(), Some(&work.report));
     assert!(pending.needs_you());
     let fake = Arc::new(FakeProvider::default());
     let (other, _) = delegating(&fx, fake.clone(), fake.clone(), None).await;

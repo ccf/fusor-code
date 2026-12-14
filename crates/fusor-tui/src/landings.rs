@@ -13,8 +13,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
-use fusor_protocol::task::TaskState;
+use fusor_protocol::journal::{JournalEntry, LandingId, LandingKind};
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::events::hold_reason;
 use fusor_supervisor::landing::{
@@ -291,37 +290,27 @@ fn entries(store: &SessionStore, id: &SessionId) -> Result<Vec<JournalEntry>, St
         .collect())
 }
 
-/// Without a live supervisor, check what is still parked or held. A later move
-/// supersedes a park, just as an apply or revert supersedes a hold.
-pub(crate) fn outstanding(store: &SessionStore, id: &SessionId) -> Option<RunReport> {
-    let entries = entries(store, id).ok()?;
+/// Keep the states for the way back: a report groups queued and interrupted
+/// landings with the held ones.
+pub(crate) struct Outstanding {
+    pub report: RunReport,
+    pub landings: Vec<LandingInfo>,
+}
+
+/// A session that never delegated has no journal. A remembered session must have one.
+pub(crate) fn outstanding(
+    store: &SessionStore,
+    id: &SessionId,
+) -> Result<Option<Outstanding>, String> {
+    let entries = entries(store, id)?;
     if entries.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let mut parked = BTreeSet::new();
-    for entry in &entries {
-        if let JournalEntry::TaskMoved { task, to, .. } = entry {
-            if *to == TaskState::Parked {
-                parked.insert(*task);
-            } else {
-                parked.remove(task);
-            }
-        }
-    }
-    let mut report = RunReport {
-        parked: parked.into_iter().collect(),
-        ..RunReport::default()
-    };
-    if let Ok(j) = journal_landings(&entries) {
-        for l in j.landings {
-            match l.state {
-                LandingState::Held(HoldReason::TreeMoved { .. }) => report.tree_moved.push(l.id),
-                LandingState::Held(_) => report.held.push(l.id),
-                _ => {}
-            }
-        }
-    }
-    report.needs_you().then_some(report)
+    let landings = journal_landings(&entries)
+        .map_err(|e| e.to_string())?
+        .landings;
+    let report = RunReport::from_journal(&entries, &landings);
+    Ok(Some(Outstanding { report, landings }))
 }
 
 /// A session's landings from its journal when delegation is off. `None` when it has none.

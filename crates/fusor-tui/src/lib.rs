@@ -119,22 +119,81 @@ pub struct ChatEnd {
 #[derive(Default)]
 pub struct Input {
     events: Option<mpsc::Receiver<std::io::Result<Event>>>,
+    paused: Arc<AtomicBool>,
+}
+
+/// A chat or picker's turn to read. Dropping it also covers a picker
+/// interrupted by a signal, before the terminal returns to cooked mode.
+struct Events<'a> {
+    rx: &'a mut mpsc::Receiver<std::io::Result<Event>>,
+    paused: &'a AtomicBool,
+    hangup: tokio::time::Interval,
+}
+
+impl Stream for Events<'_> {
+    type Item = std::io::Result<Event>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let events = self.get_mut();
+        // A malformed sequence can strand crossterm inside poll. A hangup
+        // must still reach the chat or picker even if the reader can't send.
+        // Poll through to Pending to register the next wakeup on an idle tty.
+        while events.hangup.poll_tick(cx).is_ready() {
+            if fusor_tools::poll_input(&std::io::stdin(), Duration::ZERO).is_err() {
+                return std::task::Poll::Ready(None);
+            }
+        }
+        events.rx.poll_recv(cx)
+    }
+}
+
+impl Drop for Events<'_> {
+    fn drop(&mut self) {
+        self.paused.store(true, Ordering::Release);
+    }
 }
 
 impl Input {
-    fn events(&mut self) -> &mut mpsc::Receiver<std::io::Result<Event>> {
-        self.events.get_or_insert_with(|| {
+    fn events(&mut self) -> Events<'_> {
+        self.paused.store(false, Ordering::Release);
+        let rx = self.events.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel(64);
-            // Short polls let inline resizes query the cursor between reads. Even poll
-            // can stall on an unknown escape sequence, so never join this thread. It
-            // only reads and sends. The UI restores the terminal before process exit.
+            let paused = self.paused.clone();
+            // Crossterm's poll itself reads bytes. Don't leave it waiting for
+            // the next key across a pause. A malformed sequence can still
+            // stall the parser, so never join this thread on exit.
             std::thread::spawn(move || {
+                const IDLE: Duration = Duration::from_millis(15);
+                let stdin = std::io::stdin();
+                let mut wait = Duration::ZERO;
                 while !tx.is_closed() {
-                    let next = match event::poll(Duration::from_millis(15)) {
-                        Ok(false) => continue,
+                    if paused.load(Ordering::Acquire) {
+                        std::thread::sleep(IDLE);
+                        continue;
+                    }
+                    // Wait outside crossterm so a hangup closes the channel
+                    // without entering its read loop on an EOF-ready tty.
+                    if fusor_tools::poll_input(&stdin, wait).is_err() {
+                        break;
+                    }
+                    if paused.load(Ordering::Acquire) || tx.is_closed() {
+                        continue;
+                    }
+                    // Even with no new bytes there may be a resize or more
+                    // keys buffered by the last read or cursor query.
+                    let next = match event::poll(Duration::ZERO) {
+                        Ok(false) => {
+                            wait = IDLE;
+                            continue;
+                        }
+                        Ok(true) if paused.load(Ordering::Acquire) => continue,
                         Ok(true) => event::read(),
                         Err(e) => Err(e),
                     };
+                    wait = Duration::ZERO;
                     let failed = next.is_err();
                     if tx.blocking_send(next).is_err() || failed {
                         break;
@@ -142,7 +201,25 @@ impl Input {
                 }
             });
             rx
-        })
+        });
+        let mut hangup = tokio::time::interval(Duration::from_millis(100));
+        hangup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Events {
+            rx,
+            paused: &self.paused,
+            hangup,
+        }
+    }
+}
+
+// Stand in for a slow landing or launch so the rig can type in the gap.
+#[cfg(all(feature = "test-rig", debug_assertions))]
+async fn rig_wait(stage: &str) {
+    if std::env::var("FUSOR_RIG_WAIT").as_deref() == Ok(stage) {
+        eprintln!("[rig {stage}]");
+        // Don't let a slow rig type after the gap has closed.
+        assert!(fusor_tools::poll_input(&std::io::stdin(), Duration::from_secs(5)).unwrap());
+        tokio::time::sleep(Duration::from_millis(75)).await;
     }
 }
 
@@ -181,10 +258,12 @@ pub async fn run(
         }
     };
     pending.show(chat.id, &mut chat.app);
-    let rx = input.events();
-    let events = futures::stream::poll_fn(|cx| rx.poll_recv(cx));
-    let ended = chat.run_loop(events).await;
+    let ended = chat.run_loop(input.events()).await;
     leave(false);
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if ended.cleared {
+        rig_wait("between").await;
+    }
     pending.remember(ended.id, store, ended.report.as_ref());
     for line in ended.landing_outcomes {
         eprintln!("{line}");
@@ -492,10 +571,17 @@ impl<B: Backend> Chat<B> {
 
     /// Reads the supervisor's task rows and its journal's new entries into the app.
     fn poll_tasks(&mut self) {
+        self.poll_tasks_with(landings::Driver::list);
+    }
+
+    fn poll_tasks_with(
+        &mut self,
+        list: impl FnOnce(&landings::Driver) -> Vec<fusor_supervisor::landing::LandingInfo>,
+    ) {
         // The supervisor journals a hold before publishing it. Read in reverse order
         // so a prompt's first hold note is seen before an apply can suppress a repeat.
         if let Some(d) = &self.landings {
-            self.app.on_landings(d.list());
+            self.app.on_landings(list(d));
         }
         if let Some(w) = &mut self.watcher {
             let (rows, notes) = w.poll();
@@ -685,7 +771,8 @@ impl<B: Backend> Chat<B> {
                 }
             }
         };
-        // Release this chat's input stream before waiting for in-flight landings.
+        // Pause before waiting for in-flight landings. Leave typeahead in
+        // the tty for the shell or the next chat or picker.
         drop(events);
         let panicked = joined.is_err();
         self.finish(joined.ok().flatten(), panicked, report).await
@@ -740,6 +827,8 @@ impl<B: Backend> Chat<B> {
         panicked: bool,
         mut report: Option<RunReport>,
     ) -> Ended {
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        rig_wait("finish").await;
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
         }
@@ -767,7 +856,14 @@ impl<B: Backend> Chat<B> {
                 }
             }
         } else if let Some(ctl) = &self.app.ctl {
-            report = landings::outstanding(&ctl.store, &self.id);
+            report = match landings::outstanding(&ctl.store, &self.id) {
+                Ok(Some(work)) if work.report.needs_you() => Some(work.report),
+                Ok(_) => None,
+                Err(_) => Some(RunReport {
+                    journal_unreadable: true,
+                    ..RunReport::default()
+                }),
+            };
         }
         self.app.transcript.finish();
         let unfinished = self.app.tools.finish();
