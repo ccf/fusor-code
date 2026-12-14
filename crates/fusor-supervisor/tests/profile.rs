@@ -36,7 +36,7 @@ fn builtin_profiles_load() {
         ["opus-luna", "opus-luna-openrouter", "opus-haiku", "generic"]
     );
     for p in profile::builtins() {
-        assert_eq!(p.version, 1, "{}", p.name);
+        assert_eq!(p.version, 2, "{}", p.name);
     }
     // Each shipped pairing gets its own profile.
     let opus = at(ProviderId::Anthropic, "claude-opus-5-5");
@@ -52,7 +52,7 @@ fn builtin_profiles_load() {
     assert_eq!(profile::for_pairing(&opus, &haiku).name, "opus-haiku");
     assert_eq!(
         profile::for_pairing(&opus, &luna).label(LevelName::Max),
-        "opus-luna@1/max"
+        "opus-luna@2/max"
     );
 }
 

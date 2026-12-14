@@ -1,6 +1,6 @@
 {
   "name": "opus-luna-openrouter",
-  "version": 1,
+  "version": 2,
   "lead": "openrouter:anthropic/claude-opus-5.5",
   "sidekick": "openrouter:openai/gpt-6-luna",
   "levels": {
@@ -15,7 +15,7 @@
           "**/crypto/**",
           "**/*secret*",
           "**/*credential*",
-          ".github/workflows/**"
+          "**/.github/workflows/**"
         ]
       }
     },
@@ -35,7 +35,7 @@
           "**/crypto/**",
           "**/*secret*",
           "**/*credential*",
-          ".github/workflows/**"
+          "**/.github/workflows/**"
         ],
         "max_files": 8
       }

@@ -15,8 +15,8 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingRules {
-    /// Path globs, relative to the repository root (`**/auth/**`): a brief naming a file
-    /// that matches one is advised against. `*` does not cross a `/`.
+    /// Repository-relative globs matched against each path and its ancestors, ignoring
+    /// ASCII case. `*` stays within one component. `**/auth/**` includes `auth` itself.
     #[serde(default)]
     pub keep_on_lead: Vec<String>,
     /// The most files a delegated brief should name; `None` for no limit.
@@ -53,15 +53,18 @@ impl Router {
     /// `keep_on_lead` glob (the first such file and glob are named) or when the brief names
     /// more files than `max_files`.
     pub fn advise(brief: &TaskBrief, rules: &RoutingRules) -> Advice {
-        let globs: Vec<(&str, Glob)> = rules
+        let globs: Vec<_> = rules
             .keep_on_lead
             .iter()
-            .filter_map(|g| Some((g.as_str(), glob(g)?)))
+            .filter_map(|g| Some((g.as_str(), glob(g)?.compile_matcher())))
             .collect();
         for file in &brief.files {
             let rel = relative(file);
             for (text, g) in &globs {
-                if g.compile_matcher().is_match(rel) {
+                if rel
+                    .ancestors()
+                    .any(|p| !p.as_os_str().is_empty() && g.is_match(p))
+                {
                     return Advice::KeepOnLead {
                         why: format!(
                             "the brief names {}, which this level's routing rules keep on the \
@@ -87,10 +90,12 @@ impl Router {
     }
 }
 
-/// A glob as the rules read it: `*` stays inside one path component, `**` crosses them.
+/// Matching ancestors already covers descendants, so match `dir/**` on `dir` itself.
 fn glob(pattern: &str) -> Option<Glob> {
+    let pattern = pattern.strip_suffix("/**").unwrap_or(pattern);
     GlobBuilder::new(pattern)
         .literal_separator(true)
+        .case_insensitive(true)
         .build()
         .ok()
 }

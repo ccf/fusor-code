@@ -1682,7 +1682,7 @@ fn p_max_level_raises_both_efforts() {
     let out = run_with_openai(&env, "in-place", &["--level", "max"]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     let v = json_out(&out.stdout);
-    assert_eq!(v["fusor"]["profile"], "opus-luna@1/max", "{v:#}");
+    assert_eq!(v["fusor"]["profile"], "opus-luna@2/max", "{v:#}");
     let lead_reqs: Vec<Value> = env.requests().iter().map(body).collect();
     assert!(
         lead_reqs

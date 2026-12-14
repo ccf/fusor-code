@@ -1224,7 +1224,7 @@ mod tests {
         let outcome = TurnOutcome::Completed { text: "hi".into() };
         let run = RunInfo {
             delegation: "off: --no-delegate",
-            profile: "generic@1/standard",
+            profile: "generic@2/standard",
             approve_exec_config: false,
             report: None,
             landings: &[],

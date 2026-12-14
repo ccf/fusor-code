@@ -46,6 +46,63 @@ fn brief_touching_keep_on_lead_glob_is_advised_against() {
 }
 
 #[test]
+fn a_protected_directory_matches_itself_and_its_children() {
+    for dir in ["auth", "security", "crypto", ".github/workflows"] {
+        for path in [format!("src/{dir}"), dir.to_owned()] {
+            assert_kept_by_all_levels(&path);
+            assert_kept_by_all_levels(&format!("{path}/nested/file.rs"));
+        }
+    }
+    let b = brief(
+        &["src/author/list.rs", "docs/authoring.md"],
+        &["true"],
+        false,
+    );
+    assert_eq!(
+        Router::advise(&b, &rules(&["**/auth/**"], None)),
+        Advice::Delegate
+    );
+}
+
+#[test]
+fn a_protected_word_matches_in_any_path_component() {
+    for path in [
+        "secrets/keys.rs",
+        "src/my_credentials/store/key.rs",
+        "src/client_secret.rs",
+    ] {
+        assert_kept_by_all_levels(path);
+    }
+}
+
+#[test]
+fn routing_globs_ignore_ascii_case() {
+    for path in [
+        "src/Auth/login.rs",
+        "src/SECRET.txt",
+        "CredentialStore/key.rs",
+    ] {
+        assert_kept_by_all_levels(path);
+    }
+}
+
+fn assert_kept_by_all_levels(path: &str) {
+    let b = brief(&[path], &["true"], false);
+    for p in profile::builtins() {
+        for level in [profile::LevelName::Standard, profile::LevelName::Max] {
+            assert!(
+                matches!(
+                    Router::advise(&b, &p.level(level).routing),
+                    Advice::KeepOnLead { .. }
+                ),
+                "{} delegated {path}",
+                p.label(level)
+            );
+        }
+    }
+}
+
+#[test]
 fn brief_over_max_files_is_advised_against() {
     let r = rules(&[], Some(2));
     let two = brief(&["a.rs", "b.rs"], &["true"], false);

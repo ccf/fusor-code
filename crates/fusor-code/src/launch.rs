@@ -774,13 +774,13 @@ mod tests {
             let Ok(launch) = prepare_in(f.process(), &args(&argv), kind).await else {
                 panic!("the {kind:?} launch failed");
             };
-            assert_eq!(launch.profile, "opus-haiku@1/standard");
+            assert_eq!(launch.profile, "opus-haiku@2/standard");
             assert_eq!(launch.cfg.effort, Effort::Medium);
             let argv = ["-p", "hi", "--land", "hold", "--trust", "--level", "max"];
             let Ok(launch) = prepare_in(f.process(), &args(&argv), kind).await else {
                 panic!("the {kind:?} launch at max failed");
             };
-            assert_eq!(launch.profile, "opus-haiku@1/max");
+            assert_eq!(launch.profile, "opus-haiku@2/max");
             assert_eq!(launch.cfg.effort, Effort::High, "{kind:?}");
         }
     }

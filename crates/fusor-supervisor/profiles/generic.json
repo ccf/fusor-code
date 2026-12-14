@@ -1,6 +1,6 @@
 {
   "name": "generic",
-  "version": 1,
+  "version": 2,
   "lead": null,
   "sidekick": null,
   "levels": {
@@ -15,7 +15,7 @@
           "**/crypto/**",
           "**/*secret*",
           "**/*credential*",
-          ".github/workflows/**"
+          "**/.github/workflows/**"
         ]
       }
     },
@@ -35,7 +35,7 @@
           "**/crypto/**",
           "**/*secret*",
           "**/*credential*",
-          ".github/workflows/**"
+          "**/.github/workflows/**"
         ],
         "max_files": 8
       }

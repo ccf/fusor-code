@@ -1,6 +1,6 @@
 {
   "name": "opus-haiku",
-  "version": 1,
+  "version": 2,
   "lead": "anthropic:claude-opus-5-5",
   "sidekick": "anthropic:claude-haiku-5-5",
   "levels": {
@@ -15,7 +15,7 @@
           "**/crypto/**",
           "**/*secret*",
           "**/*credential*",
-          ".github/workflows/**"
+          "**/.github/workflows/**"
         ]
       }
     },
@@ -35,7 +35,7 @@
           "**/crypto/**",
           "**/*secret*",
           "**/*credential*",
-          ".github/workflows/**"
+          "**/.github/workflows/**"
         ],
         "max_files": 8
       }
