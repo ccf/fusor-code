@@ -264,6 +264,8 @@ fn left_json(r: &RunReport, tag: &str, run: &RunInfo<'_>) -> Value {
 pub struct RunInfo<'a> {
     /// `on`, `off: --no-delegate` or `off: <reason>` (Ruling 77).
     pub delegation: &'a str,
+    /// The pairing profile and level, `<name>@<version>/<level>`.
+    pub profile: &'a str,
     /// `--approve-exec-config` (Ruling 68).
     pub approve_exec_config: bool,
     /// What the run left, when it delegated.
@@ -335,6 +337,7 @@ pub fn result_json(
             // Lead plus sidekicks is `total_cost_usd`; this is the sidekicks' part.
             "sidekick_usd": s.sidekick_usd.map(|c| c.to_string()),
             "delegation": run.delegation,
+            "profile": run.profile,
             "approve_exec_config": run.approve_exec_config,
         },
     })

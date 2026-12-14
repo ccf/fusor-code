@@ -30,6 +30,7 @@ use fusor_provider::{MissingProvider, Providers};
 use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore, StoreError};
 use fusor_supervisor::landing::{self, LandingState, PendingMerge};
+use fusor_supervisor::profile::{self, LevelName, Profile};
 use fusor_supervisor::queue::QueueDeps;
 use fusor_supervisor::reconcile::{self, ReconcileReport};
 use fusor_supervisor::{
@@ -362,9 +363,14 @@ pub struct RunArgs {
     /// the `model` setting, else the default pairing's lead).
     #[arg(long)]
     pub(crate) model: Option<String>,
-    /// Reasoning effort (default `medium`, or the `effortLevel` setting).
+    /// The lead's per-request reasoning effort (default: the `effortLevel` setting, else the
+    /// level's).
     #[arg(long, value_enum)]
     pub(crate) effort: Option<EffortArg>,
+    /// standard or max: the pairing profile's level, which sets both models' efforts and the
+    /// delegation limits (default: the `profile.level` setting, else standard).
+    #[arg(long, value_name = "LEVEL", value_parser = parse_level)]
+    pub(crate) level: Option<LevelName>,
     /// Stop after this many model turns.
     #[arg(long)]
     pub(crate) max_turns: Option<u32>,
@@ -414,6 +420,32 @@ impl From<EffortArg> for Effort {
             EffortArg::Max => Self::Max,
         }
     }
+}
+
+fn parse_level(s: &str) -> Result<LevelName, String> {
+    s.parse().map_err(|e| format!("{e}"))
+}
+
+/// The run's pairing profile and level. The profile is the built-in one for the lead and
+/// the sidekick, or, when the run has no sidekick, the default pairing's sidekick for the
+/// keys present; `generic` when neither is a shipped pairing. The level is `--level`, else
+/// the Fusor setting `profile.level`, else Standard.
+pub(crate) fn run_profile(
+    level_flag: Option<LevelName>,
+    settings: &MergedSettings,
+    lead: &ModelRef,
+    sidekick: Option<&ModelRef>,
+    available: &BTreeSet<ProviderId>,
+) -> (&'static Profile, LevelName) {
+    let paired = default_pairing(available).ok().map(|p| p.sidekick);
+    let profile = match sidekick.or(paired.as_ref()) {
+        Some(s) => profile::for_pairing(lead, s),
+        None => profile::generic(),
+    };
+    let level = level_flag
+        .or_else(|| settings.profile_level()?.parse().ok())
+        .unwrap_or_default();
+    (profile, level)
 }
 
 fn parse_budget(s: &str) -> Result<Decimal, String> {
@@ -801,6 +833,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         approve_exec_config,
         meter,
         requests: _,
+        profile,
     } = launch;
     // `-p` always has its prompt.
     let prompt = prompt.unwrap_or_default();
@@ -886,6 +919,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     };
     let run = RunInfo {
         delegation: &delegation,
+        profile: &profile,
         approve_exec_config,
         report: report.as_ref(),
         landings: &landings,
@@ -1190,6 +1224,7 @@ mod tests {
         let outcome = TurnOutcome::Completed { text: "hi".into() };
         let run = RunInfo {
             delegation: "off: --no-delegate",
+            profile: "generic@1/standard",
             approve_exec_config: false,
             report: None,
             landings: &[],

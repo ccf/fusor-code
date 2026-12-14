@@ -1,0 +1,25 @@
+{
+  "name": "opus-haiku",
+  "version": 1,
+  "lead": "anthropic:claude-opus-5-5",
+  "sidekick": "anthropic:claude-haiku-5-5",
+  "levels": {
+    "standard": {
+      "lead_effort": "medium",
+      "sidekick_effort": "medium",
+      "limits": {},
+      "routing": {}
+    },
+    "max": {
+      "lead_effort": "high",
+      "sidekick_effort": "high",
+      "limits": {
+        "max_attempts": 3,
+        "lead_decisions": 5,
+        "step_budget_max_cents": 2000,
+        "step_budget_max_s": 10800
+      },
+      "routing": {}
+    }
+  }
+}

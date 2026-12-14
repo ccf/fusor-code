@@ -1,0 +1,25 @@
+{
+  "name": "opus-luna-openrouter",
+  "version": 1,
+  "lead": "openrouter:anthropic/claude-opus-5.5",
+  "sidekick": "openrouter:openai/gpt-6-luna",
+  "levels": {
+    "standard": {
+      "lead_effort": "medium",
+      "sidekick_effort": "medium",
+      "limits": {},
+      "routing": {}
+    },
+    "max": {
+      "lead_effort": "high",
+      "sidekick_effort": "xhigh",
+      "limits": {
+        "max_attempts": 3,
+        "lead_decisions": 5,
+        "step_budget_max_cents": 2000,
+        "step_budget_max_s": 10800
+      },
+      "routing": {}
+    }
+  }
+}

@@ -9,7 +9,8 @@
 //! delegation, gives the lead its tools and inbox, and runs each task's sidekick, and
 //! [`queue`] merges accepted results into the integration branch one at a time, and
 //! [`landing`] lands merged work in the user's tree. [`end_run`] ends a run, and [`reconcile`]
-//! recovers the sessions a crash left.
+//! recovers the sessions a crash left. [`profile`] holds the built-in pairing profiles and
+//! their Standard and Max levels.
 
 pub mod admit;
 mod approvals;
@@ -26,6 +27,7 @@ pub mod limits;
 pub mod machine;
 pub mod manifest;
 pub mod packet;
+pub mod profile;
 pub mod protected;
 pub mod queue;
 pub mod reconcile;

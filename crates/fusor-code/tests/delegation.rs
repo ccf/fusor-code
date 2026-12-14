@@ -1667,3 +1667,35 @@ fn live_openrouter_smoke() {
     assert!(decimal(&v["fusor"]["total_cost_usd"]) <= Decimal::from_str("0.50").unwrap());
     assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
 }
+
+#[test]
+fn p_max_level_raises_both_efforts() {
+    // Opus with Luna at Max: the lead's requests carry Max's lead effort and the sidekick's
+    // carry its sidekick effort, through the OpenAI provider's clamp.
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![(
+        LEAD,
+        lead_delegates(&brief(&["a.txt"], &[CHECK], false)),
+    )]);
+    env.script_openai(openai_sidekick(&[("a.txt", "broken", "fixed")]));
+    let out = run_with_openai(&env, "in-place", &["--level", "max"]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["profile"], "opus-luna@1/max", "{v:#}");
+    let lead_reqs: Vec<Value> = env.requests().iter().map(body).collect();
+    assert!(
+        lead_reqs
+            .iter()
+            .all(|b| b["output_config"]["effort"] == "high"),
+        "{lead_reqs:#?}"
+    );
+    let side_reqs: Vec<Value> = env.openai_requests().iter().map(body).collect();
+    assert!(!side_reqs.is_empty());
+    assert!(
+        side_reqs
+            .iter()
+            .all(|b| b["reasoning"]["effort"] == "xhigh"),
+        "{side_reqs:#?}"
+    );
+}

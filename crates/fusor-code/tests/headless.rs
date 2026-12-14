@@ -1496,3 +1496,77 @@ fn p_retired_lead_names_the_replacement() {
         "{err}"
     );
 }
+
+// ---- Standard and Max levels (plan 3, Task 10) ----
+
+/// The lead's first request's `output_config.effort` for a run with `args`, and the JSON
+/// result.
+fn lead_effort_with(env: &Env, args: &[&str]) -> (Value, Value) {
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--output-format", "json"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let reqs = env.requests();
+    let effort = body(reqs.last().unwrap())["output_config"]["effort"].clone();
+    (effort, json_out(&out.stdout))
+}
+
+#[test]
+fn effort_flag_still_overrides_lead_effort() {
+    // Max raises the lead's per-request effort over Standard's medium.
+    let (effort, _) = lead_effort_with(&Env::new(), &["--level", "max"]);
+    assert_eq!(effort, "high");
+    // `--effort` still sets the lead's per-request effort, and wins over the level.
+    let (effort, _) = lead_effort_with(&Env::new(), &["--level", "max", "--effort", "low"]);
+    assert_eq!(effort, "low");
+    // So does Claude Code's `effortLevel`, which keeps its per-request meaning.
+    let env = Env::new();
+    env.write_claude_settings(json!({"effortLevel": "low"}));
+    let (effort, _) = lead_effort_with(&env, &["--level", "max"]);
+    assert_eq!(effort, "low");
+    // `--effort max` is still the per-request effort, never the level.
+    let (effort, v) = lead_effort_with(&Env::new(), &["--effort", "max"]);
+    assert_eq!(effort, "max");
+    assert!(
+        v["fusor"]["profile"]
+            .as_str()
+            .unwrap()
+            .ends_with("/standard"),
+        "{v:#}"
+    );
+}
+
+#[test]
+fn p_reports_profile_and_level() {
+    // An Anthropic key alone pairs Opus with Haiku.
+    let (_, v) = lead_effort_with(&Env::new(), &[]);
+    assert_eq!(v["fusor"]["profile"], "opus-haiku@1/standard", "{v:#}");
+    let (_, v) = lead_effort_with(&Env::new(), &["--level", "max"]);
+    assert_eq!(v["fusor"]["profile"], "opus-haiku@1/max", "{v:#}");
+    // The Fusor setting `profile.level` picks the level, and the flag wins over it.
+    let env = Env::new();
+    env.write_fusor_settings(json!({"profile": {"level": "max"}}));
+    let (effort, v) = lead_effort_with(&env, &[]);
+    assert_eq!(v["fusor"]["profile"], "opus-haiku@1/max", "{v:#}");
+    assert_eq!(effort, "high");
+    let (_, v) = lead_effort_with(&env, &["--level", "standard"]);
+    assert_eq!(v["fusor"]["profile"], "opus-haiku@1/standard", "{v:#}");
+    // A named pairing that ships no profile runs the generic one.
+    let (_, v) = lead_effort_with(&Env::new(), &["--model", "claude-sonnet-5-5"]);
+    assert_eq!(v["fusor"]["profile"], "generic@1/standard", "{v:#}");
+    // An unknown level is a usage error before any request.
+    let env = Env::new();
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--level", "ultra"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(env.requests().is_empty());
+}

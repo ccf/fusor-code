@@ -70,6 +70,7 @@ pub const FUSOR_KEYS: &[&str] = &[
     "lead.model",
     "sidekick.model",
     "sidekick.keepRemoteCredentials",
+    "profile.level",
     // Fusor's sandbox, honoured only from `~/.fusor/settings.json` (Ruling S38).
     "sandbox.enabled",
     "sandbox.network.allowedHosts",
@@ -646,6 +647,16 @@ impl MergedSettings {
             .map(str::to_owned)
     }
 
+    /// From `profile.level`, set in a Fusor-layer file: `standard` or `max`, the pairing
+    /// profile's level (plan 3, Task 10). Claude Code's `effortLevel` is the per-request
+    /// effort, not this.
+    pub fn profile_level(&self) -> Option<String> {
+        self.value
+            .pointer("/profile/level")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     /// From `sidekick.model`, set in a Fusor-layer file (Ruling 10).
     pub fn sidekick_model(&self) -> Option<String> {
         self.value
@@ -1195,7 +1206,7 @@ fn cache_tier(v: &Value) -> Option<CacheTtl> {
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 15] = [
+    let checks: [(&[&str], &str, Check); 16] = [
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()
@@ -1248,6 +1259,9 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
         ),
         (&["lead", "model"], "a string", Value::is_string),
         (&["sidekick", "model"], "a string", Value::is_string),
+        (&["profile", "level"], "standard or max", |v| {
+            matches!(v.as_str(), Some("standard" | "max"))
+        }),
         (
             &["sidekick", "keepRemoteCredentials"],
             "a boolean",
