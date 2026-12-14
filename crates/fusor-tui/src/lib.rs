@@ -99,8 +99,8 @@ pub type CacheTier = Arc<dyn Fn(&ModelRef) -> CacheTtl + Send + Sync>;
 pub struct ChatEnd {
     /// The exit code.
     pub code: u8,
-    /// What the supervisor's end of the run left, when it ended the run; `fusor` reports it
-    /// once the terminal is back.
+    /// What the supervisor left after pending landings settled. `fusor` reports it once
+    /// the terminal is back.
     pub report: Option<RunReport>,
     /// `/clear` ended it: `fusor` starts a new session (Ruling T12).
     pub clear: bool,
@@ -208,7 +208,7 @@ struct Ended {
     /// The person quit after interrupting the lead: the session's last turn was interrupted,
     /// but the session ended as they asked.
     quit: bool,
-    /// What the supervisor's end of the run left, when it ended the run.
+    /// What the supervisor left after pending landings settled.
     report: Option<RunReport>,
     /// `/clear` ended the session.
     cleared: bool,
@@ -627,15 +627,17 @@ impl<B: Backend> Chat<B> {
                 landing_outcomes.push(self.app.landings.resolved(&done));
             }
         }
-        // Resolves can change either group of held landings. A late switch from
-        // Park to Cancel can also change the tasks in the report.
-        if let (Some(sup), Some(report)) = (&self.sup, &mut report) {
+        // A quit with only a resolve in flight skipped end_run. The landing may still
+        // be held. A late switch from Park to Cancel can also change the reported tasks.
+        if let Some(sup) = &self.sup {
             let now = sup.run_report();
-            if self.cancelling.is_some() {
-                *report = now;
-            } else {
-                report.held = now.held;
-                report.tree_moved = now.tree_moved;
+            match &mut report {
+                None => report = now.needs_you().then_some(now),
+                Some(r) if self.cancelling.is_some() => *r = now,
+                Some(r) => {
+                    r.held = now.held;
+                    r.tree_moved = now.tree_moved;
+                }
             }
         }
         self.app.transcript.finish();

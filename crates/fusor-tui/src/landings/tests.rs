@@ -816,7 +816,7 @@ async fn each_quit_choice_waits_for_a_resolve_in_flight() {
     }
 }
 
-async fn park_with_a_held_landing(fx: &Fx) -> Chat<TestBackend> {
+async fn chat_with_a_held_landing(fx: &Fx) -> Chat<TestBackend> {
     let (mut c, _sup, side) = run(
         fx,
         &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
@@ -826,10 +826,37 @@ async fn park_with_a_held_landing(fx: &Fx) -> Chat<TestBackend> {
     c.send("thanks");
     c.pump_until(|c| has(&c.committed(), "› thanks") && !c.app.busy)
         .await;
+    c
+}
+
+async fn park_with_a_held_landing(fx: &Fx) -> Chat<TestBackend> {
+    let mut c = chat_with_a_held_landing(fx).await;
     c.send("/quit");
     assert!(c.app.quit_dialog.is_some(), "{}", c.screen());
     c.on_event(key(KeyCode::Char('p')));
     c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_still_held_after_its_apply_finishes_during_quit_exits_needs_you() {
+    let fx = fixture();
+    let mut c = chat_with_a_held_landing(&fx).await;
+    let gate = fusor_git::LandingLock::for_tests(&fx.fusor, &fx.repo).unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("a");
+    assert_eq!(c.app.landings.row().as_deref(), Some("L1: applying…"));
+    c.send("/quit");
+    assert!(c.app.quitting && c.app.end_choice.is_none());
+
+    // The apply clears the flag but finds the person's edit in its fresh snapshot.
+    fs::write(fx.user.join("build.rs"), "mine\n").unwrap();
+    let ended = finish_after_apply(&fx, c, gate).await;
+    assert!(has(&ended.landing_outcomes, "L1 is still held"));
+    assert_eq!(ended.code, 7);
+    let report = ended.report.expect("the held landing is reported");
+    assert_eq!(report.tree_moved, [LandingId(1)]);
+    assert!(report.held.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
