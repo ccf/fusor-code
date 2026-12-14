@@ -27,9 +27,10 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
-use crate::cache::RequestCache;
 use crate::errors::classify_openrouter;
-use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
+use crate::provider::{
+    ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids, wire_bytes,
+};
 
 pub use request::{build_body, claude_upstream};
 
@@ -129,13 +130,12 @@ impl Provider for OpenRouterProvider {
         &self,
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
-        let body =
-            serde_json::to_vec(&build_body(req, self.zdr)).expect("a JSON value always serializes");
+        let (body, cache) = request::build(req, self.zdr);
         let resp = self
             .client
             .post(self.endpoint()?)
             .headers(self.headers()?)
-            .body(body)
+            .body(wire_bytes(body))
             .send()
             .await
             .map_err(|e| {
@@ -165,7 +165,6 @@ impl Provider for OpenRouterProvider {
                 format!("expected an event stream, got content-type {content_type:?}"),
             ));
         }
-        let cache = RequestCache::new(self.id(), &req.model, req.cache_ttl);
         Ok(sse::events(resp.bytes_stream(), cache))
     }
 

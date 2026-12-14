@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use fusor_protocol::{CacheTtl, ContentBlock, Effort, ErrorClass, Message, Role, Usage};
+use fusor_protocol::{CacheIntent, ContentBlock, Effort, ErrorClass, Message, Role, Usage};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::errors::{RetryAction, classify_anthropic, retry_action};
 use fusor_provider::retry::{Clock, FakeClock, RetryPolicy, with_retries};
@@ -522,7 +522,7 @@ fn request() -> ModelRequest {
         tools: vec![],
         max_tokens: 1024,
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         session_key: None,
     }
 }

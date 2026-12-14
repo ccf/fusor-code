@@ -5,7 +5,7 @@ use std::fmt;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{CacheIntent, CacheTier};
+use crate::{CacheIntent, CacheTier, present};
 
 /// Write counts indexed by tier. A running total can include every provider at once.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -101,13 +101,6 @@ pub struct Usage {
 
 impl<'de> Deserialize<'de> for Usage {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Only an absent key defaults to None. An explicit null is a malformed count or map.
-        fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
-            d: D,
-        ) -> Result<Option<T>, D::Error> {
-            T::deserialize(d).map(Some)
-        }
-
         #[derive(Deserialize)]
         struct LoggedUsage {
             input: u64,

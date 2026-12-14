@@ -27,9 +27,10 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
-use crate::cache::RequestCache;
 use crate::errors::classify_openai;
-use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
+use crate::provider::{
+    ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids, wire_bytes,
+};
 
 pub use request::{APPLY_PATCH, ITEM_ID_KEY, build_body, effort_for};
 
@@ -124,12 +125,12 @@ impl Provider for OpenAiProvider {
         &self,
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
-        let body = serde_json::to_vec(&build_body(req)).expect("a JSON value always serializes");
+        let (body, cache) = request::build(req);
         let resp = self
             .client
             .post(self.endpoint()?)
             .headers(self.headers()?)
-            .body(body)
+            .body(wire_bytes(body))
             .send()
             .await
             .map_err(|e| {
@@ -159,7 +160,6 @@ impl Provider for OpenAiProvider {
                 format!("expected an event stream, got content-type {content_type:?}"),
             ));
         }
-        let cache = RequestCache::new(self.id(), &req.model, req.cache_ttl);
         Ok(sse::events(resp.bytes_stream(), cache))
     }
 

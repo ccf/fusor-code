@@ -16,8 +16,8 @@ use fusor_eval::runner::{AgentSpec, LocalTestbed, Testbed};
 use fusor_eval::runner::{Exit, logged_spend, run_timed};
 use fusor_eval::swebench;
 use fusor_protocol::{
-    BlobRef, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId, RequestMeta,
-    Role, SessionMeta, StopReason, Usage,
+    BlobRef, CacheIntent, CacheTier, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId,
+    RequestMeta, Role, SessionMeta, StopReason, Usage,
 };
 use fusor_store::{LogRecord, SCHEMA_VERSION, SessionStore};
 use rust_decimal::Decimal;
@@ -497,7 +497,8 @@ fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
             model: "claude-opus-5-5".into(),
         },
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
+        cache_tier: CacheTier::H1,
         unattended: true,
         fusor_version: "0.0.1".into(),
         parent: None,
@@ -510,7 +511,8 @@ fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
         model: "claude-opus-5-5".into(),
         request: RequestMeta {
             effort: Effort::Medium,
-            cache_ttl: CacheTtl::OneHour,
+            cache_intent: CacheIntent::Long,
+            cache_tier: CacheTier::H1,
             max_tokens: 64_000,
             prefix: BlobRef {
                 sha256: "a".repeat(64),
@@ -1919,7 +1921,8 @@ fn meta_of(model: &str, parent: Option<(&str, u32)>) -> SessionMeta {
             model: model.into(),
         },
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
+        cache_tier: CacheTier::H1,
         unattended: true,
         fusor_version: "0.0.1".into(),
         parent: parent.map(|(s, t)| fusor_protocol::ParentRef {
@@ -1959,7 +1962,8 @@ fn model_turn(model: &str, cost: Decimal) -> LogEvent {
         model: model.into(),
         request: RequestMeta {
             effort: Effort::Medium,
-            cache_ttl: CacheTtl::OneHour,
+            cache_intent: CacheIntent::Long,
+            cache_tier: CacheTier::H1,
             max_tokens: 64_000,
             prefix: BlobRef {
                 sha256: "a".repeat(64),

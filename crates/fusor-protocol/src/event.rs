@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::message::Message;
 use crate::task::TaskId;
 use crate::usage::{Effort, ModelRef, StopReason, Usage};
+use crate::{CacheIntent, CacheTier, present};
 
 /// A content-addressed blob in the session store, displayed as `fusor://blob/<sha256>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -69,47 +70,131 @@ pub enum Decision {
     },
 }
 
-/// Prompt-cache lifetime, serialized as the API's `ttl` values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum CacheTtl {
-    #[serde(rename = "5m")]
-    FiveMinutes,
-    #[serde(rename = "1h")]
-    OneHour,
+/// Both kinds of metadata accept an old TTL or the new pair, never a mixture.
+#[derive(Deserialize)]
+struct LoggedCache {
+    #[serde(default, deserialize_with = "present")]
+    cache_ttl: Option<CacheTier>,
+    #[serde(default, deserialize_with = "present")]
+    cache_intent: Option<CacheIntent>,
+    #[serde(default, deserialize_with = "present")]
+    cache_tier: Option<CacheTier>,
+}
+
+impl LoggedCache {
+    fn pair<E: serde::de::Error>(self) -> Result<(CacheIntent, CacheTier), E> {
+        match (self.cache_ttl, self.cache_intent, self.cache_tier) {
+            // Keep the old name. Only the reader knows the model's family.
+            (Some(tier @ (CacheTier::M5 | CacheTier::H1)), None, None) => Ok((tier.intent(), tier)),
+            (None, Some(intent), Some(tier))
+                if tier != CacheTier::Auto && tier.intent() != intent =>
+            {
+                Err(E::custom("cache_intent and cache_tier disagree"))
+            }
+            (None, Some(intent), Some(tier)) => Ok((intent, tier)),
+            _ => Err(E::custom(
+                "expected cache_ttl (5m or 1h) or both cache_intent and cache_tier",
+            )),
+        }
+    }
 }
 
 /// The settings of one model request.
 ///
 /// `prefix` is the blob of the request's `tools` and `system` JSON exactly as sent, and
 /// `message_count` is how many messages the request carried.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestMeta {
     pub effort: Effort,
-    pub cache_ttl: CacheTtl,
+    pub cache_intent: CacheIntent,
+    pub cache_tier: CacheTier,
     pub max_tokens: u32,
     pub prefix: BlobRef,
     pub message_count: u32,
 }
 
+impl<'de> Deserialize<'de> for RequestMeta {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct LoggedRequest {
+            effort: Effort,
+            #[serde(flatten)]
+            cache: LoggedCache,
+            max_tokens: u32,
+            prefix: BlobRef,
+            message_count: u32,
+        }
+
+        let r = LoggedRequest::deserialize(d)?;
+        let (cache_intent, cache_tier) = r.cache.pair()?;
+        Ok(Self {
+            effort: r.effort,
+            cache_intent,
+            cache_tier,
+            max_tokens: r.max_tokens,
+            prefix: r.prefix,
+            message_count: r.message_count,
+        })
+    }
+}
+
 /// Session metadata, written to `meta.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionMeta {
     pub created_at: DateTime<Utc>,
     pub cwd: PathBuf,
     pub project_root: PathBuf,
     pub model: ModelRef,
     pub effort: Effort,
-    pub cache_ttl: CacheTtl,
+    pub cache_intent: CacheIntent,
+    pub cache_tier: CacheTier,
     pub unattended: bool,
     pub fusor_version: String,
     /// The task a sidekick session works on; `None` for a lead.
-    #[serde(default)]
     pub parent: Option<ParentRef>,
-    #[serde(default)]
     pub role: AgentRole,
     /// Whether the run approved executable-config changes up front (`--approve-exec-config`).
-    #[serde(default)]
     pub approve_exec_config: bool,
+}
+
+impl<'de> Deserialize<'de> for SessionMeta {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct LoggedSession {
+            created_at: DateTime<Utc>,
+            cwd: PathBuf,
+            project_root: PathBuf,
+            model: ModelRef,
+            effort: Effort,
+            #[serde(flatten)]
+            cache: LoggedCache,
+            unattended: bool,
+            fusor_version: String,
+            #[serde(default)]
+            parent: Option<ParentRef>,
+            #[serde(default)]
+            role: AgentRole,
+            #[serde(default)]
+            approve_exec_config: bool,
+        }
+
+        let s = LoggedSession::deserialize(d)?;
+        let (cache_intent, cache_tier) = s.cache.pair()?;
+        Ok(Self {
+            created_at: s.created_at,
+            cwd: s.cwd,
+            project_root: s.project_root,
+            model: s.model,
+            effort: s.effort,
+            cache_intent,
+            cache_tier,
+            unattended: s.unattended,
+            fusor_version: s.fusor_version,
+            parent: s.parent,
+            role: s.role,
+            approve_exec_config: s.approve_exec_config,
+        })
+    }
 }
 
 /// The lead session, task and attempt a sidekick session belongs to.

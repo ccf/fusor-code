@@ -11,7 +11,7 @@ use fusor_agent::{
     Answered, ApprovalRequest, Approver, ChannelApprover, CreatedSession, DenyAll, LeadConfig,
     ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at, lead_system_prompt,
 };
-use fusor_config::{OnDemand, TrustState, load_launch_instructions, load_settings};
+use fusor_config::{MergedSettings, OnDemand, TrustState, load_launch_instructions, load_settings};
 use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
@@ -35,7 +35,7 @@ use url::Url;
 
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
-    DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_tier, cancel_on_signals,
+    DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_intent, cancel_on_signals,
     choose_models, destinations, key_var, parse_budget, policy_loader, provider_keys, run_limits,
     run_profile, start_delegation, stored_keys,
 };
@@ -157,8 +157,10 @@ pub(crate) struct Launch {
     pub profile: String,
     /// The sidekicks' model, when the run delegates.
     pub sidekick: Option<ModelRef>,
-    /// The cache tier a model gets from these settings, for a `/model` switch.
-    pub cache_tier: fusor_tui::CacheTier,
+    /// The cache intent for a model selected with `/model`.
+    pub cache_intent: fusor_tui::TierChoice,
+    /// Explains a named cache tier the selected model cannot use.
+    pub cache_note: Option<String>,
     /// Whether `deps.session` is an earlier session reopened, to continue it.
     pub resumed: bool,
     /// What reconcile did before a resumed session was reopened, when it ran.
@@ -191,6 +193,18 @@ pub(crate) fn keys_and_scanner(launch: &Process) -> (ProviderKeys, Arc<Scanner>)
     let keys = provider_keys(&launch.env, &stored_keys(&launch.paths.fusor_dir));
     let scanner = Scanner::new(KnownSecrets::from_env(&launch.env, &keys.secrets()));
     (keys, Arc::new(scanner))
+}
+
+/// A named tier can be valid for the provider but unavailable on this model.
+fn cache_note(settings: &MergedSettings, m: &ModelRef) -> Option<String> {
+    let provider = m.provider.as_str();
+    let pin = settings.pinned_cache_tier(provider)?;
+    let tier = fusor_provider::cache::family(m.provider, &m.model)
+        .resolve(settings.cache_intent(provider)?);
+    (tier != pin).then(|| format!(
+        "{m} uses the {} cache tier because it does not offer the {} tier set by providers.{provider}.cacheTtl.",
+        tier.as_str(), pin.as_str()
+    ))
 }
 
 /// [`prepare_in`], continuing the session `resume` when it is given.
@@ -511,7 +525,11 @@ async fn prepare_resuming(
             scanner: scanner.clone(),
         }));
     }
+    let lead_note = cache_note(&settings, &model);
     if print {
+        if let Some(note) = &lead_note {
+            eprintln!("fusor: {note}");
+        }
         eprintln!(
             "fusor: sending code to {}",
             destinations(&model, sidekick.as_ref())
@@ -527,19 +545,13 @@ async fn prepare_resuming(
     // The lead compacts at 85% of its window, or of `autoCompactWindow` when smaller; with no
     // known window it never compacts at a threshold, and says so once.
     let window = prices.lookup_ref(&model).and_then(|p| p.context_window);
-    if window.is_none() && settings.auto_compact_enabled() {
-        eprintln!(
-            "fusor: compaction is off: the context window of {model} is unknown; add \
-             `context_window` to its entry in ~/.fusor/prices.json"
-        );
-    }
     let compact_at = compact_at(
         window,
         settings.auto_compact_enabled(),
         settings.auto_compact_window(),
     );
     let mut cfg = LeadConfig {
-        cache_ttl: cache_tier(&settings, &model, print && !may_delegate),
+        cache_intent: cache_intent(&settings, &model, print && !may_delegate),
         model,
         effort,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
@@ -602,7 +614,7 @@ async fn prepare_resuming(
                 overlay: overlay.clone(),
                 meta: meta.clone(),
                 sidekick: SidekickConfig {
-                    cache_ttl: cache_tier(&settings, &sidekick, false),
+                    cache_intent: cache_intent(&settings, &sidekick, false),
                     model: sidekick,
                     effort: level.sidekick_effort,
                     keep_remote: settings.keep_remote_credentials(),
@@ -619,25 +631,40 @@ async fn prepare_resuming(
                 fusorignore,
                 resume,
             };
-            let d =
-                start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?;
-            if d.on.is_none() {
-                eprintln!("fusor: delegation {}", d.status);
-                // Delegation can still fall back after discovering a usable repo.
-                if print {
-                    cfg.cache_ttl = cache_tier(&settings, &cfg.model, true);
-                    meta.cache_ttl = cfg.cache_ttl;
-                }
-            }
-            d
+            start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?
         }
-        (_, Err(e)) if !args.no_delegate => {
-            let d = Delegation::off(e, None);
-            eprintln!("fusor: delegation {}", d.status);
-            d
-        }
+        (_, Err(e)) if !args.no_delegate => Delegation::off(e, None),
         _ => Delegation::off("--no-delegate", None),
     };
+    // Delegation can still fall back after discovering a usable repo.
+    if print && may_delegate && delegation.on.is_none() {
+        cfg.cache_intent = cache_intent(&settings, &cfg.model, true);
+        meta.cache_intent = cfg.cache_intent;
+        meta.cache_tier = cfg.cache_tier();
+    }
+    // Explain each model's cache fallback once, and only for an active sidekick.
+    let sidekick_model = sidekick_model.filter(|_| delegation.on.is_some());
+    let sidekick_note = sidekick_model
+        .as_ref()
+        .filter(|m| *m != &cfg.model)
+        .and_then(|m| cache_note(&settings, m));
+    if print && let Some(note) = &sidekick_note {
+        eprintln!("fusor: {note}");
+    }
+    let cache_note = match (lead_note, sidekick_note) {
+        (Some(lead), Some(sidekick)) => Some(format!("{lead} {sidekick}")),
+        (lead, sidekick) => lead.or(sidekick),
+    };
+    if window.is_none() && settings.auto_compact_enabled() {
+        eprintln!(
+            "fusor: compaction is off: the context window of {} is unknown; add \
+             `context_window` to its entry in ~/.fusor/prices.json",
+            cfg.model
+        );
+    }
+    if !args.no_delegate && delegation.on.is_none() {
+        eprintln!("fusor: delegation {}", delegation.status);
+    }
     let mut reconciled = delegation.reconciled.take();
     let lead_session = match (delegation.lead.take(), resume) {
         (Some(l), _) => l,
@@ -773,8 +800,6 @@ async fn prepare_resuming(
     // The scripted terminal rig never contacts any service.
     #[cfg(all(feature = "test-rig", debug_assertions))]
     let update_check = update_check && !launch.env.contains_key("FUSOR_FAKE_PROVIDER");
-    // The sidekicks' model only where there are sidekicks.
-    let sidekick_model = sidekick_model.filter(|_| sup.is_some());
     Ok(Launch {
         deps,
         cfg,
@@ -790,9 +815,10 @@ async fn prepare_resuming(
         update_check,
         profile: profile.label(level_name),
         sidekick: sidekick_model,
-        cache_tier: {
+        cache_note,
+        cache_intent: {
             let settings = settings.clone();
-            Arc::new(move |m: &ModelRef| cache_tier(&settings, m, false))
+            Arc::new(move |m: &ModelRef| cache_intent(&settings, m, false))
         },
         resumed: resume.is_some(),
         reconciled,
@@ -1199,7 +1225,7 @@ mod tests {
             assert_ne!(turn_cost(&price, &usage), turn_cost(opus, &usage));
             let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
             session
-                .set_model(sonnet.clone(), (launch.cache_tier)(&sonnet))
+                .set_model(sonnet.clone(), (launch.cache_intent)(&sonnet))
                 .unwrap();
             session.run("go on".into(), launch.cancel).await;
             (session.spend_usd(), turn_cost(&price, &usage))
@@ -1261,7 +1287,8 @@ mod tests {
                 model: meta.model.model.clone(),
                 request: RequestMeta {
                     effort: meta.effort,
-                    cache_ttl: meta.cache_ttl,
+                    cache_intent: meta.cache_intent,
+                    cache_tier: meta.cache_tier,
                     max_tokens: 1000,
                     prefix: launch.store.put_blob(session.lock(), b"prefix").unwrap(),
                     message_count: 0,

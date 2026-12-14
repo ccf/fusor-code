@@ -10,7 +10,7 @@ use fusor_agent::{FakeProvider, HeldProvider, ScriptedTurn, SpendMeter};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::CacheTier::{H1, M5};
 use fusor_protocol::{
-    AgentRole, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId, Role,
+    AgentRole, CacheIntent, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId, Role,
     SessionOutcome, StopReason, Usage,
 };
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
@@ -124,7 +124,7 @@ pub(crate) fn launch(
         },
         effort: Effort::Medium,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         max_turns: None,
         budget_usd: None,
         retry: RetryPolicy::default(),
@@ -143,7 +143,8 @@ pub(crate) fn launch(
         sidekick: None,
         profile: "generic@2/standard".into(),
         text: test_text(),
-        cache_tier: Arc::new(|_| CacheTtl::OneHour),
+        cache_note: None,
+        cache_intent: Arc::new(|_| CacheIntent::Long),
         resume: None,
         update_notice: None,
     }
@@ -325,6 +326,37 @@ enum Step {
 
 pub(crate) fn has(lines: &[String], s: &str) -> bool {
     lines.iter().any(|l| l.contains(s))
+}
+
+#[tokio::test]
+async fn chat_shows_the_cache_fallback_once_before_the_first_message() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let mut l = launch(&e, fake, None);
+    let note = "Using the 1h cache tier because this model has no 12h tier.";
+    l.cache_note = Some(note.into());
+    let mut c = chat(l);
+    c.draw().unwrap();
+    assert!(has(&c.committed(), note), "{}", c.screen());
+    for prompt in ["first", "second"] {
+        c.send(prompt);
+        c.idle().await;
+    }
+    assert_eq!(c.screen().matches(note).count(), 1);
+    let id = c.quit().await.id;
+
+    // On resume the note belongs below the replayed history, with this launch's notes.
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.deps.session = Some(fusor_agent::CreatedSession::reopen(&e.store, &id).unwrap());
+    l.resume = Some(Resumed::default());
+    l.cache_note = Some(note.into());
+    let mut c = chat(l);
+    c.draw().unwrap();
+    let screen = c.screen();
+    assert_eq!(screen.matches(note).count(), 1);
+    let pos = screen.find(note).unwrap();
+    assert!(screen.find("two").unwrap() < pos && pos < screen.find("resumed session").unwrap());
+    c.quit().await;
 }
 
 #[tokio::test]

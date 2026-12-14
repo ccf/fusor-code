@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fusor_protocol::{
-    CacheTier, CacheTtl, ContentBlock, Effort, ErrorClass, Message, ModelRef, ProviderId, Role,
+    CacheIntent, CacheTier, ContentBlock, Effort, ErrorClass, Message, ModelRef, ProviderId, Role,
     StopReason, ToolSpec, Usage,
 };
 use fusor_provider::errors::classify_openai;
@@ -66,7 +66,7 @@ fn req(messages: Vec<Message>) -> ModelRequest {
         tools: vec![tool("read"), tool("write")],
         max_tokens: 64000,
         effort: Effort::Max,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         session_key: Some("sess-1".to_owned()),
     }
 }

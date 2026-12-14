@@ -25,7 +25,9 @@ use fusor_protocol::journal::{JournalEntry, LandMode};
 use fusor_protocol::task::{
     AcceptanceCommand, Budget, Capabilities, CheckOutcome, TaskBrief, TaskKind,
 };
-use fusor_protocol::{AgentRole, CacheTtl, ContentBlock, Effort, ModelRef, ProviderId, StopReason};
+use fusor_protocol::{
+    AgentRole, CacheIntent, ContentBlock, Effort, ModelRef, ProviderId, StopReason,
+};
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
 use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
 use fusor_provider::{ModelRequest, Provider, ProviderError, Providers, StreamEvent};
@@ -402,7 +404,7 @@ fn lead_cfg(delegation: bool) -> LeadConfig {
         model: model(LEAD),
         effort: Effort::Medium,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         max_turns: None,
         budget_usd: None,
         retry: RetryPolicy::default(),
@@ -551,7 +553,7 @@ pub(crate) async fn delegating_at(
         sidekick: SidekickConfig {
             model: model(SIDEKICK),
             effort: Effort::Medium,
-            cache_ttl: fusor_protocol::CacheTtl::OneHour,
+            cache_intent: fusor_protocol::CacheIntent::Long,
             keep_remote: false,
         },
         attended: true,
@@ -622,7 +624,8 @@ pub(crate) async fn delegating_at(
         sidekick: None,
         profile: "generic@2/standard".into(),
         text: crate::tests::test_text(),
-        cache_tier: Arc::new(|_| fusor_protocol::CacheTtl::OneHour),
+        cache_note: None,
+        cache_intent: Arc::new(|_| fusor_protocol::CacheIntent::Long),
         resume: resume.map(|_| crate::Resumed::default()),
         update_notice: None,
     };

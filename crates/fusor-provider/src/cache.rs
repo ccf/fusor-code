@@ -1,8 +1,8 @@
 //! Cache tiers per provider (plan 3, Ruling P4).
 //!
-//! `CacheTtl` selects short or long. Each provider has its own tiers and wire values:
+//! `CacheIntent` selects short or long. Each provider has its own tiers and wire values:
 //!
-//! - Anthropic, direct or as an OpenRouter upstream: 5 minutes (the default, no `ttl`) and
+//! - Anthropic, direct or as an OpenRouter upstream: 5 minutes (explicit on the direct API) and
 //!   1 hour (`cache_control.ttl: "1h"`). Checked against
 //!   https://platform.claude.com/docs/en/build-with-claude/prompt-caching and
 //!   https://openrouter.ai/docs/features/prompt-caching on 2026-11-16.
@@ -17,9 +17,7 @@
 
 use std::time::Duration;
 
-use fusor_protocol::{
-    CacheIntent, CacheTier, CacheTtl, CacheWrites, ModelRef, ProviderId, TierFamily,
-};
+use fusor_protocol::{CacheIntent, CacheTier, CacheWrites, ModelRef, ProviderId, TierFamily};
 
 /// The OpenRouter slug without its `~` latest-alias mark.
 fn slug(model: &str) -> &str {
@@ -57,11 +55,11 @@ pub(crate) struct RequestCache {
 }
 
 impl RequestCache {
-    pub fn new(provider: ProviderId, model: &str, ttl: CacheTtl) -> Self {
+    pub fn new(provider: ProviderId, model: &str, intent: CacheIntent) -> Self {
         let family = family(provider, model);
         Self {
             family,
-            tier: family.resolve(ttl.into()),
+            tier: family.resolve(intent),
         }
     }
 
@@ -94,9 +92,9 @@ fn takes_cache_options(model: &str) -> bool {
 }
 
 /// The lifetime stats uses for this request, including its five-minute fallback.
-pub fn ttl_duration(provider: ProviderId, model: &str, tier: CacheTtl) -> Duration {
-    RequestCache::new(provider, model, tier)
-        .tier
+pub fn ttl_duration(provider: ProviderId, model: &str, intent: CacheIntent) -> Duration {
+    family(provider, model)
+        .resolve(intent)
         .lifetime()
         .unwrap_or(Duration::from_secs(5 * 60))
 }
@@ -106,19 +104,16 @@ pub fn ttl_duration(provider: ProviderId, model: &str, tier: CacheTtl) -> Durati
 /// hour (the spec's cache-write timing); the short tier, the provider's own default,
 /// everywhere else. OpenAI's 30 minutes are refreshed by every read, and its 12-hour write
 /// costs twice the 30-minute one.
-pub fn default_tier(model: &ModelRef) -> CacheTtl {
+pub fn default_intent(model: &ModelRef) -> CacheIntent {
     match family(model.provider, &model.model) {
-        TierFamily::Anthropic => CacheTtl::OneHour,
-        TierFamily::OpenAiTimed | TierFamily::ProviderDecided => CacheTtl::FiveMinutes,
+        TierFamily::Anthropic => CacheIntent::Long,
+        TierFamily::OpenAiTimed | TierFamily::ProviderDecided => CacheIntent::Short,
     }
 }
 
-/// `prompt_cache_options` for an OpenAI `model` (its id without a vendor slug) on `tier`:
-/// the long tier as `{"ttl": "12h"}`, and nothing for the short tier, which is the API's
-/// default, or for a model that does not take the option.
-pub(crate) fn openai_cache_options(model: &str, tier: CacheTtl) -> Option<serde_json::Value> {
-    (tier == CacheTtl::OneHour && takes_cache_options(model))
-        .then(|| serde_json::json!({"ttl": "12h"}))
+/// The short tier is OpenAI's default. Only timed models resolve to H12.
+pub(crate) fn openai_cache_options(tier: CacheTier) -> Option<serde_json::Value> {
+    (tier == CacheTier::H12).then(|| serde_json::json!({"ttl": tier}))
 }
 
 #[cfg(test)]

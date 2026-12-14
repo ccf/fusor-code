@@ -203,8 +203,8 @@ pub mod sup {
     use fusor_protocol::journal::{AnswerSource, JournalEntry, LandMode};
     use fusor_protocol::task::{TaskBrief, TaskId};
     use fusor_protocol::{
-        AgentRole, CacheTier, CacheTtl, ContentBlock, Effort, Message, ModelRef, ProviderId, Role,
-        StopReason, Usage,
+        AgentRole, CacheIntent, CacheTier, ContentBlock, Effort, Message, ModelRef, ProviderId,
+        Role, StopReason, Usage,
     };
     use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
     use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
@@ -716,7 +716,7 @@ pub mod sup {
             model: model(),
             effort: Effort::Medium,
             max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-            cache_ttl: CacheTtl::OneHour,
+            cache_intent: CacheIntent::Long,
             max_turns: Some(40),
             budget_usd: None,
             retry: RetryPolicy::default(),
@@ -818,7 +818,7 @@ pub mod sup {
             sidekick: {
                 let model = o.sidekick_model.clone().unwrap_or_else(model);
                 SidekickConfig {
-                    cache_ttl: fusor_provider::cache::default_tier(&model),
+                    cache_intent: fusor_provider::cache::default_intent(&model),
                     model,
                     effort: Effort::Medium,
                     keep_remote: o.keep_remote,

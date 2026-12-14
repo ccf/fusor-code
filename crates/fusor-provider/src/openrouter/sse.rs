@@ -315,14 +315,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fusor_protocol::{CacheTtl, ProviderId};
+    use fusor_protocol::{CacheIntent, ProviderId};
 
     async fn run(body: &str) -> Vec<Result<StreamEvent, ProviderError>> {
         let chunks: Vec<Result<Vec<u8>, String>> = vec![Ok(body.as_bytes().to_vec())];
         let cache = RequestCache::new(
             ProviderId::OpenRouter,
             "anthropic/claude-opus-5.5",
-            CacheTtl::OneHour,
+            CacheIntent::Long,
         );
         events(stream::iter(chunks), cache).collect().await
     }

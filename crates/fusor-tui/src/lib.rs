@@ -32,7 +32,7 @@ use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
     TurnInterrupt, TurnOutcome,
 };
-use fusor_protocol::{CacheTtl, ModelRef};
+use fusor_protocol::{CacheIntent, ModelRef};
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::reconcile::ReconcileReport;
@@ -89,17 +89,19 @@ pub struct TuiLaunch {
     /// The pairing profile and level, as in the headless JSON result.
     pub profile: String,
     pub text: TuiText,
-    /// The cache tier a model gets, as launch resolves it; a `/model` switch takes the new
+    /// The cache intent a model gets, as launch resolves it; a `/model` switch takes the new
     /// model's.
-    pub cache_tier: CacheTier,
+    pub cache_intent: TierChoice,
+    /// A startup note when a named cache tier is unavailable on a chosen model.
+    pub cache_note: Option<String>,
     /// The session to continue, which `deps.session` holds reopened; `None` starts one.
     pub resume: Option<Resumed>,
     /// A release notice to show when the status area has room.
     pub update_notice: Option<String>,
 }
 
-/// Resolves a model's cache tier from the settings, as launch does.
-pub type CacheTier = Arc<dyn Fn(&ModelRef) -> CacheTtl + Send + Sync>;
+/// Resolves a model's cache intent from the settings, as launch does.
+pub type TierChoice = Arc<dyn Fn(&ModelRef) -> CacheIntent + Send + Sync>;
 
 /// How the chat ended, for `fusor`.
 pub struct ChatEnd {
@@ -422,7 +424,8 @@ impl<B: Backend> Chat<B> {
             sidekick,
             profile,
             text,
-            cache_tier,
+            cache_intent,
+            cache_note,
             resume,
             update_notice,
         } = launch;
@@ -492,6 +495,9 @@ impl<B: Backend> Chat<B> {
                 .unwrap_or_else(fusor_secrets::Scanner::empty);
             app.transcript
                 .aside(resume::transcript_tail(&log, &deps.cwd, &scanner));
+            if let Some(note) = cache_note {
+                app.transcript.note(&note);
+            }
             // The status line goes on from where the session was.
             app.status.context = resume::last_context(&log);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
@@ -527,6 +533,8 @@ impl<B: Backend> Chat<B> {
             if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
                 app.transcript.note(&note);
             }
+        } else if let Some(note) = cache_note {
+            app.transcript.note(&note);
         }
         let made = if resumed {
             Session::resume(deps, cfg)
@@ -553,7 +561,7 @@ impl<B: Backend> Chat<B> {
             sidekick,
             profile,
             text,
-            cache_tier,
+            cache_intent,
         });
         let c = cancel.clone();
         let session = tokio::spawn(async move {

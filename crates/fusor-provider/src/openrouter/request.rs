@@ -1,9 +1,10 @@
 //! The Chat Completions request body OpenRouter takes for every upstream (Ruling P6).
 
-use fusor_protocol::{CacheTtl, ContentBlock, Effort, Message, Role};
+use fusor_protocol::{CacheTier, ContentBlock, Effort, Message, ProviderId, Role, TierFamily};
 use serde_json::{Value, json};
 
 use crate::anthropic::INVALID_JSON_KEY;
+use crate::cache::RequestCache;
 use crate::openai::effort_for;
 use crate::provider::ModelRequest;
 
@@ -11,18 +12,15 @@ use crate::provider::ModelRequest;
 /// latest-alias form). Only those take explicit `cache_control`; the others cache by
 /// themselves.
 pub fn claude_upstream(model: &str) -> bool {
-    model
-        .strip_prefix('~')
-        .unwrap_or(model)
-        .starts_with("anthropic/")
+    crate::cache::family(ProviderId::OpenRouter, model) == TierFamily::Anthropic
 }
 
-/// The `cache_control` marker for `ttl`: the long tier is `ttl: "1h"`, the short one is the
-/// documented five-minute default with no `ttl`.
-fn cache_control(ttl: CacheTtl) -> Value {
-    match ttl {
-        CacheTtl::FiveMinutes => json!({"type": "ephemeral"}),
-        CacheTtl::OneHour => json!({"type": "ephemeral", "ttl": "1h"}),
+/// Only Claude takes explicit breakpoints. Its default five minutes omits the TTL.
+fn cache_control(tier: CacheTier) -> Option<Value> {
+    match tier {
+        CacheTier::M5 => Some(json!({"type": "ephemeral"})),
+        CacheTier::H1 => Some(json!({"type": "ephemeral", "ttl": tier})),
+        _ => None,
     }
 }
 
@@ -54,17 +52,17 @@ fn reasoning_detail(v: &Value) -> bool {
 
 /// The system prompt as the first message. For a Claude upstream it is a list of text
 /// parts with the cached ones marked; otherwise the blocks are joined into one string.
-fn system_message(req: &ModelRequest) -> Option<Value> {
+fn system_message(req: &ModelRequest, control: Option<&Value>) -> Option<Value> {
     if req.system.is_empty() {
         return None;
     }
-    let content = if claude_upstream(&req.model) {
+    let content = if let Some(control) = control {
         req.system
             .iter()
             .map(|b| {
                 let mut part = json!({"type": "text", "text": b.text});
                 if b.cache {
-                    part["cache_control"] = cache_control(req.cache_ttl);
+                    part["cache_control"] = control.clone();
                 }
                 part
             })
@@ -155,7 +153,13 @@ fn push_messages(m: &Message, out: &mut Vec<Value>) {
 /// moves the breakpoint forward with the conversation; an OpenAI upstream on the long tier
 /// gets `prompt_cache_options` asking for 12 hours.
 pub fn build_body(req: &ModelRequest, zdr: bool) -> Value {
-    let mut messages: Vec<Value> = system_message(req).into_iter().collect();
+    build(req, zdr).0
+}
+
+pub(super) fn build(req: &ModelRequest, zdr: bool) -> (Value, RequestCache) {
+    let cache = RequestCache::new(ProviderId::OpenRouter, &req.model, req.cache_intent);
+    let control = cache_control(cache.tier);
+    let mut messages: Vec<Value> = system_message(req, control.as_ref()).into_iter().collect();
     for m in &req.messages {
         push_messages(m, &mut messages);
     }
@@ -184,16 +188,10 @@ pub fn build_body(req: &ModelRequest, zdr: bool) -> Value {
     if let Some(key) = &req.session_key {
         body["session_id"] = json!(key);
     }
-    if claude_upstream(&req.model) {
-        body["cache_control"] = cache_control(req.cache_ttl);
-    } else if let Some(options) = req
-        .model
-        .strip_prefix('~')
-        .unwrap_or(&req.model)
-        .strip_prefix("openai/")
-        .and_then(|id| crate::cache::openai_cache_options(id, req.cache_ttl))
-    {
+    if let Some(control) = control {
+        body["cache_control"] = control;
+    } else if let Some(options) = crate::cache::openai_cache_options(cache.tier) {
         body["prompt_cache_options"] = options;
     }
-    body
+    (body, cache)
 }

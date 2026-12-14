@@ -11,7 +11,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use common::{Env, end_turn, events, tool_call, usage};
 use fusor_protocol::{
-    BlobRef, CacheTier, CacheTtl, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId,
+    BlobRef, CacheIntent, CacheTier, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId,
     RequestMeta, Role, SessionMeta, StopReason, Usage,
 };
 use fusor_store::{LogRecord, SCHEMA_VERSION, SessionStore};
@@ -225,7 +225,7 @@ fn openai_cache_writes_are_shown_and_totalled() {
         usage.cache_writes.add(CacheTier::H12, 42);
         vec![turn_on(
             "gpt-6-luna",
-            CacheTtl::OneHour,
+            CacheTier::H12,
             t,
             100,
             prefix("a"),
@@ -276,7 +276,7 @@ fn openrouter_write_totals_count_all_upstreams() {
         let turn = |model, tier, count| {
             turn_on(
                 model,
-                CacheTtl::OneHour,
+                tier,
                 t,
                 100,
                 prefix("a"),
@@ -319,26 +319,10 @@ fn stats_uses_provider_ttl_for_expected_misses() {
     };
     let id = write_log_on(&env, luna, |t0| {
         let at = |s: i64| t0 + Duration::seconds(s);
-        let short = |end, usage| {
-            turn_on(
-                "gpt-6-luna",
-                CacheTtl::FiveMinutes,
-                end,
-                1_000,
-                prefix("a"),
-                usage,
-            )
-        };
-        let long = |end, usage| {
-            turn_on(
-                "gpt-6-luna",
-                CacheTtl::OneHour,
-                end,
-                1_000,
-                prefix("a"),
-                usage,
-            )
-        };
+        let short =
+            |end, usage| turn_on("gpt-6-luna", CacheTier::M30, end, 1_000, prefix("a"), usage);
+        let long =
+            |end, usage| turn_on("gpt-6-luna", CacheTier::H12, end, 1_000, prefix("a"), usage);
         vec![
             short(
                 at(1),
@@ -454,20 +438,13 @@ fn prefix(tag: &str) -> BlobRef {
 
 /// A `ModelTurn` that ended at `ended` after `ms` milliseconds.
 fn turn(ended: DateTime<Utc>, ms: u64, prefix: BlobRef, usage: Usage) -> (DateTime<Utc>, LogEvent) {
-    turn_on(
-        "claude-opus-5-5",
-        CacheTtl::OneHour,
-        ended,
-        ms,
-        prefix,
-        usage,
-    )
+    turn_on("claude-opus-5-5", CacheTier::H1, ended, ms, prefix, usage)
 }
 
-/// [`turn`] on `model` with the cache tier `ttl`.
+/// [`turn`] on `model` with the cache tier `tier`.
 fn turn_on(
     model: &str,
-    ttl: CacheTtl,
+    tier: CacheTier,
     ended: DateTime<Utc>,
     ms: u64,
     prefix: BlobRef,
@@ -477,7 +454,8 @@ fn turn_on(
         model: model.into(),
         request: RequestMeta {
             effort: Effort::Medium,
-            cache_ttl: ttl,
+            cache_intent: tier.intent(),
+            cache_tier: tier,
             max_tokens: 64_000,
             prefix,
             message_count: 1,
@@ -521,9 +499,11 @@ fn write_log_on(
         created_at: t0,
         cwd: PathBuf::from("/tmp"),
         project_root: PathBuf::from("/tmp"),
+        cache_tier: fusor_provider::cache::family(model.provider, &model.model)
+            .resolve(CacheIntent::Long),
         model,
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         unattended: true,
         fusor_version: "0.0.1".into(),
         parent: None,
@@ -567,7 +547,8 @@ fn meta_for(
             model: model.into(),
         },
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
+        cache_tier: CacheTier::H1,
         unattended: true,
         fusor_version: "0.0.1".into(),
         parent: parent.map(|(s, t, a)| fusor_protocol::ParentRef {
@@ -1137,6 +1118,7 @@ fn stats_rows_are_per_provider_model() {
     let lead = lead.to_string();
     let mut m = meta_for("gpt-6-luna", Some((&lead, 1, 1)), at(5));
     m.model.provider = ProviderId::OpenAi;
+    m.cache_tier = CacheTier::H12;
     let (child, l) = store.create_child_session(&lock, &m).unwrap();
     drop(l);
     write_records(
@@ -1146,7 +1128,7 @@ fn stats_rows_are_per_provider_model() {
         vec![
             turn_on(
                 "gpt-6-luna",
-                CacheTtl::FiveMinutes,
+                CacheTier::M30,
                 at(10),
                 100,
                 prefix("a"),
@@ -1515,6 +1497,7 @@ fn stats_count_edit_failures_per_model() {
     let lead = lead.to_string();
     let mut m = meta_for("gpt-6-luna", Some((&lead, 1, 1)), at(5));
     m.model.provider = ProviderId::OpenAi;
+    m.cache_tier = CacheTier::H12;
     let (child, l) = store.create_child_session(&lock, &m).unwrap();
     drop(l);
     let mut records = vec![priced(at(10), "gpt-6-luna", "0.001")];

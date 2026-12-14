@@ -4,14 +4,16 @@
 use std::path::PathBuf;
 
 use fusor_protocol::{
-    CacheTier, CacheTtl, ContentBlock, Effort, ErrorClass, Message, ProviderId, Role, StopReason,
-    ToolSpec, Usage,
+    CacheIntent, CacheTier, ContentBlock, Effort, ErrorClass, Message, ProviderId, Role,
+    StopReason, ToolSpec, Usage,
 };
 use fusor_provider::errors::classify_openrouter;
 use fusor_provider::openrouter::{OpenRouterProvider, build_body};
+use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue};
+use rust_decimal::Decimal;
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -48,7 +50,7 @@ fn tool(name: &str) -> ToolSpec {
     }
 }
 
-fn req(model: &str, ttl: CacheTtl, messages: Vec<Message>) -> ModelRequest {
+fn req(model: &str, intent: CacheIntent, messages: Vec<Message>) -> ModelRequest {
     ModelRequest {
         model: model.to_owned(),
         system: vec![
@@ -65,7 +67,7 @@ fn req(model: &str, ttl: CacheTtl, messages: Vec<Message>) -> ModelRequest {
         tools: vec![tool("read"), tool("write")],
         max_tokens: 64000,
         effort: Effort::High,
-        cache_ttl: ttl,
+        cache_intent: intent,
         session_key: Some("sess-1".to_owned()),
     }
 }
@@ -128,7 +130,7 @@ async fn openrouter_body_sends_session_id_and_never_order() {
     let server = server_with(&fixture("text_turn.sse")).await;
     let p = provider(&server, false);
     assert_eq!(p.id(), ProviderId::OpenRouter);
-    let events = run(&p, &req(OPUS, CacheTtl::OneHour, vec![first_user()])).await;
+    let events = run(&p, &req(OPUS, CacheIntent::Long, vec![first_user()])).await;
     let (stop, _, message) = done(&events);
     assert_eq!(stop, StopReason::EndTurn);
     assert_eq!(message.content, vec![text("Done.")]);
@@ -153,7 +155,7 @@ async fn openrouter_body_sends_session_id_and_never_order() {
             "parameters": tool("read").input_schema}})
     );
     // Without a session key, no `session_id` is sent.
-    let mut r = req(OPUS, CacheTtl::OneHour, vec![first_user()]);
+    let mut r = req(OPUS, CacheIntent::Long, vec![first_user()]);
     r.session_key = None;
     assert!(build_body(&r, false).get("session_id").is_none());
 }
@@ -164,7 +166,7 @@ async fn openrouter_body_denies_data_collection_and_sets_zdr_when_set() {
         let server = server_with(&fixture("text_turn.sse")).await;
         run(
             &provider(&server, zdr),
-            &req(LUNA, CacheTtl::FiveMinutes, vec![first_user()]),
+            &req(LUNA, CacheIntent::Short, vec![first_user()]),
         )
         .await;
         let body = sent(&server).await;
@@ -178,13 +180,13 @@ async fn openrouter_body_denies_data_collection_and_sets_zdr_when_set() {
 
 #[tokio::test]
 async fn claude_upstream_gets_cache_control_with_ttl() {
-    let r = |model: &str, ttl| build_body(&req(model, ttl, vec![first_user()]), false);
+    let r = |model: &str, intent| build_body(&req(model, intent, vec![first_user()]), false);
     // The long tier writes `ttl: "1h"`; the short one is the documented default.
-    for (ttl, marker) in [
-        (CacheTtl::OneHour, json!({"type": "ephemeral", "ttl": "1h"})),
-        (CacheTtl::FiveMinutes, json!({"type": "ephemeral"})),
+    for (intent, marker) in [
+        (CacheIntent::Long, json!({"type": "ephemeral", "ttl": "1h"})),
+        (CacheIntent::Short, json!({"type": "ephemeral"})),
     ] {
-        let body = r(OPUS, ttl);
+        let body = r(OPUS, intent);
         assert_eq!(body["cache_control"], marker, "{body:#}");
         let system = &body["messages"][0]["content"];
         assert_eq!(
@@ -196,7 +198,7 @@ async fn claude_upstream_gets_cache_control_with_ttl() {
         );
     }
     // A non-Claude upstream caches by itself: no marker anywhere, the system text joined.
-    let body = r(LUNA, CacheTtl::OneHour);
+    let body = r(LUNA, CacheIntent::Long);
     assert!(!body.to_string().contains("cache_control"), "{body:#}");
     assert_eq!(
         body["messages"][0],
@@ -208,14 +210,14 @@ async fn claude_upstream_gets_cache_control_with_ttl() {
 async fn an_unsplit_openrouter_write_goes_to_the_resolved_tier() {
     let server = server_with(&fixture("tool_turn.sse")).await;
     let p = provider(&server, false);
-    for (model, ttl, tier) in [
-        (LUNA, CacheTtl::OneHour, "12h"),
-        ("~openai/gpt-6-luna", CacheTtl::FiveMinutes, "30m"),
-        ("~anthropic/claude-opus-5.5", CacheTtl::OneHour, "1h"),
-        ("openai/gpt-5.5", CacheTtl::OneHour, "auto"),
-        ("google/gemini", CacheTtl::OneHour, "auto"),
+    for (model, intent, tier) in [
+        (LUNA, CacheIntent::Long, "12h"),
+        ("~openai/gpt-6-luna", CacheIntent::Short, "30m"),
+        ("~anthropic/claude-opus-5.5", CacheIntent::Long, "1h"),
+        ("openai/gpt-5.5", CacheIntent::Long, "auto"),
+        ("google/gemini", CacheIntent::Long, "auto"),
     ] {
-        let (_, usage, _) = done(&run(&p, &req(model, ttl, vec![first_user()])).await);
+        let (_, usage, _) = done(&run(&p, &req(model, intent, vec![first_user()])).await);
         assert_eq!(
             serde_json::to_value(usage).unwrap()["cache_writes"],
             json!({(tier): 3000}),
@@ -225,15 +227,41 @@ async fn an_unsplit_openrouter_write_goes_to_the_resolved_tier() {
 }
 
 #[tokio::test]
+async fn an_openrouter_upstream_switch_files_and_prices_the_new_tier() {
+    let server = server_with(&fixture("tool_turn.sse")).await;
+    let p = provider(&server, false);
+    let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    // Each turn has 1000 input, 8000 reads, 3000 unsplit writes and 300 output.
+    for (model, tier, micro_usd) in [
+        (OPUS, CacheTier::H1, 35_600), // 4000 + 1600 + 3000 × 8 + 6000
+        (LUNA, CacheTier::H12, 1_080), // 100 + 80 + 3000 × 0.25 + 150
+    ] {
+        let events = run(&p, &req(model, CacheIntent::Long, vec![first_user()])).await;
+        let (_, usage, _) = done(&events);
+        assert_eq!(
+            usage.cache_writes,
+            Usage::with_write(tier, 3000).cache_writes,
+            "{model}"
+        );
+        let price = prices.require(&format!("openrouter:{model}")).unwrap();
+        assert_eq!(
+            turn_cost(price, &usage),
+            Decimal::new(micro_usd, 6),
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn openrouter_usage_maps_cached_and_writes() {
-    for (ttl, tier) in [
-        (CacheTtl::OneHour, CacheTier::H1),
-        (CacheTtl::FiveMinutes, CacheTier::M5),
+    for (intent, tier) in [
+        (CacheIntent::Long, CacheTier::H1),
+        (CacheIntent::Short, CacheTier::M5),
     ] {
         let server = server_with(&fixture("tool_turn.sse")).await;
         let events = run(
             &provider(&server, false),
-            &req(OPUS, ttl, vec![first_user()]),
+            &req(OPUS, intent, vec![first_user()]),
         )
         .await;
         let (stop, usage, _) = done(&events);
@@ -247,7 +275,7 @@ async fn openrouter_usage_maps_cached_and_writes() {
                 thinking: Some(120),
                 ..Usage::with_write(tier, 3000)
             },
-            "{ttl:?}"
+            "{intent:?}"
         );
     }
 }
@@ -257,7 +285,7 @@ async fn streams_tool_calls_and_replays_reasoning_details() {
     let server = server_with(&fixture("tool_turn.sse")).await;
     let events = run(
         &provider(&server, false),
-        &req(OPUS, CacheTtl::OneHour, vec![first_user()]),
+        &req(OPUS, CacheIntent::Long, vec![first_user()]),
     )
     .await;
     assert!(
@@ -294,7 +322,7 @@ async fn streams_tool_calls_and_replays_reasoning_details() {
     let body = build_body(
         &req(
             OPUS,
-            CacheTtl::OneHour,
+            CacheIntent::Long,
             vec![first_user(), assistant, result],
         ),
         false,
@@ -321,7 +349,7 @@ async fn mid_stream_error_is_classified() {
     let server = server_with(sse).await;
     let events = run(
         &provider(&server, false),
-        &req(OPUS, CacheTtl::OneHour, vec![first_user()]),
+        &req(OPUS, CacheIntent::Long, vec![first_user()]),
     )
     .await;
     let err = events.last().unwrap().as_ref().unwrap_err();
@@ -336,7 +364,7 @@ async fn a_stream_cut_after_its_usage_keeps_the_usage() {
     let server = server_with(sse).await;
     let events = run(
         &provider(&server, false),
-        &req(OPUS, CacheTtl::OneHour, vec![first_user()]),
+        &req(OPUS, CacheIntent::Long, vec![first_user()]),
     )
     .await;
     let err = events.last().unwrap().as_ref().unwrap_err();
@@ -357,7 +385,7 @@ async fn http_error_is_classified() {
         .await;
     let p = provider(&server, false);
     let Err(e) = p
-        .stream(&req(OPUS, CacheTtl::OneHour, vec![first_user()]))
+        .stream(&req(OPUS, CacheIntent::Long, vec![first_user()]))
         .await
     else {
         panic!("expected an error");
@@ -419,7 +447,7 @@ fn classify_openrouter_402_is_credits() {
 #[test]
 fn openrouter_effort_is_clamped_to_the_upstream() {
     let effort = |model: &str, e: Effort| {
-        let mut r = req(model, CacheTtl::OneHour, vec![first_user()]);
+        let mut r = req(model, CacheIntent::Long, vec![first_user()]);
         r.effort = e;
         build_body(&r, false)["reasoning"]["effort"].clone()
     };

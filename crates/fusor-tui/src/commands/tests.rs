@@ -139,11 +139,11 @@ async fn model_switch_takes_the_new_models_cache_tier() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
     let mut l = launch_with_other(&e, fake.clone());
-    l.cache_tier = Arc::new(|m: &fusor_protocol::ModelRef| {
+    l.cache_intent = Arc::new(|m: &fusor_protocol::ModelRef| {
         if m.model == OTHER {
-            fusor_protocol::CacheTtl::FiveMinutes
+            fusor_protocol::CacheIntent::Short
         } else {
-            fusor_protocol::CacheTtl::OneHour
+            fusor_protocol::CacheIntent::Long
         }
     });
     let mut c = chat(l);
@@ -152,12 +152,16 @@ async fn model_switch_takes_the_new_models_cache_tier() {
     c.send(&format!("/model {OTHER}"));
     c.send("second");
     c.idle().await;
-    let tiers: Vec<_> = fake.requests().into_iter().map(|r| r.cache_ttl).collect();
+    let intents: Vec<_> = fake
+        .requests()
+        .into_iter()
+        .map(|r| r.cache_intent)
+        .collect();
     assert_eq!(
-        tiers,
+        intents,
         [
-            fusor_protocol::CacheTtl::OneHour,
-            fusor_protocol::CacheTtl::FiveMinutes
+            fusor_protocol::CacheIntent::Long,
+            fusor_protocol::CacheIntent::Short
         ]
     );
     c.quit().await;

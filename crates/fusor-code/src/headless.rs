@@ -20,7 +20,7 @@ use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{HoldReason, LandMode};
-use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{CacheIntent, Effort, ModelRef, ProviderId, SessionMeta};
 use fusor_provider::models::{Chosen, ModelRefError, choose_ref, openrouter_claude, opusplan_note};
 use fusor_provider::pairing::{NoPairing, default_pairing};
 use fusor_provider::pricing::PriceTable;
@@ -308,15 +308,15 @@ pub(crate) fn stored_keys(fusor_dir: &Path) -> Keys {
 
 /// A solo `-p` lead waits only on tools, so it defaults to the short tier. Chat and
 /// delegating runs use each model's own default. A provider pin wins in either case.
-pub(crate) fn cache_tier(
+pub(crate) fn cache_intent(
     settings: &MergedSettings,
     model: &ModelRef,
     solo_print: bool,
-) -> CacheTtl {
-    match settings.cache_ttl(model.provider.as_str()) {
-        Some(tier) => tier,
-        None if solo_print => CacheTtl::FiveMinutes,
-        None => fusor_provider::cache::default_tier(model),
+) -> CacheIntent {
+    match settings.cache_intent(model.provider.as_str()) {
+        Some(intent) => intent,
+        None if solo_print => CacheIntent::Short,
+        None => fusor_provider::cache::default_intent(model),
     }
 }
 
@@ -912,7 +912,8 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         update_check: _,
         profile,
         sidekick: _,
-        cache_tier: _,
+        cache_intent: _,
+        cache_note: _,
         resumed: _,
         reconciled: _,
     } = launch;
@@ -1245,7 +1246,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use fusor_agent::{ChannelApprover, LeadConfig};
-    use fusor_protocol::{AgentRole, CacheTtl, ModelRef, ProviderId};
+    use fusor_protocol::{AgentRole, CacheIntent, ModelRef, ProviderId};
     use fusor_provider::anthropic::AnthropicProvider;
     use fusor_provider::retry::RetryPolicy;
     use secrecy::SecretString;
@@ -1402,7 +1403,7 @@ mod tests {
                 },
                 effort: Effort::Medium,
                 max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-                cache_ttl: CacheTtl::OneHour,
+                cache_intent: CacheIntent::Long,
                 max_turns: None,
                 budget_usd: None,
                 retry: RetryPolicy::default(),
@@ -1445,7 +1446,7 @@ mod tests {
                         model: fusor_provider::pairing::FALLBACK_SIDEKICK.into(),
                     },
                     effort: Effort::Medium,
-                    cache_ttl: CacheTtl::OneHour,
+                    cache_intent: CacheIntent::Long,
                     keep_remote: false,
                 },
                 land: LandMode::InPlace,

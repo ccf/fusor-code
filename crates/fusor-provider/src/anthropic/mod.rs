@@ -12,9 +12,10 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
-use crate::cache::RequestCache;
 use crate::errors::classify_anthropic;
-use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
+use crate::provider::{
+    ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids, wire_bytes,
+};
 
 /// Moved to [`crate::prefix`] (Ruling P3); re-exported here for one release.
 pub use crate::prefix::{parse_prefix, prefix_bytes};
@@ -125,12 +126,12 @@ impl Provider for AnthropicProvider {
         &self,
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
-        let body = serde_json::to_vec(&build_body(req)).expect("a JSON value always serializes");
+        let (body, cache) = request::build(req);
         let resp = self
             .client
             .post(self.endpoint()?)
             .headers(self.headers()?)
-            .body(body)
+            .body(wire_bytes(body))
             .send()
             .await
             .map_err(|e| {
@@ -160,7 +161,6 @@ impl Provider for AnthropicProvider {
                 format!("expected an event stream, got content-type {content_type:?}"),
             ));
         }
-        let cache = RequestCache::new(self.id(), &req.model, req.cache_ttl);
         Ok(sse::events(resp.bytes_stream(), cache))
     }
 

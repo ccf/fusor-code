@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
-use fusor_protocol::{CacheTtl, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{CacheIntent, CacheTier, Effort, ModelRef, ProviderId, SessionMeta};
 use fusor_store::SessionStore;
 use fusor_tools::{ToolCtx, ToolOutput, ToolRegistry};
 use serde_json::{Value, json};
@@ -35,7 +35,8 @@ fn fixture() -> Fixture {
             model: "claude-opus-5-5".into(),
         },
         effort: Effort::Medium,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
+        cache_tier: CacheTier::H1,
         unattended: true,
         fusor_version: "0.0.1".into(),
         parent: None,

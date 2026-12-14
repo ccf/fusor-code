@@ -88,7 +88,7 @@ pub fn rebuild_requests(
             tools,
             max_tokens: turn.request.max_tokens,
             effort: turn.request.effort,
-            cache_ttl: turn.request.cache_ttl,
+            cache_intent: turn.request.cache_intent,
             session_key: Some(id.to_string()),
         });
     }

@@ -4,7 +4,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use fusor_protocol::{
-    CacheTtl, ContentBlock, Effort, ErrorClass, Message, ProviderId, StopReason, ToolSpec, Usage,
+    CacheIntent, ContentBlock, Effort, ErrorClass, Message, ProviderId, StopReason, ToolSpec, Usage,
 };
 use futures::stream::BoxStream;
 use reqwest::header::HeaderMap;
@@ -26,7 +26,7 @@ pub struct ModelRequest {
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
     pub effort: Effort,
-    pub cache_ttl: CacheTtl,
+    pub cache_intent: CacheIntent,
     /// A stable key for the conversation, set by the session to its id. OpenAI sends it
     /// as `prompt_cache_key`; Anthropic ignores it.
     pub session_key: Option<String>,
@@ -90,6 +90,11 @@ pub trait Provider: Send + Sync {
     async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
         Ok(None)
     }
+}
+
+/// Consume the JSON tree before waiting for the response.
+pub(crate) fn wire_bytes(body: serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&body).expect("a JSON value always serializes")
 }
 
 /// `base` with `segments` appended, keeping any path prefix and query on it.

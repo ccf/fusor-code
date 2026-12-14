@@ -16,8 +16,8 @@ use fusor_agent::{
 use fusor_config::{ConfigPaths, InstructionFile, LoadReason, OnDemand, Scope, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay, UNATTENDED_PREFIX};
 use fusor_protocol::{
-    AgentRole, CacheTier, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message,
-    ModelRef, ProviderId, Role, SessionOutcome, StopReason, Usage,
+    AgentRole, CacheIntent, CacheTier, ContentBlock, Decision, Effort, ErrorClass, LogEvent,
+    Message, ModelRef, ProviderId, Role, SessionOutcome, StopReason, Usage,
 };
 use fusor_provider::anthropic::build_body;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
@@ -104,7 +104,7 @@ fn cfg() -> LeadConfig {
         },
         effort: Effort::Medium,
         max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         max_turns: None,
         budget_usd: None,
         retry: RetryPolicy::default(),
@@ -318,7 +318,7 @@ async fn tool_loop_runs_until_end_turn() {
     assert!(reqs.iter().all(|r| r.model == MODEL
         && r.max_tokens == 64_000
         && r.effort == Effort::Medium
-        && r.cache_ttl == CacheTtl::OneHour));
+        && r.cache_intent == CacheIntent::Long));
 }
 
 #[tokio::test]
@@ -1121,7 +1121,8 @@ async fn every_turn_logged_with_usage_and_cost() {
         assert_eq!(*u, [u1, u2][i]);
         assert_eq!(*cost, turn_cost(&price(), u));
         assert_eq!(request.effort, Effort::Medium);
-        assert_eq!(request.cache_ttl, CacheTtl::OneHour);
+        assert_eq!(request.cache_intent, CacheIntent::Long);
+        assert_eq!(request.cache_tier, CacheTier::H1);
         assert_eq!(request.max_tokens, 64_000);
         assert_eq!(request.message_count as usize, reqs[i].messages.len());
     }
@@ -1978,7 +1979,7 @@ async fn switched_model_is_used_from_the_next_request() {
     };
     // The handle a UI keeps while the session runs elsewhere.
     s.model_switch()
-        .set(other.clone(), CacheTtl::OneHour)
+        .set(other.clone(), CacheIntent::Long)
         .unwrap();
     let out = s.run("hi".into(), CancellationToken::new()).await;
     assert_eq!(out, completed("ok"));
@@ -2014,10 +2015,10 @@ async fn switch_to_an_unpriced_model_is_refused() {
     };
     assert!(
         s.model_switch()
-            .set(unknown.clone(), CacheTtl::OneHour)
+            .set(unknown.clone(), CacheIntent::Long)
             .is_err()
     );
-    assert!(s.set_model(unknown, CacheTtl::OneHour).is_err());
+    assert!(s.set_model(unknown, CacheIntent::Long).is_err());
     s.run("hi".into(), CancellationToken::new()).await;
     assert_eq!(b.fake.requests()[0].model, MODEL);
 }

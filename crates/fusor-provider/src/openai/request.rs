@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 
-use fusor_protocol::{ContentBlock, Effort, Message, Role};
+use fusor_protocol::{ContentBlock, Effort, Message, ProviderId, Role};
 use serde_json::{Map, Value, json};
 
 use crate::anthropic::INVALID_JSON_KEY;
+use crate::cache::RequestCache;
 use crate::provider::ModelRequest;
 
 /// The `extra` key under which a text or tool-call block keeps the id of the output item
@@ -162,6 +163,11 @@ fn push_items(m: &Message, items: &mut Vec<Value>, patch_calls: &mut HashSet<Str
 /// `session_key`, when set, is sent as `prompt_cache_key`. The long cache tier asks for the
 /// 12-hour lifetime (`prompt_cache_options`); the short tier is the API's 30-minute default.
 pub fn build_body(req: &ModelRequest) -> Value {
+    build(req).0
+}
+
+pub(super) fn build(req: &ModelRequest) -> (Value, RequestCache) {
+    let cache = RequestCache::new(ProviderId::OpenAi, &req.model, req.cache_intent);
     let instructions = req
         .system
         .iter()
@@ -205,8 +211,8 @@ pub fn build_body(req: &ModelRequest) -> Value {
     if let Some(key) = &req.session_key {
         body["prompt_cache_key"] = json!(key);
     }
-    if let Some(options) = crate::cache::openai_cache_options(&req.model, req.cache_ttl) {
+    if let Some(options) = crate::cache::openai_cache_options(cache.tier) {
         body["prompt_cache_options"] = options;
     }
-    body
+    (body, cache)
 }

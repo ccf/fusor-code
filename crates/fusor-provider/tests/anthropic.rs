@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fusor_protocol::{
-    CacheTier, CacheTtl, ContentBlock, Effort, ErrorClass, Message, Role, StopReason, ToolSpec,
+    CacheIntent, CacheTier, ContentBlock, Effort, ErrorClass, Message, Role, StopReason, ToolSpec,
     Usage,
 };
 use fusor_provider::anthropic::{
@@ -41,7 +41,7 @@ fn tool(name: &str) -> ToolSpec {
     }
 }
 
-fn req(effort: Effort, ttl: CacheTtl) -> ModelRequest {
+fn req(effort: Effort, intent: CacheIntent) -> ModelRequest {
     ModelRequest {
         model: "claude-opus-5-5".to_owned(),
         system: vec![
@@ -58,13 +58,13 @@ fn req(effort: Effort, ttl: CacheTtl) -> ModelRequest {
         tools: vec![tool("read"), tool("write")],
         max_tokens: 64000,
         effort,
-        cache_ttl: ttl,
+        cache_intent: intent,
         session_key: None,
     }
 }
 
 fn req_with(effort: Effort) -> ModelRequest {
-    req(effort, CacheTtl::OneHour)
+    req(effort, CacheIntent::Long)
 }
 
 #[test]
@@ -103,8 +103,8 @@ fn effort_is_sent_for_every_level() {
 
 #[test]
 fn cached_system_blocks_and_tail_carry_the_ttl() {
-    for (ttl, wire) in [(CacheTtl::OneHour, "1h"), (CacheTtl::FiveMinutes, "5m")] {
-        let b = build_body(&req(Effort::Medium, ttl));
+    for (intent, wire) in [(CacheIntent::Long, "1h"), (CacheIntent::Short, "5m")] {
+        let b = build_body(&req(Effort::Medium, intent));
         let marker = json!({"type":"ephemeral","ttl":wire});
         assert_eq!(b["cache_control"], marker);
         let system = b["system"].as_array().unwrap();
@@ -136,8 +136,8 @@ fn tools_stream_eagerly() {
 
 #[test]
 fn prefix_bytes_ignore_messages_and_effort() {
-    let a = req(Effort::High, CacheTtl::OneHour);
-    let mut b = req(Effort::Low, CacheTtl::OneHour);
+    let a = req(Effort::High, CacheIntent::Long);
+    let mut b = req(Effort::Low, CacheIntent::Long);
     b.messages.push(Message {
         role: Role::Assistant,
         content: vec![text("Done.")],
@@ -166,8 +166,8 @@ fn prefix_bytes_are_the_tools_and_system_as_sent() {
 
 #[test]
 fn parse_prefix_inverts_prefix_bytes() {
-    for ttl in [CacheTtl::OneHour, CacheTtl::FiveMinutes] {
-        let r = req(Effort::Medium, ttl);
+    for intent in [CacheIntent::Long, CacheIntent::Short] {
+        let r = req(Effort::Medium, intent);
         assert_eq!(
             parse_prefix(&prefix_bytes(&r)).unwrap(),
             (r.system.clone(), r.tools.clone())
@@ -401,7 +401,7 @@ async fn drop_after_message_start_carries_the_billed_usage() {
 
 #[tokio::test]
 async fn cache_writes_without_a_ttl_breakdown_go_to_the_request_ttl() {
-    // req_with uses CacheTtl::OneHour.
+    // req_with uses CacheIntent::Long.
     let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":1800,"cache_read_input_tokens":0,"cache_creation":null,"output_tokens":1}}}"#;
     let body = format!(
         "event: message_start\ndata: {start}\n\n\
@@ -535,7 +535,7 @@ fn live_request(effort: Effort, messages: Vec<Message>) -> ModelRequest {
         tools: vec![tool("read")],
         max_tokens: 2048,
         effort,
-        cache_ttl: CacheTtl::OneHour,
+        cache_intent: CacheIntent::Long,
         session_key: None,
     }
 }
@@ -654,7 +654,7 @@ fn mid_conversation_system_request() -> ModelRequest {
         tools: vec![tool("read")],
         max_tokens: 256,
         effort: Effort::Low,
-        cache_ttl: CacheTtl::FiveMinutes,
+        cache_intent: CacheIntent::Short,
         session_key: None,
     }
 }
