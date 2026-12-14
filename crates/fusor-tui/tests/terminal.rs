@@ -494,6 +494,92 @@ fn an_in_chat_resume_keeps_a_stricter_switch_over_the_launch_flag() {
     fresh.quit();
 }
 
+fn resume_another_session(saved: &str, current: &str) -> (Rig, fusor_store::SessionId) {
+    let home = Rig::home(false, vec![reply("done")]);
+    let mut first = Rig::spawn_in(
+        open(120),
+        false,
+        home.clone(),
+        &["--permission-mode", saved],
+    );
+    first.assert_mode(saved);
+    first.send("earlier prompt\r");
+    first.see("done");
+    first.see("ready (");
+    first.quit();
+    let store = fusor_store::SessionStore::open(&home.path().join(".fusor")).unwrap();
+    let id = store.latest_lead().unwrap().unwrap();
+
+    let mut rig = Rig::spawn_in(open(120), false, home, &["--permission-mode", current]);
+    rig.assert_mode(current);
+    rig.send("current prompt\r");
+    rig.see("done");
+    rig.see("ready (");
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    // Down to the older session, then Enter.
+    rig.send("\x1b[B\r");
+    rig.see(&format!("resumed session {}", id.tag()));
+    rig.see("ready (");
+    (rig, id)
+}
+
+#[test]
+fn an_in_chat_resume_of_a_looser_session_keeps_the_current_mode() {
+    let (mut rig, id) = resume_another_session("acceptEdits", "plan");
+    rig.assert_mode("plan");
+    let screen = rig.screen();
+    assert!(
+        screen.contains("permission mode plan") && screen.contains("stricter"),
+        "{screen}"
+    );
+    rig.quit();
+
+    // The stricter mode must have been recorded in the session we picked.
+    let mut fresh = Rig::spawn_in(
+        open(120),
+        false,
+        rig.home.clone(),
+        &["--resume", &id.to_string()],
+    );
+    fresh.assert_restored("plan");
+    fresh.quit();
+}
+
+#[test]
+fn an_in_chat_resume_of_a_stricter_session_takes_its_mode() {
+    let (mut rig, _) = resume_another_session("plan", "acceptEdits");
+    rig.assert_restored("plan");
+    rig.quit();
+}
+
+#[test]
+fn a_clear_does_not_start_looser_than_a_stricter_setting() {
+    let home = Rig::home(false, vec![]);
+    let config = home.path().join(".fusor");
+    fs::create_dir(&config).unwrap();
+    fs::write(
+        config.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::spawn_in(
+        open(120),
+        false,
+        home,
+        &["--permission-mode", "acceptEdits"],
+    );
+    rig.assert_mode("acceptEdits");
+    rig.output.clear();
+    rig.send("/clear\r");
+    rig.wait_for("a new session", |r| {
+        r.output.contains("starting a new session")
+    });
+    rig.see("ready (");
+    rig.assert_mode("plan");
+    rig.quit();
+}
+
 #[test]
 fn a_clear_keeps_the_current_mode_not_the_launch_flag() {
     let mut rig = switch_from_launch_flag();

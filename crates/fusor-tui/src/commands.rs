@@ -106,7 +106,10 @@ pub fn run(app: &mut App, line: &str) {
         Some((n, a)) => (n, a.trim()),
         None => (line, ""),
     };
-    app.notice = None;
+    // A mode switch, like Shift+Tab, dismisses only its own journal warning.
+    if name != "/permissions" || arg.is_empty() {
+        app.notice = None;
+    }
     match name {
         "/quit" | "/exit" => crate::quit::request(app, crate::quit::After::Quit),
         "/help" => help(app),
@@ -253,20 +256,22 @@ impl Controls {
 }
 
 fn set_mode(app: &mut App, mode: PermissionMode) {
+    const UNSAVED: &str = "Mode applied but not saved to the journal. The next resume may \
+                           restore a different mode.";
+    const REFUSED: &str = "Could not save the permission mode to the journal. Mode unchanged.";
+
     let Some(ctl) = &mut app.ctl else {
         return no_session(app);
     };
     match ctl.switch_mode(mode) {
-        ModeSwitch::Saved => app.notice = None,
-        ModeSwitch::Unsaved => {
-            app.notice = Some(
-                "Mode applied but not saved to the journal. The next resume may restore a different mode."
-                    .into(),
-            );
+        ModeSwitch::Saved => {
+            if matches!(app.notice.as_deref(), Some(UNSAVED | REFUSED)) {
+                app.notice = None;
+            }
         }
+        ModeSwitch::Unsaved => app.notice = Some(UNSAVED.into()),
         ModeSwitch::Refused => {
-            app.notice =
-                Some("Could not save the permission mode to the journal. Mode unchanged.".into());
+            app.notice = Some(REFUSED.into());
             return;
         }
     }

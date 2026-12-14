@@ -225,6 +225,37 @@ async fn permissions_command_switches_the_leads_mode() {
 }
 
 #[tokio::test]
+async fn a_saved_mode_switch_keeps_an_unrelated_notice() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.send("/frobnicate");
+    let notice = c.app.notice.clone().unwrap();
+    key(&mut c.app, KeyCode::BackTab);
+    assert_eq!(c.app.status.mode, PermissionMode::AcceptEdits);
+    assert_eq!(c.app.notice.as_ref(), Some(&notice));
+    c.send("/permissions plan");
+    assert_eq!(c.app.status.mode, PermissionMode::Plan);
+    assert_eq!(c.app.notice.as_ref(), Some(&notice));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_saved_mode_switch_clears_its_own_journal_warnings() {
+    for mode in ["acceptEdits", "plan"] {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        let journal = e.store.log_path(&c.id).with_file_name("journal.jsonl");
+        std::fs::create_dir(&journal).unwrap();
+        c.send(&format!("/permissions {mode}"));
+        assert!(c.app.notice.as_deref().unwrap().contains("journal"));
+        std::fs::remove_dir(journal).unwrap();
+        key(&mut c.app, KeyCode::BackTab);
+        assert_eq!(c.app.notice, None);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn a_solo_stricter_switch_applies_when_the_journal_cannot_be_written() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);

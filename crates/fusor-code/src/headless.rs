@@ -386,6 +386,9 @@ pub struct RunArgs {
     /// default, acceptEdits, plan, dontAsk or bypassPermissions (ASCII case ignored).
     #[arg(long)]
     pub(crate) permission_mode: Option<String>,
+    /// The live mode carried across an interactive /resume or /clear.
+    #[arg(skip)]
+    pub(crate) mode_floor: Option<PermissionMode>,
     /// A settings file applied over user and project settings.
     #[arg(long, value_name = "FILE")]
     pub(crate) settings: Option<PathBuf>,
@@ -560,6 +563,7 @@ pub(crate) struct DelegationIn {
     /// The lead's base policy, from `reload`.
     pub(crate) policy: Policy,
     pub(crate) mode_origin: launch::ModeOrigin,
+    pub(crate) mode_floor: Option<PermissionMode>,
     pub(crate) reload: ReloadPolicy,
     pub(crate) overlay: Arc<PolicyOverlay>,
     /// The lead session's meta, created once reconcile has run.
@@ -720,9 +724,13 @@ pub(crate) async fn start_delegation(
             };
             // The supervisor pins this mode on reload and copies it into
             // every claim while folding the journal, before any restart.
-            let decision =
-                d.mode_origin
-                    .on_resume(base_policy.mode, Some(&journal), &d.store, &lead)?;
+            let decision = d.mode_origin.on_resume(
+                base_policy.mode,
+                d.mode_floor,
+                Some(&journal),
+                &d.store,
+                &lead,
+            )?;
             base_policy.mode = decision.0;
             reconciled.resumed_mode = Some(decision);
             (lead, Some(reconciled), journal)
@@ -1427,6 +1435,7 @@ mod tests {
                 prices: stats::prices(Path::new("/nonexistent-fusor-home")).unwrap(),
                 policy,
                 mode_origin: launch::ModeOrigin::BuiltIn,
+                mode_floor: None,
                 reload,
                 overlay: Arc::new(PolicyOverlay::new()),
                 meta,

@@ -64,47 +64,52 @@ impl ModeOrigin {
     pub(crate) fn on_resume(
         self,
         launch: PermissionMode,
+        floor: Option<PermissionMode>,
         journal: Option<&[JournalRecord]>,
         store: &SessionStore,
         lead: &CreatedSession,
     ) -> Result<(PermissionMode, &'static str), u8> {
-        if matches!(self, Self::Flag) {
-            record_mode(store, lead, launch)?;
-            return Ok((launch, "selected by --permission-mode"));
-        }
-        let Some(journal) = journal else {
-            return Ok((
-                launch,
-                "using launch mode because the journal could not be read",
-            ));
+        let (mode, why, record) = match (self, recorded_mode(journal)) {
+            (Self::Flag, _) => (launch, "selected by --permission-mode", true),
+            (Self::Setting, Ok(saved)) if mode_is_stricter(launch, saved) => {
+                (launch, "permissions.defaultMode is stricter", true)
+            }
+            (_, Ok(saved)) => (saved, "restored the last recorded permission mode", false),
+            (_, Err(why)) => (launch, why, false),
         };
-        // Inspect the last mode even if it cannot be restored. Falling back
-        // to an earlier one could silently grant permissions.
-        let last = journal.iter().rev().find_map(|r| match &r.entry {
+        // Persist only the final choice, even when both the setting and
+        // the current chat are stricter than the recorded mode.
+        if let Some(current) = floor
+            && mode_is_stricter(current, mode)
+        {
+            record_mode(store, lead, current)?;
+            return Ok((current, "kept the current mode because it is stricter"));
+        }
+        if record {
+            record_mode(store, lead, mode)?;
+        }
+        Ok((mode, why))
+    }
+}
+
+/// Inspect only the last mode. Falling back to an earlier one could silently
+/// grant permissions.
+fn recorded_mode(journal: Option<&[JournalRecord]>) -> Result<PermissionMode, &'static str> {
+    let journal = journal.ok_or("using launch mode because the journal could not be read")?;
+    let last = journal
+        .iter()
+        .rev()
+        .find_map(|r| match &r.entry {
             JournalEntry::ModeChanged { mode } => Some(mode),
             _ => None,
-        });
-        let Some(last) = last else {
-            return Ok((launch, "using launch mode because no mode was recorded"));
-        };
-        let Some(saved) = PermissionMode::parse(last) else {
-            return Ok((
-                launch,
-                "using launch mode because the saved mode is unknown",
-            ));
-        };
-        if saved == PermissionMode::BypassPermissions {
-            return Ok((
-                launch,
-                "using launch mode because bypassPermissions is never restored",
-            ));
-        }
-        if matches!(self, Self::Setting) && mode_is_stricter(launch, saved) {
-            record_mode(store, lead, launch)?;
-            return Ok((launch, "permissions.defaultMode is stricter"));
-        }
-        Ok((saved, "restored the last recorded permission mode"))
+        })
+        .ok_or("using launch mode because no mode was recorded")?;
+    let saved =
+        PermissionMode::parse(last).ok_or("using launch mode because the saved mode is unknown")?;
+    if saved == PermissionMode::BypassPermissions {
+        return Err("using launch mode because bypassPermissions is never restored");
     }
+    Ok(saved)
 }
 
 fn record_mode(
@@ -367,7 +372,7 @@ async fn prepare_resuming(
         .or_else(|| settings.effort())
         .unwrap_or(level.lead_effort);
     let perms = settings.permissions();
-    let (mode, mode_origin) = match (flag_mode, perms.default_mode.as_deref()) {
+    let (mut mode, mode_origin) = match (flag_mode, perms.default_mode.as_deref()) {
         (Some(mode), _) => (mode, ModeOrigin::Flag),
         (None, Some(m)) if PermissionMode::parse(m).is_some() => {
             (PermissionMode::from_setting(Some(m)), ModeOrigin::Setting)
@@ -379,6 +384,17 @@ async fn prepare_resuming(
             (PermissionMode::from_setting(None), ModeOrigin::BuiltIn)
         }
     };
+    // /clear starts with the live mode unless a configured default is stricter.
+    // A resume compares the floor after reading the journal under the lead lock.
+    let mode_floor = args
+        .mode_floor
+        .filter(|&m| m != PermissionMode::BypassPermissions);
+    if resume.is_none()
+        && let Some(current) = mode_floor
+        && (matches!(mode_origin, ModeOrigin::BuiltIn) || mode_is_stricter(current, mode))
+    {
+        mode = current;
+    }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
     let reload = policy_loader(
@@ -581,6 +597,7 @@ async fn prepare_resuming(
                 prices: prices.clone(),
                 policy: policy.clone(),
                 mode_origin,
+                mode_floor,
                 reload,
                 overlay: overlay.clone(),
                 meta: meta.clone(),
@@ -650,12 +667,18 @@ async fn prepare_resuming(
             Some(decision) => decision,
             None => {
                 let journal = store.read_journal(&id).ok();
-                mode_origin.on_resume(mode, journal.as_deref(), &store, &lead_session)?
+                mode_origin.on_resume(
+                    mode,
+                    mode_floor,
+                    journal.as_deref(),
+                    &store,
+                    &lead_session,
+                )?
             }
         };
         policy.mode = decision.0;
         report.resumed_mode = Some(decision);
-    } else if let Some(mode) = flag_mode {
+    } else if flag_mode.is_some() || mode_floor.is_some() {
         record_mode(&store, &lead_session, mode)?;
     }
     let cwd_note = resume
@@ -1591,6 +1614,24 @@ mod tests {
             "restored",
         )
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_applies_the_current_mode_before_restarting_tasks() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[PermissionMode::AcceptEdits]).await;
+        let mut flags = args(&["--trust"]);
+        flags.mode_floor = Some(PermissionMode::Plan);
+        let launch = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        let sup = launch.sup.unwrap();
+        assert_eq!(sup.mode(), PermissionMode::Plan);
+        let worker = sup
+            .worker_policy(fusor_protocol::task::TaskId(1), &Default::default())
+            .unwrap();
+        assert_eq!(worker.mode, PermissionMode::Plan);
+        assert_eq!(launch.deps.policy.mode, PermissionMode::Plan);
     }
 
     #[tokio::test(flavor = "multi_thread")]

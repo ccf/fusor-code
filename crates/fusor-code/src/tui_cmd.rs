@@ -238,11 +238,13 @@ async fn chat(
         }),
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
-    // The launch flag is spent. A resume uses the chosen session's journal.
-    // Only /clear carries the live mode into a fresh session and records it there.
-    args.permission_mode = end
-        .clear
-        .then(|| overlay.apply(&policy, None).mode.name().to_owned());
+    let next = next(end.clear, end.resume);
+    if next.is_some() {
+        // The launch flag is spent. Carry the live mode as a floor, so the
+        // next session can still take a stricter setting or journalled mode.
+        args.permission_mode = None;
+        args.mode_floor = Some(overlay.apply(&policy, None).mode);
+    }
     // A restored sidekick can already be running if the terminal or the lead's
     // log could not be opened. The chat never got to its usual end_run in that case.
     if resume.is_some()
@@ -252,7 +254,6 @@ async fn chat(
     {
         end.report = Some(sup.end_run(RunEnd::Quit).await);
     }
-    let next = next(end.clear, end.resume);
     // What the end of the run left, once the terminal is back, as `-p` reports it.
     if let (Some(r), Some(sup)) = (&end.report, &sup)
         && let Ok(id) = sup.session_id().parse::<SessionId>()
