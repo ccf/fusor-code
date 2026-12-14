@@ -34,7 +34,7 @@ pub struct Controls {
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
-pub const COMMANDS: [(&str, &str); 10] = [
+pub const COMMANDS: [(&str, &str); 11] = [
     ("/help", "list the commands"),
     (
         "/model",
@@ -47,6 +47,7 @@ pub const COMMANDS: [(&str, &str); 10] = [
     ("/cost", "what the session has spent so far, per model"),
     ("/stats", "this session's usage and cost per model"),
     ("/status", "model, context, spend, mode and where code goes"),
+    ("/land", "list the landings, and why any is held"),
     ("/clear", "end this session and start a new one"),
     ("/compact", "not available in this build"),
     ("/sandbox", "not available in this build"),
@@ -100,13 +101,17 @@ pub fn run(app: &mut App, line: &str) {
     };
     app.notice = None;
     match name {
-        "/quit" | "/exit" => app.quit(),
+        "/quit" | "/exit" => {
+            stays_held(app);
+            app.quit();
+        }
         "/help" => help(app),
         "/model" => model(app, arg),
         "/permissions" => permissions(app, arg),
         "/cost" => cost(app),
         "/stats" => stats(app),
         "/status" => status(app),
+        "/land" => land(app),
         "/clear" => clear(app),
         "/compact" => app.transcript.aside_note(
             "/compact is not available in this build: the conversation compacts by itself \
@@ -299,6 +304,17 @@ fn status(app: &mut App) {
     notes(app, &lines);
 }
 
+/// `/land`: every landing with its state and the reasons it is held; rows put off with `l`
+/// come back.
+fn land(app: &mut App) {
+    let lines = if app.delegating {
+        app.landings.list_lines()
+    } else {
+        vec!["delegation is off: this session has no landings".into()]
+    };
+    notes(app, &lines);
+}
+
 /// Ends this session as `/quit` would and has `fusor` start a new one (Ruling T12); refused
 /// while delegated tasks are live, which the new session could not see.
 fn clear(app: &mut App) {
@@ -311,8 +327,20 @@ fn clear(app: &mut App) {
         ));
         return;
     }
+    stays_held(app);
     app.cleared = true;
     app.quit();
+}
+
+/// Ending the session leaves its held landings held: says so, and where they are found
+/// after it.
+fn stays_held(app: &mut App) {
+    for id in app.landings.held_ids() {
+        app.transcript.aside_note(&format!(
+            "{id} stays held: once this session ends, `fusor land list` shows it and `fusor \
+             land apply` lands it"
+        ));
+    }
 }
 
 #[cfg(test)]

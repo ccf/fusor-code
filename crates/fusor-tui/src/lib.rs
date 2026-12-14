@@ -10,6 +10,7 @@ mod commands;
 mod diff;
 mod editor;
 mod highlight;
+mod landings;
 mod markdown;
 mod panel;
 mod render;
@@ -120,6 +121,9 @@ pub async fn run(launch: TuiLaunch) -> ChatEnd {
     };
     let ended = chat.run_loop(EventStream::new()).await;
     leave(false);
+    for line in ended.landing_outcomes {
+        eprintln!("{line}");
+    }
     if let Some(o) = &ended.outcome
         && !matches!(o, TurnOutcome::Completed { .. })
         && !ended.quit
@@ -183,6 +187,8 @@ fn paste_mode(out: &mut impl Write, on: bool) -> std::io::Result<()> {
 /// How the chat ended.
 struct Ended {
     id: SessionId,
+    /// Resolves that finished after the chat stopped reading keys, for the restored terminal.
+    landing_outcomes: Vec<String>,
     /// `None` when the person quit before sending anything.
     outcome: Option<TurnOutcome>,
     code: u8,
@@ -205,6 +211,8 @@ struct Chat<B: Backend> {
     watcher: Option<Watcher>,
     /// The supervisor, which ends the run when the session ends.
     sup: Option<Arc<Supervisor>>,
+    /// The person's resolves of held landings, when the session delegates.
+    landings: Option<landings::Driver>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
     /// The approval requests, shown as prompts.
     requests: Option<Requests>,
@@ -324,6 +332,7 @@ impl<B: Backend> Chat<B> {
             term,
             height,
             watcher,
+            landings: sup.clone().map(landings::Driver::new),
             sup,
             live,
             requests,
@@ -341,11 +350,27 @@ impl<B: Backend> Chat<B> {
             let (rows, notes) = w.poll();
             self.app.on_tasks(rows, notes);
         }
+        if let Some(d) = &self.landings {
+            self.app.on_landings(d.list());
+        }
+    }
+
+    /// A resolve of a held landing finished: its outcome, then the landings as they are now.
+    fn on_resolved(&mut self, done: landings::Resolved) {
+        self.app.on_resolved(&done);
+        self.poll_tasks();
     }
 
     fn on_event(&mut self, ev: Event) {
         match ev {
-            Event::Key(k) => self.app.on_key(k),
+            Event::Key(k) => {
+                self.app.on_key(k);
+                if let Some(d) = &mut self.landings
+                    && let Some(r) = self.app.landings.take_request()
+                {
+                    d.start(r);
+                }
+            }
             Event::Paste(text) => self.app.on_paste(&text),
             _ => {}
         }
@@ -442,6 +467,10 @@ impl<B: Backend> Chat<B> {
                     dirty |= self.app.lift_guard(std::time::Instant::now());
                 }
                 _ = second.tick(), if self.app.tools.is_running() => dirty = true,
+                Some(done) = next_resolved(&mut self.landings) => {
+                    self.on_resolved(done);
+                    dirty = true;
+                }
                 _ = tasks.tick(), if self.watcher.is_some() => {
                     self.poll_tasks();
                     dirty = true;
@@ -467,7 +496,7 @@ impl<B: Backend> Chat<B> {
         // The key reader stops before the end is drawn.
         drop(events);
         let panicked = joined.is_err();
-        let mut ended = self.finish(joined.ok().flatten(), panicked);
+        let mut ended = self.finish(joined.ok().flatten(), panicked).await;
         ended.report = report;
         ended
     }
@@ -499,12 +528,18 @@ impl<B: Backend> Chat<B> {
 
     /// Shows what is left of the session's events, then clears the live region, leaving the
     /// transcript in the scrollback.
-    fn finish(mut self, outcome: Option<TurnOutcome>, panicked: bool) -> Ended {
+    async fn finish(mut self, outcome: Option<TurnOutcome>, panicked: bool) -> Ended {
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
         }
         self.poll_tasks();
         self.app.approvals.clear();
+        let mut landing_outcomes = Vec::new();
+        if let Some(driver) = &mut self.landings {
+            while let Some(done) = driver.next().await {
+                landing_outcomes.push(self.app.landings.resolved(&done));
+            }
+        }
         self.app.transcript.finish();
         let unfinished = self.app.tools.finish();
         self.app.transcript.rows(unfinished);
@@ -532,12 +567,21 @@ impl<B: Backend> Chat<B> {
         let _ = self.term.backend_mut().flush();
         Ended {
             id: self.id,
+            landing_outcomes,
             outcome,
             code,
             quit,
             report: None,
             cleared: self.app.cleared,
         }
+    }
+}
+
+/// The next resolve of a held landing to finish, or never without delegation.
+async fn next_resolved(d: &mut Option<landings::Driver>) -> Option<landings::Resolved> {
+    match d {
+        Some(d) => d.next().await,
+        None => std::future::pending().await,
     }
 }
 

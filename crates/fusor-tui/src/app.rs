@@ -88,6 +88,11 @@ pub struct App {
     pub delegating: bool,
     /// The delegated tasks, one row each.
     pub panel: crate::panel::Panel,
+    /// The session's landings, a held one as a prompt row.
+    pub landings: crate::landings::LandingView,
+    /// A landing a resolve just found still held: its outcome line said so, so the journal's
+    /// note of the same hold is not written again.
+    said_held: Option<fusor_protocol::journal::LandingId>,
     scanner: Option<Arc<Scanner>>,
     user: mpsc::UnboundedSender<UserInput>,
     cwd: PathBuf,
@@ -128,6 +133,8 @@ impl App {
             bell: false,
             delegating: false,
             panel: crate::panel::Panel::default(),
+            landings: crate::landings::LandingView::default(),
+            said_held: None,
             scanner,
             user,
             cwd,
@@ -161,6 +168,19 @@ impl App {
             self.prompt_key(key, ctrl);
             return;
         }
+        // Tab's users in order: the prompt above, then a command name being typed, then the
+        // held-landing row.
+        let completing = key.code == KeyCode::Tab && self.editor.text().starts_with('/');
+        if !ctrl && !completing && self.landings.takes_key(&key, now) {
+            let (took, lines) = self.landings.on_key(key);
+            for l in &lines {
+                self.transcript.aside_note(l);
+            }
+            if took {
+                return;
+            }
+        }
+        self.landings.clear_focus();
         if self.notice.as_deref() == Some(QUIT_AGAIN) {
             self.notice = None;
         }
@@ -279,13 +299,39 @@ impl App {
     /// poll. The bell rings when a task ends or is parked while the person is away from the
     /// keys.
     pub fn on_tasks(&mut self, rows: Vec<fusor_supervisor::TaskRow>, notes: Vec<String>) {
+        let said = self.said_held.take().map(|id| format!("held · {id}"));
         for n in &notes {
-            self.transcript.aside_note(n);
+            let again = said.as_ref().is_some_and(|p| {
+                n.strip_prefix(p.as_str())
+                    .is_some_and(|r| r.starts_with([' ', ':']))
+            });
+            if !again {
+                self.transcript.aside_note(n);
+            }
         }
         if self.panel.update(rows, std::time::SystemTime::now())
             && quiet_long_enough(self.last_key, Instant::now())
         {
             self.bell = true;
+        }
+    }
+
+    /// The session's landings as they are now. The bell rings when a held one's row appears
+    /// while the person is away from the keys.
+    pub fn on_landings(&mut self, list: Vec<fusor_supervisor::landing::LandingInfo>) {
+        if self.landings.update(list, self.last_key)
+            && quiet_long_enough(self.last_key, Instant::now())
+        {
+            self.bell = true;
+        }
+    }
+
+    /// A resolve of a held landing finished: the transcript says how.
+    pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
+        let line = self.landings.resolved(done);
+        self.transcript.aside_note(&line);
+        if let (id, _, Ok(fusor_supervisor::landing::LandingOutcome::Held { .. })) = done {
+            self.said_held = Some(*id);
         }
     }
 
@@ -331,6 +377,7 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
+        self.landings.clear_focus();
         if quiet_long_enough(self.last_key, now) {
             self.bell = true;
         }
@@ -476,6 +523,7 @@ impl App {
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
     /// Into a prompt's comment it goes on one line.
     pub fn on_paste(&mut self, text: &str) {
+        self.landings.clear_focus();
         // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
         let now = Instant::now();
         self.last_key = Some(now);
@@ -696,6 +744,7 @@ impl App {
         let back = |t: Instant| t.checked_sub(PAUSE).unwrap_or(t);
         self.last_key = self.last_key.map(back);
         self.guard = self.guard.map(back);
+        self.landings.pause();
     }
 
     /// As if the person had been away from the keys long enough for the bell.

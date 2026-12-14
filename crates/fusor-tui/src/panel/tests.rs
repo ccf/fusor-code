@@ -295,18 +295,18 @@ fn git(home: &Path, dir: &Path, args: &[&str]) {
 }
 
 /// A user repo with one commit, its harness repo and a session store.
-struct Fx {
-    _tmp: TempDir,
-    home: PathBuf,
-    fusor: PathBuf,
-    user: PathBuf,
-    tasks: PathBuf,
-    store: Arc<fusor_store::SessionStore>,
-    harness: Arc<HarnessRepo>,
-    repo: UserRepo,
+pub(crate) struct Fx {
+    pub(crate) _tmp: TempDir,
+    pub(crate) home: PathBuf,
+    pub(crate) fusor: PathBuf,
+    pub(crate) user: PathBuf,
+    pub(crate) tasks: PathBuf,
+    pub(crate) store: Arc<fusor_store::SessionStore>,
+    pub(crate) harness: Arc<HarnessRepo>,
+    pub(crate) repo: UserRepo,
 }
 
-fn fixture() -> Fx {
+pub(crate) fn fixture() -> Fx {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let (home, fusor, user, tasks) = (
@@ -414,7 +414,7 @@ fn lead_cfg(delegation: bool) -> LeadConfig {
     }
 }
 
-fn call(id: &str, name: &str, input: Value) -> Result<ScriptedTurn, ProviderError> {
+pub(crate) fn call(id: &str, name: &str, input: Value) -> Result<ScriptedTurn, ProviderError> {
     turn(
         vec![ContentBlock::ToolUse {
             id: id.into(),
@@ -426,11 +426,11 @@ fn call(id: &str, name: &str, input: Value) -> Result<ScriptedTurn, ProviderErro
     )
 }
 
-fn report(notes: &str) -> Value {
+pub(crate) fn report(notes: &str) -> Value {
     json!({"claimed_status": "done", "findings": [], "open_questions": [], "notes": notes})
 }
 
-fn brief(kind: TaskKind, goal: &str, acceptance: &[&str]) -> TaskBrief {
+pub(crate) fn brief(kind: TaskKind, goal: &str, acceptance: &[&str]) -> TaskBrief {
     TaskBrief {
         kind,
         goal: goal.into(),
@@ -454,7 +454,7 @@ fn brief(kind: TaskKind, goal: &str, acceptance: &[&str]) -> TaskBrief {
 }
 
 /// The lead's calls that plan step s1 and delegate `b` on it.
-fn delegate(b: &TaskBrief) -> Vec<Result<ScriptedTurn, ProviderError>> {
+pub(crate) fn delegate(b: &TaskBrief) -> Vec<Result<ScriptedTurn, ProviderError>> {
     vec![
         call("p1", "Plan", json!({"action": "add", "text": "the step"})),
         call(
@@ -468,7 +468,7 @@ fn delegate(b: &TaskBrief) -> Vec<Result<ScriptedTurn, ProviderError>> {
 /// The chat's launch with delegation on, as `fusor`'s interactive launch builds it: one
 /// approver for the lead's and the supervisor's asks, the supervisor's inbox and tools.
 /// `sup_scanner` is the supervisor's; the app's has none, so only the supervisor refuses.
-async fn delegating(
+pub(crate) async fn delegating(
     fx: &Fx,
     lead: Arc<dyn Provider>,
     sidekick: Arc<dyn Provider>,
@@ -609,7 +609,7 @@ async fn delegating(
     (l, sup)
 }
 
-fn key(code: KeyCode) -> Event {
+pub(crate) fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
@@ -631,7 +631,7 @@ fn request_text(r: &ModelRequest) -> String {
     out
 }
 
-fn journal(fx: &Fx, sup: &Supervisor) -> Vec<JournalEntry> {
+pub(crate) fn journal(fx: &Fx, sup: &Supervisor) -> Vec<JournalEntry> {
     fx.store
         .read_journal(&sup.session_id().parse().unwrap())
         .unwrap()
@@ -1107,8 +1107,9 @@ fn a_sidekick_prompt_shows_the_same_diff_as_the_lead_s() {
 }
 
 /// The live region with everything in it at once on an 80x24 terminal: a full panel, a
-/// running tool row, a half-streamed answer and a four-line draft, then a sidekick's prompt
-/// for an edit. The editor, then the prompt's command and its choices, stay in view.
+/// running tool row, a half-streamed answer, a held landing's row, a two-row status line and
+/// a four-line draft, then the command popup, then a sidekick's prompt for an edit. The
+/// editor, then the prompt's command and its choices, stay in view.
 #[test]
 fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -1156,17 +1157,43 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
             })
             .collect::<Vec<_>>()
     };
+    // A held landing's row too.
+    a.on_landings(vec![fusor_supervisor::landing::LandingInfo {
+        id: fusor_protocol::journal::LandingId(1),
+        kind: fusor_protocol::journal::LandingKind::Merge {
+            task: TaskId(1),
+            commit: fusor_protocol::task::GitSha::try_from("ab".repeat(20)).unwrap(),
+        },
+        state: fusor_supervisor::landing::LandingState::Held(
+            fusor_protocol::journal::HoldReason::Flagged(vec![]),
+        ),
+        flags: vec![],
+        landed: vec![],
+    }]);
     let s = screen(&mut term, &a);
     let all = s.join("\n");
     assert!(has(&s, "⋯ Bash  cargo test --workspace"), "{all}");
     assert!(has(&s, "+3 more"), "{all}");
-    // The editor scrolls to its cursor's line, above the status line's rows.
+    assert!(has(&s, "L1 held: "), "{all}");
+    // The editor scrolls to its cursor's line, above the status line's two rows.
+    assert_eq!(a.status_rows(80).len(), 2, "{all}");
     assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
     let n = s.len() + 1 - a.status_rows(80).len();
     assert!(
         s[n - 2].ends_with("four") && s[n - 4].ends_with("two"),
         "{all}"
     );
+
+    // The command popup: it fills the rows above the input, and the editor stays.
+    let draft = a.editor.take();
+    a.on_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    let s = screen(&mut term, &a);
+    let all = s.join("\n");
+    assert!(has(&s, "/quit"), "{all}");
+    assert!(has(&s, "+3 more"), "{all}");
+    assert_eq!(s[n - 2], "› /", "{all}");
+    assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
+    a.editor.set(&draft);
 
     let (tx, _waiter) = tokio::sync::oneshot::channel();
     // A path too long for one row, so the card does not fit whatever the temp directory's
@@ -1184,4 +1211,21 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "(shown in full above)"), "{all}");
     assert!(has(&s, "[y] yes"), "{all}");
     assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
+}
+
+/// `/clear` while a delegated task runs is refused and says why, held landing or not.
+#[test]
+fn clear_is_refused_while_a_task_runs() {
+    let e = env();
+    let (mut a, _rx) = bare_app(&e, true);
+    a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    for ch in "/clear".chars() {
+        a.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(!a.cleared && !a.quitting);
+    assert_eq!(
+        a.notice.as_deref(),
+        Some("not cleared: 1 task is still running; wait for it or /quit")
+    );
 }

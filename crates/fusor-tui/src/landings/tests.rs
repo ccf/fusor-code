@@ -1,0 +1,652 @@
+//! Held landings resolved from the chat: a real supervisor over a fixture repo, its lead and
+//! sidekick each answered by a scripted provider, keys on a test terminal.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use fusor_agent::{FakeProvider, HeldProvider};
+use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
+use fusor_protocol::task::{Flag, GitSha, ProtectedClass, TaskId, TaskKind};
+use fusor_supervisor::Supervisor;
+use fusor_supervisor::landing::{LandingInfo, LandingState};
+use serde_json::json;
+
+use crate::Chat;
+use crate::panel::tests::{Fx, brief, call, delegate, delegating, fixture, journal, key, report};
+use crate::tests::{chat, end, env, has};
+use ratatui::backend::TestBackend;
+
+/// A run whose one task writes `files` and whose lead accepts it, so it merges and its
+/// landing runs while the lead waits. The sidekick is held until `go` releases it.
+async fn run(
+    fx: &Fx,
+    files: &[(&str, &str)],
+) -> (Chat<TestBackend>, Arc<Supervisor>, Arc<HeldProvider>) {
+    let b = brief(TaskKind::Edit, "write the files", &["test -f done.txt"]);
+    let mut lead = delegate(&b);
+    lead.push(end("waiting for t1"));
+    lead.push(call(
+        "r1",
+        "TaskReview",
+        json!({"action": "accept", "task": "t1"}),
+    ));
+    // The merge, the landing and whatever the supervisor tells the lead of them.
+    for i in 0..8 {
+        lead.push(end(&format!("noted {i}")));
+    }
+    let mut side: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (p, c))| {
+            call(
+                &format!("k{i}"),
+                "Write",
+                json!({"file_path": p, "content": c}),
+            )
+        })
+        .collect();
+    side.push(call("kr", "Report", report("wrote them")));
+    let sidekick = Arc::new(HeldProvider::new(side));
+    let (l, sup) = delegating(
+        fx,
+        Arc::new(FakeProvider::new(lead)),
+        sidekick.clone(),
+        None,
+    )
+    .await;
+    let mut c = chat(l);
+    c.send("write the files please");
+    (c, sup, sidekick)
+}
+
+/// Releases the sidekick and pumps until a held landing's row shows.
+async fn until_held(c: &mut Chat<TestBackend>, sidekick: &HeldProvider) {
+    // One release per request: enough for every one of the sidekick's.
+    for _ in 0..10 {
+        sidekick.release();
+    }
+    c.pump_until(|c| {
+        c.app.approvals.current().is_some()
+            || c.app.landings.row().is_some_and(|r| r.contains(" held: "))
+    })
+    .await;
+    if c.app.approvals.current().is_some() {
+        c.app.pause();
+        c.on_event(key(KeyCode::Char('y')));
+        c.pump_until(|c| c.app.landings.row().is_some_and(|r| r.contains(" held: ")))
+            .await;
+    }
+}
+
+/// Waits for the resolve the last key started, and applies its outcome.
+async fn resolved(c: &mut Chat<TestBackend>) {
+    let done = tokio::time::timeout(
+        Duration::from_secs(30),
+        c.landings.as_mut().expect("delegating").next(),
+    )
+    .await
+    .expect("the resolve finished")
+    .expect("a resolve was running");
+    c.on_resolved(done);
+    c.draw().unwrap();
+}
+
+fn user_file(fx: &Fx, p: &str) -> Option<String> {
+    fs::read_to_string(fx.user.join(p)).ok()
+}
+
+/// A build script holds the landing for its flag: the person sees one row naming why.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_landing_shows_a_prompt_row() {
+    let fx = fixture();
+    let (mut c, _sup, side) = run(
+        &fx,
+        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+    )
+    .await;
+    until_held(&mut c, &side).await;
+    c.app.pause();
+    c.draw().unwrap();
+    let shown = c.live_region();
+    assert!(
+        shown.contains("L1 held: flagged: protected_path \"build.rs\""),
+        "{shown}"
+    );
+    // The keys, which wrap on a narrow test screen.
+    let row = c.app.landings.row().unwrap_or_default();
+    assert!(
+        row.ends_with("Tab: [v]iew [a]pply [r]evert [l]ater"),
+        "{row}"
+    );
+    // Nothing landed yet.
+    assert_eq!(user_file(&fx, "build.rs"), None);
+    // Tab puts the row in front; `v` writes its reasons in full above.
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('v')));
+    c.draw().unwrap();
+    assert!(has(&c.committed(), "L1 (t1) held"), "{}", c.screen());
+    assert!(has(&c.committed(), "build.rs"), "{}", c.screen());
+    // `l` puts it off: the row goes and the person types freely; /land brings it back.
+    c.on_event(key(KeyCode::Char('l')));
+    c.draw().unwrap();
+    assert!(!c.live_region().contains(" held: "), "{}", c.screen());
+    c.type_str("a");
+    assert_eq!(c.app.editor.text(), "a");
+    c.app.editor.take();
+    c.send("/land");
+    c.poll_tasks();
+    c.draw().unwrap();
+    assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_lands_and_the_row_clears() {
+    let fx = fixture();
+    let (mut c, sup, side) = run(
+        &fx,
+        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+    )
+    .await;
+    until_held(&mut c, &side).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('a')));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("L1: applying…"), "{}", c.screen());
+    resolved(&mut c).await;
+    assert_eq!(
+        user_file(&fx, "build.rs").as_deref(),
+        Some("fn main() {}\n")
+    );
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
+    assert!(
+        has(&c.committed(), "↳ L1 landed in your working tree"),
+        "{}",
+        c.screen()
+    );
+    assert!(!c.live_region().contains("L1"), "{}", c.screen());
+    assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
+    assert!(c.quit().await.landing_outcomes.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resolve_in_flight_is_awaited_when_the_chat_ends() {
+    let fx = fixture();
+    let (mut c, _sup, side) = run(
+        &fx,
+        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+    )
+    .await;
+    until_held(&mut c, &side).await;
+    // Wait for a turn after the hold. An earlier pause can still be followed by the
+    // merge event resuming the lead, whose safe point needs the same lock as resolve.
+    c.send("thanks");
+    c.pump_until(|c| has(&c.committed(), "› thanks") && !c.app.busy)
+        .await;
+    let gate = fusor_git::LandingLock::for_tests(&fx.fusor, &fx.repo).unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("a");
+    assert_eq!(c.app.landings.row().as_deref(), Some("L1: applying…"));
+    c.send("/clear");
+    assert!(c.app.cleared, "{}", c.screen());
+    let said_held = has(&c.committed(), "L1 stays held");
+
+    // Dropping the key reader tells us the session has ended. The apply still needs the lock.
+    let (keys, mut reader) = tokio::sync::mpsc::unbounded_channel();
+    let events = futures::stream::poll_fn(move |cx| reader.poll_recv(cx));
+    let ending = c.run_loop(events);
+    tokio::pin!(ending);
+    tokio::select! {
+        biased;
+        _ = &mut ending => panic!("chat ended while the apply was blocked"),
+        closed = tokio::time::timeout(Duration::from_secs(30), keys.closed()) => {
+            closed.expect("the session ends and stops reading keys");
+        }
+    }
+    assert_eq!(user_file(&fx, "done.txt"), None);
+    drop(gate);
+    let ended = tokio::time::timeout(Duration::from_secs(30), ending)
+        .await
+        .expect("chat ends once the apply finishes");
+    assert!(ended.cleared);
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
+    assert_eq!(
+        ended.landing_outcomes,
+        ["↳ L1 landed in your working tree: build.rs, done.txt"]
+    );
+    assert!(!said_held, "an apply in progress may still land");
+}
+
+#[test]
+fn a_resolve_error_stays_on_one_terminal_line() {
+    use fusor_supervisor::landing::{LandingError, Resolution};
+    let mut view = super::LandingView::default();
+    let error = LandingError::Failed("restore failed\nfile changed".into());
+    assert_eq!(
+        view.resolved(&(LandingId(1), Resolution::Revert, Err(error))),
+        "↳ L1 not reverted: restore failed file changed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revert_asks_then_restores_the_tree() {
+    let fx = fixture();
+    let (mut c, sup, side) = run(
+        &fx,
+        &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
+    )
+    .await;
+    until_held(&mut c, &side).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('r')));
+    c.draw().unwrap();
+    // It asks first, and nothing has run.
+    let shown = c.live_region();
+    assert!(shown.contains("revert L1?"), "{shown}");
+    assert!(shown.contains("[y]es [n]o"), "{shown}");
+    // Nothing of it reached the tree, so the question does not promise a restore.
+    assert!(!shown.contains("restores"), "{shown}");
+    let reverted = |fx: &Fx, sup: &Supervisor| {
+        journal(fx, sup)
+            .iter()
+            .any(|e| matches!(e, JournalEntry::LandingReverted { .. }))
+    };
+    assert!(!reverted(&fx, &sup));
+    // No goes back to the held row; typed keys do nothing while it asks.
+    c.on_event(key(KeyCode::Char('n')));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('r')));
+    c.on_event(key(KeyCode::Char('x')));
+    assert!(c.app.editor.is_empty());
+    c.on_event(key(KeyCode::Char('y')));
+    resolved(&mut c).await;
+    assert!(reverted(&fx, &sup));
+    assert_eq!(sup.landings().list()[0].state, LandingState::Reverted);
+    assert!(has(&c.committed(), "↳ L1 reverted"), "{}", c.screen());
+    // The tree is as it was before the task: nothing of it, the person's files untouched.
+    assert_eq!(user_file(&fx, "build.rs"), None);
+    assert_eq!(user_file(&fx, "done.txt"), None);
+    assert_eq!(user_file(&fx, "README.md").as_deref(), Some("hello\n"));
+    assert!(!c.live_region().contains("L1"), "{}", c.screen());
+    c.quit().await;
+}
+
+fn info(id: u32, task: u32, state: LandingState) -> LandingInfo {
+    LandingInfo {
+        id: LandingId(id),
+        kind: LandingKind::Merge {
+            task: TaskId(task),
+            commit: GitSha::try_from("ab".repeat(20)).unwrap(),
+        },
+        state,
+        flags: vec![],
+        landed: vec![],
+    }
+}
+
+#[tokio::test]
+async fn land_command_lists_every_landing() {
+    let e = env();
+    let mut c = chat(crate::tests::launch(
+        &e,
+        Arc::new(FakeProvider::new(vec![])),
+        None,
+    ));
+    let flag = Flag::ProtectedPath {
+        path: "build.rs".into(),
+        class: ProtectedClass::BuildScripts,
+    };
+    let mut held = info(
+        2,
+        2,
+        LandingState::Held(HoldReason::Flagged(vec![flag.clone()])),
+    );
+    held.flags = vec![flag];
+    c.app.delegating = true;
+    c.app.on_landings(vec![
+        info(1, 1, LandingState::Landed),
+        held,
+        info(
+            3,
+            3,
+            LandingState::Held(HoldReason::TreeMoved {
+                paths: vec![PathBuf::from("done.txt")],
+                landed_paths: vec![],
+            }),
+        ),
+        info(4, 4, LandingState::Reverted),
+        info(5, 5, LandingState::Queued),
+    ]);
+    c.send("/land");
+    let lines = c.committed();
+    for want in [
+        "landings (5):",
+        "L1 (t1) landed",
+        "L2 (t2) held: flagged: protected_path \"build.rs\"",
+        "flag {",
+        "L3 (t3) held: the tree changed under it at [\"done.txt\"]",
+        "moved done.txt",
+        "L4 (t4) reverted",
+        "L5 (t5) queued",
+    ] {
+        assert!(has(&lines, want), "{want} in\n{}", c.screen());
+    }
+    // Sent nowhere: no session started.
+    assert!(c.app.editor.is_empty());
+    assert!(!c.app.busy);
+    c.quit().await;
+}
+
+/// The person's own change moved the tree under the landing; once they move theirs aside,
+/// apply takes a fresh snapshot and lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
+    let fx = fixture();
+    let (mut c, _sup, side) = run(&fx, &[("done.txt", "done\n")]).await;
+    // The person writes the same file while the task works, after its checkout was made.
+    c.pump_until(|c| {
+        c.app
+            .panel
+            .lines(80, std::time::SystemTime::now())
+            .iter()
+            .any(|l| l.spans.iter().any(|s| s.content.contains("running")))
+    })
+    .await;
+    fs::write(fx.user.join("done.txt"), "mine\n").unwrap();
+    until_held(&mut c, &side).await;
+    c.app.pause();
+    c.draw().unwrap();
+    let shown = c.live_region();
+    assert!(
+        shown.contains("L1 held: the tree changed under it at [\"done.txt\"]"),
+        "{shown}"
+    );
+    // Applied while the tree is still moved, it holds again and says so.
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('a')));
+    resolved(&mut c).await;
+    assert!(has(&c.committed(), "↳ L1 is still held"), "{}", c.screen());
+    // Said once: the first hold's note, then the outcome line, not the note again.
+    let notes = c
+        .committed()
+        .iter()
+        .filter(|l| l.contains("held · L1"))
+        .count();
+    assert_eq!(notes, 1, "{}", c.screen());
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("mine\n"));
+    // The person moves theirs aside: the next apply lands.
+    fs::remove_file(fx.user.join("done.txt")).unwrap();
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('a')));
+    resolved(&mut c).await;
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
+    assert!(
+        has(&c.committed(), "↳ L1 landed in your working tree: done.txt"),
+        "{}",
+        c.screen()
+    );
+    c.quit().await;
+}
+
+#[test]
+fn a_row_that_appears_while_typing_waits_for_a_pause() {
+    let mut v = super::LandingView::default();
+    let held = info(
+        1,
+        1,
+        LandingState::Held(HoldReason::TreeMoved {
+            paths: vec![PathBuf::from("a")],
+            landed_paths: vec![],
+        }),
+    );
+    assert!(v.update(vec![held.clone()], Some(std::time::Instant::now())));
+    let now = std::time::Instant::now();
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    let a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+    assert!(!v.takes_key(&tab, now), "typing: the keys go to the draft");
+    assert!(v.takes_key(&tab, now + crate::approvals::PAUSE));
+    assert!(
+        !v.takes_key(&a, now + crate::approvals::PAUSE),
+        "not in front"
+    );
+    // The same row again neither rings nor guards.
+    assert!(!v.update(vec![held], None));
+    assert!(v.on_key(tab).0);
+    assert!(v.takes_key(&a, now));
+    let k = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+    assert!(!v.on_key(k).0, "other keys go to the editor");
+    assert!(!v.takes_key(&a, now), "and back to typing");
+}
+
+fn chat_with_held_row(e: &crate::tests::Env) -> Chat<TestBackend> {
+    let mut c = chat(crate::tests::launch(
+        e,
+        Arc::new(FakeProvider::new(vec![])),
+        None,
+    ));
+    c.app.delegating = true;
+    c.app.on_landings(vec![info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(vec![])),
+    )]);
+    c.app.pause();
+    c
+}
+
+/// A held row stays up while the person goes on chatting: the letters of a new message go
+/// to the draft, not to the row, until they press Tab to act on it.
+#[tokio::test]
+async fn typing_a_message_under_a_held_row_resolves_nothing() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    for msg in ["add a test", "really yes", "let's go"] {
+        c.type_str(msg);
+        assert_eq!(c.app.editor.text(), msg);
+        assert_eq!(c.app.landings.take_request(), None, "{msg}");
+        assert!(
+            c.app
+                .landings
+                .row()
+                .is_some_and(|r| r.contains("L1 held: "))
+        );
+        c.app.editor.take();
+    }
+    // Tab puts the row in front; then its letters act.
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('a')));
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(1), fusor_supervisor::landing::Resolution::Apply))
+    );
+    assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_paste_returns_the_keys_to_the_draft() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(Event::Paste("draft ".into()));
+    c.type_str("avrl");
+    assert_eq!(c.app.editor.take(), "draft avrl");
+    assert_eq!(c.app.landings.take_request(), None);
+    c.on_event(key(KeyCode::Tab));
+    c.type_str("a");
+    assert_eq!(
+        c.app.landings.take_request(),
+        Some((LandingId(1), fusor_supervisor::landing::Resolution::Apply))
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_editor_shortcut_returns_the_keys_to_the_draft() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.type_str("draft");
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('a'),
+        KeyModifiers::CONTROL,
+    )));
+    c.type_str("a");
+    assert_eq!(c.app.editor.take(), "adraft");
+    assert_eq!(c.app.landings.take_request(), None);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_approval_prompt_clears_landing_focus() {
+    let e = env();
+    let mut c = chat_with_held_row(&e);
+    c.on_event(key(KeyCode::Tab));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    c.app.on_request(approval_request(), tx);
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(rx.await.unwrap().answer, fusor_agent::Answer::Yes);
+    c.type_str("a");
+    assert_eq!(c.app.editor.take(), "a");
+    assert_eq!(c.app.landings.take_request(), None);
+    c.quit().await;
+}
+
+/// A resolve whose task dies without an outcome still reports one, so the row does not
+/// read "applying…" for good.
+#[tokio::test]
+async fn a_resolve_that_panics_reports_an_error() {
+    use fusor_supervisor::landing::Resolution;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let _report = super::Report::new(tx, LandingId(1), Resolution::Apply);
+        panic!("the resolve broke");
+    });
+    assert!(task.await.is_err());
+    let (id, r, out) = rx.recv().await.expect("an outcome");
+    assert_eq!((id, r), (LandingId(1), Resolution::Apply));
+    let mut v = super::LandingView::default();
+    let line = v.resolved(&(id, r, out));
+    assert!(line.starts_with("↳ L1 not applied: "), "{line}");
+}
+
+fn approval_request() -> fusor_agent::ApprovalRequest {
+    fusor_agent::ApprovalRequest {
+        tool: "Bash".into(),
+        input: json!({"command": "cargo doc"}),
+        cwd: PathBuf::from("/repo"),
+        reason: "it runs a command".into(),
+        asker: fusor_agent::Asker::Sidekick {
+            task: TaskId(2),
+            model: "claude-haiku-5-5".into(),
+        },
+        class: fusor_protocol::AskClass::Person,
+    }
+}
+
+/// Tab has three users. An approval prompt on screen takes it first (its grant scope);
+/// else a command name being typed (the popup completes it); else the held-landing row.
+/// Shift+Tab always switches the mode.
+#[tokio::test]
+async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
+    use fusor_agent::Answer;
+    use fusor_policy::{GrantScope, PermissionMode};
+
+    let e = env();
+    let l = crate::tests::launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let approver = l.deps.approver.clone();
+    let mut c = chat(l);
+    c.app.delegating = true;
+    c.app.on_landings(vec![info(
+        1,
+        1,
+        LandingState::Held(HoldReason::Flagged(vec![])),
+    )]);
+    c.app.pause();
+    let in_front =
+        |c: &Chat<TestBackend>| c.app.landings.row().is_some_and(|r| r.contains("[Esc]"));
+
+    // A command name being typed: Tab completes it, and the row stays behind.
+    c.type_str("/cl");
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "/clear ");
+    assert!(!in_front(&c));
+    // Even when nothing completes.
+    c.app.editor.set("/zz");
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "/zz");
+    assert!(!in_front(&c));
+    c.app.editor.take();
+
+    // An approval prompt on screen: Tab switches its grant scope.
+    let ask = approval_request();
+    let a = approver.clone();
+    let answer = tokio::spawn(async move { a.ask(ask).await });
+    c.pump_until(|c| c.app.approvals.current().is_some()).await;
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('a')));
+    c.on_event(key(KeyCode::Tab));
+    assert!(!in_front(&c));
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(
+        answer.await.unwrap().answer,
+        Answer::YesRule {
+            scope: GrantScope::Session
+        }
+    );
+    assert!(c.app.landings.take_request().is_none());
+
+    // Neither: Tab puts the row in front, and Shift+Tab still switches the mode.
+    c.on_event(key(KeyCode::Tab));
+    assert!(in_front(&c));
+    let mode = c.app.status.mode;
+    c.on_event(key(KeyCode::BackTab));
+    assert_ne!(c.app.status.mode, mode);
+    assert!(!in_front(&c));
+    assert_eq!(c.app.status.mode, PermissionMode::AcceptEdits);
+    assert!(c.app.landings.take_request().is_none());
+    c.quit().await;
+}
+
+/// `/clear` and `/quit` with a held landing go ahead and say it stays held and where to find
+/// it once the session has ended.
+#[tokio::test]
+async fn clear_and_quit_say_a_held_landing_stays_held() {
+    for cmd in ["/clear", "/quit"] {
+        let e = env();
+        let mut c = chat(crate::tests::launch(
+            &e,
+            Arc::new(FakeProvider::new(vec![])),
+            None,
+        ));
+        c.app.delegating = true;
+        c.app.on_landings(vec![
+            info(1, 1, LandingState::Landed),
+            info(2, 2, LandingState::Held(HoldReason::Flagged(vec![]))),
+        ]);
+        c.send(cmd);
+        assert!(c.app.quitting, "{cmd}");
+        assert_eq!(c.app.cleared, cmd == "/clear");
+        let lines = c.committed();
+        assert!(
+            has(
+                &lines,
+                "L2 stays held: once this session ends, `fusor land list` shows it"
+            ),
+            "{cmd}: {}",
+            c.screen()
+        );
+        assert!(!has(&lines, "L1 stays held"), "{cmd}: {}", c.screen());
+        c.quit().await;
+    }
+}

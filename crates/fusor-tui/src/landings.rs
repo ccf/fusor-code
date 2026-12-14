@@ -1,0 +1,444 @@
+//! Held landings, resolved in place: a held or tree-moved landing shows as a prompt row above
+//! the input. Tab puts the row in front, and then its keys view it, apply it, revert it (after
+//! asking once more) or put it off; until then the person's letters go to their draft, since
+//! the row can stay up while they go on chatting. `/land` lists every landing of the session
+//! with its state.
+//!
+//! The rows come from [`Landings::list`], polled beside the task panel. A resolve runs on its
+//! own task through [`Landings::resolve`] with [`Resolver::User`], so the chat keeps drawing
+//! while it lands, and its outcome is noted in the transcript.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent};
+use fusor_protocol::journal::{LandingId, LandingKind};
+use fusor_supervisor::Supervisor;
+use fusor_supervisor::events::hold_reason;
+use fusor_supervisor::landing::{
+    LandingError, LandingInfo, LandingOutcome, LandingState, Resolution, Resolver, RevertOutcome,
+    reason_lines,
+};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use crate::approvals::{PAUSE, typing};
+
+/// A resolve that finished: the landing, what was asked and how it ended.
+pub type Resolved = (LandingId, Resolution, Result<LandingOutcome, LandingError>);
+
+/// The session's landings as the chat shows them.
+#[derive(Default)]
+pub struct LandingView {
+    /// Every landing, as last polled.
+    list: Vec<LandingInfo>,
+    /// Held landings the person put off with `l`; `/land` brings them back.
+    later: BTreeSet<LandingId>,
+    /// A revert waiting for the person's yes.
+    confirm: Option<LandingId>,
+    /// Whether the person pressed Tab to act on the row, so its letters act.
+    focused: bool,
+    /// The resolve running now.
+    running: Option<(LandingId, Resolution)>,
+    /// A resolve asked for, which the chat starts.
+    request: Option<(LandingId, Resolution)>,
+    /// The landing whose row was last shown, so a new one is noticed once.
+    shown: Option<LandingId>,
+    /// Set when a row appears while the person types: until they pause for [`PAUSE`] after
+    /// this instant, their keys go to the draft.
+    guard: Option<Instant>,
+}
+
+impl LandingView {
+    /// Takes the landings as they are now. Returns whether a held landing's row has just
+    /// appeared, for the bell.
+    pub fn update(&mut self, list: Vec<LandingInfo>, last_key: Option<Instant>) -> bool {
+        self.list = list;
+        let held: BTreeSet<LandingId> = self.held().map(|l| l.id).collect();
+        self.later.retain(|id| held.contains(id));
+        if self.confirm.is_some_and(|id| !held.contains(&id)) {
+            self.confirm = None;
+        }
+        let now = self.current().map(|l| l.id);
+        if now.is_none() || now == self.shown {
+            self.shown = now;
+            return false;
+        }
+        self.shown = now;
+        self.focused = false;
+        let at = Instant::now();
+        if typing(last_key, at) {
+            self.guard = Some(at);
+        }
+        true
+    }
+
+    fn held(&self) -> impl Iterator<Item = &LandingInfo> {
+        self.list
+            .iter()
+            .filter(|l| matches!(l.state, LandingState::Held(_)))
+    }
+
+    /// Held landings left for later on exit, including those put off with `l`. A resolve
+    /// in progress will report its own outcome.
+    pub fn held_ids(&self) -> Vec<LandingId> {
+        self.held()
+            .map(|l| l.id)
+            .filter(|id| self.running.is_none_or(|(running, _)| running != *id))
+            .collect()
+    }
+
+    /// The held landing the row shows: the oldest not put off.
+    pub fn current(&self) -> Option<&LandingInfo> {
+        self.held().find(|l| !self.later.contains(&l.id))
+    }
+
+    /// The prompt row's text, when there is one.
+    pub fn row(&self) -> Option<String> {
+        if let Some((id, r)) = self.running {
+            return Some(match r {
+                Resolution::Apply => format!("{id}: applying…"),
+                Resolution::Revert => format!("{id}: reverting…"),
+            });
+        }
+        if let Some(id) = self.confirm {
+            let wrote = self.list.iter().any(|l| l.id == id && !l.landed.is_empty());
+            return Some(format!(
+                "revert {id}? It undoes {} on the integration branch{}  [y]es [n]o",
+                self.what(id),
+                if wrote {
+                    " and restores the files it wrote in your tree"
+                } else {
+                    ""
+                }
+            ));
+        }
+        let l = self.current()?;
+        let LandingState::Held(h) = &l.state else {
+            return None;
+        };
+        let why = hold_reason(h);
+        Some(format!(
+            "{} held: {}  {}",
+            l.id,
+            why.lines().next().unwrap_or_default(),
+            if self.focused {
+                "[v]iew [a]pply [r]evert [l]ater [Esc]"
+            } else {
+                "Tab: [v]iew [a]pply [r]evert [l]ater"
+            }
+        ))
+    }
+
+    /// What landing `id` carries, in a few words.
+    fn what(&self, id: LandingId) -> String {
+        match self.list.iter().find(|l| l.id == id).map(|l| &l.kind) {
+            Some(LandingKind::Merge { task, .. }) => format!("{task}'s merge"),
+            _ => "the landing".into(),
+        }
+    }
+
+    /// The editor or an approval prompt took over. Tab must put the row in front again.
+    pub fn clear_focus(&mut self) {
+        self.focused = false;
+    }
+
+    /// Whether the row takes `key` now: a revert is waiting for its answer, the row is in
+    /// front, or the key is the Tab that puts it there, pressed not while the row had just
+    /// appeared mid-typing.
+    pub fn takes_key(&self, key: &KeyEvent, now: Instant) -> bool {
+        let guarded = self
+            .guard
+            .is_some_and(|t| now.saturating_duration_since(t) < PAUSE);
+        self.running.is_none()
+            && (self.confirm.is_some()
+                || (self.current().is_some()
+                    && (self.focused || (key.code == KeyCode::Tab && !guarded))))
+    }
+
+    /// A key for the row. Returns whether it took it, and the lines it writes to the
+    /// transcript.
+    pub fn on_key(&mut self, key: KeyEvent) -> (bool, Vec<String>) {
+        if let Some(id) = self.confirm {
+            match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    self.confirm = None;
+                    self.request = Some((id, Resolution::Revert));
+                }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => self.confirm = None,
+                _ => {}
+            }
+            // Until the person answers, no other key does anything.
+            return (true, Vec::new());
+        }
+        let Some(l) = self.current() else {
+            return (false, Vec::new());
+        };
+        let id = l.id;
+        if !self.focused {
+            if key.code == KeyCode::Tab {
+                self.focused = true;
+                return (true, Vec::new());
+            }
+            return (false, Vec::new());
+        }
+        match key.code {
+            KeyCode::Char('v') => (true, view_lines(l)),
+            KeyCode::Char('a') => {
+                self.focused = false;
+                self.request = Some((id, Resolution::Apply));
+                (true, Vec::new())
+            }
+            KeyCode::Char('r') => {
+                self.focused = false;
+                self.confirm = Some(id);
+                (true, Vec::new())
+            }
+            KeyCode::Char('l') => {
+                self.focused = false;
+                self.later.insert(id);
+                (
+                    true,
+                    vec![format!("{id} left held; /land lists it and shows it again")],
+                )
+            }
+            KeyCode::Esc | KeyCode::Tab => {
+                self.focused = false;
+                (true, Vec::new())
+            }
+            // Any other key goes back to typing, and to the draft.
+            _ => {
+                self.focused = false;
+                (false, Vec::new())
+            }
+        }
+    }
+
+    /// As if the person had not pressed a key for [`PAUSE`] since the row appeared.
+    #[cfg(test)]
+    pub(crate) fn pause(&mut self) {
+        self.guard = None;
+    }
+
+    /// The resolve the person asked for, which the chat starts; marked as running.
+    pub fn take_request(&mut self) -> Option<(LandingId, Resolution)> {
+        let r = self.request.take()?;
+        self.running = Some(r);
+        Some(r)
+    }
+
+    /// A resolve finished: the line that says how.
+    pub fn resolved(&mut self, done: &Resolved) -> String {
+        self.running = None;
+        let (id, r, out) = done;
+        // Paths and errors can contain control characters. This line also goes straight
+        // to the terminal when the chat ends.
+        outcome_text(*id, *r, out).replace(
+            |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
+            " ",
+        )
+    }
+
+    /// `/land`: every landing with its state and the reasons it is held; the landings put
+    /// off with `l` show again.
+    pub fn list_lines(&mut self) -> Vec<String> {
+        self.later.clear();
+        self.shown = None;
+        if self.list.is_empty() {
+            return vec!["no landings in this session yet".into()];
+        }
+        let mut out = vec![format!("landings ({}):", self.list.len())];
+        for l in &self.list {
+            out.push(format!("{} {}", label(l), state_text(&l.state)));
+            if let LandingState::Held(h) = &l.state {
+                out.extend(
+                    reason_lines(h, &l.flags)
+                        .into_iter()
+                        .map(|s| format!("    {s}")),
+                );
+            }
+        }
+        if self.held().next().is_some() {
+            out.push("a held landing's row takes Tab: [v]iew [a]pply [r]evert [l]ater".into());
+        }
+        out
+    }
+}
+
+/// `L1 (t1)`, or `L2 (final)`.
+fn label(l: &LandingInfo) -> String {
+    match &l.kind {
+        LandingKind::Merge { task, .. } => format!("{} ({task})", l.id),
+        LandingKind::Final { .. } => format!("{} (final)", l.id),
+        LandingKind::Revert { of, .. } => format!("{} (revert of {of})", l.id),
+    }
+}
+
+fn state_text(s: &LandingState) -> String {
+    match s {
+        LandingState::Queued => "queued".into(),
+        LandingState::Held(h) => format!("held: {}", hold_reason(h)),
+        LandingState::Landed => "landed".into(),
+        LandingState::Reverted => "reverted".into(),
+        LandingState::Interrupted => "interrupted mid-write; a reconcile settles it".into(),
+    }
+}
+
+/// `v`: the held landing's reasons in full, with the files it has written so far.
+fn view_lines(l: &LandingInfo) -> Vec<String> {
+    let mut out = vec![format!("{} {}", label(l), state_text(&l.state))];
+    if let LandingState::Held(h) = &l.state {
+        out.extend(
+            reason_lines(h, &l.flags)
+                .into_iter()
+                .map(|s| format!("    {s}")),
+        );
+    }
+    out.extend(
+        l.landed
+            .iter()
+            .map(|p| format!("    written {}", p.display())),
+    );
+    out
+}
+
+fn paths(p: &[std::path::PathBuf]) -> String {
+    let v: Vec<String> = p.iter().map(|p| p.display().to_string()).collect();
+    v.join(", ")
+}
+
+/// How a resolve ended, in one line.
+pub fn outcome_text(
+    id: LandingId,
+    r: Resolution,
+    out: &Result<LandingOutcome, LandingError>,
+) -> String {
+    let verb = match r {
+        Resolution::Apply => "applied",
+        Resolution::Revert => "reverted",
+    };
+    match out {
+        Err(e) => format!("↳ {id} not {verb}: {e}"),
+        Ok(LandingOutcome::Landed {
+            paths: p,
+            not_landed,
+            ..
+        }) => {
+            let mut s = format!("↳ {id} landed in your working tree");
+            if !p.is_empty() {
+                s.push_str(&format!(": {}", paths(p)));
+            }
+            if !not_landed.is_empty() {
+                s.push_str(&format!("; not written: {}", paths(not_landed)));
+            }
+            s
+        }
+        Ok(LandingOutcome::Held { reason, .. }) => {
+            format!("↳ {id} is still held: {}", hold_reason(reason))
+        }
+        Ok(LandingOutcome::Reverted(rv)) => match rv {
+            RevertOutcome::Reverted { restored, .. } if restored.is_empty() => {
+                format!("↳ {id} reverted; your tree had nothing of it to restore")
+            }
+            RevertOutcome::Reverted { restored, .. } => {
+                format!("↳ {id} reverted; restored {}", paths(restored))
+            }
+            RevertOutcome::TreeMoved { paths: p, .. } => format!(
+                "↳ {id} reverted on the integration branch; these files changed since it \
+                 landed and were left as they are: {}",
+                paths(p)
+            ),
+            RevertOutcome::RestoreFailed {
+                error, unrestored, ..
+            } => format!(
+                "↳ {id} reverted on the integration branch, but restoring failed ({error}); \
+                 still as landed: {}",
+                paths(unrestored)
+            ),
+            RevertOutcome::RevertFirst { later, .. } => {
+                let l: Vec<String> = later.iter().map(ToString::to_string).collect();
+                format!(
+                    "↳ {id} not reverted: revert {} first, which change the same files",
+                    l.join(", ")
+                )
+            }
+        },
+    }
+}
+
+/// Sends a resolve's outcome once: the one it ended with, or, when its task dies first, an
+/// error saying so, so the row never waits on it for good.
+pub(crate) struct Report {
+    tx: mpsc::UnboundedSender<Resolved>,
+    what: Option<(LandingId, Resolution)>,
+}
+
+impl Report {
+    pub(crate) fn new(tx: mpsc::UnboundedSender<Resolved>, id: LandingId, r: Resolution) -> Self {
+        Self {
+            tx,
+            what: Some((id, r)),
+        }
+    }
+
+    fn send(mut self, out: Result<LandingOutcome, LandingError>) {
+        if let Some((id, r)) = self.what.take() {
+            let _ = self.tx.send((id, r, out));
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        if let Some((id, r)) = self.what.take() {
+            let e = LandingError::Failed("the resolve stopped before it finished".into());
+            let _ = self.tx.send((id, r, Err(e)));
+        }
+    }
+}
+
+/// Runs the person's resolves against the supervisor's landings, one task each.
+pub struct Driver {
+    sup: Arc<Supervisor>,
+    tasks: JoinSet<()>,
+    tx: mpsc::UnboundedSender<Resolved>,
+    rx: mpsc::UnboundedReceiver<Resolved>,
+}
+
+impl Driver {
+    pub fn new(sup: Arc<Supervisor>) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self {
+            sup,
+            tasks: JoinSet::new(),
+            tx,
+            rx,
+        }
+    }
+
+    /// Every landing of the session now.
+    pub fn list(&self) -> Vec<LandingInfo> {
+        self.sup.landings().list()
+    }
+
+    /// Starts resolving landing `id` as the person asked.
+    pub fn start(&mut self, (id, r): (LandingId, Resolution)) {
+        let (sup, report) = (self.sup.clone(), Report::new(self.tx.clone(), id, r));
+        self.tasks.spawn(async move {
+            let out = sup.landings().resolve(id, r, Resolver::User).await;
+            report.send(out);
+        });
+    }
+
+    /// The next resolve to finish, or none when all have been reported.
+    pub async fn next(&mut self) -> Option<Resolved> {
+        // Report sends once before each task exits, even on panic. Take its result
+        // without another await so a cancelled select branch cannot lose it.
+        let _ = self.tasks.join_next().await?;
+        Some(self.rx.try_recv().expect("each resolve reports once"))
+    }
+}
+
+#[cfg(test)]
+mod tests;
