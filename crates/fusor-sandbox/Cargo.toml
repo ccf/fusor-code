@@ -19,5 +19,5 @@ test-util = []
 
 [dev-dependencies]
 # Self-dependency so this crate's own integration tests get `test-util`.
-fusor-sandbox = { workspace = true, features = ["test-util"] }
+fusor-sandbox = { path = ".", features = ["test-util"] }
 tempfile.workspace = true

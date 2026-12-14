@@ -28,6 +28,6 @@ test-util = []
 
 [dev-dependencies]
 # Self-dependency so this crate's own integration tests get `test-util`.
-fusor-provider = { workspace = true, features = ["test-util"] }
+fusor-provider = { path = ".", features = ["test-util"] }
 tokio.workspace = true
 wiremock.workspace = true

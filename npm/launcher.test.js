@@ -38,33 +38,75 @@ test("reject musl, unknown Linux libc, and unsupported platforms", () => {
   assert.throws(() => packageFor("darwin", "ia32"), /Unsupported/);
 });
 
-test("the launcher preserves arguments, exit status and signals", t => {
+test("Linux requires glibc 2.35 or later", () => {
+  const select = version => packageFor("linux", "x64", { glibcVersionRuntime: version });
+  assert.throws(() => select("2.34"), /glibc 2\.35/);
+  assert.throws(() => select("2.9"), /glibc 2\.35/);
+  assert.equal(select("2.35"), require("./linux-x64/package.json").name);
+});
+
+function launcherTest(title, check) {
   const header = process.platform === "linux" ? process.report.getReport().header : {};
-  if (!process.execve || !["darwin", "linux"].includes(process.platform) ||
-      (process.platform === "linux" && !header.glibcVersionRuntime) ||
-      !["x64", "arm64"].includes(process.arch)) {
-    return t.skip("Needs a supported release host");
+  try {
+    packageFor(process.platform, process.arch, header);
+  } catch {
+    return test.skip(title, check);
   }
+  if (!process.execve) return test.skip(title, check);
+  test(title, t => check(fixture(t)));
+}
+
+function fixture(t) {
   const root = fs.mkdtempSync(path.join(__dirname, ".launcher-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const cli = path.join(root, main.bin.fusor);
-  fs.mkdirSync(path.dirname(cli));
+  const hoisted = path.join(root, "node_modules");
+  const launcher = path.join(hoisted, main.name);
+  const nested = path.join(launcher, "node_modules");
+  const external = path.join(root, "external");
+  const cli = path.join(launcher, main.bin.fusor);
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
   fs.copyFileSync(path.join(__dirname, main.bin.fusor), cli);
   // Use a fixture scope so the missing-binary check cannot start an installed Fusor.
   const name = `@test/${process.platform}-${process.arch}`;
-  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({
+  fs.writeFileSync(path.join(launcher, "package.json"), JSON.stringify({
     optionalDependencies: { [name]: main.version },
   }));
-  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: "utf8" });
-  assert.match(run().stderr, /cargo install fusor-code --locked/);
-
-  const bin = path.join(root, "node_modules", name, "bin");
-  fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(bin, "fusor"), `#!/bin/sh
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], {
+    encoding: "utf8", env: { ...process.env, NODE_PATH: external },
+  });
+  function install(dir, overrides = {}) {
+    const pkg = path.join(dir, name);
+    fs.mkdirSync(path.join(pkg, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(pkg, "package.json"), JSON.stringify({
+      name, version: main.version, ...overrides,
+    }));
+    fs.writeFileSync(path.join(pkg, "bin", "fusor"), `#!/bin/sh
 if [ "$1" = signal ]; then kill -TERM $$; fi
 printf '%s\\n' "$@"
 exit 17
 `, { mode: 0o755 });
+  }
+  return { install, run, external, hoisted, nested };
+}
+
+launcherTest("ignore matching binaries on NODE_PATH", ({ install, run, external }) => {
+  install(external);
+  const result = run("stand-in");
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /Missing @test\/.*cargo install fusor-code --locked/);
+});
+
+launcherTest("only accept the pinned name and version", ({ install, run, nested, hoisted }) => {
+  install(nested, { name: "wrong" });
+  install(hoisted, { version: "0.0.0-wrong" });
+  assert.match(run().stderr, /Missing @test\//);
+  install(hoisted);
+  assert.equal(run().status, 17);
+});
+
+launcherTest("the launcher preserves arguments, exit status and signals", ({ install, run, nested }) => {
+  install(nested);
   const result = run("--flag", "two words", "$HOME");
   assert.equal(result.stdout, "--flag\ntwo words\n$HOME\n");
   assert.equal(result.status, 17);

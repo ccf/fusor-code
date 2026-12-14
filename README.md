@@ -27,9 +27,10 @@ npm install -g fusor-code
 brew install ccf/fusor/fusor-code
 ```
 
-The prebuilt binaries support macOS and Linux with glibc on arm64 and x64.
-For npm, use Node.js 22.15 LTS or Node.js 24 or later and keep optional
-dependencies enabled. Check the install with `fusor --version`.
+The prebuilt binaries support macOS and Linux on arm64 and x64. On Linux
+they require glibc 2.35 or later. For npm, use Node.js 22.15 LTS or Node.js
+24 or later and keep optional dependencies enabled. Check the install with
+`fusor --version`.
 
 ## Building
 

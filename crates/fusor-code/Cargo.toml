@@ -47,7 +47,7 @@ test-rig = []
 
 [dev-dependencies]
 # Self-dependency so this crate's integration tests run a binary built with `test-util`.
-fusor-code = { workspace = true, features = ["test-util"] }
+fusor-code = { path = ".", features = ["test-util"] }
 fusor-git = { workspace = true, features = ["test-util"] }
 assert_cmd.workspace = true
 chrono.workspace = true

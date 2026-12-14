@@ -28,6 +28,6 @@ test-util = []
 
 [dev-dependencies]
 # Self-dependency so this crate's own integration tests get `test-util`.
-fusor-git = { workspace = true, features = ["test-util"] }
+fusor-git = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
