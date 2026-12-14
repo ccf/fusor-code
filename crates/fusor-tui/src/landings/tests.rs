@@ -619,8 +619,8 @@ async fn tab_goes_to_the_prompt_then_the_popup_then_the_held_row() {
     c.quit().await;
 }
 
-/// `/clear`, `/resume` and `/quit` with a held landing go ahead and say it stays held and
-/// where to find it once the session has ended.
+/// `/clear`, `/resume` and `/quit` with a held landing ask first (Ruling T13); Park goes
+/// ahead and says it stays held and where to find it once the session has ended.
 #[tokio::test]
 async fn clear_and_quit_say_a_held_landing_stays_held() {
     for cmd in ["/clear", "/resume", "/quit"] {
@@ -636,6 +636,9 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
             info(2, 2, LandingState::Held(HoldReason::Flagged(vec![]))),
         ]);
         c.send(cmd);
+        assert!(c.app.quit_dialog.is_some() && !c.app.quitting, "{cmd}");
+        c.on_event(key(KeyCode::Enter));
+        c.draw().unwrap();
         assert!(c.app.quitting, "{cmd}");
         assert_eq!(c.app.cleared, cmd == "/clear");
         assert_eq!(c.app.resume, cmd == "/resume");

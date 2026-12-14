@@ -722,6 +722,52 @@ async fn interrupt_cancels_running_sidekick_and_journals_it() {
     assert!(finals(&j).is_empty());
 }
 
+/// The person quits with a sidekick running and chooses Park (Ruling T13): the task is
+/// parked as at a limit, with reason `user_quit`, its processes stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn quit_parks_live_tasks_with_reason_user_quit() {
+    let h = H::new(Opts::default()).await;
+    let (tx, rx) = mpsc::channel::<()>();
+    let tx = std::sync::Mutex::new(Some(tx));
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("b1", "Bash", json!({"command": "sleep 300"})),
+            call("r1", "Report", report("never")),
+        ],
+    );
+    *h.approver.on_ask.lock().unwrap() = Some(Box::new(move |_| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+    }));
+    let s = h.add_step("x").await;
+    assert!(!h.start(&s, &done_brief()).await.is_error);
+    rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    let dir = h.task_dir(1);
+    until("the sleep to run", || {
+        !reap::processes_in(&dir, &[]).found.is_empty()
+    })
+    .await;
+    let r = end(&h, RunEnd::Quit).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Parked));
+    assert_eq!(r.parked, vec![TaskId(1)]);
+    assert!(r.needs_you());
+    assert!(reap::processes_in(&dir, &[]).found.is_empty());
+    let reasons: Vec<String> = h
+        .journal()
+        .into_iter()
+        .filter_map(|e| match e {
+            JournalEntry::Parked {
+                task: TaskId(1),
+                reason,
+            } => Some(reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, vec!["user_quit"]);
+}
+
 // ---- -p sync conflicts (Ruling 86) ----
 
 #[tokio::test(flavor = "multi_thread")]

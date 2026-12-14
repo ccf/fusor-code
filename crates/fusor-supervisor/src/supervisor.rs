@@ -355,6 +355,9 @@ pub struct Supervisor {
     pub(crate) run_end: CancellationToken,
     /// Run inside each provider-limit wait, after the clock's sleep, for tests.
     limit_wait: Mutex<Option<IdleHook>>,
+    /// Run once a provider-limit wait's timer has fired, before the driver leaves the wait,
+    /// for tests.
+    after_limit_wait: Mutex<Option<IdleHook>>,
 }
 
 /// The shortest provider-limit wait, so a reset time of zero cannot spin.
@@ -647,6 +650,7 @@ impl Supervisor {
             gate_cleanup_hook: Mutex::new(None),
             run_end: CancellationToken::new(),
             limit_wait: Mutex::new(None),
+            after_limit_wait: Mutex::new(None),
             lead: deps.lead,
         });
         sup.spawn_queue();
@@ -739,6 +743,13 @@ impl Supervisor {
     #[doc(hidden)]
     pub fn set_limit_wait_for_tests(&self, hook: Option<IdleHook>) {
         *lock(&self.limit_wait) = hook;
+    }
+
+    /// Runs `hook` once a provider-limit wait's timer has fired, before the driver leaves
+    /// the wait, for tests of an end of the run in between.
+    #[doc(hidden)]
+    pub fn set_after_limit_wait_for_tests(&self, hook: Option<IdleHook>) {
+        *lock(&self.after_limit_wait) = hook;
     }
 
     /// Marks a new driver for `task`, as a decision that starts one does, so the driver
@@ -2052,9 +2063,19 @@ impl Supervisor {
             _ = self.run_end.cancelled() => return Next::Done,
             _ = waited => {}
         }
-        match self.move_task(id, Event::LimitLifted) {
+        let after = lock(&self.after_limit_wait).as_ref().map(|h| h(id));
+        if let Some(after) = after {
+            after.await;
+        }
+        // Left under the lock that marks the end of the run, so a timer that fired just
+        // before the end starts no sidekick after the final report: the task stays Waiting.
+        let mut st = lock(&self.state);
+        if st.end.ending {
+            return Next::Done;
+        }
+        match self.move_locked(&mut st, id, Event::LimitLifted) {
             Ok(TaskState::Running) => {
-                if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                if let Some(t) = st.tasks.get_mut(&id) {
                     t.paused = None;
                 }
                 Next::Again("The provider's limit has lifted; continue the task.".into())

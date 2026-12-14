@@ -1213,23 +1213,3 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "[y] yes"), "{all}");
     assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
 }
-
-/// `/clear` and `/resume` while a delegated task runs are refused and say why: the next
-/// session could not see the task.
-#[test]
-fn clear_and_resume_are_refused_while_a_task_runs() {
-    for (cmd, not) in [("/clear", "not cleared"), ("/resume", "not resumed")] {
-        let e = env();
-        let (mut a, _rx) = bare_app(&e, true);
-        a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
-        for ch in cmd.chars() {
-            a.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
-        }
-        a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(!a.cleared && !a.resume && !a.quitting, "{cmd}");
-        assert_eq!(
-            a.notice.as_deref(),
-            Some(format!("{not}: 1 task is still running; wait for it or /quit").as_str())
-        );
-    }
-}

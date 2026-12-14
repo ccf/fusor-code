@@ -126,8 +126,23 @@ pub fn render(app: &App, frame: &mut Frame) {
             lines.push(Line::styled(l, Style::new().fg(Color::Red)));
         }
     }
+    // The quit dialog takes the place of the landing row and the popup (Ruling T13).
+    if let Some(d) = &app.quit_dialog {
+        for (i, row) in d.lines().iter().enumerate() {
+            let style = match i {
+                0 => Style::new().fg(Color::Yellow),
+                _ if row.starts_with('›') => Style::new().add_modifier(Modifier::BOLD),
+                _ => Style::new(),
+            };
+            for l in wrap(row, content.width) {
+                lines.push(Line::styled(l, style));
+            }
+        }
+    }
     // A held landing's prompt row, under the rest and above the command popup.
-    if let Some(r) = app.landings.row() {
+    if app.quit_dialog.is_none()
+        && let Some(r) = app.landings.row()
+    {
         for l in wrap(&r, content.width) {
             lines.push(Line::styled(l, Style::new().fg(Color::Yellow)));
         }
