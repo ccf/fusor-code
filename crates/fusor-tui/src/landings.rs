@@ -281,13 +281,14 @@ impl LandingView {
     }
 }
 
-fn entries(store: &SessionStore, id: &SessionId) -> Result<Vec<JournalEntry>, String> {
-    Ok(store
-        .read_journal(id)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|r| r.entry)
-        .collect())
+/// A session's journal, or `None` when the supervisor never wrote to it: a lead that
+/// runs alone journals only its mode switches.
+fn entries(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<JournalEntry>>, String> {
+    let journal = store.read_journal(id).map_err(|e| e.to_string())?;
+    if !reconcile::has_supervisor_records(&journal) {
+        return Ok(None);
+    }
+    Ok(Some(journal.into_iter().map(|r| r.entry).collect()))
 }
 
 /// Keep the states for the way back: a report groups queued and interrupted
@@ -297,15 +298,15 @@ pub(crate) struct Outstanding {
     pub landings: Vec<LandingInfo>,
 }
 
-/// A session that never delegated has no journal. A remembered session must have one.
+/// A session that never delegated has no supervisor records. A remembered session must
+/// have them.
 pub(crate) fn outstanding(
     store: &SessionStore,
     id: &SessionId,
 ) -> Result<Option<Outstanding>, String> {
-    let entries = entries(store, id)?;
-    if entries.is_empty() {
+    let Some(entries) = entries(store, id)? else {
         return Ok(None);
-    }
+    };
     let landings = journal_landings(&entries)
         .map_err(|e| e.to_string())?
         .landings;
@@ -315,11 +316,9 @@ pub(crate) fn outstanding(
 
 /// A session's landings from its journal when delegation is off. `None` when it has none.
 fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
-    let journal = store.read_journal(id).map_err(|e| e.to_string())?;
-    if !reconcile::has_supervisor_records(&journal) {
+    let Some(entries) = entries(store, id)? else {
         return Ok(None);
-    }
-    let entries: Vec<_> = journal.into_iter().map(|r| r.entry).collect();
+    };
     let j = journal_landings(&entries).map_err(|e| e.to_string())?;
     Ok((!j.landings.is_empty()).then_some(j.landings))
 }
