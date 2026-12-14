@@ -299,6 +299,7 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
                     role: Role::User,
                     content: vec![text(&"long prompt ".repeat(20))],
                 },
+                instructions: None,
             },
         )
         .unwrap();

@@ -149,6 +149,14 @@ pub enum SessionOutcome {
     Reported,
 }
 
+/// On-demand instruction files placed together in one history message text block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstructionPlacement {
+    /// Zero-based index in `Message::content`.
+    pub block: usize,
+    pub paths: Vec<PathBuf>,
+}
+
 /// One line of the session log.
 ///
 /// `HistoryMessage` records every non-assistant message appended to history, exactly as
@@ -164,6 +172,9 @@ pub enum LogEvent {
     },
     HistoryMessage {
         message: Message,
+        /// Only the session can place instructions. Older logs lack this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<Vec<InstructionPlacement>>,
     },
     ModelTurn {
         model: String,

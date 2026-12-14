@@ -1,8 +1,11 @@
 //! Rebuilding a session's requests, and its history, from its log.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
-use fusor_protocol::{BlobRef, ContentBlock, LogEvent, Message, RequestMeta, Role};
+use fusor_protocol::{
+    BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, RequestMeta, Role,
+};
 use fusor_provider::ModelRequest;
 use fusor_provider::prefix::parse_prefix;
 use fusor_provider::pricing::{PriceTable, turn_cost};
@@ -97,6 +100,8 @@ pub(crate) struct Replay {
     pub(crate) history: Vec<Message>,
     /// On-demand instruction bodies and their positions in the current history.
     pub(crate) placed: Vec<(usize, String)>,
+    /// All files placed in those bodies, including before compaction.
+    pub(crate) loaded_paths: Vec<PathBuf>,
     /// The messages a compaction started summarizing, until its turn, its failed attempt or
     /// the next message.
     compacting: Option<usize>,
@@ -150,20 +155,25 @@ impl Replay {
     /// Takes in one record; for a `ModelTurn`, the request it rebuilds.
     pub(crate) fn step(&mut self, record: &LogRecord) -> Result<Option<Turn>, StoreError> {
         match &record.event {
-            LogEvent::HistoryMessage { message } => {
+            LogEvent::HistoryMessage {
+                message,
+                instructions,
+            } => {
                 self.compacting = None;
-                // place_system can also queue the whole body in the next user message.
-                if matches!(message.role, Role::System | Role::User) {
-                    for block in &message.content {
-                        if let ContentBlock::Text { text, .. } = block
-                            && let Some(rest) = text.strip_prefix("<instructions path=\"")
-                            && let Some((path, body)) = rest.split_once("\">\n")
-                            && !path.is_empty()
-                            && body.ends_with("\n</instructions>")
-                        {
-                            self.placed.push((self.history.len(), text.clone()));
-                        }
-                    }
+                for placement in instructions
+                    .clone()
+                    .unwrap_or_else(|| legacy_instructions(message))
+                {
+                    let Some(ContentBlock::Text { text, .. }) =
+                        message.content.get(placement.block)
+                    else {
+                        return Err(StoreError::Corrupt(format!(
+                            "seq {}: instruction block {} is missing or not text",
+                            record.seq, placement.block
+                        )));
+                    };
+                    self.placed.push((self.history.len(), text.clone()));
+                    self.loaded_paths.extend(placement.paths);
                 }
                 self.history.push(message.clone());
             }
@@ -254,6 +264,32 @@ impl Replay {
             _ => Vec::new(),
         }
     }
+}
+
+/// Before placements were logged, only a system message reliably identified an
+/// instruction body. A person could paste the same text into any user message.
+fn legacy_instructions(message: &Message) -> Vec<InstructionPlacement> {
+    let mut placements = Vec::new();
+    if message.role != Role::System {
+        return placements;
+    }
+    for (block, content) in message.content.iter().enumerate() {
+        if let ContentBlock::Text { text, .. } = content
+            && text.starts_with("<instructions path=\"")
+        {
+            let paths = text
+                .split("\n</instructions>\n\n")
+                .filter_map(|file| {
+                    let (path, _) = file
+                        .strip_prefix("<instructions path=\"")?
+                        .split_once("\">\n")?;
+                    Some(PathBuf::from(path))
+                })
+                .collect();
+            placements.push(InstructionPlacement { block, paths });
+        }
+    }
+    placements
 }
 
 /// Before `pointer_source`, a labelled pointer came with either the session's

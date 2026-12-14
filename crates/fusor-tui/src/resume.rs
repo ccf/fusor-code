@@ -69,7 +69,7 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
     let mut compacting: Option<u32> = None;
     for record in records {
         match &record.event {
-            LogEvent::HistoryMessage { message } => {
+            LogEvent::HistoryMessage { message, .. } => {
                 compacting = None;
                 if message.role != Role::User {
                     continue;
@@ -201,7 +201,7 @@ fn canonical(path: &Path) -> PathBuf {
 
 fn first_prompt(log: &[LogRecord]) -> Option<&str> {
     log.iter().find_map(|r| match &r.event {
-        LogEvent::HistoryMessage { message } if message.role == Role::User => {
+        LogEvent::HistoryMessage { message, .. } if message.role == Role::User => {
             message.content.iter().find_map(|b| match b {
                 ContentBlock::Text { text, .. } if !runtime_block(text) => Some(text.as_str()),
                 _ => None,

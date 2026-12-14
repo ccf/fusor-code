@@ -3,9 +3,9 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, AskClass, BlobRef, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent,
-    Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome,
-    StopReason, Usage,
+    AgentRole, AskClass, BlobRef, CacheTtl, ContentBlock, Decision, Effort, ErrorClass,
+    InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role,
+    SessionMeta, SessionOutcome, StopReason, Usage,
 };
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -261,6 +261,21 @@ fn log_events_match_golden_lines() {
                     extra: Map::new(),
                 }],
             },
+            instructions: None,
+        },
+        LogEvent::HistoryMessage {
+            message: Message {
+                role: Role::System,
+                content: vec![ContentBlock::Text {
+                    text: "<instructions path=\"/repo/sub/CLAUDE.md\">\nUse tabs\n</instructions>"
+                        .into(),
+                    extra: Map::new(),
+                }],
+            },
+            instructions: Some(vec![InstructionPlacement {
+                block: 0,
+                paths: vec!["/repo/sub/CLAUDE.md".into()],
+            }]),
         },
         LogEvent::ModelTurn {
             model: "claude-opus-5-5".into(),

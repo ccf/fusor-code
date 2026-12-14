@@ -14,9 +14,9 @@ use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, CacheTtl, CompactionReason, ContentBlock, Decision, Effort, ErrorClass, LogEvent,
-    Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome,
-    StopReason, ToolSpec, UndeliveredEvent, Usage,
+    AgentRole, CacheTtl, CompactionReason, ContentBlock, Decision, Effort, ErrorClass,
+    InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role,
+    SessionMeta, SessionOutcome, StopReason, ToolSpec, UndeliveredEvent, Usage,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::errors::{RetryAction, retry_action};
@@ -386,11 +386,13 @@ pub struct Session {
     history: Vec<Message>,
     /// The next user message's blocks, sent before the next request.
     outbox: Vec<ContentBlock>,
+    /// Instructions queued in `outbox` until that user message enters history.
+    outbox_instructions: Vec<InstructionPlacement>,
     /// Inbox events for the next user message, after `outbox`. Logged as sent only when a
     /// request carries them; as undelivered if the run ends first.
     events: Vec<LeadEvent>,
-    /// System message texts to send after the next user message.
-    pending_system: Vec<String>,
+    /// Instruction bodies and their source paths to send after the next user message.
+    pending_system: Vec<(String, Vec<PathBuf>)>,
     approver: Arc<dyn Approver>,
     overlay: Arc<PolicyOverlay>,
     inbox: Option<Arc<dyn Inbox>>,
@@ -421,9 +423,8 @@ pub struct Session {
     /// Whether an overflow compacted since the last ordinary turn succeeded. An interrupted
     /// attempt does not count.
     overflowed: bool,
-    /// Every on-demand instruction body placed so far, in load order, with the history index
-    /// it was placed at (its message is there or later), which a compaction keeps since
-    /// `OnDemand` will not load them again.
+    /// Each on-demand instruction body and its history index, kept across compactions
+    /// since `OnDemand` will not load the files again.
     placed: Vec<(usize, String)>,
 }
 
@@ -579,6 +580,7 @@ impl Session {
             ctx,
             history: std::mem::take(&mut replay.history),
             outbox: Vec::new(),
+            outbox_instructions: Vec::new(),
             events: Vec::new(),
             pending_system: Vec::new(),
             approver: deps.approver,
@@ -602,16 +604,8 @@ impl Session {
             placed: replay.placed,
         };
         if let Some(loader) = &mut session.on_demand {
-            // A single system message can carry several files from the same tool turn.
-            for (_, body) in &session.placed {
-                for file in body.split("\n</instructions>\n\n") {
-                    if let Some((path, _)) = file
-                        .strip_prefix("<instructions path=\"")
-                        .and_then(|s| s.split_once("\">\n"))
-                    {
-                        loader.mark_loaded(Path::new(path), session.fs.as_ref());
-                    }
-                }
+            for path in replay.loaded_paths {
+                loader.mark_loaded(&path, session.fs.as_ref());
             }
         }
         // A session that stopped mid-tool: every call is answered, none run again.
@@ -639,6 +633,7 @@ impl Session {
                     content,
                 },
                 &[],
+                Vec::new(),
             )?;
         }
         Ok(session)
@@ -761,6 +756,7 @@ impl Session {
                 content,
             },
             &typed,
+            Vec::new(),
         )?;
 
         // Whether the next request resends a paused turn, which takes no new user message.
@@ -1207,18 +1203,23 @@ impl Session {
         typed: &[usize],
     ) -> Result<(), StoreError> {
         if !content.is_empty() {
+            let instructions = std::mem::take(&mut self.outbox_instructions);
             self.push_history(
                 Message {
                     role: Role::User,
                     content,
                 },
                 typed,
+                instructions,
             )?;
         }
-        for body in std::mem::take(&mut self.pending_system) {
-            self.placed.push((self.history.len(), body.clone()));
+        for (body, paths) in std::mem::take(&mut self.pending_system) {
+            let block = self.outbox.len();
             if let Some(m) = place_system(&self.history, &mut self.outbox, body) {
-                self.push_history(m, &[])?;
+                self.push_history(m, &[], vec![InstructionPlacement { block: 0, paths }])?;
+            } else {
+                self.outbox_instructions
+                    .push(InstructionPlacement { block, paths });
             }
         }
         Ok(())
@@ -1507,7 +1508,12 @@ impl Session {
         }
         if !files.is_empty() {
             let body: Vec<String> = files.iter().map(instruction_text).collect();
-            self.pending_system.push(body.join("\n\n"));
+            // The paths in the log must be redacted just like the text that carries them.
+            let paths = files
+                .iter()
+                .map(|f| PathBuf::from(self.scanner.redact(&f.path.to_string_lossy()).text))
+                .collect();
+            self.pending_system.push((body.join("\n\n"), paths));
         }
         Ok(match (interrupted, report) {
             (true, _) => Answers::Interrupted,
@@ -1799,7 +1805,12 @@ impl Session {
     /// Redacts `message`, then logs it as sent and appends it to history. Every text and
     /// tool-result block is redacted, except the blocks at the indices in `typed`, which a
     /// person typed and go as given (Ruling S10).
-    fn push_history(&mut self, mut message: Message, typed: &[usize]) -> Result<(), StoreError> {
+    fn push_history(
+        &mut self,
+        mut message: Message,
+        typed: &[usize],
+        instructions: Vec<InstructionPlacement>,
+    ) -> Result<(), StoreError> {
         for (i, block) in message.content.iter_mut().enumerate() {
             if typed.contains(&i) {
                 continue;
@@ -1810,8 +1821,14 @@ impl Session {
                 *t = self.redact(std::mem::take(t), true)?;
             }
         }
+        for placement in &instructions {
+            if let ContentBlock::Text { text, .. } = &message.content[placement.block] {
+                self.placed.push((self.history.len(), text.clone()));
+            }
+        }
         self.log(&LogEvent::HistoryMessage {
             message: message.clone(),
+            instructions: Some(instructions),
         })?;
         self.history.push(message);
         Ok(())

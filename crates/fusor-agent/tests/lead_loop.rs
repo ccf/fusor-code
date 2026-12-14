@@ -934,7 +934,7 @@ async fn nested_instructions_arrive_as_system_message_after_touch() {
     assert_eq!(reqs[0].system, reqs[1].system);
     let ev = events(&e.store, s.id());
     assert!(ev.iter().any(|ev| matches!(ev,
-        LogEvent::HistoryMessage { message } if message.role == Role::System)));
+        LogEvent::HistoryMessage { message, .. } if message.role == Role::System)));
 
     // Without on-demand loading (an untrusted project), nothing nested ever loads.
     let e = env();
