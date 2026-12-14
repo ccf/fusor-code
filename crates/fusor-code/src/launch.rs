@@ -133,12 +133,17 @@ async fn prepare_resuming(
     };
     let land = match (kind, args.land) {
         (LaunchMode::Interactive, _) => LandMode::Attended,
+        // Only the supervisor uses this mode, and `--no-delegate` never starts one.
+        (LaunchMode::Print, land) if args.no_delegate => {
+            if land.is_some() {
+                eprintln!("fusor: --land has no effect with --no-delegate");
+            }
+            LandMode::Hold
+        }
         (LaunchMode::Print, Some(Land::InPlace)) => LandMode::InPlace,
         (LaunchMode::Print, Some(Land::Hold)) => LandMode::Hold,
-        // Only the supervisor uses this mode, and `--no-delegate` never starts one.
-        (LaunchMode::Print, None) if args.no_delegate => LandMode::Hold,
         (LaunchMode::Print, None) => {
-            eprintln!("fusor: -p needs --land in-place or --land hold");
+            eprintln!("fusor: -p needs --land in-place or --land hold, or --no-delegate");
             return Err(exit::USAGE);
         }
     };
@@ -611,11 +616,20 @@ async fn prepare_resuming(
             if let Some(prompt) = &prompt {
                 on.sup.record_human_message(prompt);
                 // Pin the selected mode in the delegation block for every turn, including
-                // the lead's last one, which precedes the final landing.
+                // the lead's last one, which precedes the final landing. An interactive
+                // resume of a -p session is attended, so it intentionally drops this
+                // line and changes the cached prefix once.
                 let mut system = lead_system_prompt(&deps.instructions, true);
                 system[1].text.push_str(match land {
-                    LandMode::InPlace => "- Selected mode: `--land in-place`\n",
-                    LandMode::Hold => "- Selected mode: `--land hold`\n",
+                    LandMode::InPlace => {
+                        "- Selected mode: `--land in-place`. Report that Fusor will write merged \
+                         work into the working tree when the run ends, after final gates pass, \
+                         unless Fusor reports a hold.\n"
+                    }
+                    LandMode::Hold => {
+                        "- Selected mode: `--land hold`. Report that Fusor will hold merged work \
+                         for `fusor land apply` after final gates pass.\n"
+                    }
                     LandMode::Attended => unreachable!("only -p has a launch prompt"),
                 });
                 deps.system = Some(system);
@@ -817,6 +831,7 @@ mod tests {
     use std::process::Command;
 
     use clap::Parser;
+    use fusor_agent::{FakeProvider, ScriptedTurn, Session};
     use fusor_config::{ConfigPaths, StdFs};
     use fusor_protocol::ProviderId;
     use fusor_protocol::journal::JournalEntry;
@@ -896,18 +911,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn resume_from_another_directory_tells_the_model() {
-        use fusor_agent::{FakeProvider, ScriptedTurn, Session};
+    fn fake_lead(turns: usize) -> Arc<FakeProvider> {
         use fusor_protocol::{Message, Role, StopReason, Usage};
 
-        let f = Fixture::new();
-        let args = args(&["--trust", "--no-delegate"]);
-        let kind = LaunchMode::Interactive;
-        let client = f.repo_path().join("client");
-        let server = f.repo_path().join("server");
-        fs::create_dir(&client).unwrap();
-        fs::create_dir(&server).unwrap();
         let answer = ScriptedTurn {
             message: Message {
                 role: Role::Assistant,
@@ -916,7 +922,19 @@ mod tests {
             usage: Usage::default(),
             stop: StopReason::EndTurn,
         };
-        let fake = Arc::new(FakeProvider::new(vec![Ok(answer.clone()), Ok(answer)]));
+        Arc::new(FakeProvider::new(vec![Ok(answer); turns]))
+    }
+
+    #[tokio::test]
+    async fn resume_from_another_directory_tells_the_model() {
+        let f = Fixture::new();
+        let args = args(&["--trust", "--no-delegate"]);
+        let kind = LaunchMode::Interactive;
+        let client = f.repo_path().join("client");
+        let server = f.repo_path().join("server");
+        fs::create_dir(&client).unwrap();
+        fs::create_dir(&server).unwrap();
+        let fake = fake_lead(2);
         let id = {
             let mut process = f.process();
             process.paths.cwd = client.clone();
@@ -945,7 +963,6 @@ mod tests {
     }
 
     async fn openai_session(f: &Fixture) -> (SessionId, Arc<SessionStore>) {
-        use fusor_agent::{FakeProvider, ScriptedTurn, Session};
         use fusor_protocol::{ContentBlock, Message, Role, StopReason, Usage};
 
         let kind = LaunchMode::Interactive;
@@ -1012,7 +1029,7 @@ mod tests {
     /// switched model by the resumed session, the next resume, the meter and `fusor stats`.
     #[tokio::test]
     async fn a_resumed_log_round_trips_and_prices_a_failure_at_the_switched_model() {
-        use fusor_agent::{FakeProvider, ScriptedTurn, Session, billed_costs, rebuild_requests};
+        use fusor_agent::{billed_costs, rebuild_requests};
         use fusor_protocol::{ErrorClass, LogEvent, Message, ModelRef, Role, StopReason, Usage};
         use fusor_provider::ProviderError;
         use fusor_provider::pricing::turn_cost;
@@ -1156,8 +1173,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_capped_resume_is_refused_when_earlier_spend_is_unknown() {
-        use fusor_agent::{FakeProvider, Session};
-
         let f = Fixture::new();
         let (store, id, _) = billed_session(&f).await;
         unreadable_newer_session(&f);
@@ -1250,7 +1265,7 @@ mod tests {
     }
 
     async fn check_resumed_budget(args: RunArgs) {
-        use fusor_agent::{FakeProvider, Session, TurnOutcome};
+        use fusor_agent::TurnOutcome;
 
         let f = Fixture::new();
         let kind = LaunchMode::Interactive;
@@ -1277,7 +1292,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn interactive_launch_is_attended_and_needs_no_land() {
         let f = Fixture::new();
-        let Ok(launch) =
+        let Ok(mut launch) =
             prepare_in(f.process(), &args(&["--trust"]), LaunchMode::Interactive).await
         else {
             panic!("the interactive launch failed");
@@ -1298,6 +1313,69 @@ mod tests {
             })
             .unwrap();
         assert_eq!(init, (true, LandMode::Attended));
+
+        let fake = fake_lead(1);
+        launch.deps.provider = fake.clone();
+        let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+        session.run("start".into(), launch.cancel).await;
+        let delegation = &fake.requests()[0].system[1].text;
+        // Pin the exact bytes of delegation.md at 34ad35f without requiring git history.
+        let blob = launch
+            .store
+            .put_blob(session.lock(), delegation.as_bytes())
+            .unwrap();
+        assert_eq!(
+            blob.sha256,
+            "ff24b6f8d160a9d530b4dedda26f9a1bb2361b1730e36db9a704de22798d8d88"
+        );
+    }
+
+    async fn wait_for_lead_lock(store: &SessionStore, id: &SessionId) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while store.lock_session(id).unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the first launch let go of the lead");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interactive_resume_of_a_headless_session_drops_the_mode_line() {
+        let f = Fixture::new();
+        let fake = fake_lead(2);
+        let (store, id) = {
+            let flags = args(&["-p", "start", "--land", "hold", "--trust"]);
+            let mut launch = prepare_in(f.process(), &flags, LaunchMode::Print)
+                .await
+                .unwrap();
+            launch.deps.provider = fake.clone();
+            let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+            session
+                .run(launch.prompt.unwrap(), launch.cancel.clone())
+                .await;
+            launch.cancel.cancel();
+            (launch.store, *session.id())
+        };
+        wait_for_lead_lock(&store, &id).await;
+        let mut launch = prepare_resuming(
+            f.process(),
+            &args(&["--trust"]),
+            LaunchMode::Interactive,
+            Some(id),
+        )
+        .await
+        .unwrap();
+        assert!(!launch.deps.policy.unattended);
+        launch.deps.provider = fake.clone();
+        let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
+        session.run("go on".into(), launch.cancel).await;
+        let requests = fake.requests();
+        let headless = &requests[0].system[1].text;
+        let resumed = &requests[1].system[1].text;
+        assert!(headless.contains("Selected mode: `--land hold`"));
+        assert_eq!(resumed, fusor_agent::DELEGATION_PROMPT);
+        assert!(!resumed.contains("--land"));
     }
 
     /// An attended delegated launch's lead asks through the supervisor's lead approver, so
@@ -1355,13 +1433,7 @@ mod tests {
             )
         };
         assert!(!store.read_journal(&id).unwrap().is_empty());
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while store.lock_session(&id).unwrap().is_none() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("the first launch let go of the lead");
+        wait_for_lead_lock(&store, &id).await;
         let argv = args(&["--trust", "--level", "max"]);
         let mut launch = prepare_resuming(f.process(), &argv, kind, Some(id))
             .await

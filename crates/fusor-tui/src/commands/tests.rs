@@ -418,6 +418,23 @@ async fn status_shows_the_profile_and_level() {
 }
 
 #[tokio::test]
+async fn status_keeps_the_launch_profile_after_a_model_switch() {
+    let e = env();
+    let mut l = launch_with_other(&e, Arc::new(FakeProvider::new(vec![])));
+    l.profile = "opus-haiku@2/max".into();
+    let mut c = chat(l);
+    c.send(&format!("/model {OTHER}"));
+    c.send("/status");
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("model: anthropic:{OTHER}")),
+        "{screen}"
+    );
+    assert!(screen.contains("profile: opus-haiku@2/max"), "{screen}");
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn cost_shows_the_profile_and_level() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);

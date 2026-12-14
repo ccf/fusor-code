@@ -293,6 +293,18 @@ fn moves_to<'a>(j: &'a [Value], task: u32, to: &str) -> Vec<&'a Value> {
 // ---- the happy path and --land ----
 
 #[test]
+fn a_headless_run_reports_no_landings_when_nothing_is_delegated() {
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "hold", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["delegation"], "on", "{v:#}");
+    assert_eq!(v["fusor"]["landed"], json!([]));
+    assert_eq!(v["fusor"]["held"], json!([]));
+}
+
+#[test]
 fn a_headless_run_reports_what_landed_in_place() {
     let env = fix_repo();
     env.permissions(&[&format!("Bash({CHECK})")], &[]);
@@ -351,8 +363,20 @@ fn a_headless_run_reports_what_it_holds() {
 }
 
 #[test]
-fn the_headless_delegation_prompt_explains_both_modes_and_stays_stable() {
-    for mode in ["in-place", "hold"] {
+fn the_headless_delegation_prompt_explains_only_the_selected_mode_and_stays_stable() {
+    for (mode, explanation, other) in [
+        (
+            "in-place",
+            "Fusor will write merged work into the working tree when the run ends, \
+             after final gates pass, unless Fusor reports a hold.",
+            "hold",
+        ),
+        (
+            "hold",
+            "Fusor will hold merged work for `fusor land apply` after final gates pass.",
+            "in-place",
+        ),
+    ] {
         let env = fix_repo();
         env.script(vec![(LEAD, vec![plan_add("p1", "look"), end("done")])]);
         let out = run(&env, mode, &[]);
@@ -360,15 +384,9 @@ fn the_headless_delegation_prompt_explains_both_modes_and_stays_stable() {
         let requests = env.requests_for(LEAD);
         assert!(requests.len() >= 2);
         let delegation = &system_texts(&requests[0])[1];
-        assert!(delegation.contains(
-            "With `--land in-place`, report that Fusor will write merged work into the working \
-             tree when the run ends, after final gates pass, unless Fusor reports a hold."
-        ));
-        assert!(delegation.contains(
-            "With `--land hold`, report that Fusor will hold merged work for `fusor land apply` \
-             after the same gates."
-        ));
         assert!(delegation.contains(&format!("Selected mode: `--land {mode}`")));
+        assert!(delegation.contains(explanation));
+        assert!(!delegation.contains(&format!("--land {other}")));
         for r in &requests[1..] {
             assert_eq!(r["system"], requests[0]["system"]);
         }
@@ -481,6 +499,8 @@ fn p_no_delegate_sends_m0_tools_only() {
     assert_eq!(system_texts(&reqs[0]), m0_system());
     let v = json_out(&out.stdout);
     assert_eq!(v["fusor"]["delegation"], "off: --no-delegate", "{v:#}");
+    assert_eq!(v["fusor"]["landed"], json!([]));
+    assert_eq!(v["fusor"]["held"], json!([]));
     assert!(
         !stderr(&out).contains("delegation off"),
         "{}",

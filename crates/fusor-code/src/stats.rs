@@ -737,14 +737,6 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
     })
 }
 
-/// Only Anthropic's short and long writes correspond to the 5m and 1h headers.
-fn has_5m_1h_writes(key: &str) -> bool {
-    key.starts_with("anthropic:")
-        || key
-            .strip_prefix("openrouter:")
-            .is_some_and(fusor_provider::openrouter::claude_upstream)
-}
-
 pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -752,45 +744,33 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         "Session {id}: {} model turns, {} sidekick sessions",
         s.turns, s.children
     );
-    let show_writes = s.models.keys().any(|key| has_5m_1h_writes(key));
+    let show_writes = s.total.usage.cache_write_5m != 0 || s.total.usage.cache_write_1h != 0;
     let _ = write!(out, "{:<32} {:>12}", "model", "input");
     if show_writes {
-        let _ = write!(out, " {:>12} {:>12}", "write 5m", "write 1h");
+        let _ = write!(out, " {:>12} {:>12}", "write short", "write long");
     }
     let _ = writeln!(
         out,
         " {:>12} {:>12} {:>14}",
         "cache read", "output", "cost (USD)"
     );
-    let row = |out: &mut String, name: &str, t: &Tally, writes: Option<&Usage>| {
+    let row = |out: &mut String, name: &str, t: &Tally| {
         let u = &t.usage;
         let cost = t
             .cost_usd
             .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
         let _ = write!(out, "{name:<32} {:>12}", u.input);
         if show_writes {
-            if let Some(w) = writes {
-                let _ = write!(out, " {:>12} {:>12}", w.cache_write_5m, w.cache_write_1h);
-            } else {
-                let _ = write!(out, " {:>12} {:>12}", "-", "-");
-            }
+            let _ = write!(out, " {:>12} {:>12}", u.cache_write_5m, u.cache_write_1h);
         }
         let _ = writeln!(out, " {:>12} {:>12} {cost:>14}", u.cache_read, u.output);
     };
     // The rows are keyed `provider:model`, so each provider's rows are together; its
     // subtotal follows them.
     let subtotals = s.providers();
-    // The raw totals also count other providers' short and long tiers.
-    let mut provider_writes: Option<Usage> = None;
-    let mut total_writes = Usage::default();
     let mut models = s.models.iter().peekable();
     while let Some((model, t)) = models.next() {
-        let writes = has_5m_1h_writes(model).then_some(&t.usage);
-        if let Some(w) = writes {
-            provider_writes.get_or_insert_default().add(w);
-            total_writes.add(w);
-        }
-        row(&mut out, model, t, writes);
+        row(&mut out, model, t);
         let provider = model.split_once(':').map_or(model.as_str(), |(p, _)| p);
         let next = models
             .peek()
@@ -798,15 +778,26 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         if next != Some(provider)
             && let Some(sub) = subtotals.get(provider)
         {
-            row(
-                &mut out,
-                &format!("  subtotal {provider}"),
-                sub,
-                provider_writes.take().as_ref(),
-            );
+            row(&mut out, &format!("  subtotal {provider}"), sub);
         }
     }
-    row(&mut out, "total", &s.total, Some(&total_writes));
+    row(&mut out, "total", &s.total);
+    if show_writes {
+        // The log's 5m and 1h fields hold each provider's short and long tiers.
+        let legend = subtotals
+            .keys()
+            .map(|provider| {
+                let tiers = match provider.as_str() {
+                    "anthropic" => "5m / 1h",
+                    "openai" => "30m / 12h",
+                    "openrouter" => "the upstream model's tiers",
+                    _ => "unspecified",
+                };
+                format!("{provider}: {tiers}")
+            })
+            .collect::<Vec<_>>();
+        let _ = writeln!(out, "{}", legend.join(", "));
+    }
     let _ = writeln!(out, "Prices {}", prices_as_of(prices));
     if s.edits.values().any(|e| e.calls > 0) {
         out.push_str("Edit failures:\n");

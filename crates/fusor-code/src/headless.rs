@@ -1065,9 +1065,16 @@ pub(crate) fn report_notes(
             }
             _ if !reported => continue,
             LandingState::Held(h) if mode == LaunchMode::Print => {
-                let mut line = format!("holding {id}; apply with fusor land apply {tag}/{id}");
-                if !matches!(h, HoldReason::Requested) {
-                    line.push_str(&format!(" ({})", hold_reason(h)));
+                let reason = match h {
+                    HoldReason::Requested => String::new(),
+                    _ => format!(" ({})", hold_reason(h)),
+                };
+                let mut line =
+                    format!("holding {id}{reason}; apply with fusor land apply {tag}/{id}");
+                if !l.landed.is_empty() {
+                    line.push_str(&format!(
+                        " or undo what was written with fusor land revert {tag}/{id}"
+                    ));
                 }
                 out.push(line);
                 continue;
@@ -1647,6 +1654,66 @@ mod tests {
         std::fs::write(&flag, "{ not json").unwrap();
         let e = load().unwrap_err();
         assert!(e.contains("--settings"), "{e}");
+    }
+
+    #[test]
+    fn a_headless_hold_offers_revert_only_for_paths_already_written() {
+        use fusor_protocol::journal::{LandingId, LandingKind};
+        use fusor_protocol::task::GitSha;
+
+        let notes = |reason, landed| {
+            let id = LandingId(1);
+            let mut report = RunReport::default();
+            if matches!(reason, HoldReason::TreeMoved { .. }) {
+                report.tree_moved.push(id);
+            } else {
+                report.held.push(id);
+            }
+            let landing = LandingInfo {
+                id,
+                kind: LandingKind::Final {
+                    tip: GitSha::parse(&"a".repeat(40)).unwrap(),
+                    tasks: vec![],
+                },
+                state: LandingState::Held(reason),
+                flags: vec![],
+                landed,
+            };
+            report_notes(LaunchMode::Print, &report, &[landing], "abcd1234", &[])
+        };
+        let written = vec![PathBuf::from("a.txt")];
+        for reason in [
+            HoldReason::WriteFailed {
+                error: "disk full".into(),
+                paths: vec!["b.txt".into()],
+                landed_paths: written.clone(),
+            },
+            HoldReason::TreeMoved {
+                paths: vec!["b.txt".into()],
+                landed_paths: written.clone(),
+            },
+            HoldReason::BranchChanged {
+                landed_paths: written.clone(),
+            },
+        ] {
+            let why = hold_reason(&reason);
+            assert_eq!(
+                notes(reason, written.clone()),
+                [format!(
+                    "holding L1 ({why}); apply with fusor land apply abcd1234/L1 \
+                     or undo what was written with fusor land revert abcd1234/L1"
+                )]
+            );
+        }
+        assert_eq!(
+            notes(
+                HoldReason::BranchChanged {
+                    landed_paths: vec![]
+                },
+                vec![]
+            ),
+            ["holding L1 (the branch changed); apply with fusor land apply abcd1234/L1"]
+        );
     }
 
     #[test]

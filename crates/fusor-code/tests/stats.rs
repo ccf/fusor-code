@@ -187,29 +187,82 @@ fn stats_flag_unexpected_cache_miss() {
     assert!(text.contains("7200"), "{text}");
 }
 
+fn assert_cache_writes(text: &str, rows: &[(&str, &str, &str)], legend: &str) {
+    let header = text.lines().find(|l| l.starts_with("model")).unwrap();
+    assert!(
+        header.contains("write short") && header.contains("write long"),
+        "{text}"
+    );
+    for &(name, short, long) in rows {
+        let row = text.lines().find(|l| l.starts_with(name)).unwrap();
+        let cells: Vec<_> = row.split_whitespace().collect();
+        assert_eq!(
+            &cells[cells.len() - 5..cells.len() - 3],
+            [short, long],
+            "{text}"
+        );
+    }
+    let mut lines = text.lines().skip_while(|l| !l.starts_with("total"));
+    assert_eq!(lines.nth(1), Some(legend), "{text}");
+    assert!(lines.next().unwrap().starts_with("Prices "), "{text}");
+}
+
 #[test]
-fn a_provider_without_cache_write_tiers_shows_no_write_columns() {
+fn openai_cache_writes_are_shown_and_totalled() {
     let env = Env::new();
     let luna = ModelRef {
         provider: ProviderId::OpenAi,
         model: "gpt-6-luna".into(),
     };
-    let id = write_log_on(&env, luna, |t| vec![priced(t, "gpt-6-luna", "0.003")]);
+    let id = write_log_on(&env, luna, |t| {
+        vec![turn_on(
+            "gpt-6-luna",
+            CacheTtl::OneHour,
+            t,
+            100,
+            prefix("a"),
+            Usage {
+                cache_write_5m: 17,
+                cache_write_1h: 42,
+                ..Usage::default()
+            },
+        )]
+    });
+    let out = env.fusor().args(["stats", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_cache_writes(
+        &text,
+        &[
+            ("openai:gpt-6-luna", "17", "42"),
+            ("  subtotal openai", "17", "42"),
+            ("total", "17", "42"),
+        ],
+        "openai: 30m / 12h",
+    );
+    let v = stats_of(&env, &id);
+    assert_eq!(v["total"]["cache_write_5m"], 17);
+    assert_eq!(v["total"]["cache_write_1h"], 42);
+}
+
+#[test]
+fn zero_cache_writes_hide_both_columns_and_the_legend() {
+    let env = Env::new();
+    let id = write_log(&env, |t| vec![priced(t, "claude-opus-5-5", "0.003")]);
     let out = env.fusor().args(["stats", &id]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        !text.contains("write 5m") && !text.contains("write 1h"),
+        !text.contains("write ") && !text.contains("anthropic: 5m / 1h"),
         "{text}"
     );
-    let row = text.lines().find(|l| l.starts_with("openai:")).unwrap();
+    let row = text.lines().find(|l| l.starts_with("anthropic:")).unwrap();
     assert_eq!(
         row.split_whitespace().collect::<Vec<_>>(),
-        ["openai:gpt-6-luna", "100", "0", "10", "0.003"]
+        ["anthropic:claude-opus-5-5", "100", "0", "10", "0.003"]
     );
 }
 
 #[test]
-fn openrouter_write_totals_count_only_the_upstream_with_5m_and_1h_tiers() {
+fn openrouter_write_totals_count_all_upstreams() {
     let env = Env::new();
     let claude = ModelRef {
         provider: ProviderId::OpenRouter,
@@ -236,15 +289,16 @@ fn openrouter_write_totals_count_only_the_upstream_with_5m_and_1h_tiers() {
     });
     let out = env.fusor().args(["stats", &id]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
-    for (prefix, long) in [
-        ("openrouter:anthropic/", "12"),
-        ("openrouter:openai/", "-"),
-        ("  subtotal openrouter", "12"),
-        ("total", "12"),
-    ] {
-        let row = text.lines().find(|l| l.starts_with(prefix)).unwrap();
-        assert_eq!(row.split_whitespace().nth_back(3), Some(long), "{text}");
-    }
+    assert_cache_writes(
+        &text,
+        &[
+            ("openrouter:anthropic/", "0", "12"),
+            ("openrouter:openai/", "0", "24"),
+            ("  subtotal openrouter", "0", "36"),
+            ("total", "0", "36"),
+        ],
+        "openrouter: the upstream model's tiers",
+    );
 }
 
 #[test]
@@ -1090,7 +1144,17 @@ fn stats_rows_are_per_provider_model() {
         &child.to_string(),
         &m,
         vec![
-            priced(at(10), "gpt-6-luna", "0.001"),
+            turn_on(
+                "gpt-6-luna",
+                CacheTtl::FiveMinutes,
+                at(10),
+                100,
+                prefix("a"),
+                Usage {
+                    cache_write_5m: 23,
+                    ..Usage::default()
+                },
+            ),
             priced(at(12), "gpt-6-luna", "0.002"),
         ],
     );
@@ -1140,23 +1204,17 @@ fn stats_rows_are_per_provider_model() {
         "{text}"
     );
     assert!(row("openai:gpt-6-luna").ends_with("0.003"), "{text}");
-    assert!(
-        text.contains("write 5m") && text.contains("write 1h"),
-        "{text}"
+    assert_cache_writes(
+        &text,
+        &[
+            ("anthropic:claude-opus-5-5", "0", "0"),
+            ("  subtotal anthropic", "0", "0"),
+            ("openai:gpt-6-luna", "23", "0"),
+            ("  subtotal openai", "23", "0"),
+            ("total", "23", "0"),
+        ],
+        "anthropic: 5m / 1h, openai: 30m / 12h",
     );
-    for (name, expected) in [
-        ("anthropic:claude-opus-5-5", "0"),
-        ("  subtotal anthropic", "0"),
-        ("openai:gpt-6-luna", "-"),
-        ("  subtotal openai", "-"),
-    ] {
-        let cells: Vec<_> = row(name).split_whitespace().collect();
-        assert_eq!(
-            &cells[cells.len() - 5..cells.len() - 3],
-            [expected; 2],
-            "{text}"
-        );
-    }
     assert!(text.contains("Prices as of 2026-11-11"), "{text}");
 }
 
