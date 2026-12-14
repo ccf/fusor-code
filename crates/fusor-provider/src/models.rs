@@ -252,16 +252,32 @@ pub fn openrouter_claude(id: &str) -> String {
     format!("anthropic/{}", dotted.as_deref().unwrap_or(id))
 }
 
-/// Retired model ids and the model to try instead, from Anthropic's model deprecations page.
-/// A retired model's requests fail, so `-p` and `fusor setup` name the replacement.
+/// Retired model ids and the model to try instead. The ids are those Anthropic's model
+/// deprecations page lists as retired (checked 2026-12-14). The replacement is the current
+/// model of the same tier, which can be newer than the one that page names. The table is
+/// read only after a provider has refused a model or does not offer it, so `-p` and
+/// `fusor setup` can name the replacement.
 pub const RETIRED: &[(&str, &str)] = &[
+    ("claude-1.0", "claude-sonnet-5-5"),
+    ("claude-1.1", "claude-sonnet-5-5"),
+    ("claude-1.2", "claude-sonnet-5-5"),
+    ("claude-1.3", "claude-sonnet-5-5"),
+    ("claude-instant-1.0", "claude-haiku-5-5"),
+    ("claude-instant-1.1", "claude-haiku-5-5"),
+    ("claude-instant-1.2", "claude-haiku-5-5"),
     ("claude-2.0", "claude-sonnet-5-5"),
     ("claude-2.1", "claude-sonnet-5-5"),
-    ("claude-instant-1.2", "claude-haiku-5-5"),
+    ("claude-3-haiku-20240307", "claude-haiku-5-5"),
     ("claude-3-sonnet-20240229", "claude-sonnet-5-5"),
     ("claude-3-opus-20240229", "claude-opus-5-5"),
+    ("claude-3-5-haiku-20241022", "claude-haiku-5-5"),
     ("claude-3-5-sonnet-20240620", "claude-sonnet-5-5"),
     ("claude-3-5-sonnet-20241022", "claude-sonnet-5-5"),
+    ("claude-3-7-sonnet-20250219", "claude-sonnet-5-5"),
+    ("claude-sonnet-4-20250514", "claude-sonnet-5-5"),
+    ("claude-sonnet-4-5-20250929", "claude-sonnet-5-5"),
+    ("claude-opus-4-20250514", "claude-opus-5-5"),
+    ("claude-opus-4-1-20250805", "claude-opus-5-5"),
 ];
 
 /// The model to try in place of `model`, which a provider refused as retired or does not
