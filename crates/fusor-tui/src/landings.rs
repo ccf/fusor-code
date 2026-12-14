@@ -95,6 +95,14 @@ impl LandingView {
         self.held().find(|l| !self.later.contains(&l.id))
     }
 
+    /// On resume the oldest held landing has its normal prompt row again.
+    pub fn resume_note(&self) -> Option<String> {
+        let id = self.current()?.id;
+        Some(format!(
+            "{id} is still held. Press Tab to review it or use /land to list all landings."
+        ))
+    }
+
     /// The prompt row's text, when there is one.
     pub fn row(&self) -> Option<String> {
         if let Some((id, r)) = self.running {
@@ -273,9 +281,7 @@ impl LandingView {
     }
 }
 
-/// `L1 (t1)`, or `L2 (final)`.
-/// A session's landings as its journal records them, for a session with no supervisor: one
-/// resumed in this build, which runs without delegation. `None` when it has none.
+/// A session's landings from its journal when delegation is off. `None` when it has none.
 fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<LandingInfo>>, String> {
     let entries: Vec<_> = store
         .read_journal(id)
@@ -290,8 +296,7 @@ fn from_journal(store: &SessionStore, id: &SessionId) -> Result<Option<Vec<Landi
     Ok((!j.landings.is_empty()).then_some(j.landings))
 }
 
-/// What the chat says of a resumed session's landings that are still held, which nothing in
-/// it can resolve: where to find them.
+/// Where to find a held landing when the supervisor could not be started.
 pub fn held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
     match from_journal(store, id) {
         Ok(list) => list
@@ -359,6 +364,7 @@ pub fn journal_lines(store: &SessionStore, id: &SessionId) -> Option<Vec<String>
     Some(out)
 }
 
+/// `L1 (t1)`, or `L2 (final)`.
 fn label(l: &LandingInfo) -> String {
     match &l.kind {
         LandingKind::Merge { task, .. } => format!("{} ({task})", l.id),

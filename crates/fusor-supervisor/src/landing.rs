@@ -46,7 +46,7 @@ use fusor_protocol::journal::{
 };
 use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
 use fusor_protocol::task::{Flag, GitSha, ProtectedClass, StepId, TaskBrief, TaskId};
-use fusor_store::{LiveLock, SessionId, SessionStore};
+use fusor_store::{JournalRecord, LiveLock, SessionId, SessionStore};
 use fusor_tools::envelope::{NonceSource, Nonces, OsNonces};
 #[cfg(feature = "test-util")]
 use tokio::sync::Notify;
@@ -1116,6 +1116,16 @@ pub fn reason_lines(r: &HoldReason, flags: &[Flag]) -> Vec<String> {
 }
 
 impl Landings<'static> {
+    /// Seed the live set once, before the queue starts. Later refreshes update only
+    /// landings the live set already knows about.
+    pub(crate) fn restore(&self, journal: &[JournalRecord]) -> Result<(), LandingError> {
+        let mut fold = Fold::read_with(journal.iter().map(|r| &r.entry), true)?;
+        *lock_recs(&self.recs) = fold.records(&self.ctx);
+        *lock(&self.known) = fold.known;
+        *lock(&self.refused) = fold.refused;
+        Ok(())
+    }
+
     /// The live supervisor's landings.
     pub(crate) fn live(sup: Weak<Supervisor>, ctx: Ctx) -> Landings<'static> {
         Landings::new(Box::new(LiveHost(sup)), ctx)
@@ -1310,12 +1320,7 @@ impl<'a> Landings<'a> {
             cap: crate::result_cap(),
             fusorignore: Arc::new(fusorignore),
         };
-        // The flags the merge queue judged, over each merged diff (review m4): `Merged`
-        // journals none, so they are computed again as reconcile computes them.
-        let mut recs = std::mem::take(&mut fold.recs);
-        for r in &mut recs {
-            r.flags = merged_flags(&ctx.h, &ctx.user, &fold, r);
-        }
+        let recs = fold.records(&ctx);
         // Merged tasks no landing covers: a `-p` session that ended before its Final, or a
         // crash between a merge and its landing record (Task 19 review M1).
         let covered: BTreeSet<TaskId> = recs.iter().flat_map(Rec::tasks).collect();
@@ -3828,7 +3833,20 @@ impl Fold {
         Fold::read_with(entries, false)
     }
 
-    fn read_with(entries: &[JournalEntry], strict: bool) -> Result<Fold, LandingError> {
+    // Merged records have no flags. Recompute them over each merged diff as
+    // reconcile does, both for an ended session and a resumed one.
+    fn records(&mut self, ctx: &Ctx) -> Vec<Rec> {
+        let mut recs = std::mem::take(&mut self.recs);
+        for r in &mut recs {
+            r.flags = merged_flags(&ctx.h, &ctx.user, self, r);
+        }
+        recs
+    }
+
+    fn read_with<'a>(
+        entries: impl IntoIterator<Item = &'a JournalEntry>,
+        strict: bool,
+    ) -> Result<Fold, LandingError> {
         let mut init = None;
         let mut steps: BTreeMap<TaskId, StepId> = BTreeMap::new();
         let mut parents: BTreeMap<GitSha, GitSha> = BTreeMap::new();

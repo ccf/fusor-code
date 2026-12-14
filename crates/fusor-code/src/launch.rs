@@ -95,7 +95,8 @@ pub(crate) async fn prepare(args: &RunArgs, kind: LaunchMode) -> Result<Launch, 
 }
 
 /// [`prepare`] for the interactive session that continues the lead session `id`, which must
-/// have been started in this folder. It is reopened once reconcile has settled it.
+/// have been started in this folder. Once reconcile has settled it, its supervisor can
+/// pick up the tasks and landings recorded in its journal.
 pub(crate) async fn prepare_resumed(args: &RunArgs, id: SessionId) -> Result<Launch, u8> {
     prepare_resuming(Process::here()?, args, LaunchMode::Interactive, Some(id)).await
 }
@@ -632,7 +633,8 @@ async fn prepare_resuming(
 }
 
 /// Carry forward the same costs as /cost while holding the lead lock, before
-/// starting a supervisor or writing anything to the conversation.
+/// starting a supervisor or writing anything to the conversation, so no resumed task can
+/// spend against the session ceiling before it is counted.
 pub(crate) fn reopen(
     store: &SessionStore,
     id: &SessionId,
@@ -1175,15 +1177,30 @@ mod tests {
 
     #[tokio::test]
     async fn resumed_session_counts_earlier_spend_against_the_budget() {
+        check_resumed_budget(args(&["--trust", "--no-delegate", "--max-budget-usd", "1"])).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_delegating_session_counts_earlier_spend_once() {
+        check_resumed_budget(args(&["--trust", "--max-budget-usd", "1"])).await;
+    }
+
+    async fn check_resumed_budget(args: RunArgs) {
         use fusor_agent::{FakeProvider, Session, TurnOutcome};
 
         let f = Fixture::new();
-        let args = args(&["--trust", "--no-delegate", "--max-budget-usd", "1"]);
         let kind = LaunchMode::Interactive;
         let (_, id, _) = billed_session(&f).await;
         let mut launch = prepare_resuming(f.process(), &args, kind, Some(id))
             .await
             .unwrap();
+        assert_eq!(
+            launch.sup.is_some(),
+            !args.no_delegate,
+            "{}",
+            launch.delegation
+        );
+        assert_eq!(launch.meter.spent(), rust_decimal::Decimal::ONE);
         let fake = Arc::new(FakeProvider::default());
         launch.deps.provider = fake.clone();
         let mut session = Session::resume(launch.deps, launch.cfg).unwrap();

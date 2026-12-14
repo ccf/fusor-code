@@ -664,7 +664,7 @@ async fn clear_and_quit_say_a_held_landing_stays_held() {
     }
 }
 
-async fn resumed_with_held_landing(fx: &Fx) -> (Chat<TestBackend>, fusor_store::SessionId) {
+async fn quit_with_held_landing(fx: &Fx) -> fusor_store::SessionId {
     let (mut c, first, side) = run(
         fx,
         &[("done.txt", "done\n"), ("build.rs", "fn main() {}\n")],
@@ -674,7 +674,40 @@ async fn resumed_with_held_landing(fx: &Fx) -> (Chat<TestBackend>, fusor_store::
     let id = c.quit().await.id;
     // The run is over: its supervisor lets go of the session.
     drop(first);
+    id
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn resumed_chat_offers_and_applies_a_held_landing() {
+    let fx = fixture();
+    let id = quit_with_held_landing(&fx).await;
+    let fake = Arc::new(FakeProvider::default());
+    let (l, sup) =
+        crate::panel::tests::delegating_at(&fx, fake.clone(), fake, None, Some(id)).await;
+    let mut c = chat(l);
+    c.draw().unwrap();
+    assert!(c.live_region().contains("L1 held: "), "{}", c.screen());
+    c.poll_tasks();
+    c.send("/land");
+    let lines = c.committed();
+    assert!(has(&lines, "L1 is still held. Press Tab"), "{}", c.screen());
+    assert!(has(&lines, "L1 (t1) held: flagged"), "{}", c.screen());
+    assert!(has(&lines, "Tab: [v]iew [a]pply"), "{}", c.screen());
+    assert!(!has(&lines, "/quit"), "{}", c.screen());
+    assert!(!has(&lines, "merged · t1"), "old notices replayed");
+
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    c.on_event(key(KeyCode::Char('a')));
+    resolved(&mut c).await;
+    assert_eq!(sup.landings().list()[0].state, LandingState::Landed);
+    assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
+    assert!(has(&c.committed(), "landed · L1 (t1)"), "{}", c.screen());
+    c.quit().await;
+}
+
+async fn resumed_without_supervisor(fx: &Fx) -> (Chat<TestBackend>, fusor_store::SessionId) {
+    let id = quit_with_held_landing(fx).await;
     let lead = Arc::new(FakeProvider::new(vec![]));
     let (mut l, _sup) = delegating(fx, lead.clone(), lead, None).await;
     l.sup = None;
@@ -683,13 +716,12 @@ async fn resumed_with_held_landing(fx: &Fx) -> (Chat<TestBackend>, fusor_store::
     (chat(l), id)
 }
 
-/// A session that delegated resumes without delegation in this build, but its held landing
-/// is not hidden: the resume note names it and `/land` lists it from the journal, with the
-/// command that lands it.
+/// Without a live supervisor the resume note names the held landing and `/land` lists it
+/// from the journal, with the command that lands it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_session_lists_its_held_landing() {
     let fx = fixture();
-    let (mut c, id) = resumed_with_held_landing(&fx).await;
+    let (mut c, id) = resumed_without_supervisor(&fx).await;
     assert!(!c.app.delegating);
     c.draw().unwrap();
     let tag = id.tag();
@@ -715,9 +747,9 @@ async fn a_resumed_session_lists_its_held_landing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn land_on_a_resumed_session_says_to_quit_first() {
+async fn land_on_a_resumed_session_without_a_supervisor_says_to_quit_first() {
     let fx = fixture();
-    let (mut c, id) = resumed_with_held_landing(&fx).await;
+    let (mut c, id) = resumed_without_supervisor(&fx).await;
     c.draw().unwrap();
     let before = c.committed().len();
     c.send("/land");
@@ -743,7 +775,7 @@ async fn land_on_a_resumed_session_says_to_quit_first() {
 async fn quitting_a_resumed_session_says_how_to_land_its_held_landing() {
     for cmd in ["/quit", "/clear", "/resume"] {
         let fx = fixture();
-        let (mut c, id) = resumed_with_held_landing(&fx).await;
+        let (mut c, id) = resumed_without_supervisor(&fx).await;
         c.draw().unwrap();
         let before = c.committed().len();
         c.send(cmd);

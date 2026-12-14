@@ -260,7 +260,7 @@ impl<B: Backend> Chat<B> {
         deps.live = Some(tx.clone());
         let delegating = sup.is_some();
         let lead_id = deps.session.as_ref().map(|s| *s.id());
-        let watcher = sup
+        let mut watcher = sup
             .clone()
             .zip(lead_id)
             .map(|(sup, id)| Watcher::new(sup, deps.store.clone(), id));
@@ -307,7 +307,8 @@ impl<B: Backend> Chat<B> {
         let mut app = app;
         app.delegating = delegating;
         // A resumed session's earlier conversation goes into the scrollback first.
-        if let (Some(r), Some(created)) = (&resume, &deps.session) {
+        let resumed = resume.is_some();
+        if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
             let log = deps
                 .store
@@ -322,12 +323,28 @@ impl<B: Backend> Chat<B> {
                 .aside(resume::transcript_tail(&log, &deps.cwd, &scanner));
             // The status line goes on from where the session was.
             app.status.context = resume::last_context(&log);
-            for line in resume::resume_notes(&id, r.reconciled.as_ref(), text.reconcile_notes) {
+            for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
                 app.transcript.note(&scanner.redact(&line).text);
             }
-            // Without a supervisor nothing here resolves a landing still held: said, not
-            // hidden.
-            if sup.is_none() {
+            if let (Some(sup), Some(w)) = (&sup, &mut watcher) {
+                if let Some(reason) = sup.last_stop_reason() {
+                    app.transcript.note(&format!(
+                        "last recorded supervisor stop · {}",
+                        scanner.redact(&reason).text
+                    ));
+                }
+                // Prime the cursor's landing IDs without replaying old notices. The first
+                // frame and even an immediate /land or /quit see the restored state.
+                let (rows, _) = w.poll();
+                for line in rows.iter().filter_map(|row| resume::task_note(sup, row)) {
+                    app.transcript.note(&scanner.redact(&line).text);
+                }
+                app.panel.update(rows, std::time::SystemTime::now());
+                app.landings.update(sup.landings().list(), None);
+                if let Some(note) = app.landings.resume_note() {
+                    app.transcript.note(&note);
+                }
+            } else {
                 for line in landings::held_notes(&deps.store, &id) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
@@ -340,9 +357,10 @@ impl<B: Backend> Chat<B> {
                 app.transcript.note(&note);
             }
         }
-        let made = match resume {
-            Some(_) => Session::resume(deps, cfg),
-            None => Session::new(deps, cfg),
+        let made = if resumed {
+            Session::resume(deps, cfg)
+        } else {
+            Session::new(deps, cfg)
         };
         let mut session = made.map_err(|e| {
             let code = match e {

@@ -681,24 +681,24 @@ pub(crate) async fn start_delegation(
         gate_reap_for_tests: None,
     };
     let reconciled = reconcile::run(&d.store, &d.paths, &user, Some(&queue)).await;
-    let (lead, reconciled) = match d.resume {
-        // Reopened once reconcile has settled it. A session that already delegated keeps its
-        // journal for its tasks to come back from, which this build does not do: the lead
-        // runs alone (Ruling T16).
+    let (lead, reconciled, journal) = match d.resume {
+        // Read the settled journal under the lead's lock. Reconcile may just have
+        // parked orphaned tasks or recorded a held landing (Ruling T16).
         Some(id) => {
             let lead = launch::reopen(&d.store, &id, &d.prices, &d.meter)?;
-            let delegated = d.store.read_journal(&id).map_or(true, |j| !j.is_empty());
-            if delegated {
-                return Ok(Delegation {
-                    reconciled: Some(reconciled),
-                    ..Delegation::off(
-                        "a session that had delegation on resumes without delegation in this \
-                         build",
-                        Some(lead),
-                    )
-                });
-            }
-            (lead, Some(reconciled))
+            let journal = match d.store.read_journal(&id) {
+                Ok(journal) => journal,
+                Err(e) => {
+                    return Ok(Delegation {
+                        reconciled: Some(reconciled),
+                        ..Delegation::off(
+                            format_args!("cannot read the task journal: {e}"),
+                            Some(lead),
+                        )
+                    });
+                }
+            };
+            (lead, Some(reconciled), journal)
         }
         None => {
             for line in reconcile_notes(&reconciled) {
@@ -708,7 +708,7 @@ pub(crate) async fn start_delegation(
                 eprintln!("fusor: {e}");
                 exit::FAILED
             })?;
-            (lead, None)
+            (lead, None, Vec::new())
         }
     };
     let approver = d.approver.clone();
@@ -749,7 +749,13 @@ pub(crate) async fn start_delegation(
         scanner: d.scanner.clone(),
         fusorignore: d.fusorignore.clone(),
     };
-    match Supervisor::start(deps).await {
+    // A lead that never delegated still needs its first snapshot and SessionInit.
+    let started = if journal.is_empty() {
+        Supervisor::start(deps).await
+    } else {
+        Supervisor::resume(deps, &journal).await
+    };
+    match started {
         Ok((sup, inbox)) => Ok(Delegation {
             status: "on".into(),
             lead: Some(lead),
@@ -769,6 +775,13 @@ pub(crate) async fn start_delegation(
             eprintln!("fusor: {e}");
             Err(exit::USAGE)
         }
+        Err(e) if !journal.is_empty() => Ok(Delegation {
+            reconciled,
+            ..Delegation::off(
+                format_args!("cannot resume the delegated tasks: {e}"),
+                Some(lead),
+            )
+        }),
         Err(e) => {
             eprintln!("fusor: delegation could not start: {e}");
             Err(exit::FAILED)
@@ -1407,7 +1420,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn resume_of_a_session_that_delegated_reconciles_it_and_runs_the_lead_alone() {
+    async fn resume_of_a_session_that_delegated_reconciles_it_and_keeps_its_supervisor() {
+        use fusor_protocol::journal::JournalEntry;
+
         let fx = Fixture::new();
         let mut input = fx.input();
         // A session that delegated, then quit without ending its run.
@@ -1416,27 +1431,29 @@ mod tests {
             .await
             .unwrap();
         let id = *first.lead.as_ref().unwrap().id();
+        let tools = first.tools().specs().len();
         drop(first);
         input.resume = Some(id);
         let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
         let d = start_delegation(&input, user, Limits::default())
             .await
             .unwrap();
-        assert!(d.on.is_none());
-        assert!(
-            d.status.contains("resumes without delegation"),
-            "{}",
-            d.status
-        );
+        assert!(d.on.is_some(), "{}", d.status);
         assert_eq!(d.lead.as_ref().map(|l| *l.id()), Some(id));
         let reconciled = d.reconciled.as_ref().expect("reconcile ran");
         assert!(
             reconciled.session(&id.to_string()).is_some(),
             "{reconciled:?}"
         );
+        assert_eq!(d.tools().specs().len(), tools);
+        let journal = input.store.read_journal(&id).unwrap();
         assert_eq!(
-            d.tools().specs().len(),
-            ToolRegistry::m0_default().specs().len()
+            journal
+                .iter()
+                .filter(|r| matches!(r.entry, JournalEntry::SessionInit { .. }))
+                .count(),
+            1,
+            "a resume keeps the original integration branch and snapshot"
         );
     }
 

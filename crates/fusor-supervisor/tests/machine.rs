@@ -1771,7 +1771,6 @@ fn dormant_rows_are_implemented() {
         (S::Parked, E::UserAnswered, saved(S::Running)),
         (S::Parked, E::UserCancelled, EDIT),
         (S::Parked, E::UserAbandoned, EDIT),
-        (S::Running, E::Restart, EDIT),
     ];
     let events: Vec<E> = cases.iter().map(|(_, e, _)| *e).collect();
     assert_eq!(DORMANT, events.as_slice());
@@ -1781,6 +1780,11 @@ fn dormant_rows_are_implemented() {
             "{from:?} {ev:?}"
         );
     }
+}
+
+#[test]
+fn resume_emits_restart() {
+    assert!(!DORMANT.contains(&E::Restart));
 }
 
 #[test]

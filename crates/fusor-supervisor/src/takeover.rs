@@ -342,7 +342,7 @@ impl Supervisor {
     /// run gets one more try. A pass enters the merge queue flagged `SelfReviewed` (and
     /// `Ungated` with no gate to run); a failed capture or gate goes back to Takeover, or to
     /// Abandoned at the cycle cap. The lead gets the result.
-    async fn takeover_gates(self: &Arc<Self>, id: TaskId) {
+    pub(crate) async fn takeover_gates(self: &Arc<Self>, id: TaskId) {
         let Some((dir, base, brief, k)) = lock(&self.state).tasks.get_mut(&id).map(|t| {
             t.takeover_captures += 1;
             (
