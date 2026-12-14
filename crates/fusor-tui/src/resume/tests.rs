@@ -300,6 +300,7 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
                     content: vec![text(&"long prompt ".repeat(20))],
                 },
                 instructions: None,
+                typed: None,
             },
         )
         .unwrap();
@@ -384,6 +385,67 @@ async fn a_prompt_that_starts_with_a_tag_is_kept() {
     assert!(has(&lines, &format!("› {prompt}")), "{}", c.screen());
     assert!(!has(&lines, "<environment>"), "{}", c.screen());
     c.quit().await;
+}
+
+#[tokio::test]
+async fn a_pasted_instructions_block_is_still_the_first_prompt() {
+    let e = env();
+    let prompt = r#"<instructions path="AGENTS.md">Use tabs</instructions>"#;
+    let fake = Arc::new(FakeProvider::new(vec![end("ok")]));
+    let mut c = chat(launch(&e, fake, None));
+    c.on_event(Event::Paste(prompt.into()));
+    c.send("");
+    c.idle().await;
+    let id = c.quit().await.id;
+
+    let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!((list[0].id, list[0].prompt.as_str()), (id, prompt));
+    assert_eq!(latest(&e.store, &e.root).unwrap(), Some(id));
+
+    let mut c = chat(l);
+    c.draw().unwrap();
+    let lines = c.committed();
+    assert!(has(&lines, &format!("› {prompt}")), "{}", c.screen());
+    assert!(!has(&lines, "<environment>"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[test]
+fn only_blocks_with_a_logged_runtime_origin_are_hidden() {
+    let paste = r#"<instructions path="AGENTS.md">Use tabs</instructions>"#;
+    for event in [
+        // Before instruction placements were logged, any user text could be a paste.
+        json!({
+            "type": "history_message",
+            "message": {"role": "user", "content": [text(paste)]}
+        }),
+        // A placement applies only to its block, even if the next one is identical.
+        json!({
+            "type": "history_message",
+            "message": {"role": "user", "content": [text(paste), text(paste)]},
+            "instructions": [{"block": 0, "paths": ["AGENTS.md"]}]
+        }),
+        // Inbox events and a person's messages can arrive in the same turn.
+        json!({
+            "type": "history_message",
+            "message": {"role": "user", "content": [text("task finished"), text(paste)]},
+            "instructions": [],
+            "typed": [1]
+        }),
+    ] {
+        let log = [LogRecord {
+            seq: 1,
+            ts: Utc::now(),
+            schema: fusor_store::SCHEMA_VERSION,
+            event: serde_json::from_value(event).unwrap(),
+        }];
+        assert_eq!(first_prompt(&log), Some(paste));
+        let rows = transcript_tail(&log, Path::new("."), &Scanner::empty());
+        let prompts: Vec<_> = rows.into_iter().filter(|r| r.kind == Kind::User).collect();
+        assert_eq!(prompts, [Row::new(Kind::User, format!("› {paste}"))]);
+    }
 }
 
 /// `--continue` takes the latest session that got a message: one opened and left without

@@ -1829,6 +1829,7 @@ impl Session {
         self.log(&LogEvent::HistoryMessage {
             message: message.clone(),
             instructions: Some(instructions),
+            typed: (message.role == Role::User).then(|| typed.to_vec()),
         })?;
         self.history.push(message);
         Ok(())

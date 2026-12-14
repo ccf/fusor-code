@@ -175,6 +175,10 @@ pub enum LogEvent {
         /// Only the session can place instructions. Older logs lack this field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         instructions: Option<Vec<InstructionPlacement>>,
+        /// Indices in a user message of the prompt and human inbox messages.
+        /// Older logs do not distinguish these from the environment or runtime events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<Vec<usize>>,
     },
     ModelTurn {
         model: String,

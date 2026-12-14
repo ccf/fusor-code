@@ -696,6 +696,7 @@ async fn compaction_after_resume_keeps_loaded_instructions() {
                 e.root.join("sub/deep/CLAUDE.md"),
             ],
         }]),
+        typed: None,
     }));
 
     // The next compaction must preserve the logged body. Touching the same file must
@@ -762,6 +763,7 @@ async fn only_system_instructions_survive_compaction_from_an_old_log() {
             content: vec![body],
         },
         instructions: None,
+        typed: None,
     };
     let rule = text("<instructions path=\"/p/CLAUDE.md\">\nUse tabs\n</instructions>");
     let paste = text("<instructions path=\"/p/CLAUDE.md\">\nUse spaces\n</instructions>");
@@ -785,6 +787,7 @@ async fn instructions_placed_in_a_user_message_survive_a_resumed_compaction() {
             block: 1,
             paths: vec!["/p/sub/AGENTS.md".into()],
         }]),
+        typed: None,
     };
     assert_resumed_compaction_keeps(&[event], body).await;
 }

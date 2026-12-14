@@ -69,17 +69,10 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
     let mut compacting: Option<u32> = None;
     for record in records {
         match &record.event {
-            LogEvent::HistoryMessage { message, .. } => {
+            LogEvent::HistoryMessage { .. } => {
                 compacting = None;
-                if message.role != Role::User {
-                    continue;
-                }
-                for b in &message.content {
-                    if let ContentBlock::Text { text, .. } = b
-                        && !runtime_block(text)
-                    {
-                        t.user(&scanner.redact(text).text);
-                    }
+                for text in user_text(&record.event) {
+                    t.user(&scanner.redact(text).text);
                 }
             }
             LogEvent::CompactionStarted { messages, .. } => compacting = Some(*messages),
@@ -199,16 +192,34 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn first_prompt(log: &[LogRecord]) -> Option<&str> {
-    log.iter().find_map(|r| match &r.event {
-        LogEvent::HistoryMessage { message, .. } if message.role == Role::User => {
-            message.content.iter().find_map(|b| match b {
-                ContentBlock::Text { text, .. } if !runtime_block(text) => Some(text.as_str()),
-                _ => None,
-            })
+/// The person's text in a history message. In older logs, keep every user text
+/// block except recorded instruction placements. Any tag could be a paste.
+fn user_text(event: &LogEvent) -> impl Iterator<Item = &str> {
+    let (content, placed, typed) = match event {
+        LogEvent::HistoryMessage {
+            message,
+            instructions,
+            typed,
+        } if message.role == Role::User => (
+            message.content.as_slice(),
+            instructions.as_deref().unwrap_or_default(),
+            typed.as_deref(),
+        ),
+        _ => (&[][..], &[][..], None),
+    };
+    content.iter().enumerate().filter_map(move |(i, block)| {
+        if placed.iter().any(|p| p.block == i) || typed.is_some_and(|t| !t.contains(&i)) {
+            return None;
         }
-        _ => None,
+        match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }
     })
+}
+
+fn first_prompt(log: &[LogRecord]) -> Option<&str> {
+    log.iter().flat_map(|r| user_text(&r.event)).next()
 }
 
 /// The lead sessions started in the project at `root`, newest first, each with its first
@@ -287,31 +298,6 @@ pub fn latest(store: &SessionStore, root: &Path) -> Result<Option<SessionId>, St
         return Err(format!("cannot read session {name}: {reason}"));
     }
     Ok(latest)
-}
-
-/// The tags of the blocks the runtime puts in a user message beside the person's: the
-/// environment, instruction files, events, a compaction's summary and plan, and the
-/// envelopes around untrusted data.
-const RUNTIME_TAGS: [&str; 6] = [
-    "environment",
-    "instructions",
-    "fusor_event",
-    "fusor_summary",
-    "fusor_plan",
-    "untrusted-data",
-];
-
-/// Whether `text` is one of the runtime's blocks: it opens with one of [`RUNTIME_TAGS`] and
-/// closes it. A person's message that merely starts with `<` is not.
-fn runtime_block(text: &str) -> bool {
-    let Some(rest) = text.strip_prefix('<') else {
-        return false;
-    };
-    let name: &str = rest
-        .split(|c: char| c == '>' || c.is_whitespace())
-        .next()
-        .unwrap_or_default();
-    RUNTIME_TAGS.contains(&name) && text.trim_end().contains(&format!("</{name}"))
 }
 
 /// How long ago `then` was, for a person: `just now`, `5m ago`, `3h ago`, `2d ago`.

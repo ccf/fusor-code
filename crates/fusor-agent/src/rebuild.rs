@@ -158,6 +158,7 @@ impl Replay {
             LogEvent::HistoryMessage {
                 message,
                 instructions,
+                ..
             } => {
                 self.compacting = None;
                 for placement in instructions

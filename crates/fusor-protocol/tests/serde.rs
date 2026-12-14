@@ -262,6 +262,7 @@ fn log_events_match_golden_lines() {
                 }],
             },
             instructions: None,
+            typed: None,
         },
         LogEvent::HistoryMessage {
             message: Message {
@@ -276,6 +277,7 @@ fn log_events_match_golden_lines() {
                 block: 0,
                 paths: vec!["/repo/sub/CLAUDE.md".into()],
             }]),
+            typed: None,
         },
         LogEvent::ModelTurn {
             model: "claude-opus-5-5".into(),
