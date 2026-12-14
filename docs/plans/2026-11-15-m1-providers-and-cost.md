@@ -1,5 +1,15 @@
 # M1 Plan 3: Providers and cost
 
+> **Status: built and merged (2026-12-13).** All 11 tasks are on `main`. Nothing below this note has been rewritten; where the build differs from the task text, the code and these notes win.
+>
+> **As built, where it differs from the task text below:**
+> - **Cache tiers** follow the model, not only the provider: through OpenRouter, Claude models take the long tier and others the short one, and a `/model` switch takes the new model's tier.
+> - **Profiles** are version 2 (`name@2/level`), with Standard and Max levels chosen by `--level` or settings.
+> - **Routing** is rules only. A rule matches a protected directory itself, any path component and any ASCII case. The lead's override of the router's advice is journalled and shown in the task panel.
+> - **Failed attempts** are priced at the model that made them, including after a model switch.
+>
+> **Known and not fixed:** no live provider call has been made by the test suite or in development (the OpenRouter smoke test is ignored by default); the retired-model table is unverified; `fusor stats` shows `write 5m/1h` column headers for OpenAI too; a sidekick does not resume its own conversation after a rate-limit wait; at Max, a task touching more than 8 files gets routing advice to keep it with the lead, which the lead can override with a reason; it is not an enforced limit.
+
 > **Execution:** each task is one branch and one pull request from an up-to-date `main`, built by one agent with one review and one fix round. Steps use checkbox (`- [ ]`) syntax, and every assertion written as a comment in a test sketch becomes a real `assert!`. Step 4 of every task also runs `cargo build --workspace --tests`, so a new field or variant that breaks a struct literal in another crate fails that task, not CI. Several test-name filters go after `--` (`cargo test -p <crate> -- a b c`). The tree builds and passes after every task: no task consumes what a later task produces.
 
 **Goal.** Run Fusor with the spec's default pairing, an Opus 5.5 lead and a GPT-6 Luna sidekick, through direct keys or one OpenRouter key, and see what every run cost per model. Then add what keeps that usable over a working day: a first-run `fusor setup`, compaction for long sessions, waits that outlast rate limits, per-provider caching, the Standard and Max effort levels and advisory routing.
