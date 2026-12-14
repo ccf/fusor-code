@@ -379,7 +379,7 @@ fn land_apply_lands_a_held_final() {
     let addr = format!("{tag}/L1");
     // The run's own note names the command, with the address this command takes.
     assert!(
-        stderr(&run_out).contains(&format!("`fusor land apply {addr}`")),
+        stderr(&run_out).contains(&format!("apply with fusor land apply {addr}")),
         "{}",
         stderr(&run_out)
     );
@@ -964,11 +964,16 @@ fn a_refused_final_lists_its_merge_and_applies_it_once_listed() {
     });
     let out = spawn_run(&env).wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
-    assert!(
-        stderr(&out).contains("the final landing was refused"),
-        "{}",
-        trace(&env, &out)
-    );
+    let err = stderr(&out);
+    assert!(err.contains("the final landing was refused"), "{err}");
+    assert!(!err.contains("fusor: landed "), "{err}");
+    assert!(!err.contains("fusor: holding "), "{err}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let left = &v["fusor"]["outcome"]["left"];
+    assert!(left["final_refused"].is_string(), "{v:#}");
+    assert_eq!(left["pending"][0]["not_landed"], "final_refused", "{v:#}");
+    assert_eq!(v["fusor"]["landed"], json!([]));
+    assert_eq!(v["fusor"]["held"], json!([]));
     assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
     // The refused Final is listed too.
     let text = stdout(&land(&env, &["list"]));

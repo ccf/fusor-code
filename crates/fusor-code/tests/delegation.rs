@@ -293,6 +293,107 @@ fn moves_to<'a>(j: &'a [Value], task: u32, to: &str) -> Vec<&'a Value> {
 // ---- the happy path and --land ----
 
 #[test]
+fn a_headless_run_reports_no_landings_when_nothing_is_delegated() {
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "hold", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["delegation"], "on", "{v:#}");
+    assert_eq!(v["fusor"]["landed"], json!([]));
+    assert_eq!(v["fusor"]["held"], json!([]));
+}
+
+#[test]
+fn a_headless_run_reports_what_landed_in_place() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (
+            LEAD,
+            lead_delegates(&brief(&["a.txt", "b.txt"], &[CHECK], false)),
+        ),
+        (
+            SIDEKICK,
+            sidekick(&[("a.txt", "fixed\n"), ("b.txt", "new\n")], &[]),
+        ),
+    ]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "b.txt").as_deref(), Some("new\n"));
+    assert_eq!(
+        line_starting(&stderr(&out), "fusor: landed "),
+        "fusor: landed L1 in place: 2 files"
+    );
+    let v = json_out(&out.stdout);
+    let id: fusor_store::SessionId = v["session_id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        v["fusor"]["landed"],
+        json!([{
+            "landing": "L1", "address": format!("{}/L1", id.tag()), "files": 2
+        }])
+    );
+    assert_eq!(v["fusor"]["held"], json!([]));
+}
+
+#[test]
+fn a_headless_run_reports_what_it_holds() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (LEAD, lead_delegates(&brief(&["a.txt"], &[CHECK], false))),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let out = run(&env, "hold", &[]);
+    assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+    let v = json_out(&out.stdout);
+    let id: fusor_store::SessionId = v["session_id"].as_str().unwrap().parse().unwrap();
+    let address = format!("{}/L1", id.tag());
+    let err = stderr(&out);
+    assert_eq!(
+        line_starting(&err, "fusor: holding "),
+        format!("fusor: holding L1; apply with fusor land apply {address}")
+    );
+    assert_eq!(err.matches(&address).count(), 1, "{err}");
+    assert_eq!(
+        v["fusor"]["held"],
+        json!([{"landing": "L1", "address": address}])
+    );
+    assert_eq!(v["fusor"]["landed"], json!([]));
+}
+
+#[test]
+fn the_headless_delegation_prompt_explains_only_the_selected_mode_and_stays_stable() {
+    for (mode, explanation, other) in [
+        (
+            "in-place",
+            "Fusor will write merged work into the working tree when the run ends, \
+             after final gates pass, unless Fusor reports a hold.",
+            "hold",
+        ),
+        (
+            "hold",
+            "Fusor will hold merged work for `fusor land apply` after final gates pass.",
+            "in-place",
+        ),
+    ] {
+        let env = fix_repo();
+        env.script(vec![(LEAD, vec![plan_add("p1", "look"), end("done")])]);
+        let out = run(&env, mode, &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+        let requests = env.requests_for(LEAD);
+        assert!(requests.len() >= 2);
+        let delegation = &system_texts(&requests[0])[1];
+        assert!(delegation.contains(&format!("Selected mode: `--land {mode}`")));
+        assert!(delegation.contains(explanation));
+        assert!(!delegation.contains(&format!("--land {other}")));
+        for r in &requests[1..] {
+            assert_eq!(r["system"], requests[0]["system"]);
+        }
+    }
+}
+
+#[test]
 fn p_delegates_merges_and_lands_in_place() {
     let env = fix_repo();
     env.permissions(&[&format!("Bash({CHECK})")], &[]);
@@ -306,6 +407,10 @@ fn p_delegates_merges_and_lands_in_place() {
     let v = json_out(&out.stdout);
     assert_eq!(v["fusor"]["delegation"], "on", "{v:#}");
     assert_eq!(v["fusor"]["approve_exec_config"], false);
+    assert_eq!(
+        line_starting(&stderr(&out), "fusor: landed "),
+        "fusor: landed L1 in place: 1 file"
+    );
     let j = journal(&env);
     assert_eq!(entries(&j, "merged").len(), 1, "{j:#?}");
     assert_eq!(entries(&j, "landed").len(), 1, "{j:#?}");
@@ -394,6 +499,8 @@ fn p_no_delegate_sends_m0_tools_only() {
     assert_eq!(system_texts(&reqs[0]), m0_system());
     let v = json_out(&out.stdout);
     assert_eq!(v["fusor"]["delegation"], "off: --no-delegate", "{v:#}");
+    assert_eq!(v["fusor"]["landed"], json!([]));
+    assert_eq!(v["fusor"]["held"], json!([]));
     assert!(
         !stderr(&out).contains("delegation off"),
         "{}",
@@ -572,6 +679,9 @@ fn p_final_gate_failure_does_not_land() {
     assert_eq!(o["left"]["final_gates_failed"], true, "{v:#}");
     assert_eq!(o["left"]["final_refused"], Value::Null, "{v:#}");
     assert_eq!(o["left"]["landings"], json!([]), "{v:#}");
+    assert_eq!(v["fusor"]["landed"], json!([]));
+    assert_eq!(v["fusor"]["held"], json!([]));
+    assert!(!stderr(&out).contains("fusor: landed "));
     assert_eq!(o["left"]["pending"][0]["task"], "t1", "{v:#}");
     assert_eq!(
         o["left"]["pending"][0]["not_landed"], "final_gates_failed",
@@ -709,6 +819,10 @@ fn p_approve_exec_config_still_holds_removed_test() {
         .collect();
     assert_eq!(finals.len(), 1, "{j:#?}");
     assert_eq!(held[0]["landing"], finals[0]["landing"], "{j:#?}");
+    let v = json_out(&out.stdout);
+    assert_eq!(v["fusor"]["landed"], json!([]));
+    assert_eq!(v["fusor"]["held"][0]["landing"], held[0]["landing"]);
+    assert!(line_starting(&stderr(&out), "fusor: holding ").contains("removed_test"));
 }
 
 #[test]

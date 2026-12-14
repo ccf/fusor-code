@@ -270,7 +270,7 @@ pub struct RunInfo<'a> {
     pub approve_exec_config: bool,
     /// What the run left, when it delegated.
     pub report: Option<&'a RunReport>,
-    /// The session's landings as the run ended, for the ones `report` names.
+    /// The session's landings as the run ended, including successful ones.
     pub landings: &'a [LandingInfo],
     /// The merges the run left with no landing record.
     pub pending: &'a [PendingMerge],
@@ -298,6 +298,22 @@ pub fn result_json(
     };
     let u = &s.total.usage;
     let cost = s.total.cost_usd;
+    // Only completed writes and actual holds. Queued or interrupted work is described
+    // separately in outcome.left, along with the reasons for holds.
+    let tag = id.tag();
+    let (mut landed, mut held) = (Vec::new(), Vec::new());
+    for l in run.landings {
+        let address = format!("{tag}/{}", l.id);
+        match l.state {
+            LandingState::Landed => landed.push(json!({
+                "landing": l.id.to_string(), "address": address, "files": l.landed.len(),
+            })),
+            LandingState::Held(_) => held.push(json!({
+                "landing": l.id.to_string(), "address": address,
+            })),
+            _ => {}
+        }
+    }
     // Without the log only the session's own spend total is known.
     let known = |v: Value| if s.logged { v } else { Value::Null };
     json!({
@@ -334,6 +350,8 @@ pub fn result_json(
             "prices_as_of": prices.as_of.to_string(),
             "prices": prices_json(prices),
             "outcome": outcome_json(o, id, run),
+            "landed": landed,
+            "held": held,
             // Lead plus sidekicks is `total_cost_usd`; this is the sidekicks' part.
             "sidekick_usd": s.sidekick_usd.map(|c| c.to_string()),
             "delegation": run.delegation,

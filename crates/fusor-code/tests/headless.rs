@@ -39,8 +39,34 @@ fn p_without_land_flag_exits_2() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--land in-place"));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "fusor: -p needs --land in-place or --land hold, or --no-delegate"
+    );
     assert!(env.requests().is_empty());
+}
+
+#[test]
+fn p_no_delegate_warns_only_if_land_was_given_and_still_runs() {
+    let warning = "fusor: --land has no effect with --no-delegate";
+    for flags in [&[][..], &["--land", "in-place"], &["--land", "hold"]] {
+        let env = Env::new();
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        let out = env
+            .fusor()
+            .args(["-p", "say hello", "--trust", "--no-delegate"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello\n");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err.lines().any(|line| line == warning),
+            !flags.is_empty(),
+            "{err}"
+        );
+    }
 }
 
 #[test]

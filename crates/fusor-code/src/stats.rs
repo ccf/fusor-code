@@ -731,7 +731,7 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         "compactions": s.compactions,
         "compactions_failed": s.compactions_failed,
         "compaction_usd": decimal_json(s.compaction_usd),
-        // Needs plan 3's calibration.
+        // The modelled range still lacks calibration from sample runs.
         "lead_only_range_usd": null,
         "prices": prices_json(prices),
     })
@@ -744,21 +744,26 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         "Session {id}: {} model turns, {} sidekick sessions",
         s.turns, s.children
     );
+    let show_writes = s.total.usage.cache_write_5m != 0 || s.total.usage.cache_write_1h != 0;
+    let _ = write!(out, "{:<32} {:>12}", "model", "input");
+    if show_writes {
+        let _ = write!(out, " {:>12} {:>12}", "write short", "write long");
+    }
     let _ = writeln!(
         out,
-        "{:<32} {:>12} {:>12} {:>12} {:>12} {:>12} {:>14}",
-        "model", "input", "write 5m", "write 1h", "cache read", "output", "cost (USD)"
+        " {:>12} {:>12} {:>14}",
+        "cache read", "output", "cost (USD)"
     );
     let row = |out: &mut String, name: &str, t: &Tally| {
         let u = &t.usage;
         let cost = t
             .cost_usd
             .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
-        let _ = writeln!(
-            out,
-            "{name:<32} {:>12} {:>12} {:>12} {:>12} {:>12} {cost:>14}",
-            u.input, u.cache_write_5m, u.cache_write_1h, u.cache_read, u.output
-        );
+        let _ = write!(out, "{name:<32} {:>12}", u.input);
+        if show_writes {
+            let _ = write!(out, " {:>12} {:>12}", u.cache_write_5m, u.cache_write_1h);
+        }
+        let _ = writeln!(out, " {:>12} {:>12} {cost:>14}", u.cache_read, u.output);
     };
     // The rows are keyed `provider:model`, so each provider's rows are together; its
     // subtotal follows them.
@@ -777,6 +782,22 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         }
     }
     row(&mut out, "total", &s.total);
+    if show_writes {
+        // The log's 5m and 1h fields hold each provider's short and long tiers.
+        let legend = subtotals
+            .keys()
+            .map(|provider| {
+                let tiers = match provider.as_str() {
+                    "anthropic" => "5m / 1h",
+                    "openai" => "30m / 12h",
+                    "openrouter" => "the upstream model's tiers",
+                    _ => "unspecified",
+                };
+                format!("{provider}: {tiers}")
+            })
+            .collect::<Vec<_>>();
+        let _ = writeln!(out, "{}", legend.join(", "));
+    }
     let _ = writeln!(out, "Prices {}", prices_as_of(prices));
     if s.edits.values().any(|e| e.calls > 0) {
         out.push_str("Edit failures:\n");
@@ -834,7 +855,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         (w, share) => {
             let _ = writeln!(out, "Wasted spend: {}", usd(w));
             if let Some(share) = share {
-                let _ = writeln!(out, "Delegation share: {:.0}%", share * 100.0);
+                let _ = writeln!(out, "Plan steps delegated: {:.0}%", share * 100.0);
             }
             if let Some(n) = s.router_overrides {
                 let _ = writeln!(out, "Routing overrides: {n}");
@@ -850,7 +871,6 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
             usd(s.compaction_usd)
         );
     }
-    out.push_str("Lead-only range: n/a until plan 3\n");
     out
 }
 

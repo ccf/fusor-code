@@ -69,9 +69,11 @@ sidekicks' merged work reaches it only at the end of the run.
 
 - `--land in-place` runs the final gates on the merged work, then writes it
   into your working tree. `--land hold` runs the same gates and records the
-  result as a held landing for you to apply later. `-p` needs one of the two.
-- `--no-delegate` runs the lead alone, with no delegation tools or prompt. The
-  lead also runs alone when delegation cannot be used: outside a git repo, in a
+  result as a held landing for you to apply later. With `-p`, choose one of
+  these modes unless you pass `--no-delegate`.
+- `--no-delegate` runs the lead alone, with no delegation tools or prompt.
+  The lead edits your working tree directly. If you also pass `--land`, Fusor
+  warns you and ignores it. The lead also runs alone outside a git repo, in a
   repo Fusor does not support yet (a partial clone, a sparse checkout or
   `core.autocrlf=true`), or when the first snapshot of your tree fails. Fusor
   prints one line saying why, and the JSON result records it in

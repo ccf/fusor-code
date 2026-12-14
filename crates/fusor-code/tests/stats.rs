@@ -187,6 +187,120 @@ fn stats_flag_unexpected_cache_miss() {
     assert!(text.contains("7200"), "{text}");
 }
 
+fn assert_cache_writes(text: &str, rows: &[(&str, &str, &str)], legend: &str) {
+    let header = text.lines().find(|l| l.starts_with("model")).unwrap();
+    assert!(
+        header.contains("write short") && header.contains("write long"),
+        "{text}"
+    );
+    for &(name, short, long) in rows {
+        let row = text.lines().find(|l| l.starts_with(name)).unwrap();
+        let cells: Vec<_> = row.split_whitespace().collect();
+        assert_eq!(
+            &cells[cells.len() - 5..cells.len() - 3],
+            [short, long],
+            "{text}"
+        );
+    }
+    let mut lines = text.lines().skip_while(|l| !l.starts_with("total"));
+    assert_eq!(lines.nth(1), Some(legend), "{text}");
+    assert!(lines.next().unwrap().starts_with("Prices "), "{text}");
+}
+
+#[test]
+fn openai_cache_writes_are_shown_and_totalled() {
+    let env = Env::new();
+    let luna = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let id = write_log_on(&env, luna, |t| {
+        vec![turn_on(
+            "gpt-6-luna",
+            CacheTtl::OneHour,
+            t,
+            100,
+            prefix("a"),
+            Usage {
+                cache_write_5m: 17,
+                cache_write_1h: 42,
+                ..Usage::default()
+            },
+        )]
+    });
+    let out = env.fusor().args(["stats", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_cache_writes(
+        &text,
+        &[
+            ("openai:gpt-6-luna", "17", "42"),
+            ("  subtotal openai", "17", "42"),
+            ("total", "17", "42"),
+        ],
+        "openai: 30m / 12h",
+    );
+    let v = stats_of(&env, &id);
+    assert_eq!(v["total"]["cache_write_5m"], 17);
+    assert_eq!(v["total"]["cache_write_1h"], 42);
+}
+
+#[test]
+fn zero_cache_writes_hide_both_columns_and_the_legend() {
+    let env = Env::new();
+    let id = write_log(&env, |t| vec![priced(t, "claude-opus-5-5", "0.003")]);
+    let out = env.fusor().args(["stats", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !text.contains("write ") && !text.contains("anthropic: 5m / 1h"),
+        "{text}"
+    );
+    let row = text.lines().find(|l| l.starts_with("anthropic:")).unwrap();
+    assert_eq!(
+        row.split_whitespace().collect::<Vec<_>>(),
+        ["anthropic:claude-opus-5-5", "100", "0", "10", "0.003"]
+    );
+}
+
+#[test]
+fn openrouter_write_totals_count_all_upstreams() {
+    let env = Env::new();
+    let claude = ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: "anthropic/claude-opus-5.5".into(),
+    };
+    let id = write_log_on(&env, claude, |t| {
+        let turn = |model, count| {
+            turn_on(
+                model,
+                CacheTtl::OneHour,
+                t,
+                100,
+                prefix("a"),
+                Usage {
+                    cache_write_1h: count,
+                    ..Usage::default()
+                },
+            )
+        };
+        vec![
+            turn("anthropic/claude-opus-5.5", 12),
+            turn("openai/gpt-6-luna", 24),
+        ]
+    });
+    let out = env.fusor().args(["stats", &id]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_cache_writes(
+        &text,
+        &[
+            ("openrouter:anthropic/", "0", "12"),
+            ("openrouter:openai/", "0", "24"),
+            ("  subtotal openrouter", "0", "36"),
+            ("total", "0", "36"),
+        ],
+        "openrouter: the upstream model's tiers",
+    );
+}
+
 #[test]
 fn stats_uses_provider_ttl_for_expected_misses() {
     // Plan 3, Ruling P4: a miss is expected only past the lifetime the request's provider
@@ -654,6 +768,7 @@ fn stats_sum_sidekick_sessions_and_report_wasted_spend() {
     assert!(text.contains("claude-haiku-5-5"), "{text}");
     assert!(text.contains("Wasted spend: 0.031"), "{text}");
     assert!(text.contains("Sidekick spend: 0.014"), "{text}");
+    assert!(!text.contains("Lead-only range"), "{text}");
 }
 
 #[test]
@@ -684,7 +799,7 @@ fn stats_count_router_overrides() {
     assert_eq!(v["delegation_share"], 0.75, "{v:#}");
     let text = env.fusor().args(["stats", &lead]).output().unwrap();
     let text = String::from_utf8_lossy(&text.stdout);
-    assert!(text.contains("Delegation share: 75%"), "{text}");
+    assert!(text.contains("Plan steps delegated: 75%"), "{text}");
     assert!(text.contains("Routing overrides: 2"), "{text}");
 }
 
@@ -1029,7 +1144,17 @@ fn stats_rows_are_per_provider_model() {
         &child.to_string(),
         &m,
         vec![
-            priced(at(10), "gpt-6-luna", "0.001"),
+            turn_on(
+                "gpt-6-luna",
+                CacheTtl::FiveMinutes,
+                at(10),
+                100,
+                prefix("a"),
+                Usage {
+                    cache_write_5m: 23,
+                    ..Usage::default()
+                },
+            ),
             priced(at(12), "gpt-6-luna", "0.002"),
         ],
     );
@@ -1071,18 +1196,25 @@ fn stats_rows_are_per_provider_model() {
     let text = String::from_utf8_lossy(&out.stdout);
     let row = |name: &str| {
         text.lines()
-            .find(|l| l.split_whitespace().next() == Some(name))
+            .find(|l| l.starts_with(name))
             .unwrap_or_else(|| panic!("no row {name}: {text}"))
-            .to_owned()
     };
     assert!(
         row("anthropic:claude-opus-5-5").ends_with("0.010"),
         "{text}"
     );
     assert!(row("openai:gpt-6-luna").ends_with("0.003"), "{text}");
-    // A subtotal per provider, after its rows.
-    assert!(text.contains("  subtotal openai"), "{text}");
-    assert!(text.contains("  subtotal anthropic"), "{text}");
+    assert_cache_writes(
+        &text,
+        &[
+            ("anthropic:claude-opus-5-5", "0", "0"),
+            ("  subtotal anthropic", "0", "0"),
+            ("openai:gpt-6-luna", "23", "0"),
+            ("  subtotal openai", "23", "0"),
+            ("total", "23", "0"),
+        ],
+        "anthropic: 5m / 1h, openai: 30m / 12h",
+    );
     assert!(text.contains("Prices as of 2026-11-11"), "{text}");
 }
 
