@@ -127,6 +127,7 @@ mod resume {
                 to,
                 event: event.into(),
                 attempt: 0,
+                elapsed: None,
             },
         );
     }
@@ -388,14 +389,21 @@ mod resume {
         h.router.sidekick("t1", writes_done("finished"));
         let h = resume_with(h, true, |journal| {
             // Both the original dollar and the original 600 s have been spent.
-            let start = journal
-                .iter_mut()
-                .find(|r| matches!(r.entry, J::TaskMoved { to: S::Running, .. }))
-                .unwrap();
-            start.ts -= chrono::Duration::seconds(610);
+            for r in journal.iter_mut().rev() {
+                if let J::TaskMoved {
+                    from: S::Running,
+                    elapsed,
+                    ..
+                } = &mut r.entry
+                {
+                    *elapsed = Some(Duration::from_secs(610));
+                    break;
+                }
+            }
         })
         .await;
         assert_eq!(h.sup.task_rows()[0].spent, Decimal::ONE);
+        assert_eq!(elapsed(&h).await, 610);
         let events = h.next_events().await.unwrap();
         assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Review), "{events:?}");
         assert_eq!(h.router.sidekick_requests("t1").len(), 2);
@@ -520,6 +528,110 @@ mod resume {
         assert_eq!(h.meter.spent(), paid);
     }
 
+    // The live run and reconcile can both write process records. The last
+    // live entry is seven seconds in, and all recovery writes are hours later.
+    async fn overnight(h: H, reconcile_first: bool) -> H {
+        let last = h.journal().len();
+        append(
+            &h,
+            J::ProcessLeftover {
+                task: None,
+                pid: 42,
+                cmd: "test".into(),
+                marked: true,
+            },
+        );
+        resume_with(h, reconcile_first, |journal| {
+            let start = journal[last].ts - chrono::Duration::hours(12);
+            for r in &mut journal[..last] {
+                r.ts = start;
+            }
+            journal[last].ts = start + chrono::Duration::seconds(7);
+        })
+        .await
+    }
+
+    async fn elapsed(h: &H) -> u64 {
+        let status = h
+            .tool("Delegate", json!({"action": "status", "task": "t1"}))
+            .await;
+        let rows: serde_json::Value = serde_json::from_str(&status.content).unwrap();
+        rows[0]["elapsed_s"].as_u64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn time_while_closed_is_not_charged_to_a_task_clock() {
+        let h = running().await;
+        h.router.sidekick("t1", vec![pause()]);
+        let h = overnight(h, true).await;
+        assert_eq!(restarts(&h), [(S::Parked, S::Running)]);
+        assert_eq!(elapsed(&h).await, 7);
+        assert!(h.next_events().await.is_some());
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Running));
+    }
+
+    #[tokio::test]
+    async fn time_while_closed_is_not_charged_to_a_takeover_clock() {
+        let h = H::new(Opts::default()).await;
+        // Reconcile orphans t1 first. Its move and park are already after the gap.
+        claim(&h, 1);
+        moved(&h, 1, S::Gates, S::Review, "GatesPassed");
+        claim(&h, 2);
+        moved(&h, 2, S::LeadDecision, S::Takeover, "TakeOver");
+        let h = overnight(h, true).await;
+        h.clock.sleep(Duration::from_secs(592)).await;
+        h.inbox.at_safe_point().await;
+        assert_eq!(h.sup.task_state(TaskId(2)), Some(S::Takeover));
+        h.clock.sleep(Duration::from_secs(1)).await;
+        h.inbox.at_safe_point().await;
+        assert_eq!(h.sup.task_state(TaskId(2)), Some(S::Abandoned));
+    }
+
+    #[tokio::test]
+    async fn an_open_clock_stops_at_the_last_session_record() {
+        let h = H::new(Opts::default()).await;
+        // Only t1 was parked. Its status exposes the step clock shared with
+        // the sibling that reconcile could not settle.
+        claim_on(&h, 1, 1, 50);
+        moved(&h, 1, S::Review, S::Parked, "Orphaned");
+        claim_on(&h, 2, 1, 50);
+        moved(&h, 2, S::Running, S::Gates, "ReportDone");
+        let h = overnight(h, false).await;
+        assert!(h.sup.unreconciled(TaskId(2)));
+        assert_eq!(elapsed(&h).await, 7);
+    }
+
+    #[tokio::test]
+    async fn completed_gates_restore_the_measured_step_time() {
+        let h = H::new(Opts::default()).await;
+        let clock = h.clock.clone();
+        h.sup.set_before_capture(Box::new(move |_| {
+            let clock = clock.clone();
+            Box::pin(async move { clock.sleep(Duration::from_secs(31)).await })
+        }));
+        h.router.sidekick("t1", writes_done("ready"));
+        let step = h.add_step("write a file").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        h.until_state_within(1, S::Review, 60).await;
+        assert_eq!(elapsed(&h).await, 31);
+        let h = reopen(h).await;
+        assert_eq!(elapsed(&h).await, 31);
+    }
+
+    #[tokio::test]
+    async fn quitting_preserves_measured_takeover_time() {
+        let h = H::new(Opts::default()).await;
+        claim(&h, 1);
+        moved(&h, 1, S::LeadDecision, S::Takeover, "TakeOver");
+        let h = reopen(h).await;
+        h.clock.sleep(Duration::from_secs(40)).await;
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+        let h = reopen(h).await;
+        h.clock.sleep(Duration::from_secs(560)).await;
+        h.inbox.at_safe_point().await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Abandoned));
+    }
+
     #[tokio::test]
     async fn step_and_takeover_clocks_continue_after_resume() {
         let h = H::new(Opts {
@@ -537,11 +649,18 @@ mod resume {
         assert!(paid > Decimal::ZERO);
         moved(&h, 1, S::Takeover, S::TakeoverGates, "TakeoverDone");
         moved(&h, 1, S::TakeoverGates, S::Takeover, "TakeoverGatesFail");
+        // The last five seconds of work need evidence from the old run.
+        let last = h.journal().len();
+        h.sup.human_message("continue").unwrap();
         let h = resume_with(h, true, |journal| {
-            // The lead's logged turn falls inside the takeover. The
+            // Legacy journal. The lead's logged turn falls inside the takeover. The
             // step ran for 90 s, then waited 20 s. Takeover used 590 of 600 s.
-            let end = journal.last().unwrap().ts;
-            for r in journal {
+            journal.retain(|r| !matches!(r.entry, J::ReconcileStarted));
+            let end = journal[last].ts;
+            for r in &mut journal[last + 1..] {
+                r.ts += chrono::Duration::hours(12);
+            }
+            for r in &mut journal[..last] {
                 if let J::TaskMoved { to, event, .. } = &r.entry {
                     let ago = match to {
                         S::Running => 700,
@@ -550,7 +669,6 @@ mod resume {
                         S::Takeover if event == "TakeOver" => 590,
                         S::TakeoverGates => 15,
                         S::Takeover => 5,
-                        S::Parked => 0,
                         _ => unreachable!(),
                     };
                     r.ts = end - chrono::Duration::seconds(ago);
@@ -558,11 +676,7 @@ mod resume {
             }
         })
         .await;
-        let status = h
-            .tool("Delegate", json!({"action": "status", "task": "t1"}))
-            .await;
-        let rows: serde_json::Value = serde_json::from_str(&status.content).unwrap();
-        assert_eq!(rows[0]["elapsed_s"], 90);
+        assert_eq!(elapsed(&h).await, 90);
         assert_eq!(h.sup.takeover_spent(TaskId(1)), Some(paid));
         h.clock.sleep(Duration::from_secs(9)).await;
         h.inbox.at_safe_point().await;

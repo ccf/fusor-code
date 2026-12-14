@@ -1089,9 +1089,9 @@ impl Supervisor {
             let t = st.tasks.get(&task).ok_or(MoveError::NoTask)?;
             (t.state, t.step, t.cx, t.counters)
         };
-        let step_counters = st.steps.get(&step_id).ok_or(MoveError::NoTask)?.counters;
+        let step = st.steps.get(&step_id).ok_or(MoveError::NoTask)?;
         let mut c = Counters {
-            step: step_counters,
+            step: step.counters,
             task: task_counters,
         };
         let s = machine::next(from, &ev, &mut c, &cx, &self.limits).map_err(MoveError::Invalid)?;
@@ -1101,6 +1101,13 @@ impl Supervisor {
             to: s.to,
             event: format!("{ev:?}"),
             attempt: c.task.attempt,
+            elapsed: match from {
+                TaskState::Running | TaskState::Gates => Some(step.clock.elapsed()),
+                TaskState::Takeover | TaskState::TakeoverGates => {
+                    step.takeover.as_ref().map(|m| m.clock.elapsed())
+                }
+                _ => None,
+            },
         };
         self.append(st, &e).map_err(MoveError::Stopped)?;
         st.parked_reasons.remove(&task);

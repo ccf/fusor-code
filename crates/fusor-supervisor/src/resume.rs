@@ -26,16 +26,27 @@ use crate::machine::{self, Event};
 #[derive(Default)]
 struct Intervals {
     active: usize,
+    elapsed: Duration,
+    since: Option<SystemTime>,
+    // Lead billing still needs the original wall-time spans, including
+    // attempts logged after the last supervisor journal entry.
     spans: Vec<(SystemTime, Option<SystemTime>)>,
 }
 
 impl Intervals {
-    fn moved(&mut self, was: bool, now: bool, at: SystemTime) {
+    fn moved(&mut self, was: bool, now: bool, at: SystemTime, measured: Option<Duration>) {
+        // The live clock already accounts for approvals, slot waits and
+        // overlapping siblings. Estimate only the stretch after its last reading.
+        if was && let Some(elapsed) = measured {
+            self.elapsed = elapsed;
+            self.since = Some(at);
+        }
         if was == now {
             return;
         }
         if now {
             if self.active == 0 {
+                self.since = Some(at);
                 self.spans.push((at, None));
             }
             self.active += 1;
@@ -45,15 +56,15 @@ impl Intervals {
                 && let Some(last) = self.spans.last_mut()
             {
                 last.1 = Some(at);
+                self.stop(at);
             }
         }
     }
 
-    fn elapsed(&self, now: SystemTime) -> Duration {
-        self.spans
-            .iter()
-            .map(|&(start, end)| end.unwrap_or(now).duration_since(start).unwrap_or_default())
-            .sum()
+    fn stop(&mut self, at: SystemTime) {
+        if let Some(start) = self.since.take() {
+            self.elapsed += at.duration_since(start).unwrap_or_default();
+        }
     }
 
     fn contains(&self, at: SystemTime) -> bool {
@@ -232,7 +243,39 @@ impl Supervisor {
         let mut splitting = BTreeSet::new();
         let mut running = BTreeMap::<StepId, Intervals>::new();
         let mut takeovers = BTreeMap::<StepId, Intervals>::new();
-        for r in journal {
+        let mut last_live = None;
+        for (i, r) in journal.iter().enumerate() {
+            let at = r.ts.into();
+            // Older journals have no boundary. Ignore possible cleanup writes
+            // before the first synthetic move, then stop all siblings together.
+            let cutoff = match &r.entry {
+                J::ReconcileStarted => journal[..i].last().map(|r| r.ts.into()),
+                J::TaskMoved { event, .. }
+                    if event == "Orphaned" || event.starts_with("Reconcile(") =>
+                {
+                    last_live
+                }
+                J::Reconciled { report } if report.starts_with(crate::reconcile::RECONCILE) => {
+                    last_live
+                }
+                J::ProcessLeftover { .. }
+                | J::LandingIntent { .. }
+                | J::Landed { .. }
+                | J::LandingHeld { .. }
+                | J::LandingReverted { .. }
+                | J::RevertAbandoned { .. } => None,
+                J::Parked { reason, .. } if reason == "orphaned" => None,
+                _ => {
+                    last_live = Some(at);
+                    None
+                }
+            };
+            if let Some(end) = cutoff {
+                for clock in running.values_mut().chain(takeovers.values_mut()) {
+                    clock.stop(end);
+                }
+                last_live = None;
+            }
             match &r.entry {
                 J::Plan { entry } => {
                     if let PlanEntry::Add { step, .. } = entry {
@@ -278,22 +321,23 @@ impl Supervisor {
                     to,
                     event,
                     attempt,
+                    elapsed,
                 } => {
                     if let Some(t) = st.tasks.get(task) {
-                        // Slot and approval waits have no moves, so count all
-                        // of Running to err on the high side.
                         let work = |s| matches!(s, S::Running | S::Gates);
                         let takeover = |s| matches!(s, S::Takeover | S::TakeoverGates);
                         running.entry(t.step).or_default().moved(
                             work(t.state),
                             work(*to),
-                            r.ts.into(),
+                            at,
+                            *elapsed,
                         );
                         if takeover(t.state) || takeover(*to) {
                             takeovers.entry(t.step).or_default().moved(
                                 takeover(t.state),
                                 takeover(*to),
-                                r.ts.into(),
+                                at,
+                                *elapsed,
                             );
                         }
                         if event == "Split" {
@@ -400,9 +444,14 @@ impl Supervisor {
             // Launch already counted the children against the session ceiling.
             self.session_meter.charge(-s.meter.spent());
         }
-        let now = self.clock.utc_now().into();
+        // If recovery never wrote a move, the journal itself bounds open clocks.
+        if let Some(last) = journal.last() {
+            for clock in running.values_mut().chain(takeovers.values_mut()) {
+                clock.stop(last.ts.into());
+            }
+        }
         for (step, work) in running {
-            st.steps[&step].clock.add_elapsed(work.elapsed(now));
+            st.steps[&step].clock.add_elapsed(work.elapsed);
         }
         if !takeovers.is_empty() {
             let log = self
@@ -412,7 +461,7 @@ impl Supervisor {
             let seen = self.lead_spent(st);
             for (step, periods) in takeovers {
                 let mut meter = self.takeover_meter(st.steps[&step].budget, seen);
-                meter.clock.add_elapsed(periods.elapsed(now));
+                meter.clock.add_elapsed(periods.elapsed);
                 // Each concurrent takeover pays the lead's usage in full.
                 // An unpriced billed attempt cannot safely leave budget free.
                 meter.spent = fusor_agent::billed_attempts(&log, &self.prices)
