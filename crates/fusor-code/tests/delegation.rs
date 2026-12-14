@@ -1301,6 +1301,10 @@ fn the_recorded_cache_tier_matches_the_requests_after_a_delegation_fallback() {
         .unwrap();
     let err = stderr(&check_lead_tier(&env, &[], "5m"));
     assert!(err.contains("the first snapshot failed"), "{err}");
+    assert_eq!(
+        line_starting(&err, "fusor: the sidekick is "),
+        "fusor: the sidekick is claude-haiku-5-5, the same-vendor fallback"
+    );
 }
 
 #[test]
@@ -1423,6 +1427,41 @@ fn p_openai_sidekick_without_key_exits_2_naming_it() {
     assert!(env.requests().is_empty());
     assert!(env.openai_requests().is_empty());
     assert!(env.sessions().is_empty(), "no session before the key check");
+}
+
+#[test]
+fn a_delegating_print_run_keeps_its_stderr_line_order() {
+    let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("done")])]);
+    let out = run(&env, "in-place", &[]);
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    let destination = err.find("fusor: sending code to ").unwrap();
+    let sidekick = err.find("fusor: the sidekick is ").unwrap();
+    let preparing = err.find("fusor: preparing a private copy").unwrap();
+    assert!(destination < sidekick && sidekick < preparing, "{err}");
+}
+
+#[test]
+fn a_failed_delegation_start_still_says_where_code_goes() {
+    let env = fix_repo();
+    let out = env
+        .fusor()
+        .env("FUSOR_TASKS_DIR", env.repo_path().join("tasks"))
+        .args(["-p", PROMPT, "--land", "in-place", "--trust"])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("FUSOR_TASKS_DIR"), "{err}");
+    assert_eq!(
+        line_starting(&err, "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"
+    );
+    assert_eq!(
+        line_starting(&err, "fusor: the sidekick is "),
+        "fusor: the sidekick is claude-haiku-5-5, the same-vendor fallback"
+    );
 }
 
 #[test]

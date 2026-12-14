@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use fusor_protocol::{CacheIntent, ContentBlock, Effort, Message, ModelRef, ProviderId, Role};
+use fusor_protocol::{
+    CacheIntent, ContentBlock, Effort, Message, ModelRef, ProviderId, Role, ToolSpec,
+};
 use fusor_provider::cache::{default_intent, ttl_duration};
 use fusor_provider::{ModelRequest, SystemBlock, openai, openrouter};
 use serde_json::{Map, json};
@@ -23,25 +25,61 @@ fn model(provider: ProviderId, model: &str) -> ModelRef {
     }
 }
 
+fn tool(name: &str) -> ToolSpec {
+    ToolSpec {
+        name: name.to_owned(),
+        description: format!("The {name} tool."),
+        input_schema: json!({
+            "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]
+        }),
+    }
+}
+
 fn req(model: &str, intent: CacheIntent) -> ModelRequest {
     ModelRequest {
         model: model.to_owned(),
-        system: vec![SystemBlock {
-            text: "You are Fusor.".to_owned(),
-            cache: true,
-        }],
-        messages: vec![Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text {
-                text: "hi".to_owned(),
-                extra: Map::new(),
-            }],
-        }],
-        tools: vec![],
+        system: vec![
+            SystemBlock {
+                text: "You are Fusor.".to_owned(),
+                cache: true,
+            },
+            SystemBlock {
+                text: "Working directory: src".to_owned(),
+                cache: false,
+            },
+        ],
+        messages: vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "Read main.rs".to_owned(),
+                    extra: Map::new(),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "call_1".to_owned(),
+                    name: "read".to_owned(),
+                    input: json!({"path": "main.rs"}),
+                    extra: Map::new(),
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "call_1".to_owned(),
+                    content: "fn main() {}".to_owned(),
+                    is_error: false,
+                    extra: Map::new(),
+                }],
+            },
+        ],
+        tools: vec![tool("read"), tool("list")],
         max_tokens: 1000,
         effort: Effort::Medium,
         cache_intent: intent,
-        session_key: None,
+        session_key: Some("sess-1".to_owned()),
     }
 }
 
@@ -161,7 +199,10 @@ fn golden_requests() -> impl Iterator<Item = (ProviderId, ModelRequest)> {
         (OpenAi, "gpt-6-luna"),
         (OpenAi, "gpt-5.5"),
         (OpenRouter, "anthropic/claude-opus-5.5"),
+        (OpenRouter, "~anthropic/claude-opus-5.5"),
+        (OpenRouter, "openai/gpt-6-luna"),
         (OpenRouter, "~openai/gpt-6-luna"),
+        (OpenRouter, "openai/gpt-5.5"),
         (OpenRouter, "google/gemini-3-pro"),
     ]
     .into_iter()

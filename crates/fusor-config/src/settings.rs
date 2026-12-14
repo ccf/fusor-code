@@ -528,7 +528,7 @@ pub struct MergedSettings {
     /// The string `env` entries of the user-level files, `~/.fusor` over `~/.claude`.
     /// A repo entry of the same name shadows these in `value` but not here.
     user_env: BTreeMap<String, String>,
-    cache_pins: BTreeMap<&'static str, CachePin>,
+    cache_pins: BTreeMap<String, CachePin>,
 }
 
 impl MergedSettings {
@@ -1212,28 +1212,30 @@ fn check_keys(
     }
 }
 
-/// Accept the tiers a provider can select across all its models. The provider
-/// chooses the actual tier for the active model later, including on a switch.
+/// All providers accept short and long. Known providers also accept the tiers
+/// they can select across their models, resolved for the active model later.
 fn read_cache_pins(
     value: &mut Map<String, Value>,
     file: &Path,
     report: &mut ParseReport,
-) -> BTreeMap<&'static str, CachePin> {
+) -> BTreeMap<String, CachePin> {
     use TierFamily::{Anthropic, OpenAiTimed};
     let mut pins = BTreeMap::new();
-    let Some(providers) = value.get_mut("providers") else {
+    let Some(Value::Object(providers)) = value.get_mut("providers") else {
         return pins;
     };
-    for (provider, families) in [
-        ("anthropic", &[Anthropic][..]),
-        ("openai", &[OpenAiTimed][..]),
-        ("openrouter", &[Anthropic, OpenAiTimed][..]),
-    ] {
-        let Some(settings) = providers.get_mut(provider).and_then(Value::as_object_mut) else {
+    for (provider, settings) in providers {
+        let Value::Object(settings) = settings else {
             continue;
         };
         let Some(value) = settings.get("cacheTtl") else {
             continue;
+        };
+        let families: &[TierFamily] = match provider.as_str() {
+            "anthropic" => &[Anthropic],
+            "openai" => &[OpenAiTimed],
+            "openrouter" => &[Anthropic, OpenAiTimed],
+            _ => &[],
         };
         let tiers = || families.iter().flat_map(|f| f.tiers()).copied();
         let (intent, named) = match value.as_str() {
@@ -1249,7 +1251,8 @@ fn read_cache_pins(
                     report.file_errors.push((
                         file.to_path_buf(),
                         format!(
-                            "/providers/{provider}/cacheTtl: expected one of {valid}; entry skipped"
+                            "/providers/{}/cacheTtl: expected one of {valid}; entry skipped",
+                            escape(provider)
                         ),
                     ));
                     settings.remove("cacheTtl");
@@ -1258,7 +1261,7 @@ fn read_cache_pins(
                 (tier.intent(), Some(tier))
             }
         };
-        pins.insert(provider, CachePin { intent, named });
+        pins.insert(provider.clone(), CachePin { intent, named });
     }
     pins
 }
@@ -1377,7 +1380,7 @@ fn escape(segment: &str) -> String {
     segment.replace('~', "~0").replace('/', "~1")
 }
 
-fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<&'static str, CachePin>) -> MergedSettings {
+fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSettings {
     let mut value = Map::new();
     let mut sources = BTreeMap::new();
     let mut permissions = PermissionSettings::default();

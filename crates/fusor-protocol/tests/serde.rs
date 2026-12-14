@@ -163,6 +163,25 @@ fn a_record_with_cache_ttl_and_a_new_field_is_refused() {
 }
 
 #[test]
+fn a_record_whose_intent_and_tier_disagree_is_refused() {
+    for (mut event, field) in old_cache_records() {
+        event[field].as_object_mut().unwrap().remove("cache_ttl");
+        for (intent, wrong_tiers) in [("short", ["1h", "12h"]), ("long", ["5m", "30m"])] {
+            event[field]["cache_intent"] = json!(intent);
+            for tier in wrong_tiers {
+                event[field]["cache_tier"] = json!(tier);
+                assert!(
+                    serde_json::from_value::<LogEvent>(event.clone()).is_err(),
+                    "{field}: {intent} with {tier}"
+                );
+            }
+            event[field]["cache_tier"] = json!("auto");
+            serde_json::from_value::<LogEvent>(event.clone()).unwrap();
+        }
+    }
+}
+
+#[test]
 fn assistant_turn_round_trips_byte_equal() {
     // Fixture: an Opus 5.5 assistant message with an empty-text thinking block and signature,
     // a text block, a tool_use block and an unknown block type {"type":"future_block","z":1,"a":2}.

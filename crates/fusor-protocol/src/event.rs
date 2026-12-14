@@ -86,6 +86,11 @@ impl LoggedCache {
         match (self.cache_ttl, self.cache_intent, self.cache_tier) {
             // Keep the old name. Only the reader knows the model's family.
             (Some(tier @ (CacheTier::M5 | CacheTier::H1)), None, None) => Ok((tier.intent(), tier)),
+            (None, Some(intent), Some(tier))
+                if tier != CacheTier::Auto && tier.intent() != intent =>
+            {
+                Err(E::custom("cache_intent and cache_tier disagree"))
+            }
             (None, Some(intent), Some(tier)) => Ok((intent, tier)),
             _ => Err(E::custom(
                 "expected cache_ttl (5m or 1h) or both cache_intent and cache_tier",

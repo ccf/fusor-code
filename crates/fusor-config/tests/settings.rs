@@ -764,6 +764,26 @@ fn the_setting_accepts_a_provider_tier_name() {
 }
 
 #[test]
+fn an_unknown_provider_id_still_accepts_short_and_long() {
+    use fusor_protocol::CacheIntent::{Long, Short};
+
+    let t = Tree::new();
+    write(
+        &t.fusor_user(),
+        json!({"providers": {
+            "custom": {"cacheTtl": "short"},
+            "custom/other": {"cacheTtl": "long"},
+        }}),
+    );
+    let (merged, report) = load(&t, None);
+    assert!(report.file_errors.is_empty(), "{report:?}");
+    for (provider, intent) in [("custom", Short), ("custom/other", Long)] {
+        assert_eq!(merged.cache_intent(provider), Some(intent));
+        assert_eq!(merged.pinned_cache_tier(provider), None);
+    }
+}
+
+#[test]
 fn the_setting_refuses_another_providers_tier_name() {
     let t = Tree::new();
     for (provider, invalid, valid) in [
@@ -773,6 +793,7 @@ fn the_setting_refuses_another_providers_tier_name() {
         ("openai", json!("1h"), "short, long, 30m, 12h"),
         ("openrouter", json!("auto"), "short, long, 5m, 1h, 30m, 12h"),
         ("openrouter", json!(30), "short, long, 5m, 1h, 30m, 12h"),
+        ("custom", json!("1h"), "short, long"),
     ] {
         write(
             &t.fusor_user(),
@@ -785,7 +806,7 @@ fn the_setting_refuses_another_providers_tier_name() {
             report
                 .file_errors
                 .iter()
-                .any(|(_, e)| e.contains(&pointer) && e.contains(valid)),
+                .any(|(_, e)| e.contains(&pointer) && e.contains(&format!("{valid};"))),
             "{report:?}"
         );
     }

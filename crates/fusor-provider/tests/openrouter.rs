@@ -9,9 +9,11 @@ use fusor_protocol::{
 };
 use fusor_provider::errors::classify_openrouter;
 use fusor_provider::openrouter::{OpenRouterProvider, build_body};
+use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderValue};
+use rust_decimal::Decimal;
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
 use url::Url;
@@ -219,6 +221,32 @@ async fn an_unsplit_openrouter_write_goes_to_the_resolved_tier() {
         assert_eq!(
             serde_json::to_value(usage).unwrap()["cache_writes"],
             json!({(tier): 3000}),
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_openrouter_upstream_switch_files_and_prices_the_new_tier() {
+    let server = server_with(&fixture("tool_turn.sse")).await;
+    let p = provider(&server, false);
+    let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    // Each turn has 1000 input, 8000 reads, 3000 unsplit writes and 300 output.
+    for (model, tier, micro_usd) in [
+        (OPUS, CacheTier::H1, 35_600), // 4000 + 1600 + 3000 × 8 + 6000
+        (LUNA, CacheTier::H12, 1_080), // 100 + 80 + 3000 × 0.25 + 150
+    ] {
+        let events = run(&p, &req(model, CacheIntent::Long, vec![first_user()])).await;
+        let (_, usage, _) = done(&events);
+        assert_eq!(
+            usage.cache_writes,
+            Usage::with_write(tier, 3000).cache_writes,
+            "{model}"
+        );
+        let price = prices.require(&format!("openrouter:{model}")).unwrap();
+        assert_eq!(
+            turn_cost(price, &usage),
+            Decimal::new(micro_usd, 6),
             "{model}"
         );
     }

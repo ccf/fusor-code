@@ -196,26 +196,15 @@ pub(crate) fn keys_and_scanner(launch: &Process) -> (ProviderKeys, Arc<Scanner>)
 }
 
 /// A named tier can be valid for the provider but unavailable on this model.
-/// Explain each affected model once, even if it serves both roles.
-fn cache_note(
-    settings: &MergedSettings,
-    lead: &ModelRef,
-    sidekick: Option<&ModelRef>,
-) -> Option<String> {
-    let notes: Vec<_> = std::iter::once(lead)
-        .chain(sidekick.filter(|m| *m != lead))
-        .filter_map(|m| {
-            let provider = m.provider.as_str();
-            let pin = settings.pinned_cache_tier(provider)?;
-            let tier = fusor_provider::cache::family(m.provider, &m.model)
-                .resolve(settings.cache_intent(provider)?);
-            (tier != pin).then(|| format!(
-                "{m} uses the {} cache tier because it does not offer the {} tier set by providers.{provider}.cacheTtl.",
-                tier.as_str(), pin.as_str()
-            ))
-        })
-        .collect();
-    (!notes.is_empty()).then(|| notes.join(" "))
+fn cache_note(settings: &MergedSettings, m: &ModelRef) -> Option<String> {
+    let provider = m.provider.as_str();
+    let pin = settings.pinned_cache_tier(provider)?;
+    let tier = fusor_provider::cache::family(m.provider, &m.model)
+        .resolve(settings.cache_intent(provider)?);
+    (tier != pin).then(|| format!(
+        "{m} uses the {} cache tier because it does not offer the {} tier set by providers.{provider}.cacheTtl.",
+        tier.as_str(), pin.as_str()
+    ))
 }
 
 /// [`prepare_in`], continuing the session `resume` when it is given.
@@ -536,6 +525,19 @@ async fn prepare_resuming(
             scanner: scanner.clone(),
         }));
     }
+    let lead_note = cache_note(&settings, &model);
+    if print {
+        if let Some(note) = &lead_note {
+            eprintln!("fusor: {note}");
+        }
+        eprintln!(
+            "fusor: sending code to {}",
+            destinations(&model, sidekick.as_ref())
+        );
+        if let (Some(label), Some(m)) = (models.label, &sidekick) {
+            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
+        }
+    }
     let provider = providers.get(model.provider).map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
@@ -640,21 +642,19 @@ async fn prepare_resuming(
         meta.cache_intent = cfg.cache_intent;
         meta.cache_tier = cfg.cache_tier();
     }
-    // Only announce a sidekick and its cache fallback if delegation actually started.
+    // Explain each model's cache fallback once, and only for an active sidekick.
     let sidekick_model = sidekick_model.filter(|_| delegation.on.is_some());
-    let cache_note = cache_note(&settings, &cfg.model, sidekick_model.as_ref());
-    if print {
-        if let Some(note) = &cache_note {
-            eprintln!("fusor: {note}");
-        }
-        eprintln!(
-            "fusor: sending code to {}",
-            destinations(&cfg.model, sidekick_model.as_ref())
-        );
-        if let (Some(label), Some(m)) = (models.label, &sidekick_model) {
-            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
-        }
+    let sidekick_note = sidekick_model
+        .as_ref()
+        .filter(|m| *m != &cfg.model)
+        .and_then(|m| cache_note(&settings, m));
+    if print && let Some(note) = &sidekick_note {
+        eprintln!("fusor: {note}");
     }
+    let cache_note = match (lead_note, sidekick_note) {
+        (Some(lead), Some(sidekick)) => Some(format!("{lead} {sidekick}")),
+        (lead, sidekick) => lead.or(sidekick),
+    };
     if window.is_none() && settings.auto_compact_enabled() {
         eprintln!(
             "fusor: compaction is off: the context window of {} is unknown; add \
