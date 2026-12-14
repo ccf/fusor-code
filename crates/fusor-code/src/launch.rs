@@ -440,12 +440,8 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
                 scanner: scanner.clone(),
                 fusorignore,
             };
-            let d = start_delegation(
-                &input,
-                Ok(user),
-                level.limits.apply(run_limits(&launch.env)),
-            )
-            .await?;
+            let d =
+                start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?;
             if d.on.is_none() {
                 eprintln!("fusor: delegation {}", d.status);
             }
@@ -778,13 +774,13 @@ mod tests {
             let Ok(launch) = prepare_in(f.process(), &args(&argv), kind).await else {
                 panic!("the {kind:?} launch failed");
             };
-            assert_eq!(launch.profile, "opus-haiku@1/standard");
+            assert_eq!(launch.profile, "opus-haiku@2/standard");
             assert_eq!(launch.cfg.effort, Effort::Medium);
             let argv = ["-p", "hi", "--land", "hold", "--trust", "--level", "max"];
             let Ok(launch) = prepare_in(f.process(), &args(&argv), kind).await else {
                 panic!("the {kind:?} launch at max failed");
             };
-            assert_eq!(launch.profile, "opus-haiku@1/max");
+            assert_eq!(launch.profile, "opus-haiku@2/max");
             assert_eq!(launch.cfg.effort, Effort::High, "{kind:?}");
         }
     }

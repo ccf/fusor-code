@@ -502,9 +502,10 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::MarkCreated { .. } => "mark_created",
             JournalEntry::GateCleanupFailed { .. } => "gate_cleanup_failed",
             JournalEntry::FinalRefused { .. } => "final_refused",
+            JournalEntry::RouterOverride { .. } => "router_override",
         }
     }
-    const ALL: [&str; 33] = [
+    const ALL: [&str; 34] = [
         "session_init",
         "human_message",
         "plan",
@@ -538,6 +539,7 @@ fn journal_fixture_round_trips_every_variant() {
         "mark_created",
         "gate_cleanup_failed",
         "final_refused",
+        "router_override",
     ];
     let mut seen = std::collections::BTreeSet::new();
     for line in include_str!("fixtures/journal.jsonl").lines() {

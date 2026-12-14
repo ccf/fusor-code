@@ -3,7 +3,7 @@
 //! binary like `prices.json`; there are no user profile files yet.
 //!
 //! A level sets the lead's and the sidekick's per-request effort, a few delegation limits
-//! over [`Limits`], and routing rules (plan 3, Task 11). Standard delegates freely with
+//! over [`Limits`], and the routing rules the router advises from ([`crate::router`]). Standard delegates freely with
 //! medium sidekick effort on the default limits; Max raises both efforts and the attempt and
 //! decision limits. The efforts are the levels the profile asks for: each provider clamps
 //! them to what its model accepts, as it clamps any effort.
@@ -16,6 +16,7 @@ use fusor_protocol::{Effort, ModelRef, ProviderId};
 use serde::{Deserialize, Deserializer};
 
 use crate::Limits;
+pub use crate::router::RoutingRules;
 
 /// The built-in profiles, in the order [`for_pairing`] tries them; `generic` is last.
 const BUILTIN: [&str; 4] = [
@@ -58,6 +59,7 @@ pub struct Level {
     /// Each sidekick's per-request effort.
     pub sidekick_effort: Effort,
     pub limits: LimitOverrides,
+    /// Which briefs the router advises keeping on the lead.
     pub routing: RoutingRules,
 }
 
@@ -85,11 +87,6 @@ impl LimitOverrides {
         }
     }
 }
-
-/// Which work a level keeps on the lead. Empty until the router reads it (plan 3, Task 11).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RoutingRules {}
 
 /// A level's name: `--level` and the Fusor setting `profile.level` take it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -134,6 +131,16 @@ impl FromStr for LevelName {
             "standard" => Ok(Self::Standard),
             "max" => Ok(Self::Max),
             other => Err(UnknownLevel(other.to_owned())),
+        }
+    }
+}
+
+impl Level {
+    /// `base` with this level's limit overrides and its routing rules.
+    pub fn apply(&self, base: Limits) -> Limits {
+        Limits {
+            routing: self.routing.clone(),
+            ..self.limits.apply(base)
         }
     }
 }

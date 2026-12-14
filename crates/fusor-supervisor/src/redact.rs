@@ -37,7 +37,8 @@ pub(crate) fn journal_entry(scanner: &Scanner, e: &JournalEntry) -> JournalEntry
         | JournalEntry::Parked { reason, .. }
         | JournalEntry::SupervisorStopped { reason }
         | JournalEntry::Cancelled { reason, .. }
-        | JournalEntry::FinalRefused { reason, .. } => r(reason),
+        | JournalEntry::FinalRefused { reason, .. }
+        | JournalEntry::RouterOverride { reason, .. } => r(reason),
         JournalEntry::Reconciled { report } => r(report),
         JournalEntry::GateCleanupFailed { error, .. } => r(error),
         JournalEntry::Landed { stage_kept, .. } => opt(stage_kept),
@@ -191,6 +192,11 @@ mod tests {
             JournalEntry::FinalRefused {
                 tip: sha.clone(),
                 tasks: vec![],
+                reason: with(),
+            },
+            JournalEntry::RouterOverride {
+                step: StepId(1),
+                advice: "the brief names src/auth/a.rs".into(),
                 reason: with(),
             },
             JournalEntry::Landed {

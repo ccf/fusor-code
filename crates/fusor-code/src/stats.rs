@@ -1,6 +1,7 @@
 //! `fusor stats`: a session's usage and cost per model, cold resumes and unexpected cache
 //! misses, all read from its log, with its sidekick sessions' spend summed in (Ruling 35),
-//! and, for a session that delegated, wasted spend and the delegation share from its journal.
+//! and, for a session that delegated, wasted spend, the delegation share and the routing
+//! overrides from its journal.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -116,6 +117,9 @@ pub struct Summary {
     pub wasted_usd: Option<Decimal>,
     /// Delegated plan steps over plan steps; `None` without a plan.
     pub delegation_share: Option<f64>,
+    /// Tasks the lead started against the router's advice (`RouterOverride`); `None` for a
+    /// session that never delegated.
+    pub router_overrides: Option<u32>,
     /// The lead's compactions whose summary replaced its history.
     pub compactions: u32,
     /// Compactions started whose summary was rejected or failed.
@@ -307,6 +311,7 @@ impl Summary {
         }
         if let Ok(journal) = store.read_journal(id) {
             s.delegation_share = delegation_share(&journal);
+            s.router_overrides = router_overrides(&journal);
             s.wasted_usd = wasted(&journal, &lead_log, &spend, prices);
         }
         // Sessions that could not be listed, or that may be unread children, may hold wasted
@@ -436,6 +441,16 @@ fn delegation_share(journal: &[JournalRecord]) -> Option<f64> {
         }
     }
     (steps > 0).then(|| claimed.len() as f64 / steps as f64)
+}
+
+/// Tasks started against the router's advice; `None` for a session that never delegated.
+fn router_overrides(journal: &[JournalRecord]) -> Option<u32> {
+    delegated(journal).then(|| {
+        journal
+            .iter()
+            .filter(|r| matches!(r.entry, JournalEntry::RouterOverride { .. }))
+            .count() as u32
+    })
 }
 
 /// Spend that bought nothing kept:
@@ -680,6 +695,7 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         "sidekick_usd": decimal_json(s.sidekick_usd),
         "wasted_spend_usd": decimal_json(s.wasted_usd),
         "delegation_share": s.delegation_share,
+        "router_overrides": s.router_overrides,
         "compactions": s.compactions,
         "compactions_failed": s.compactions_failed,
         "compaction_usd": decimal_json(s.compaction_usd),
@@ -787,6 +803,9 @@ fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> String {
             let _ = writeln!(out, "Wasted spend: {}", usd(w));
             if let Some(share) = share {
                 let _ = writeln!(out, "Delegation share: {:.0}%", share * 100.0);
+            }
+            if let Some(n) = s.router_overrides {
+                let _ = writeln!(out, "Routing overrides: {n}");
             }
         }
     }

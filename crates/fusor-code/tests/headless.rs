@@ -1545,20 +1545,20 @@ fn effort_flag_still_overrides_lead_effort() {
 fn p_reports_profile_and_level() {
     // An Anthropic key alone pairs Opus with Haiku.
     let (_, v) = lead_effort_with(&Env::new(), &[]);
-    assert_eq!(v["fusor"]["profile"], "opus-haiku@1/standard", "{v:#}");
+    assert_eq!(v["fusor"]["profile"], "opus-haiku@2/standard", "{v:#}");
     let (_, v) = lead_effort_with(&Env::new(), &["--level", "max"]);
-    assert_eq!(v["fusor"]["profile"], "opus-haiku@1/max", "{v:#}");
+    assert_eq!(v["fusor"]["profile"], "opus-haiku@2/max", "{v:#}");
     // The Fusor setting `profile.level` picks the level, and the flag wins over it.
     let env = Env::new();
     env.write_fusor_settings(json!({"profile": {"level": "max"}}));
     let (effort, v) = lead_effort_with(&env, &[]);
-    assert_eq!(v["fusor"]["profile"], "opus-haiku@1/max", "{v:#}");
+    assert_eq!(v["fusor"]["profile"], "opus-haiku@2/max", "{v:#}");
     assert_eq!(effort, "high");
     let (_, v) = lead_effort_with(&env, &["--level", "standard"]);
-    assert_eq!(v["fusor"]["profile"], "opus-haiku@1/standard", "{v:#}");
+    assert_eq!(v["fusor"]["profile"], "opus-haiku@2/standard", "{v:#}");
     // A named pairing that ships no profile runs the generic one.
     let (_, v) = lead_effort_with(&Env::new(), &["--model", "claude-sonnet-5-5"]);
-    assert_eq!(v["fusor"]["profile"], "generic@1/standard", "{v:#}");
+    assert_eq!(v["fusor"]["profile"], "generic@2/standard", "{v:#}");
     // An unknown level is a usage error before any request.
     let env = Env::new();
     let out = env

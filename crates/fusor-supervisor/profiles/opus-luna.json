@@ -1,6 +1,6 @@
 {
   "name": "opus-luna",
-  "version": 1,
+  "version": 2,
   "lead": "anthropic:claude-opus-5-5",
   "sidekick": "openai:gpt-6-luna",
   "levels": {
@@ -8,7 +8,16 @@
       "lead_effort": "medium",
       "sidekick_effort": "medium",
       "limits": {},
-      "routing": {}
+      "routing": {
+        "keep_on_lead": [
+          "**/auth/**",
+          "**/security/**",
+          "**/crypto/**",
+          "**/*secret*",
+          "**/*credential*",
+          "**/.github/workflows/**"
+        ]
+      }
     },
     "max": {
       "lead_effort": "high",
@@ -19,7 +28,17 @@
         "step_budget_max_cents": 2000,
         "step_budget_max_s": 10800
       },
-      "routing": {}
+      "routing": {
+        "keep_on_lead": [
+          "**/auth/**",
+          "**/security/**",
+          "**/crypto/**",
+          "**/*secret*",
+          "**/*credential*",
+          "**/.github/workflows/**"
+        ],
+        "max_files": 8
+      }
     }
   }
 }

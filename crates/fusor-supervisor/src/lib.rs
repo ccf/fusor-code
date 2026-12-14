@@ -10,7 +10,7 @@
 //! [`queue`] merges accepted results into the integration branch one at a time, and
 //! [`landing`] lands merged work in the user's tree. [`end_run`] ends a run, and [`reconcile`]
 //! recovers the sessions a crash left. [`profile`] holds the built-in pairing profiles and
-//! their Standard and Max levels.
+//! their Standard and Max levels, and [`router`] advises from a level's routing rules.
 
 pub mod admit;
 mod approvals;
@@ -33,6 +33,7 @@ pub mod queue;
 pub mod reconcile;
 mod redact;
 mod review;
+pub mod router;
 mod supervisor;
 mod takeover;
 mod task;
