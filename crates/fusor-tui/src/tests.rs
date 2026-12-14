@@ -250,6 +250,7 @@ impl Chat<TestBackend> {
                 tokio::select! {
                     ev = self.live.recv() => ev.map(Step::Live),
                     Some(r) = recv(&mut self.requests) => Some(Step::Ask(r)),
+                    _ = self.app.files.receive(&mut self.app.editor) => Some(Step::Again),
                     // A withdrawn ask is noticed on the next pass.
                     _ = tokio::time::sleep(Duration::from_millis(10)) => Some(Step::Again),
                 }
@@ -617,6 +618,237 @@ async fn rate_limit_mid_answer_drops_the_unfinished_line_and_notes_the_wait() {
     );
     assert!(first < mark && mark < wait, "{screen}");
     assert!(wait < pos("The answer is 42"), "{screen}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn at_completes_a_tracked_file() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut l = launch(&e, fake.clone(), None);
+    // Use this crate's tracked editor.rs, keeping the store and history in the fixture.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    l.deps.project_root = root.clone();
+    l.deps.policy.project_root = root.clone();
+    l.deps.cwd = root.join("src");
+    let mut c = chat(l);
+    c.type_str("check @sedtr");
+    c.pump_until(|c| c.live_region().contains("src/editor.rs"))
+        .await;
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "check @src/editor.rs");
+    assert!(!c.app.busy);
+    c.on_event(key(KeyCode::Enter));
+    c.idle().await;
+    assert_eq!(
+        last_texts(&fake.requests(), 0).last().unwrap(),
+        "check @src/editor.rs"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn ignored_files_are_not_offered() {
+    let e = env();
+    fs::write(e.root.join(".gitignore"), "item-a.rs\n").unwrap();
+    fs::write(e.root.join(".fusorignore"), "item-b.rs\n").unwrap();
+    for file in ["item-a.rs", "item-b.rs", "item-c.rs"] {
+        fs::write(e.root.join(file), "").unwrap();
+    }
+    let l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    let ignore =
+        fusor_git::fusorignore::SessionIgnore::load(&e.root, &e.base.join("fusor"), None, None)
+            .unwrap();
+    l.deps
+        .overlay
+        .set_ignored(Some(Arc::new(fusor_tools::IgnoreMatcher::new(Arc::new(
+            ignore,
+        )))));
+    let mut c = chat(l);
+    c.type_str("@item");
+    c.pump_until(|c| c.live_region().contains("item-c.rs"))
+        .await;
+    let list = c.live_region();
+    assert!(
+        !list.contains("item-a.rs") && !list.contains("item-b.rs"),
+        "{list}"
+    );
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(c.app.editor.text(), "@item-c.rs");
+    assert!(!c.app.busy);
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn file_selection_replaces_only_the_query_at_the_cursor() {
+    let e = env();
+    fs::create_dir(e.root.join("src")).unwrap();
+    for file in ["src/@one.rs", "src/@two.rs"] {
+        fs::write(e.root.join(file), "").unwrap();
+    }
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    c.type_str("résumé !");
+    c.on_event(key(KeyCode::Left));
+    c.type_str("@SR@");
+    c.pump_until(|c| c.live_region().contains("src/@two.rs"))
+        .await;
+    c.on_event(key(KeyCode::Down));
+    c.on_event(key(KeyCode::Enter));
+    c.type_str(" please");
+    assert_eq!(c.app.editor.text(), "résumé @src/@two.rs please!");
+    c.on_event(key(KeyCode::End));
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn file_completion_keeps_text_typed_after_a_quick_tab() {
+    let e = env();
+    fs::write(e.root.join("demo.rs"), "").unwrap();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    c.type_str("@dm");
+    // All the keys arrive before the UI processes a result from the walk.
+    c.on_event(key(KeyCode::Tab));
+    c.type_str(" too");
+    c.pump_until(|c| !c.app.files.waiting()).await;
+    c.type_str("!");
+    assert_eq!(c.app.editor.text(), "@demo.rs too!");
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn no_file_matches_leaves_enter_to_the_editor() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut c = chat(launch(&e, fake.clone(), None));
+    c.type_str("ask @someone");
+    c.pump_until(|c| !c.app.files.waiting()).await;
+    c.on_event(key(KeyCode::Enter));
+    c.idle().await;
+    assert_eq!(
+        last_texts(&fake.requests(), 0).last().unwrap(),
+        "ask @someone"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn file_popup_takes_tab_after_approval_and_before_a_held_landing() {
+    use fusor_protocol::journal::{HoldReason, LandingId, LandingKind};
+    use fusor_protocol::task::{GitSha, TaskId};
+    use fusor_supervisor::landing::{LandingInfo, LandingState};
+
+    let e = env();
+    fs::write(e.root.join("demo.rs"), "").unwrap();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    c.app.on_landings(vec![LandingInfo {
+        id: LandingId(1),
+        kind: LandingKind::Merge {
+            task: TaskId(1),
+            commit: GitSha::try_from("ab".repeat(20)).unwrap(),
+        },
+        state: LandingState::Held(HoldReason::Requested),
+        flags: vec![],
+        landed: vec![],
+    }]);
+    c.type_str("@");
+    c.pump_until(|c| c.live_region().contains("demo.rs")).await;
+    let (tx, _rx) = oneshot::channel();
+    c.app.on_request(
+        ApprovalRequest {
+            tool: "Bash".into(),
+            input: json!({"command":"cargo doc"}),
+            cwd: e.root.clone(),
+            reason: "build docs".into(),
+            asker: fusor_agent::Asker::Lead,
+            class: fusor_protocol::AskClass::Person,
+        },
+        tx,
+    );
+    c.app.pause();
+    c.on_event(key(KeyCode::Tab));
+    assert!(matches!(c.app.prompt, app::PromptInput::Comment(_)));
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(c.app.editor.text(), "@");
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "@demo.rs");
+    c.on_event(key(KeyCode::Tab));
+    assert!(c.app.landings.row().unwrap().contains("[Esc]"));
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn esc_closes_file_completion_without_interrupting() {
+    let e = env();
+    fs::write(e.root.join("demo.rs"), "").unwrap();
+    let held = Arc::new(HeldProvider::new(vec![end("done")]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("first");
+    c.type_str("@dm");
+    c.pump_until(|c| c.live_region().contains("demo.rs")).await;
+    c.on_event(key(KeyCode::Esc));
+    c.draw().unwrap();
+    assert!(!c.live_region().contains("demo.rs") && !c.app.interrupting);
+    assert_eq!(c.app.editor.text(), "@dm");
+    c.on_event(ctrl('u'));
+    // Dismissing before the walk finishes must also leave the draft alone.
+    c.type_str("@dm");
+    c.on_event(key(KeyCode::Esc));
+    held.release();
+    c.idle().await;
+    assert!(!c.live_region().contains("demo.rs"));
+    assert_eq!(c.app.editor.text(), "@dm");
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn paste_with_newlines_does_not_send() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![]));
+    let mut c = chat(launch(&e, fake.clone(), None));
+    c.type_str("review !");
+    c.on_event(key(KeyCode::Left));
+    let paste = format!("{}/quit\r\n", "line\r\n".repeat(10));
+    c.on_event(Event::Paste(paste));
+    c.draw().unwrap();
+    assert!(!c.app.busy && !c.app.quitting && fake.requests().is_empty());
+    assert_eq!(
+        c.app.editor.text(),
+        format!("review {}/quit\n!", "line\n".repeat(10))
+    );
+    assert!(
+        c.live_region().contains("review [pasted 11 lines]!"),
+        "{}",
+        c.screen()
+    );
+    c.on_event(key(KeyCode::End));
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn long_paste_is_sent_in_full() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("done")]));
+    let mut c = chat(launch(&e, fake.clone(), None));
+    let paste = "    héllo\n".repeat(42);
+    c.on_event(Event::Paste(paste.clone()));
+    c.draw().unwrap();
+    let shown = c.live_region();
+    c.on_event(key(KeyCode::Enter));
+    c.idle().await;
+    assert_eq!(last_texts(&fake.requests(), 0).last().unwrap(), &paste);
+    assert!(
+        shown.contains("[pasted 42 lines]") && !shown.contains("héllo"),
+        "{shown}"
+    );
+    c.on_event(key(KeyCode::Up));
+    assert_eq!(c.app.editor.text(), paste);
+    c.on_event(ctrl('u'));
     c.quit().await;
 }
 

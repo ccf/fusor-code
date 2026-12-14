@@ -1,8 +1,10 @@
 //! The input editor: the text the person is typing, its cursor, and the messages they sent
 //! before.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
+use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +16,8 @@ pub struct Editor {
     text: String,
     /// In chars, `0..=text.chars().count()`.
     cursor: usize,
+    /// Long pastes in text order: byte range in the full text and number of lines.
+    pastes: Vec<(Range<usize>, usize)>,
 }
 
 impl Editor {
@@ -32,29 +36,84 @@ impl Editor {
 
     /// Empties the editor and returns what it held.
     pub fn take(&mut self) -> String {
-        self.cursor = 0;
-        std::mem::take(&mut self.text)
+        std::mem::take(self).text
     }
 
     pub fn insert(&mut self, c: char) {
+        self.replace(self.cursor..self.cursor, c.encode_utf8(&mut [0; 4]));
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        let bytes = self.replace(self.cursor..self.cursor, text);
+        let lines = text.lines().count();
+        if lines > 10 {
+            self.pastes.push((bytes, lines));
+            self.pastes.sort_by_key(|(range, _)| range.start);
+        }
+    }
+
+    /// Only the renderer sees the labels. Moving inside a paste reveals it for editing.
+    pub fn display(&self) -> Cow<'_, Self> {
+        if self.pastes.is_empty() {
+            return Cow::Borrowed(self);
+        }
         let at = self.byte(self.cursor);
-        self.text.insert(at, c);
-        self.cursor += 1;
+        let mut cursor = at;
+        let mut text = String::new();
+        let mut start = 0;
+        for (range, lines) in &self.pastes {
+            if range.start < at && at < range.end {
+                continue;
+            }
+            let label = format!("[pasted {lines} lines]");
+            text.push_str(&self.text[start..range.start]);
+            text.push_str(&label);
+            start = range.end;
+            if at >= range.end {
+                cursor = cursor - range.len() + label.len();
+            }
+        }
+        text.push_str(&self.text[start..]);
+        Cow::Owned(Self {
+            cursor: text[..cursor].chars().count(),
+            text,
+            pastes: Vec::new(),
+        })
+    }
+
+    /// Replaces a range of chars, keeping any text from its end to the cursor in place.
+    /// Edits before a paste move its label with it and edits within it leave it expanded.
+    pub fn replace(&mut self, chars: Range<usize>, text: &str) -> Range<usize> {
+        let start = self.byte(chars.start);
+        let end = if chars.is_empty() {
+            start
+        } else {
+            self.byte(chars.end)
+        };
+        self.pastes.retain_mut(|(range, _)| {
+            if range.start >= end {
+                range.start = range.start - (end - start) + text.len();
+                range.end = range.end - (end - start) + text.len();
+                true
+            } else {
+                range.end <= start
+            }
+        });
+        self.text.replace_range(start..end, text);
+        let after = self.cursor.saturating_sub(chars.end);
+        self.cursor = chars.start + text.chars().count() + after;
+        start..start + text.len()
     }
 
     pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
+        if self.cursor > 0 {
+            self.replace(self.cursor - 1..self.cursor, "");
         }
-        self.cursor -= 1;
-        let at = self.byte(self.cursor);
-        self.text.remove(at);
     }
 
     pub fn delete(&mut self) {
         if self.cursor < self.len() {
-            let at = self.byte(self.cursor);
-            self.text.remove(at);
+            self.replace(self.cursor..self.cursor + 1, "");
         }
     }
 
@@ -76,6 +135,7 @@ impl Editor {
 
     /// Replaces the text with `text`, the cursor at its end.
     pub fn set(&mut self, text: &str) {
+        self.pastes.clear();
         self.text = text.to_owned();
         self.cursor = self.len();
     }
@@ -126,15 +186,13 @@ impl Editor {
         }
     }
 
-    fn before(&self) -> &str {
+    pub fn before(&self) -> &str {
         &self.text[..self.byte(self.cursor)]
     }
 
     /// Deletes from the start of the text to the cursor.
     pub fn clear_to_start(&mut self) {
-        let at = self.byte(self.cursor);
-        self.text.drain(..at);
-        self.cursor = 0;
+        self.replace(0..self.cursor, "");
     }
 
     fn len(&self) -> usize {
@@ -317,6 +375,35 @@ mod tests {
         assert_eq!((e.text(), e.cursor()), ("!", 0));
         assert_eq!(e.take(), "!");
         assert!(e.is_empty());
+    }
+
+    #[test]
+    fn only_long_pastes_fold_and_their_labels_follow_edits() {
+        let mut e = Editor::default();
+        let ten = "a\n".repeat(10);
+        e.paste(&ten);
+        e.insert('b');
+        e.insert('\n');
+        assert_eq!(e.display().text(), format!("{ten}b\n"));
+        e.take();
+
+        let first = "é\n".repeat(11);
+        let second = "二\n".repeat(12);
+        e.paste(&second);
+        e.home();
+        e.paste(&first);
+        e.insert('!');
+        assert_eq!(e.display().text(), "[pasted 11 lines]![pasted 12 lines]");
+        assert_eq!(e.display().before(), "[pasted 11 lines]!");
+        e.backspace();
+        e.left();
+        assert_eq!(e.display().text(), format!("{first}[pasted 12 lines]"));
+        e.insert('?');
+        e.end();
+        let edited = first.trim_end().to_owned() + "?\n";
+        assert_eq!(e.display().text(), format!("{edited}[pasted 12 lines]"));
+        assert_eq!(e.take(), edited + &second);
+        assert_eq!(e.display().text(), "");
     }
 
     #[test]

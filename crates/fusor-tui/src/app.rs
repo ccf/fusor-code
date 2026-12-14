@@ -18,6 +18,7 @@ use crate::approvals::{
 };
 use crate::chat_inbox::{Steering, UserInput};
 use crate::commands::{self, Controls};
+use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::status::{Status, pack};
 use crate::tool_rows::ToolRows;
@@ -44,6 +45,7 @@ pub struct App {
     /// The tool calls running, and the output the last one left out.
     pub tools: ToolRows,
     pub editor: Editor,
+    pub files: Files,
     /// A one-line message under the transcript, such as why a message was not sent.
     pub notice: Option<String>,
     /// Whether the lead is working on a message.
@@ -124,6 +126,7 @@ impl App {
             transcript: Transcript::default(),
             tools: ToolRows::default(),
             editor: Editor::default(),
+            files: Files::default(),
             notice: None,
             busy: false,
             steer,
@@ -180,6 +183,7 @@ impl App {
         if self.guarded(now) && self.approvals.current().is_some() {
             // Typing goes on into the draft, and the pause starts again.
             self.guard = Some(now);
+            self.files.close();
             match key.code {
                 KeyCode::Char(c) if !ctrl => self.editor.insert(c),
                 KeyCode::Backspace => self.editor.backspace(),
@@ -195,8 +199,13 @@ impl App {
             crate::quit::on_key(self, key, ctrl);
             return;
         }
-        // Tab's users in order: the prompt above, then a command name being typed, then the
-        // held-landing row.
+        // A prompt comes first, then the command or file popup, then the held landing.
+        if !ctrl && self.files.key(&mut self.editor, key.code) {
+            return;
+        }
+        if ctrl || !matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
+            self.files.close();
+        }
         let completing = key.code == KeyCode::Tab && self.editor.text().starts_with('/');
         if !ctrl && !completing && self.landings.takes_key(&key, now) {
             let (took, lines) = self.landings.on_key(key);
@@ -271,6 +280,11 @@ impl App {
             KeyCode::End => self.editor.end(),
             _ => {}
         }
+        self.files.edit(
+            &self.editor,
+            self.ctl.as_ref(),
+            key.code == KeyCode::Char('@') && !ctrl,
+        );
     }
 
     /// Stops the lead's turn in progress; the session goes on (Ruling T6).
@@ -559,15 +573,12 @@ impl App {
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if let PromptInput::Comment(editor) = &mut self.prompt {
-            text.chars()
-                .map(|c| if c == '\n' { ' ' } else { c })
-                .for_each(|c| editor.insert(c));
+            editor.paste(&text.replace('\n', " "));
             return;
         }
         // Over a prompt it goes into the draft, which waits behind it.
-        for c in text.chars() {
-            self.editor.insert(c);
-        }
+        self.files.close();
+        self.editor.paste(&text);
     }
 
     pub fn on_live(&mut self, ev: LiveEvent) {
@@ -656,6 +667,7 @@ impl App {
                         text.push('\n');
                         text.push_str(self.editor.text());
                     }
+                    self.files.close();
                     self.editor.set(&text);
                 }
                 if let Some(text) = self.send_after.take() {
@@ -676,6 +688,7 @@ impl App {
                     text.push('\n');
                     text.push_str(self.editor.text());
                 }
+                self.files.close();
                 self.editor.set(&text);
                 self.notice = Some(format!("not sent: {reason}"));
                 if waiting {
@@ -721,12 +734,13 @@ impl App {
     /// once quitting or once the run is ending (it stays in the editor), and a message with a known secret stays in
     /// the editor with the reason (Ruling T5).
     fn checked(&mut self) -> Option<String> {
-        let text = self.editor.text().trim().to_owned();
+        let text = self.editor.text().trim();
         if text.is_empty() {
             return None;
         }
         if text.starts_with('/') {
             // A command, never a message: it goes into the history, so Up recalls it.
+            let text = text.to_owned();
             self.editor.take();
             self.history.push(&text);
             commands::run(self, &text);
@@ -736,6 +750,8 @@ impl App {
             self.notice = Some("not sent: the session is ending".into());
             return None;
         }
+        // Keep indentation and final newlines in the message, including on history recall.
+        let text = self.editor.text().to_owned();
         if let Some(scanner) = &self.scanner
             && let Err(e) = check_input(scanner, &text)
         {
@@ -832,6 +848,9 @@ impl App {
         }
         if let Some(s) = crate::quit::state(self) {
             return s.to_owned();
+        }
+        if self.files.open() {
+            return "↑↓ select · Tab or Enter inserts · Esc closes".into();
         }
         let state = match (self.quitting, self.busy) {
             (true, true) => "quitting after this turn",
