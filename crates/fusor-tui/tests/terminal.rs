@@ -192,6 +192,45 @@ fn a_drag_resize_replays_once() {
     rig.quit();
 }
 
+/// `/clear` and `/resume` end the chat and start the next one in the same process: the
+/// input reader stops and starts again, and the picker in between reads keys too.
+#[test]
+fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
+    let mut rig = Rig::start(100, false, vec![reply("firstReply"), reply("secondReply")]);
+    rig.send("one\r");
+    rig.see("firstReply");
+    rig.see("ready (");
+    rig.output.clear();
+    rig.send("/clear\r");
+    rig.wait_for("a new session", |r| {
+        r.output.contains("starting a new session")
+    });
+    rig.see("ready (");
+    // The script starts over for the new session.
+    rig.send("two\r");
+    rig.wait_for("the new session's reply", |r| {
+        r.output.contains("firstReply")
+    });
+    rig.see("ready (");
+    rig.output.clear();
+    rig.send("/resume\r");
+    rig.see("Resume a session");
+    // The picker takes keys: down to the first session, then Enter resumes it.
+    rig.send("\x1b[B");
+    rig.wait_for("the first session selected", |r| {
+        r.screen().contains("› just now · $0 · one")
+    });
+    rig.send("\r");
+    rig.see("ready (");
+    rig.output.clear();
+    rig.send("three\r");
+    rig.wait_for("the resumed session's reply", |r| {
+        r.output.contains("firstReply")
+    });
+    rig.see("ready (");
+    rig.quit();
+}
+
 #[test]
 fn ctrl_j_newline_in_tmux() {
     let Some(mut rig) = Rig::tmux(false, vec![reply("received the message")]) else {
