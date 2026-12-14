@@ -676,6 +676,12 @@ impl Session {
         self.switch.clone()
     }
 
+    /// Reads the directory the tools resolve relative paths against while the session runs.
+    pub fn tool_cwd(&self) -> Arc<dyn Fn() -> PathBuf + Send + Sync> {
+        let cwd = self.ctx.cwd.clone();
+        Arc::new(move || guard(&cwd).clone())
+    }
+
     /// Takes up a waiting model switch, before a request is built.
     fn apply_switch(&mut self) {
         if let Some((model, price, cache_ttl)) = self.switch.take() {

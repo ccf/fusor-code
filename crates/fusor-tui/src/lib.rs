@@ -374,6 +374,7 @@ impl<B: Backend> Chat<B> {
         app.ctl = Some(commands::Controls {
             model,
             switch: session.model_switch(),
+            tool_cwd: session.tool_cwd(),
             sup: sup.clone(),
             policy,
             overlay,

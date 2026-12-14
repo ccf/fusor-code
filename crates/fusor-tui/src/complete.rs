@@ -10,7 +10,7 @@ use fusor_tools::IgnoreMatcher;
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::commands::Controls;
+use crate::commands::{Controls, ToolCwd};
 use crate::editor::Editor;
 
 type Query = (String, oneshot::Sender<Vec<String>>);
@@ -18,14 +18,18 @@ type Query = (String, oneshot::Sender<Vec<String>>);
 /// One worker keeps the paths until the popup closes. Dropping it stops an unfinished
 /// walk and closes the request channel.
 struct Search {
+    /// The base of the displayed paths, which Bash can leave while the popup is open.
+    base: PathBuf,
+    tool_cwd: ToolCwd,
     queries: mpsc::Sender<Query>,
     _cancel: DropGuard,
 }
 
 impl Search {
-    fn new(ctl: &Controls, cwd: &Path) -> Self {
+    fn new(ctl: &Controls) -> Self {
         let root = ctl.policy.project_root.clone();
-        let cwd = cwd.to_owned();
+        let base = (ctl.tool_cwd)();
+        let cwd = base.clone();
         let home = ctl.policy.home.clone();
         let fusor = ctl.policy.fusor_dir.clone();
         let ignored = ctl.overlay.ignored();
@@ -55,9 +59,26 @@ impl Search {
             }
         });
         Self {
+            base,
+            tool_cwd: ctl.tool_cwd.clone(),
             queries,
             _cancel: guard,
         }
+    }
+
+    /// Keep the selected file if Bash changed directories while the popup was open.
+    fn insertion(&self, mut path: &str) -> Option<String> {
+        let cwd = (self.tool_cwd)();
+        if cwd == self.base {
+            return Some(path.to_owned());
+        }
+        // Undo the leading ../ components without traversing a possibly moved directory.
+        let mut dir = self.base.as_path();
+        while let Some(rest) = path.strip_prefix("../") {
+            dir = dir.parent()?;
+            path = rest;
+        }
+        relative_path(&dir.join(path), &cwd)
     }
 }
 
@@ -89,7 +110,7 @@ impl Files {
     }
 
     /// Start only on a typed `@` at the start of a word, outside slash commands.
-    pub fn edit(&mut self, editor: &Editor, ctl: Option<&Controls>, cwd: &Path, typed_at: bool) {
+    pub fn edit(&mut self, editor: &Editor, ctl: Option<&Controls>, typed_at: bool) {
         if self.search.is_none() && !typed_at {
             return;
         }
@@ -107,7 +128,7 @@ impl Files {
             return;
         };
         if self.search.is_none() && query.is_empty() && !editor.text().starts_with('/') {
-            self.search = ctl.map(|ctl| Search::new(ctl, cwd));
+            self.search = ctl.map(Search::new);
         }
         if let Some(search) = &self.search {
             let (tx, rx) = oneshot::channel();
@@ -145,8 +166,11 @@ impl Files {
     }
 
     fn insert(&mut self, editor: &mut Editor) {
-        if let Some(path) = self.paths.get(self.selected) {
-            editor.replace(self.query.clone(), path);
+        if let Some(search) = &self.search
+            && let Some(path) = self.paths.get(self.selected)
+            && let Some(path) = search.insertion(path)
+        {
+            editor.replace(self.query.clone(), &path);
         }
         self.close();
     }

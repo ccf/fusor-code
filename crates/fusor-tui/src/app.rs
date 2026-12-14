@@ -274,7 +274,6 @@ impl App {
         self.files.edit(
             &self.editor,
             self.ctl.as_ref(),
-            &self.cwd,
             key.code == KeyCode::Char('@') && !ctrl,
         );
     }

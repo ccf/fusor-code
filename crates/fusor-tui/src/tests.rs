@@ -670,6 +670,59 @@ async fn a_file_outside_the_working_directory_is_inserted_relative_to_it() {
 }
 
 #[tokio::test]
+async fn completion_follows_the_tools_working_directory() {
+    let e = env();
+    fs::create_dir(e.root.join("src")).unwrap();
+    fs::write(e.root.join("README.md"), "root").unwrap();
+    fs::write(e.root.join("src/README.md"), "local").unwrap();
+    let bash = tool("b1", "Bash", json!({"command": "cd src"}));
+    let back = tool("b2", "Bash", json!({"command": "cd .. && mv src old"}));
+    let held = Arc::new(HeldProvider::new(vec![
+        turn(vec![bash], StopReason::ToolUse),
+        end("done"),
+        turn(vec![back], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut l = launch(&e, held.clone(), None);
+    l.deps.policy.mode = PermissionMode::BypassPermissions;
+    let mut c = chat(l);
+    c.send("change directory");
+
+    // The root README is selected when Bash changes directory under the popup.
+    c.type_str("@read");
+    c.pump_until(|c| !c.app.files.waiting()).await;
+    assert_eq!(c.app.files.paths[0], "README.md");
+    held.release();
+    held.release();
+    c.idle().await;
+    assert!(has(&c.committed(), "✓ Bash  cd src"), "{}", c.screen());
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.take(), "@../README.md");
+
+    // A fresh popup lists the local README first and the root README second.
+    c.type_str("@read");
+    c.pump_until(|c| !c.app.files.waiting()).await;
+    assert_eq!(c.app.files.paths, ["README.md", "../README.md"]);
+    c.on_event(key(KeyCode::Down));
+    c.on_event(key(KeyCode::Enter));
+    assert_eq!(c.app.editor.take(), "@../README.md");
+
+    // Returning to the root must not leave the old directory in the inserted path.
+    c.send("move back");
+    c.type_str("@read");
+    c.pump_until(|c| !c.app.files.waiting()).await;
+    c.on_event(key(KeyCode::Down));
+    held.release();
+    held.release();
+    c.idle().await;
+    assert!(!e.root.join("src").exists());
+    c.on_event(key(KeyCode::Tab));
+    assert_eq!(c.app.editor.text(), "@README.md");
+    c.on_event(ctrl('u'));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn ignored_files_are_not_offered() {
     let e = env();
     fs::write(e.root.join(".gitignore"), "item-a.rs\n").unwrap();
