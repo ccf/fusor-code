@@ -27,6 +27,7 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
+use crate::cache::RequestCache;
 use crate::errors::classify_openai;
 use crate::provider::{ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids};
 
@@ -36,7 +37,7 @@ fn provider_error(class: ErrorClass, status: Option<u16>, message: String) -> Pr
     ProviderError {
         class,
         status,
-        message,
+        message: message.into(),
         usage: None,
     }
 }
@@ -158,7 +159,8 @@ impl Provider for OpenAiProvider {
                 format!("expected an event stream, got content-type {content_type:?}"),
             ));
         }
-        Ok(sse::events(resp.bytes_stream()))
+        let cache = RequestCache::new(self.id(), &req.model, req.cache_ttl);
+        Ok(sse::events(resp.bytes_stream(), cache))
     }
 
     /// `GET /v1/models`, which costs nothing and lists the models the key can use.

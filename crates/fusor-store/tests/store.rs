@@ -101,6 +101,34 @@ fn append_then_read_round_trips_in_order() {
 }
 
 #[test]
+fn one_log_with_old_and_new_lines_reads_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Utc::now())).unwrap();
+    let log = r#"{"seq":0,"ts":"2026-11-16T12:00:00Z","schema":2,"event":{"type":"provider_error","class":"dropped","attempt":1,"usage":{"input":10,"cache_write_5m":20,"cache_write_1h":30,"cache_read":40,"output":50,"thinking":null}}}
+{"seq":1,"ts":"2026-12-14T12:00:00Z","schema":2,"event":{"type":"provider_error","class":"dropped","attempt":2,"usage":{"input":1,"cache_writes":{"30m":2,"12h":3},"cache_read":4,"output":5,"thinking":null}}}
+"#;
+    fs::write(store.log_path(&id), log).unwrap();
+    let records = store.read_log(&id).unwrap();
+    assert_eq!(records.len(), 2);
+    for (record, tokens) in records.iter().zip([100, 10]) {
+        let LogEvent::ProviderError {
+            usage: Some(usage), ..
+        } = &record.event
+        else {
+            panic!("missing usage on record {}", record.seq);
+        };
+        assert_eq!(usage.prompt_tokens(), tokens);
+    }
+    assert_eq!(
+        store
+            .append(&lock, &ended(SessionOutcome::Completed))
+            .unwrap(),
+        2
+    );
+}
+
+#[test]
 fn truncated_last_line_is_dropped_on_read() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();

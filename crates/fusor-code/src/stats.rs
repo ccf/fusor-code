@@ -48,8 +48,8 @@ impl Tally {
         let u = &self.usage;
         json!({
             "input": u.input,
-            "cache_write_5m": u.cache_write_5m,
-            "cache_write_1h": u.cache_write_1h,
+            "cache_write_5m": u.cache_writes.short(),
+            "cache_write_1h": u.cache_writes.long(),
             "cache_read": u.cache_read,
             "output": u.output,
             "cost_usd": self.cost_usd.map(|c| c.to_string()),
@@ -744,7 +744,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         "Session {id}: {} model turns, {} sidekick sessions",
         s.turns, s.children
     );
-    let show_writes = s.total.usage.cache_write_5m != 0 || s.total.usage.cache_write_1h != 0;
+    let show_writes = s.total.usage.cache_writes.total() != 0;
     let _ = write!(out, "{:<32} {:>12}", "model", "input");
     if show_writes {
         let _ = write!(out, " {:>12} {:>12}", "write short", "write long");
@@ -761,7 +761,12 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
             .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
         let _ = write!(out, "{name:<32} {:>12}", u.input);
         if show_writes {
-            let _ = write!(out, " {:>12} {:>12}", u.cache_write_5m, u.cache_write_1h);
+            let _ = write!(
+                out,
+                " {:>12} {:>12}",
+                u.cache_writes.short(),
+                u.cache_writes.long()
+            );
         }
         let _ = writeln!(out, " {:>12} {:>12} {cost:>14}", u.cache_read, u.output);
     };

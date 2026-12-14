@@ -3,12 +3,109 @@ use std::time::Duration;
 use chrono::{TimeZone, Utc};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, AskClass, BlobRef, CacheTtl, ContentBlock, Decision, Effort, ErrorClass,
-    InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role,
-    SessionMeta, SessionOutcome, StopReason, Usage,
+    AgentRole, AskClass, BlobRef, CacheTier, CacheTtl, CacheWrites, ContentBlock, Decision, Effort,
+    ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId,
+    RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Usage,
 };
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
+
+#[test]
+fn families_resolve_the_two_intents_to_their_own_tiers() {
+    use fusor_protocol::CacheIntent::{Long, Short};
+    use fusor_protocol::CacheTier::{Auto, H1, H12, M5, M30};
+    use fusor_protocol::TierFamily::{Anthropic, OpenAiTimed, ProviderDecided};
+
+    assert_eq!(Short, CacheTtl::FiveMinutes.into());
+    assert_eq!(Long, CacheTtl::OneHour.into());
+    for (family, short, long) in [
+        (Anthropic, M5, H1),
+        (OpenAiTimed, M30, H12),
+        (ProviderDecided, Auto, Auto),
+    ] {
+        assert_eq!(family.resolve(Short), short);
+        assert_eq!(family.resolve(Long), long);
+        for tier in family.tiers() {
+            assert_eq!(family.resolve(tier.intent()), *tier);
+        }
+    }
+    for (tier, name, seconds, refreshes) in [
+        (M5, "5m", Some(300), true),
+        (H1, "1h", Some(3600), true),
+        (M30, "30m", Some(1800), true),
+        (H12, "12h", Some(43200), false),
+        (Auto, "auto", None, false),
+    ] {
+        assert_eq!(serde_json::to_value(tier).unwrap(), json!(name));
+        assert_eq!(tier.as_str(), name);
+        assert_eq!(tier.lifetime(), seconds.map(Duration::from_secs));
+        assert_eq!(tier.read_refreshes(), refreshes);
+    }
+}
+
+#[test]
+fn cache_writes_accumulate_across_families_and_saturate() {
+    use fusor_protocol::CacheTier::{Auto, H1, H12, M5, M30};
+    let mut usage = Usage::default();
+    for (tier, n) in [(M5, 1), (H1, 2), (M30, 3), (H12, 4), (Auto, 5)] {
+        usage.add(&Usage::with_write(tier, n));
+        assert_eq!(usage.cache_writes.get(tier), n);
+    }
+    assert_eq!(usage.cache_writes.short(), 9);
+    assert_eq!(usage.cache_writes.long(), 6);
+    assert_eq!(usage.cache_writes.total(), 15);
+    usage.cache_writes.add(M30, u64::MAX);
+    usage.cache_writes.add(H1, u64::MAX);
+    assert_eq!(usage.cache_writes.short(), u64::MAX);
+    assert_eq!(usage.cache_writes.long(), u64::MAX);
+    assert_eq!(usage.prompt_tokens(), u64::MAX);
+}
+
+#[test]
+fn an_old_usage_line_reads_as_named_tiers() {
+    let old = r#"{"input":3,"cache_write_5m":17,"cache_write_1h":42,"cache_read":8,"output":5,"thinking":null}"#;
+    let usage: Usage = serde_json::from_str(old).unwrap();
+    assert_eq!(
+        serde_json::to_value(usage).unwrap()["cache_writes"],
+        json!({"5m":17,"1h":42})
+    );
+    assert_eq!(usage.prompt_tokens(), 70);
+}
+
+#[test]
+fn a_usage_line_with_one_old_field_or_both_forms_is_refused() {
+    for writes in [
+        json!({"cache_write_5m": 0}),
+        json!({"cache_write_1h": 3}),
+        json!({"cache_write_5m": 0, "cache_write_1h": 3, "cache_writes": {}}),
+        json!({"cache_write_5m": 0, "cache_writes": {}}),
+        json!({"cache_write_1h": 0, "cache_writes": {}}),
+        json!({"cache_write_1h": null, "cache_writes": {}}),
+        json!({"cache_write_5m": 0, "cache_write_1h": 3, "cache_writes": null}),
+        json!({"cache_writes": {"2h": 10}}),
+        json!({}),
+    ] {
+        let mut line = json!({"input": 1, "cache_read": 2, "output": 3});
+        line.as_object_mut()
+            .unwrap()
+            .extend(writes.as_object().unwrap().clone());
+        assert!(serde_json::from_value::<Usage>(line).is_err(), "{writes}");
+    }
+}
+
+#[test]
+fn a_new_usage_line_has_no_old_fields() {
+    let empty = serde_json::to_value(Usage::default()).unwrap();
+    assert_eq!(
+        empty,
+        json!({"input":0,"cache_writes":{},"cache_read":0,"output":0,"thinking":null})
+    );
+    let mut line = empty;
+    line["cache_writes"] = json!({"5m": 1, "1h": 2, "30m": 3, "12h": 4, "auto": 5});
+    let usage: Usage = serde_json::from_value(line.clone()).unwrap();
+    assert_eq!(serde_json::to_value(usage).unwrap(), line);
+    assert_eq!(usage.prompt_tokens(), 15);
+}
 
 #[test]
 fn assistant_turn_round_trips_byte_equal() {
@@ -28,12 +125,18 @@ fn assistant_turn_round_trips_byte_equal() {
     assert!(matches!(msg.content.last(), Some(ContentBlock::Raw(_))));
 }
 
+fn writes(five: u64, hour: u64) -> CacheWrites {
+    let mut writes = CacheWrites::default();
+    writes.add(CacheTier::M5, five);
+    writes.add(CacheTier::H1, hour);
+    writes
+}
+
 #[test]
 fn usage_prompt_tokens_sums_all_input_kinds() {
     let u = Usage {
         input: 10,
-        cache_write_5m: 20,
-        cache_write_1h: 30,
+        cache_writes: writes(20, 30),
         cache_read: 40,
         output: 5,
         thinking: None,
@@ -45,8 +148,7 @@ fn usage_prompt_tokens_sums_all_input_kinds() {
 fn usage_prompt_tokens_saturates_instead_of_overflowing() {
     let u = Usage {
         input: u64::MAX,
-        cache_write_5m: u64::MAX,
-        cache_write_1h: u64::MAX,
+        cache_writes: writes(u64::MAX, u64::MAX),
         cache_read: u64::MAX,
         output: 0,
         thinking: None,
@@ -64,8 +166,7 @@ fn usage_prompt_tokens_saturates_instead_of_overflowing() {
 fn usage_add_saturates_every_field() {
     let max = Usage {
         input: u64::MAX,
-        cache_write_5m: u64::MAX,
-        cache_write_1h: u64::MAX,
+        cache_writes: writes(u64::MAX, u64::MAX),
         cache_read: u64::MAX,
         output: u64::MAX,
         thinking: Some(u64::MAX),
@@ -73,8 +174,7 @@ fn usage_add_saturates_every_field() {
     let mut a = max;
     a.add(&Usage {
         input: 1,
-        cache_write_5m: 1,
-        cache_write_1h: 1,
+        cache_writes: writes(1, 1),
         cache_read: 1,
         output: 1,
         thinking: Some(1),
@@ -89,16 +189,14 @@ fn usage_add_saturates_every_field() {
 fn usage_add_sums_every_field() {
     let mut a = Usage {
         input: 1,
-        cache_write_5m: 2,
-        cache_write_1h: 3,
+        cache_writes: writes(2, 3),
         cache_read: 4,
         output: 5,
         thinking: None,
     };
     let b = Usage {
         input: 10,
-        cache_write_5m: 20,
-        cache_write_1h: 30,
+        cache_writes: writes(20, 30),
         cache_read: 40,
         output: 50,
         thinking: Some(7),
@@ -108,8 +206,7 @@ fn usage_add_sums_every_field() {
         a,
         Usage {
             input: 11,
-            cache_write_5m: 22,
-            cache_write_1h: 33,
+            cache_writes: writes(22, 33),
             cache_read: 44,
             output: 55,
             thinking: Some(7),
@@ -307,8 +404,7 @@ fn log_events_match_golden_lines() {
             },
             usage: Usage {
                 input: 10,
-                cache_write_5m: 0,
-                cache_write_1h: 20,
+                cache_writes: writes(0, 20),
                 cache_read: 30,
                 output: 5,
                 thinking: None,
@@ -349,8 +445,7 @@ fn log_events_match_golden_lines() {
             model: None,
             usage: Some(Usage {
                 input: 12,
-                cache_write_5m: 0,
-                cache_write_1h: 1800,
+                cache_writes: writes(0, 1800),
                 cache_read: 40000,
                 output: 7,
                 thinking: None,
@@ -387,7 +482,17 @@ fn log_events_match_golden_lines() {
     for (line, want) in lines.into_iter().zip(expected) {
         let got: LogEvent = serde_json::from_str(line).unwrap();
         assert_eq!(got, want, "{line}");
-        assert_eq!(serde_json::to_string(&got).unwrap(), line);
+        // The golden lines predate named tiers. Only the write fields change on output.
+        let current = line
+            .replace(
+                r#""cache_write_5m":0,"cache_write_1h":20,"#,
+                r#""cache_writes":{"1h":20},"#,
+            )
+            .replace(
+                r#""cache_write_5m":0,"cache_write_1h":1800,"#,
+                r#""cache_writes":{"1h":1800},"#,
+            );
+        assert_eq!(serde_json::to_string(&got).unwrap(), current);
     }
 }
 
@@ -428,7 +533,11 @@ fn failed_attempt_model_and_pointer_source_round_trip() {
     for (line, want) in lines.into_iter().zip(expected) {
         let got: LogEvent = serde_json::from_str(line).unwrap();
         assert_eq!(got, want, "{line}");
-        assert_eq!(serde_json::to_string(&got).unwrap(), line);
+        let current = line.replace(
+            r#""cache_write_5m":0,"cache_write_1h":0,"#,
+            r#""cache_writes":{},"#,
+        );
+        assert_eq!(serde_json::to_string(&got).unwrap(), current);
     }
 }
 

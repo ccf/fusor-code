@@ -8,17 +8,18 @@
 use std::collections::VecDeque;
 use std::fmt::Display;
 
-use fusor_protocol::{CacheTtl, ContentBlock, ErrorClass, Message, Role, StopReason, Usage};
+use fusor_protocol::{ContentBlock, ErrorClass, Message, Role, StopReason, Usage};
 use futures::stream::{self, BoxStream, Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
 use crate::anthropic::INVALID_JSON_KEY;
 use crate::anthropic::sse::Decoder;
+use crate::cache::RequestCache;
 use crate::errors::classify_openrouter;
 use crate::provider::{ProviderError, StreamEvent};
 
-fn error(class: ErrorClass, message: impl Into<String>) -> ProviderError {
+fn error(class: ErrorClass, message: impl Into<Box<str>>) -> ProviderError {
     ProviderError {
         class,
         status: None,
@@ -34,23 +35,18 @@ fn count(v: &Value) -> u64 {
 /// A Chat Completions `usage` as Fusor's `Usage`. `prompt_tokens` includes the cached and
 /// the written tokens, so ordinary input is what is left; writes go to the request's tier
 /// (Ruling P4). `completion_tokens` already counts the reasoning tokens.
-pub(super) fn usage(u: &Value, ttl: CacheTtl) -> Usage {
+fn usage(u: &Value, cache: RequestCache) -> Usage {
     let details = &u["prompt_tokens_details"];
     let cached = count(&details["cached_tokens"]);
     let written = count(&details["cache_write_tokens"]);
-    let (short, long) = match ttl {
-        CacheTtl::FiveMinutes => (written, 0),
-        CacheTtl::OneHour => (0, written),
-    };
     Usage {
         input: count(&u["prompt_tokens"])
             .saturating_sub(cached)
             .saturating_sub(written),
-        cache_write_5m: short,
-        cache_write_1h: long,
         cache_read: cached,
         output: count(&u["completion_tokens"]),
         thinking: Some(count(&u["completion_tokens_details"]["reasoning_tokens"])),
+        ..Usage::with_write(cache.tier, written)
     }
 }
 
@@ -64,7 +60,7 @@ struct Call {
 
 /// The state of one response as its chunks arrive.
 struct Accumulator {
-    ttl: CacheTtl,
+    cache: RequestCache,
     text: String,
     calls: Vec<(u64, Call)>,
     /// Reasoning details by their `index`, each with its string fields joined.
@@ -74,9 +70,9 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    fn new(ttl: CacheTtl) -> Self {
+    fn new(cache: RequestCache) -> Self {
         Self {
-            ttl,
+            cache,
             text: String::new(),
             calls: Vec::new(),
             details: Vec::new(),
@@ -205,7 +201,7 @@ impl Accumulator {
         let chunk: Value = serde_json::from_str(data)
             .map_err(|e| error(ErrorClass::Invalid, format!("malformed stream chunk: {e}")))?;
         if chunk["usage"].is_object() {
-            self.usage = Some(usage(&chunk["usage"], self.ttl));
+            self.usage = Some(usage(&chunk["usage"], self.cache));
         }
         if chunk["error"].is_object() {
             let class = classify_openrouter(None, &HeaderMap::new(), data);
@@ -252,12 +248,12 @@ impl<S> State<S> {
     }
 }
 
-/// Parses an OpenRouter event stream for a request with cache tier `ttl`. The stream ends
+/// Parses an OpenRouter event stream with the request's resolved tier. The stream ends
 /// after `Done` or after its first error. Bytes that stop before `[DONE]`, or a transport
 /// error, yield `Dropped`.
 pub fn events<S, B, E>(
     input: S,
-    ttl: CacheTtl,
+    cache: RequestCache,
 ) -> BoxStream<'static, Result<StreamEvent, ProviderError>>
 where
     S: Stream<Item = Result<B, E>> + Send + Unpin + 'static,
@@ -267,7 +263,7 @@ where
     let state = State {
         input,
         decoder: Decoder::default(),
-        acc: Accumulator::new(ttl),
+        acc: Accumulator::new(cache),
         queue: VecDeque::new(),
         over: false,
     };
@@ -319,12 +315,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusor_protocol::{CacheTtl, ProviderId};
 
     async fn run(body: &str) -> Vec<Result<StreamEvent, ProviderError>> {
         let chunks: Vec<Result<Vec<u8>, String>> = vec![Ok(body.as_bytes().to_vec())];
-        events(stream::iter(chunks), CacheTtl::OneHour)
-            .collect()
-            .await
+        let cache = RequestCache::new(
+            ProviderId::OpenRouter,
+            "anthropic/claude-opus-5.5",
+            CacheTtl::OneHour,
+        );
+        events(stream::iter(chunks), cache).collect().await
     }
 
     #[tokio::test]

@@ -5,12 +5,13 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Display;
 
-use fusor_protocol::{CacheTtl, ContentBlock, ErrorClass, Message, Role, StopReason, Usage};
+use fusor_protocol::{ContentBlock, ErrorClass, Message, Role, StopReason, Usage};
 use futures::stream::{self, BoxStream, Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::cache::RequestCache;
 use crate::errors::classify_anthropic;
 use crate::provider::{ProviderError, StreamEvent};
 
@@ -19,7 +20,7 @@ use crate::provider::{ProviderError, StreamEvent};
 pub const INVALID_JSON_KEY: &str = "__invalid_json__";
 
 /// An error with no usage yet; the stream attaches the billed usage before yielding it.
-fn error(class: ErrorClass, message: impl Into<String>) -> ProviderError {
+fn error(class: ErrorClass, message: impl Into<Box<str>>) -> ProviderError {
     ProviderError {
         class,
         status: None,
@@ -28,7 +29,7 @@ fn error(class: ErrorClass, message: impl Into<String>) -> ProviderError {
     }
 }
 
-fn invalid(message: impl Into<String>) -> ProviderError {
+fn invalid(message: impl Into<Box<str>>) -> ProviderError {
     error(ErrorClass::Invalid, message)
 }
 
@@ -151,7 +152,7 @@ struct StartUsage {
     output_tokens: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct CacheCreation {
     #[serde(default)]
     ephemeral_5m_input_tokens: u64,
@@ -171,8 +172,7 @@ struct DeltaUsage {
 
 /// The state of one response as its events arrive.
 struct Accumulator {
-    /// The request's cache TTL, which takes any write tokens the breakdown leaves out.
-    ttl: CacheTtl,
+    cache: RequestCache,
     /// Set once `message_start` arrives: from then on the attempt is billed.
     usage: Option<Usage>,
     stop: Option<StopReason>,
@@ -181,9 +181,9 @@ struct Accumulator {
 }
 
 impl Accumulator {
-    fn new(ttl: CacheTtl) -> Self {
+    fn new(cache: RequestCache) -> Self {
         Self {
-            ttl,
+            cache,
             usage: None,
             stop: None,
             open: BTreeMap::new(),
@@ -193,23 +193,21 @@ impl Accumulator {
 
     /// The usage from `message_start`, merging `cache_creation_input_tokens` with the
     /// per-TTL breakdown: tokens the breakdown does not cover (it may be null or absent)
-    /// go to the request's TTL.
+    /// go to the request's resolved tier.
     fn start_usage(&self, u: StartUsage) -> Usage {
-        let (mut five, mut hour) = u.cache_creation.map_or((0, 0), |c| {
-            (c.ephemeral_5m_input_tokens, c.ephemeral_1h_input_tokens)
-        });
+        let split = u.cache_creation.unwrap_or_default();
+        let mut cache_writes = self.cache.split_writes(
+            split.ephemeral_5m_input_tokens,
+            split.ephemeral_1h_input_tokens,
+        );
         let uncovered = u
             .cache_creation_input_tokens
             .unwrap_or(0)
-            .saturating_sub(five.saturating_add(hour));
-        match self.ttl {
-            CacheTtl::FiveMinutes => five = five.saturating_add(uncovered),
-            CacheTtl::OneHour => hour = hour.saturating_add(uncovered),
-        }
+            .saturating_sub(cache_writes.total());
+        cache_writes.add(self.cache.tier, uncovered);
         Usage {
             input: u.input_tokens,
-            cache_write_5m: five,
-            cache_write_1h: hour,
+            cache_writes,
             cache_read: u.cache_read_input_tokens.unwrap_or(0),
             output: u.output_tokens,
             thinking: None,
@@ -347,13 +345,13 @@ impl<S> State<S> {
     }
 }
 
-/// Parses a Messages API event stream for a request with cache TTL `ttl`. The stream
+/// Parses a Messages API event stream with the request's resolved cache tier. The stream
 /// ends after `Done` or after its first error, which carries the usage billed so far
 /// once `message_start` has arrived. Bytes that stop before `message_stop`, or a
 /// transport error, yield `Dropped`.
 pub fn events<S, B, E>(
     input: S,
-    ttl: CacheTtl,
+    cache: RequestCache,
 ) -> BoxStream<'static, Result<StreamEvent, ProviderError>>
 where
     S: Stream<Item = Result<B, E>> + Send + Unpin + 'static,
@@ -363,7 +361,7 @@ where
     let state = State {
         input,
         decoder: Decoder::default(),
-        acc: Accumulator::new(ttl),
+        acc: Accumulator::new(cache),
         queue: VecDeque::new(),
         over: false,
     };
@@ -411,20 +409,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusor_protocol::{CacheTier, CacheTtl, ProviderId};
 
     const FIXTURE: &str = include_str!("../../tests/fixtures/anthropic/tool_turn.sse");
+
+    fn cache(ttl: CacheTtl) -> RequestCache {
+        RequestCache::new(ProviderId::Anthropic, "claude-opus-5-5", ttl)
+    }
 
     async fn collect(
         chunks: Vec<Result<Vec<u8>, String>>,
     ) -> Vec<Result<StreamEvent, ProviderError>> {
-        events(stream::iter(chunks), CacheTtl::OneHour)
+        events(stream::iter(chunks), cache(CacheTtl::OneHour))
             .collect()
             .await
     }
 
     async fn run(body: &str, ttl: CacheTtl) -> Vec<Result<StreamEvent, ProviderError>> {
         let chunks: Vec<Result<Vec<u8>, String>> = vec![Ok(body.as_bytes().to_vec())];
-        events(stream::iter(chunks), ttl).collect().await
+        events(stream::iter(chunks), cache(ttl)).collect().await
     }
 
     fn sse(events: &[&str]) -> String {
@@ -449,16 +452,19 @@ mod tests {
         let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation_input_tokens":1800,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000},"output_tokens":1}}}"#;
         let body = sse(&[start, STOP[0], STOP[1]]);
         let five = done_usage(&run(&body, CacheTtl::FiveMinutes).await);
-        assert_eq!((five.cache_write_5m, five.cache_write_1h), (800, 1000));
+        assert_eq!(five.cache_writes.get(CacheTier::M5), 800);
+        assert_eq!(five.cache_writes.get(CacheTier::H1), 1000);
         let one = done_usage(&run(&body, CacheTtl::OneHour).await);
-        assert_eq!((one.cache_write_5m, one.cache_write_1h), (0, 1800));
+        assert_eq!(one.cache_writes.get(CacheTier::M5), 0);
+        assert_eq!(one.cache_writes.get(CacheTier::H1), 1800);
     }
 
     #[tokio::test]
     async fn breakdown_without_a_total_is_used_as_is() {
         let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":5,"ephemeral_1h_input_tokens":7},"output_tokens":1}}}"#;
         let u = done_usage(&run(&sse(&[start, STOP[0], STOP[1]]), CacheTtl::OneHour).await);
-        assert_eq!((u.cache_write_5m, u.cache_write_1h), (5, 7));
+        assert_eq!(u.cache_writes.get(CacheTier::M5), 5);
+        assert_eq!(u.cache_writes.get(CacheTier::H1), 7);
     }
 
     const START: &str =

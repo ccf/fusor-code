@@ -203,8 +203,8 @@ pub mod sup {
     use fusor_protocol::journal::{AnswerSource, JournalEntry, LandMode};
     use fusor_protocol::task::{TaskBrief, TaskId};
     use fusor_protocol::{
-        AgentRole, CacheTtl, ContentBlock, Effort, Message, ModelRef, ProviderId, Role, StopReason,
-        Usage,
+        AgentRole, CacheTier, CacheTtl, ContentBlock, Effort, Message, ModelRef, ProviderId, Role,
+        StopReason, Usage,
     };
     use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
     use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
@@ -500,15 +500,15 @@ pub mod sup {
                     input: d("5"),
                     output: d("25"),
                     cache_read: d("0.5"),
-                    cache_write_5m: d("6.25"),
-                    cache_write_1h: d("10"),
+                    cache_write: [(CacheTier::M5, d("6.25")), (CacheTier::H1, d("10"))].into(),
                 },
                 long_prompt: None,
                 context_window: None,
             },
         );
         // A second provider's sidekick model, keyed `provider:model` (Ruling P2).
-        let luna = models[MODEL].clone();
+        let mut luna = models[MODEL].clone();
+        luna.base.cache_write = [(CacheTier::M30, d("6.25")), (CacheTier::H12, d("10"))].into();
         models.insert(format!("openai:{LUNA}"), luna);
         PriceTable {
             as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),

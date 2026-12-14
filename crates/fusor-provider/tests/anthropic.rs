@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use fusor_protocol::{
-    CacheTtl, ContentBlock, Effort, ErrorClass, Message, Role, StopReason, ToolSpec, Usage,
+    CacheTier, CacheTtl, ContentBlock, Effort, ErrorClass, Message, Role, StopReason, ToolSpec,
+    Usage,
 };
 use fusor_provider::anthropic::{
     AnthropicProvider, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT, build_body, parse_prefix,
@@ -284,11 +285,9 @@ async fn sse_fixture_yields_blocks_and_merged_usage() {
     };
     let expected_usage = Usage {
         input: 12,
-        cache_write_5m: 0,
-        cache_write_1h: 1800,
         cache_read: 40000,
         output: 310,
-        thinking: None,
+        ..Usage::with_write(CacheTier::H1, 1800)
     };
 
     assert_eq!(
@@ -373,7 +372,7 @@ async fn stream_error_event_keeps_the_raw_envelope_and_the_usage() {
     assert_eq!(events.len(), 1, "{events:?}");
     let err = events[0].as_ref().unwrap_err();
     // The same envelope as an HTTP error body, so Task 6 classifies both alike.
-    assert_eq!(err.message, error_data);
+    assert_eq!(err.message.as_ref(), error_data);
     assert_eq!(err.status, None);
     assert_eq!(
         err.usage,
@@ -417,9 +416,8 @@ event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
         *usage,
         Usage {
             input: 3,
-            cache_write_1h: 1800,
             output: 2,
-            ..Usage::default()
+            ..Usage::with_write(CacheTier::H1, 1800)
         }
     );
 }
@@ -798,7 +796,7 @@ async fn live_effort_change_keeps_cache() {
 
     let high = usage_of(&p, &live_request(Effort::High, messages.clone())).await;
     let low = usage_of(&p, &live_request(Effort::Low, messages)).await;
-    let cached_at_high = high.cache_read + high.cache_write_5m + high.cache_write_1h;
+    let cached_at_high = high.cache_read + high.cache_writes.total();
     let covers_messages = low.cache_read >= cached_at_high;
     eprintln!("EFFORT_CHANGE_CACHE high={high:?} low={low:?} covers_messages={covers_messages}");
     assert!(low.cache_read > 0, "the prefix at least is cached: {low:?}");

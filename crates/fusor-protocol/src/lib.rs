@@ -3,6 +3,7 @@
 //!
 //! This is the leaf crate: it depends on no other workspace crate.
 
+mod cache;
 mod event;
 pub mod journal;
 mod message;
@@ -11,10 +12,11 @@ pub mod plan;
 pub mod task;
 mod usage;
 
+pub use cache::{CacheIntent, CacheTier, TierFamily};
 pub use event::{
     AgentRole, AskClass, BlobRef, CacheTtl, CompactionReason, Decision, ErrorClass,
     InstructionPlacement, LogEvent, ParentRef, RequestMeta, SessionMeta, SessionOutcome,
     UndeliveredEvent,
 };
 pub use message::{ContentBlock, Message, Role, ToolSpec};
-pub use usage::{Effort, ModelRef, ProviderId, StopReason, Usage};
+pub use usage::{CacheWrites, Effort, ModelRef, ProviderId, StopReason, Usage};

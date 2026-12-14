@@ -328,12 +328,12 @@ pub fn result_json(
         "total_cost_usd": cost.and_then(|c| c.to_f64()),
         "usage": known(json!({
             "input_tokens": u.input,
-            "cache_creation_input_tokens": u.cache_write_5m.saturating_add(u.cache_write_1h),
+            "cache_creation_input_tokens": u.cache_writes.total(),
             "cache_read_input_tokens": u.cache_read,
             "output_tokens": u.output,
             "cache_creation": {
-                "ephemeral_5m_input_tokens": u.cache_write_5m,
-                "ephemeral_1h_input_tokens": u.cache_write_1h,
+                "ephemeral_5m_input_tokens": u.cache_writes.short(),
+                "ephemeral_1h_input_tokens": u.cache_writes.long(),
             },
         })),
         "fusor": {

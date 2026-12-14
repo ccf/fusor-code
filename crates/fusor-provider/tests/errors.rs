@@ -251,7 +251,7 @@ fn err(class: ErrorClass) -> ProviderError {
     ProviderError {
         class,
         status: None,
-        message: "test".to_owned(),
+        message: "test".into(),
         usage: None,
     }
 }

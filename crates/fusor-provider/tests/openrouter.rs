@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 
 use fusor_protocol::{
-    CacheTtl, ContentBlock, Effort, ErrorClass, Message, ProviderId, Role, StopReason, ToolSpec,
-    Usage,
+    CacheTier, CacheTtl, ContentBlock, Effort, ErrorClass, Message, ProviderId, Role, StopReason,
+    ToolSpec, Usage,
 };
 use fusor_provider::errors::classify_openrouter;
 use fusor_provider::openrouter::{OpenRouterProvider, build_body};
@@ -205,10 +205,30 @@ async fn claude_upstream_gets_cache_control_with_ttl() {
 }
 
 #[tokio::test]
+async fn an_unsplit_openrouter_write_goes_to_the_resolved_tier() {
+    let server = server_with(&fixture("tool_turn.sse")).await;
+    let p = provider(&server, false);
+    for (model, ttl, tier) in [
+        (LUNA, CacheTtl::OneHour, "12h"),
+        ("~openai/gpt-6-luna", CacheTtl::FiveMinutes, "30m"),
+        ("~anthropic/claude-opus-5.5", CacheTtl::OneHour, "1h"),
+        ("openai/gpt-5.5", CacheTtl::OneHour, "auto"),
+        ("google/gemini", CacheTtl::OneHour, "auto"),
+    ] {
+        let (_, usage, _) = done(&run(&p, &req(model, ttl, vec![first_user()])).await);
+        assert_eq!(
+            serde_json::to_value(usage).unwrap()["cache_writes"],
+            json!({(tier): 3000}),
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn openrouter_usage_maps_cached_and_writes() {
-    for (ttl, short, long) in [
-        (CacheTtl::OneHour, 0, 3000),
-        (CacheTtl::FiveMinutes, 3000, 0),
+    for (ttl, tier) in [
+        (CacheTtl::OneHour, CacheTier::H1),
+        (CacheTtl::FiveMinutes, CacheTier::M5),
     ] {
         let server = server_with(&fixture("tool_turn.sse")).await;
         let events = run(
@@ -222,11 +242,10 @@ async fn openrouter_usage_maps_cached_and_writes() {
             usage,
             Usage {
                 input: 1000,
-                cache_write_5m: short,
-                cache_write_1h: long,
                 cache_read: 8000,
                 output: 300,
                 thinking: Some(120),
+                ..Usage::with_write(tier, 3000)
             },
             "{ttl:?}"
         );

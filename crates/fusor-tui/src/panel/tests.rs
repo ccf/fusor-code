@@ -20,6 +20,7 @@ use fusor_config::{ConfigPaths, RuleOrigin, Scope};
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{HarnessRepo, UserEnv, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay, parse_rule};
+use fusor_protocol::CacheTier::{H1, M5};
 use fusor_protocol::journal::{JournalEntry, LandMode};
 use fusor_protocol::task::{
     AcceptanceCommand, Budget, Capabilities, CheckOutcome, TaskBrief, TaskKind,
@@ -374,8 +375,7 @@ fn prices() -> PriceTable {
             input: d("5"),
             output: d("25"),
             cache_read: d("0.5"),
-            cache_write_5m: d("6.25"),
-            cache_write_1h: d("10"),
+            cache_write: [(M5, d("6.25")), (H1, d("10"))].into(),
         },
         long_prompt: None,
         context_window: None,

@@ -56,7 +56,8 @@ pub enum StreamEvent {
 pub struct ProviderError {
     pub class: ErrorClass,
     pub status: Option<u16>,
-    pub message: String,
+    /// Boxed text saves a capacity word so the error can keep billed usage inline.
+    pub message: Box<str>,
     pub usage: Option<Usage>,
 }
 
@@ -98,7 +99,7 @@ pub(crate) fn join(base: &Url, segments: &[&str]) -> Result<Url, ProviderError> 
         .map_err(|()| ProviderError {
             class: ErrorClass::Invalid,
             status: None,
-            message: format!("base URL {base} cannot take a path"),
+            message: format!("base URL {base} cannot take a path").into(),
             usage: None,
         })?
         .pop_if_empty()
@@ -114,10 +115,10 @@ pub(crate) async fn list_ids(
     headers: HeaderMap,
     classify: fn(Option<u16>, &HeaderMap, &str) -> ErrorClass,
 ) -> Result<Vec<String>, ProviderError> {
-    let error = |class, status, message| ProviderError {
+    let error = |class, status, message: String| ProviderError {
         class,
         status,
-        message,
+        message: message.into(),
         usage: None,
     };
     let resp = client

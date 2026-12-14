@@ -17,10 +17,11 @@ use serde_json::{Map, Value, json};
 use super::request::{APPLY_PATCH, ITEM_ID_KEY};
 use crate::anthropic::INVALID_JSON_KEY;
 use crate::anthropic::sse::Decoder;
+use crate::cache::RequestCache;
 use crate::errors::classify_openai;
 use crate::provider::{ProviderError, StreamEvent};
 
-fn error(class: ErrorClass, message: impl Into<String>) -> ProviderError {
+fn error(class: ErrorClass, message: impl Into<Box<str>>) -> ProviderError {
     ProviderError {
         class,
         status: None,
@@ -29,7 +30,7 @@ fn error(class: ErrorClass, message: impl Into<String>) -> ProviderError {
     }
 }
 
-fn invalid(message: impl Into<String>) -> ProviderError {
+fn invalid(message: impl Into<Box<str>>) -> ProviderError {
     error(ErrorClass::Invalid, message)
 }
 
@@ -40,20 +41,20 @@ fn count(v: &Value) -> u64 {
 /// A `ResponseUsage` as Fusor's `Usage`. `input_tokens` includes the cached and the
 /// written tokens, so ordinary input is what is left. Writes the per-TTL breakdown does
 /// not cover go to the 30-minute tier, the API's default, which is the short tier
-/// (Ruling P4). `output_tokens` already counts the reasoning tokens.
-pub(super) fn usage(u: &Value) -> Usage {
+/// (Ruling P4). Earlier models have only `auto`. `output_tokens` includes reasoning.
+fn usage(u: &Value, cache: RequestCache) -> Usage {
     let details = &u["input_tokens_details"];
     let cached = count(&details["cached_tokens"]);
     let written = count(&details["cache_write_tokens"]);
     let by_ttl = &details["cache_write_tokens_details"];
     let long = count(&by_ttl["ttl_12h_tokens"]);
     let short = count(&by_ttl["ttl_30m_tokens"]).max(written.saturating_sub(long));
+    let cache_writes = cache.split_writes(short, long);
     Usage {
         input: count(&u["input_tokens"])
             .saturating_sub(cached)
-            .saturating_sub(short.saturating_add(long)),
-        cache_write_5m: short,
-        cache_write_1h: long,
+            .saturating_sub(cache_writes.total()),
+        cache_writes,
         cache_read: cached,
         output: count(&u["output_tokens"]),
         thinking: Some(count(&u["output_tokens_details"]["reasoning_tokens"])),
@@ -61,8 +62,8 @@ pub(super) fn usage(u: &Value) -> Usage {
 }
 
 /// The state of one response as its events arrive.
-#[derive(Default)]
 struct Accumulator {
+    cache: RequestCache,
     done: Vec<(u64, ContentBlock)>,
     tool_use: bool,
     refusal: bool,
@@ -164,7 +165,7 @@ impl Accumulator {
                 done.sort_by_key(|(index, _)| *index);
                 out.push_back(Ok(StreamEvent::Done {
                     stop: self.stop(response),
-                    usage: usage(&response["usage"]),
+                    usage: usage(&response["usage"], self.cache),
                     message: Message {
                         role: Role::Assistant,
                         content: done.into_iter().map(|(_, b)| b).collect(),
@@ -176,7 +177,7 @@ impl Accumulator {
                 let class = classify_openai(None, &HeaderMap::new(), data);
                 let mut e = error(class, data);
                 let u = &event["response"]["usage"];
-                e.usage = u.is_object().then(|| usage(u));
+                e.usage = u.is_object().then(|| usage(u, self.cache));
                 return Err(e);
             }
             _ => {}
@@ -203,7 +204,10 @@ impl<S> State<S> {
 /// Parses a Responses API event stream. The stream ends after `Done` or after its first
 /// error, which carries the billed usage when a failed response reports it. Bytes that
 /// stop before the response ends, or a transport error, yield `Dropped`.
-pub fn events<S, B, E>(input: S) -> BoxStream<'static, Result<StreamEvent, ProviderError>>
+pub fn events<S, B, E>(
+    input: S,
+    cache: RequestCache,
+) -> BoxStream<'static, Result<StreamEvent, ProviderError>>
 where
     S: Stream<Item = Result<B, E>> + Send + Unpin + 'static,
     B: AsRef<[u8]>,
@@ -212,7 +216,12 @@ where
     let state = State {
         input,
         decoder: Decoder::default(),
-        acc: Accumulator::default(),
+        acc: Accumulator {
+            cache,
+            done: Vec::new(),
+            tool_use: false,
+            refusal: false,
+        },
         queue: VecDeque::new(),
         over: false,
     };
@@ -260,10 +269,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusor_protocol::{CacheTier, CacheTtl, ProviderId};
+
+    fn cache() -> RequestCache {
+        RequestCache::new(ProviderId::OpenAi, "gpt-6-luna", CacheTtl::OneHour)
+    }
 
     async fn run(body: &str) -> Vec<Result<StreamEvent, ProviderError>> {
         let chunks: Vec<Result<Vec<u8>, String>> = vec![Ok(body.as_bytes().to_vec())];
-        events(stream::iter(chunks)).collect().await
+        events(stream::iter(chunks), cache()).collect().await
     }
 
     fn sse(events: &[&str]) -> String {
@@ -304,12 +318,17 @@ mod tests {
 
     #[test]
     fn writes_the_breakdown_misses_go_to_the_short_tier() {
-        let u = usage(&json!({
-            "input_tokens": 100,
-            "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 50},
-            "output_tokens": 1,
-        }));
-        assert_eq!((u.input, u.cache_write_5m, u.cache_write_1h), (40, 50, 0));
+        let u = usage(
+            &json!({
+                "input_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 10, "cache_write_tokens": 50},
+                "output_tokens": 1,
+            }),
+            cache(),
+        );
+        assert_eq!(u.input, 40);
+        assert_eq!(u.cache_writes.get(CacheTier::M30), 50);
+        assert_eq!(u.cache_writes.get(CacheTier::H12), 0);
         assert_eq!(u.thinking, Some(0));
     }
 }

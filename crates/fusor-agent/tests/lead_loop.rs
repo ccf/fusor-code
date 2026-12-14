@@ -16,8 +16,8 @@ use fusor_agent::{
 use fusor_config::{ConfigPaths, InstructionFile, LoadReason, OnDemand, Scope, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay, UNATTENDED_PREFIX};
 use fusor_protocol::{
-    AgentRole, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message, ModelRef,
-    ProviderId, Role, SessionOutcome, StopReason, Usage,
+    AgentRole, CacheTier, CacheTtl, ContentBlock, Decision, Effort, ErrorClass, LogEvent, Message,
+    ModelRef, ProviderId, Role, SessionOutcome, StopReason, Usage,
 };
 use fusor_provider::anthropic::build_body;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
@@ -61,8 +61,7 @@ fn rates() -> Rates {
         input: d("5"),
         output: d("25"),
         cache_read: d("0.5"),
-        cache_write_5m: d("6.25"),
-        cache_write_1h: d("10"),
+        cache_write: [(CacheTier::M5, d("6.25")), (CacheTier::H1, d("10"))].into(),
     }
 }
 
@@ -1082,9 +1081,8 @@ async fn every_turn_logged_with_usage_and_cost() {
     let e = env();
     let u1 = Usage {
         input: 1_000,
-        cache_write_1h: 3_000,
         output: 200,
-        ..Usage::default()
+        ..Usage::with_write(CacheTier::H1, 3_000)
     };
     let u2 = Usage {
         input: 50,
