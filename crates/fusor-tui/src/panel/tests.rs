@@ -1281,7 +1281,6 @@ async fn a_short_terminal_with_a_full_panel_keeps_the_approval_command() {
 fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let mut screen = layout(80, 24);
     let e = env();
-    fs::write(e.root.join("a.txt"), "old\n").unwrap();
     let (mut a, _rx) = bare_app(&e, true);
     let rows: Vec<TaskRow> = (1..=8).map(|i| row(i, TaskState::Running)).collect();
     a.on_tasks(rows, vec![]);
@@ -1341,11 +1340,11 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     a.editor.set(&draft);
 
     let (tx, _waiter) = tokio::sync::oneshot::channel();
-    // A path too long for one row, so the card does not fit whatever the temp directory's
-    // length.
-    let file = format!("{}/a.txt", "nested".repeat(14));
+    // With a one-row working directory, a two-row path lets the full card fit
+    // exactly. Force a third row at 78 columns per indented line.
+    let file = format!("{}/a.txt", "nested".repeat(26));
     let edit = json!({"file_path": file, "old_string": "old", "new_string": "new"});
-    a.on_request(sidekick_req(&e.root, "Edit", edit), tx);
+    a.on_request(sidekick_req(Path::new("/repo"), "Edit", edit), tx);
     let s = screen(&a);
     let all = s.join("\n");
     assert!(has(&s, "+3 more"), "{all}");
