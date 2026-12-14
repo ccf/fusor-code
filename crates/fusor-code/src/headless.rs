@@ -890,7 +890,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         Err(e) => {
             eprintln!("fusor: {e}");
             return match e {
-                SessionError::Price(_) => exit::USAGE,
+                SessionError::Price(_) | SessionError::ProviderMismatch { .. } => exit::USAGE,
                 SessionError::Store(_) => exit::FAILED,
             };
         }

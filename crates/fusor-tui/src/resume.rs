@@ -2,12 +2,14 @@
 //! over this folder's sessions that `fusor --resume` and `/resume` open.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_protocol::{ContentBlock, LogEvent, Role};
+use fusor_provider::pricing::PriceTable;
+use fusor_secrets::Scanner;
 use fusor_store::{LogRecord, SessionId, SessionStore};
 use fusor_supervisor::reconcile::ReconcileReport;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
@@ -30,6 +32,20 @@ pub struct Resumed {
     pub reconciled: Option<ReconcileReport>,
 }
 
+/// The same correction for the lead's system prompt and the chat. The original
+/// environment block remains in the conversation after a resume.
+pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
+    if was == cwd {
+        return None;
+    }
+    let note = format!(
+        "Working directory is now {} (was {})",
+        cwd.display(),
+        was.display()
+    );
+    Some(scanner.redact(&note).text)
+}
+
 /// The prompt of the last answered request in `records`, in tokens: the status line's
 /// context when a session is resumed.
 pub fn last_context(records: &[LogRecord]) -> Option<u64> {
@@ -45,7 +61,7 @@ pub fn last_context(records: &[LogRecord]) -> Option<u64> {
 /// The person's messages, the lead's answers and each tool call's row with its output are
 /// shown; the runtime's own messages (the environment block, instruction files, events)
 /// and a compaction's summary are not.
-pub fn transcript_tail(records: &[LogRecord], cwd: &Path) -> Vec<Row> {
+pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> Vec<Row> {
     let mut t = Transcript::default();
     let mut tools = ToolRows::default();
     // As `rebuild_requests` reads it: the next turn after `CompactionStarted` with one more
@@ -62,7 +78,7 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path) -> Vec<Row> {
                     if let ContentBlock::Text { text, .. } = b
                         && !runtime_block(text)
                     {
-                        t.user(text);
+                        t.user(&scanner.redact(text).text);
                     }
                 }
             }
@@ -80,7 +96,7 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path) -> Vec<Row> {
                 }
                 for b in &message.content {
                     if let ContentBlock::Text { text, .. } = b {
-                        t.delta(text);
+                        t.delta(&scanner.redact(text).text);
                         t.block_done();
                     }
                 }
@@ -89,7 +105,24 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path) -> Vec<Row> {
                 id, name, input, ..
             } => {
                 t.block_done();
-                tools.call(id, name, input.clone(), (None, false), false, cwd);
+                // Labels and diffs use the input's string fields. Scan the display
+                // copy before they split lines, shorten paths or highlight code.
+                let mut input = input.clone();
+                if let Some(fields) = input.as_object_mut() {
+                    for field in fields.values_mut() {
+                        if let serde_json::Value::String(text) = field {
+                            *text = scanner.redact(text).text;
+                        }
+                    }
+                }
+                tools.call(
+                    id,
+                    &scanner.redact(name).text,
+                    input,
+                    (None, false),
+                    false,
+                    cwd,
+                );
             }
             LogEvent::ToolResult {
                 id,
@@ -99,7 +132,7 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path) -> Vec<Row> {
                 ..
             } => {
                 let took = Some(Duration::from_millis(*duration_ms));
-                t.rows(tools.result_took(id, *is_error, content, took));
+                t.rows(tools.result_took(id, *is_error, &scanner.redact(content).text, took));
             }
             LogEvent::SessionResumed { .. } => t.note("resumed"),
             _ => {}
@@ -156,15 +189,35 @@ pub struct Choice {
     pub prompt: String,
     /// When its log was last written.
     pub last: DateTime<Utc>,
-    /// The lead's own spend, in USD.
-    pub spend: Decimal,
+    /// The lead's own spend in USD, when every billed attempt has a price.
+    pub spend: Option<Decimal>,
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn first_prompt(log: &[LogRecord]) -> Option<&str> {
+    log.iter().find_map(|r| match &r.event {
+        LogEvent::HistoryMessage { message } if message.role == Role::User => {
+            message.content.iter().find_map(|b| match b {
+                ContentBlock::Text { text, .. } if !runtime_block(text) => Some(text.as_str()),
+                _ => None,
+            })
+        }
+        _ => None,
+    })
 }
 
 /// The lead sessions started in the project at `root`, newest first, each with its first
 /// prompt, when it was last active and what the lead spent. Sessions whose log cannot be
 /// read, or that never got a prompt, are left out.
-pub fn choices(store: &SessionStore, root: &Path) -> Vec<Choice> {
-    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+pub fn choices(
+    store: &SessionStore,
+    root: &Path,
+    scanner: &Scanner,
+    prices: &PriceTable,
+) -> Vec<Choice> {
     let root = canonical(root);
     let Ok(list) = store.sessions() else {
         return Vec::new();
@@ -175,24 +228,13 @@ pub fn choices(store: &SessionStore, root: &Path) -> Vec<Choice> {
         .filter(|(_, m)| m.parent.is_none() && canonical(&m.project_root) == root)
         .filter_map(|(id, meta)| {
             let log = store.read_log(id).ok()?;
-            let prompt = log.iter().find_map(|r| match &r.event {
-                LogEvent::HistoryMessage { message } if message.role == Role::User => {
-                    message.content.iter().find_map(|b| match b {
-                        ContentBlock::Text { text, .. } if !runtime_block(text) => {
-                            Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
-                        }
-                        _ => None,
-                    })
-                }
-                _ => None,
-            })?;
-            let spend = log
-                .iter()
-                .map(|r| match &r.event {
-                    LogEvent::ModelTurn { cost_usd, .. } => *cost_usd,
-                    _ => Decimal::ZERO,
-                })
-                .sum();
+            let prompt = scanner
+                .redact(first_prompt(&log)?)
+                .text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let spend = fusor_agent::billed_costs(&log, prices).sum();
             let last = log.last().map_or(meta.created_at, |r| r.ts);
             Some(Choice {
                 id: *id,
@@ -208,8 +250,29 @@ pub fn choices(store: &SessionStore, root: &Path) -> Vec<Choice> {
 
 /// `fusor --continue`'s session: the latest lead session started in the project at `root`
 /// that got a message. One opened and left without a message has nothing to continue.
-pub fn latest(store: &SessionStore, root: &Path) -> Option<SessionId> {
-    choices(store, root).into_iter().map(|c| c.id).max()
+/// A newer unreadable log or metadata file could hide the session the person meant.
+pub fn latest(store: &SessionStore, root: &Path) -> Result<Option<SessionId>, String> {
+    let root = canonical(root);
+    let list = store.sessions().map_err(|e| e.to_string())?;
+    let mut latest = None;
+    for (id, meta) in list.sessions.into_iter().rev() {
+        if meta.parent.is_some() || canonical(&meta.project_root) != root {
+            continue;
+        }
+        let log = store
+            .read_log(&id)
+            .map_err(|e| format!("cannot read session {id}: {e}"))?;
+        if first_prompt(&log).is_some() {
+            latest = Some(id);
+            break;
+        }
+    }
+    if let Some((name, reason)) = list.unreadable.last()
+        && name.parse::<SessionId>().ok() > latest
+    {
+        return Err(format!("cannot read session {name}: {reason}"));
+    }
+    Ok(latest)
 }
 
 /// The tags of the blocks the runtime puts in a user message beside the person's: the
@@ -309,12 +372,10 @@ impl Picker {
             .min(self.choices.len().saturating_sub(Self::ROWS));
         for (i, c) in self.choices.iter().enumerate().skip(first).take(Self::ROWS) {
             let mark = if i == self.selected { "›" } else { " " };
-            let line = format!(
-                "{mark} {} · ${} · {}",
-                ago(c.last, now),
-                c.spend.round_dp(2),
-                c.prompt
-            );
+            let spend = c
+                .spend
+                .map_or_else(|| "unknown".into(), |s| format!("${}", s.round_dp(2)));
+            let line = format!("{mark} {} · {spend} · {}", ago(c.last, now), c.prompt);
             out.push(line.chars().take(usize::from(width)).collect());
         }
         out

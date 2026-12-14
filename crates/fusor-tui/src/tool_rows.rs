@@ -74,20 +74,20 @@ impl ToolRows {
         self.result_took(id, is_error, content, None)
     }
 
-    /// [`ToolRows::result`], with how long the call took when it is known otherwise, such
-    /// as from the log of a session being resumed.
+    /// [`ToolRows::result`], with the logged duration for a replayed call. Only live
+    /// calls can leave hidden rows for Ctrl+O to reveal.
     pub fn result_took(
         &mut self,
         id: &str,
         is_error: bool,
         content: &str,
-        took: Option<Duration>,
+        logged_duration: Option<Duration>,
     ) -> Vec<Row> {
         let Some(n) = self.running.iter().position(|c| c.id == id) else {
             return Vec::new();
         };
         let call = self.running.remove(n);
-        let took = elapsed(took.unwrap_or_else(|| call.started.elapsed()));
+        let took = elapsed(logged_duration.unwrap_or_else(|| call.started.elapsed()));
         let (mark, kind) = if is_error {
             ("✗", Kind::ToolErr)
         } else {
@@ -122,6 +122,11 @@ impl ToolRows {
         // expanded nothing is held: Ctrl+O showed it.
         if self.expanded {
             rows.extend(hidden);
+        } else if !hidden.is_empty() && logged_duration.is_some() {
+            rows.push(Row::new(
+                Kind::Note,
+                format!("  … {what} in the session log"),
+            ));
         } else if !hidden.is_empty() {
             rows.push(Row::new(
                 Kind::Note,

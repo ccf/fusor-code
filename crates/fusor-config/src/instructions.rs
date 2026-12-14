@@ -196,6 +196,19 @@ impl OnDemand {
         }
     }
 
+    /// Marks an instruction from the session log as loaded without reading its body again.
+    pub fn mark_loaded(&mut self, path: &Path, fs: &dyn ReadFs) {
+        let real = match self.rules.iter().find(|rule| rule.path == path) {
+            Some(rule) => rule.real.clone(),
+            None => match locate(fs, path, Some(&self.loader.project_root)) {
+                Located::Found(real) => real,
+                Located::Missing => normalize(path),
+                Located::Skipped(_) => return,
+            },
+        };
+        self.loader.seen.insert(real);
+    }
+
     /// The instruction files that `touched` (absolute, or relative to `cwd`) brings in
     /// and that have not loaded yet: nested `CLAUDE.md` files from the shallowest
     /// directory down, then matching rules in index order. Directories on the launch walk

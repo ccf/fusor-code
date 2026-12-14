@@ -83,7 +83,7 @@ pub fn run(args: RunArgs) -> u8 {
 
 /// The session `target` names: `None` for a new one, or when the person cancels the picker.
 fn find(target: Target) -> Result<Option<SessionId>, u8> {
-    let (store, root) = match target {
+    let (store, process) = match target {
         Target::New => return Ok(None),
         Target::Id(id) => return Ok(Some(id)),
         Target::Latest | Target::Pick => {
@@ -92,22 +92,34 @@ fn find(target: Target) -> Result<Option<SessionId>, u8> {
                 eprintln!("fusor: {e}");
                 exit::FAILED
             })?;
-            (store, process.paths.project_root)
+            (store, process)
         }
     };
+    let root = &process.paths.project_root;
     if matches!(target, Target::Latest) {
-        return match fusor_tui::resume::latest(&store, &root) {
-            Some(id) => Ok(Some(id)),
-            None => {
+        return match fusor_tui::resume::latest(&store, root) {
+            Ok(Some(id)) => Ok(Some(id)),
+            Err(e) => {
+                eprintln!("fusor: --continue: {e}. Use --resume to choose a session");
+                Err(exit::FAILED)
+            }
+            Ok(None) => {
                 eprintln!("fusor: no earlier session in this folder to continue");
                 Err(exit::FAILED)
             }
         };
     }
-    fusor_tui::resume::pick(fusor_tui::resume::choices(&store, &root)).map_err(|e| {
-        eprintln!("fusor: cannot show the session picker: {e}");
-        exit::FAILED
-    })
+    let (_, scanner) = launch::keys_and_scanner(&process);
+    let prices = stats::prices(&process.paths.fusor_dir).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    })?;
+    fusor_tui::resume::pick(fusor_tui::resume::choices(&store, root, &scanner, &prices)).map_err(
+        |e| {
+            eprintln!("fusor: cannot show the session picker: {e}");
+            exit::FAILED
+        },
+    )
 }
 
 /// One chat, new or resuming `resume`, to its end: its exit code, and the session to run

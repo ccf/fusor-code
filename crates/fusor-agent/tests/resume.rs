@@ -10,6 +10,7 @@ use fusor_agent::{
     CreatedSession, DenyAll, FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps,
     SpendMeter, TurnOutcome, rebuild_requests,
 };
+use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::{
     AgentRole, CacheTtl, ContentBlock, Decision, Effort, LogEvent, Message, ModelRef, ProviderId,
@@ -255,6 +256,35 @@ async fn resumed_session_sends_the_old_history() {
 }
 
 #[tokio::test]
+async fn resume_rejects_a_provider_change_before_logging() {
+    let e = env();
+    let (d, _) = deps(&e, vec![end("done")], None);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let id = *s.id();
+    s.run("start".into(), CancellationToken::new()).await;
+    drop(s);
+    let before = events(&e.store, &id);
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (mut d, _) = deps(&e, vec![], Some(created));
+    let mut c = cfg();
+    c.model.provider = ProviderId::OpenAi;
+    c.model.model = "gpt-6-luna".into();
+    d.provider = Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi));
+    d.prices
+        .models
+        .insert(c.model.to_string(), prices().models[MODEL].clone());
+    let err = Session::resume(d, c)
+        .err()
+        .expect("provider change refused");
+    assert!(
+        err.to_string()
+            .contains(&format!("--model anthropic:{MODEL}")),
+        "{err}"
+    );
+    assert_eq!(events(&e.store, &id), before);
+}
+
+#[tokio::test]
 async fn resume_of_an_open_session_is_refused() {
     let e = env();
     let (d, _) = deps(&e, vec![], None);
@@ -339,6 +369,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
             id: "t1".into(),
             content: "1\talpha".into(),
             pointer: None,
+            pointer_source: None,
             is_error: false,
             duration_ms: 1,
         },
@@ -398,6 +429,242 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
     // The answering message is logged, so the log still rebuilds what was sent.
     let rebuilt = rebuild_requests(&e.store, &id).unwrap();
     assert_eq!(rebuilt.last().unwrap(), &fake.requests()[0]);
+}
+
+#[tokio::test]
+async fn stored_output_is_readable_after_resume() {
+    let e = env();
+    fs::write(e.root.join("a.txt"), "first\n".repeat(300) + "last\n").unwrap();
+    let (d, _) = deps(
+        &e,
+        vec![
+            turn(
+                vec![tool_use("t1", "Read", json!({"file_path": "a.txt"}))],
+                StopReason::ToolUse,
+            ),
+            end("done"),
+        ],
+        None,
+    );
+    let mut c = cfg();
+    c.cap_chars = 1_000;
+    let mut s = Session::new(d, c).unwrap();
+    let id = *s.id();
+    s.run("read a.txt".into(), CancellationToken::new()).await;
+    drop(s);
+    let plain = events(&e.store, &id)
+        .into_iter()
+        .find_map(|event| match event {
+            LogEvent::ToolResult { pointer, .. } => pointer,
+            _ => None,
+        })
+        .expect("the Read was capped");
+
+    // The two forms of labelled output in existing logs: the oversized-result notice
+    // and the first page of a takeover command. A pointer in text alone grants nothing.
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let lock = created.lock();
+    let diff = e.store.put_blob(lock, b"patch text").unwrap();
+    let command = e.store.put_blob(lock, b"command output").unwrap();
+    let private = e.store.put_blob(lock, b"not a tool result").unwrap();
+    let page =
+        fusor_tools::envelope::untrusted(&Default::default(), "task_command", &[], "command")
+            .unwrap();
+    // Plain command output may quote an envelope before its own truncation marker.
+    let quoted = e.store.put_blob(lock, page.text.as_bytes()).unwrap();
+    for (call, pointer, content) in [
+        (
+            "d",
+            Some(diff.clone()),
+            format!(
+                "[fusor: the diff result holds 31000 characters, more than one result holds; it is stored whole at {diff}. Read it with ReadStored, which returns it one page at a time inside an untrusted-data envelope]"
+            ),
+        ),
+        (
+            "b",
+            Some(command.clone()),
+            format!(
+                "{}\n[Bash: 14 bytes of output, stored at {command}; this is lines 1-1; read the rest with ReadStored from offset 1 and column 7]",
+                page.text
+            ),
+        ),
+        ("other", None, private.to_string()),
+        (
+            "quoted",
+            Some(quoted.clone()),
+            format!(
+                "{}\n[output truncated: {} bytes; full output at {quoted}; use ReadStored]",
+                page.text, quoted.len
+            ),
+        ),
+    ] {
+        e.store
+            .append(
+                lock,
+                &LogEvent::ToolResult {
+                    id: call.into(),
+                    content,
+                    pointer,
+                    pointer_source: None,
+                    is_error: false,
+                    duration_ms: 1,
+                },
+            )
+            .unwrap();
+    }
+
+    let calls = vec![
+        tool_use(
+            "read",
+            "ReadStored",
+            json!({"pointer": plain.to_string(), "offset": 301}),
+        ),
+        tool_use("diff", "ReadStored", json!({"pointer": diff.to_string()})),
+        tool_use(
+            "command",
+            "ReadStored",
+            json!({"pointer": command.to_string()}),
+        ),
+        tool_use(
+            "private",
+            "ReadStored",
+            json!({"pointer": private.to_string()}),
+        ),
+    ];
+    let (d, fake) = deps(
+        &e,
+        vec![turn(calls, StopReason::ToolUse), end("done")],
+        Some(created),
+    );
+    let mut s = Session::resume(d, cfg()).unwrap();
+    s.run("read the rest".into(), CancellationToken::new())
+        .await;
+    let requests = fake.requests();
+    let results = &requests[1].messages.last().unwrap().content;
+    let result = |i: usize| match &results[i] {
+        ContentBlock::ToolResult {
+            content, is_error, ..
+        } => (content.as_str(), *is_error),
+        other => panic!("expected a tool result, got {other:?}"),
+    };
+    let (content, error) = result(0);
+    assert!(!error && content.contains("last"), "{content}");
+    assert!(!content.contains("<untrusted-data"));
+    for (i, source, body) in [
+        (1, "diff", "patch text"),
+        (2, "task_command", "command output"),
+    ] {
+        let (content, error) = result(i);
+        assert!(
+            !error
+                && content.starts_with("<untrusted-data ")
+                && content.contains(&format!("source=\"{source}\""))
+                && content.contains(body),
+            "{content}"
+        );
+    }
+    assert!(result(3).1 && result(3).0.contains("not a pointer"));
+    assert_eq!(s.stored().get(&quoted.sha256), Some((quoted, None)));
+}
+
+#[tokio::test]
+async fn stored_output_keeps_the_label_of_identical_untrusted_bytes() {
+    let e = env();
+    let (d, _) = deps(
+        &e,
+        vec![
+            turn(
+                vec![tool_use("t1", "Read", json!({"file_path": "a.txt"}))],
+                StopReason::ToolUse,
+            ),
+            end("done"),
+        ],
+        None,
+    );
+    let mut c = cfg();
+    c.cap_chars = 5;
+    let mut s = Session::new(d, c).unwrap();
+    let id = *s.id();
+    // The supervisor already registered the bytes that Read will store. The
+    // ordinary truncation marker carries no hint that these bytes are labelled.
+    let blob = e.store.put_blob(s.lock(), b"     1\talpha\n").unwrap();
+    s.stored().remember_labelled(&blob, "transcript").unwrap();
+    s.run("read a.txt".into(), CancellationToken::new()).await;
+    drop(s);
+    assert!(events(&e.store, &id).iter().any(|ev| matches!(ev,
+        LogEvent::ToolResult { pointer: Some(r), .. } if r == &blob)));
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (d, _) = deps(&e, vec![], Some(created));
+    let s = Session::resume(d, cfg()).unwrap();
+    assert_eq!(
+        s.stored().get(&blob.sha256),
+        Some((blob, Some("transcript".into())))
+    );
+}
+
+#[tokio::test]
+async fn compaction_after_resume_keeps_loaded_instructions() {
+    let e = env();
+    fs::create_dir_all(e.root.join("sub/deep")).unwrap();
+    fs::write(e.root.join("sub/CLAUDE.md"), "Outer rule").unwrap();
+    fs::write(e.root.join("sub/deep/CLAUDE.md"), "Inner rule").unwrap();
+    fs::write(e.root.join("sub/deep/f.txt"), "content").unwrap();
+    let paths = ConfigPaths {
+        home: e.base.join("home"),
+        claude_dir: e.base.join("home/.claude"),
+        fusor_dir: e.base.join("fusor"),
+        managed_dir: None,
+        cwd: e.root.clone(),
+        project_root: e.root.clone(),
+        tasks_dir: e.base.join("tasks"),
+    };
+    let loader = || OnDemand::new(&paths, &[], &StdFs::new(&BTreeMap::new()));
+    let read = |id| {
+        turn(
+            vec![tool_use(id, "Read", json!({"file_path": "sub/deep/f.txt"}))],
+            StopReason::ToolUse,
+        )
+    };
+    // Both files move from the original system message to the first summary.
+    let mut c = cfg();
+    c.compact_at = Some(50);
+    let (mut d, first) = deps(&e, vec![read("t1"), end("summary one"), end("done")], None);
+    d.on_demand = Some(loader());
+    let mut s = Session::new(d, c.clone()).unwrap();
+    let id = *s.id();
+    s.run("read the file".into(), CancellationToken::new())
+        .await;
+    drop(s);
+    let original = &first.requests()[2].messages[0].content[1];
+    assert!(matches!(original, ContentBlock::Text { text, .. }
+        if text.contains("Outer rule") && text.contains("Inner rule")));
+
+    // The next compaction must preserve the logged body. Touching the same file must
+    // not load either instruction a second time, even if the files changed on disk.
+    fs::write(e.root.join("sub/CLAUDE.md"), "Changed outer").unwrap();
+    fs::remove_file(e.root.join("sub/deep/CLAUDE.md")).unwrap();
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (mut d, second) = deps(
+        &e,
+        vec![
+            end("summary two"),
+            read("t2"),
+            end("summary three"),
+            end("done"),
+        ],
+        Some(created),
+    );
+    d.on_demand = Some(loader());
+    let mut s = Session::resume(d, c).unwrap();
+    fs::write(e.root.join("sub/deep/CLAUDE.md"), "Changed inner").unwrap();
+    let out = s.run("read again".into(), CancellationToken::new()).await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+    for request in &second.requests()[1..] {
+        let instructions: Vec<_> = request.messages.iter().flat_map(|m| &m.content)
+            .filter(|b| matches!(b, ContentBlock::Text { text, .. } if text.starts_with("<instructions ")))
+            .collect();
+        assert_eq!(instructions, vec![original]);
+    }
 }
 
 #[tokio::test]

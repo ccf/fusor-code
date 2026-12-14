@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use fusor_agent::{
     Answered, ApprovalRequest, Approver, ChannelApprover, CreatedSession, DenyAll, LeadConfig,
-    ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at,
+    ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at, lead_system_prompt,
 };
 use fusor_config::{OnDemand, TrustState, load_launch_instructions, load_settings};
 use fusor_git::UserRepo;
@@ -22,7 +22,7 @@ use fusor_provider::openai::OpenAiProvider;
 use fusor_provider::openrouter::OpenRouterProvider;
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{RetryPolicy, SystemClock};
-use fusor_provider::{MissingProvider, Provider, Providers};
+use fusor_provider::{MissingProvider, Provider, Providers, SystemBlock};
 use fusor_secrets::{KnownSecrets, Scanner};
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::reconcile::{self, ReconcileReport};
@@ -35,9 +35,9 @@ use url::Url;
 
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
-    DelegationIn, Land, LoadOptions, RunArgs, built, cache_tier, cancel_on_signals, choose_models,
-    destinations, key_var, policy_loader, provider_keys, run_limits, run_profile, start_delegation,
-    stored_keys,
+    DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_tier, cancel_on_signals,
+    choose_models, destinations, key_var, policy_loader, provider_keys, run_limits, run_profile,
+    start_delegation, stored_keys,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
@@ -103,6 +103,14 @@ pub(crate) async fn prepare_resumed(args: &RunArgs, id: SessionId) -> Result<Lau
 /// [`prepare`] for the working directory and environment `launch` holds.
 async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result<Launch, u8> {
     prepare_resuming(launch, args, kind, None).await
+}
+
+/// The picker runs before the session is chosen. Give it the same scanner as
+/// the chat, including every provider key found (Rulings S9 and P8).
+pub(crate) fn keys_and_scanner(launch: &Process) -> (ProviderKeys, Arc<Scanner>) {
+    let keys = provider_keys(&launch.env, &stored_keys(&launch.paths.fusor_dir));
+    let scanner = Scanner::new(KnownSecrets::from_env(&launch.env, &keys.secrets()));
+    (keys, Arc::new(scanner))
 }
 
 /// [`prepare_in`], continuing the session `resume` when it is given.
@@ -193,7 +201,7 @@ async fn prepare_resuming(
 
     // The keys decide the default pairing, so they are found first: the environment's,
     // then the credentials file's (Ruling P8).
-    let keys = provider_keys(&launch.env, &stored_keys(&paths.fusor_dir));
+    let (keys, scanner) = keys_and_scanner(&launch);
     // Delegation needs a git repository, so outside one no sidekick is chosen, priced, keyed
     // or named as a destination.
     let discovered = UserRepo::discover(root);
@@ -220,6 +228,21 @@ async fn prepare_resuming(
         );
     }
     let model = lead.model;
+    // On resume, direct the person to the original provider before asking for a
+    // price or a key for a model that cannot use this history.
+    let open_store = || {
+        SessionStore::open(&paths.fusor_dir).map_err(|e| {
+            eprintln!("fusor: {e}");
+            exit::FAILED
+        })
+    };
+    let resumed_store = if let Some(id) = &resume {
+        let store = open_store()?;
+        resumable(&store, id, root, model.provider)?;
+        Some(store)
+    } else {
+        None
+    };
     if let Err(e) = built(&model) {
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
@@ -310,13 +333,7 @@ async fn prepare_resuming(
         Some(p) => Some(print_prompt(p)?),
         None => None,
     };
-    // The run's one scanner: the launch environment's secret values and every provider key
-    // found (Rulings S9 and P8). A prompt holding one is refused before anything is logged
-    // or sent (Ruling S10).
-    let scanner = Arc::new(Scanner::new(KnownSecrets::from_env(
-        &launch.env,
-        &keys.secrets(),
-    )));
+    // A prompt holding a known secret is refused before anything is logged or sent (Ruling S10).
     if let Some(prompt) = &prompt
         && let Err(e) = check_input(&scanner, prompt)
     {
@@ -336,14 +353,10 @@ async fn prepare_resuming(
                 eprintln!("fusor: {e}; fix or remove it");
                 exit::USAGE
             })?;
-    let store = SessionStore::open(&paths.fusor_dir).map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::FAILED
-    })?;
-    let store = Arc::new(store);
-    if let Some(id) = &resume {
-        resumable(&store, id, root)?;
-    }
+    let store = Arc::new(match resumed_store {
+        Some(store) => store,
+        None => open_store()?,
+    });
     // Listening before any session or sidekick exists, so an early signal still ends the
     // run cleanly. Only the handler cancels this token: a normal end never does (Ruling 64).
     let cancel = CancellationToken::new();
@@ -516,6 +529,8 @@ async fn prepare_resuming(
     {
         meter.charge(spent);
     }
+    let cwd_note = resume
+        .and_then(|_| fusor_tui::resume::cwd_note(&lead_session.meta().cwd, &paths.cwd, &scanner));
     let tools = delegation.tools();
     let on_demand = (view.state_for(root) == TrustState::Trusted)
         .then(|| OnDemand::new(paths, &instructions, &launch.fs));
@@ -575,6 +590,11 @@ async fn prepare_resuming(
         }
         None => None,
     };
+    if let Some(text) = cwd_note {
+        let mut system = lead_system_prompt(&deps.instructions, cfg.delegation);
+        system.push(SystemBlock { text, cache: false });
+        deps.system = Some(system);
+    }
     // The sidekicks' model only where there are sidekicks.
     let sidekick_model = sidekick_model.filter(|_| sup.is_some());
     Ok(Launch {
@@ -600,8 +620,14 @@ async fn prepare_resuming(
     })
 }
 
-/// Refuses to resume `id` unless it is a lead session started in the project at `root`.
-fn resumable(store: &SessionStore, id: &SessionId, root: &std::path::Path) -> Result<(), u8> {
+/// Checks that the session belongs to this project and the lead can replay its history
+/// before reconciliation or delegation can write anything to the session.
+fn resumable(
+    store: &SessionStore,
+    id: &SessionId,
+    root: &std::path::Path,
+    provider: ProviderId,
+) -> Result<(), u8> {
     let meta = store.meta(id).map_err(|_| {
         eprintln!("fusor: there is no session {id}");
         exit::USAGE
@@ -619,7 +645,10 @@ fn resumable(store: &SessionStore, id: &SessionId, root: &std::path::Path) -> Re
         );
         return Err(exit::USAGE);
     }
-    Ok(())
+    fusor_agent::Session::check_resume_provider(&meta, provider).map_err(|e| {
+        eprintln!("fusor: session {id}: {e}");
+        exit::USAGE
+    })
 }
 
 /// The client for `provider` at `base_url`, or at the provider's own endpoint when no
@@ -757,6 +786,95 @@ mod tests {
             let paths = ConfigPaths::from_env(&env, &self.repo_path(), &fs);
             Process { env, fs, paths }
         }
+    }
+
+    #[tokio::test]
+    async fn resume_from_another_directory_tells_the_model() {
+        use fusor_agent::{FakeProvider, ScriptedTurn, Session};
+        use fusor_protocol::{Message, Role, StopReason, Usage};
+
+        let f = Fixture::new();
+        let args = args(&["--trust", "--no-delegate"]);
+        let kind = LaunchMode::Interactive;
+        let client = f.repo_path().join("client");
+        let server = f.repo_path().join("server");
+        fs::create_dir(&client).unwrap();
+        fs::create_dir(&server).unwrap();
+        let answer = ScriptedTurn {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![],
+            },
+            usage: Usage::default(),
+            stop: StopReason::EndTurn,
+        };
+        let fake = Arc::new(FakeProvider::new(vec![Ok(answer.clone()), Ok(answer)]));
+        let id = {
+            let mut process = f.process();
+            process.paths.cwd = client.clone();
+            let mut launch = prepare_in(process, &args, kind).await.unwrap();
+            launch.deps.provider = fake.clone();
+            let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+            session.run("start".into(), launch.cancel).await;
+            *session.id()
+        };
+        let mut process = f.process();
+        process.paths.cwd = server.clone();
+        let mut launch = prepare_resuming(process, &args, kind, Some(id))
+            .await
+            .unwrap();
+        launch.deps.provider = fake.clone();
+        let mut session = Session::resume(launch.deps, launch.cfg).unwrap();
+        session.run("go on".into(), launch.cancel).await;
+        let requests = fake.requests();
+        let note = format!(
+            "Working directory is now {} (was {})",
+            server.display(),
+            client.display()
+        );
+        assert!(requests[1].system.iter().any(|block| block.text == note));
+        assert!(requests[1].system.starts_with(&requests[0].system));
+    }
+
+    #[tokio::test]
+    async fn resume_on_another_provider_is_refused() {
+        use fusor_agent::{FakeProvider, ScriptedTurn, Session};
+        use fusor_protocol::{ContentBlock, Message, Role, StopReason, Usage};
+
+        let f = Fixture::new();
+        let kind = LaunchMode::Interactive;
+        let (id, store) = {
+            let mut process = f.process();
+            process.env.insert(
+                "OPENAI_API_KEY".into(),
+                process.env["ANTHROPIC_API_KEY"].clone(),
+            );
+            let flags = args(&["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"]);
+            let mut launch = prepare_in(process, &flags, kind).await.unwrap();
+            let turn = ScriptedTurn {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Raw(serde_json::json!({"type":"reasoning"}))],
+                },
+                usage: Usage::default(),
+                stop: StopReason::EndTurn,
+            };
+            launch.deps.provider =
+                Arc::new(FakeProvider::new(vec![Ok(turn)]).with_id(ProviderId::OpenAi));
+            let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+            session.run("start".into(), launch.cancel).await;
+            (*session.id(), launch.store)
+        };
+        let before = store.read_log(&id).unwrap();
+        let flags = args(&[
+            "--trust",
+            "--no-delegate",
+            "--model",
+            "anthropic:claude-opus-5-5",
+        ]);
+        let refused = prepare_resuming(f.process(), &flags, kind, Some(id)).await;
+        assert_eq!(refused.err(), Some(exit::USAGE));
+        assert_eq!(store.read_log(&id).unwrap(), before);
     }
 
     #[tokio::test]

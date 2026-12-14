@@ -246,6 +246,15 @@ impl LandingView {
     pub fn list_lines(&mut self) -> Vec<String> {
         self.later.clear();
         self.shown = None;
+        let mut out = self.listing();
+        if self.held().next().is_some() {
+            out.push("a held landing's row takes Tab: [v]iew [a]pply [r]evert [l]ater".into());
+        }
+        out
+    }
+
+    /// The landing details shared by the live and journal listings.
+    fn listing(&self) -> Vec<String> {
         if self.list.is_empty() {
             return vec!["no landings in this session yet".into()];
         }
@@ -259,9 +268,6 @@ impl LandingView {
                         .map(|s| format!("    {s}")),
                 );
             }
-        }
-        if self.held().next().is_some() {
-            out.push("a held landing's row takes Tab: [v]iew [a]pply [r]evert [l]ater".into());
         }
         out
     }
@@ -295,7 +301,8 @@ pub fn held_notes(store: &SessionStore, id: &SessionId) -> Vec<String> {
             .map(|l| {
                 let addr = format!("{}/{}", id.tag(), l.id);
                 format!(
-                    "{addr} is still held; /land lists it and `fusor land apply {addr}` lands it"
+                    "{addr} is still held; /land lists it. Use /quit to release the session lock \
+                     before running `fusor land apply {addr}`."
                 )
             })
             .collect(),
@@ -316,20 +323,19 @@ pub fn journal_lines(store: &SessionStore, id: &SessionId) -> Option<Vec<String>
             )]);
         }
     };
-    let held: Vec<LandingId> = list
-        .iter()
-        .filter(|l| matches!(l.state, LandingState::Held(_)))
-        .map(|l| l.id)
-        .collect();
-    let mut view = LandingView::default();
-    view.update(list, None);
-    let mut out = view.list_lines();
-    out.push("delegation is off in this session, so these are resolved from the shell:".into());
+    let view = LandingView {
+        list,
+        ..LandingView::default()
+    };
+    let mut out = view.listing();
+    let held = view.held_ids();
+    if !held.is_empty() {
+        out.push("Use /quit to release the session lock, then run a command in the shell.".into());
+    }
     for l in held {
         let addr = format!("{}/{l}", id.tag());
-        out.push(format!(
-            "  `fusor land apply {addr}` lands {l}, `fusor land revert {addr}` reverts it"
-        ));
+        out.push(format!("  `fusor land apply {addr}` lands {l}"));
+        out.push(format!("  `fusor land revert {addr}` reverts {l}"));
     }
     Some(out)
 }

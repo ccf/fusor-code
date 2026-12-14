@@ -313,6 +313,7 @@ fn log_events_match_golden_lines() {
             id: "toolu_1".into(),
             content: "a\nb".into(),
             pointer: Some(prefix),
+            pointer_source: None,
             is_error: false,
             duration_ms: 12,
         },

@@ -15,8 +15,8 @@ use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
     AgentRole, CacheTtl, CompactionReason, ContentBlock, Decision, Effort, ErrorClass, LogEvent,
-    Message, ModelRef, ParentRef, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason,
-    ToolSpec, UndeliveredEvent, Usage,
+    Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome,
+    StopReason, ToolSpec, UndeliveredEvent, Usage,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::errors::{RetryAction, retry_action};
@@ -43,7 +43,7 @@ use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
 use crate::live::LiveEvent;
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
-use crate::rebuild::Replay;
+use crate::rebuild::{Replay, replace_history};
 use crate::scanning::redact_framed;
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
@@ -289,6 +289,10 @@ pub struct SessionDeps {
 pub enum SessionError {
     Store(StoreError),
     Price(PriceError),
+    ProviderMismatch {
+        original: ModelRef,
+        requested: ProviderId,
+    },
 }
 
 impl fmt::Display for SessionError {
@@ -296,6 +300,14 @@ impl fmt::Display for SessionError {
         match self {
             Self::Store(e) => e.fmt(f),
             Self::Price(e) => e.fmt(f),
+            Self::ProviderMismatch {
+                original,
+                requested,
+            } => write!(
+                f,
+                "this session used {} and cannot resume on {requested}. Pass `--model {original}` to resume it.",
+                original.provider
+            ),
         }
     }
 }
@@ -305,6 +317,7 @@ impl std::error::Error for SessionError {
         match self {
             Self::Store(e) => Some(e),
             Self::Price(e) => Some(e),
+            Self::ProviderMismatch { .. } => None,
         }
     }
 }
@@ -415,6 +428,21 @@ pub struct Session {
 }
 
 impl Session {
+    /// Provider-specific blocks in the history must go back to their own provider.
+    /// Launch also checks this before reconciliation or delegation can write to the log.
+    pub fn check_resume_provider(
+        meta: &SessionMeta,
+        requested: ProviderId,
+    ) -> Result<(), SessionError> {
+        if meta.model.provider != requested {
+            return Err(SessionError::ProviderMismatch {
+                original: meta.model.clone(),
+                requested,
+            });
+        }
+        Ok(())
+    }
+
     /// Logs `SessionStarted` in `deps.session`, or in a session it creates in the store when
     /// that is `None`. Errors before writing anything if the model has no price.
     pub fn new(deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
@@ -432,16 +460,18 @@ impl Session {
     /// there is one, otherwise an error saying the session stopped before the call finished.
     /// No call is run again. Errors before writing anything if the model has no price or the
     /// log does not replay.
-    pub fn resume(deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
+    pub fn resume(mut deps: SessionDeps, cfg: LeadConfig) -> Result<Self, SessionError> {
         let Some(created) = &deps.session else {
             return Err(SessionError::Store(StoreError::Corrupt(
                 "only a reopened session can be resumed".into(),
             )));
         };
-        let mut replay = Replay::default();
-        for record in deps.store.read_log(created.id())? {
-            replay.step(&record)?;
-        }
+        Self::check_resume_provider(created.meta(), cfg.model.provider)?;
+        let replay = Replay::resume(
+            &deps.store.read_log(created.id())?,
+            &deps.prices,
+            deps.stored.get_or_insert_with(Default::default),
+        )?;
         Self::open(deps, cfg, Some(replay))
     }
 
@@ -569,8 +599,21 @@ impl Session {
             last_ok: replay.last_ok,
             compact_failed: false,
             overflowed: false,
-            placed: Vec::new(),
+            placed: replay.placed,
         };
+        if let Some(loader) = &mut session.on_demand {
+            // A single system message can carry several files from the same tool turn.
+            for (_, body) in &session.placed {
+                for file in body.split("\n</instructions>\n\n") {
+                    if let Some((path, _)) = file
+                        .strip_prefix("<instructions path=\"")
+                        .and_then(|s| s.split_once("\">\n"))
+                    {
+                        loader.mark_loaded(Path::new(path), session.fs.as_ref());
+                    }
+                }
+            }
+        }
         // A session that stopped mid-tool: every call is answered, none run again.
         if !unanswered.is_empty() {
             let content = unanswered
@@ -1338,12 +1381,7 @@ impl Session {
             messages: count(n),
             message: message.clone(),
         })?;
-        self.history.splice(..n, [message]);
-        // The summarized bodies now sit in the summary message; the others moved up with
-        // their messages.
-        for (at, _) in &mut self.placed {
-            *at = if *at < n { 0 } else { *at - n + 1 };
-        }
+        replace_history(&mut self.history, &mut self.placed, n, message);
         self.prompt_tokens = 0;
         self.last_ok = 0;
         self.show(LiveEvent::CompactionDone { accepted: true });
@@ -1437,6 +1475,12 @@ impl Session {
                 id: id.clone(),
                 content: out.content.clone(),
                 pointer: out.pointer.clone(),
+                // A plain result can point to bytes already labelled by the supervisor.
+                pointer_source: out
+                    .pointer
+                    .as_ref()
+                    .and_then(|r| self.stored.get(&r.sha256))
+                    .and_then(|(_, source)| source),
                 is_error: out.is_error,
                 duration_ms: millis(self.clock.now(), started),
             })?;

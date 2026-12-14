@@ -2,13 +2,40 @@
 
 use std::collections::HashMap;
 
-use fusor_protocol::{ContentBlock, LogEvent, Message, RequestMeta, Role};
+use fusor_protocol::{BlobRef, ContentBlock, LogEvent, Message, RequestMeta, Role};
 use fusor_provider::ModelRequest;
 use fusor_provider::prefix::parse_prefix;
+use fusor_provider::pricing::{PriceTable, turn_cost};
 use fusor_store::{LogRecord, SessionId, SessionStore, StoreError};
+use fusor_tools::StoredBlobs;
 use rust_decimal::Decimal;
 
 use crate::compact::instruction;
+
+/// The lead's billed attempts in log order, as priced by `fusor stats`. A completed
+/// turn has its own logged cost. A failure with usage needs the model requested at
+/// the time, and its cost is unknown if that model has no price.
+pub fn billed_costs(
+    log: &[LogRecord],
+    prices: &PriceTable,
+) -> impl Iterator<Item = Option<Decimal>> {
+    let mut requested = None;
+    log.iter().filter_map(move |r| {
+        match &r.event {
+            LogEvent::SessionStarted { meta } => requested = Some(&meta.model),
+            LogEvent::SessionResumed { model, .. } => requested = Some(model),
+            LogEvent::ModelTurn { cost_usd, .. } => return Some(Some(*cost_usd)),
+            LogEvent::ProviderError {
+                usage: Some(usage), ..
+            } => {
+                let price = requested.and_then(|m| prices.lookup_ref(m));
+                return Some(price.map(|p| turn_cost(p, usage)));
+            }
+            _ => {}
+        }
+        None
+    })
+}
 
 /// Every successful request of the session, rebuilt from its log and blobs, in order.
 ///
@@ -62,6 +89,8 @@ pub(crate) struct Turn {
 #[derive(Default)]
 pub(crate) struct Replay {
     pub(crate) history: Vec<Message>,
+    /// On-demand instruction bodies and their positions in the current history.
+    pub(crate) placed: Vec<(usize, String)>,
     /// The messages a compaction started summarizing, until its turn, its failed attempt or
     /// the next message.
     compacting: Option<usize>,
@@ -69,7 +98,7 @@ pub(crate) struct Replay {
     pub(crate) results: HashMap<String, (String, bool)>,
     /// Ordinary model turns, the summaries' not counted.
     pub(crate) turns: u32,
-    /// Every turn's logged cost, the summaries' included.
+    /// Known costs of all billed attempts, including summaries and failures.
     pub(crate) spend: Decimal,
     /// The prompt tokens of the last ordinary turn, reset by a compaction.
     pub(crate) prompt_tokens: u64,
@@ -78,11 +107,54 @@ pub(crate) struct Replay {
 }
 
 impl Replay {
+    /// Rebuilds a session's state, including the allowlist shared with its tools.
+    /// Only structured result pointers grant access, even across compactions.
+    pub(crate) fn resume(
+        log: &[LogRecord],
+        prices: &PriceTable,
+        stored: &StoredBlobs,
+    ) -> Result<Self, StoreError> {
+        let mut replay = Self {
+            spend: billed_costs(log, prices).flatten().sum(),
+            ..Self::default()
+        };
+        for record in log {
+            replay.step(record)?;
+            if let LogEvent::ToolResult {
+                pointer: Some(blob),
+                pointer_source,
+                content,
+                ..
+            } = &record.event
+            {
+                match pointer_source
+                    .as_deref()
+                    .or_else(|| legacy_source(content, blob))
+                {
+                    Some(source) => stored
+                        .remember_labelled(blob, source)
+                        .map_err(|e| StoreError::Corrupt(format!("seq {}: {e}", record.seq)))?,
+                    None => stored.remember(blob),
+                }
+            }
+        }
+        Ok(replay)
+    }
+
     /// Takes in one record; for a `ModelTurn`, the request it rebuilds.
     pub(crate) fn step(&mut self, record: &LogRecord) -> Result<Option<Turn>, StoreError> {
         match &record.event {
             LogEvent::HistoryMessage { message } => {
                 self.compacting = None;
+                if message.role == Role::System {
+                    for block in &message.content {
+                        if let ContentBlock::Text { text, .. } = block
+                            && text.starts_with("<instructions path=\"")
+                        {
+                            self.placed.push((self.history.len(), text.clone()));
+                        }
+                    }
+                }
                 self.history.push(message.clone());
             }
             LogEvent::CompactionStarted { messages, .. } => {
@@ -99,7 +171,7 @@ impl Replay {
                         self.history.len()
                     )));
                 }
-                self.history.splice(..n, [message.clone()]);
+                replace_history(&mut self.history, &mut self.placed, n, message.clone());
                 self.prompt_tokens = 0;
                 self.last_ok = 0;
             }
@@ -117,7 +189,6 @@ impl Replay {
                 request,
                 message,
                 usage,
-                cost_usd,
                 ..
             } => {
                 let count = request.message_count as usize;
@@ -140,7 +211,6 @@ impl Replay {
                         )));
                     }
                 };
-                self.spend += *cost_usd;
                 if summary.is_none() {
                     self.history.push(message.clone());
                     self.results.clear();
@@ -173,5 +243,43 @@ impl Replay {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+}
+
+/// Before `pointer_source`, a labelled pointer came with either the session's
+/// oversize notice or a takeover Bash page (possibly withheld).
+fn legacy_source<'a>(content: &'a str, blob: &BlobRef) -> Option<&'a str> {
+    // A plain result can itself quote either form. Its cap marker names this blob.
+    if content
+        .lines()
+        .any(|line| line.starts_with("[output truncated:") && line.contains(&format!(" at {blob}")))
+    {
+        return None;
+    }
+    if let Some(notice) = content.strip_prefix("[fusor: the ") {
+        return notice
+            .split_once(" result holds ")
+            .or_else(|| notice.split_once(" content could not be wrapped "))
+            .map(|(source, _)| source);
+    }
+    let tag = content
+        .strip_prefix("<untrusted-data id=\"")?
+        .split_once('>')?
+        .0;
+    let (_, source) = tag.split_once("\" source=\"")?;
+    Some(source.split_once('"')?.0)
+}
+
+/// In both live history and replay, summarized instructions now sit in the summary
+/// message. The rest move up with their messages in the kept tail.
+pub(crate) fn replace_history(
+    history: &mut Vec<Message>,
+    placed: &mut [(usize, String)],
+    n: usize,
+    message: Message,
+) {
+    history.splice(..n, [message]);
+    for (at, _) in placed {
+        *at = if *at < n { 0 } else { *at - n + 1 };
     }
 }

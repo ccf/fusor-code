@@ -309,24 +309,32 @@ impl<B: Backend> Chat<B> {
                 .store
                 .read_log(&id)
                 .map_err(|e| (1, format!("session {id}: {e}")))?;
+            let scanner = deps
+                .scanner
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(fusor_secrets::Scanner::empty);
             app.transcript
-                .aside(resume::transcript_tail(&log, &deps.cwd));
+                .aside(resume::transcript_tail(&log, &deps.cwd, &scanner));
             // The status line goes on from where the session was.
             app.status.context = resume::last_context(&log);
             for line in resume::resume_notes(&id, r.reconciled.as_ref(), text.reconcile_notes) {
-                app.transcript.note(&line);
+                app.transcript.note(&scanner.redact(&line).text);
             }
             // Without a supervisor nothing here resolves a landing still held: said, not
             // hidden.
             if sup.is_none() {
                 for line in landings::held_notes(&deps.store, &id) {
-                    app.transcript.note(&line);
+                    app.transcript.note(&scanner.redact(&line).text);
                 }
             }
             app.transcript.note(&format!(
                 "resumed session {} · the lead has its full history",
                 id.tag()
             ));
+            if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
+                app.transcript.note(&note);
+            }
         }
         let made = match resume {
             Some(_) => Session::resume(deps, cfg),
@@ -334,7 +342,7 @@ impl<B: Backend> Chat<B> {
         };
         let mut session = made.map_err(|e| {
             let code = match e {
-                SessionError::Price(_) => 2,
+                SessionError::Price(_) | SessionError::ProviderMismatch { .. } => 2,
                 SessionError::Store(_) => 1,
             };
             (code, e.to_string())

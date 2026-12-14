@@ -184,6 +184,9 @@ pub enum LogEvent {
         id: String,
         content: String,
         pointer: Option<BlobRef>,
+        /// Source of an untrusted blob. ReadStored must keep wrapping it after resume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer_source: Option<String>,
         is_error: bool,
         duration_ms: u64,
     },
