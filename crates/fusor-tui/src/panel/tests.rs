@@ -39,8 +39,8 @@ use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::TuiLaunch;
 use crate::tests::{chat, end, env, has, launch, turn};
-use crate::{TuiLaunch, TuiText};
 
 const LEAD: &str = "claude-opus-5-5";
 const SIDEKICK: &str = "claude-haiku-5-5";
@@ -153,6 +153,11 @@ async fn gate_override_shows_as_a_labelled_row() {
             checks: BTreeMap::from([("cargo test".to_owned(), CheckOutcome::Flaky)]),
         },
         JournalEntry::HumanMessage { text: "hi".into() },
+        JournalEntry::RouterOverride {
+            step: fusor_protocol::task::StepId(2),
+            advice: "the brief names src/auth/login.rs, kept on the lead".into(),
+            reason: "a mechanical rename".into(),
+        },
         JournalEntry::LandingQueued {
             landing,
             kind: fusor_protocol::journal::LandingKind::Merge {
@@ -176,6 +181,8 @@ async fn gate_override_shows_as_a_labelled_row() {
         [
             "gate override · t1: the lead accepted it with failing checks: the test is known \
              to flake",
+            "router override · s2: a mechanical rename (the router said: the brief names \
+             src/auth/login.rs, kept on the lead)",
             "landed · L1 (t1) in your working tree",
         ]
     );
@@ -197,7 +204,7 @@ fn bare_app(
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut a = crate::app::App::new(
-        "status".into(),
+        crate::status::Status::default(),
         None,
         tx,
         e.root.clone(),
@@ -595,13 +602,9 @@ async fn delegating(
         requests: Some(requests),
         sup: Some(sup.clone()),
         cancel,
-        text: TuiText {
-            describe: |o| format!("{o:?}"),
-            exit_code: |o| match o {
-                TurnOutcome::Completed { .. } => 0,
-                _ => 1,
-            },
-        },
+        sidekick: None,
+        text: crate::tests::test_text(),
+        cache_tier: Arc::new(|_| fusor_protocol::CacheTtl::OneHour),
     };
     (l, sup)
 }
@@ -1121,6 +1124,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
         input: json!({"command": "cargo test --workspace"}),
         decision: fusor_protocol::Decision::Allow,
         before: None,
+        existing: false,
     });
     for (i, l) in ["one", "two", "three", "four"].iter().enumerate() {
         if i > 0 {
@@ -1156,9 +1160,9 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let all = s.join("\n");
     assert!(has(&s, "⋯ Bash  cargo test --workspace"), "{all}");
     assert!(has(&s, "+3 more"), "{all}");
-    // The editor scrolls to its cursor's line, above the status line.
-    let n = s.len();
-    assert!(s[n - 1].ends_with("· status"), "{all}");
+    // The editor scrolls to its cursor's line, above the status line's rows.
+    assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
+    let n = s.len() + 1 - a.status_rows(80).len();
     assert!(
         s[n - 2].ends_with("four") && s[n - 4].ends_with("two"),
         "{all}"
@@ -1179,5 +1183,5 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "  nestednested"), "{all}");
     assert!(has(&s, "(shown in full above)"), "{all}");
     assert!(has(&s, "[y] yes"), "{all}");
-    assert!(s[n - 1].ends_with("· status"), "{all}");
+    assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
 }

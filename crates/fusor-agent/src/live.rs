@@ -1,7 +1,7 @@
 //! What a running session shows as it happens, for a terminal UI (Ruling T8).
 
 use chrono::{DateTime, Local, Utc};
-use fusor_protocol::{CompactionReason, Decision, ProviderId, Usage};
+use fusor_protocol::{CompactionReason, Decision, ErrorClass, ProviderId, Usage};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -17,9 +17,9 @@ pub enum LiveEvent {
     TextDelta(String),
     /// A content block of the streaming response finished.
     BlockDone,
-    /// The request failed and is sent again: the text the failed attempt streamed is not part
-    /// of the answer, which streams again from its start.
-    Retrying,
+    /// The request failed with this class and is sent again: the text the failed attempt
+    /// streamed is not part of the answer, which streams again from its start.
+    Retrying(ErrorClass),
     /// A tool call and the decision on it, as it is logged, before it runs.
     ToolCall {
         id: String,
@@ -31,6 +31,9 @@ pub enum LiveEvent {
         /// `None` for other tools, a denied call, or a file that does not exist, is not a
         /// regular file, is not text or is past the tools' size limit.
         before: Option<String>,
+        /// The file existed as a regular file before the call, whether or not `before` could
+        /// hold it.
+        existing: bool,
     },
     /// A tool call's result, redacted, as it is logged.
     ToolResult {

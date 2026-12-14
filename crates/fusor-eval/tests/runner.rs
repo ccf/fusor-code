@@ -2008,10 +2008,11 @@ fn logged_spend_sums_lead_and_child_sessions() {
         let m = meta_of("claude-haiku-5-5", Some((&lead_name, t)));
         let (id, l) = store.create_child_session(&lock, &m).unwrap();
         drop(l);
-        // A billed failed attempt, priced at the sidekick's own model.
+        // A billed failed attempt, from an old log for t1 and after a switch for t2.
         let failed = LogEvent::ProviderError {
             class: fusor_protocol::ErrorClass::Overloaded,
             attempt: 1,
+            model: (t == 2).then(|| meta_of("claude-sonnet-5-5", None).model),
             usage: Some(Usage {
                 input: 50_000,
                 ..Usage::default()
@@ -2033,9 +2034,8 @@ fn logged_spend_sums_lead_and_child_sessions() {
         &lead,
         vec![model_turn("claude-opus-5-5", d("0.010"))],
     );
-    // 0.010 + 0.002 + 0.003, and two failed attempts of 50,000 haiku input tokens at
-    // $0.10 per million: the children are newer, but the lead is the latest lead.
-    assert_eq!(logged_spend(dir.path()), Some(d("0.025")));
+    // 0.010 + 0.002 + 0.003, and 50,000 input tokens each at $0.10 and $2 per million.
+    assert_eq!(logged_spend(dir.path()), Some(d("0.120")));
 }
 
 #[test]

@@ -54,3 +54,4 @@
 {"type":"final_refused","tip":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tasks":["t1","t2"],"reason":"the integration branch holds commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, which no recorded merge, sync or revert accounts for; nothing is landed"}
 {"type":"cancelled","task":"t3","reason":"interrupted"}
 {"type":"router_override","step":"s2","advice":"the brief names src/auth/login.rs, which this level's routing rules keep on the lead (`**/auth/**`)","reason":"a mechanical rename"}
+{"type":"mode_changed","mode":"acceptEdits"}

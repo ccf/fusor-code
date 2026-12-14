@@ -16,7 +16,7 @@ use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
 use fusor_protocol::journal::LandMode;
-use fusor_protocol::{AgentRole, Effort, ProviderId};
+use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::openai::OpenAiProvider;
 use fusor_provider::openrouter::OpenRouterProvider;
@@ -75,6 +75,10 @@ pub(crate) struct Launch {
     pub requests: Option<Requests>,
     /// The pairing profile and level, `<name>@<version>/<level>`.
     pub profile: String,
+    /// The sidekicks' model, when the run delegates.
+    pub sidekick: Option<ModelRef>,
+    /// The cache tier a model gets from these settings, for a `/model` switch.
+    pub cache_tier: fusor_tui::CacheTier,
 }
 
 /// Checks the arguments, the trust, the config, the prices and the key, in that order, then
@@ -411,6 +415,7 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         LaunchMode::Interactive => Some(requests),
     };
 
+    let sidekick_model = sidekick.clone();
     let mut delegation = match (sidekick, discovered) {
         (Some(sidekick), Ok(user)) => {
             let input = DelegationIn {
@@ -520,6 +525,8 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         }
         None => None,
     };
+    // The sidekicks' model only where there are sidekicks.
+    let sidekick_model = sidekick_model.filter(|_| sup.is_some());
     Ok(Launch {
         deps,
         cfg,
@@ -533,6 +540,11 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         meter,
         requests,
         profile: profile.label(level_name),
+        sidekick: sidekick_model,
+        cache_tier: {
+            let settings = settings.clone();
+            Arc::new(move |m: &ModelRef| cache_tier(&settings, m))
+        },
     })
 }
 

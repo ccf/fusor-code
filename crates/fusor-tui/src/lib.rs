@@ -6,12 +6,14 @@
 mod app;
 mod approvals;
 mod chat_inbox;
+mod commands;
 mod diff;
 mod editor;
 mod highlight;
 mod markdown;
 mod panel;
 mod render;
+mod status;
 mod tool_rows;
 mod transcript;
 
@@ -26,7 +28,9 @@ use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
     TurnInterrupt, TurnOutcome,
 };
-use fusor_store::SessionId;
+use fusor_protocol::{CacheTtl, ModelRef};
+use fusor_provider::pricing::PriceTable;
+use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
@@ -39,7 +43,8 @@ use crate::app::App;
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
-use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
+use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines, status_height};
+use crate::status::Status;
 
 /// The approval requests the session sends, each with its answer's sender.
 pub type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>;
@@ -51,6 +56,12 @@ pub struct TuiText {
     pub describe: fn(&TurnOutcome) -> String,
     /// The exit code for how the session ended.
     pub exit_code: fn(&TurnOutcome) -> u8,
+    /// `/stats`: the session's usage and cost per model, as `fusor stats` prints it.
+    pub stats: fn(&SessionStore, &SessionId, &PriceTable) -> String,
+    /// `/cost`: the session's cost per `provider:model`, as `-p`'s cost line has it.
+    pub cost: fn(&SessionStore, &SessionId, &PriceTable) -> String,
+    /// Where code goes, per provider, for the lead's model and the sidekicks', as `-p` says it.
+    pub destinations: fn(&ModelRef, Option<&ModelRef>) -> String,
 }
 
 /// Everything the chat needs, built by `fusor-code`'s launch.
@@ -63,8 +74,16 @@ pub struct TuiLaunch {
     pub sup: Option<Arc<Supervisor>>,
     /// The session's cancel token, which the signal handler cancels.
     pub cancel: CancellationToken,
+    /// The sidekicks' model, when the session delegates.
+    pub sidekick: Option<ModelRef>,
     pub text: TuiText,
+    /// The cache tier a model gets, as launch resolves it; a `/model` switch takes the new
+    /// model's.
+    pub cache_tier: CacheTier,
 }
+
+/// Resolves a model's cache tier from the settings, as launch does.
+pub type CacheTier = Arc<dyn Fn(&ModelRef) -> CacheTtl + Send + Sync>;
 
 /// How the chat ended, for `fusor`.
 pub struct ChatEnd {
@@ -73,13 +92,19 @@ pub struct ChatEnd {
     /// What the supervisor's end of the run left, when it ended the run; `fusor` reports it
     /// once the terminal is back.
     pub report: Option<RunReport>,
+    /// `/clear` ended it: `fusor` starts a new session (Ruling T12).
+    pub clear: bool,
 }
 
 /// Runs the chat on this process's terminal until the person quits or the session ends,
 /// and returns how it ended. The terminal is restored on every way out, a panic included.
 pub async fn run(launch: TuiLaunch) -> ChatEnd {
     let text = launch.text;
-    let failed = |code| ChatEnd { code, report: None };
+    let failed = |code| ChatEnd {
+        code,
+        report: None,
+        clear: false,
+    };
     if let Err(e) = enter() {
         eprintln!("fusor: cannot set up the terminal: {e}");
         restore_terminal();
@@ -98,12 +123,14 @@ pub async fn run(launch: TuiLaunch) -> ChatEnd {
     if let Some(o) = &ended.outcome
         && !matches!(o, TurnOutcome::Completed { .. })
         && !ended.quit
+        && !ended.cleared
     {
         eprintln!("fusor: session {}: {}", ended.id, (text.describe)(o));
     }
     ChatEnd {
         code: ended.code,
         report: ended.report,
+        clear: ended.cleared,
     }
 }
 
@@ -164,6 +191,8 @@ struct Ended {
     quit: bool,
     /// What the supervisor's end of the run left, when it ended the run.
     report: Option<RunReport>,
+    /// `/clear` ended the session.
+    cleared: bool,
 }
 
 /// A running chat: the app, its terminal and the session task.
@@ -197,7 +226,9 @@ impl<B: Backend> Chat<B> {
             requests,
             sup,
             cancel,
+            sidekick,
             text,
+            cache_tier,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
@@ -216,15 +247,28 @@ impl<B: Backend> Chat<B> {
             &deps.policy.fusor_dir,
             &deps.project_root,
         )));
-        let status = format!(
-            "{} · {} · delegation: {}",
-            cfg.model.model,
-            serde_json::to_value(cfg.effort)
+        let status = Status {
+            model: cfg.model.model.clone(),
+            effort: serde_json::to_value(cfg.effort)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_default(),
-            if delegating { "on" } else { "off" }
+            window: deps
+                .prices
+                .lookup_ref(&cfg.model)
+                .and_then(|p| p.context_window),
+            context: None,
+            meter: Some(deps.meter.clone()),
+            mode: deps.policy.mode,
+            delegating,
+        };
+        // What the commands act on besides the session, kept before the session takes them.
+        let (policy, overlay, store) = (
+            deps.policy.clone(),
+            deps.overlay.clone(),
+            deps.store.clone(),
         );
+        let model = cfg.model.clone();
         let app = App::new(
             status,
             deps.scanner.clone(),
@@ -244,6 +288,18 @@ impl<B: Backend> Chat<B> {
             (code, e.to_string())
         })?;
         let id = *session.id();
+        app.ctl = Some(commands::Controls {
+            model,
+            switch: session.model_switch(),
+            sup: sup.clone(),
+            policy,
+            overlay,
+            store,
+            id,
+            sidekick,
+            text,
+            cache_tier,
+        });
         let c = cancel.clone();
         let session = tokio::spawn(async move {
             let first = inbox.first_message(&c).await?;
@@ -323,7 +379,9 @@ impl<B: Backend> Chat<B> {
             .approvals
             .current()
             .is_some_and(|r| diff::has_diff(&r.tool));
-        let rows = self.height - 1 - self.app.panel.height();
+        let rows = self
+            .height
+            .saturating_sub(status_height(&self.app, width) + self.app.panel.height());
         if diff || !prompt_fits(&self.app, width, rows) {
             self.app.announce_prompt();
         }
@@ -478,6 +536,7 @@ impl<B: Backend> Chat<B> {
             code,
             quit,
             report: None,
+            cleared: self.app.cleared,
         }
     }
 }

@@ -463,4 +463,10 @@ pub enum JournalEntry {
         tasks: Vec<TaskId>,
         reason: String,
     },
+    /// The person switched the permission mode mid-session (`/permissions` or Shift+Tab,
+    /// Ruling T11), by its settings name (`default`, `acceptEdits`, `plan`): it applies to the
+    /// lead from its next tool call and to tasks started afterwards.
+    ModeChanged {
+        mode: String,
+    },
 }

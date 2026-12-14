@@ -321,12 +321,14 @@ fn log_events_match_golden_lines() {
                 retry_after: Some(Duration::from_secs(30)),
             },
             attempt: 2,
+            model: None,
             usage: None,
             message: None,
         },
         LogEvent::ProviderError {
             class: ErrorClass::Dropped,
             attempt: 1,
+            model: None,
             usage: Some(Usage {
                 input: 12,
                 cache_write_5m: 0,
@@ -340,6 +342,7 @@ fn log_events_match_golden_lines() {
         LogEvent::ProviderError {
             class: ErrorClass::Invalid,
             attempt: 1,
+            model: None,
             usage: None,
             message: Some("the request was not sent: it held the value of MY_TOKEN".into()),
         },
@@ -503,9 +506,10 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::GateCleanupFailed { .. } => "gate_cleanup_failed",
             JournalEntry::FinalRefused { .. } => "final_refused",
             JournalEntry::RouterOverride { .. } => "router_override",
+            JournalEntry::ModeChanged { .. } => "mode_changed",
         }
     }
-    const ALL: [&str; 34] = [
+    const ALL: [&str; 35] = [
         "session_init",
         "human_message",
         "plan",
@@ -540,6 +544,7 @@ fn journal_fixture_round_trips_every_variant() {
         "gate_cleanup_failed",
         "final_refused",
         "router_override",
+        "mode_changed",
     ];
     let mut seen = std::collections::BTreeSet::new();
     for line in include_str!("fixtures/journal.jsonl").lines() {

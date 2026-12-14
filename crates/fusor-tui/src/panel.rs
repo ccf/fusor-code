@@ -76,6 +76,14 @@ impl Panel {
         self.rows = kept;
     }
 
+    /// The tasks on the panel that have not ended.
+    pub fn live(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| !r.task.state.is_terminal())
+            .count()
+    }
+
     /// The rows the panel takes on screen.
     pub fn height(&self) -> u16 {
         u16::try_from(self.rows.len().min(MAX_ROWS)).unwrap_or(0)
@@ -281,6 +289,11 @@ impl JournalCursor {
             JournalEntry::Merged { task, .. } => {
                 format!("merged · {task} into the integration branch")
             }
+            JournalEntry::RouterOverride {
+                step,
+                advice,
+                reason,
+            } => format!("router override · {step}: {reason} (the router said: {advice})"),
             JournalEntry::LandingQueued { landing, kind } => {
                 if let LandingKind::Merge { task, .. } = kind {
                     self.landings.insert(*landing, *task);

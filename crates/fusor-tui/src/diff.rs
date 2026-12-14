@@ -128,10 +128,17 @@ pub fn for_call(
 /// now, while the call waits; no rows for any other call. Over [`DIFF_CAP`] lines it is cut,
 /// and the rest counted.
 pub fn for_request(req: &fusor_agent::ApprovalRequest) -> Vec<Row> {
-    let before = ["file_path", "path"]
+    let file = ["file_path", "path"]
         .iter()
         .find_map(|k| req.input.get(*k).and_then(Value::as_str))
-        .and_then(|p| fusor_tools::file_before(&req.cwd.join(p)));
+        .map(|p| req.cwd.join(p));
+    let before = file.as_deref().and_then(fusor_tools::file_before);
+    let existing = file
+        .as_deref()
+        .is_some_and(|f| std::fs::metadata(f).is_ok_and(|m| m.is_file()));
+    if let Some(row) = too_large(&req.tool, &req.input, before.as_deref(), existing) {
+        return vec![row];
+    }
     let Some((path, lines)) = for_call(&req.tool, &req.input, before.as_deref()) else {
         return Vec::new();
     };
@@ -143,6 +150,24 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest) -> Vec<Row> {
         ));
     }
     shown
+}
+
+/// For a call that replaces a whole file which exists but is too large (or not text) to
+/// read, the row saying so: its diff would show every line as added.
+pub fn too_large(name: &str, input: &Value, before: Option<&str>, existing: bool) -> Option<Row> {
+    if before.is_some() || !existing {
+        return None;
+    }
+    let field = |k: &str| input.get(k).and_then(Value::as_str);
+    let path = match name {
+        "Write" => field("file_path")?,
+        "apply_patch" if field("type") == Some("create_file") => field("path")?,
+        _ => return None,
+    };
+    Some(Row::new(
+        Kind::Note,
+        format!("  {path}: existing file too large to preview; it will be replaced"),
+    ))
 }
 
 /// Whether an approval prompt for `tool` shows a diff.
@@ -359,6 +384,10 @@ mod tests {
             json!({"file_path": "big.txt", "content": "x\n"}),
             dir.path(),
         );
-        assert_eq!(texts(&for_request(&req)), ["  1 +x"]);
+        // An existing file too large to read is not shown as all additions.
+        assert_eq!(
+            texts(&for_request(&req)),
+            ["  big.txt: existing file too large to preview; it will be replaced"]
+        );
     }
 }

@@ -19,6 +19,8 @@ struct Running {
     label: String,
     input: Value,
     before: Option<String>,
+    /// The file existed before the call, whether or not `before` holds it.
+    existing: bool,
     /// The call was asked about, and its prompt showed the diff.
     asked: bool,
     started: Instant,
@@ -41,14 +43,15 @@ pub struct ToolRows {
 
 impl ToolRows {
     /// A call started: shown running in the live region until its result. `before` is the
-    /// file it acts on as it was before the call; `asked` says it was asked about. Only a
-    /// file-changing call's prompt showed a diff, which its result then does not show again.
+    /// file it acts on as it was before the call, and whether that file existed; `asked` says
+    /// it was asked about. Only a file-changing call's prompt showed a diff, which its result
+    /// then does not show again.
     pub fn call(
         &mut self,
         id: &str,
         name: &str,
         input: Value,
-        before: Option<String>,
+        (before, existing): (Option<String>, bool),
         asked: bool,
         cwd: &Path,
     ) {
@@ -58,6 +61,7 @@ impl ToolRows {
             label: tool_label(name, &input, cwd),
             input,
             before,
+            existing,
             asked: asked && diff::has_diff(name),
             started: Instant::now(),
         });
@@ -80,6 +84,15 @@ impl ToolRows {
         let mut rows = vec![Row::new(kind, format!("{mark} {} · {took}", call.label))];
         let (shown, hidden, what) = if is_error {
             output(content)
+        } else if !call.asked
+            && let Some(row) = diff::too_large(
+                &call.name,
+                &call.input,
+                call.before.as_deref(),
+                call.existing,
+            )
+        {
+            (vec![row], Vec::new(), String::new())
         } else if !call.asked
             && let Some((path, lines)) =
                 diff::for_call(&call.name, &call.input, call.before.as_deref())
@@ -221,7 +234,7 @@ mod tests {
             id,
             "Bash",
             json!({"command": "seq 12"}),
-            None,
+            (None, false),
             false,
             Path::new("/r"),
         );
@@ -283,7 +296,7 @@ mod tests {
             "t1",
             "Bash",
             json!({"command": "false"}),
-            None,
+            (None, false),
             false,
             Path::new("/r"),
         );
@@ -300,7 +313,7 @@ mod tests {
             "t1",
             "Read",
             json!({"file_path": "/r/a.rs"}),
-            None,
+            (None, false),
             false,
             Path::new("/r"),
         );
@@ -316,7 +329,7 @@ mod tests {
             "t1",
             "Bash",
             json!({"command": "seq 12"}),
-            None,
+            (None, false),
             true,
             Path::new("/r"),
         );
@@ -339,7 +352,7 @@ mod tests {
             "t3",
             "Read",
             json!({"file_path": "/r/a.rs"}),
-            None,
+            (None, false),
             false,
             Path::new("/r"),
         );

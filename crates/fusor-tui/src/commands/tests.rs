@@ -1,0 +1,474 @@
+//! The status line and the slash commands, driven by keys.
+
+use std::sync::Arc;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use fusor_agent::{FakeProvider, LiveEvent, SpendMeter};
+use fusor_policy::PermissionMode;
+use fusor_protocol::{ContentBlock, ErrorClass, LogEvent, StopReason};
+use fusor_store::SessionId;
+use ratatui::backend::TestBackend;
+use serde_json::json;
+use tokio::sync::mpsc;
+
+use crate::app::App;
+use crate::chat_inbox::{Steering, UserInput};
+use crate::editor::History;
+use crate::status::Status;
+use crate::tests::{Env, chat, end, env, launch, turn};
+use crate::transcript::Row;
+use crate::{Chat, TuiLaunch};
+
+const OTHER: &str = "claude-sonnet-5-5";
+
+/// An app with no session behind it, and the receiver of what it sends.
+fn app(status: Status) -> (App, mpsc::UnboundedReceiver<UserInput>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let app = App::new(
+        status,
+        None,
+        tx,
+        std::env::temp_dir(),
+        Arc::new(Steering::default()),
+        Arc::new(fusor_agent::TurnInterrupt::new()),
+        History::load(None),
+    );
+    (app, rx)
+}
+
+fn key(app: &mut App, code: KeyCode) {
+    app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn type_into(app: &mut App, s: &str) {
+    for c in s.chars() {
+        key(app, KeyCode::Char(c));
+    }
+}
+
+fn texts(rows: &[Row]) -> Vec<String> {
+    rows.iter().map(|r| r.text.clone()).collect()
+}
+
+/// A launch whose prices also hold [`OTHER`].
+fn launch_with_other(e: &Env, fake: Arc<FakeProvider>) -> TuiLaunch {
+    let mut l = launch(e, fake, None);
+    let price = l.deps.prices.models.values().next().unwrap().clone();
+    l.deps.prices.models.insert(OTHER.into(), price);
+    l
+}
+
+fn models(fake: &FakeProvider) -> Vec<String> {
+    fake.requests().into_iter().map(|r| r.model).collect()
+}
+
+#[test]
+fn status_line_shows_mode_spend_and_sandbox_off() {
+    let meter = Arc::new(SpendMeter::new(None, None));
+    meter.charge("0.5".parse().unwrap());
+    let mut status = Status {
+        model: "claude-opus-5-5".into(),
+        effort: "medium".into(),
+        window: Some(1_000),
+        context: Some(250),
+        meter: Some(meter),
+        mode: PermissionMode::AcceptEdits,
+        delegating: true,
+    };
+    let (a, _rx) = app(status.clone());
+    let line = a.status_line();
+    for part in [
+        "claude-opus-5-5",
+        "medium",
+        "context 25%",
+        "$0.50",
+        "mode: acceptEdits",
+        "delegation: on",
+        "sandbox: off (not in this build)",
+    ] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    assert!(!line.contains("auto reviewer"), "{line}");
+    // `auto` has no reviewer in this build (Ruling T1).
+    status.mode = PermissionMode::Auto;
+    status.delegating = false;
+    let (a, _rx) = app(status);
+    let line = a.status_line();
+    assert!(
+        line.contains("auto reviewer: not available, asks come to you"),
+        "{line}"
+    );
+    assert!(line.contains("delegation: off"), "{line}");
+    // At 80 columns nothing is cut: the line wraps onto a second row at a separator.
+    let rows = a.status_rows(80);
+    assert!(
+        rows.len() > 1 && rows.iter().all(|r| r.chars().count() <= 80),
+        "{rows:?}"
+    );
+    assert!(rows.concat().contains("sandbox: off (not in this build)"));
+}
+
+#[tokio::test]
+async fn model_switch_applies_to_the_next_request() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let mut c = chat(launch_with_other(&e, fake.clone()));
+    c.send("first");
+    c.idle().await;
+    c.send(&format!("/model {OTHER}"));
+    assert!(
+        c.screen()
+            .contains(&format!("switched to anthropic:{OTHER}")),
+        "{}",
+        c.screen()
+    );
+    assert!(c.live_region().contains(OTHER), "{}", c.screen());
+    // Nothing was sent for the command.
+    assert_eq!(fake.requests().len(), 1);
+    c.send("second");
+    c.idle().await;
+    assert_eq!(models(&fake), ["claude-opus-5-5", OTHER]);
+    c.quit().await;
+}
+
+/// The switched model gets its own cache tier, as launch would give it, from the next
+/// request: the tier is per model, not the launch model's.
+#[tokio::test]
+async fn model_switch_takes_the_new_models_cache_tier() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let mut l = launch_with_other(&e, fake.clone());
+    l.cache_tier = Arc::new(|m: &fusor_protocol::ModelRef| {
+        if m.model == OTHER {
+            fusor_protocol::CacheTtl::FiveMinutes
+        } else {
+            fusor_protocol::CacheTtl::OneHour
+        }
+    });
+    let mut c = chat(l);
+    c.send("first");
+    c.idle().await;
+    c.send(&format!("/model {OTHER}"));
+    c.send("second");
+    c.idle().await;
+    let tiers: Vec<_> = fake.requests().into_iter().map(|r| r.cache_ttl).collect();
+    assert_eq!(
+        tiers,
+        [
+            fusor_protocol::CacheTtl::OneHour,
+            fusor_protocol::CacheTtl::FiveMinutes
+        ]
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn unpriced_model_is_refused() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut l = launch_with_other(&e, fake.clone());
+    let price = l.deps.prices.models[OTHER].clone();
+    l.deps.prices.models.insert("gpt-6-luna".into(), price);
+    let mut c = chat(l);
+    c.send("/model claude-unknown-9");
+    let notice = c.app.notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("not switched") && notice.contains("claude-unknown-9"),
+        "{notice}"
+    );
+    // Another provider's model is refused even with a price: the lead keeps its provider.
+    c.send("/model openai:gpt-6-luna");
+    let notice = c.app.notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("not switched") && notice.contains("provider"),
+        "{notice}"
+    );
+    // `/model` alone says which model it is.
+    c.send("/model");
+    assert!(
+        c.screen().contains("model: anthropic:claude-opus-5-5"),
+        "{}",
+        c.screen()
+    );
+    c.send("hi");
+    c.idle().await;
+    assert_eq!(models(&fake), ["claude-opus-5-5"]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn permissions_command_switches_the_leads_mode() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![]));
+    let l = launch(&e, fake, None);
+    let (overlay, policy) = (l.deps.overlay.clone(), l.deps.policy.clone());
+    let mut c = chat(l);
+    c.send("/permissions plan");
+    assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Plan);
+    assert!(c.live_region().contains("mode: plan"), "{}", c.screen());
+    // The modes that skip asking come only from the command line (Ruling T11).
+    c.send("/permissions bypassPermissions");
+    assert!(
+        c.app
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("command line"),
+        "{:?}",
+        c.app.notice
+    );
+    assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Plan);
+    c.send("/permissions");
+    assert!(c.screen().contains("mode: plan"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn shift_tab_cycles_default_accept_edits_plan() {
+    let e = env();
+    let write = ContentBlock::ToolUse {
+        id: "w1".into(),
+        name: "Write".into(),
+        input: json!({"file_path": "a.txt", "content": "hi\n"}),
+        extra: serde_json::Map::new(),
+    };
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(vec![write], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let l = launch(&e, fake, None);
+    let (overlay, policy) = (l.deps.overlay.clone(), l.deps.policy.clone());
+    let mut c = chat(l);
+    let shift_tab = |c: &mut Chat<TestBackend>| {
+        c.on_event(Event::Key(KeyEvent::new(
+            KeyCode::BackTab,
+            KeyModifiers::SHIFT,
+        )));
+        c.draw().unwrap();
+    };
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        shift_tab(&mut c);
+        seen.push(overlay.apply(&policy, None).mode);
+    }
+    assert_eq!(
+        seen,
+        [
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::Default
+        ]
+    );
+    shift_tab(&mut c);
+    assert!(
+        c.live_region().contains("mode: acceptEdits"),
+        "{}",
+        c.screen()
+    );
+    // The lead's edit in the project is not asked about now.
+    c.send("write it");
+    c.idle().await;
+    assert!(c.app.approvals.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(e.root.join("a.txt")).unwrap(),
+        "hi\n"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn clear_starts_a_new_session() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut c = chat(launch(&e, fake.clone(), None));
+    c.send("hi");
+    c.idle().await;
+    let first: SessionId = c.id;
+    c.send("/clear");
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        c.run_loop(futures::stream::pending()),
+    )
+    .await
+    .expect("the session ends after /clear");
+    assert!(ended.cleared);
+    assert_eq!(ended.code, 0);
+    // The old session ended normally, its history untouched.
+    let log = e.store.read_log(&first).unwrap();
+    assert!(
+        log.iter()
+            .any(|r| matches!(r.event, LogEvent::SessionEnded { .. })),
+        "{log:?}"
+    );
+    // The next launch is a new session.
+    let fake = Arc::new(FakeProvider::new(vec![end("two")]));
+    let mut c = chat(launch(&e, fake.clone(), None));
+    assert_ne!(c.id, first);
+    c.send("again");
+    c.idle().await;
+    // Its first request holds nothing of the old conversation.
+    let req = &fake.requests()[0];
+    assert!(!format!("{:?}", req.messages).contains("hi\""));
+    c.quit().await;
+}
+
+#[test]
+fn compact_and_sandbox_say_not_available() {
+    let (mut a, mut rx) = app(Status::default());
+    for (cmd, says) in [
+        ("/compact", "compacts by itself"),
+        ("/sandbox", "sandbox is not available in this build"),
+    ] {
+        type_into(&mut a, cmd);
+        key(&mut a, KeyCode::Enter);
+        let rows = texts(&a.transcript.take_pending());
+        assert!(rows.iter().any(|r| r.contains("not available")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.contains(says)), "{rows:?}");
+        assert!(a.editor.is_empty());
+    }
+    // An unknown command says so and sends nothing.
+    type_into(&mut a, "/frobnicate now");
+    key(&mut a, KeyCode::Enter);
+    let notice = a.notice.clone().unwrap_or_default();
+    assert!(
+        notice.contains("unknown command /frobnicate") && notice.contains("/help"),
+        "{notice}"
+    );
+    assert!(rx.try_recv().is_err());
+    // `/help` lists every command.
+    a.editor.take();
+    type_into(&mut a, "/help");
+    key(&mut a, KeyCode::Enter);
+    let rows = texts(&a.transcript.take_pending()).join("\n");
+    for c in [
+        "/model",
+        "/permissions",
+        "/cost",
+        "/stats",
+        "/status",
+        "/clear",
+        "/quit",
+    ] {
+        assert!(rows.contains(c), "{c}: {rows}");
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn slash_popup_completes_a_prefix() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/");
+    assert!(a.popup().len() > 5, "{:?}", a.popup());
+    type_into(&mut a, "pe");
+    let shown: Vec<String> = a.popup().iter().map(|(c, _)| (*c).to_owned()).collect();
+    assert_eq!(shown, ["/permissions"]);
+    key(&mut a, KeyCode::Tab);
+    assert_eq!(a.editor.text(), "/permissions ");
+    // Past the name, the popup goes.
+    assert!(a.popup().is_empty());
+    // An ambiguous prefix completes as far as the names agree.
+    a.editor.take();
+    type_into(&mut a, "/sta");
+    key(&mut a, KeyCode::Tab);
+    assert_eq!(a.editor.text(), "/stat");
+    // The popup is drawn above the editor.
+    let mut term = ratatui::Terminal::new(TestBackend::new(80, 8)).unwrap();
+    term.draw(|f| crate::render::render(&a, f)).unwrap();
+    let screen = format!("{:?}", term.backend().buffer());
+    assert!(
+        screen.contains("/stats") && screen.contains("/status"),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn status_and_cost_say_where_code_goes_and_what_it_cost() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("hi");
+    c.idle().await;
+    c.send("/status");
+    let screen = c.screen();
+    assert!(
+        screen.contains("code goes to: anthropic (lead claude-opus-5-5)"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("sandbox: off (not in this build)"),
+        "{screen}"
+    );
+    c.send("/cost");
+    let screen = c.screen();
+    assert!(
+        screen.contains("lead anthropic:claude-opus-5-5"),
+        "{screen}"
+    );
+    // An interrupted answer's request is not counted, and the chat says so.
+    assert!(
+        screen.contains("an answer you interrupt is not counted"),
+        "{screen}"
+    );
+    c.send("/stats");
+    assert!(c.screen().contains("stats for"), "{}", c.screen());
+    c.quit().await;
+}
+
+#[test]
+fn overload_retry_is_worded_by_its_class() {
+    let (mut a, _rx) = app(Status::default());
+    a.on_live(LiveEvent::TextDelta("partial\n".into()));
+    a.on_live(LiveEvent::Retrying(ErrorClass::Overloaded));
+    let rows = texts(&a.transcript.take_pending()).join("\n");
+    assert!(
+        rows.contains("the provider is overloaded, retrying"),
+        "{rows}"
+    );
+    assert!(!rows.contains("connection dropped"), "{rows}");
+    a.on_live(LiveEvent::TextDelta("again\n".into()));
+    a.on_live(LiveEvent::Retrying(ErrorClass::Dropped));
+    let rows = texts(&a.transcript.take_pending()).join("\n");
+    assert!(rows.contains("connection dropped, retrying"), "{rows}");
+}
+
+#[test]
+fn overwriting_a_file_too_large_to_preview_says_so() {
+    let e = env();
+    let big = e.root.join("big.txt");
+    let f = std::fs::File::create(&big).unwrap();
+    f.set_len(fusor_tools::MAX_FILE_BYTES + 1).unwrap();
+    let input = json!({"file_path": "big.txt", "content": "small\n"});
+    const SAYS: &str = "existing file too large to preview; it will be replaced";
+    // The prompt.
+    let req = fusor_agent::ApprovalRequest {
+        tool: "Write".into(),
+        input: input.clone(),
+        reason: "writes a file".into(),
+        cwd: e.root.clone(),
+        asker: fusor_agent::Asker::Lead,
+        class: fusor_protocol::AskClass::Person,
+    };
+    let rows = texts(&crate::diff::for_request(&req)).join("\n");
+    assert!(rows.contains(SAYS), "{rows}");
+    assert!(
+        !rows.contains("+ small") && !rows.contains("small"),
+        "{rows}"
+    );
+    // The row of a call that was not asked about.
+    let (mut a, _rx) = app(Status::default());
+    a.on_live(LiveEvent::ToolCall {
+        id: "w1".into(),
+        name: "Write".into(),
+        input,
+        decision: fusor_protocol::Decision::Allow,
+        before: None,
+        existing: true,
+    });
+    a.on_live(LiveEvent::ToolResult {
+        id: "w1".into(),
+        content: "wrote".into(),
+        is_error: false,
+    });
+    let rows = texts(&a.transcript.take_pending()).join("\n");
+    assert!(rows.contains(SAYS), "{rows}");
+}

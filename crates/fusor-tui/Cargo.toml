@@ -12,6 +12,7 @@ crossterm.workspace = true
 fusor-agent.workspace = true
 fusor-policy.workspace = true
 fusor-protocol.workspace = true
+fusor-provider.workspace = true
 fusor-secrets.workspace = true
 fusor-store.workspace = true
 fusor-supervisor.workspace = true
