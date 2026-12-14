@@ -243,6 +243,9 @@ pub(crate) struct State {
     rng: fastrand::Rng,
     /// Where the end of the run stands (Task 19).
     pub(crate) end: crate::end_run::EndState,
+    /// The lead's asks pending at the approver: every takeover clock stops while there is
+    /// one, as the step clock does for a sidekick's (Ruling 44).
+    pub(crate) lead_asks: u32,
 }
 
 /// One task as [`Supervisor::task_rows`] lists it.
@@ -619,6 +622,7 @@ impl Supervisor {
                 queue: Default::default(),
                 rng: fastrand::Rng::with_seed(deps.rng_seed),
                 end: Default::default(),
+                lead_asks: 0,
             }),
             notify: Notify::new(),
             slots: Arc::new(tokio::sync::Semaphore::new(1)),

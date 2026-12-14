@@ -484,10 +484,12 @@ async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result
         project_root: root.clone(),
         session: Some(lead_session),
         // Unattended: the policy turns every Ask into a Deny, except a reviewable ask in
-        // `auto`, which reaches this and is refused. Attended: the person answers.
-        approver: match kind {
-            LaunchMode::Print => Arc::new(DenyAll),
-            LaunchMode::Interactive => approver,
+        // `auto`, which reaches this and is refused. Attended: the person answers, through
+        // the supervisor when the run delegates, so a takeover's clock stops meanwhile.
+        approver: match (kind, &delegation.on) {
+            (LaunchMode::Print, _) => Arc::new(DenyAll),
+            (LaunchMode::Interactive, Some(on)) => on.sup.lead_approver(approver),
+            (LaunchMode::Interactive, None) => approver,
         },
         overlay,
         inbox: None,
