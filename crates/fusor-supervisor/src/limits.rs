@@ -1,8 +1,11 @@
 //! The delegation limits (Ruling 17): starting values in one struct, so a profile can
 //! override them. A level overrides `max_attempts`, `lead_decisions`,
-//! `step_budget_max_cents` and `step_budget_max_s` (`profile::LimitOverrides`).
+//! `step_budget_max_cents` and `step_budget_max_s` (`profile::LimitOverrides`), and sets
+//! the routing rules (`profile::Level::apply`).
 
 use fusor_git::Caps;
+
+use crate::router::RoutingRules;
 
 /// Every limit the supervisor enforces. [`Limits::default`] holds Ruling 17's values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,9 @@ pub struct Limits {
     /// The most findings of one Query report that are checked; the rest are dropped
     /// (Task 14).
     pub query_findings_max: usize,
+    /// The level's routing rules: advice, never a limit `Delegate start` enforces (Ruling
+    /// P13). None by default, so nothing is advised against.
+    pub routing: RoutingRules,
 }
 
 impl Default for Limits {
@@ -91,6 +97,7 @@ impl Default for Limits {
             capture: Caps::default(),
             citation_file_bytes: 4 << 20,
             query_findings_max: 1_000,
+            routing: RoutingRules::default(),
         }
     }
 }

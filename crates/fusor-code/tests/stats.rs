@@ -656,6 +656,38 @@ fn stats_sum_sidekick_sessions_and_report_wasted_spend() {
     assert!(text.contains("Sidekick spend: 0.014"), "{text}");
 }
 
+#[test]
+fn stats_count_router_overrides() {
+    let env = Env::new();
+    let lead = delegated_fixture(&env);
+    // Without an override in the journal, the count is zero.
+    let v = stats_of(&env, &lead);
+    assert_eq!(v["router_overrides"], 0, "{v:#}");
+    // Two of the three delegations overrode the router's advice.
+    let path = env
+        .fusor_dir()
+        .join("sessions")
+        .join(&lead)
+        .join("journal.jsonl");
+    let mut journal = fs::read_to_string(&path).unwrap();
+    let seq = journal.lines().count();
+    for (i, step) in ["s1", "s3"].iter().enumerate() {
+        let r = json!({"seq": seq + i, "ts": "2026-11-01T10:02:00Z", "schema": SCHEMA_VERSION,
+            "entry": {"type": "router_override", "step": step,
+                "advice": "the brief touches src/auth/a.rs", "reason": "a rename"}});
+        journal.push_str(&r.to_string());
+        journal.push('\n');
+    }
+    fs::write(&path, journal).unwrap();
+    let v = stats_of(&env, &lead);
+    assert_eq!(v["router_overrides"], 2, "{v:#}");
+    assert_eq!(v["delegation_share"], 0.75, "{v:#}");
+    let text = env.fusor().args(["stats", &lead]).output().unwrap();
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("Delegation share: 75%"), "{text}");
+    assert!(text.contains("Routing overrides: 2"), "{text}");
+}
+
 /// A delegated lead on `lead_model` with one plan step and task t1, whose journal is
 /// `moves` after its claim and whose log adds `lead` to `SessionStarted`; one child session
 /// per `(attempt, cost)` in `children`, each ending at `at(20 * attempt)`.

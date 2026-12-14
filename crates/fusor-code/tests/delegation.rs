@@ -1699,3 +1699,94 @@ fn p_max_level_raises_both_efforts() {
         "{side_reqs:#?}"
     );
 }
+
+// ---- routing advice ----
+
+/// A repo whose `auth/a.txt` says "broken" and whose `check.sh` passes once it says "fixed":
+/// the built-in profiles keep `**/auth/**` on the lead.
+fn auth_repo() -> Env {
+    Env::git(&[
+        ("auth/a.txt", "broken\n"),
+        ("check.sh", "grep -q fixed auth/a.txt\n"),
+    ])
+}
+
+#[test]
+fn p_lead_follows_routing_advice_and_does_the_work() {
+    let env = auth_repo();
+    env.permissions(&[&format!("Bash({CHECK})"), "Write"], &[]);
+    env.script(vec![(
+        LEAD,
+        vec![
+            plan_add("p1", "fix auth/a.txt"),
+            delegate("d1", "s1", &brief(&["auth/a.txt"], &[CHECK], false)),
+            tool_call("r1", "Read", json!({"file_path": "auth/a.txt"}), cheap()).into(),
+            tool_call(
+                "w1",
+                "Write",
+                json!({"file_path": "auth/a.txt", "content": "fixed\n"}),
+                cheap(),
+            )
+            .into(),
+            end("fixed it myself"),
+        ],
+    )]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    let results = tool_results(&env);
+    let (_, is_error, advice) = results.iter().find(|(id, ..)| id == "d1").unwrap();
+    assert!(*is_error, "{advice}");
+    assert!(advice.contains("routing advice"), "{advice}");
+    assert!(advice.contains("auth/a.txt"), "{advice}");
+    assert_eq!(user_file(&env, "auth/a.txt").as_deref(), Some("fixed\n"));
+    let j = journal(&env);
+    assert!(entries(&j, "task_claimed").is_empty(), "{j:#?}");
+    assert!(entries(&j, "router_override").is_empty(), "{j:#?}");
+    assert!(env.child_dirs().is_empty());
+}
+
+#[test]
+fn p_lead_overrides_routing_advice_with_a_reason() {
+    let env = auth_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    let reason = "a one-word text fix, no auth logic";
+    let b = brief(&["auth/a.txt"], &[CHECK], false);
+    env.script(vec![
+        (
+            LEAD,
+            vec![
+                plan_add("p1", "fix auth/a.txt"),
+                tool_call(
+                    "d1",
+                    "Delegate",
+                    json!({"action": "start", "step": "s1", "brief": b, "reason": reason}),
+                    cheap(),
+                )
+                .into(),
+                end("waiting"),
+                accept("a1", "t1"),
+                end("done"),
+            ],
+        ),
+        (SIDEKICK, sidekick(&[("auth/a.txt", "fixed\n")], &[])),
+    ]);
+    let out = run(&env, "in-place", &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(user_file(&env, "auth/a.txt").as_deref(), Some("fixed\n"));
+    let j = journal(&env);
+    let overrides = entries(&j, "router_override");
+    assert_eq!(overrides.len(), 1, "{j:#?}");
+    assert_eq!(overrides[0]["step"], "s1");
+    assert_eq!(overrides[0]["reason"], reason);
+    assert!(
+        overrides[0]["advice"]
+            .as_str()
+            .unwrap()
+            .contains("auth/a.txt"),
+        "{j:#?}"
+    );
+    assert_eq!(entries(&j, "merged").len(), 1, "{j:#?}");
+    let stats = env.fusor().args(["stats", "last"]).output().unwrap();
+    let text = String::from_utf8_lossy(&stats.stdout);
+    assert!(text.contains("Routing overrides: 1"), "{text}");
+}

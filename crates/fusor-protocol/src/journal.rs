@@ -447,6 +447,14 @@ pub enum JournalEntry {
         n: u32,
         error: String,
     },
+    /// The lead started a task on `step` against the router's advice (Ruling P13):
+    /// `advice` is what the router said, `reason` the lead's. Journalled just before the
+    /// task's `TaskClaimed`, and only when the task is claimed.
+    RouterOverride {
+        step: StepId,
+        advice: String,
+        reason: String,
+    },
     /// The `-p` run's `Final` landing of `tip` over `tasks` was refused before anything was
     /// queued: the integration range holds a commit no recorded merge, sync or revert
     /// explains. Nothing lands; the run needs a person (Task 19).

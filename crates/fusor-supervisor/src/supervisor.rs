@@ -1167,11 +1167,14 @@ impl Supervisor {
     /// `Delegate start` (Rulings 33, 62, 85 and 86): admits the brief, snapshots and syncs,
     /// clamps the budget, journals `TaskClaimed`, creates the task directory and starts the
     /// task. The text is `{task, state: "queued"}`, with a trusted note and a `paths`
-    /// envelope the first time a set of paths conflicts in `-p`.
+    /// envelope the first time a set of paths conflicts in `-p`. `overriding` is the
+    /// router's advice and the lead's reason when the lead starts the task against it: it is
+    /// journalled as `RouterOverride` just before the claim (Ruling P13).
     pub(crate) async fn delegate_start(
         self: &Arc<Self>,
         step: StepId,
         brief: TaskBrief,
+        overriding: Option<(String, String)>,
     ) -> Result<(String, bool), String> {
         if let Some(r) = lock(&self.state).stopped.clone() {
             return Err(Stopped(r).message());
@@ -1194,6 +1197,14 @@ impl Supervisor {
             // Again under the claim's lock: another start may have claimed the step while
             // this one was admitted and synced.
             Self::step_free(&st, step)?;
+            if let Some((advice, reason)) = overriding {
+                let e = JournalEntry::RouterOverride {
+                    step,
+                    advice,
+                    reason,
+                };
+                self.append(&mut st, &e).map_err(|s| s.message())?;
+            }
             self.claim_locked(&mut st, step, brief, tip, None)?
         };
         self.launch(id)?;

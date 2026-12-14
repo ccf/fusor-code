@@ -18,6 +18,8 @@ fusor-provider.workspace = true
 fusor-secrets.workspace = true
 fusor-store.workspace = true
 fusor-tools.workspace = true
+# The routing rules' path globs (`router.rs`).
+globset.workspace = true
 # `.gitattributes` patterns, matched as git matches them, for generated files (Ruling 23).
 ignore.workspace = true
 libc.workspace = true

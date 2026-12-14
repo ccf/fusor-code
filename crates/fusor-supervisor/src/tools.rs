@@ -28,6 +28,7 @@ use crate::admit::QUOTES_A_NONCE;
 use crate::landing::{LandingInfo, LandingOutcome, LandingState, Resolution, Resolver};
 use crate::machine::{self, Counters, Event};
 use crate::review::{Decision, in_flight};
+use crate::router::{Advice, Router};
 use crate::supervisor::{State, Supervisor};
 use crate::task::Task;
 
@@ -325,9 +326,12 @@ impl Tool for DelegateTool {
         ToolSpec {
             name: "Delegate".into(),
             description: "Hands a plan step to a sidekick. `start` (`step`, `brief`) returns \
-                at once with the task's id; its result arrives later as an event. `status` \
-                (optional `task`) lists tasks. `cancel` (`task`, `reason`) stops a task and \
-                keeps its directory."
+                at once with the task's id; its result arrives later as an event. When the \
+                routing rules advise keeping the step on the lead, `start` returns that \
+                routing advice as an error and starts nothing: do the work yourself, or start \
+                again with a `reason` saying why you override routing advice, which is \
+                recorded. `status` (optional `task`) lists tasks. `cancel` (`task`, `reason`) \
+                stops a task and keeps its directory."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -336,7 +340,10 @@ impl Tool for DelegateTool {
                     "step": id_schema("s", "start: the plan step"),
                     "brief": brief_schema(),
                     "task": id_schema("t", "status, cancel: the task"),
-                    "reason": {"type": "string", "description": "cancel: why"}
+                    "reason": {
+                        "type": "string",
+                        "description": "cancel: why; start: why you override routing advice"
+                    }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -373,14 +380,34 @@ impl DelegateTool {
                 let brief: TaskBrief = parse_model_input(raw.clone()).map_err(|e| {
                     ToolOutput::error(format!("Delegate start: the brief is invalid: {e}"))
                 })?;
-                let (text, enveloped) = sup.delegate_start(step, brief).await.map_err(|e| {
-                    let mut o = ToolOutput::error(format!("Delegate start refused: {e}"));
-                    // A git error from the sync arrives enveloped (Ruling 69's rule).
-                    if e.contains("<untrusted-data id=") {
-                        o.untrusted = Some("error".into());
+                // The router's advice (Ruling P13): against a delegation, the lead must give
+                // a reason to start anyway.
+                let overriding = match Router::advise(&brief, &sup.limits.routing) {
+                    Advice::Delegate => None,
+                    Advice::KeepOnLead { why } => {
+                        let reason = m.get("reason").and_then(Value::as_str);
+                        let Some(reason) = reason.filter(|r| !r.trim().is_empty()) else {
+                            return Err(ToolOutput::error(format!(
+                                "Delegate start: routing advice: keep step {step} on the lead: \
+                                 {why}. Nothing was started. Do the work yourself, or call \
+                                 `start` again with a `reason` saying why you override this \
+                                 advice."
+                            )));
+                        };
+                        Some((why, reason.to_owned()))
                     }
-                    o
-                })?;
+                };
+                let (text, enveloped) =
+                    sup.delegate_start(step, brief, overriding)
+                        .await
+                        .map_err(|e| {
+                            let mut o = ToolOutput::error(format!("Delegate start refused: {e}"));
+                            // A git error from the sync arrives enveloped (Ruling 69's rule).
+                            if e.contains("<untrusted-data id=") {
+                                o.untrusted = Some("error".into());
+                            }
+                            o
+                        })?;
                 let mut out = ToolOutput::ok(text);
                 if enveloped {
                     out.untrusted = Some("paths".into());
