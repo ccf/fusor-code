@@ -188,6 +188,8 @@ pub fn build_body(req: &ModelRequest, zdr: bool) -> Value {
         body["cache_control"] = cache_control(req.cache_ttl);
     } else if let Some(options) = req
         .model
+        .strip_prefix('~')
+        .unwrap_or(&req.model)
         .strip_prefix("openai/")
         .and_then(|id| crate::cache::openai_cache_options(id, req.cache_ttl))
     {

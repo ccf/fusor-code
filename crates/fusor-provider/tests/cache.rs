@@ -134,6 +134,13 @@ fn openrouter_sends_the_long_tier_to_an_openai_upstream() {
         "{long:#}"
     );
     assert!(long.get("cache_control").is_none(), "{long:#}");
+    // The latest-alias form, `~openai/...`, is the same upstream.
+    let alias = openrouter::build_body(&req("~openai/gpt-6-luna", CacheTtl::OneHour), false);
+    assert_eq!(
+        alias["prompt_cache_options"],
+        json!({"ttl": "12h"}),
+        "{alias:#}"
+    );
     let short = openrouter::build_body(&req("openai/gpt-6-luna", CacheTtl::FiveMinutes), false);
     assert!(short.get("prompt_cache_options").is_none(), "{short:#}");
     // A Claude upstream keeps `cache_control`, and never gets OpenAI's option.
