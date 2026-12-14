@@ -24,7 +24,7 @@ mod transcript;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
 use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
@@ -132,15 +132,33 @@ pub async fn run(launch: TuiLaunch) -> ChatEnd {
             return failed(code);
         }
     };
-    // Keep input and drawing on the same task. EventStream's background reader can
-    // hold the input lock while an inline resize waits for the cursor position.
-    let events = futures::stream::try_unfold((), |()| async {
-        while !event::poll(Duration::ZERO)? {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    // A partial or unknown escape sequence can block even poll() in crossterm.
+    // Short polls give inline resizes a chance to query the cursor between reads.
+    const POLL: Duration = Duration::from_millis(15);
+    let (tx, mut rx) = mpsc::channel(64);
+    let (stopped, done) = oneshot::channel();
+    let reader = std::thread::spawn(move || {
+        while !tx.is_closed() {
+            let next = match event::poll(POLL) {
+                Ok(false) => continue,
+                Ok(true) => event::read(),
+                Err(e) => Err(e),
+            };
+            let failed = next.is_err();
+            if tx.blocking_send(next).is_err() || failed {
+                break;
+            }
         }
-        Ok(Some((event::read()?, ())))
+        let _ = stopped.send(());
     });
-    let ended = chat.run_loop(Box::pin(events)).await;
+    let events = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    let ended = chat.run_loop(events).await;
+    // Dropping events stops the reader. If a signal ended the chat mid-read,
+    // the terminal's cursor reply supplies input without needing another key.
+    if tokio::time::timeout(POLL * 2, done).await.is_err() {
+        let _ = crossterm::cursor::position();
+    }
+    let _ = reader.join();
     leave(false);
     for line in ended.landing_outcomes {
         eprintln!("{line}");
@@ -232,6 +250,8 @@ struct Chat<B: Backend> {
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
     last_size: Option<ratatui::layout::Size>,
+    /// A width change needs one replay once the window has stopped moving.
+    replay_at: Option<Instant>,
     /// The supervisor's tasks and journal, when the session delegates.
     watcher: Option<Watcher>,
     /// The supervisor, which ends the run when the session ends.
@@ -417,6 +437,7 @@ impl<B: Backend> Chat<B> {
             term,
             recent: Vec::new(),
             last_size: None,
+            replay_at: None,
             watcher,
             landings: sup.clone().map(landings::Driver::new),
             sup,
@@ -489,13 +510,22 @@ impl<B: Backend> Chat<B> {
         r
     }
 
+    fn replay_due(&self) -> bool {
+        self.replay_at.is_some_and(|at| Instant::now() >= at)
+    }
+
     fn draw_inner(&mut self) -> std::io::Result<()> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
         let size = self.term.size().map_err(io)?;
-        let resized = self.last_size.replace(size).is_some_and(|old| old != size);
-        if resized {
+        if let Some(old) = self.last_size.replace(size)
+            && old != size
+        {
             // insert_before needs the new viewport before draw's automatic resize.
             self.term.autoresize().map_err(io)?;
+            // Changing only the height can postpone a replay, but never starts one.
+            if old.width != size.width || self.replay_at.is_some() {
+                self.replay_at = Some(Instant::now() + Duration::from_millis(100));
+            }
         }
         let area = self.term.get_frame().area();
         let width = area.width;
@@ -512,7 +542,12 @@ impl<B: Backend> Chat<B> {
         if diff || !prompt_fits(&self.app, width, rows) {
             self.app.announce_prompt();
         }
-        let start = if resized { 0 } else { self.recent.len() };
+        let start = if self.replay_due() {
+            self.replay_at = None;
+            0
+        } else {
+            self.recent.len()
+        };
         self.recent.extend(self.app.transcript.take_pending());
         if start < self.recent.len() {
             let lines = row_lines(&self.recent[start..], width);
@@ -593,9 +628,11 @@ impl<B: Backend> Chat<B> {
                 rep = async { ending.as_mut().expect("guarded").await }, if ending.is_some() => {
                     break (joined.take().expect("set with ending"), rep.ok());
                 }
-                _ = tick.tick(), if dirty => {
-                    let _ = self.draw();
-                    dirty = false;
+                _ = tick.tick(), if dirty || self.replay_at.is_some() => {
+                    if dirty || self.replay_due() {
+                        let _ = self.draw();
+                        dirty = false;
+                    }
                 }
             }
         };

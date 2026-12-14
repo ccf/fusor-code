@@ -44,6 +44,16 @@ const PROMPT: &str = "› ";
 /// The most rows the editor takes; a longer message scrolls to keep the cursor's line shown.
 const EDITOR_ROWS: usize = 3;
 
+fn panel_capacity(available: u16, editor_height: u16, has_prompt: bool) -> u16 {
+    // Leave the heading, command, scrollback pointer and choices in view on short screens.
+    let reserved = if has_prompt {
+        editor_height.max(4)
+    } else {
+        editor_height
+    };
+    available.saturating_sub(reserved)
+}
+
 /// Draws the live region into `frame`'s whole area.
 pub fn render(app: &App, frame: &mut Frame) {
     let area = frame.area();
@@ -73,16 +83,14 @@ pub fn render(app: &App, frame: &mut Frame) {
     };
     // The task panel, above the input (Ruling T9); never so tall it leaves no room.
     let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
-    // Leave the heading, command, scrollback pointer and choices in view on short screens.
-    let reserved = if app.approvals.current().is_some() {
-        4
-    } else {
-        editor.height
-    };
-    panel.truncate(usize::from((available - status_h).saturating_sub(reserved)));
+    panel.truncate(usize::from(panel_capacity(
+        available.saturating_sub(status_h),
+        editor.height,
+        app.approvals.current().is_some(),
+    )));
     let panel_rows = u16::try_from(panel.len()).unwrap_or(0);
     let content = Rect {
-        height: editor.y - area.y - panel_rows,
+        height: editor.y.saturating_sub(area.y).saturating_sub(panel_rows),
         ..area
     };
     if app.approvals.current().is_some() {
@@ -521,6 +529,14 @@ pub fn wrap(text: &str, width: u16) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_leaves_room_for_both_the_prompt_and_a_taller_editor() {
+        assert_eq!(panel_capacity(6, 3, false), 3);
+        assert_eq!(panel_capacity(6, 3, true), 2);
+        assert_eq!(panel_capacity(6, 5, true), 1);
+        assert_eq!(panel_capacity(2, 2, true), 0);
+    }
 
     #[test]
     fn wrap_breaks_at_the_width() {

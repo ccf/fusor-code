@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,53 @@ fn approval_is_answerable_under_a_pty() {
 }
 
 #[test]
+fn an_unparsable_input_sequence_does_not_freeze_the_chat() {
+    let pair = open(120);
+    let original = pair.master.get_termios().unwrap();
+    let script = vec![
+        json!({"type":"tool_use", "id":"b1", "name":"Bash",
+            "input":{"command":"read line < gate && echo \"$line\""}}),
+        reply("finished the tool"),
+    ];
+    let mut rig = Rig::spawn(pair, false, script, false);
+    // Hold the tool on a FIFO until the junk is in the PTY. Open both ends here
+    // so a failure to start the tool can't block the test itself.
+    let gate = rig.project.join("gate");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut release = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(gate)
+        .unwrap();
+    rig.send("start\r");
+    rig.see("waiting for your answer");
+    rig.send("y");
+    rig.see("⋯ Bash");
+    rig.send("\x1b[999z");
+    writeln!(release, "tool done").unwrap();
+    rig.see("tool done");
+    rig.see("finished the tool");
+
+    // A signal must also be able to end the chat without another key waking the reader.
+    let pid = rig.child.process_id().unwrap().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    rig.wait_for_exit(130);
+    assert_eq!(rig.master.get_termios().unwrap(), original);
+}
+
+#[test]
 fn exit_restores_the_terminal() {
     let pair = open(120);
     let original = pair.master.get_termios().unwrap();
@@ -103,7 +151,8 @@ fn resize_replays_a_bounded_tail() {
     rig.see("answer249");
     rig.see("ready (");
     for cols in [72, 110] {
-        rig.resize(cols);
+        rig.output.clear();
+        rig.resize(cols, 24);
         rig.wait_for("replayed answer", |r| {
             r.output.contains("answer249") && r.screen().contains("answer249")
         });
@@ -116,6 +165,30 @@ fn resize_replays_a_bounded_tail() {
     }
     rig.send("another turn\r");
     rig.see("still reading");
+    rig.quit();
+}
+
+#[test]
+fn a_drag_resize_replays_once() {
+    let mut rig = Rig::start(100, false, vec![reply("resizeMarker")]);
+    rig.send("start\r");
+    rig.see("resizeMarker");
+    rig.see("ready (");
+    rig.output.clear();
+    // Wait for each viewport to move, so SIGWINCH coalescing can't hide a replay.
+    for cols in 101..=106 {
+        rig.resize(cols, 24);
+    }
+    assert!(!rig.output.contains("resizeMarker"));
+    rig.wait_for("replay after the drag", |r| {
+        r.output.contains("resizeMarker")
+    });
+    assert_eq!(rig.output.matches("resizeMarker").count(), 1);
+    rig.resize(106, 25);
+    // Watch beyond the debounce interval for an unwanted height-only replay.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while rig.read(deadline).is_ok() {}
+    assert_eq!(rig.output.matches("resizeMarker").count(), 1);
     rig.quit();
 }
 
@@ -198,6 +271,18 @@ fn bare_slash_lists_all_commands_in_a_short_live_region() {
     rig.quit();
 }
 
+#[test]
+fn the_rig_runs_the_binary_from_its_own_build() {
+    let binary = fusor().canonicalize().unwrap();
+    let test = std::env::current_exe().unwrap().canonicalize().unwrap();
+    assert!(
+        test.starts_with(binary.parent().unwrap()),
+        "test {} would run {}",
+        test.display(),
+        binary.display()
+    );
+}
+
 // The binary is in a different package, so Cargo doesn't provide CARGO_BIN_EXE_fusor.
 fn fusor() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -226,7 +311,19 @@ fn fusor() -> &'static Path {
             .status()
             .unwrap();
         assert!(status.success(), "could not build the test-rig binary");
-        root.join("target/debug/fusor")
+        // The test is <profile>/deps/terminal-<hash>, even with a custom target dir.
+        let test = std::env::current_exe().expect("locate the terminal test executable");
+        let bin = test
+            .ancestors()
+            .nth(2)
+            .expect("expected the terminal test in a deps directory")
+            .join("fusor");
+        assert!(
+            bin.is_file(),
+            "cargo build succeeded but the test-rig binary is missing at {}",
+            bin.display()
+        );
+        bin
     })
 }
 
@@ -271,7 +368,7 @@ impl vt100::Callbacks for Terminal {
 struct Rig {
     _home: TempDir,
     project: PathBuf,
-    socket: Option<PathBuf>,
+    socket: Option<String>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     parser: vt100::Parser<Terminal>,
@@ -306,10 +403,15 @@ impl Rig {
         fs::create_dir(&project).unwrap();
         let path = home.path().join("script.json");
         fs::write(&path, serde_json::to_vec(&(hold, script)).unwrap()).unwrap();
-        let socket = tmux.then(|| home.path().join("tmux.sock"));
+        // Keep the socket in tmux's own short directory, even with a long TMPDIR.
+        let socket = tmux.then(|| {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            format!("fusor-rig-{}-{n}", std::process::id())
+        });
         let mut cmd = if let Some(socket) = &socket {
             let mut cmd = CommandBuilder::new("tmux");
-            cmd.args(["-u", "-f", "/dev/null", "-S"]);
+            cmd.args(["-u", "-f", "/dev/null", "-L"]);
             cmd.arg(socket);
             cmd.arg("new-session");
             cmd.arg(bin);
@@ -337,8 +439,6 @@ impl Rig {
             drawing: false,
         };
         let mut reader = pair.master.try_clone_reader().unwrap();
-        let child = pair.slave.spawn_command(cmd).unwrap();
-        drop(pair.slave);
         // A blocking PTY read must never prevent a test from timing out.
         let (tx, bytes) = mpsc::channel();
         std::thread::spawn(move || {
@@ -349,6 +449,8 @@ impl Rig {
                 }
             }
         });
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
         let mut rig = Self {
             _home: home,
             project,
@@ -380,35 +482,34 @@ impl Rig {
             .unwrap();
     }
 
-    fn resize(&mut self, cols: u16) {
+    fn resize(&mut self, cols: u16, rows: u16) {
         let mut size = self.master.get_size().unwrap();
         size.cols = cols;
-        self.output.clear();
+        size.rows = rows;
+        let start = self.output.len();
         self.parser
-            .set_size(size.rows.try_into().unwrap(), cols.try_into().unwrap());
+            .set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
         self.master.resize(size).unwrap();
+        self.wait_for("viewport cursor query", |r| {
+            r.output[start..].contains("\x1b[6n")
+        });
     }
 
-    fn read(&mut self, deadline: Instant) -> bool {
-        match self
-            .bytes
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            Ok(buf) => {
-                self.output.push_str(&String::from_utf8_lossy(&buf));
-                self.parser.process(&buf);
-                true
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => false,
-            Err(mpsc::RecvTimeoutError::Timeout) => panic!("PTY timeout:\n{}", self.screen()),
-        }
+    fn read(&mut self, deadline: Instant) -> Result<(), mpsc::RecvTimeoutError> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(mpsc::RecvTimeoutError::Timeout)?;
+        let buf = self.bytes.recv_timeout(remaining)?;
+        self.output.push_str(&String::from_utf8_lossy(&buf));
+        self.parser.process(&buf);
+        Ok(())
     }
 
     fn wait_for(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while self.parser.callbacks().drawing || !ready(self) {
             assert!(
-                Instant::now() < deadline && self.read(deadline),
+                self.read(deadline).is_ok(),
                 "expected {what}:\n{}",
                 self.screen()
             );
@@ -427,15 +528,24 @@ impl Rig {
 
     fn quit(&mut self) {
         self.send("\x04");
+        self.wait_for_exit(0);
+    }
+
+    fn wait_for_exit(&mut self, code: u32) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.read(deadline) {
-            assert!(
-                Instant::now() < deadline,
-                "still running:\n{}",
-                self.screen()
-            );
+        loop {
+            match self.read(deadline) {
+                Ok(()) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => panic!("still running:\n{}", self.screen()),
+            }
         }
-        assert!(self.child.wait().unwrap().success(), "{}", self.screen());
+        assert_eq!(
+            self.child.wait().unwrap().exit_code(),
+            code,
+            "{}",
+            self.screen()
+        );
     }
 }
 
@@ -443,7 +553,8 @@ impl Drop for Rig {
     fn drop(&mut self) {
         if let Some(socket) = &self.socket {
             let _ = Command::new("tmux")
-                .arg("-S")
+                .env_remove("TMUX_TMPDIR")
+                .arg("-L")
                 .arg(socket)
                 .arg("kill-server")
                 .output();
