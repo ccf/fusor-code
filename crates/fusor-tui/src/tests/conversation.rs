@@ -444,6 +444,23 @@ fn an_interrupt_commits_the_calls_that_ran_before_it() {
 }
 
 #[test]
+fn blank_lines_inside_a_code_fence_are_all_kept() {
+    let (mut a, _rx) = app(&env());
+    a.on_live(delta(
+        "Here:\n\n```sh\ncat <<'EOF'\none\n\n\ntwo\nEOF\n```\n",
+    ));
+    a.transcript.finish();
+    let rows = plain(&mut a);
+    let one = rows.iter().position(|r| r.trim() == "one").unwrap();
+    let two = rows.iter().position(|r| r.trim() == "two").unwrap();
+    assert_eq!(two - one, 3, "{rows:#?}");
+    assert!(
+        rows[one + 1].is_empty() && rows[one + 2].is_empty(),
+        "{rows:#?}"
+    );
+}
+
+#[test]
 fn a_note_drops_its_leading_blank_lines() {
     let (mut a, _rx) = app(&env());
     a.transcript.aside_note("first");

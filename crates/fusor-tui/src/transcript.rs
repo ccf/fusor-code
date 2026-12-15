@@ -136,8 +136,9 @@ impl QuietRun {
 #[derive(Debug, Default, Clone, Copy)]
 struct Answer {
     marked: bool,
-    /// Hold a markdown blank until we know another line follows in this block.
-    blank: bool,
+    /// Blank lines held until we know another line follows in this block. Every one is
+    /// kept: inside a code fence they are part of the code.
+    blanks: usize,
 }
 
 impl Answer {
@@ -146,10 +147,12 @@ impl Answer {
         for mut line in lines {
             trim_end(&mut line);
             if line.spans.is_empty() {
-                self.blank = self.marked;
+                if self.marked {
+                    self.blanks += 1;
+                }
                 continue;
             }
-            if std::mem::take(&mut self.blank) {
+            for _ in 0..std::mem::take(&mut self.blanks) {
                 out.push(Row::new(Kind::Blank, ""));
             }
             if self.marked {
@@ -408,7 +411,7 @@ impl Transcript {
             self.separate();
             self.pending.extend(rows);
             // If this was an aside, resume the same answer after a separator.
-            self.answer.blank = self.answer.marked;
+            self.answer.blanks = usize::from(self.answer.marked);
         }
     }
 
