@@ -377,11 +377,14 @@ fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
             rig.send("\r");
             rig.see("ready (");
         }
-        let screen = rig.screen();
+        // The taller banner and the spaced transcript no longer fit one 24-row screen
+        // above the live region, so the order is read from the screen and its history.
+        let screen = rig.screen_with_history();
         let (_, replay) = screen
             .split_once(TAGLINE)
             .unwrap_or_else(|| panic!("{screen}"));
         assert!(replay.contains("earlier prompt"), "{screen}");
+        assert_eq!(screen.matches(TAGLINE).count(), 1, "{screen}");
         rig.output.clear();
         rig.send("/resume\r");
         rig.see("Resume a session");
