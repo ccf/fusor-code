@@ -11,6 +11,7 @@ Nothing has been released yet. This section becomes the notes for the first rele
 - Chat opens with an animated Fusor logo. Set `launchBanner` to `"static"` or `"off"` to skip the animation or hide the logo.
 - The spark from the Fusor logo pulses in the chat status line while the lead works.
 - Two thin horizontal lines frame the chat input and move with your draft as it grows or shrinks.
+  The task panel now sits above the frame. Completion lists, dialogs and landing rows appear inside it.
 
 ### Cache tiers
 

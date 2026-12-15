@@ -129,6 +129,35 @@ fn the_input_is_framed_on_screen() {
 }
 
 #[test]
+fn a_terminal_one_row_taller_than_the_live_region_does_not_tear() {
+    let answer = "reply-1\nreply-2\nreply-3\nreply-4\nreply-5\nreply-6";
+    for rows in [11, 12] {
+        let mut rig = Rig::spawn(open_size(80, rows), false, vec![reply(answer)], false);
+        if rows != 11 {
+            rig.resize(80, 11);
+        }
+        let before = rig.trimmed_screen();
+        let status = &before[before.find("ready (").unwrap()..];
+        rig.send("start\r");
+        rig.wait_for("the last reply line", |r| {
+            r.screen_with_history().contains("reply-6")
+        });
+        rig.see("ready (");
+        let screen = rig.trimmed_screen();
+        let history = rig.screen_with_history();
+        assert_eq!(screen.matches(&"─".repeat(80)).count(), 2, "{history}");
+        assert_eq!(history.matches('─').count(), 2 * 80, "{history}");
+        assert!(screen.ends_with(status), "{history}");
+        assert_eq!(history.matches("ready (").count(), 1, "{history}");
+        for line in answer.lines() {
+            assert_eq!(history.matches(line).count(), 1, "{history}");
+        }
+        assert!(!rig.output.contains("\x1b[1;1r"), "{history}");
+        rig.quit();
+    }
+}
+
+#[test]
 fn exit_leaves_no_rule_behind() {
     let mut rig = Rig::start(80, false, vec![reply(&"long reply\n".repeat(40))]);
     assert!(rig.screen().contains('─'), "{}", rig.screen());
@@ -671,11 +700,12 @@ fn a_line_typed_between_chats_is_not_sent() {
     // line so we can distinguish it from the tty's echo and the transcript.
     rig.send("still editing");
     rig.see("still editing");
-    let screen = rig.screen();
+    let screen = rig.trimmed_screen();
     assert!(!rig.output.contains("sentToLead"), "{screen}");
-    // The first draft row overwrote the full width of the previous upper rule.
-    let draft = format!("{:<100}\n  still editing", "› typed between");
-    assert!(screen.contains(&draft), "{screen}");
+    assert!(
+        screen.contains("› typed between\n  still editing"),
+        "{screen}"
+    );
     rig.send("\x03");
     rig.quit();
 }
@@ -1410,6 +1440,14 @@ impl Rig {
 
     fn screen(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    fn trimmed_screen(&self) -> String {
+        self.screen()
+            .lines()
+            .map(|row| row.trim_end_matches(' '))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn working_spark(&self) -> char {

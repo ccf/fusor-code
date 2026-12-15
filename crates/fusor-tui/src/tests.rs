@@ -331,6 +331,37 @@ pub(crate) fn has(lines: &[String], s: &str) -> bool {
 }
 
 #[tokio::test]
+async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
+    use crate::panel::tests::{delegating, fixture};
+
+    let e = env();
+    let fx = fixture();
+    let provider = Arc::new(FakeProvider::default());
+    let plain = launch(&e, provider.clone(), None);
+    let (with_panel, _) = delegating(&fx, provider.clone(), provider, None).await;
+    for (launch, live) in [
+        (plain, LIVE_HEIGHT),
+        (with_panel, LIVE_HEIGHT + panel::MAX_ROWS as u16),
+    ] {
+        let mut chat = Chat::start(
+            launch,
+            TestBackend::new(80, live + 1),
+            false,
+            watch::channel(None).1,
+        )
+        .unwrap();
+        chat.draw().unwrap();
+        assert_eq!(chat.term.get_frame().area().height, live + 1);
+        for (rows, expected) in [(live + 2, live), (live + 1, live + 1), (live, live)] {
+            chat.term.backend_mut().resize(80, rows);
+            chat.draw().unwrap();
+            assert_eq!(chat.term.get_frame().area().height, expected, "{rows} rows");
+        }
+        chat.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
     use crate::panel::tests::{delegating, fixture};
 

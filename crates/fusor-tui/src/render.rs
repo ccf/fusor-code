@@ -159,8 +159,8 @@ pub fn render(app: &App, frame: &mut Frame) {
     }
     let status = render_status(app, frame, reserved, notice_reserved);
     let mut available = area.height - status.height - 2 * border;
-    // Keep a selection visible when there is room beside the editor.
-    if prompt.is_none() && extra > 0 && available > 1 {
+    // The selection takes the last row above the status even if it hides the editor.
+    if prompt.is_none() && extra > 0 {
         available -= 1;
     }
     let editor_rows = editor_rows.min(usize::from(available));
@@ -710,11 +710,45 @@ mod tests {
             let rules = screen.iter().filter(|row| row.contains('─')).count();
             assert_eq!(rules, if height < 10 { 0 } else { 2 }, "{screen:?}");
         }
-        a.editor.set("/");
-        let term = draw(&a, 2);
-        let screen = rows(term.backend().buffer());
-        assert_eq!(screen[0], "› /");
+    }
+
+    #[test]
+    fn a_two_row_region_keeps_the_selection_over_the_editor() {
+        use fusor_protocol::journal::{HoldReason, LandingId, LandingKind};
+        use fusor_protocol::task::{GitSha, TaskId};
+        use fusor_supervisor::landing::{LandingInfo, LandingState};
+
+        let (mut a, _rx) = app(&env());
+        a.delegating = true;
+        a.editor.set("@");
+        a.files.paths = vec!["a.rs".into(), "b.rs".into()];
+        a.files.selected = 1;
+        let screen = rows(draw(&a, 2).backend().buffer());
+        assert_eq!(screen[0], "› b.rs");
+        a.files.close();
+
+        a.editor.set("/sta");
+        let screen = rows(draw(&a, 2).backend().buffer());
+        assert_eq!(screen[0], "/stats · /status");
         assert!(screen[1].starts_with("ready ("));
+
+        a.editor.set("draft");
+        a.on_landings(vec![LandingInfo {
+            id: LandingId(1),
+            kind: LandingKind::Merge {
+                task: TaskId(1),
+                commit: GitSha::try_from("ab".repeat(20)).unwrap(),
+            },
+            state: LandingState::Held(HoldReason::Requested),
+            flags: vec![],
+            landed: vec![],
+        }]);
+        let screen = rows(draw(&a, 2).backend().buffer());
+        assert!(screen[0].contains("[a]pply [r]evert [l]ater"), "{screen:?}");
+
+        crate::quit::request(&mut a, crate::quit::After::Quit);
+        let screen = rows(draw(&a, 2).backend().buffer());
+        assert!(screen[0].starts_with("› Park and quit"), "{screen:?}");
     }
 
     #[test]
