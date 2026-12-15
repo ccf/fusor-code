@@ -11,7 +11,9 @@ use fusor_agent::{
     Answered, ApprovalRequest, Approver, ChannelApprover, CreatedSession, DenyAll, LeadConfig,
     ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at, lead_system_prompt,
 };
-use fusor_config::{MergedSettings, OnDemand, TrustState, load_launch_instructions, load_settings};
+use fusor_config::{
+    LaunchBanner, MergedSettings, OnDemand, TrustState, load_launch_instructions, load_settings,
+};
 use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
@@ -153,6 +155,8 @@ pub(crate) struct Launch {
     pub requests: Option<Requests>,
     /// Whether the chat may check for releases and show a notice.
     pub update_check: bool,
+    /// The user's preference for the first interactive chat.
+    pub launch_banner: LaunchBanner,
     /// The pairing profile and level, `<name>@<version>/<level>`.
     pub profile: String,
     /// The sidekicks' model, when the run delegates.
@@ -813,6 +817,7 @@ async fn prepare_resuming(
         meter,
         requests,
         update_check,
+        launch_banner: settings.launch_banner(),
         profile: profile.label(level_name),
         sidekick: sidekick_model,
         cache_note,

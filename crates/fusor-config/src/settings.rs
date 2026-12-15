@@ -66,6 +66,7 @@ const AUTO_COMPACT_WINDOW: (u64, u64) = (100_000, 1_000_000);
 /// below the key.
 pub const FUSOR_KEYS: &[&str] = &[
     "updateCheck",
+    "launchBanner",
     "output.capChars",
     "providers.*",
     "lead.model",
@@ -103,6 +104,7 @@ const UNSUPPORTED: &[&str] = &[
 /// everything below it.
 const REPO_REFUSED_KEYS: &[&str] = &[
     "updateCheck",
+    "launchBanner",
     "apiKeyHelper",
     "awsAuthRefresh",
     "awsCredentialExport",
@@ -476,6 +478,26 @@ const ANY_SCOPE_KEYS: &[&str] = &[
     "skipWebFetchPreflight",
 ];
 
+/// How the first interactive chat opens, from the user's Fusor settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LaunchBanner {
+    #[default]
+    Animated,
+    Static,
+    Off,
+}
+
+impl LaunchBanner {
+    fn parse(value: &Value) -> Option<Self> {
+        match value.as_str()? {
+            "animated" => Some(Self::Animated),
+            "static" => Some(Self::Static),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+}
+
 /// The anchor for a permission rule: `/path` rules resolve against `base_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleOrigin {
@@ -584,6 +606,14 @@ impl MergedSettings {
     /// Only `false` in the user's Fusor settings turns release checks off.
     pub fn update_check(&self) -> bool {
         self.value.get("updateCheck").and_then(Value::as_bool) != Some(false)
+    }
+
+    /// From `launchBanner` in the user's Fusor settings.
+    pub fn launch_banner(&self) -> LaunchBanner {
+        self.value
+            .get("launchBanner")
+            .and_then(LaunchBanner::parse)
+            .unwrap_or_default()
     }
 
     /// From `autoCompactEnabled`; only `false` turns compaction off.
@@ -1270,8 +1300,11 @@ fn read_cache_pins(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 14] = [
+    let checks: [(&[&str], &str, Check); 15] = [
         (&["updateCheck"], "a boolean", Value::is_boolean),
+        (&["launchBanner"], "animated, static or off", |v| {
+            LaunchBanner::parse(v).is_some()
+        }),
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
             serde_json::from_value::<Effort>(v.clone()).is_ok()

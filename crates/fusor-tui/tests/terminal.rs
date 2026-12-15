@@ -34,6 +34,266 @@ fn ask() -> Vec<Value> {
     ]
 }
 
+const TAGLINE: &str = "a lead plans  ·  sidekicks do the legwork";
+const LAST_LINE: &str = "╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝";
+const TAG_COLOUR: vt100::Color = vt100::Color::Rgb(140, 140, 148);
+
+fn banner_home(setting: &str) -> Arc<TempDir> {
+    let home = Rig::home(false, vec![reply("earlier reply")]);
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        json!({"launchBanner": setting}).to_string(),
+    )
+    .unwrap();
+    home
+}
+
+// Hold the fuse halfway through, even if the rig is slow to send the event.
+fn animating_banner() -> Rig {
+    Rig::launch(
+        open(100),
+        false,
+        banner_home("animated"),
+        &[],
+        None,
+        &[("FUSOR_RIG_WAIT", "banner")],
+    )
+}
+
+#[test]
+fn the_chat_opens_with_the_banner() {
+    let mut rig = Rig::spawn_in(open(100), false, banner_home("animated"), &[]);
+    rig.assert_animated_first_frame();
+    rig.wait_for_resting_banner();
+    assert_eq!(
+        rig.foreground(LAST_LINE),
+        Some(vt100::Color::Rgb(32, 86, 140))
+    );
+    assert_eq!(rig.foreground("✦"), Some(vt100::Color::Rgb(255, 243, 176)));
+    rig.quit();
+    // Clearing the live region on exit leaves the complete resting banner behind.
+    assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
+    assert_eq!(rig.screen().matches(LAST_LINE).count(), 1);
+}
+
+#[test]
+fn the_chat_starts_on_a_clear_screen_at_the_top() {
+    // What the shell showed moves into scrollback; the banner is the first thing on screen.
+    let mut rig = Rig::launch(
+        open(100),
+        false,
+        banner_home("static"),
+        &[],
+        Some(r#"printf 'old-1\nold-2\nold-3\n'; exec "$@""#),
+        &[],
+    );
+    rig.see("ready (");
+    let screen = rig.screen();
+    assert!(!screen.contains("old-"), "{screen}");
+    assert!(screen.starts_with("  ███████╗"), "{screen}");
+    let history = rig.screen_with_history();
+    for line in ["old-1", "old-2", "old-3"] {
+        assert_eq!(history.matches(line).count(), 1, "{history}");
+    }
+    // A later chat in the same process does not clear what the first one left.
+    rig.send("/clear\r");
+    rig.see("starting a new session");
+    rig.see("ready (");
+    assert_eq!(rig.screen_with_history().matches(LAST_LINE).count(), 1);
+    assert!(rig.screen().contains(LAST_LINE), "{}", rig.screen());
+    rig.quit();
+}
+
+#[test]
+fn no_color_shows_a_plain_banner() {
+    for env in [[("NO_COLOR", "1")], [("COLORTERM", "256color")]] {
+        let mut rig = Rig::launch(open(100), false, banner_home("animated"), &[], None, &env);
+        for text in [LAST_LINE, "✦", TAGLINE] {
+            assert_eq!(rig.foreground(text), Some(vt100::Color::Default), "{text}");
+        }
+        rig.quit();
+    }
+}
+
+#[test]
+fn a_narrow_terminal_gets_no_banner() {
+    let home = banner_home("static");
+    for (cols, rows, shown) in [(45, 18, true), (44, 18, false), (45, 17, false)] {
+        let mut rig = Rig::spawn_in(open_size(cols, rows), false, home.clone(), &[]);
+        assert_eq!(rig.output.contains('█'), shown, "{}", rig.screen());
+        rig.quit();
+    }
+}
+
+#[test]
+fn a_key_typed_during_the_banner_is_not_lost() {
+    for (keys, draft) in [("x", "› x"), ("\x1b[200~pasted\x1b[201~", "› pasted")] {
+        let mut rig = animating_banner();
+        let screen = rig.screen();
+        assert!(
+            screen.contains('█') && !screen.contains(TAGLINE),
+            "{screen}"
+        );
+        rig.send(keys);
+        rig.see(draft);
+        // In the same draw that shows the input, the animation has already finished.
+        assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
+        rig.send("\x15");
+        rig.quit();
+    }
+}
+
+#[test]
+fn a_resize_during_the_banner_leaves_one_resting_copy() {
+    for (cols, rows) in [(80, 24), (120, 24), (100, 25), (100, 12), (40, 24)] {
+        let mut rig = animating_banner();
+        rig.resize(cols, rows);
+        rig.see("ready (");
+        if cols < 45 {
+            assert!(!rig.screen().contains('█'), "{}", rig.screen());
+        } else {
+            assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
+            assert_eq!(rig.screen().matches(LAST_LINE).count(), 1);
+        }
+        rig.quit();
+    }
+}
+
+#[test]
+fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
+    let mut rig = animating_banner();
+    // Shrink after the sides meet so a second copy is detectable in scrollback.
+    rig.see(LAST_LINE);
+    assert!(!rig.screen().contains(TAGLINE));
+    rig.resize(100, 12);
+    rig.wait_for_resting_banner();
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches(LAST_LINE).count(), 1, "{history}");
+    assert_eq!(rig.screen().lines().nth(1).map(str::trim), Some(LAST_LINE));
+    rig.quit();
+}
+
+#[test]
+fn the_banner_respects_term_and_empty_no_color() {
+    let home = banner_home("static");
+    let mut rig = Rig::launch(
+        open(100),
+        false,
+        home.clone(),
+        &[],
+        None,
+        &[("TERM", "dumb")],
+    );
+    assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+    rig.quit();
+    let mut rig = Rig::launch(
+        open(100),
+        false,
+        home,
+        &[],
+        None,
+        &[("COLORTERM", "24BIT"), ("NO_COLOR", "")],
+    );
+    assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
+    rig.quit();
+}
+
+#[test]
+fn the_banner_is_not_shown_again_after_clear() {
+    let mut rig = Rig::spawn_in(open(100), false, banner_home("static"), &[]);
+    assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
+    rig.output.clear();
+    rig.send("/clear\r");
+    rig.wait_for("a new session", |r| {
+        r.output.contains("starting a new session")
+    });
+    rig.see("ready (");
+    assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+    rig.quit();
+}
+
+#[test]
+fn the_banner_setting_turns_it_off() {
+    let home = banner_home("static");
+    let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
+    assert!(rig.screen().contains(TAGLINE), "{}", rig.screen());
+    rig.quit();
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        r#"{"launchBanner":"off"}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::spawn_in(open(100), false, home, &[]);
+    rig.quit();
+    assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+}
+
+fn banner_home_with_session(setting: &str) -> Arc<TempDir> {
+    let home = banner_home(setting);
+    let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
+    rig.send("earlier prompt\r");
+    rig.see("earlier reply");
+    rig.see("ready (");
+    rig.quit();
+    home
+}
+
+#[test]
+fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
+    let home = banner_home_with_session("static");
+    for flag in ["--continue", "--resume"] {
+        let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[flag]);
+        if flag == "--resume" {
+            assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+            rig.send("\r");
+            rig.see("ready (");
+        }
+        let screen = rig.screen();
+        let (_, replay) = screen
+            .split_once(TAGLINE)
+            .unwrap_or_else(|| panic!("{screen}"));
+        assert!(replay.contains("earlier prompt"), "{screen}");
+        rig.output.clear();
+        rig.send("/resume\r");
+        rig.see("Resume a session");
+        rig.send("\r");
+        rig.see("ready (");
+        assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+        rig.quit();
+    }
+}
+
+#[test]
+fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
+    let home = banner_home_with_session("animated");
+    let mut rig = Rig::spawn_in(open(100), false, home, &["--continue"]);
+    rig.assert_animated_first_frame();
+    rig.wait_for_resting_banner();
+    let history = rig.screen_with_history();
+    let (_, logo) = include_str!("../../../README.md")
+        .split_once("```text\n")
+        .unwrap();
+    let (logo, _) = logo.split_once("\n```").unwrap();
+    let plain = history
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(plain.contains(logo), "{history}");
+    let mut rows = history.lines();
+    for text in [
+        LAST_LINE,
+        TAGLINE,
+        "earlier prompt",
+        "earlier reply",
+        "resumed session",
+    ] {
+        assert_eq!(history.matches(text).count(), 1, "{history}");
+        assert!(rows.any(|row| row.contains(text)), "{history}");
+    }
+    rig.quit();
+}
+
 #[test]
 fn esc_interrupts_under_a_pty() {
     let mut rig = Rig::start(100, true, held());
@@ -557,10 +817,9 @@ fn an_in_chat_resume_of_a_stricter_session_takes_its_mode() {
 fn a_clear_does_not_start_looser_than_a_stricter_setting() {
     let home = Rig::home(false, vec![]);
     let config = home.path().join(".fusor");
-    fs::create_dir(&config).unwrap();
     fs::write(
         config.join("settings.json"),
-        r#"{"permissions":{"defaultMode":"plan"}}"#,
+        r#"{"launchBanner":"off","permissions":{"defaultMode":"plan"}}"#,
     )
     .unwrap();
     let mut rig = Rig::spawn_in(
@@ -807,9 +1066,13 @@ fn fusor() -> &'static Path {
 }
 
 fn open(cols: u16) -> PtyPair {
+    open_size(cols, 24)
+}
+
+fn open_size(cols: u16, rows: u16) -> PtyPair {
     open_with(|| {
         native_pty_system().openpty(PtySize {
-            rows: 24,
+            rows,
             cols,
             ..PtySize::default()
         })
@@ -849,6 +1112,7 @@ struct Terminal {
     input: Box<dyn Write + Send>,
     answer_cursor: bool,
     drawing: bool,
+    first_frame: Option<String>,
 }
 
 impl vt100::Callbacks for Terminal {
@@ -866,7 +1130,11 @@ impl vt100::Callbacks for Terminal {
                 write!(self.input, "\x1b[{};{}R", y + 1, x + 1).unwrap();
             }
             (Some(b'?'), [[2026]], 'h') => self.drawing = true,
-            (Some(b'?'), [[2026]], 'l') => self.drawing = false,
+            (Some(b'?'), [[2026]], 'l') => {
+                self.drawing = false;
+                // A single PTY read can contain several synchronized frames.
+                self.first_frame.get_or_insert_with(|| screen.contents());
+            }
             _ => {}
         }
     }
@@ -908,7 +1176,7 @@ impl Rig {
     }
 
     fn spawn(pair: PtyPair, hold: bool, script: Vec<Value>, tmux: bool) -> Self {
-        Self::launch(pair, tmux, Self::home(hold, script), &[], None)
+        Self::spawn_in(pair, tmux, Self::home(hold, script), &[])
     }
 
     fn shell(command: &str, script: Vec<Value>) -> Self {
@@ -918,6 +1186,7 @@ impl Rig {
             Self::home(false, script),
             &[],
             Some(command),
+            &[],
         )
     }
 
@@ -937,11 +1206,17 @@ impl Rig {
         );
         let path = home.path().join("script.json");
         fs::write(&path, serde_json::to_vec(&(hold, script)).unwrap()).unwrap();
+        fs::create_dir(home.path().join(".fusor")).unwrap();
+        fs::write(
+            home.path().join(".fusor/settings.json"),
+            r#"{"launchBanner":"off"}"#,
+        )
+        .unwrap();
         Arc::new(home)
     }
 
     fn spawn_in(pair: PtyPair, tmux: bool, home: Arc<TempDir>, args: &[&str]) -> Self {
-        Self::launch(pair, tmux, home, args, None)
+        Self::launch(pair, tmux, home, args, None, &[])
     }
 
     fn launch(
@@ -950,6 +1225,7 @@ impl Rig {
         home: Arc<TempDir>,
         args: &[&str],
         shell: Option<&str>,
+        env: &[(&str, &str)],
     ) -> Self {
         let bin = fusor();
         let project = home.path().join("project");
@@ -985,6 +1261,10 @@ impl Rig {
         cmd.env_clear();
         cmd.env("PATH", std::env::var_os("PATH").unwrap());
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "TrUeCoLoR");
+        for &(name, value) in env {
+            cmd.env(name, value);
+        }
         cmd.env("HOME", home.path());
         cmd.env("FUSOR_HOME", home.path().join(".fusor"));
         cmd.env("CLAUDE_CONFIG_DIR", home.path().join(".claude"));
@@ -994,6 +1274,7 @@ impl Rig {
             input: pair.master.take_writer().unwrap(),
             answer_cursor: true,
             drawing: false,
+            first_frame: None,
         };
         let mut reader = pair.master.try_clone_reader().unwrap();
         // A blocking PTY read must never prevent a test from timing out.
@@ -1017,17 +1298,63 @@ impl Rig {
             parser: vt100::Parser::new_with_callbacks(
                 size.rows.try_into().unwrap(),
                 size.cols.try_into().unwrap(),
-                0,
+                256,
                 terminal,
             ),
             output: String::new(),
         };
-        rig.see("ready (");
+        rig.see(if args == ["--resume"] {
+            "Resume a session"
+        } else {
+            "ready ("
+        });
         rig
     }
 
     fn screen(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    fn assert_animated_first_frame(&self) {
+        let first = self.parser.callbacks().first_frame.as_deref().unwrap();
+        assert!(first.contains('█') && !first.contains(LAST_LINE), "{first}");
+        assert!(!first.contains(TAGLINE), "{first}");
+    }
+
+    fn wait_for_resting_banner(&mut self) {
+        // The tagline appears before the animation ends. Wait for its resting colour.
+        self.wait_for("the resting banner", |r| {
+            r.foreground(TAGLINE) == Some(TAG_COLOUR)
+        });
+    }
+
+    fn screen_with_history(&self) -> String {
+        use vt100::capture::{BasicFormattedCaptureRange, basic_formatted_to_plain};
+
+        let mut capture = String::new();
+        self.parser
+            .screen()
+            .write_contents_formatted_basic(
+                &mut capture,
+                BasicFormattedCaptureRange::Full(&mut Default::default()),
+            )
+            .unwrap();
+        basic_formatted_to_plain(&capture).collect()
+    }
+
+    fn foreground(&self, text: &str) -> Option<vt100::Color> {
+        let screen = self.parser.screen();
+        screen
+            .rows(0, screen.size().1.get())
+            .enumerate()
+            .find_map(|(row, line)| {
+                let (prefix, _) = line.split_once(text)?;
+                let cell = screen.cell(
+                    row.try_into().unwrap(),
+                    prefix.chars().count().try_into().unwrap(),
+                )?;
+                Some(cell.fgcolor())
+            })
     }
 
     fn assert_mode(&self, mode: &str) {

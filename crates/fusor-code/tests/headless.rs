@@ -70,6 +70,32 @@ fn p_no_delegate_warns_only_if_land_was_given_and_still_runs() {
 }
 
 #[test]
+fn print_mode_has_no_banner() {
+    let env = Env::new();
+    env.write_fusor_settings(json!({"launchBanner": "animated"}));
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .env("TERM", "xterm-256color")
+        .env("COLORTERM", "truecolor")
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"hello\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    for unexpected in [
+        "█",
+        "✦",
+        "sidekicks do the legwork",
+        "some config was skipped",
+    ] {
+        assert!(!err.contains(unexpected), "{err}");
+    }
+}
+
+#[test]
 fn text_output_prints_the_final_message() {
     let env = Env::new();
     env.respond(end_turn("hello there", usage(10, 0, 0, 5)));

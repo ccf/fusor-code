@@ -6,6 +6,7 @@
 use std::io::IsTerminal;
 use std::time::Duration;
 
+use fusor_config::LaunchBanner;
 use fusor_protocol::ProviderId;
 use fusor_provider::models::{Chosen, choose_ref};
 use fusor_provider::pairing::default_pairing;
@@ -13,7 +14,7 @@ use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::landing::{LandingInfo, PendingMerge};
 use fusor_supervisor::{RunEnd, RunReport};
-use fusor_tui::{Input, PendingWork, Resumed, TuiLaunch, TuiText};
+use fusor_tui::{Banner, Input, PendingWork, Resumed, TuiLaunch, TuiText};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
@@ -74,6 +75,7 @@ pub fn run(mut args: RunArgs) -> u8 {
     let mut notices = None;
     let mut input = Input::default();
     let mut pending = PendingWork::default();
+    let mut first_chat = true;
     let code = loop {
         let resume = match rt.block_on(find(target, args.model.as_deref(), &mut input)) {
             Ok(Some(id)) => Some(id),
@@ -88,7 +90,9 @@ pub fn run(mut args: RunArgs) -> u8 {
             &mut notices,
             &mut input,
             &mut pending,
+            first_chat,
         ));
+        first_chat = false;
         match next {
             Some(next) => target = next,
             None => break code,
@@ -182,6 +186,22 @@ fn picker_provider(
     })
 }
 
+/// The interactive launch has already checked that both streams are terminals.
+fn banner(setting: LaunchBanner) -> Option<Banner> {
+    if setting == LaunchBanner::Off || std::env::var("TERM").as_deref() == Ok("dumb") {
+        return None;
+    }
+    let true_colour = std::env::var("COLORTERM")
+        .is_ok_and(|s| s.eq_ignore_ascii_case("truecolor") || s.eq_ignore_ascii_case("24bit"));
+    if !true_colour || std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty()) {
+        Some(Banner::Plain)
+    } else if setting == LaunchBanner::Static {
+        Some(Banner::Static)
+    } else {
+        Some(Banner::Animated)
+    }
+}
+
 /// One chat, new or resuming `resume`, to its end: its exit code, and the session to run
 /// next when the person asked for `/clear` or `/resume`.
 async fn chat(
@@ -190,6 +210,7 @@ async fn chat(
     notices: &mut Option<watch::Receiver<Option<String>>>,
     input: &mut Input,
     pending: &mut PendingWork,
+    first_chat: bool,
 ) -> (u8, Option<Target>) {
     let prepared = match resume {
         Some(id) => launch::prepare_resumed(args, id).await,
@@ -233,6 +254,12 @@ async fn chat(
         },
         cache_intent: launch.cache_intent,
         cache_note: launch.cache_note,
+        fresh_screen: first_chat,
+        banner: if first_chat {
+            banner(launch.launch_banner)
+        } else {
+            None
+        },
         update_notice,
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,

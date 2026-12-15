@@ -147,6 +147,8 @@ pub(crate) fn launch(
         cache_intent: Arc::new(|_| CacheIntent::Long),
         resume: None,
         update_notice: None,
+        banner: None,
+        fresh_screen: false,
     }
 }
 
@@ -326,6 +328,43 @@ enum Step {
 
 pub(crate) fn has(lines: &[String], s: &str) -> bool {
     lines.iter().any(|l| l.contains(s))
+}
+
+#[tokio::test]
+async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
+    use crate::panel::tests::{delegating, fixture};
+
+    let fx = fixture();
+    let live = LIVE_HEIGHT + panel::MAX_ROWS as u16;
+    for (rows, mode) in [
+        (18, Banner::Animated),
+        (19, Banner::Static),
+        (20, Banner::Plain),
+        (21, Banner::Animated),
+        (22, Banner::Animated),
+    ] {
+        let provider = Arc::new(FakeProvider::new(vec![]));
+        let (mut launch, _) = delegating(&fx, provider.clone(), provider, None).await;
+        launch.banner = Some(mode);
+        let mut chat = Chat::start(
+            launch,
+            TestBackend::new(100, rows),
+            false,
+            watch::channel(None).1,
+        )
+        .unwrap();
+        chat.draw().unwrap();
+        assert_eq!(chat.term.get_frame().area().height, live, "{rows} rows");
+        if rows < live + banner::HEIGHT {
+            assert!(chat.banner.is_none(), "{rows} rows");
+            let committed = chat.committed();
+            assert_eq!(committed.len(), usize::from(banner::HEIGHT));
+            assert!(has(&committed, "sidekicks do the legwork"));
+        } else {
+            assert!(chat.banner.is_some(), "{rows} rows");
+        }
+        chat.quit().await;
+    }
 }
 
 #[tokio::test]
