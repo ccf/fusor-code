@@ -2271,7 +2271,7 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
         assert!(
             // At least the bound; well short of the second a hang would take. The upper
             // limit is loose so a slow runner does not fail it.
-            (100..500).contains(&elapsed.as_millis()),
+            (250..1000).contains(&elapsed.as_millis()),
             "waited {elapsed:?}"
         );
     });

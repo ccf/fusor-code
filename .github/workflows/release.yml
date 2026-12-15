@@ -80,7 +80,10 @@ jobs:
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
           cargo test --locked --workspace
-          cargo test --locked -p fusor-tui --features test-rig --test terminal
+          # Two at a time: each terminal test starts its own fusor in a pty, and the whole
+          # suite in parallel starves the slowest runner (macos-15-intel) enough to change
+          # the timing the tests are about.
+          cargo test --locked -p fusor-tui --features test-rig --test terminal -- --test-threads=2
       - name: Build and archive fusor
         run: |
           cargo build --release --locked --target "$TARGET" -p fusor-code --bin fusor
