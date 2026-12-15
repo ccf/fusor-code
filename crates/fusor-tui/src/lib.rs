@@ -183,7 +183,9 @@ impl Drop for Events<'_> {
     fn drop(&mut self) {
         self.paused.store(true, Ordering::Release);
         // Wait out a read that passed the pause check. A malformed sequence
-        // can block crossterm indefinitely, so quit must be able to give up.
+        // can block crossterm indefinitely, so quit must be able to give up. The
+        // bound also ends the wait for a reader that is only slow (descheduled, or
+        // behind crossterm's own lock): it may then still read what is typed next.
         let start = Instant::now();
         while let Err(TryLockError::WouldBlock) = self.reading.try_lock() {
             if start.elapsed() >= Duration::from_millis(100) {

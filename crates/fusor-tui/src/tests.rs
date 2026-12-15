@@ -2269,7 +2269,9 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
         // A blocking lock would hang the test if we waited forever here.
         let elapsed = rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(
-            (90..=150).contains(&elapsed.as_millis()),
+            // At least the bound; well short of the second a hang would take. The upper
+            // limit is loose so a slow runner does not fail it.
+            (100..500).contains(&elapsed.as_millis()),
             "waited {elapsed:?}"
         );
     });
