@@ -560,19 +560,37 @@ fn escapee_that_drops_both_marks_is_reported_not_killed() {
     assert!(gone(p, Duration::from_secs(2)));
 }
 
+/// Descriptor 250 taken by a test, closed when the test ends, a panic included, so a
+/// failure here does not make a later test find 250 in use.
+struct Held250;
+
+impl Held250 {
+    fn take() -> Self {
+        let held = File::open("/dev/null").unwrap();
+        // SAFETY: dup2 onto a descriptor checked to be free; `Drop` closes it.
+        assert_eq!(
+            unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) },
+            -1,
+            "250 in use"
+        );
+        assert_eq!(unsafe { libc::dup2(held.as_raw_fd(), MARK_FD) }, MARK_FD);
+        Self
+    }
+}
+
+impl Drop for Held250 {
+    fn drop(&mut self) {
+        // SAFETY: closing the descriptor `take` put on 250.
+        unsafe { libc::close(MARK_FD) };
+    }
+}
+
 #[test]
 fn escapee_drops_a_mark_that_moved_off_descriptor_250() {
     let _s = serial();
     // With 250 taken in this process, Fusor puts the mark on another descriptor. An
     // escapee that closes what it inherited has still dropped it, and is spared.
-    let held = File::open("/dev/null").unwrap();
-    // SAFETY: dup2 onto a descriptor this test checks is free, and closes below.
-    assert_eq!(
-        unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) },
-        -1,
-        "250 in use"
-    );
-    assert_eq!(unsafe { libc::dup2(held.as_raw_fd(), MARK_FD) }, MARK_FD);
+    let held = Held250::take();
     let (_t, root, run) = tasks_root("t1");
     let mark = format!("{}/t1", unique_session());
     let m = Arc::new(TaskMark::create_in(&root, &run, &mark, Err(NO_CGROUP)).unwrap());
@@ -583,8 +601,7 @@ fn escapee_drops_a_mark_that_moved_off_descriptor_250() {
         ..Escape::default()
     };
     let p = spawn_escapee(&run, &env, Some(&m), how);
-    // SAFETY: closing the descriptor this test put on 250.
-    unsafe { libc::close(MARK_FD) };
+    drop(held);
 
     let reaped = kill_marked_in(&run, &mark, &[&m]);
     let alive = !gone(p, Duration::ZERO);
@@ -683,14 +700,7 @@ fn the_mark_moves_below_a_descriptor_limit_of_250() {
 #[test]
 fn the_mark_moves_when_fusor_holds_descriptor_250() {
     let _s = serial();
-    let held = File::open("/dev/null").unwrap();
-    // SAFETY: dup2 onto a descriptor this test checks is free, and closes below.
-    assert_eq!(
-        unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) },
-        -1,
-        "250 in use"
-    );
-    assert_eq!(unsafe { libc::dup2(held.as_raw_fd(), MARK_FD) }, MARK_FD);
+    let held = Held250::take();
     // A marked command still sees Fusor's descriptor 250 (here `/dev/null`, inherited because
     // dup2 cleared close-on-exec), not the marker on top of it.
     let (_t, root, run) = tasks_root("t0");
@@ -713,9 +723,9 @@ fn the_mark_moves_when_fusor_holds_descriptor_250() {
     });
     let seen = fs::read_to_string(&out).unwrap();
     let r = std::panic::catch_unwind(descriptor_mark_alone_finds_the_escapee);
-    // SAFETY: closing the descriptor dup2 made above.
+    // SAFETY: reading the flags of the descriptor this test holds.
     let still = unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) } != -1;
-    unsafe { libc::close(MARK_FD) };
+    drop(held);
     if let Err(e) = r {
         std::panic::resume_unwind(e);
     }
