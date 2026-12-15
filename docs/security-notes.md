@@ -4,9 +4,11 @@ This build has no OS sandbox. See [SECURITY.md](../SECURITY.md) to report a flaw
 
 Fusor reads provider keys from `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and
 `OPENROUTER_API_KEY`, or from `~/.fusor/credentials.json` as saved by `fusor setup`.
-Commands the agent runs never get them: they start with provider keys and
-secret-named variables removed from their environment, and the tools deny reads
-of `credentials.json`.
+Commands the agent runs start with provider keys and secret-named variables
+removed from their environment, and the file tools deny reads of
+`credentials.json`. That is not a boundary: a command runs as you, so a script it
+starts can still open the saved key file. On both platforms, use keys with a
+spend limit you can live with.
 
 A command can still try to read the key from Fusor's own process. On Linux,
 Fusor marks itself non-dumpable at startup, so other processes running as you,

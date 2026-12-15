@@ -1,7 +1,8 @@
 # Landings
 
 A landing is the merged work of a run, on its way into your working tree. This page covers
-the `fusor land` commands. In a chat, `/land` lists the same landings.
+the `fusor land` commands. In a chat, `/land` lists only the current session's landings. Use
+`fusor land list` to see the landings of every session in this repo.
 
 `fusor land` settles what a run left in its landings, from outside the run.
 A landing is addressed as `<session-tag>/L<n>`, where the tag is the last 12

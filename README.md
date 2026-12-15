@@ -105,7 +105,7 @@ delegation limits. More in [Keys and models](docs/setup.md).
 | `/status` | model, context, spend, mode and where your code is sent |
 | `/cost` | what the session has spent so far, per model |
 | `/stats` | this session's usage and cost per model |
-| `/land` | list the landings, and why any is held |
+| `/land` | list this session's landings, and why any is held |
 | `/clear` | end this session and start a new one |
 | `/resume` | end this session and pick one to continue |
 | `/help` | list the commands |
