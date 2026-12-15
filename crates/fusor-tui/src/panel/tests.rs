@@ -642,6 +642,7 @@ pub(crate) async fn delegating_at(
         resume: resume.map(|_| crate::Resumed::default()),
         update_notice: None,
         banner: None,
+        fresh_screen: false,
     };
     (l, sup)
 }

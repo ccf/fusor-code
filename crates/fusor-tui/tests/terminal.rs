@@ -77,6 +77,34 @@ fn the_chat_opens_with_the_banner() {
 }
 
 #[test]
+fn the_chat_starts_on_a_clear_screen_at_the_top() {
+    // What the shell showed moves into scrollback; the banner is the first thing on screen.
+    let mut rig = Rig::launch(
+        open(100),
+        false,
+        banner_home("static"),
+        &[],
+        Some(r#"printf 'old-1\nold-2\nold-3\n'; exec "$@""#),
+        &[],
+    );
+    rig.see("ready (");
+    let screen = rig.screen();
+    assert!(!screen.contains("old-"), "{screen}");
+    assert!(screen.starts_with("  ███████╗"), "{screen}");
+    let history = rig.screen_with_history();
+    for line in ["old-1", "old-2", "old-3"] {
+        assert_eq!(history.matches(line).count(), 1, "{history}");
+    }
+    // A later chat in the same process does not clear what the first one left.
+    rig.send("/clear\r");
+    rig.see("starting a new session");
+    rig.see("ready (");
+    assert_eq!(rig.screen_with_history().matches(LAST_LINE).count(), 1);
+    assert!(rig.screen().contains(LAST_LINE), "{}", rig.screen());
+    rig.quit();
+}
+
+#[test]
 fn no_color_shows_a_plain_banner() {
     for env in [[("NO_COLOR", "1")], [("COLORTERM", "256color")]] {
         let mut rig = Rig::launch(open(100), false, banner_home("animated"), &[], None, &env);

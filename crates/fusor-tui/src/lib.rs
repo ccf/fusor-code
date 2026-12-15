@@ -102,6 +102,8 @@ pub struct TuiLaunch {
     pub update_notice: Option<String>,
     /// Present only on the first chat of this process.
     pub banner: Option<Banner>,
+    /// Start on a clear screen, at the top: set for the first chat of this process.
+    pub fresh_screen: bool,
 }
 
 /// Resolves a model's cache intent from the settings, as launch does.
@@ -276,6 +278,9 @@ pub async fn run(
         restore_terminal();
         return failed(1);
     }
+    if launch.fresh_screen {
+        clear_screen();
+    }
     let mut chat = match Chat::start(
         launch,
         CrosstermBackend::new(std::io::stdout()),
@@ -323,6 +328,20 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// terminal up. For the panic hook and for an exit that cannot wait, such as a second signal.
 pub fn restore_terminal() {
     leave(true);
+}
+
+/// Moves what is on the screen up into the terminal's scrollback and puts the cursor at the
+/// top left, so the chat starts on a clear screen and nothing the shell showed is lost.
+/// Line feeds scroll the screen in every terminal; an erase would discard it in some.
+fn clear_screen() {
+    use std::io::Write as _;
+
+    let Ok((_, rows)) = crossterm::terminal::size() else {
+        return;
+    };
+    let mut out = std::io::stdout();
+    let _ = out.write_all("\n".repeat(rows as usize).as_bytes());
+    let _ = crossterm::execute!(out, crossterm::cursor::MoveTo(0, 0));
 }
 
 pub(crate) fn enter() -> std::io::Result<()> {
@@ -434,6 +453,7 @@ impl<B: Backend> Chat<B> {
             resume,
             update_notice,
             banner,
+            fresh_screen: _,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());

@@ -148,6 +148,7 @@ pub(crate) fn launch(
         resume: None,
         update_notice: None,
         banner: None,
+        fresh_screen: false,
     }
 }
 

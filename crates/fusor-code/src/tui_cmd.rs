@@ -254,6 +254,7 @@ async fn chat(
         },
         cache_intent: launch.cache_intent,
         cache_note: launch.cache_note,
+        fresh_screen: first_chat,
         banner: if first_chat {
             banner(launch.launch_banner)
         } else {
