@@ -28,6 +28,59 @@ env:
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
+  # Decides how much of the suite a change needs. A change that touches only prose and the
+  # install script cannot change what the workspace builds or how its tests behave, so the
+  # heavy steps are skipped for it. The required jobs still run and report, so a pull
+  # request is never left waiting on a check that will not come.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          files=""
+          case "$EVENT" in
+            pull_request)
+              # A moved file counts under both names: moving a source file into docs/
+              # still breaks the build.
+              files="$(gh api --paginate "repos/$REPO/pulls/$PR/files" \
+                -q '.[] | .filename, (.previous_filename // empty)')" || files=""
+              ;;
+            push)
+              # More than 300 changed files, or no previous commit: treat it as code.
+              files="$(gh api "repos/$REPO/compare/$BEFORE...$AFTER" \
+                -q 'if (.files | length) < 300
+                    then .files[] | .filename, (.previous_filename // empty)
+                    else empty end')" || files=""
+              ;;
+          esac
+          code=true
+          if [ -n "$files" ]; then
+            # Prose at the top level and under docs/, the install script, and the licence
+            # files. Markdown elsewhere is not prose to the build: the prompts under
+            # crates/ are compiled in.
+            prose='^(README\.md|CHANGELOG\.md|CONTRIBUTING\.md|SECURITY\.md|LICENSE|NOTICE|install\.sh|docs/.*)$'
+            if ! grep -Evq "$prose" <<< "$files"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code=$code"
+          echo "$files"
+
   launcher:
     name: npm launcher
     runs-on: ubuntu-24.04
@@ -63,15 +116,23 @@ jobs:
           - os: macos-latest
             runner: macos-latest
     runs-on: ${{ matrix.runner }}
+    needs: changes
+    env:
+      # FULL: the whole suite. PROSE: a change to prose only, for which the Linux leg runs
+      # just the tests that read prose files, and the macOS leg runs nothing.
+      FULL: ${{ needs.changes.outputs.code }}
+      PROSE: ${{ needs.changes.outputs.code != 'true' && matrix.os == 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+      - name: Scope
+        run: echo "full suite=$FULL, prose tests only=$PROSE"
       # The hosted Linux image ships toolchains this job never uses. Removing them frees
       # tens of gibibytes; a run that ended with under 1 GiB free failed the tests whose
       # harness repo requires that much.
       - name: Free disk space
-        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        if: env.FULL == 'true' && runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
             /opt/hostedtoolcache/CodeQL /usr/share/swift
@@ -84,7 +145,7 @@ jobs:
           df -h / "${TMPDIR:-/tmp}" || true
       # GitHub's images ship rustup. A self-hosted image may not.
       - name: Install rustup
-        if: runner.environment != 'github-hosted'
+        if: (env.FULL == 'true' || env.PROSE == 'true') && runner.environment != 'github-hosted'
         run: |
           if ! command -v rustup >/dev/null; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -93,29 +154,58 @@ jobs:
           fi
       # rustup installs the toolchain and components pinned in rust-toolchain.toml.
       - name: Install toolchain
+        if: (env.FULL == 'true' || env.PROSE == 'true')
         run: rustup toolchain install && rustup show active-toolchain
       - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+        if: (env.FULL == 'true' || env.PROSE == 'true')
       - uses: taiki-e/install-action@0abfcd587b70a713fdaa7fb502c885e2112acb15 # v2.75.7
+        if: env.FULL == 'true'
         with:
           tool: cargo-deny
+      # Some tests read prose files: the README's logo must be the chat's launch banner,
+      # and the state-machine tests check the architecture spec and SECURITY.md. A prose
+      # change runs exactly those.
+      - name: Tests that read prose
+        if: env.PROSE == 'true'
+        run: |
+          cargo test --locked -p fusor-tui --lib the_readme_logo_is_the_launch_banner
+          cargo test --locked -p fusor-supervisor --test machine
+      # Keeps the step above honest: a new test that reads a file outside crates/ must be
+      # added to it, or a prose change could break that test unseen.
+      - name: Prose inputs are covered
+        if: env.FULL == 'true' && runner.os == 'Linux'
+        run: |
+          found="$(grep -rhoE 'include_str!\("(\.\./)+[^"]+"\)' crates --include='*.rs' \
+            | grep -E '"(\.\./){3}' | sed -E 's/.*"(\.\.\/)+([^"]+)".*/\2/' | sort -u)"
+          want="$(printf '%s\n' README.md SECURITY.md docs/specs/2026-11-12-fusion-architecture.md | sort -u)"
+          if [ "$found" != "$want" ]; then
+            echo "Tests read these files outside crates/:"; echo "$found"
+            echo "Update 'Tests that read prose' and this list in ci.yml."
+            exit 1
+          fi
       - name: Format
+        if: env.FULL == 'true'
         run: cargo fmt --all --check
       - name: Clippy
+        if: env.FULL == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy (terminal rig)
+        if: env.FULL == 'true'
         run: >-
           cargo clippy --locked -p fusor-tui -p fusor-code
           --features fusor-tui/test-rig,fusor-code/test-rig --all-targets -- -D warnings
       - name: Test
+        if: env.FULL == 'true'
         run: cargo test --locked --workspace
       - name: Terminal rig
+        if: env.FULL == 'true'
         run: cargo test --locked -p fusor-tui --features test-rig --test terminal
       # Task 32 (Ruling S26): the cgroup tests on the real path. Where the Test step's runner
       # cannot make a cgroup they skip there; this step makes one, hands it to the runner user
       # and moves its own shell into it. If the runner cannot, the step fails: under
       # FUSOR_CGROUP_REQUIRED=1 a test with no cgroup fails instead of skipping.
       - name: Cgroup tests (delegated cgroup)
-        if: runner.os == 'Linux'
+        if: env.FULL == 'true' && runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -137,6 +227,7 @@ jobs:
             -- --exact reconcile_kills_a_journalled_cgroups_members 2>&1 | tee "$RUNNER_TEMP/reconcile.log"
           grep -q "test result: ok. 1 passed" "$RUNNER_TEMP/reconcile.log"
       - name: Dependency checks
+        if: env.FULL == 'true'
         # As intended, a newly published advisory fails every open pull request
         # until it is fixed or ignored in deny.toml with a reason.
         run: cargo deny check
