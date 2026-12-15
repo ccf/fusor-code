@@ -5,6 +5,9 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+- `install.sh` installs the binary from a release with one `curl` command. It checks the
+  download against the release's `SHA256SUMS`.
+
 ## [0.1.0] - 2026-12-15
 
 The first release. Fusor is a coding agent for the terminal: a lead model plans and decides,

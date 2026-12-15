@@ -39,6 +39,13 @@ jobs:
         with:
           node-version: 24
       - run: node --test npm/*.test.js
+      # The install script: lint it, then install a published release into a scratch
+      # directory and run the binary.
+      - name: Install script
+        run: |
+          shellcheck install.sh
+          FUSOR_VERSION=0.1.0 FUSOR_INSTALL_DIR="$RUNNER_TEMP/fusor-bin" sh install.sh
+          "$RUNNER_TEMP/fusor-bin/fusor" --version | grep -F 'fusor 0.1.0 '
 
   check:
     # The name is a required status check on main, so it stays the same whichever machine
