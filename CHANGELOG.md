@@ -5,7 +5,7 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
-Nothing has been released yet. This section becomes the notes for the first release.
+Nothing has been released yet. This section becomes the notes for the first release, 0.1.0.
 
 - Chat starts on a clear screen, at the top. What the shell showed moves into scrollback.
 - Chat opens with an animated Fusor logo. Set `launchBanner` to `"static"` or `"off"` to skip the animation or hide the logo.
