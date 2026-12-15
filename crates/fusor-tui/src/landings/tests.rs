@@ -231,6 +231,33 @@ async fn finish_after_apply(
 }
 
 #[test]
+fn landing_outcomes_keep_their_marker() {
+    use fusor_supervisor::landing::{LandingError, LandingOutcome, Resolution};
+
+    let (mut app, _rx) = crate::tests::app(&env());
+    let landing = LandingId(1);
+    app.on_resolved(&(
+        landing,
+        Resolution::Apply,
+        Err(LandingError::Failed("file changed".into())),
+    ));
+    app.on_resolved(&(
+        landing,
+        Resolution::Apply,
+        Ok(LandingOutcome::Landed {
+            landing,
+            paths: vec!["done.txt".into()],
+            fallback: vec![],
+            stage_kept: None,
+            not_landed: vec![],
+        }),
+    ));
+    let rows = app.transcript.take_pending();
+    assert_eq!(rows[0].text, "↳ L1 not applied: file changed");
+    assert_eq!(rows[2].text, "↳ L1 landed in your working tree: done.txt");
+}
+
+#[test]
 fn a_resolve_error_stays_on_one_terminal_line() {
     use fusor_supervisor::landing::{LandingError, Resolution};
     let mut view = super::LandingView::default();
@@ -850,8 +877,13 @@ async fn a_resumed_session_with_held_landings_exits_needs_you() {
         // Nothing here is live or held by a supervisor: no dialog.
         assert!(c.app.quit_dialog.is_none() && c.app.quitting, "{cmd}");
         c.draw().unwrap();
-        // The narrow test screen wraps the note: its rows are joined back.
-        let said = c.committed()[before..].join("");
+        // The note follows one blank row and wraps within the apply command.
+        let rows = c.committed();
+        assert_eq!(rows[before], "");
+        let said: String = rows[before + 1..]
+            .iter()
+            .map(|line| line.strip_prefix("  ").expect("indented note"))
+            .collect();
         let addr = format!("{}/L1", id.tag());
         assert!(
             said.contains(&format!("{addr} stays held"))

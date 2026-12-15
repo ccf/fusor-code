@@ -483,10 +483,26 @@ fn table(lines: &[String]) -> Vec<Line<'static>> {
     out
 }
 
+/// Strip only the end of the last non-empty span, keeping spaces between styles.
+pub fn trim_end(line: &mut Line<'_>) {
+    while let Some(span) = line.spans.last_mut() {
+        let bytes = span.content.trim_end().len();
+        if bytes != 0 {
+            if bytes < span.content.len() {
+                span.content.to_mut().truncate(bytes);
+            }
+            break;
+        }
+        line.spans.pop();
+    }
+}
+
 /// `line` broken into rows of at most `width` columns, each span keeping its style; a tab is
 /// four spaces and other control characters are dropped. An empty line is one empty row.
-pub fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
+/// The first row already includes its marker. Wrapped rows start with `indent`.
+pub fn wrap_line(line: &Line<'_>, width: u16, indent: &'static str) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
+    let indent = &indent[..indent.len().min(width - 1)];
     let mut out = Vec::new();
     let mut row: Vec<Span<'static>> = Vec::new();
     let mut used = 0;
@@ -504,8 +520,15 @@ pub fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
                 if !buf.is_empty() {
                     row.push(Span::styled(std::mem::take(&mut buf), style));
                 }
-                out.push(Line::from(std::mem::take(&mut row)));
-                used = 0;
+                let mut finished = Line::from(std::mem::take(&mut row));
+                trim_end(&mut finished);
+                if !finished.spans.is_empty() {
+                    out.push(finished);
+                }
+                if !indent.is_empty() {
+                    row.push(Span::raw(indent));
+                }
+                used = indent.len();
             }
             buf.push(c);
             used += w;
@@ -514,7 +537,11 @@ pub fn wrap_line(line: &Line<'_>, width: u16) -> Vec<Line<'static>> {
             row.push(Span::styled(buf, style));
         }
     }
-    out.push(Line::from(row));
+    let mut last = Line::from(row);
+    trim_end(&mut last);
+    if out.is_empty() || !last.spans.is_empty() {
+        out.push(last);
+    }
     out
 }
 
@@ -759,10 +786,10 @@ mod tests {
             Span::raw("ab"),
             Span::styled("cdef", Style::new().fg(Color::Cyan)),
         ]);
-        let rows = wrap_line(&line, 3);
+        let rows = wrap_line(&line, 3, "");
         let text: Vec<String> = rows.iter().map(plain).collect();
         assert_eq!(text, ["abc", "def"]);
         assert_eq!(rows[1].spans[0].style.fg, Some(Color::Cyan));
-        assert_eq!(wrap_line(&Line::default(), 3).len(), 1);
+        assert_eq!(wrap_line(&Line::default(), 3, "").len(), 1);
     }
 }

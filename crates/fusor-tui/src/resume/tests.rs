@@ -69,6 +69,47 @@ fn record_command(store: &SessionStore, id: &SessionId, command: &str, output: &
 }
 
 #[tokio::test]
+async fn a_replayed_session_looks_like_a_live_one() {
+    let e = env();
+    let read = |path: &str| {
+        std::fs::write(e.root.join(path), "alpha\n").unwrap();
+        ContentBlock::ToolUse {
+            id: path.into(),
+            name: "Read".into(),
+            input: json!({"file_path": path}),
+            extra: Map::new(),
+        }
+    };
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(
+            vec![text("Checking **both**."), read("a.txt"), read("b.txt")],
+            StopReason::ToolUse,
+        ),
+        end("Both contain `alpha`."),
+    ]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("compare the files");
+    c.idle().await;
+    let live = c.recent.clone();
+    let screen = c.committed();
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    assert_eq!(transcript_tail(&log, &e.root, &Scanner::empty()), live);
+    assert_eq!(
+        screen,
+        [
+            "› compare the files",
+            "",
+            "● Checking both.",
+            "",
+            "  Read 2 files",
+            "",
+            "● Both contain alpha.",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn replay_does_not_promise_hidden_output() {
     let e = env();
     let id = one_exchange(&e, "done").await;
@@ -130,7 +171,8 @@ async fn resume_replays_a_bounded_tail() {
     // The end of the earlier conversation, and how much of it was left out.
     assert!(has(&lines, "row 299"), "{}", c.screen());
     assert!(!has(&lines, "row 000"), "{}", c.screen());
-    assert!(!has(&lines, "Read  a.txt"), "{}", c.screen());
+    assert!(!has(&lines, "Read 1 file"), "{}", c.screen());
+    assert!(!has(&lines, "Read(a.txt)"), "{}", c.screen());
     assert!(
         has(&lines, "earlier lines of this session are not shown"),
         "{}",
@@ -140,7 +182,13 @@ async fn resume_replays_a_bounded_tail() {
         .iter()
         .position(|l| l.contains("resumed session"))
         .unwrap();
-    assert!(note <= TAIL_LINES + 1, "{note} lines replayed");
+    // The omission note above the tail and the resume note below it are separated
+    // from the replay by one blank row each.
+    assert_eq!(note, TAIL_LINES + 3, "{note} lines replayed");
+    assert_eq!(lines[1], "");
+    assert_eq!(lines[2], "● row 100");
+    assert_eq!(lines[3], "  row 101");
+    assert_eq!(lines[note - 1], "");
 
     // The next message reaches the lead after its whole history.
     c.send("and now?");
@@ -157,6 +205,21 @@ async fn resume_replays_a_bounded_tail() {
 }
 
 #[tokio::test]
+async fn a_replay_cut_on_a_blank_marks_the_first_visible_answer_row() {
+    let e = env();
+    let answer = format!(
+        "dropped\n\n**visible**\n{}",
+        "more\n".repeat(TAIL_LINES - 2)
+    );
+    let id = one_exchange(&e, &answer).await;
+    let log = e.store.read_log(&id).unwrap();
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty());
+    let mut expected = Transcript::default();
+    expected.delta("**visible**\nmore\n");
+    assert_eq!(rows[2..4], expected.take_pending());
+}
+
+#[tokio::test]
 async fn resume_shows_the_whole_of_a_short_session() {
     let e = env();
     let id = one_exchange(&e, "it says alpha").await;
@@ -166,10 +229,10 @@ async fn resume_shows_the_whole_of_a_short_session() {
     let lines = c.committed();
     let order: Vec<usize> = [
         "› what is in a.txt?",
-        "Let me look.",
-        "✓ Read  a.txt",
-        "it says alpha",
-        "resumed session",
+        "● Let me look.",
+        "  Read 1 file",
+        "● it says alpha",
+        "  resumed session",
     ]
     .iter()
     .map(|s| {
@@ -436,6 +499,72 @@ async fn a_prompt_that_starts_with_a_tag_is_kept() {
     assert!(has(&lines, &format!("› {prompt}")), "{}", c.screen());
     assert!(!has(&lines, "<environment>"), "{}", c.screen());
     c.quit().await;
+}
+
+fn with_logged_approval(name: &str, input: serde_json::Value, failed: bool) -> Vec<Row> {
+    let mut log = Vec::new();
+    let ask = Decision::Ask {
+        reason: "outside the project".into(),
+        class: fusor_protocol::AskClass::Person,
+    };
+    let read = |id| (id, "Read", json!({"file_path": id}), Decision::Allow, false);
+    for (id, name, input, decision, is_error) in
+        [read("a"), ("b", name, input, ask, failed), read("c")]
+    {
+        for event in [
+            LogEvent::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input,
+                decision,
+            },
+            LogEvent::ToolResult {
+                id: id.into(),
+                content: "alpha".into(),
+                pointer: None,
+                pointer_source: None,
+                is_error,
+                duration_ms: 5,
+            },
+        ] {
+            log.push(LogRecord {
+                seq: log.len() as u64 + 1,
+                ts: Timestamp::now(),
+                schema: fusor_store::SCHEMA_VERSION,
+                event,
+            });
+        }
+    }
+    transcript_tail(&log, Path::new("."), &Scanner::empty())
+}
+
+#[test]
+fn a_logged_approval_separates_quiet_runs() {
+    let rows = with_logged_approval("Read", json!({"file_path": "b"}), false);
+    let text: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
+    assert_eq!(
+        text,
+        ["  Read 1 file", "", "✓ Read(b) · 0.0s", "", "  Read 1 file"]
+    );
+}
+
+#[test]
+fn an_asked_quiet_call_is_never_folded() {
+    for (name, input, label) in [
+        ("Read", json!({"file_path": ".env"}), "Read(.env)"),
+        (
+            "WebFetch",
+            json!({"url": "https://example.org/"}),
+            "WebFetch(https://example.org/)",
+        ),
+    ] {
+        for (failed, mark) in [(false, '✓'), (true, '✗')] {
+            let rows = with_logged_approval(name, input.clone(), failed);
+            assert_eq!(rows[2].text, format!("{mark} {label} · 0.0s"));
+            assert_eq!(rows[0].text, "  Read 1 file");
+            assert_eq!(rows.last().unwrap().text, "  Read 1 file");
+        }
+    }
 }
 
 #[test]

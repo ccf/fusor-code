@@ -9,7 +9,8 @@ use similar::{ChangeTag, TextDiff};
 use crate::highlight::{Highlighter, Span};
 use crate::transcript::{Kind, Row};
 
-/// The most diff lines shown; the rest are counted.
+/// The most diff lines shown before approving a change. Finished calls use the
+/// same preview length as other tool output and can be expanded with Ctrl+O.
 pub const DIFF_CAP: usize = 200;
 
 /// The line a V4A diff may end a hunk with, which the patch tool skips.
@@ -145,8 +146,8 @@ pub fn for_request(req: &fusor_agent::ApprovalRequest) -> Vec<Row> {
     let (mut shown, rest) = rows(&path, &lines);
     if !rest.is_empty() {
         shown.push(Row::new(
-            Kind::Note,
-            format!("  … {} more diff lines", rest.len()),
+            Kind::Output,
+            format!("    … {} more diff lines", rest.len()),
         ));
     }
     shown
@@ -165,8 +166,8 @@ pub fn too_large(name: &str, input: &Value, before: Option<&str>, existing: bool
         _ => return None,
     };
     Some(Row::new(
-        Kind::Note,
-        format!("  {path}: existing file too large to preview; it will be replaced"),
+        Kind::Output,
+        format!("  └ {path}: existing file too large to preview; it will be replaced"),
     ))
 }
 
@@ -194,17 +195,28 @@ fn v4a(diff: &str) -> Vec<DiffLine> {
             out.push(line(Change::Added, t));
         } else if let Some(t) = l.strip_prefix('-') {
             out.push(line(Change::Removed, t));
-        } else {
+        } else if !out.is_empty() || !l.trim().is_empty() {
             out.push(line(Change::Context, l.strip_prefix(' ').unwrap_or(l)));
         }
+    }
+    // Blank context has no line number here. Keep it only between visible rows.
+    while out
+        .last()
+        .is_some_and(|l| l.change == Change::Context && l.text.trim().is_empty())
+    {
+        out.pop();
     }
     out
 }
 
-/// `lines` as transcript rows: a line number, a `+` or `-` gutter, and the code highlighted
-/// by `path`'s extension. Only the first [`DIFF_CAP`] lines are returned in the first list;
-/// the second holds the rest, which a count row stands for.
-pub fn rows(path: &str, lines: &[DiffLine]) -> (Vec<Row>, Vec<Row>) {
+fn rows(path: &str, lines: &[DiffLine]) -> (Vec<Row>, Vec<Row>) {
+    let mut shown = all_rows(path, lines);
+    let rest = shown.split_off(shown.len().min(DIFF_CAP));
+    (shown, rest)
+}
+
+/// A line number when known, a `+` or `-` gutter, and code highlighted by file extension.
+pub fn all_rows(path: &str, lines: &[DiffLine]) -> Vec<Row> {
     let width = lines
         .iter()
         .filter_map(|l| l.new.or(l.old))
@@ -212,15 +224,18 @@ pub fn rows(path: &str, lines: &[DiffLine]) -> (Vec<Row>, Vec<Row>) {
         .map_or(0, |n| n.to_string().len());
     let mut hl = Highlighter::for_path(path);
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let all: Vec<Row> = lines
+    lines
         .iter()
-        .map(|l| {
+        .enumerate()
+        .map(|(i, l)| {
             let num = match l.change {
                 Change::Removed => l.old,
                 _ => l.new,
             }
             .map_or_else(|| " ".repeat(width), |n| format!("{n:>width$}"));
-            let mut spans: Vec<Span> = vec![(dim, format!("  {num} "))];
+            let indent = if i == 0 { "  └ " } else { "    " };
+            let space = if width > 0 { " " } else { "" };
+            let mut spans: Vec<Span> = vec![(dim, format!("{indent}{num}{space}"))];
             match l.change {
                 Change::Gap => spans.push((dim, "⋮".into())),
                 Change::Removed => {
@@ -241,12 +256,11 @@ pub fn rows(path: &str, lines: &[DiffLine]) -> (Vec<Row>, Vec<Row>) {
                 .into_iter()
                 .map(|(style, text)| ratatui::text::Span::styled(text, style))
                 .collect();
-            Row::styled(Kind::Output, spans)
+            let mut line = ratatui::text::Line::from(spans);
+            crate::markdown::trim_end(&mut line);
+            Row::styled(Kind::Output, line)
         })
-        .collect();
-    let mut shown = all;
-    let rest = shown.split_off(shown.len().min(DIFF_CAP));
-    (shown, rest)
+        .collect()
 }
 
 #[cfg(test)]
@@ -270,15 +284,22 @@ mod tests {
         assert_eq!(
             texts(&shown),
             [
-                "  2  b", "  3  c", "  4  d", "  5 -e", "  5 +E", "  6 +E2", "  7  f", "  8  g",
-                "  9  h",
+                "  └ 2  b",
+                "    3  c",
+                "    4  d",
+                "    5 -e",
+                "    5 +E",
+                "    6 +E2",
+                "    7  f",
+                "    8  g",
+                "    9  h",
             ]
         );
         // Without the file, the strings alone, numbered from 1.
         let (_, lines) = for_call("Edit", &input, None).unwrap();
         assert_eq!(
             texts(&rows("x.txt", &lines).0),
-            ["  1 -e", "  1 +E", "  2 +E2"]
+            ["  └ 1 -e", "    1 +E", "    2 +E2"]
         );
     }
 
@@ -287,7 +308,10 @@ mod tests {
         let input = json!({"file_path": "new.txt", "content": "one\ntwo\n"});
         let (_, lines) = for_call("Write", &input, None).unwrap();
         assert!(lines.iter().all(|l| l.change == Change::Added));
-        assert_eq!(texts(&rows("new.txt", &lines).0), ["  1 +one", "  2 +two"]);
+        assert_eq!(
+            texts(&rows("new.txt", &lines).0),
+            ["  └ 1 +one", "    2 +two"]
+        );
     }
 
     #[test]
@@ -304,13 +328,16 @@ mod tests {
         let create = json!({"type": "create_file", "path": "a.py", "diff": "+x = 1\n+y = 2\n"});
         let (path, lines) = for_call("apply_patch", &create, None).unwrap();
         assert_eq!(path, "a.py");
-        assert_eq!(texts(&rows(&path, &lines).0), ["  1 +x = 1", "  2 +y = 2"]);
+        assert_eq!(
+            texts(&rows(&path, &lines).0),
+            ["  └ 1 +x = 1", "    2 +y = 2"]
+        );
         let update =
             json!({"type": "update_file", "path": "a.py", "diff": "@@\n x = 1\n-y = 2\n+y = 3\n"});
         let (_, lines) = for_call("apply_patch", &update, Some("x = 1\ny = 2\n")).unwrap();
         assert_eq!(
             texts(&rows("a.py", &lines).0),
-            ["    x = 1", "   -y = 2", "   +y = 3"]
+            ["  └  x = 1", "    -y = 2", "    +y = 3"]
         );
     }
 
@@ -319,10 +346,10 @@ mod tests {
         let create =
             json!({"type": "create_file", "path": "a.py", "diff": "+x = 1\n*** End of File\n"});
         let (_, lines) = for_call("apply_patch", &create, None).unwrap();
-        assert_eq!(texts(&rows("a.py", &lines).0), ["  1 +x = 1"]);
+        assert_eq!(texts(&rows("a.py", &lines).0), ["  └ 1 +x = 1"]);
         let update = json!({"type": "update_file", "path": "a.py", "diff": "@@\n-y = 2\n+y = 3\n*** End of File\n"});
         let (_, lines) = for_call("apply_patch", &update, Some("y = 2\n")).unwrap();
-        assert_eq!(texts(&rows("a.py", &lines).0), ["   -y = 2", "   +y = 3"]);
+        assert_eq!(texts(&rows("a.py", &lines).0), ["  └ -y = 2", "    +y = 3"]);
     }
 
     /// An `Edit` written with `\n` against a CRLF file matches as the tool does, so the
@@ -334,7 +361,7 @@ mod tests {
         let (_, lines) = for_call("Edit", &input, Some(before)).unwrap();
         assert_eq!(
             texts(&rows("x.txt", &lines).0),
-            ["  1  a", "  2 -b", "  2 +B", "  3  c"]
+            ["  └ 1  a", "    2 -b", "    2 +B", "    3  c"]
         );
     }
 
@@ -387,7 +414,7 @@ mod tests {
         // An existing file too large to read is not shown as all additions.
         assert_eq!(
             texts(&for_request(&req)),
-            ["  big.txt: existing file too large to preview; it will be replaced"]
+            ["  └ big.txt: existing file too large to preview; it will be replaced"]
         );
     }
 }

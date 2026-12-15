@@ -558,7 +558,7 @@ impl<B: Backend + Clone> Chat<B> {
                 .cloned()
                 .unwrap_or_else(fusor_secrets::Scanner::empty);
             app.transcript
-                .aside(resume::transcript_tail(&log, &deps.cwd, &scanner));
+                .block(resume::transcript_tail(&log, &deps.cwd, &scanner));
             if let Some(note) = cache_note {
                 app.transcript.note(&note);
             }
@@ -698,6 +698,29 @@ impl<B: Backend + Clone> Chat<B> {
         self.poll_tasks();
     }
 
+    fn on_live(&mut self, ev: LiveEvent) {
+        // Show a journalled merge or landing above the lead's response to it.
+        if ev == LiveEvent::Resumed {
+            self.poll_tasks();
+        }
+        self.app.on_live(ev);
+    }
+
+    fn on_request(&mut self, req: ApprovalRequest, tx: oneshot::Sender<Answered>) {
+        self.drain_before_prompt(Self::on_live);
+        self.finish_banner();
+        self.app.on_request(req, tx);
+    }
+
+    fn drain_before_prompt(&mut self, mut apply: impl FnMut(&mut Self, LiveEvent)) {
+        // Requests travel on a separate channel. Catch up on already queued
+        // calls and results without letting new events delay the prompt.
+        for _ in 0..self.live.len() {
+            let Ok(ev) = self.live.try_recv() else { break };
+            apply(self, ev);
+        }
+    }
+
     fn on_event(&mut self, ev: Event) {
         self.finish_banner();
         match ev {
@@ -801,6 +824,9 @@ impl<B: Backend + Clone> Chat<B> {
                 return Ok(());
             }
             self.banner = None;
+            if width >= banner::MIN_WIDTH {
+                self.app.transcript.after_banner();
+            }
         }
         let start = if self.replay_due() {
             self.replay_at = None;
@@ -810,9 +836,8 @@ impl<B: Backend + Clone> Chat<B> {
         };
         self.recent.extend(self.app.transcript.take_pending());
         if start < self.recent.len() {
-            let lines = row_lines(&self.recent[start..], width);
-            self.recent
-                .drain(..self.recent.len().saturating_sub(resume::TAIL_LINES));
+            let lines = row_lines(&self.recent[start..], width, &self.app);
+            resume::retain_tail(&mut self.recent);
             if full_height {
                 scroll_lines(&mut self.term, &lines)
             } else {
@@ -835,8 +860,6 @@ impl<B: Backend + Clone> Chat<B> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // How often a prompt is checked for an asker that stopped waiting.
         let mut withdrawn = tokio::time::interval(Duration::from_millis(100));
-        // The running tool calls' clocks.
-        let mut second = tokio::time::interval(Duration::from_secs(1));
         let mut tasks = tokio::time::interval(panel::POLL);
         tasks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pulse = None;
@@ -855,18 +878,11 @@ impl<B: Backend + Clone> Chat<B> {
                     Some(Err(_)) | None => { keys_open = false; self.cancel.cancel(); }
                 },
                 Some(ev) = self.live.recv() => {
-                    // What the supervisor journalled before it resumed the lead (a merge, a
-                    // landing) shows above what the lead says about it.
-                    if ev == LiveEvent::Resumed {
-                        self.poll_tasks();
-                    }
-                    self.app.on_live(ev);
+                    self.on_live(ev);
                     dirty = true;
                 }
                 Some((req, tx)) = recv(&mut self.requests) => {
-                    // The person must see the full prompt and any diff before answering.
-                    self.finish_banner();
-                    self.app.on_request(req, tx);
+                    self.on_request(req, tx);
                     dirty = true;
                 }
                 changed = self.updates.changed(), if checking => {
@@ -881,14 +897,13 @@ impl<B: Backend + Clone> Chat<B> {
                     dirty |= self.app.withdraw();
                     dirty |= self.app.lift_guard(std::time::Instant::now());
                 }
-                _ = second.tick(), if self.app.tools.is_running() => dirty = true,
                 elapsed = async {
                     let (start, timer) = pulse.as_mut().expect("guarded");
                     timer.tick().await;
                     start.elapsed()
                 }, if pulse.is_some() => {
                     self.app.spark = banner::spark(elapsed);
-                    dirty |= self.app.shows_spark();
+                    dirty |= self.app.shows_spark() || self.app.tools.is_running();
                 }
                 Some(done) = next_resolved(&mut self.landings) => {
                     self.on_resolved(done);
@@ -962,6 +977,8 @@ impl<B: Backend + Clone> Chat<B> {
             }
             _ => "the session ended; stopping its tasks and finishing their merges",
         };
+        // The session is ending, which the log records: close the open run first, so the
+        // calls it counted sit above this note.
         self.app.transcript.note(note);
         Some(tokio::spawn(async move { sup.end_run(why).await }))
     }
@@ -1012,9 +1029,7 @@ impl<B: Backend + Clone> Chat<B> {
                 }),
             };
         }
-        self.app.transcript.finish();
-        let unfinished = self.app.tools.finish();
-        self.app.transcript.rows(unfinished);
+        self.app.transcript.unfinished(&mut self.app.tools);
         let quit = self.app.quitting
             && !self.cancel.is_cancelled()
             && outcome == Some(TurnOutcome::Interrupted);
@@ -1066,7 +1081,7 @@ fn sync_pulse(
     app: &mut App,
     now: tokio::time::Instant,
 ) {
-    if app.busy && !app.ending {
+    if (app.busy || app.tools.is_running()) && !app.ending {
         pulse.get_or_insert_with(|| {
             app.spark = banner::spark(Duration::ZERO);
             let step = banner::SPARK_STEP;

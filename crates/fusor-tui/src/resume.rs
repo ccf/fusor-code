@@ -15,7 +15,7 @@ use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{Supervisor, TaskRow};
 use futures::StreamExt;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use rust_decimal::Decimal;
@@ -78,11 +78,21 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
                     t.user(&scanner.redact(text).text);
                 }
             }
-            LogEvent::CompactionStarted { messages, .. } => compacting = Some(*messages),
-            LogEvent::ProviderError { .. } => compacting = None,
+            LogEvent::CompactionStarted { messages, .. } => {
+                t.close_run();
+                compacting = Some(*messages);
+            }
+            LogEvent::ProviderError { .. } => {
+                t.close_run();
+                compacting = None;
+            }
+            LogEvent::SessionEnded { .. } => t.finish(),
             LogEvent::HistoryReplaced { .. } => t.note("Conversation compacted"),
             LogEvent::ModelTurn {
-                request, message, ..
+                request,
+                message,
+                stop,
+                ..
             } => {
                 if compacting
                     .take()
@@ -96,11 +106,19 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
                         t.block_done();
                     }
                 }
+                // Match the live pause even when a task resumes a silent turn.
+                if *stop == fusor_protocol::StopReason::EndTurn {
+                    t.finish();
+                }
             }
             LogEvent::ToolCall {
-                id, name, input, ..
+                id,
+                name,
+                input,
+                decision,
             } => {
-                t.block_done();
+                let asked = matches!(decision, fusor_protocol::Decision::Ask { .. });
+                t.tool_started(name, asked);
                 // Labels and diffs use the input's string fields. Scan the display
                 // copy before they split lines, shorten paths or highlight code.
                 let mut input = input.clone();
@@ -116,7 +134,7 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
                     &scanner.redact(name).text,
                     input,
                     (None, false),
-                    false,
+                    asked,
                     cwd,
                 );
             }
@@ -128,27 +146,52 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
                 ..
             } => {
                 let took = Some(Duration::from_millis(*duration_ms));
-                t.rows(tools.result_took(id, *is_error, &scanner.redact(content).text, took));
+                t.tool_result(
+                    &mut tools,
+                    id,
+                    *is_error,
+                    scanner.redact(content).text,
+                    took,
+                );
             }
             LogEvent::SessionResumed { .. } => t.note("resumed"),
             _ => {}
         }
     }
-    t.rows(tools.finish());
-    t.finish();
+    t.unfinished(&mut tools);
     let mut rows = t.take_pending();
-    if rows.len() > TAIL_LINES {
-        let cut = rows.len() - TAIL_LINES;
-        rows.drain(..cut);
+    let cut = retain_tail(&mut rows);
+    if cut > 0 {
+        if rows[0].kind != Kind::Blank {
+            rows.insert(0, Row::new(Kind::Blank, ""));
+        }
         rows.insert(
             0,
-            Row::new(
-                Kind::Note,
-                format!("… {cut} earlier lines of this session are not shown"),
-            ),
+            Row::note(format!(
+                "… {cut} earlier lines of this session are not shown"
+            )),
         );
     }
     rows
+}
+
+/// Keep the rows for a resume or resize replay and return how many were omitted.
+pub(crate) fn retain_tail(rows: &mut Vec<Row>) -> usize {
+    let cut = rows.len().saturating_sub(TAIL_LINES);
+    if cut == 0 {
+        return 0;
+    }
+    rows.drain(..cut);
+    // A cut can leave only a continuation of an answer, possibly after a blank.
+    if let Some(first) = rows.iter_mut().find(|r| r.kind != Kind::Blank)
+        && first.kind == Kind::Assistant
+        && let Some(line) = &mut first.line
+        && line.spans.first().is_some_and(|s| s.content == "  ")
+    {
+        line.spans.splice(..1, [Span::raw("●"), Span::raw(" ")]);
+        first.text = line.to_string();
+    }
+    cut
 }
 
 /// Reconcile's report covers all sessions in this repo. A live supervisor has already

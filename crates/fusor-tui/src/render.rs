@@ -12,6 +12,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::{App, PromptInput};
 use crate::approvals::{asker_label, lasting_choice, subject};
 use crate::markdown::wrap_line;
+use crate::tool_rows;
 use crate::transcript::{Kind, Row};
 
 /// Eight rows for the chat, editor and status, plus the two input rules.
@@ -35,9 +36,9 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved:
         last.push('…');
     } else if let Some(notice) = &app.update_notice
         && rows.len() + notice_reserved < usize::from(area.height)
-        && notice.width() <= usize::from(area.width)
+        && notice.width() + 2 <= usize::from(area.width)
     {
-        rows.push(notice.clone());
+        rows.push(format!("  {notice}"));
     }
     let height = u16::try_from(rows.len()).unwrap_or(1);
     let status = Rect {
@@ -76,28 +77,45 @@ fn panel_capacity(available: u16, editor_height: u16, has_prompt: bool) -> u16 {
     available.saturating_sub(reserved)
 }
 
+/// A notice can appear either above the editor or inside an approval.
+fn notice_lines(app: &App, width: u16) -> Vec<Line<'static>> {
+    let Some(text) = &app.notice else {
+        return Vec::new();
+    };
+    let style = if app.colour_enabled {
+        Style::new().fg(Color::Red)
+    } else {
+        Style::new()
+    };
+    wrap(text, width.saturating_sub(2))
+        .into_iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| Line::styled(format!("  {}", l.trim_end()), style))
+        .collect()
+}
+
 /// Chat rows above the editor, in display order, wrapped before sizing the update notice.
 fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for label in app.tools.running() {
-        lines.push(Line::styled(
-            format!("⋯ {label}"),
-            Style::new().fg(Color::Yellow),
-        ));
-    }
-    for l in app.transcript.live_lines() {
-        lines.extend(wrap_line(&l, width));
+    let mut lines = row_lines(&app.transcript.live_rows(), width, app);
+    let mut block = |rows: Vec<Line<'static>>| {
+        if !rows.is_empty() {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.extend(rows);
+        }
+    };
+    for header in app.tools.running(app.spark, app.true_colour) {
+        block(vec![tool_rows::fit(&header, width)]);
     }
     // Sent while the lead works, and not yet taken by it.
     for q in app.queued() {
-        for l in wrap(&format!("queued: {}", q.replace('\n', " ↵ ")), width) {
-            lines.push(Line::styled(l, Style::new().add_modifier(Modifier::DIM)));
-        }
+        let queued = Row::note(format!("queued: {}", q.replace('\n', " ↵ ")));
+        block(row_lines(&[queued], width, app));
     }
-    if let Some(n) = &app.notice {
-        for l in wrap(n, width) {
-            lines.push(Line::styled(l, Style::new().fg(Color::Red)));
-        }
+    block(notice_lines(app, width));
+    if !lines.is_empty() && app.transcript.live_starts_block() {
+        lines.insert(0, Line::default());
     }
     lines
 }
@@ -283,14 +301,24 @@ pub fn render(app: &App, frame: &mut Frame) {
         );
     }
 
-    chat.extend(panel);
-    render_bottom(
+    // The streaming tail follows scrollback directly. The task panel stays
+    // anchored to the editor, with the same priority on a short screen.
+    let top = render_bottom(
         frame,
         Rect {
             height: top - area.y,
             ..area
         },
-        chat,
+        panel,
+    );
+    let room = usize::from(top - area.y);
+    chat.drain(..chat.len().saturating_sub(room));
+    frame.render_widget(
+        Paragraph::new(chat),
+        Rect {
+            height: top - area.y,
+            ..area
+        },
     );
 
     // The editor: a row per line, up to a few, scrolled to keep the cursor's line in view
@@ -362,7 +390,7 @@ fn scrolled(text: &[char], cursor: usize, width: u16, label: usize) -> (String, 
 struct PromptBody {
     lines: Vec<Line<'static>>,
     heading_rows: usize,
-    notice: Vec<String>,
+    notice: Vec<Line<'static>>,
 }
 
 impl PromptBody {
@@ -426,10 +454,7 @@ fn prompt_body(app: &App, width: u16) -> Option<PromptBody> {
     Some(PromptBody {
         lines: out,
         heading_rows,
-        notice: app
-            .notice
-            .as_deref()
-            .map_or_else(Vec::new, |n| wrap(n, width)),
+        notice: notice_lines(app, width),
     })
 }
 
@@ -461,9 +486,7 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) {
             Style::new().add_modifier(Modifier::DIM),
         ));
     }
-    for l in notice {
-        lines.push(Line::styled(l, Style::new().fg(Color::Red)));
-    }
+    lines.extend(notice);
     let mut cursor = None;
     match &app.prompt {
         PromptInput::Comment(editor) => {
@@ -541,19 +564,65 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) {
 }
 
 /// `rows` as the terminal lines they take at `width`, each wrapped to fit.
-pub fn row_lines(rows: &[Row], width: u16) -> Vec<Line<'static>> {
+pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    for r in rows {
-        if let Some(line) = &r.line {
-            out.extend(wrap_line(line, width));
+    for row in rows {
+        let indent = if row.kind == Kind::Output {
+            "    "
+        } else {
+            "  "
+        };
+        if let Some(line) = &row.line {
+            if matches!(row.kind, Kind::ToolOk | Kind::ToolErr) {
+                out.push(tool_rows::fit(line, width));
+                continue;
+            }
+            let mut wrapped = wrap_line(line, width, indent);
+            if row.kind == Kind::Assistant
+                && let Some(mark) = wrapped.first_mut().and_then(|l| l.spans.first_mut())
+                && mark.content == "●"
+            {
+                let blue = if app.true_colour {
+                    Color::Rgb(59, 157, 255)
+                } else {
+                    Color::Blue
+                };
+                mark.style = Style::new().fg(blue);
+            }
+            out.extend(wrapped);
             continue;
         }
-        let style = style(r.kind);
-        let wrapped = wrap(&r.text, width);
-        if wrapped.is_empty() {
-            out.push(Line::default());
+        let line = match row.kind {
+            Kind::User | Kind::Prompt => {
+                let (mark, colour, body) = if row.kind == Kind::User {
+                    ("›", Color::Cyan, Style::new().add_modifier(Modifier::BOLD))
+                } else {
+                    ("?", Color::Yellow, Style::new())
+                };
+                if let Some(text) = row.text.strip_prefix(mark) {
+                    Line::from(vec![
+                        Span::styled(mark, colour),
+                        Span::raw(" "),
+                        Span::styled(text.strip_prefix(' ').unwrap_or(text), body),
+                    ])
+                } else {
+                    Line::styled(row.text.as_str(), body)
+                }
+            }
+            Kind::Note | Kind::Output => {
+                Line::styled(row.text.as_str(), Style::new().add_modifier(Modifier::DIM))
+            }
+            _ => Line::raw(row.text.as_str()),
+        };
+        out.extend(wrap_line(&line, width, indent));
+    }
+    if !app.colour_enabled {
+        for line in &mut out {
+            for span in &mut line.spans {
+                span.style.fg = None;
+                span.style.bg = None;
+            }
         }
-        out.extend(wrapped.into_iter().map(|l| Line::styled(l, style)));
     }
     out
 }
@@ -571,17 +640,6 @@ pub fn draw_lines(lines: &[Line<'_>], buf: &mut Buffer) {
             ..buf.area
         };
         line.clone().render(row, buf);
-    }
-}
-
-fn style(kind: Kind) -> Style {
-    match kind {
-        Kind::User => Style::new().fg(Color::Cyan),
-        Kind::Assistant | Kind::Blank => Style::new(),
-        Kind::ToolOk => Style::new().fg(Color::Green),
-        Kind::ToolErr => Style::new().fg(Color::Red),
-        Kind::Note | Kind::Output => Style::new().add_modifier(Modifier::DIM),
-        Kind::Prompt => Style::new().fg(Color::Yellow),
     }
 }
 
@@ -755,11 +813,17 @@ mod tests {
     fn the_frame_leaves_the_chat_lines_their_rows() {
         let (mut a, _rx) = app(&env());
         // Eight rows used to leave five for the streaming reply after editor and status.
-        let lines: Vec<_> = (1..=6).map(|i| i.to_string().repeat(80)).collect();
+        let lines: Vec<_> = (1..=6).map(|i| i.to_string().repeat(78)).collect();
         a.transcript.delta(&lines.concat());
         let term = draw(&a, LIVE_HEIGHT);
         let screen = rows(term.backend().buffer());
-        assert_eq!(screen[..5], lines[1..]);
+        assert_eq!(
+            screen[..5],
+            lines[1..]
+                .iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(screen[5], "─".repeat(80));
     }
 
@@ -822,10 +886,13 @@ mod tests {
         c.draw().unwrap();
         let live = c.live_region();
         assert_eq!(live.matches(UPDATE).count(), 1, "{live}");
-        assert_eq!(live.trim_end().lines().next_back(), Some(UPDATE));
+        assert_eq!(
+            live.trim_end().lines().next_back().unwrap(),
+            format!("  {UPDATE}")
+        );
         let y = c.term.get_frame().area().bottom() - 1;
         let buf = c.term.backend().buffer();
-        for x in 0..UPDATE.width() as u16 {
+        for x in 0..UPDATE.width() as u16 + 2 {
             assert!(buf[(x, y)].modifier.contains(Modifier::DIM));
         }
         c.quit().await;
@@ -835,7 +902,7 @@ mod tests {
     async fn the_notice_is_dropped_first_on_a_narrow_terminal() {
         let e = env();
         let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
-        let fit = UPDATE.width() as u16;
+        let fit = UPDATE.width() as u16 + 2;
         // Check the exact width, one column less, and a list that needs the last row.
         for (width, height, draft) in [
             (fit, LIVE_HEIGHT, ""),
@@ -854,7 +921,7 @@ mod tests {
             let with = term.backend().buffer();
             if width == fit {
                 let last: String = (0..width).map(|x| with[(x, height - 1)].symbol()).collect();
-                assert_eq!(last, UPDATE);
+                assert_eq!(last, format!("  {UPDATE}"));
             } else {
                 assert_eq!(with, &without);
             }
@@ -865,7 +932,8 @@ mod tests {
 
     fn narrow_screen_with_notice(app: &mut App, height: u16) -> String {
         app.update_notice = Some(UPDATE.into());
-        let mut term = ratatui::Terminal::new(TestBackend::new(63, height)).unwrap();
+        let mut term =
+            ratatui::Terminal::new(TestBackend::new(UPDATE.width() as u16 + 2, height)).unwrap();
         term.draw(|frame| render(app, frame)).unwrap();
         term.backend().to_string()
     }
@@ -911,7 +979,7 @@ mod tests {
             existing: false,
         });
         let screen = narrow_screen_with_notice(&mut c.app, 5);
-        assert!(screen.contains("⋯ Read  a.txt"), "{screen}");
+        assert!(screen.contains("⋅ Read(a.txt)"), "{screen}");
         assert!(!screen.contains(UPDATE), "{screen}");
         c.quit().await;
     }
@@ -1012,7 +1080,7 @@ mod tests {
     fn styled_rows_wrap_and_keep_their_styles() {
         let red = Style::new().fg(Color::Red);
         let line = Line::from(vec![Span::styled("abc", red), Span::raw("def")]);
-        let lines = wrap_line(&line, 4);
+        let lines = wrap_line(&line, 4, "");
         let text: Vec<String> = lines.iter().map(ToString::to_string).collect();
         assert_eq!(text, ["abcd", "ef"]);
         assert_eq!(lines[0].spans[0].style, red);

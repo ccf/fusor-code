@@ -332,7 +332,12 @@ async fn way_back(pending: &PendingWork, current: Option<SessionId>) -> String {
     let mut next = chat(launch(&e, Arc::new(FakeProvider::default()), None));
     pending.show(current.unwrap_or(next.id), &mut next.app);
     next.draw().unwrap();
-    let lines = next.committed().join("");
+    // The resume command may wrap inside its session id.
+    let lines = next
+        .committed()
+        .iter()
+        .map(|line| line.strip_prefix("  ").expect("indented note"))
+        .collect();
     assert_eq!(next.quit().await.code, 0);
     lines
 }

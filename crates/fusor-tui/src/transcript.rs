@@ -1,95 +1,200 @@
-//! The conversation as it is shown: rows finished and waiting to go into the terminal's
-//! scrollback and the streaming tail of the lead's answer.
+//! Finished blocks waiting for scrollback, and the part of the conversation still
+//! changing in the live region (streaming markdown or a run of quiet calls).
 
 use std::path::Path;
+use std::time::Duration;
 
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use serde_json::Value;
 
-use crate::markdown::Markdown;
+use crate::markdown::{Markdown, trim_end};
+use crate::tool_rows::{ToolRows, output_rows};
 
 /// What a row is, which sets how it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// The person's message.
     User,
-    /// The lead's answer.
     Assistant,
-    /// A finished tool call that succeeded.
     ToolOk,
-    /// A finished tool call that failed or was denied.
     ToolErr,
     /// A tool call's output or diff, under its row.
     Output,
-    /// Something Fusor says, such as how the session ended.
     Note,
     /// An approval prompt written out in full.
     Prompt,
     Blank,
 }
 
-/// One finished line of the transcript.
+/// A logical row, including its marker or indent. Only wrapping and shortening
+/// tool arguments depend on the current terminal width.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub kind: Kind,
     pub text: String,
-    /// The row in styled pieces, drawn in place of the kind's one style, such as an
-    /// answer's rendered markdown or a highlighted diff line; `text` is its plain text.
-    /// `None` for most.
+    /// Styled pieces for markdown, tool headers and diffs. `text` is their plain text.
     pub line: Option<Line<'static>>,
 }
 
 impl Row {
     pub fn new(kind: Kind, text: impl Into<String>) -> Self {
+        let mut text = text.into();
+        text.truncate(text.trim_end().len());
         Self {
             kind,
-            text: text.into(),
+            text,
             line: None,
         }
     }
 
-    /// A row drawn in styled pieces, such as a markdown line or a highlighted diff line.
+    pub fn note(text: impl std::fmt::Display) -> Self {
+        Self::new(Kind::Note, format!("  {text}"))
+    }
+
     pub fn styled(kind: Kind, line: impl Into<Line<'static>>) -> Self {
         let line = line.into();
         Self {
             kind,
-            text: line.spans.iter().map(|s| s.content.as_ref()).collect(),
+            text: line.to_string(),
             line: Some(line),
         }
     }
 }
 
-/// The transcript. Text is committed only up to its last newline; the rest stays in the tail,
-/// drawn in the live region, until a newline or the end of its block finishes it.
+/// First-seen order matters, including when a later call adds to an earlier count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activity {
+    Read,
+    Search,
+    Fetch,
+}
+
+impl Activity {
+    fn of(name: &str) -> Option<Self> {
+        match name {
+            "Read" | "NotebookRead" => Some(Self::Read),
+            "Grep" | "Glob" => Some(Self::Search),
+            "WebFetch" => Some(Self::Fetch),
+            _ => None,
+        }
+    }
+
+    fn phrase(self, count: usize) -> String {
+        let (verb, noun) = match self {
+            Self::Read => ("read", "file"),
+            Self::Search => ("searched", "pattern"),
+            Self::Fetch => ("fetched", "page"),
+        };
+        let plural = if count == 1 { "" } else { "s" };
+        format!("{verb} {count} {noun}{plural}")
+    }
+}
+
+pub fn quiet(name: &str) -> bool {
+    Activity::of(name).is_some()
+}
+
+#[derive(Debug, Default)]
+struct QuietRun {
+    counts: Vec<(Activity, usize)>,
+    /// The latest live run, including after its summary was committed. Keep the
+    /// original output compact until Ctrl+O actually asks for the rows.
+    calls: Vec<(Row, String)>,
+    /// The summary in scrollback that these calls will expand.
+    committed: Option<String>,
+}
+
+impl QuietRun {
+    fn add(&mut self, activity: Activity) {
+        if self.counts.is_empty() {
+            self.calls.clear();
+            self.committed = None;
+        }
+        if let Some((_, count)) = self.counts.iter_mut().find(|(a, _)| *a == activity) {
+            *count += 1;
+        } else {
+            self.counts.push((activity, 1));
+        }
+    }
+
+    fn summary(&self) -> Option<Row> {
+        if self.counts.is_empty() {
+            return None;
+        }
+        let mut text = self
+            .counts
+            .iter()
+            .map(|(a, n)| a.phrase(*n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text[..1].make_ascii_uppercase();
+        Some(Row::note(text))
+    }
+}
+
+/// A preview uses a copy of this state so that the first visible line, including a
+/// held table header, gets exactly the mark it will have when committed.
+#[derive(Debug, Default, Clone, Copy)]
+struct Answer {
+    marked: bool,
+    /// Blank lines held until we know another line follows in this block. Every one is
+    /// kept: inside a code fence they are part of the code.
+    blanks: usize,
+}
+
+impl Answer {
+    fn rows(&mut self, lines: Vec<Line<'static>>) -> Vec<Row> {
+        let mut out = Vec::new();
+        for mut line in lines {
+            trim_end(&mut line);
+            if line.spans.is_empty() {
+                if self.marked {
+                    self.blanks += 1;
+                }
+                continue;
+            }
+            for _ in 0..std::mem::take(&mut self.blanks) {
+                out.push(Row::new(Kind::Blank, ""));
+            }
+            if self.marked {
+                line.spans.insert(0, Span::raw("  "));
+            } else {
+                line.spans.splice(..0, [Span::raw("●"), Span::raw(" ")]);
+            }
+            out.push(Row::styled(Kind::Assistant, line));
+            self.marked = true;
+        }
+        out
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Transcript {
-    /// Finished rows not yet written to the scrollback.
     pending: Vec<Row>,
     tail: String,
-    /// The answer's markdown, rendered as its lines complete.
     md: Markdown,
-    /// Whether anything was committed yet, so the first message has no blank row above it.
+    answer: Answer,
+    quiet: QuietRun,
+    /// Separators belong before blocks, never at the end of the transcript.
     started: bool,
-    /// Rows of the answer committed since the current request was sent, which a retry of the
-    /// request leaves in the scrollback from the failed attempt.
+    /// Rows of the answer committed since the current request was sent.
     attempt_rows: usize,
 }
 
 impl Transcript {
-    /// The person's message, a blank row above it.
     pub fn user(&mut self, text: &str) {
-        self.finish_tail();
+        self.finish();
         self.attempt_rows = 0;
-        self.blank();
-        for (i, line) in text.lines().enumerate() {
+        self.block(text.lines().enumerate().map(|(i, line)| {
             let mark = if i == 0 { "› " } else { "  " };
-            self.push(Row::new(Kind::User, format!("{mark}{line}")));
-        }
-        self.blank();
+            Row::new(Kind::User, format!("{mark}{line}"))
+        }));
     }
 
     /// A piece of the lead's answer.
     pub fn delta(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.close_run();
+        }
         self.tail.push_str(text);
         while let Some(i) = self.tail.find('\n') {
             let line: String = self.tail.drain(..=i).collect();
@@ -98,9 +203,6 @@ impl Transcript {
         }
     }
 
-    /// The request failed with `class` and is sent again, so its answer streams again from
-    /// the start: the unfinished tail is dropped, and the lines the failed attempt already
-    /// committed are marked as such, worded by why it failed.
     pub fn retrying(&mut self, class: &fusor_protocol::ErrorClass) {
         use fusor_protocol::ErrorClass;
         self.end_attempt(match class {
@@ -111,168 +213,232 @@ impl Transcript {
         });
     }
 
-    /// The request hit a rate limit and is sent again after `wait_line`'s wait: the attempt
-    /// ends here, as for `retrying`, and the wait is noted below it. The retry that follows
-    /// then finds nothing left to mark.
     pub fn rate_limit_wait(&mut self, wait_line: &str) {
         self.end_attempt("rate limited");
-        self.push(Row::new(Kind::Note, wait_line));
+        self.aside_note(wait_line);
     }
 
     /// Drops the failed attempt's unfinished tail and marks the lines it committed.
     fn end_attempt(&mut self, why: &str) {
+        self.close_run();
         self.tail.clear();
         self.md = Markdown::default();
+        self.answer = Answer::default();
         let n = std::mem::take(&mut self.attempt_rows);
         let above = match n {
             0 => return,
             1 => "the line above is".to_owned(),
             n => format!("the {n} lines above are"),
         };
-        self.push(Row::new(
-            Kind::Note,
-            format!("{why}: {above} from the failed attempt"),
-        ));
+        self.aside_note(&format!("{why}: {above} from the failed attempt"));
     }
 
-    /// The request's answer arrived in full: its rows are no longer an attempt's.
     pub fn attempt_done(&mut self) {
         self.attempt_rows = 0;
     }
 
-    /// A content block ended: its last line is finished, newline or not.
+    /// A content block ended. Tool-use blocks also send this event, even when
+    /// there was no prose between consecutive calls.
     pub fn block_done(&mut self) {
-        self.finish_tail();
+        let mut rows = Vec::new();
+        if !self.tail.is_empty() {
+            rows = self.md.line(&std::mem::take(&mut self.tail));
+        }
+        rows.extend(self.md.finish());
+        self.push_answer(rows);
+        self.answer = Answer::default();
     }
 
-    /// Rows from elsewhere, such as a finished tool call's, committed after the tail.
-    pub fn rows(&mut self, rows: Vec<Row>) {
-        self.finish_tail();
-        for r in rows {
-            self.push(r);
+    pub fn tool_started(&mut self, name: &str, asked: bool) {
+        self.block_done();
+        if asked || !quiet(name) {
+            self.close_run();
         }
     }
 
-    /// Rows the person asked for, such as a tool's output Ctrl+O shows, committed as they
-    /// are: an answer line half streamed stays whole in the live tail, and its block, such
-    /// as an open code fence, goes on under them.
-    pub fn aside(&mut self, rows: Vec<Row>) {
-        for r in rows {
-            self.push(r);
+    /// Both live and replayed calls pass here. Replays only need counts: there
+    /// is no Ctrl+O promise for output from an earlier session.
+    pub fn tool_result(
+        &mut self,
+        tools: &mut ToolRows,
+        id: &str,
+        is_error: bool,
+        content: String,
+        logged: Option<Duration>,
+    ) {
+        let activity = tools.unasked_name(id).and_then(Activity::of);
+        let rows = tools.result_took(id, is_error, &content, logged);
+        if !is_error
+            && !tools.expanded()
+            && let Some(activity) = activity
+        {
+            self.quiet.add(activity);
+            if logged.is_none()
+                && let Some(header) = rows.into_iter().next()
+            {
+                self.quiet.calls.push((header, content));
+            }
+        } else {
+            self.finish();
+            self.block(rows);
         }
     }
 
-    /// A note from outside the lead's answer, such as a task's journal entry or the answer
-    /// to a sidekick's prompt, which may come while the lead streams: committed as
-    /// [`Transcript::aside`] commits, leaving the answer's tail and block as they are.
+    pub fn close_run(&mut self) {
+        if let Some(summary) = self.quiet.summary() {
+            self.quiet.counts.clear();
+            if !self.quiet.calls.is_empty() {
+                self.quiet.committed = Some(summary.text.trim_start().to_owned());
+            }
+            self.block([summary]);
+        }
+    }
+
+    /// An open summary can still be replaced. For an already committed summary
+    /// the individual calls are appended once, like the last hidden output.
+    pub fn toggle(&mut self, tools: &mut ToolRows) {
+        let mut rows = tools.toggle().into_iter();
+        self.quiet.counts.clear();
+        // The mode notice is one block, the optional heading and hidden rows another.
+        self.block(rows.next());
+        self.block(rows);
+        if let Some(summary) = self.quiet.committed.take() {
+            self.block([Row::note(format!("the calls in \"{summary}\":"))]);
+        }
+        for (header, content) in std::mem::take(&mut self.quiet.calls) {
+            self.block(std::iter::once(header).chain(output_rows(&content)));
+        }
+    }
+
+    /// End of a turn, replay or chat.
+    pub fn finish(&mut self) {
+        self.block_done();
+        self.close_run();
+    }
+
+    pub fn unfinished(&mut self, tools: &mut ToolRows) {
+        self.finish();
+        for row in tools.finish() {
+            self.block([row]);
+        }
+    }
+
+    /// Live-only notes go above any open summary or streaming answer.
     pub fn aside_note(&mut self, text: &str) {
-        self.push(Row::new(Kind::Note, text));
+        self.block(text.lines().map(Row::note));
     }
 
-    /// The person interrupted the lead. Lines of an answer cut short are already in the
-    /// scrollback, but the lead never got them.
     pub fn interrupted(&mut self) {
         let cut = !self.tail.is_empty() || self.md.holding() || self.attempt_rows > 0;
-        self.finish_tail();
+        // The calls that ran before the interrupt are committed above its notice, so they
+        // do not read as if they ran after it.
+        self.finish();
         self.attempt_rows = 0;
-        self.push(Row::new(
-            Kind::Note,
-            if cut {
-                "interrupted · the lead does not see the unfinished answer above"
-            } else {
-                "interrupted"
-            },
-        ));
+        self.aside_note(if cut {
+            "interrupted · the lead does not see the unfinished answer above"
+        } else {
+            "interrupted"
+        });
     }
 
-    /// A line from Fusor itself.
+    /// A note at a session boundary, such as compaction or resume.
     pub fn note(&mut self, text: &str) {
-        self.finish_tail();
-        self.push(Row::new(Kind::Note, text));
+        self.finish();
+        self.aside_note(text);
     }
 
-    /// An approval prompt in full: its lines, the first a heading. A sidekick may ask while
-    /// the lead streams, so the answer's tail and block are left as they are.
-    pub fn prompt_card(&mut self, lines: &[String]) {
-        for (i, l) in lines.iter().enumerate() {
-            let text = if i == 0 {
-                format!("? {l}")
-            } else {
-                format!("  {l}")
-            };
-            self.push(Row::new(Kind::Prompt, text));
+    /// An approval card stays together with its preview, even while the lead streams.
+    pub fn prompt_card(&mut self, lines: &[String], diff: Vec<Row>) {
+        let card = lines
+            .iter()
+            .flat_map(|s| s.split('\n'))
+            .enumerate()
+            .map(|(i, l)| {
+                let prefix = if i == 0 { "? " } else { "  " };
+                Row::new(Kind::Prompt, format!("{prefix}{l}"))
+            });
+        self.block(card.chain(diff));
+    }
+
+    /// The banner can finish before a message arrives or after replay was queued.
+    pub fn after_banner(&mut self) {
+        if !self.pending.is_empty() {
+            self.pending.insert(0, Row::new(Kind::Blank, ""));
         }
+        self.started = true;
     }
 
-    /// Commits the tail.
-    pub fn finish(&mut self) {
-        self.finish_tail();
-    }
-
-    /// The finished rows not yet written, oldest first.
     pub fn take_pending(&mut self) -> Vec<Row> {
         std::mem::take(&mut self.pending)
     }
 
-    /// The unfinished last line of the answer.
     #[cfg(test)]
     pub fn tail(&self) -> &str {
         &self.tail
     }
 
-    /// The live part of the answer as it renders now: lines held back, such as a table
-    /// still arriving, then the unfinished last line.
-    pub fn live_lines(&self) -> Vec<Line<'static>> {
-        self.md.preview(&self.tail)
+    pub fn live_starts_block(&self) -> bool {
+        self.started && !self.answer.marked
     }
 
-    /// Ends the answer's block: the tail and any held lines are committed.
-    fn finish_tail(&mut self) {
-        let mut rows = Vec::new();
-        if !self.tail.is_empty() {
-            let line = std::mem::take(&mut self.tail);
-            rows = self.md.line(&line);
+    pub fn live_rows(&self) -> Vec<Row> {
+        if let Some(row) = self.quiet.summary() {
+            return vec![row];
         }
-        rows.extend(self.md.finish());
-        self.push_answer(rows);
+        let mut preview = self.answer;
+        preview.rows(self.md.preview(&self.tail))
     }
 
-    fn push_answer(&mut self, rows: Vec<Line<'static>>) {
-        for line in rows {
-            self.attempt_rows += 1;
-            self.push(Row::styled(Kind::Assistant, line));
+    fn push_answer(&mut self, lines: Vec<Line<'static>>) {
+        let first = !self.answer.marked;
+        let rows = self.answer.rows(lines);
+        self.attempt_rows += rows.len();
+        if first && !rows.is_empty() {
+            self.separate();
+        }
+        self.pending.extend(rows);
+    }
+
+    /// Append a block without closing a quiet run or flushing the lead's answer.
+    pub fn block(&mut self, rows: impl IntoIterator<Item = Row>) {
+        let mut rows: Vec<_> = rows.into_iter().collect();
+        while rows.last().is_some_and(|row| row.text.is_empty()) {
+            rows.pop();
+        }
+        let lead = rows.iter().take_while(|row| row.text.is_empty()).count();
+        rows.drain(..lead);
+        if !rows.is_empty() {
+            self.separate();
+            self.pending.extend(rows);
+            // If this was an aside, resume the same answer after a separator.
+            self.answer.blanks = usize::from(self.answer.marked);
         }
     }
 
-    fn blank(&mut self) {
+    fn separate(&mut self) {
         if self.started {
-            self.push(Row::new(Kind::Blank, ""));
+            self.pending.push(Row::new(Kind::Blank, ""));
         }
-    }
-
-    fn push(&mut self, row: Row) {
         self.started = true;
-        self.pending.push(row);
     }
 }
 
-/// A tool call as one row: its name, two spaces, and what it acts on, such as
-/// `Read  src/lib.rs`. A path under `cwd` is shown relative to it.
-pub fn tool_label(name: &str, input: &Value, cwd: &Path) -> String {
+/// What a tool acts on. A path under `cwd` is shown relative to it.
+pub fn tool_argument(name: &str, input: &Value, cwd: &Path) -> Option<String> {
     let field = |k: &str| input.get(k).and_then(Value::as_str);
-    let arg = match name {
-        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => field("file_path")
-            .or_else(|| field("notebook_path"))
-            .map(|p| relative(p, cwd)),
+    match name {
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookRead" | "NotebookEdit" => {
+            field("file_path")
+                .or_else(|| field("notebook_path"))
+                .map(|p| relative(p, cwd))
+        }
         "apply_patch" => field("path").map(|p| relative(p, cwd)),
-        "Bash" => field("command").map(|c| c.lines().next().unwrap_or("").to_owned()),
+        "Bash" => field("command")
+            .and_then(|c| c.lines().next())
+            .map(str::to_owned),
         "Glob" | "Grep" => field("pattern").map(str::to_owned),
         "WebFetch" => field("url").map(str::to_owned),
         _ => None,
-    };
-    match arg {
-        Some(a) => format!("{name}  {a}"),
-        None => name.to_owned(),
     }
 }
 
@@ -296,12 +462,12 @@ mod tests {
     fn text_commits_by_complete_lines() {
         let mut t = Transcript::default();
         t.delta("one\ntw");
-        assert_eq!(texts(&mut t), ["one"]);
+        assert_eq!(texts(&mut t), ["● one"]);
         assert_eq!(t.tail(), "tw");
         t.delta("o\nthr");
-        assert_eq!(texts(&mut t), ["two"]);
+        assert_eq!(texts(&mut t), ["  two"]);
         t.block_done();
-        assert_eq!(texts(&mut t), ["thr"]);
+        assert_eq!(texts(&mut t), ["  thr"]);
         assert_eq!(t.tail(), "");
     }
 
@@ -311,32 +477,45 @@ mod tests {
         t.delta("# Title\nsee `x`\n| a | b |\n|---|---|\n| 1 |");
         let rows = t.take_pending();
         let shown: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(shown, ["# Title", "see x"]);
+        assert_eq!(shown, ["● # Title", "  see x"]);
         assert!(rows.iter().all(|r| r.line.is_some()));
         // The table and the half-typed row are live, not committed.
         let live: Vec<String> = t
-            .live_lines()
+            .live_rows()
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .map(|r| r.line.as_ref().unwrap().to_string())
             .collect();
-        assert_eq!(live, ["a │ b", "──┼──", "| 1 |"]);
+        assert_eq!(live, ["  a │ b", "  ──┼──", "  | 1 |"]);
         // The block's end commits the whole table.
         t.block_done();
-        assert_eq!(texts(&mut t), ["a │ b", "──┼──", "1"]);
-        assert!(t.live_lines().is_empty());
+        assert_eq!(texts(&mut t), ["  a │ b", "  ──┼──", "  1"]);
+        assert!(t.live_rows().is_empty());
     }
 
     #[test]
     fn tool_rows_name_what_they_act_on() {
         let cwd = Path::new("/repo");
+        let tool_label = |name: &str, input: &Value, cwd: &Path| {
+            let mut tools = ToolRows::default();
+            tools.call("a", name, input.clone(), (None, false), false, cwd);
+            tools
+                .running(('⋅', ratatui::style::Color::Reset), false)
+                .next()
+                .unwrap()
+                .to_string()
+                .rsplit_once(" · ")
+                .expect("running duration")
+                .0
+                .to_owned()
+        };
         assert_eq!(
             tool_label("Read", &json!({"file_path": "/repo/src/lib.rs"}), cwd),
-            "Read  src/lib.rs"
+            "⋅ Read(src/lib.rs)"
         );
         assert_eq!(
             tool_label("Bash", &json!({"command": "cargo test\necho"}), cwd),
-            "Bash  cargo test"
+            "⋅ Bash(cargo test)"
         );
-        assert_eq!(tool_label("Task", &json!({}), cwd), "Task");
+        assert_eq!(tool_label("Task", &json!({}), cwd), "⋅ Task");
     }
 }

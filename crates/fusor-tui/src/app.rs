@@ -24,7 +24,7 @@ use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::status::{Status, pack};
 use crate::tool_rows::ToolRows;
-use crate::transcript::Transcript;
+use crate::transcript::{Kind, Row, Transcript};
 
 /// How far the person is in answering the prompt on screen.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -222,8 +222,8 @@ impl App {
         let completing = key.code == KeyCode::Tab && self.editor.text().starts_with('/');
         if !ctrl && !completing && self.landings.takes_key(&key, now) {
             let (took, lines) = self.landings.on_key(key);
-            for l in &lines {
-                self.transcript.aside_note(l);
+            if !lines.is_empty() {
+                self.transcript.aside_note(&lines.join("\n"));
             }
             if took {
                 return;
@@ -257,10 +257,7 @@ impl App {
             KeyCode::Char('a') if ctrl => self.editor.home(),
             KeyCode::Char('e') if ctrl => self.editor.end(),
             KeyCode::Char('u') if ctrl => self.editor.clear_to_start(),
-            KeyCode::Char('o') if ctrl => {
-                let rows = self.tools.toggle();
-                self.transcript.aside(rows);
-            }
+            KeyCode::Char('o') if ctrl => self.transcript.toggle(&mut self.tools),
             KeyCode::Char(c) if !ctrl => self.editor.insert(c),
             KeyCode::Tab => {
                 if let Some(t) = commands::complete(self.editor.text()) {
@@ -373,7 +370,7 @@ impl App {
     /// A resolve of a held landing finished: the transcript says how.
     pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
         let line = self.landings.resolved(done);
-        self.transcript.aside_note(&line);
+        self.transcript.block([Row::new(Kind::Note, line)]);
         if let (id, _, Ok(fusor_supervisor::landing::LandingOutcome::Held { .. })) = done {
             self.said_held = Some(*id);
         }
@@ -449,8 +446,9 @@ impl App {
             format!("why: {}", req.reason),
             format!("in: {}", req.cwd.display()),
         ];
-        self.transcript.prompt_card(&card);
-        self.transcript.aside(crate::diff::for_request(&req));
+        // The lead's own request already closed its run in tool_started.
+        self.transcript
+            .prompt_card(&card, crate::diff::for_request(&req));
     }
 
     /// A key while a prompt is on screen: `y` Yes, `a` Yes and don't ask again (a command
@@ -531,7 +529,7 @@ impl App {
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
             self.transcript.aside_note(&format!(
-                "↳ allowed, and not asked again{whom} · {} {}",
+                "allowed, and not asked again{whom} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
             ));
@@ -546,10 +544,10 @@ impl App {
         self.prompt = PromptInput::Choosing;
         self.notice = None;
         let note = match &answer {
-            Answer::Yes => "↳ allowed".to_owned(),
-            Answer::YesRule { .. } => "↳ allowed, and not asked again".to_owned(),
-            Answer::No { comment: None } => "↳ denied".to_owned(),
-            Answer::No { comment: Some(c) } => format!("↳ denied: {c}"),
+            Answer::Yes => "allowed".to_owned(),
+            Answer::YesRule { .. } => "allowed, and not asked again".to_owned(),
+            Answer::No { comment: None } => "denied".to_owned(),
+            Answer::No { comment: Some(c) } => format!("denied: {c}"),
         };
         if let Some(req) = self.approvals.answer(answer) {
             self.transcript.aside_note(&format!(
@@ -597,9 +595,9 @@ impl App {
                 before,
                 existing,
             } => {
-                self.transcript.block_done();
                 // An asked file change's prompt showed its diff.
                 let asked = matches!(decision, Decision::Ask { .. });
+                self.transcript.tool_started(&name, asked);
                 self.tools
                     .call(&id, &name, input, (before, existing), asked, &self.cwd);
             }
@@ -608,9 +606,11 @@ impl App {
                 content,
                 is_error,
             } => {
-                let rows = self.tools.result(&id, is_error, &content);
-                self.transcript.rows(rows);
+                self.transcript
+                    .tool_result(&mut self.tools, &id, is_error, content, None);
             }
+            // This accounts for a model response before its tools execute. Only
+            // the end of the person's turn closes a run of tool-only responses.
             LiveEvent::TurnDone { usage, .. } => {
                 self.status.context = Some(usage.prompt_tokens());
                 self.transcript.attempt_done();
@@ -618,7 +618,7 @@ impl App {
             // "Would stop here": the lead is idle unless a message is already waiting for it.
             // Nothing is drawn for the pause itself, since most pauses end the run at once.
             LiveEvent::Paused(Pause::EndTurn) => {
-                self.transcript.block_done();
+                self.transcript.finish();
                 self.interrupting = false;
                 if let Some(text) = self.send_after.take() {
                     // The turn ended before the send-now's interrupt reached it: that fire
@@ -672,7 +672,8 @@ impl App {
                     self.send(text);
                 }
             }
-            LiveEvent::Paused(_) => {}
+            // Other pauses have no corresponding end-of-turn record in the log.
+            LiveEvent::Paused(_) => self.transcript.block_done(),
             // A new turn: the person's messages, or a task's result, resumed the lead.
             LiveEvent::Resumed => self.busy = true,
             // The supervisor refused them: back to the editor, before any draft, with why.
@@ -696,11 +697,12 @@ impl App {
                     "Compacting the conversation: the last request did not fit…"
                 }
             }),
-            LiveEvent::CompactionDone { accepted } => self.transcript.note(if accepted {
-                "Conversation compacted"
-            } else {
-                "Compaction did not finish; kept the full history"
-            }),
+            LiveEvent::CompactionDone { accepted: true } => {
+                self.transcript.note("Conversation compacted")
+            }
+            LiveEvent::CompactionDone { accepted: false } => self
+                .transcript
+                .aside_note("Compaction did not finish; kept the full history"),
             LiveEvent::RateLimitWait { provider, until } => self
                 .transcript
                 .rate_limit_wait(&fusor_agent::live::wait_line(provider, until)),
@@ -768,10 +770,12 @@ impl App {
         dropped += usize::from(self.send_after.take().is_some());
         match dropped {
             0 => {}
-            1 => self.transcript.note("1 queued message not sent: you quit"),
+            1 => self
+                .transcript
+                .aside_note("1 queued message not sent: you quit"),
             n => self
                 .transcript
-                .note(&format!("{n} queued messages not sent: you quit")),
+                .aside_note(&format!("{n} queued messages not sent: you quit")),
         }
         let _ = self.user.send(UserInput::Quit);
         // The supervisor can cancel the tasks only once the lead stops and takes Quit.

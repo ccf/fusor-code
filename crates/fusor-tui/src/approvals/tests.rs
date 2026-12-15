@@ -99,7 +99,7 @@ async fn bash_ask_answered_yes_runs() {
     let r = results(&fake, 1);
     assert!(!r[0].1, "the command ran: {r:?}");
     assert!(
-        has(&c.committed(), "✓ Bash  touch made.txt"),
+        has(&c.committed(), "✓ Bash(touch made.txt) · "),
         "{}",
         c.screen()
     );

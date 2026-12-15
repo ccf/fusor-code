@@ -1,0 +1,777 @@
+//! From live events to the styled cells sent to the terminal.
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier};
+use ratatui::text::Line;
+
+use super::*;
+
+fn take(a: &mut App, width: u16) -> Vec<Line<'static>> {
+    row_lines(&a.transcript.take_pending(), width, a)
+}
+
+fn screen(lines: &[Line<'_>]) -> Buffer {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 80, lines.len() as u16));
+    draw_lines(lines, &mut buf);
+    buf
+}
+
+fn plain(a: &mut App) -> Vec<String> {
+    take(a, 80).iter().map(ToString::to_string).collect()
+}
+
+fn run(a: &mut App, name: &str, arg: &str, output: &str, failed: bool) {
+    let input = json!({"file_path": arg, "pattern": arg, "url": arg, "command": arg});
+    a.on_live(call("id", name, input));
+    a.on_live(result("id", output, failed));
+}
+
+#[test]
+fn prose_is_led_by_a_blue_mark_and_starts_at_column_two() {
+    let (mut a, _rx) = app(&env());
+    a.true_colour = true;
+    a.colour_enabled = true;
+    a.on_live(delta("This is **bold**"));
+    let mut term = Terminal::new(TestBackend::new(80, LIVE_HEIGHT)).unwrap();
+    term.draw(|f| render(&a, f)).unwrap();
+    let live = term.backend().buffer();
+    let y = rows(live).iter().position(|l| l.contains("This")).unwrap() as u16;
+    assert_eq!(rows(live)[usize::from(y)], "● This is bold");
+    assert_eq!(live[(0, y)].fg, Color::Rgb(59, 157, 255));
+    a.on_live(delta("\nnext"));
+    a.on_live(LiveEvent::BlockDone);
+    let buf = screen(&take(&mut a, 80));
+    assert_eq!(rows(&buf), ["● This is bold", "  next"]);
+    assert_eq!(buf[(0, 0)].fg, Color::Rgb(59, 157, 255));
+    assert_eq!(buf[(2, 0)].fg, Color::Reset);
+    assert!(buf[(10, 0)].modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn wrapped_prose_never_returns_to_column_zero() {
+    let long = "0123456789".repeat(9);
+    for width in [20, 40, 80] {
+        for src in [
+            long.clone(),
+            format!("- {long}"),
+            format!("```\n{long}\n```"),
+            format!("| x | y |\n|---|---|\n| {long} | z |"),
+        ] {
+            let (mut a, _rx) = app(&env());
+            a.on_live(delta(&src));
+            a.on_live(LiveEvent::BlockDone);
+            let lines = take(&mut a, width);
+            assert!(lines.len() >= 2);
+            assert!(lines[0].to_string().starts_with("● "), "{lines:?}");
+            assert!(
+                lines[1..].iter().all(|l| l.to_string().starts_with("  ")),
+                "{lines:?}"
+            );
+            assert!(lines.iter().all(|l| l.width() <= usize::from(width)));
+            let text: String = lines
+                .iter()
+                .map(|l| l.to_string().chars().skip(2).collect::<String>())
+                .collect();
+            assert!(text.contains(&long), "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_users_message_has_a_cyan_mark_and_bold_text() {
+    let (mut a, _rx) = app(&env());
+    a.colour_enabled = true;
+    a.transcript.user("First line\nmore");
+    let buf = screen(&take(&mut a, 7));
+    assert_eq!(rows(&buf), ["› First", "   line", "  more"]);
+    assert_eq!(buf[(0, 0)].fg, Color::Cyan);
+    for pos in [(2, 0), (3, 1), (2, 2)] {
+        assert_eq!(buf[pos].fg, Color::Reset);
+        assert!(buf[pos].modifier.contains(Modifier::BOLD));
+    }
+}
+
+#[test]
+fn notes_start_at_column_two() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.note("1234567890");
+    a.on_tasks(vec![], vec!["landed".into()]);
+    let buf = screen(&take(&mut a, 8));
+    assert_eq!(rows(&buf), ["  123456", "  7890", "", "  landed"]);
+    for y in [0, 1, 3] {
+        assert!(buf[(2, y)].modifier.contains(Modifier::DIM));
+    }
+}
+
+#[test]
+fn quiet_calls_fold_into_one_summary() {
+    let (mut a, _rx) = app(&env());
+    for name in ["Read", "NotebookRead", "Read", "Grep", "Glob", "Read"] {
+        run(&mut a, name, "a", "contents", false);
+        assert!(plain(&mut a).is_empty());
+    }
+    a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
+    let buf = screen(&take(&mut a, 80));
+    assert_eq!(rows(&buf), ["  Read 4 files, searched 2 patterns"]);
+    assert!(buf[(2, 0)].modifier.contains(Modifier::DIM));
+    for name in ["WebFetch", "Glob", "Read"] {
+        run(&mut a, name, "a", "contents", false);
+    }
+    a.transcript.finish();
+    assert_eq!(
+        plain(&mut a),
+        ["", "  Fetched 1 page, searched 1 pattern, read 1 file"]
+    );
+}
+
+#[test]
+fn an_asked_quiet_call_is_never_folded() {
+    for (name, arg) in [("Read", ".env"), ("WebFetch", "https://example.org/")] {
+        for (failed, mark) in [(false, '✓'), (true, '✗')] {
+            let (mut a, _rx) = app(&env());
+            run(&mut a, "Read", "a", "", false);
+            a.on_live(LiveEvent::ToolCall {
+                id: "asked".into(),
+                name: name.into(),
+                input: json!({"file_path": arg, "url": arg}),
+                decision: fusor_protocol::Decision::Ask {
+                    reason: "ask first".into(),
+                    class: fusor_protocol::AskClass::Person,
+                },
+                before: None,
+                existing: false,
+            });
+            a.on_live(result(
+                "asked",
+                if failed { "denied" } else { "ok" },
+                failed,
+            ));
+            run(&mut a, "Read", "b", "", false);
+            a.transcript.finish();
+            let lines = plain(&mut a);
+            assert_eq!(lines[..2], ["  Read 1 file", ""]);
+            assert!(
+                lines[2].starts_with(&format!("{mark} {name}({arg}) · ")),
+                "{lines:?}"
+            );
+            if failed {
+                assert_eq!(lines[3..], ["  └ denied", "", "  Read 1 file"]);
+            } else {
+                assert_eq!(lines[3..], ["", "  Read 1 file"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn whitespace_between_quiet_calls_keeps_the_run_open() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Read", "a", "", false);
+    a.on_live(delta("\n"));
+    a.on_live(delta(" \t"));
+    a.on_live(LiveEvent::BlockDone);
+    run(&mut a, "Read", "b", "", false);
+    a.transcript.finish();
+    assert_eq!(plain(&mut a), ["  Read 2 files"]);
+}
+
+#[test]
+fn a_failed_quiet_call_is_not_folded() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Read", "ok", "ok", false);
+    run(&mut a, "Read", "missing", "not found", true);
+    run(&mut a, "Read", "other", "ok", false);
+    a.transcript.finish();
+    let lines = plain(&mut a);
+    assert_eq!(lines[..2], ["  Read 1 file", ""]);
+    assert!(lines[2].starts_with("✗ Read(missing) · "));
+    assert_eq!(lines[3..], ["  └ not found", "", "  Read 1 file"]);
+}
+
+#[test]
+fn a_sidekick_prompt_does_not_split_the_leads_run() {
+    for answer in ['y', 'a'] {
+        let e = env();
+        let (mut a, _rx) = app(&e);
+        run(&mut a, "Read", "a", "", false);
+        let (tx, _waiter) = oneshot::channel();
+        a.on_request(
+            ApprovalRequest {
+                tool: "Bash".into(),
+                input: json!({"command": "cargo build"}),
+                cwd: e.root.clone(),
+                reason: "build".into(),
+                asker: fusor_agent::Asker::Sidekick {
+                    task: fusor_protocol::task::TaskId(1),
+                    model: "test".into(),
+                },
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        assert!(plain(&mut a).is_empty());
+        press(&mut a, key(KeyCode::Char(answer)));
+        if answer == 'a' {
+            press(&mut a, key(KeyCode::Enter));
+        }
+        run(&mut a, "Read", "b", "", false);
+        a.transcript.finish();
+        let lines = plain(&mut a);
+        assert!(lines[0].starts_with("  allowed"), "{lines:?}");
+        assert_eq!(lines[1..], ["", "  Read 2 files"]);
+    }
+}
+
+/// Hold the second read until the live-only blocks are on screen. Removing just
+/// those blocks should leave the lead's replay, including its separators.
+async fn between_lead_reads(show: impl FnOnce(&mut Chat<TestBackend>, &Env)) -> Vec<String> {
+    let e = env();
+    fs::write(e.root.join("a.txt"), "alpha").unwrap();
+    let held = Arc::new(HeldProvider::new(vec![
+        turn(vec![read_call("r1")], StopReason::ToolUse),
+        turn(vec![read_call("r2")], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("check");
+    held.release();
+    c.pump_until(|c| c.live_region().contains("Read 1 file"))
+        .await;
+    let start = c.recent.len();
+    show(&mut c, &e);
+    c.draw().unwrap();
+    let end = c.recent.len();
+    assert!(c.live_region().contains("Read 1 file"), "{}", c.screen());
+    held.release();
+    held.release();
+    c.idle().await;
+    let mut live = c.recent.clone();
+    let extra = live.drain(start..end).map(|r| r.text).collect();
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    assert_eq!(
+        live,
+        resume::transcript_tail(&log, &e.root, &Scanner::empty())
+    );
+    assert_eq!(live[2].text, "  Read 2 files");
+    extra
+}
+
+#[tokio::test]
+async fn a_sidekicks_card_does_not_split_the_leads_run() {
+    let rows = between_lead_reads(|c, e| {
+        let (tx, mut waiter) = oneshot::channel();
+        c.on_request(
+            ApprovalRequest {
+                tool: "Edit".into(),
+                input: json!({"file_path": "a.txt", "old_string": "alpha", "new_string": "beta"}),
+                cwd: e.root.clone(),
+                reason: "update".into(),
+                asker: fusor_agent::Asker::Sidekick {
+                    task: fusor_protocol::task::TaskId(1),
+                    model: "test".into(),
+                },
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        c.draw().unwrap();
+        c.app.pause();
+        c.on_event(key(KeyCode::Char('y')));
+        assert_eq!(waiter.try_recv().unwrap().answer, fusor_agent::Answer::Yes);
+    })
+    .await;
+    assert_eq!(rows[..2], ["", "? t1 · test asks to run Edit:"]);
+    assert_eq!(rows[rows.len() - 2..], ["", "  allowed · Edit a.txt"]);
+}
+
+#[tokio::test]
+async fn a_task_note_does_not_split_the_leads_run() {
+    let rows =
+        between_lead_reads(|c, _| c.app.on_tasks(vec![], vec!["task finished".into()])).await;
+    assert_eq!(rows, ["", "  task finished"]);
+}
+
+#[tokio::test]
+async fn a_landing_outcome_does_not_split_the_leads_run() {
+    use fusor_protocol::journal::LandingId;
+    use fusor_supervisor::landing::{LandingError, Resolution};
+
+    let rows = between_lead_reads(|c, _| {
+        c.on_resolved((
+            LandingId(1),
+            Resolution::Apply,
+            Err(LandingError::Failed("file changed".into())),
+        ));
+    })
+    .await;
+    assert_eq!(rows, ["", "↳ L1 not applied: file changed"]);
+}
+
+#[tokio::test]
+async fn a_run_split_is_the_same_live_and_replayed() {
+    let e = env();
+    fs::write(e.root.join("a"), "alpha").unwrap();
+    let read = |id, path: &str| tool(id, "Read", json!({"file_path": path}));
+    let grep = tool("g", "Grep", json!({"pattern": "alpha"}));
+    let bash = tool("b", "Bash", json!({"command": "touch made.txt"}));
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(
+            vec![text("Checking."), read("r1", "a"), read("r2", "missing")],
+            StopReason::ToolUse,
+        ),
+        turn(vec![grep, read("r3", "a")], StopReason::ToolUse),
+        turn(vec![read("r4", "a")], StopReason::ToolUse),
+        turn(vec![bash], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("check");
+    // Let the request win the select with the final Read still in the live queue.
+    let (req, tx) = tokio::time::timeout(Duration::from_secs(10), recv(&mut c.requests))
+        .await
+        .unwrap()
+        .unwrap();
+    c.pump_until(|c| c.live_region().contains("Searched 1 pattern, read 1 file"))
+        .await;
+    c.on_request(req, tx);
+    c.draw().unwrap();
+    assert!(has(&c.committed(), "Searched 1 pattern, read 2 files"));
+    c.app.pause();
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    let summaries = |rows: &[crate::transcript::Row]| {
+        rows.iter()
+            .filter(|r| r.text.starts_with("  Read ") || r.text.starts_with("  Searched "))
+            .map(|r| r.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let live = summaries(&c.recent);
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    let replay = resume::transcript_tail(&log, &e.root, &Scanner::empty());
+    assert_eq!(live, summaries(&replay));
+    assert_eq!(
+        live,
+        ["  Read 1 file", "  Searched 1 pattern, read 2 files"]
+    );
+}
+
+#[tokio::test]
+async fn a_task_result_after_a_silent_turn_starts_a_new_run_on_replay() {
+    use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint};
+    struct TaskResult(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl Inbox for TaskResult {
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint::default()
+        }
+
+        async fn wait(&self, _: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            self.0
+                .swap(false, Ordering::Relaxed)
+                .then(|| vec![LeadEvent::runtime("task finished")])
+        }
+    }
+
+    let e = env();
+    fs::write(e.root.join("a"), "alpha").unwrap();
+    let read = |id| {
+        turn(
+            vec![tool(id, "Read", json!({"file_path": "a"}))],
+            StopReason::ToolUse,
+        )
+    };
+    let fake = Arc::new(FakeProvider::new(vec![
+        read("r1"),
+        turn(vec![], StopReason::EndTurn),
+        read("r2"),
+        end("done"),
+    ]));
+    let mut launch = launch(&e, fake, None);
+    launch.deps.inbox = Some(Arc::new(TaskResult(AtomicBool::new(true))));
+    let mut c = chat(launch);
+    c.send("check");
+    c.pump_until(|c| has(&c.committed(), "● done")).await;
+    c.idle().await;
+    let live = c.recent.clone();
+    assert_eq!(live.iter().filter(|r| r.text == "  Read 1 file").count(), 2);
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    assert_eq!(
+        resume::transcript_tail(&log, &e.root, &Scanner::empty()),
+        live
+    );
+}
+
+#[test]
+fn unlogged_events_leave_the_summary_until_the_next_boundary() {
+    use fusor_agent::Pause;
+
+    for event in [
+        LiveEvent::Paused(Pause::BudgetReached),
+        LiveEvent::CompactionDone { accepted: false },
+    ] {
+        let (mut a, _rx) = app(&env());
+        run(&mut a, "Read", "a", "", false);
+        a.on_live(event);
+        assert_eq!(
+            a.transcript.live_rows(),
+            [crate::transcript::Row::note("Read 1 file")]
+        );
+        a.transcript.take_pending();
+        a.transcript.user("go on");
+        assert!(plain(&mut a).ends_with(&["  Read 1 file".into(), "".into(), "› go on".into()]));
+    }
+}
+
+#[test]
+fn an_interrupt_commits_the_calls_that_ran_before_it() {
+    use fusor_agent::Pause;
+
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Read", "a", "", false);
+    run(&mut a, "Read", "b", "", false);
+    a.on_live(LiveEvent::Paused(Pause::Interrupted));
+    // Nothing of the run is left in the live region for the idle chat to show.
+    assert!(a.transcript.live_rows().is_empty());
+    a.transcript.user("next");
+    assert_eq!(
+        plain(&mut a),
+        ["  Read 2 files", "", "  interrupted", "", "› next"]
+    );
+}
+
+#[test]
+fn blank_lines_inside_a_code_fence_are_all_kept() {
+    let (mut a, _rx) = app(&env());
+    a.on_live(delta(
+        "Here:\n\n```sh\ncat <<'EOF'\none\n\n\ntwo\nEOF\n```\n",
+    ));
+    a.transcript.finish();
+    let rows = plain(&mut a);
+    let one = rows.iter().position(|r| r.trim() == "one").unwrap();
+    let two = rows.iter().position(|r| r.trim() == "two").unwrap();
+    assert_eq!(two - one, 3, "{rows:#?}");
+    assert!(
+        rows[one + 1].is_empty() && rows[one + 2].is_empty(),
+        "{rows:#?}"
+    );
+}
+
+#[test]
+fn a_note_drops_its_leading_blank_lines() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.aside_note("first");
+    a.transcript.aside_note("\n\nsecond\n\n");
+    assert_eq!(plain(&mut a), ["  first", "", "  second"]);
+}
+
+#[test]
+fn a_quit_notice_does_not_split_the_leads_run() {
+    let (mut a, _rx) = app(&env());
+    a.busy = true;
+    type_into(&mut a, "later");
+    press(&mut a, key(KeyCode::Enter));
+    run(&mut a, "Read", "a", "", false);
+    a.quit();
+    run(&mut a, "Read", "b", "", false);
+    a.transcript.finish();
+    assert_eq!(
+        plain(&mut a),
+        [
+            "  1 queued message not sent: you quit",
+            "",
+            "  Read 2 files"
+        ]
+    );
+}
+
+#[test]
+fn only_logged_events_close_the_run() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Read", "a", "", false);
+    a.on_live(delta("one"));
+    assert_eq!(plain(&mut a), ["  Read 1 file"]);
+    run(&mut a, "Read", "b", "", false);
+    run(&mut a, "Edit", "x", "", false);
+    let lines = plain(&mut a);
+    assert_eq!(lines[..5], ["", "● one", "", "  Read 1 file", ""]);
+    assert!(lines[5].starts_with("✓ Edit(x) · "));
+    run(&mut a, "Grep", "x", "", false);
+    a.transcript.aside_note("two");
+    assert_eq!(plain(&mut a), ["", "  two"]);
+    run(&mut a, "WebFetch", "a", "", false);
+    a.transcript.prompt_card(&["allow?".into()], vec![]);
+    assert_eq!(plain(&mut a), ["", "? allow?"]);
+    a.transcript.finish();
+    assert_eq!(plain(&mut a), ["", "  Searched 1 pattern, fetched 1 page"]);
+}
+
+#[test]
+fn a_late_expansion_names_the_summary() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Read", "a", "alpha", false);
+    a.transcript.note("later");
+    assert_eq!(plain(&mut a), ["  Read 1 file", "", "  later"]);
+    press(&mut a, ctrl('o'));
+    let buf = screen(&take(&mut a, 80));
+    let lines = rows(&buf);
+    let heading = lines
+        .iter()
+        .position(|l| l == "  the calls in \"Read 1 file\":")
+        .unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(buf[(2, heading as u16)].modifier.contains(Modifier::DIM));
+    assert!(lines[heading + 2].starts_with("✓ Read(a) · "));
+    assert_eq!(lines[heading + 3], "  └ alpha");
+}
+
+#[test]
+fn ctrl_o_shows_folded_calls_one_by_one() {
+    for committed in [false, true] {
+        let (mut a, _rx) = app(&env());
+        run(&mut a, "Read", "a", "contents", false);
+        run(&mut a, "Glob", "*.rs", "lib.rs", false);
+        if committed {
+            a.transcript.finish();
+            assert_eq!(plain(&mut a), ["  Read 1 file, searched 1 pattern"]);
+        }
+        press(&mut a, ctrl('o'));
+        run(&mut a, "Grep", "fn", "match", false);
+        let lines = plain(&mut a);
+        let headings: Vec<_> = lines.iter().filter(|l| l.contains("Read 1 file")).collect();
+        if committed {
+            assert_eq!(
+                headings,
+                ["  the calls in \"Read 1 file, searched 1 pattern\":"]
+            );
+        } else {
+            assert!(headings.is_empty());
+        }
+        let calls: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with('✓'))
+            .collect();
+        assert_eq!(calls.len(), 3, "{lines:?}");
+        for ((i, header), (label, out)) in calls.into_iter().zip([
+            ("✓ Read(a) · ", "  └ contents"),
+            ("✓ Glob(*.rs) · ", "  └ lib.rs"),
+            ("✓ Grep(fn) · ", "  └ match"),
+        ]) {
+            assert!(header.starts_with(label), "{header}");
+            assert_eq!(lines[i + 1], out);
+        }
+        press(&mut a, ctrl('o'));
+        press(&mut a, ctrl('o'));
+        assert!(!plain(&mut a).iter().any(|l| l.starts_with('✓')));
+    }
+}
+
+#[test]
+fn blocks_are_separated_by_exactly_one_blank_row() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.user("question");
+    a.on_live(delta("\nanswer\n\n- list\n\n"));
+    a.on_live(LiveEvent::BlockDone);
+    run(&mut a, "Read", "a", "", false);
+    a.transcript.note("note");
+    a.on_live(delta("done"));
+    a.transcript.finish();
+    assert_eq!(
+        plain(&mut a),
+        [
+            "› question",
+            "",
+            "● answer",
+            "",
+            "  • list",
+            "",
+            "  Read 1 file",
+            "",
+            "  note",
+            "",
+            "● done",
+        ]
+    );
+}
+
+#[test]
+fn trailing_blank_lines_never_double_the_gap() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Bash", "printf", "a\n\n", false);
+    a.transcript.aside_note("x\n\n");
+    a.transcript.prompt_card(&["allow?\n   \n".into()], vec![]);
+    a.transcript.user("yes\n\n");
+    a.transcript.aside_note("   \n\n");
+    a.transcript.note("next");
+    assert_eq!(
+        plain(&mut a)[1..],
+        [
+            "  └ a", "", "  x", "", "? allow?", "", "› yes", "", "  next"
+        ]
+    );
+
+    // Ctrl+O reveals the hidden tail once, then shows new calls in full.
+    run(&mut a, "Bash", "seq", "1\n2\n3\n4\n5\n6\n\n", false);
+    press(&mut a, ctrl('o'));
+    a.transcript.note("next");
+    assert!(plain(&mut a).ends_with(&["    6".into(), "".into(), "  next".into()]));
+    run(&mut a, "Bash", "printf", "a\nb\n\n", false);
+    a.transcript.note("next");
+    assert_eq!(plain(&mut a)[2..], ["  └ a", "    b", "", "  next"]);
+}
+
+#[test]
+fn no_row_has_trailing_spaces() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.user("trailing  \nnext  ");
+    a.on_live(delta(" **a**   \n\n```\nx   \n```\n"));
+    run(&mut a, "Bash", "echo", "a   \nb\t \n", false);
+    a.transcript.note("note   ");
+    for line in take(&mut a, 9) {
+        let s = line.to_string();
+        assert_eq!(s, s.trim_end());
+    }
+}
+
+#[tokio::test]
+async fn streaming_and_committed_rows_have_the_same_spacing_after_the_banner() {
+    let e = env();
+    let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);
+    launch.banner = Some(Banner::Static);
+    let mut c = chat(launch);
+    c.draw().unwrap();
+    c.app.transcript.user("go");
+    c.app.on_live(delta("first\nsecond"));
+    c.draw().unwrap();
+    let mut transcript = c.committed();
+    transcript.extend(c.live_region().lines().map(str::to_owned));
+    let start = usize::from(banner::HEIGHT);
+    assert_eq!(
+        transcript[start..start + 5],
+        ["", "› go", "", "● first", "  second"]
+    );
+    c.app.on_live(LiveEvent::BlockDone);
+    run(&mut c.app, "Read", "a", "text", false);
+    c.draw().unwrap();
+    assert_eq!(c.committed()[start..], transcript[start..start + 5]);
+    assert_eq!(
+        c.live_region().lines().take(2).collect::<Vec<_>>(),
+        ["", "  Read 1 file"]
+    );
+    run(&mut c.app, "Read", "b", "text", false);
+    c.draw().unwrap();
+    assert_eq!(c.committed()[start..], transcript[start..start + 5]);
+    assert_eq!(
+        c.live_region().lines().take(2).collect::<Vec<_>>(),
+        ["", "  Read 2 files"]
+    );
+    c.app.transcript.finish();
+    c.draw().unwrap();
+    assert_eq!(c.committed()[start + 5..], ["", "  Read 2 files"]);
+    c.quit().await;
+}
+
+#[test]
+fn the_approval_card_keeps_blank_lines() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.prompt_card(
+        &[
+            "lead asks to run Bash:".into(),
+            "cat > Makefile <<'EOF'\nall:\n\n\techo hi\nEOF".into(),
+            "   ".into(),
+            "why: build".into(),
+        ],
+        vec![],
+    );
+    let card = a.transcript.take_pending();
+    assert!(
+        card.iter()
+            .all(|r| r.kind == crate::transcript::Kind::Prompt)
+    );
+    assert_eq!(
+        rows(&screen(&row_lines(&card, 80, &a))),
+        [
+            "? lead asks to run Bash:",
+            "  cat > Makefile <<'EOF'",
+            "  all:",
+            "",
+            "      echo hi",
+            "  EOF",
+            "",
+            "  why: build",
+        ]
+    );
+}
+
+#[test]
+fn a_user_message_keeps_paragraph_breaks() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.user("para one\n\npara two");
+    assert_eq!(plain(&mut a), ["› para one", "", "  para two"]);
+}
+
+#[test]
+fn a_multiline_note_keeps_blank_lines() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.aside_note("stats\n\n   \ntotal");
+    assert_eq!(plain(&mut a), ["  stats", "", "", "  total"]);
+}
+
+#[test]
+fn blank_lines_inside_output_are_kept_as_part_of_the_block() {
+    let (mut a, _rx) = app(&env());
+    run(
+        &mut a,
+        "Bash",
+        "echo",
+        "\n  \none\n\n   \nsecond\n\n",
+        false,
+    );
+    a.transcript
+        .prompt_card(&["ask".into(), "begin\n\nend".into()], vec![]);
+    a.colour_enabled = true;
+    let buf = screen(&take(&mut a, 80));
+    let lines = rows(&buf);
+    assert_eq!(buf[(0, 6)].fg, Color::Yellow);
+    assert_eq!(buf[(2, 6)].fg, Color::Reset);
+    assert_eq!(buf[(2, 7)].fg, Color::Reset);
+    assert_eq!(
+        lines[1..],
+        [
+            "  └ one",
+            "",
+            "",
+            "    second",
+            "",
+            "? ask",
+            "  begin",
+            "",
+            "  end"
+        ]
+    );
+}
+
+#[test]
+fn wrapped_output_and_live_notices_keep_their_indents() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Bash", "echo", "123456789012345678\nnext", false);
+    let lines = take(&mut a, 20);
+    assert_eq!(
+        lines[1..]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        ["  └ 1234567890123456", "    78", "    next"]
+    );
+    a.colour_enabled = true;
+    a.on_live(delta("Checking"));
+    a.notice = Some("not sent".into());
+    let mut term = Terminal::new(TestBackend::new(80, LIVE_HEIGHT)).unwrap();
+    term.draw(|f| render(&a, f)).unwrap();
+    let buf = term.backend().buffer();
+    assert_eq!(rows(buf)[..4], ["", "● Checking", "", "  not sent"]);
+    assert_eq!(buf[(2, 3)].fg, Color::Red);
+}
