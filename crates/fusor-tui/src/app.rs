@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_agent::{
@@ -11,11 +11,13 @@ use fusor_agent::{
 };
 use fusor_protocol::{CompactionReason, Decision};
 use fusor_secrets::Scanner;
+use ratatui::style::Color;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::approvals::{
     ApprovalQueue, PAUSE, lasting_choice, quiet_long_enough, scope_for, subject, typing,
 };
+use crate::banner;
 use crate::chat_inbox::{Steering, UserInput};
 use crate::commands::{self, Controls};
 use crate::complete::Files;
@@ -52,6 +54,9 @@ pub struct App {
     pub update_notice: Option<String>,
     /// Whether the lead is working on a message.
     pub busy: bool,
+    /// The current pulse frame, shared by status layout and drawing.
+    pub spark: (char, Color),
+    pub true_colour: bool,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
     /// it stops; shown in the transcript then, so they never split its answer.
     steer: Arc<Steering>,
@@ -132,6 +137,8 @@ impl App {
             notice: None,
             update_notice: None,
             busy: false,
+            spark: banner::spark(Duration::ZERO),
+            true_colour: banner::true_colour(),
             steer,
             interrupt,
             interrupting: false,
@@ -813,10 +820,10 @@ impl App {
         parts
     }
 
-    /// What the chat is doing, or the keys of the prompt on screen.
-    fn state(&self) -> String {
+    /// Prompts and the file picker replace the lead's status, including its spark.
+    fn status_hint(&self) -> Option<&'static str> {
         if self.approvals.current().is_some() {
-            let keys = match self.prompt {
+            return Some(match self.prompt {
                 _ if self.guarded(Instant::now()) => "(keys active in a moment)",
                 PromptInput::Choosing => "waiting for your answer",
                 PromptInput::No => "No: Enter sends it · Tab adds a comment",
@@ -824,14 +831,25 @@ impl App {
                 PromptInput::Lasting { .. } => {
                     "don't ask again: Enter sends · Tab changes the scope · Esc goes back"
                 }
-            };
-            return keys.to_owned();
+            });
         }
         if let Some(s) = crate::quit::state(self) {
-            return s.to_owned();
+            return Some(s);
         }
         if self.files.open() {
-            return "↑↓ select · Tab or Enter inserts · Esc closes".into();
+            return Some("↑↓ select · Tab or Enter inserts · Esc closes");
+        }
+        None
+    }
+
+    pub fn shows_spark(&self) -> bool {
+        self.busy && self.status_hint().is_none()
+    }
+
+    /// What the chat is doing, or the keys of the prompt on screen.
+    fn state(&self) -> String {
+        if let Some(hint) = self.status_hint() {
+            return hint.to_owned();
         }
         let state = match (self.quitting, self.busy) {
             (true, true) => "quitting after this turn",
@@ -840,7 +858,11 @@ impl App {
             (false, true) => "working (Esc or Ctrl+C interrupts · Enter queues)",
             (false, false) => "ready (/help for commands)",
         };
-        state.to_owned()
+        if self.busy {
+            format!("{} {state}", self.spark.0)
+        } else {
+            state.to_owned()
+        }
     }
 }
 
