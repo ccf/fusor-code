@@ -100,6 +100,8 @@ pub struct TuiLaunch {
     pub resume: Option<Resumed>,
     /// A release notice to show when the status area has room.
     pub update_notice: Option<String>,
+    /// The fusor-code package version shown in the launch banner.
+    pub version: &'static str,
     /// Present only on the first chat of this process.
     pub banner: Option<Banner>,
     /// Start on a clear screen, at the top: set for the first chat of this process.
@@ -487,6 +489,7 @@ impl<B: Backend + Clone> Chat<B> {
             cache_note,
             resume,
             update_notice,
+            version,
             banner,
             fresh_screen: _,
         } = launch;
@@ -597,6 +600,8 @@ impl<B: Backend + Clone> Chat<B> {
         } else if let Some(note) = cache_note {
             app.transcript.note(&note);
         }
+        let banner =
+            banner.map(|mode| banner::Opening::new(mode, version, &deps.cwd, &deps.policy.home));
         let made = if resumed {
             Session::resume(deps, cfg)
         } else {
@@ -632,12 +637,11 @@ impl<B: Backend + Clone> Chat<B> {
         let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
         let size = backend.size().map_err(cannot_draw)?;
         let height = live_height(size.height, delegating);
-        let banner = if let Some(mode) = banner
+        let banner = if let Some(mut opening) = banner
             && size.width >= banner::MIN_WIDTH
             && size.height >= LIVE_HEIGHT + banner::HEIGHT
         {
-            // Only animate when all eight rows can be repainted above the live region.
-            let mut opening = banner::Opening::new(mode);
+            // Only animate when the whole banner can be repainted above the live region.
             if size.height < height + banner::HEIGHT {
                 opening.finish();
             }
