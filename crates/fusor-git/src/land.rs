@@ -1810,6 +1810,7 @@ fn entry_hooked(
         Look::Exact(st) => st,
         Look::Missing | Look::Folded(_) => return Ok(Found::Absent),
     };
+    let mut link = None;
     let (mode, id, stat) = match st.kind {
         Kind::Dir => return Ok(Found::Dir),
         Kind::Other => return Ok(Found::Other),
@@ -1817,7 +1818,9 @@ fn entry_hooked(
             let target = dir.readlink(name)?;
             let mut h = Hasher::blob(format, target.len() as u64);
             h.update(&target);
-            (MODE_LINK, h.finish(), st)
+            let id = h.finish();
+            link = Some(target);
+            (MODE_LINK, id, st)
         }
         Kind::File => {
             let f = dir.open_file(name)?;
@@ -1834,7 +1837,21 @@ fn entry_hooked(
     };
     after_read();
     match dir.lstat(name) {
-        Ok(again) if again.unchanged(&stat) => Ok(Found::Entry { mode, id, stat }),
+        Ok(again) if again.unchanged(&stat) => {
+            // A link replaced by one of the same length can get the same inode number and,
+            // within one tick of the filesystem's clock, the same times. Its stat is then
+            // unchanged, so compare where it points as well.
+            if let Some(target) = link {
+                match dir.readlink(name) {
+                    Ok(now) if now == target => {}
+                    Ok(_) => return Ok(Found::Other),
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(Found::Other),
+                    Err(e) if e.raw_os_error() == Some(libc::EINVAL) => return Ok(Found::Other),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(Found::Entry { mode, id, stat })
+        }
         Ok(_) => Ok(Found::Other),
         Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(Found::Other),
         Err(e) => Err(e),
