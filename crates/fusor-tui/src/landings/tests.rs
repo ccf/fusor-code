@@ -164,7 +164,7 @@ async fn apply_lands_and_the_row_clears() {
     );
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(
-        has(&c.committed(), "  L1 landed in your working tree"),
+        has(&c.committed(), "↳ L1 landed in your working tree"),
         "{}",
         c.screen()
     );
@@ -231,6 +231,33 @@ async fn finish_after_apply(
 }
 
 #[test]
+fn landing_outcomes_keep_their_marker() {
+    use fusor_supervisor::landing::{LandingError, LandingOutcome, Resolution};
+
+    let (mut app, _rx) = crate::tests::app(&env());
+    let landing = LandingId(1);
+    app.on_resolved(&(
+        landing,
+        Resolution::Apply,
+        Err(LandingError::Failed("file changed".into())),
+    ));
+    app.on_resolved(&(
+        landing,
+        Resolution::Apply,
+        Ok(LandingOutcome::Landed {
+            landing,
+            paths: vec!["done.txt".into()],
+            fallback: vec![],
+            stage_kept: None,
+            not_landed: vec![],
+        }),
+    ));
+    let rows = app.transcript.take_pending();
+    assert_eq!(rows[0].text, "↳ L1 not applied: file changed");
+    assert_eq!(rows[2].text, "↳ L1 landed in your working tree: done.txt");
+}
+
+#[test]
 fn a_resolve_error_stays_on_one_terminal_line() {
     use fusor_supervisor::landing::{LandingError, Resolution};
     let mut view = super::LandingView::default();
@@ -278,7 +305,7 @@ async fn revert_asks_then_restores_the_tree() {
     resolved(&mut c).await;
     assert!(reverted(&fx, &sup));
     assert_eq!(sup.landings().list()[0].state, LandingState::Reverted);
-    assert!(has(&c.committed(), "  L1 reverted"), "{}", c.screen());
+    assert!(has(&c.committed(), "↳ L1 reverted"), "{}", c.screen());
     // The tree is as it was before the task: nothing of it, the person's files untouched.
     assert_eq!(user_file(&fx, "build.rs"), None);
     assert_eq!(user_file(&fx, "done.txt"), None);
@@ -349,7 +376,7 @@ async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
     ));
     c.draw().unwrap();
     let notes = c.committed().join("\n");
-    assert!(notes.contains("  L1 is still held"), "{notes}");
+    assert!(notes.contains("↳ L1 is still held"), "{notes}");
     assert_eq!(notes.matches("held · L1").count(), 1, "{notes}");
     assert!(notes.contains("held · L1: held as asked"), "{notes}");
     c.quit().await;
@@ -437,7 +464,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
-    assert!(has(&c.committed(), "  L1 is still held"), "{}", c.screen());
+    assert!(has(&c.committed(), "↳ L1 is still held"), "{}", c.screen());
     // Said once: the first hold's note, then the outcome line, not the note again.
     let notes = c
         .committed()
@@ -454,7 +481,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     resolved(&mut c).await;
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(
-        has(&c.committed(), "  L1 landed in your working tree: done.txt"),
+        has(&c.committed(), "↳ L1 landed in your working tree: done.txt"),
         "{}",
         c.screen()
     );
@@ -905,7 +932,7 @@ async fn each_quit_choice_waits_for_a_resolve_in_flight() {
             assert!(!c.app.quitting && c.app.quit_dialog.is_none());
             drop(gate);
             resolved(&mut c).await;
-            assert!(has(&c.committed(), "  L1 landed in your working tree"));
+            assert!(has(&c.committed(), "↳ L1 landed in your working tree"));
             assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
             c.quit().await;
             continue;

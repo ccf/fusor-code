@@ -268,8 +268,8 @@ impl Chat<TestBackend> {
             })
             .await;
             match step {
-                Ok(Some(Step::Live(ev))) => self.app.on_live(ev),
-                Ok(Some(Step::Ask((req, tx)))) => self.app.on_request(req, tx),
+                Ok(Some(Step::Live(ev))) => self.on_live(ev),
+                Ok(Some(Step::Ask((req, tx)))) => self.on_request(req, tx),
                 Ok(Some(Step::Again)) => {}
                 Ok(None) => panic!("the session ended first:\n{}", self.screen()),
                 Err(_) => panic!("timed out:\n{}", self.screen()),
@@ -1452,6 +1452,26 @@ async fn the_pulse_exists_only_while_the_lead_is_busy() {
     sync_pulse(&mut pulse, &mut a, now);
     assert!(pulse.is_some());
     a.ending = true;
+    sync_pulse(&mut pulse, &mut a, now);
+    assert!(pulse.is_none());
+}
+
+#[tokio::test]
+async fn running_calls_keep_the_pulse_until_the_last_result() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    let mut pulse = None;
+    let now = tokio::time::Instant::now();
+    for id in ["a", "b"] {
+        a.on_live(call(id, "Read", json!({"file_path": id})));
+    }
+    sync_pulse(&mut pulse, &mut a, now);
+    let (_, timer) = pulse.as_ref().expect("running tools need the pulse");
+    assert!(timer.period() <= Duration::from_secs(1));
+    a.on_live(result("a", "", false));
+    sync_pulse(&mut pulse, &mut a, now);
+    assert!(pulse.is_some());
+    a.on_live(result("b", "", false));
     sync_pulse(&mut pulse, &mut a, now);
     assert!(pulse.is_none());
 }

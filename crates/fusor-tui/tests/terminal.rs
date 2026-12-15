@@ -514,9 +514,22 @@ fn the_summary_is_committed_once() {
 fn a_running_call_uses_the_working_spark() {
     let (mut rig, mut release) = gated_tool(open(120));
     let spark = rig.working_spark();
-    let running = format!("{spark} Bash(read line < gate && echo \"$line\")");
+    let tool = " Bash(read line < gate && echo \"$line\") · ";
+    let running = format!("{spark}{tool}");
     let screen = rig.screen();
-    assert!(screen.lines().any(|l| l.trim_end() == running), "{screen}");
+    let first = screen
+        .lines()
+        .find_map(|l| l.trim_end().strip_prefix(&running))
+        .unwrap_or_else(|| panic!("missing running duration:\n{screen}"));
+    assert!(first.ends_with('s'), "{screen}");
+    rig.wait_for("running duration to advance", |rig| {
+        rig.screen().lines().any(|l| {
+            l.trim_end()
+                .strip_prefix(['⋅', '✧', '✦'])
+                .and_then(|rest| rest.strip_prefix(tool))
+                .is_some_and(|time| time.ends_with('s') && time != first)
+        })
+    });
     writeln!(release, "tool done").unwrap();
     rig.see("finished the tool");
     rig.see("ready (");

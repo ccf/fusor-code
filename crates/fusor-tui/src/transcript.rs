@@ -99,12 +99,15 @@ struct QuietRun {
     /// The latest live run, including after its summary was committed. Keep the
     /// original output compact until Ctrl+O actually asks for the rows.
     calls: Vec<(Row, String)>,
+    /// The summary in scrollback that these calls will expand.
+    committed: Option<String>,
 }
 
 impl QuietRun {
     fn add(&mut self, activity: Activity) {
         if self.counts.is_empty() {
             self.calls.clear();
+            self.committed = None;
         }
         if let Some((_, count)) = self.counts.iter_mut().find(|(a, _)| *a == activity) {
             *count += 1;
@@ -178,20 +181,15 @@ impl Transcript {
     pub fn user(&mut self, text: &str) {
         self.finish();
         self.attempt_rows = 0;
-        self.block(
-            text.lines()
-                .filter(|l| !l.trim().is_empty())
-                .enumerate()
-                .map(|(i, line)| {
-                    let mark = if i == 0 { "› " } else { "  " };
-                    Row::new(Kind::User, format!("{mark}{line}"))
-                }),
-        );
+        self.block(text.lines().enumerate().map(|(i, line)| {
+            let mark = if i == 0 { "› " } else { "  " };
+            Row::new(Kind::User, format!("{mark}{line}"))
+        }));
     }
 
     /// A piece of the lead's answer.
     pub fn delta(&mut self, text: &str) {
-        if !text.is_empty() {
+        if !text.trim().is_empty() {
             self.close_run();
         }
         self.tail.push_str(text);
@@ -265,7 +263,7 @@ impl Transcript {
         content: String,
         logged: Option<Duration>,
     ) {
-        let activity = tools.name(id).and_then(Activity::of);
+        let activity = tools.unasked_name(id).and_then(Activity::of);
         let rows = tools.result_took(id, is_error, &content, logged);
         if !is_error
             && !tools.expanded()
@@ -286,6 +284,9 @@ impl Transcript {
     pub fn close_run(&mut self) {
         if let Some(summary) = self.quiet.summary() {
             self.quiet.counts.clear();
+            if !self.quiet.calls.is_empty() {
+                self.quiet.committed = Some(summary.text.trim_start().to_owned());
+            }
             self.block([summary]);
         }
     }
@@ -301,6 +302,9 @@ impl Transcript {
             } else {
                 self.pending.push(row);
             }
+        }
+        if let Some(summary) = self.quiet.committed.take() {
+            self.block([Row::note(format!("the calls in \"{summary}\":"))]);
         }
         for (header, content) in std::mem::take(&mut self.quiet.calls) {
             self.block(std::iter::once(header).chain(output_rows(&content)));
@@ -327,7 +331,13 @@ impl Transcript {
     }
 
     pub fn aside_note(&mut self, text: &str) {
-        self.aside(text.lines().filter(|s| !s.trim().is_empty()).map(Row::note));
+        self.aside(text.lines().map(Row::note));
+    }
+
+    /// The lead's logged tool call already closed its run. Answering a
+    /// sidekick's prompt must leave the lead's open summary intact.
+    pub fn approval_answer(&mut self, text: &str) {
+        self.block(text.lines().map(Row::note));
     }
 
     pub fn interrupted(&mut self) {
@@ -350,8 +360,7 @@ impl Transcript {
     pub fn prompt_card(&mut self, lines: &[String], diff: Vec<Row>) {
         let card = lines
             .iter()
-            .flat_map(|s| s.lines())
-            .filter(|s| !s.trim().is_empty())
+            .flat_map(|s| s.split('\n'))
             .enumerate()
             .map(|(i, l)| {
                 let prefix = if i == 0 { "? " } else { "  " };
@@ -497,6 +506,10 @@ mod tests {
                 .next()
                 .unwrap()
                 .to_string()
+                .rsplit_once(" · ")
+                .expect("running duration")
+                .0
+                .to_owned()
         };
         assert_eq!(
             tool_label("Read", &json!({"file_path": "/repo/src/lib.rs"}), cwd),

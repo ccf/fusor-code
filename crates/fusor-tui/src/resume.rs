@@ -15,7 +15,7 @@ use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{Supervisor, TaskRow};
 use futures::StreamExt;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use rust_decimal::Decimal;
@@ -89,7 +89,10 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
             LogEvent::SessionEnded { .. } => t.finish(),
             LogEvent::HistoryReplaced { .. } => t.note("Conversation compacted"),
             LogEvent::ModelTurn {
-                request, message, ..
+                request,
+                message,
+                stop,
+                ..
             } => {
                 if compacting
                     .take()
@@ -103,6 +106,10 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
                         t.block_done();
                     }
                 }
+                // Match the live pause even when a task resumes a silent turn.
+                if *stop == fusor_protocol::StopReason::EndTurn {
+                    t.finish();
+                }
             }
             LogEvent::ToolCall {
                 id,
@@ -110,10 +117,8 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
                 input,
                 decision,
             } => {
-                t.tool_started(
-                    name,
-                    matches!(decision, fusor_protocol::Decision::Ask { .. }),
-                );
+                let asked = matches!(decision, fusor_protocol::Decision::Ask { .. });
+                t.tool_started(name, asked);
                 // Labels and diffs use the input's string fields. Scan the display
                 // copy before they split lines, shorten paths or highlight code.
                 let mut input = input.clone();
@@ -129,7 +134,7 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
                     &scanner.redact(name).text,
                     input,
                     (None, false),
-                    false,
+                    asked,
                     cwd,
                 );
             }
@@ -158,6 +163,15 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
     if rows.len() > TAIL_LINES {
         let cut = rows.len() - TAIL_LINES;
         rows.drain(..cut);
+        // A cut can leave only a continuation of an answer, possibly after a blank.
+        if let Some(first) = rows.iter_mut().find(|r| r.kind != Kind::Blank)
+            && first.kind == Kind::Assistant
+            && let Some(line) = &mut first.line
+            && line.spans.first().is_some_and(|s| s.content == "  ")
+        {
+            line.spans.splice(..1, [Span::raw("●"), Span::raw(" ")]);
+            first.text = line.to_string();
+        }
         if rows[0].kind != Kind::Blank {
             rows.insert(0, Row::new(Kind::Blank, ""));
         }

@@ -125,6 +125,57 @@ fn quiet_calls_fold_into_one_summary() {
 }
 
 #[test]
+fn an_asked_quiet_call_is_never_folded() {
+    for (name, arg) in [("Read", ".env"), ("WebFetch", "https://example.org/")] {
+        for (failed, mark) in [(false, '✓'), (true, '✗')] {
+            let (mut a, _rx) = app(&env());
+            run(&mut a, "Read", "a", "", false);
+            a.on_live(LiveEvent::ToolCall {
+                id: "asked".into(),
+                name: name.into(),
+                input: json!({"file_path": arg, "url": arg}),
+                decision: fusor_protocol::Decision::Ask {
+                    reason: "ask first".into(),
+                    class: fusor_protocol::AskClass::Person,
+                },
+                before: None,
+                existing: false,
+            });
+            a.on_live(result(
+                "asked",
+                if failed { "denied" } else { "ok" },
+                failed,
+            ));
+            run(&mut a, "Read", "b", "", false);
+            a.transcript.finish();
+            let lines = plain(&mut a);
+            assert_eq!(lines[..2], ["  Read 1 file", ""]);
+            assert!(
+                lines[2].starts_with(&format!("{mark} {name}({arg}) · ")),
+                "{lines:?}"
+            );
+            if failed {
+                assert_eq!(lines[3..], ["  └ denied", "", "  Read 1 file"]);
+            } else {
+                assert_eq!(lines[3..], ["", "  Read 1 file"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn whitespace_between_quiet_calls_keeps_the_run_open() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Read", "a", "", false);
+    a.on_live(delta("\n"));
+    a.on_live(delta(" \t"));
+    a.on_live(LiveEvent::BlockDone);
+    run(&mut a, "Read", "b", "", false);
+    a.transcript.finish();
+    assert_eq!(plain(&mut a), ["  Read 2 files"]);
+}
+
+#[test]
 fn a_failed_quiet_call_is_not_folded() {
     let (mut a, _rx) = app(&env());
     run(&mut a, "Read", "ok", "ok", false);
@@ -135,6 +186,137 @@ fn a_failed_quiet_call_is_not_folded() {
     assert_eq!(lines[..2], ["  Read 1 file", ""]);
     assert!(lines[2].starts_with("✗ Read(missing) · "));
     assert_eq!(lines[3..], ["  └ not found", "", "  Read 1 file"]);
+}
+
+#[test]
+fn a_sidekick_prompt_does_not_split_the_leads_run() {
+    for answer in ['y', 'a'] {
+        let e = env();
+        let (mut a, _rx) = app(&e);
+        run(&mut a, "Read", "a", "", false);
+        let (tx, _waiter) = oneshot::channel();
+        a.on_request(
+            ApprovalRequest {
+                tool: "Bash".into(),
+                input: json!({"command": "cargo build"}),
+                cwd: e.root.clone(),
+                reason: "build".into(),
+                asker: fusor_agent::Asker::Sidekick {
+                    task: fusor_protocol::task::TaskId(1),
+                    model: "test".into(),
+                },
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        assert!(plain(&mut a).is_empty());
+        press(&mut a, key(KeyCode::Char(answer)));
+        if answer == 'a' {
+            press(&mut a, key(KeyCode::Enter));
+        }
+        run(&mut a, "Read", "b", "", false);
+        a.transcript.finish();
+        let lines = plain(&mut a);
+        assert!(lines[0].starts_with("  allowed"), "{lines:?}");
+        assert_eq!(lines[1..], ["", "  Read 2 files"]);
+    }
+}
+
+#[tokio::test]
+async fn a_run_split_is_the_same_live_and_replayed() {
+    let e = env();
+    fs::write(e.root.join("a"), "alpha").unwrap();
+    let read = |id, path: &str| tool(id, "Read", json!({"file_path": path}));
+    let grep = tool("g", "Grep", json!({"pattern": "alpha"}));
+    let bash = tool("b", "Bash", json!({"command": "touch made.txt"}));
+    let fake = Arc::new(FakeProvider::new(vec![
+        turn(
+            vec![text("Checking."), read("r1", "a"), read("r2", "missing")],
+            StopReason::ToolUse,
+        ),
+        turn(vec![grep, read("r3", "a")], StopReason::ToolUse),
+        turn(vec![read("r4", "a")], StopReason::ToolUse),
+        turn(vec![bash], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut c = chat(launch(&e, fake, None));
+    c.send("check");
+    // Let the request win the select with the final Read still in the live queue.
+    let (req, tx) = tokio::time::timeout(Duration::from_secs(10), recv(&mut c.requests))
+        .await
+        .unwrap()
+        .unwrap();
+    c.pump_until(|c| c.live_region().contains("Searched 1 pattern, read 1 file"))
+        .await;
+    c.on_request(req, tx);
+    c.draw().unwrap();
+    assert!(has(&c.committed(), "Searched 1 pattern, read 2 files"));
+    c.app.pause();
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    let summaries = |rows: &[crate::transcript::Row]| {
+        rows.iter()
+            .filter(|r| r.text.starts_with("  Read ") || r.text.starts_with("  Searched "))
+            .map(|r| r.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let live = summaries(&c.recent);
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    let replay = resume::transcript_tail(&log, &e.root, &Scanner::empty());
+    assert_eq!(live, summaries(&replay));
+    assert_eq!(
+        live,
+        ["  Read 1 file", "  Searched 1 pattern, read 2 files"]
+    );
+}
+
+#[tokio::test]
+async fn a_task_result_after_a_silent_turn_starts_a_new_run_on_replay() {
+    use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint};
+    struct TaskResult(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl Inbox for TaskResult {
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint::default()
+        }
+
+        async fn wait(&self, _: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            self.0
+                .swap(false, Ordering::Relaxed)
+                .then(|| vec![LeadEvent::runtime("task finished")])
+        }
+    }
+
+    let e = env();
+    fs::write(e.root.join("a"), "alpha").unwrap();
+    let read = |id| {
+        turn(
+            vec![tool(id, "Read", json!({"file_path": "a"}))],
+            StopReason::ToolUse,
+        )
+    };
+    let fake = Arc::new(FakeProvider::new(vec![
+        read("r1"),
+        turn(vec![], StopReason::EndTurn),
+        read("r2"),
+        end("done"),
+    ]));
+    let mut launch = launch(&e, fake, None);
+    launch.deps.inbox = Some(Arc::new(TaskResult(AtomicBool::new(true))));
+    let mut c = chat(launch);
+    c.send("check");
+    c.pump_until(|c| has(&c.committed(), "● done")).await;
+    c.idle().await;
+    let live = c.recent.clone();
+    assert_eq!(live.iter().filter(|r| r.text == "  Read 1 file").count(), 2);
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    assert_eq!(
+        resume::transcript_tail(&log, &e.root, &Scanner::empty()),
+        live
+    );
 }
 
 #[test]
@@ -157,6 +339,24 @@ fn anything_else_closes_the_run() {
 }
 
 #[test]
+fn a_late_expansion_names_the_summary() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Read", "a", "alpha", false);
+    a.transcript.note("later");
+    assert_eq!(plain(&mut a), ["  Read 1 file", "", "  later"]);
+    press(&mut a, ctrl('o'));
+    let buf = screen(&take(&mut a, 80));
+    let lines = rows(&buf);
+    let heading = lines
+        .iter()
+        .position(|l| l == "  the calls in \"Read 1 file\":")
+        .unwrap_or_else(|| panic!("{lines:?}"));
+    assert!(buf[(2, heading as u16)].modifier.contains(Modifier::DIM));
+    assert!(lines[heading + 2].starts_with("✓ Read(a) · "));
+    assert_eq!(lines[heading + 3], "  └ alpha");
+}
+
+#[test]
 fn ctrl_o_shows_folded_calls_one_by_one() {
     for committed in [false, true] {
         let (mut a, _rx) = app(&env());
@@ -169,7 +369,15 @@ fn ctrl_o_shows_folded_calls_one_by_one() {
         press(&mut a, ctrl('o'));
         run(&mut a, "Grep", "fn", "match", false);
         let lines = plain(&mut a);
-        assert!(!lines.iter().any(|l| l.contains("Read 1 file")));
+        let headings: Vec<_> = lines.iter().filter(|l| l.contains("Read 1 file")).collect();
+        if committed {
+            assert_eq!(
+                headings,
+                ["  the calls in \"Read 1 file, searched 1 pattern\":"]
+            );
+        } else {
+            assert!(headings.is_empty());
+        }
         let calls: Vec<_> = lines
             .iter()
             .enumerate()
@@ -270,6 +478,52 @@ async fn streaming_and_committed_rows_have_the_same_spacing_after_the_banner() {
 }
 
 #[test]
+fn the_approval_card_keeps_blank_lines() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.prompt_card(
+        &[
+            "lead asks to run Bash:".into(),
+            "cat > Makefile <<'EOF'\nall:\n\n\techo hi\nEOF".into(),
+            "   ".into(),
+            "why: build".into(),
+        ],
+        vec![],
+    );
+    let card = a.transcript.take_pending();
+    assert!(
+        card.iter()
+            .all(|r| r.kind == crate::transcript::Kind::Prompt)
+    );
+    assert_eq!(
+        rows(&screen(&row_lines(&card, 80, &a))),
+        [
+            "? lead asks to run Bash:",
+            "  cat > Makefile <<'EOF'",
+            "  all:",
+            "",
+            "      echo hi",
+            "  EOF",
+            "",
+            "  why: build",
+        ]
+    );
+}
+
+#[test]
+fn a_user_message_keeps_paragraph_breaks() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.user("para one\n\npara two");
+    assert_eq!(plain(&mut a), ["› para one", "", "  para two"]);
+}
+
+#[test]
+fn a_multiline_note_keeps_blank_lines() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.aside_note("stats\n\n   \ntotal");
+    assert_eq!(plain(&mut a), ["  stats", "", "", "  total"]);
+}
+
+#[test]
 fn empty_output_and_prompt_lines_do_not_split_blocks() {
     let (mut a, _rx) = app(&env());
     run(&mut a, "Bash", "echo", "one\n\n   \nsecond\n", false);
@@ -278,12 +532,22 @@ fn empty_output_and_prompt_lines_do_not_split_blocks() {
     a.colour_enabled = true;
     let buf = screen(&take(&mut a, 80));
     let lines = rows(&buf);
-    assert_eq!(buf[(0, 4)].fg, Color::Yellow);
-    assert_eq!(buf[(2, 4)].fg, Color::Reset);
-    assert_eq!(buf[(2, 5)].fg, Color::Reset);
+    assert_eq!(buf[(0, 6)].fg, Color::Yellow);
+    assert_eq!(buf[(2, 6)].fg, Color::Reset);
+    assert_eq!(buf[(2, 7)].fg, Color::Reset);
     assert_eq!(
         lines[1..],
-        ["  └ one", "    second", "", "? ask", "  begin", "  end"]
+        [
+            "  └ one",
+            "",
+            "",
+            "    second",
+            "",
+            "? ask",
+            "  begin",
+            "",
+            "  end"
+        ]
     );
 }
 

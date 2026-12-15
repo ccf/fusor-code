@@ -698,6 +698,24 @@ impl<B: Backend + Clone> Chat<B> {
         self.poll_tasks();
     }
 
+    fn on_live(&mut self, ev: LiveEvent) {
+        // Show a journalled merge or landing above the lead's response to it.
+        if ev == LiveEvent::Resumed {
+            self.poll_tasks();
+        }
+        self.app.on_live(ev);
+    }
+
+    fn on_request(&mut self, req: ApprovalRequest, tx: oneshot::Sender<Answered>) {
+        // Requests travel on a separate channel. Apply the logged calls and
+        // results leading up to this prompt before it can be drawn or answered.
+        while let Ok(ev) = self.live.try_recv() {
+            self.on_live(ev);
+        }
+        self.finish_banner();
+        self.app.on_request(req, tx);
+    }
+
     fn on_event(&mut self, ev: Event) {
         self.finish_banner();
         match ev {
@@ -856,18 +874,11 @@ impl<B: Backend + Clone> Chat<B> {
                     Some(Err(_)) | None => { keys_open = false; self.cancel.cancel(); }
                 },
                 Some(ev) = self.live.recv() => {
-                    // What the supervisor journalled before it resumed the lead (a merge, a
-                    // landing) shows above what the lead says about it.
-                    if ev == LiveEvent::Resumed {
-                        self.poll_tasks();
-                    }
-                    self.app.on_live(ev);
+                    self.on_live(ev);
                     dirty = true;
                 }
                 Some((req, tx)) = recv(&mut self.requests) => {
-                    // The person must see the full prompt and any diff before answering.
-                    self.finish_banner();
-                    self.app.on_request(req, tx);
+                    self.on_request(req, tx);
                     dirty = true;
                 }
                 changed = self.updates.changed(), if checking => {
@@ -1064,7 +1075,7 @@ fn sync_pulse(
     app: &mut App,
     now: tokio::time::Instant,
 ) {
-    if app.busy && !app.ending {
+    if (app.busy || app.tools.is_running()) && !app.ending {
         pulse.get_or_insert_with(|| {
             app.spark = banner::spark(Duration::ZERO);
             let step = banner::SPARK_STEP;

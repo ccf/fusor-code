@@ -24,7 +24,7 @@ struct Running {
     before: Option<String>,
     /// The file existed before the call, whether or not `before` holds it.
     existing: bool,
-    /// The call was asked about, and its prompt showed the diff.
+    /// An approval was requested, even if the tool has no diff.
     asked: bool,
     started: Instant,
 }
@@ -139,15 +139,16 @@ impl ToolRows {
             input,
             before,
             existing,
-            asked: asked && diff::has_diff(name),
+            asked,
             started: Instant::now(),
         });
     }
 
-    pub fn name(&self, id: &str) -> Option<&str> {
+    pub fn unasked_name(&self, id: &str) -> Option<&str> {
         self.running
             .iter()
             .find(|c| c.id == id)
+            .filter(|c| !c.asked)
             .map(|c| c.name.as_str())
     }
 
@@ -184,28 +185,27 @@ impl ToolRows {
         };
         let header = call.header(mark, Some(colour), &format!(" · {took}"));
         let mut rows = vec![Row::styled(kind, header)];
+        // Only a live approval card already showed the change.
+        let showed_diff = logged_duration.is_none() && call.asked && diff::has_diff(&call.name);
         let mut output = if is_error {
             output_rows(content)
-        } else if !call.asked
-            && let Some(row) = diff::too_large(
-                &call.name,
-                &call.input,
-                call.before.as_deref(),
-                call.existing,
-            )
-        {
+        } else if showed_diff {
+            return rows;
+        } else if let Some(row) = diff::too_large(
+            &call.name,
+            &call.input,
+            call.before.as_deref(),
+            call.existing,
+        ) {
             vec![row]
-        } else if !call.asked
-            && let Some((path, lines)) =
-                diff::for_call(&call.name, &call.input, call.before.as_deref())
+        } else if let Some((path, lines)) =
+            diff::for_call(&call.name, &call.input, call.before.as_deref())
         {
             diff::all_rows(&path, &lines)
-        } else if call.asked
-            || matches!(
-                call.name.as_str(),
-                "ReadStored" | "Write" | "Edit" | "apply_patch"
-            )
-            || (!self.expanded && quiet(&call.name))
+        } else if matches!(
+            call.name.as_str(),
+            "ReadStored" | "Write" | "Edit" | "apply_patch"
+        ) || (!self.expanded && quiet(&call.name))
         {
             return rows;
         } else {
@@ -254,15 +254,17 @@ impl ToolRows {
         rows
     }
 
-    /// Running calls share the working spark, oldest first. Only a result has a duration.
+    /// Running calls share the working spark, oldest first, each with its own elapsed time.
     pub fn running(
         &self,
         spark: (char, Color),
         true_colour: bool,
     ) -> impl Iterator<Item = Line<'static>> + '_ {
-        self.running
-            .iter()
-            .map(move |c| c.header(spark.0, true_colour.then_some(spark.1), ""))
+        let colour = true_colour.then_some(spark.1);
+        self.running.iter().map(move |c| {
+            let took = elapsed(c.started.elapsed());
+            c.header(spark.0, colour, &format!(" · {took}"))
+        })
     }
 
     pub fn is_running(&self) -> bool {
@@ -287,7 +289,6 @@ impl ToolRows {
 pub fn output_rows(content: &str) -> Vec<Row> {
     content
         .lines()
-        .filter(|line| !line.trim().is_empty())
         .enumerate()
         .map(|(i, line)| {
             let indent = if i == 0 { "  └ " } else { "    " };
@@ -342,6 +343,18 @@ mod tests {
         let mut tools = ToolRows::default();
         tools.call("call", name, input, (None, false), false, Path::new("/r"));
         tools.result_took("call", error, output, Some(Duration::from_millis(1200)))
+    }
+
+    #[test]
+    fn a_running_call_shows_its_own_dim_elapsed_time() {
+        let mut tools = ToolRows::default();
+        bash(&mut tools, "t1");
+        tools.running[0].started -= Duration::from_secs(12);
+        let line = tools.running(('⋅', Color::Reset), false).next().unwrap();
+        assert_eq!(line.to_string(), "⋅ Bash(seq 12) · 12s");
+        let suffix = line.spans.last().unwrap();
+        assert_eq!(suffix.content, " · 12s");
+        assert!(suffix.style.add_modifier.contains(Modifier::DIM));
     }
 
     #[test]
@@ -483,6 +496,31 @@ mod tests {
         // Short output is shown whole, with no count.
         bash(&mut t, "t2");
         assert_eq!(texts(&t.result("t2", false, "ok\n"))[1..], ["  └ ok"]);
+    }
+
+    #[test]
+    fn blank_output_lines_count_in_the_preview_and_expansion() {
+        let mut t = ToolRows::default();
+        let out = "one\n\nthree\n  \nfive\n\nseven\n";
+        bash(&mut t, "t1");
+        let preview = t.result("t1", false, out);
+        assert_eq!(
+            texts(&preview)[1..],
+            [
+                "  └ one",
+                "",
+                "    three",
+                "",
+                "    five",
+                "    … 2 more lines (Ctrl+O)"
+            ]
+        );
+        assert_eq!(texts(&t.toggle())[2..], ["", "    seven"]);
+        bash(&mut t, "t2");
+        assert_eq!(
+            texts(&t.result("t2", false, out))[1..],
+            ["  └ one", "", "    three", "", "    five", "", "    seven"]
+        );
     }
 
     #[test]

@@ -186,7 +186,8 @@ async fn resume_replays_a_bounded_tail() {
     // from the replay by one blank row each.
     assert_eq!(note, TAIL_LINES + 3, "{note} lines replayed");
     assert_eq!(lines[1], "");
-    assert_eq!(lines[2], "  row 100");
+    assert_eq!(lines[2], "● row 100");
+    assert_eq!(lines[3], "  row 101");
     assert_eq!(lines[note - 1], "");
 
     // The next message reaches the lead after its whole history.
@@ -201,6 +202,21 @@ async fn resume_replays_a_bounded_tail() {
     );
     assert_eq!(sent.last().unwrap().content, vec![text("and now?")]);
     c.quit().await;
+}
+
+#[tokio::test]
+async fn a_replay_cut_on_a_blank_marks_the_first_visible_answer_row() {
+    let e = env();
+    let answer = format!(
+        "dropped\n\n**visible**\n{}",
+        "more\n".repeat(TAIL_LINES - 2)
+    );
+    let id = one_exchange(&e, &answer).await;
+    let log = e.store.read_log(&id).unwrap();
+    let rows = transcript_tail(&log, &e.root, &Scanner::empty());
+    let mut expected = Transcript::default();
+    expected.delta("**visible**\nmore\n");
+    assert_eq!(rows[2..4], expected.take_pending());
 }
 
 #[tokio::test]
@@ -485,19 +501,21 @@ async fn a_prompt_that_starts_with_a_tag_is_kept() {
     c.quit().await;
 }
 
-#[test]
-fn a_logged_approval_separates_quiet_runs() {
+fn with_logged_approval(name: &str, input: serde_json::Value, failed: bool) -> Vec<Row> {
     let mut log = Vec::new();
     let ask = Decision::Ask {
         reason: "outside the project".into(),
         class: fusor_protocol::AskClass::Person,
     };
-    for (id, decision) in [("a", Decision::Allow), ("b", ask), ("c", Decision::Allow)] {
+    let read = |id| (id, "Read", json!({"file_path": id}), Decision::Allow, false);
+    for (id, name, input, decision, is_error) in
+        [read("a"), ("b", name, input, ask, failed), read("c")]
+    {
         for event in [
             LogEvent::ToolCall {
                 id: id.into(),
-                name: "Read".into(),
-                input: json!({"file_path": id}),
+                name: name.into(),
+                input,
                 decision,
             },
             LogEvent::ToolResult {
@@ -505,7 +523,7 @@ fn a_logged_approval_separates_quiet_runs() {
                 content: "alpha".into(),
                 pointer: None,
                 pointer_source: None,
-                is_error: false,
+                is_error,
                 duration_ms: 5,
             },
         ] {
@@ -517,9 +535,36 @@ fn a_logged_approval_separates_quiet_runs() {
             });
         }
     }
-    let rows = transcript_tail(&log, Path::new("."), &Scanner::empty());
+    transcript_tail(&log, Path::new("."), &Scanner::empty())
+}
+
+#[test]
+fn a_logged_approval_separates_quiet_runs() {
+    let rows = with_logged_approval("Read", json!({"file_path": "b"}), false);
     let text: Vec<_> = rows.iter().map(|r| r.text.as_str()).collect();
-    assert_eq!(text, ["  Read 1 file", "", "  Read 2 files"]);
+    assert_eq!(
+        text,
+        ["  Read 1 file", "", "✓ Read(b) · 0.0s", "", "  Read 1 file"]
+    );
+}
+
+#[test]
+fn an_asked_quiet_call_is_never_folded() {
+    for (name, input, label) in [
+        ("Read", json!({"file_path": ".env"}), "Read(.env)"),
+        (
+            "WebFetch",
+            json!({"url": "https://example.org/"}),
+            "WebFetch(https://example.org/)",
+        ),
+    ] {
+        for (failed, mark) in [(false, '✓'), (true, '✗')] {
+            let rows = with_logged_approval(name, input.clone(), failed);
+            assert_eq!(rows[2].text, format!("{mark} {label} · 0.0s"));
+            assert_eq!(rows[0].text, "  Read 1 file");
+            assert_eq!(rows.last().unwrap().text, "  Read 1 file");
+        }
+    }
 }
 
 #[test]

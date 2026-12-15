@@ -370,12 +370,7 @@ impl App {
     /// A resolve of a held landing finished: the transcript says how.
     pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
         let line = self.landings.resolved(done);
-        if done.2.is_err() {
-            // Keep the error's ↳ in the marker column.
-            self.transcript.aside([Row::new(Kind::Note, line)]);
-        } else {
-            self.transcript.aside_note(line.trim_start_matches("↳ "));
-        }
+        self.transcript.aside([Row::new(Kind::Note, line)]);
         if let (id, _, Ok(fusor_supervisor::landing::LandingOutcome::Held { .. })) = done {
             self.said_held = Some(*id);
         }
@@ -423,7 +418,6 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
-        self.transcript.close_run();
         self.landings.clear_focus();
         if quiet_long_enough(self.last_key, now) {
             self.bell = true;
@@ -452,6 +446,7 @@ impl App {
             format!("why: {}", req.reason),
             format!("in: {}", req.cwd.display()),
         ];
+        // Writing the card closes the run. A live-only prompt can be a sidekick's.
         self.transcript
             .prompt_card(&card, crate::diff::for_request(&req));
     }
@@ -533,7 +528,7 @@ impl App {
                 (fusor_agent::Asker::Lead, _) | (_, true) => String::new(),
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
-            self.transcript.aside_note(&format!(
+            self.transcript.approval_answer(&format!(
                 "allowed, and not asked again{whom} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
@@ -555,7 +550,7 @@ impl App {
             Answer::No { comment: Some(c) } => format!("denied: {c}"),
         };
         if let Some(req) = self.approvals.answer(answer) {
-            self.transcript.aside_note(&format!(
+            self.transcript.approval_answer(&format!(
                 "{note} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
