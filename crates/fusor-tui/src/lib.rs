@@ -805,20 +805,7 @@ impl<B: Backend> Chat<B> {
         let mut joined = None;
         let mut ending: Option<JoinHandle<RunReport>> = None;
         let (joined, report) = loop {
-            // Start the clock once per busy stretch. Drop the interval on idle so it
-            // cannot wake the loop, even if the lead stops between two frames.
-            if self.app.busy && !self.app.ending {
-                pulse.get_or_insert_with(|| {
-                    self.app.spark = banner::spark(Duration::ZERO);
-                    let start = tokio::time::Instant::now();
-                    let step = banner::SPARK_STEP;
-                    let mut timer = tokio::time::interval_at(start + step, step);
-                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    (start, timer)
-                });
-            } else {
-                pulse = None;
-            }
+            sync_pulse(&mut pulse, &mut self.app, tokio::time::Instant::now());
             tokio::select! {
                 ev = events.next(), if keys_open => match ev {
                     Some(Ok(ev)) => { self.on_event(ev); dirty = true; }
@@ -1027,6 +1014,26 @@ impl<B: Backend> Chat<B> {
             cleared: self.app.cleared,
             resume: self.app.resume,
         }
+    }
+}
+
+/// Start the clock once per busy stretch. Drop the interval on idle so it
+/// cannot wake the loop, even if the lead stops between two frames.
+fn sync_pulse(
+    pulse: &mut Option<(tokio::time::Instant, tokio::time::Interval)>,
+    app: &mut App,
+    now: tokio::time::Instant,
+) {
+    if app.busy && !app.ending {
+        pulse.get_or_insert_with(|| {
+            app.spark = banner::spark(Duration::ZERO);
+            let step = banner::SPARK_STEP;
+            let mut timer = tokio::time::interval_at(now + step, step);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            (now, timer)
+        });
+    } else {
+        *pulse = None;
     }
 }
 

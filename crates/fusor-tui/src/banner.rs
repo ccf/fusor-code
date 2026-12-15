@@ -54,7 +54,9 @@ const ORANGE: Rgb = [255., 154., 60.];
 const WARM: [(f64, Rgb); 3] = [(0.0, AMBER), (0.55, ORANGE), (1.0, [255., 93., 93.])];
 const WHITE: Rgb = [255.; 3];
 const SPARK: Rgb = [255., 243., 176.];
-const DOT: char = '·';
+const BANNER_DOT: char = '·';
+// The dot operator stays one column wide even when the terminal widens ambiguous glyphs.
+const WORKING_DOT: char = '⋅';
 
 pub(crate) const SPARK_STEP: Duration = Duration::from_millis(220);
 
@@ -62,7 +64,7 @@ pub(crate) const SPARK_STEP: Duration = Duration::from_millis(220);
 pub(crate) fn spark(elapsed: Duration) -> (char, Color) {
     let step = elapsed.as_millis() / SPARK_STEP.as_millis();
     match step % 4 {
-        0 => (DOT, colour(ORANGE)),
+        0 => (WORKING_DOT, colour(ORANGE)),
         2 => {
             let (row, col) = CORE;
             let star = ROWS[row].chars().nth(col).expect("the spark in the U");
@@ -147,7 +149,7 @@ fn frame(t: Option<f64>) -> Vec<Line<'static>> {
         for (c, mut ch) in row.chars().enumerate() {
             let col = if (r, c) == CORE {
                 if t.is_some_and(|t| t <= 0.62) {
-                    ch = DOT;
+                    ch = BANNER_DOT;
                 }
                 (t.is_none_or(|t| t >= 0.5)).then_some(SPARK)
             } else if ch == ' ' {
@@ -287,7 +289,7 @@ mod tests {
 
     #[test]
     fn the_spark_cycles_through_four_steps() {
-        let dot = ('·', Color::Rgb(255, 154, 60));
+        let dot = ('⋅', Color::Rgb(255, 154, 60));
         let outline = ('✧', Color::Rgb(255, 209, 102));
         let star = ('✦', Color::Rgb(255, 243, 176));
         for (ms, expected) in [
@@ -308,6 +310,7 @@ mod tests {
         for ms in [0, 220, 440, 660] {
             let (glyph, _) = spark(Duration::from_millis(ms));
             assert_eq!(glyph.width(), Some(1), "{glyph}");
+            assert_eq!(glyph.width_cjk(), Some(1), "{glyph}");
         }
     }
 

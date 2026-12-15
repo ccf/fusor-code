@@ -1367,6 +1367,55 @@ fn type_into(app: &mut App, s: &str) {
     }
 }
 
+#[tokio::test]
+async fn the_pulse_exists_only_while_the_lead_is_busy() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    let mut pulse = None;
+    let now = tokio::time::Instant::now();
+
+    sync_pulse(&mut pulse, &mut a, now);
+    assert!(pulse.is_none());
+    a.busy = true;
+    sync_pulse(&mut pulse, &mut a, now);
+    assert!(pulse.is_some());
+    a.busy = false;
+    sync_pulse(&mut pulse, &mut a, now);
+    assert!(pulse.is_none());
+
+    a.busy = true;
+    sync_pulse(&mut pulse, &mut a, now);
+    assert!(pulse.is_some());
+    a.ending = true;
+    sync_pulse(&mut pulse, &mut a, now);
+    assert!(pulse.is_none());
+}
+
+#[tokio::test]
+async fn a_new_turn_restarts_the_pulse_at_the_dot() {
+    let e = env();
+    let (mut a, _rx) = app(&e);
+    let mut pulse = None;
+    let first = tokio::time::Instant::now();
+    a.busy = true;
+    sync_pulse(&mut pulse, &mut a, first);
+
+    // A tick advances the spark. Staying busy must preserve that frame and its clock.
+    a.spark = banner::spark(banner::SPARK_STEP);
+    let tick = first + banner::SPARK_STEP;
+    sync_pulse(&mut pulse, &mut a, tick);
+    assert_eq!(pulse.as_ref().unwrap().0, first);
+    assert_eq!(a.spark.0, '✧');
+
+    a.busy = false;
+    sync_pulse(&mut pulse, &mut a, tick);
+    a.busy = true;
+    let second = tick + banner::SPARK_STEP;
+    sync_pulse(&mut pulse, &mut a, second);
+    assert_eq!(pulse.as_ref().unwrap().0, second);
+    assert_eq!(a.spark.0, '⋅');
+}
+
 #[test]
 fn an_idle_chat_shows_no_spark() {
     let e = env();
@@ -1374,7 +1423,7 @@ fn an_idle_chat_shows_no_spark() {
     let ready = a.status_line();
     assert!(ready.starts_with("ready (/help for commands) · "));
     a.on_live(LiveEvent::Resumed);
-    assert!(a.status_line().starts_with("· working ("));
+    assert!(a.status_line().starts_with("⋅ working ("));
     a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
     assert_eq!(a.status_line(), ready);
     a.quitting = true;
@@ -1390,15 +1439,15 @@ fn a_busy_chat_leads_its_status_with_the_spark() {
     press(&mut a, key(KeyCode::Enter));
     assert_eq!(
         a.status_line(),
-        format!("· working (Esc or Ctrl+C interrupts · Enter queues) · {facts}")
+        format!("⋅ working (Esc or Ctrl+C interrupts · Enter queues) · {facts}")
     );
     press(&mut a, key(KeyCode::Esc));
-    assert_eq!(a.status_line(), format!("· interrupting… · {facts}"));
+    assert_eq!(a.status_line(), format!("⋅ interrupting… · {facts}"));
     type_into(&mut a, "/quit");
     press(&mut a, key(KeyCode::Enter));
     assert_eq!(
         a.status_line(),
-        format!("· quitting after this turn · {facts}")
+        format!("⋅ quitting after this turn · {facts}")
     );
 }
 
@@ -1686,7 +1735,7 @@ fn quit_while_busy_drops_the_queued_messages() {
             .any(|r| r.text.contains("1 queued message not sent")),
         "{rows:?}"
     );
-    assert!(a.status_line().starts_with("· quitting after this turn"));
+    assert!(a.status_line().starts_with("⋅ quitting after this turn"));
 }
 
 #[tokio::test]

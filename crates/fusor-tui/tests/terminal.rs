@@ -351,7 +351,7 @@ fn the_spark_goes_when_the_lead_is_done() {
     let mut rig = finish_working_turn();
     let history = rig.screen_with_history();
     assert!(
-        !history.lines().any(|row| row.starts_with(['·', '✧', '✦'])),
+        !history.lines().any(|row| row.starts_with(['⋅', '✧', '✦'])),
         "{history}"
     );
     rig.quit();
@@ -1381,7 +1381,7 @@ impl Rig {
             .find_map(|row| {
                 let mut chars = row.chars();
                 let glyph = chars.next()?;
-                (matches!(glyph, '·' | '✧' | '✦') && chars.as_str().starts_with(" working ("))
+                (matches!(glyph, '⋅' | '✧' | '✦') && chars.as_str().starts_with(" working ("))
                     .then_some(glyph)
             })
             .unwrap_or_else(|| panic!("missing spark before working:\n{screen}"))
