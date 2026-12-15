@@ -179,16 +179,26 @@ impl Opening {
         }
     }
 
+    fn step_at(start: Instant, now: Instant) -> u128 {
+        let step = (now - start).as_millis() / STEP_MS;
+        // Keep the fuse live until the rig sends its key or resize.
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        if std::env::var("FUSOR_RIG_WAIT").as_deref() == Ok("banner") {
+            return step.min(STEPS.div_ceil(2));
+        }
+        step
+    }
+
     pub fn due(&self) -> bool {
         self.start
-            .is_none_or(|start| start.elapsed().as_millis() / STEP_MS > self.step)
+            .is_none_or(|start| Self::step_at(start, Instant::now()) > self.step)
     }
 
     // Anchor frame zero to the first paint, after the terminal has answered the
     // cursor query. Skip late frames instead of extending the animation.
     fn time_at(&mut self, now: Instant) -> Option<f64> {
         let start = *self.start.get_or_insert(now);
-        self.step = (now - start).as_millis() / STEP_MS;
+        self.step = Self::step_at(start, now);
         (self.mode == Banner::Animated && self.step < STEPS)
             .then_some(self.step as f64 / STEPS as f64)
     }
@@ -211,7 +221,7 @@ impl Opening {
         }
 
         if let Some(old) = &mut self.previous
-            && let Some(y) = area.y.checked_sub(HEIGHT)
+            && area.width >= old.area.width
         {
             // On resize the original cells may have moved. Paint the final frame in full.
             if t.is_none() {
@@ -219,8 +229,13 @@ impl Opening {
             }
             let mut next = Buffer::empty(old.area);
             draw_lines(&lines, &mut next);
-            term.backend_mut()
-                .draw(old.diff_iter(&next).map(|(x, r, cell)| (x, y + r, cell)))?;
+            // A height shrink can push the top rows into scrollback. Anchor the
+            // remaining rows to the viewport and leave the scrolled rows alone.
+            term.backend_mut().draw(
+                old.diff_iter(&next).filter_map(|(x, r, cell)| {
+                    area.y.checked_sub(HEIGHT - r).map(|y| (x, y, cell))
+                }),
+            )?;
             self.previous = Some(next);
         } else {
             // A horizontal shrink clears the screen, including the reserved rows.

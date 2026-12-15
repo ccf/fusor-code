@@ -581,19 +581,19 @@ impl<B: Backend> Chat<B> {
             } else {
                 0
             };
-        let (banner, height) = if let Some(mode) = banner
+        let banner = if let Some(mode) = banner
             && let Ok(size) = backend.size()
             && size.width >= banner::MIN_WIDTH
             && size.height >= 18
         {
-            // On a short delegating screen, keep all eight banner rows visible above
-            // the viewport. The panel already adapts to the space above the editor.
-            (
-                Some(banner::Opening::new(mode)),
-                height.min(size.height - banner::HEIGHT),
-            )
+            // Only animate when all eight rows can be repainted above the live region.
+            let mut opening = banner::Opening::new(mode);
+            if size.height < height + banner::HEIGHT {
+                opening.finish();
+            }
+            Some(opening)
         } else {
-            (None, height)
+            None
         };
         let term = Terminal::with_options(
             backend,
