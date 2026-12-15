@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeZone, Utc};
 use fusor_eval::manifest::{TaskKind, parse_manifest};
 use fusor_eval::results::{ResultRow, apply_swebench_report, summarize};
 use fusor_eval::runner::{AgentSpec, LocalTestbed, Testbed};
@@ -17,7 +16,7 @@ use fusor_eval::runner::{Exit, logged_spend, run_timed};
 use fusor_eval::swebench;
 use fusor_protocol::{
     BlobRef, CacheIntent, CacheTier, ContentBlock, Effort, LogEvent, Message, ModelRef, ProviderId,
-    RequestMeta, Role, SessionMeta, StopReason, Usage,
+    RequestMeta, Role, SessionMeta, StopReason, Timestamp, Usage,
 };
 use fusor_store::{LogRecord, SCHEMA_VERSION, SessionStore};
 use rust_decimal::Decimal;
@@ -446,8 +445,24 @@ fn row(id: &str, resolved: bool, cost: Option<&str>, wall: f64) -> ResultRow {
 }
 
 #[test]
+fn golden_summary_timestamp_truncates_to_seconds() {
+    let as_of = "2024-02-29T23:59:59.999999999Z".parse().unwrap();
+    let rows = [row("a", true, Some("0.25"), 10.0)];
+    let summary = summarize("lead-only", &rows, as_of);
+    assert_eq!(
+        summary.to_string(),
+        concat!(
+            r#"{"arm":"lead-only","n":1,"resolved":1,"resolve_rate":1.0,"#,
+            r#""total_cost_usd":0.25,"mean_cost_usd":0.25,"median_wall_clock_s":10.0,"#,
+            r#""as_of":"2024-02-29T23:59:59Z","note":"small sample: shows large problems,"#,
+            r#" not small differences"}"#,
+        ),
+    );
+}
+
+#[test]
 fn summary_counts_and_rates() {
-    let as_of = Utc.with_ymd_and_hms(2026, 11, 9, 12, 0, 0).unwrap();
+    let as_of = "2026-11-09T12:00:00Z".parse().unwrap();
     let rows = [
         row("a", true, Some("0.10"), 10.0),
         row("b", false, Some("0.20"), 30.0),
@@ -487,7 +502,7 @@ fn session_store_with_turn(dir: &Path, cost: Decimal) {
 /// A Fusor home whose one session logged one turn per entry of `costs`.
 fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
     let store = SessionStore::open(dir).unwrap();
-    let t0: DateTime<Utc> = "2026-11-09T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-09T10:00:00Z".parse().unwrap();
     let meta = SessionMeta {
         created_at: t0,
         cwd: PathBuf::from("/tmp"),
@@ -1487,7 +1502,7 @@ fn run_timed_with_an_unrepresentable_timeout_does_not_panic() {
 
 #[test]
 fn summary_cost_overflow_is_unknown() {
-    let as_of = Utc.with_ymd_and_hms(2026, 11, 9, 12, 0, 0).unwrap();
+    let as_of = "2026-11-09T12:00:00Z".parse().unwrap();
     let mut rows = vec![row("a", true, None, 1.0), row("b", true, None, 1.0)];
     for r in &mut rows {
         r.cost_usd = Some(Decimal::MAX);
@@ -1941,7 +1956,7 @@ fn meta_of(model: &str, parent: Option<(&str, u32)>) -> SessionMeta {
 
 /// Writes `SessionStarted` and the events into the session's log.
 fn write_events(dir: &Path, id: &str, meta: &SessionMeta, events: Vec<LogEvent>) {
-    let t0: DateTime<Utc> = "2026-11-09T10:00:00Z".parse().unwrap();
+    let t0: Timestamp = "2026-11-09T10:00:00Z".parse().unwrap();
     let mut lines = String::new();
     let all = std::iter::once(LogEvent::SessionStarted { meta: meta.clone() }).chain(events);
     for (seq, event) in all.enumerate() {

@@ -323,10 +323,9 @@ fn cost_text(store: &SessionStore, id: &SessionId, prices: &PriceTable) -> Strin
 mod tests {
     use std::path::PathBuf;
 
-    use chrono::Utc;
     use fusor_protocol::{
         AgentRole, CacheIntent, CacheTier, Effort, LogEvent, Message, ModelRef, ProviderId,
-        RequestMeta, Role, SessionMeta, StopReason, Usage,
+        RequestMeta, Role, SessionMeta, StopReason, Timestamp, Usage,
     };
 
     use super::*;
@@ -381,7 +380,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         let meta = SessionMeta {
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             cwd: PathBuf::from("/tmp"),
             project_root: PathBuf::from("/tmp"),
             model: ModelRef {

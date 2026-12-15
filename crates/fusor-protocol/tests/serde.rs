@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use chrono::{TimeZone, Utc};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
     AgentRole, AskClass, BlobRef, CacheIntent, CacheTier, CacheWrites, ContentBlock, Decision,
@@ -393,6 +392,27 @@ fn blob_ref_displays_as_fusor_uri() {
 }
 
 #[test]
+fn golden_session_start_and_metadata() {
+    let original = include_str!("fixtures/log_events.jsonl")
+        .lines()
+        .next()
+        .unwrap();
+    let LogEvent::SessionStarted { mut meta } = serde_json::from_str(original).unwrap() else {
+        panic!("expected a session start")
+    };
+    meta.created_at = "2026-11-09T12:00:00.5Z".parse().unwrap();
+    assert_eq!(
+        serde_json::to_string(&meta).unwrap(),
+        r#"{"created_at":"2026-11-09T12:00:00.500Z","cwd":"/repo","project_root":"/repo","model":{"provider":"anthropic","model":"claude-opus-5-5"},"effort":"medium","cache_intent":"long","cache_tier":"1h","unattended":true,"fusor_version":"0.0.1","parent":{"session":"0190c3a2-7b1e-7c00-9f3c-9f3c2a71d0e4","task":"t2","attempt":1},"role":"sidekick","approve_exec_config":false}"#
+    );
+    let event = LogEvent::SessionStarted { meta };
+    assert_eq!(
+        serde_json::to_string(&event).unwrap(),
+        r#"{"type":"session_started","meta":{"created_at":"2026-11-09T12:00:00.500Z","cwd":"/repo","project_root":"/repo","model":{"provider":"anthropic","model":"claude-opus-5-5"},"effort":"medium","cache_intent":"long","cache_tier":"1h","unattended":true,"fusor_version":"0.0.1","parent":{"session":"0190c3a2-7b1e-7c00-9f3c-9f3c2a71d0e4","task":"t2","attempt":1},"role":"sidekick","approve_exec_config":false}}"#
+    );
+}
+
+#[test]
 fn log_events_match_golden_lines() {
     let model = ModelRef {
         provider: ProviderId::Anthropic,
@@ -407,7 +427,7 @@ fn log_events_match_golden_lines() {
     let expected = vec![
         LogEvent::SessionStarted {
             meta: SessionMeta {
-                created_at: Utc.with_ymd_and_hms(2026, 11, 9, 12, 0, 0).unwrap(),
+                created_at: "2026-11-09T12:00:00Z".parse().unwrap(),
                 cwd: "/repo".into(),
                 project_root: "/repo".into(),
                 model,

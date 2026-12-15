@@ -83,7 +83,7 @@ fn prices() -> PriceTable {
     let mut models = BTreeMap::new();
     models.insert(MODEL.to_owned(), price());
     PriceTable {
-        as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        as_of: fusor_protocol::timestamp::parse_date("2026-11-01").unwrap(),
         source: "test".into(),
         models,
     }
@@ -1863,7 +1863,7 @@ impl Clock for RunsDuringSleep {
         self.inner.now()
     }
 
-    fn utc_now(&self) -> chrono::DateTime<chrono::Utc> {
+    fn utc_now(&self) -> fusor_protocol::Timestamp {
         self.inner.utc_now()
     }
 

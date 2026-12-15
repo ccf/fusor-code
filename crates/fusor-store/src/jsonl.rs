@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use fusor_protocol::Timestamp;
 use serde::de::DeserializeOwned;
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 
@@ -37,7 +37,7 @@ pub(crate) trait Record: DeserializeOwned {
 /// The serialized form of a record being appended, borrowing its body.
 struct RecordOut<'a, T: ?Sized> {
     seq: u64,
-    ts: DateTime<Utc>,
+    ts: Timestamp,
     schema: u32,
     key: &'static str,
     body: &'a T,
@@ -115,7 +115,7 @@ pub(crate) fn append<R: Record>(
     let seq = w.next_seq;
     let mut line = serde_json::to_vec(&RecordOut {
         seq,
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         schema: SCHEMA_VERSION,
         key: R::BODY,
         body,
@@ -261,4 +261,53 @@ pub(crate) fn read_from<R: Record>(
     }
     let scan = scan::<R>(&file, path, true, from)?;
     Ok((scan.records, scan.end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{JournalRecord, LogRecord};
+    use fusor_protocol::journal::{JournalEntry, LandingId};
+    use fusor_protocol::{LogEvent, SessionOutcome};
+
+    // Exercise both the borrowed representation used by append and the owned
+    // record that readers can serialize again.
+    fn check_line<R: Record + Serialize>(ts: &str, body: &R::Body, expected: &str) {
+        let record = RecordOut {
+            seq: 7,
+            ts: serde_json::from_str(ts).unwrap(),
+            schema: SCHEMA_VERSION,
+            key: R::BODY,
+            body,
+        };
+        let line = serde_json::to_string(&record).unwrap();
+        assert_eq!(line, expected);
+        let read: R = serde_json::from_str(&line).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), line);
+    }
+
+    #[test]
+    fn log_timestamp_bytes() {
+        check_line::<LogRecord>(
+            r#""2024-03-01T01:00:00.5+02:00""#,
+            &LogEvent::SessionEnded {
+                outcome: SessionOutcome::Completed,
+            },
+            r#"{"seq":7,"ts":"2024-02-29T23:00:00.500Z","schema":2,"event":{"type":"session_ended","outcome":"completed"}}"#,
+        );
+    }
+
+    #[test]
+    fn landing_journal_timestamp_bytes() {
+        check_line::<JournalRecord>(
+            r#""2026-11-09t12:00:00.12340000000z""#,
+            &JournalEntry::Landed {
+                landing: LandingId(2),
+                fallback: vec![],
+                stage_kept: None,
+                not_landed: vec![],
+            },
+            r#"{"seq":7,"ts":"2026-11-09T12:00:00.123400Z","schema":2,"entry":{"type":"landed","landing":"L2"}}"#,
+        );
+    }
 }

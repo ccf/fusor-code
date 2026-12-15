@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use fusor_config::InstructionFile;
+use fusor_protocol::Timestamp;
 use fusor_provider::SystemBlock;
 
 /// The lead's base prompt.
@@ -73,11 +73,11 @@ pub(crate) fn instruction_text(f: &InstructionFile) -> String {
 
 /// Facts about the environment that change between sessions, such as the date. They go in
 /// the first user message, never the system prompt, so the cached prefix survives them.
-pub fn env_facts(cwd: &Path, now: DateTime<Utc>) -> String {
+pub fn env_facts(cwd: &Path, now: Timestamp) -> String {
     format!(
         "<environment>\nWorking directory: {}\nPlatform: {}\nToday's date: {}\n</environment>",
         cwd.display(),
         std::env::consts::OS,
-        now.format("%Y-%m-%d"),
+        now.utc_date(),
     )
 }

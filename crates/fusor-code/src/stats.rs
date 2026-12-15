@@ -7,11 +7,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, Utc};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
-use fusor_protocol::{CacheTier, LogEvent, ModelRef, ProviderId, TierFamily, Usage};
+use fusor_protocol::{CacheTier, LogEvent, ModelRef, ProviderId, TierFamily, Timestamp, Usage};
 use fusor_provider::cache;
 use fusor_provider::pricing::{
     BUILTIN_PRICES, PriceTable, load_price_table, row_family, turn_cost,
@@ -19,6 +18,7 @@ use fusor_provider::pricing::{
 use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore, StoreError};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use time::{Date, SignedDuration};
 
 use crate::{Launch, exit};
 
@@ -161,7 +161,7 @@ impl Summary {
         // next history message.
         let mut compacting: Option<u32> = None;
         let mut started = 0u32;
-        let mut prev: Option<(DateTime<Utc>, String)> = None;
+        let mut prev: Option<(Timestamp, String)> = None;
         // The model whose turn made the calls that follow, and the edit calls not yet
         // answered with the model that made each.
         let mut caller: Option<String> = None;
@@ -235,8 +235,8 @@ impl Summary {
                     // is classified for the turn.
                     let started = i64::try_from(*duration_ms)
                         .ok()
-                        .and_then(chrono::TimeDelta::try_milliseconds)
-                        .and_then(|d| record.ts.checked_sub_signed(d));
+                        .map(SignedDuration::milliseconds)
+                        .and_then(|d| record.ts.checked_sub(d));
                     if let Some((ended, prefix)) = &prev
                         && let Some(started) = started
                         && usage.cache_read == 0
@@ -244,10 +244,8 @@ impl Summary {
                         let miss = Miss {
                             session: None,
                             turn: s.turns,
-                            gap_ms: started
-                                .signed_duration_since(*ended)
-                                .num_milliseconds()
-                                .max(0),
+                            gap_ms: i64::try_from((started - *ended).whole_milliseconds().max(0))
+                                .expect("a timestamp difference in milliseconds fits i64"),
                             tier,
                             prefix_changed: *prefix != request.prefix.sha256,
                         };
@@ -565,8 +563,8 @@ fn wasted(
     let mut last: BTreeMap<TaskId, TaskState> = BTreeMap::new();
     let mut used: BTreeMap<TaskId, u8> = BTreeMap::new();
     // Each abandoned takeover, as the times it started and ended.
-    let mut takeover_from: BTreeMap<TaskId, DateTime<Utc>> = BTreeMap::new();
-    let mut abandoned: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    let mut takeover_from: BTreeMap<TaskId, Timestamp> = BTreeMap::new();
+    let mut abandoned: Vec<(Timestamp, Timestamp)> = Vec::new();
     for r in journal {
         if let JournalEntry::TaskMoved {
             task,
@@ -608,7 +606,7 @@ fn wasted(
             total = total.zip(*cost).and_then(|(a, b)| a.checked_add(b));
         }
     }
-    let in_takeover = |ts: &DateTime<Utc>| abandoned.iter().any(|(s, e)| ts > s && ts <= e);
+    let in_takeover = |ts: &Timestamp| abandoned.iter().any(|(s, e)| ts > s && ts <= e);
     let mut requested = None;
     for record in lead_log {
         let cost = match &record.event {
@@ -645,15 +643,15 @@ pub fn prices(fusor_dir: &std::path::Path) -> Result<PriceTable, String> {
 
 /// Today's date, which judges whether the price table is stale. A test build takes it from
 /// `FUSOR_TEST_TODAY` (`YYYY-MM-DD`) when set.
-pub fn today() -> NaiveDate {
+pub fn today() -> Date {
     #[cfg(feature = "test-util")]
     if let Some(d) = std::env::var("FUSOR_TEST_TODAY")
         .ok()
-        .and_then(|v| v.parse().ok())
+        .and_then(|v| fusor_protocol::timestamp::parse_date(&v).ok())
     {
         return d;
     }
-    Utc::now().date_naive()
+    Timestamp::now().utc_date()
 }
 
 /// `{"as_of": ..., "stale": ...}` for the price table today.
@@ -964,6 +962,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn golden_price_dates_in_stats_and_print_json() {
+        use crate::headless::OutputFormat;
+        use crate::output::{RunInfo, cost_line, result_json};
+        use fusor_agent::TurnOutcome;
+
+        let id = "019f1249-592a-7522-8f05-01ca8dd70bf6".parse().unwrap();
+        let prices = load_price_table(
+            r#"{"as_of":"2000-02-29","source":"test","models":{}}"#,
+            None,
+        )
+        .unwrap();
+        let summary = Summary::default();
+        let stats = stats_json(&id, &summary, &prices);
+        let result = result_json(
+            OutputFormat::Json,
+            &TurnOutcome::Interrupted,
+            &id,
+            42,
+            &summary,
+            &prices,
+            &RunInfo {
+                delegation: "off: --no-delegate",
+                profile: "test",
+                approve_exec_config: false,
+                report: None,
+                landings: &[],
+                pending: &[],
+            },
+        );
+        assert_eq!(
+            stats.to_string(),
+            concat!(
+                r#"{"session_id":"019f1249-592a-7522-8f05-01ca8dd70bf6","turns":0,"models":{},"#,
+                r#""providers":{},"total":{"input":0,"cache_write_5m":0,"cache_write_1h":0,"#,
+                r#""cache_read":0,"output":0,"cost_usd":"0","cache_writes":{}},"#,
+                r#""cold_resumes":{"count":0,"turns":[]},"unexpected_misses":[],"#,
+                r#""child_sessions":0,"unreadable_sessions":[],"sidekick_usd":null,"#,
+                r#""wasted_spend_usd":null,"delegation_share":null,"router_overrides":null,"#,
+                r#""compactions":0,"compactions_failed":0,"compaction_usd":null,"#,
+                r#""lead_only_range_usd":null,"prices":{"as_of":"2000-02-29","stale":true}}"#,
+            ),
+        );
+        assert_eq!(
+            result.to_string(),
+            concat!(
+                r#"{"type":"result","subtype":"error_during_execution","is_error":true,"#,
+                r#""result":"interrupted","session_id":"019f1249-592a-7522-8f05-01ca8dd70bf6","#,
+                r#""num_turns":null,"duration_ms":42,"total_cost_usd":0.0,"usage":null,"#,
+                r#""fusor":{"total_cost_usd":"0","model_usage":null,"cost_by_model":null,"#,
+                r#""prices_as_of":"2000-02-29","prices":{"as_of":"2000-02-29","stale":true},"#,
+                r#""outcome":{"kind":"interrupted","exit_code":130},"landed":[],"held":[],"#,
+                r#""sidekick_usd":null,"delegation":"off: --no-delegate","profile":"test","#,
+                r#""approve_exec_config":false}}"#,
+            ),
+        );
+        assert_eq!(
+            cost_line(&summary, &prices),
+            r#"fusor: cost $0; prices as of 2000-02-29 (estimate may be stale)"#,
+        );
+    }
+
+    #[test]
     fn unlistable_sessions_make_wasted_spend_unknown() {
         // PR #57 review: when the sidekick sessions cannot be listed, none of their spend is
         // known, so wasted spend is unknown too, never a figure from no sessions. A
@@ -973,7 +1033,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         let meta = SessionMeta {
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             cwd: PathBuf::from("/tmp"),
             project_root: PathBuf::from("/tmp"),
             model: ModelRef {

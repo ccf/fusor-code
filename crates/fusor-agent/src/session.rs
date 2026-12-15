@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
 use fusor_config::{InstructionFile, OnDemand, ParseReport, ReadFs, StdFs};
 use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::journal::AnswerSource;
@@ -16,7 +15,8 @@ use fusor_protocol::task::TaskId;
 use fusor_protocol::{
     AgentRole, CacheIntent, CacheTier, CompactionReason, ContentBlock, Decision, Effort,
     ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId,
-    RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, ToolSpec, UndeliveredEvent, Usage,
+    RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Timestamp, ToolSpec,
+    UndeliveredEvent, Usage, timestamp,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::cache::family;
@@ -96,7 +96,7 @@ impl LeadConfig {
         cwd: &Path,
         project_root: &Path,
         unattended: bool,
-        now: DateTime<Utc>,
+        now: Timestamp,
         role: AgentRole,
         parent: Option<ParentRef>,
     ) -> SessionMeta {
@@ -947,9 +947,8 @@ impl Session {
                         }
                         // The wait `with_retries` makes, as it decides it.
                         if let Some(d) = waits.next(retry, *retry_after) {
-                            let until = chrono::Duration::from_std(d)
-                                .ok()
-                                .and_then(|d| clock.utc_now().checked_add_signed(d));
+                            let until =
+                                timestamp::from_std(d).and_then(|d| clock.utc_now().checked_add(d));
                             if let (Some(live), Some(until)) = (live, until) {
                                 let _ = live.send(LiveEvent::RateLimitWait {
                                     provider: provider_id,

@@ -25,9 +25,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
 use fusor_config::PROJECT_SETTINGS_FILES;
-use fusor_protocol::LogEvent;
+use fusor_protocol::{LogEvent, Timestamp};
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
 use fusor_store::SessionStore;
 use fusor_tools::child_env;
@@ -874,11 +873,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
     }
 
     let host = host_env();
-    let run_id = format!(
-        "fusor-eval-{}-{}",
-        cfg.arm,
-        Utc::now().format("%Y%m%dt%H%M%Sz")
-    );
+    let run_id = format!("fusor-eval-{}-{}", cfg.arm, Timestamp::now().eval_stamp());
     let mut dataset_rows = HashMap::new();
     if let Some(d) = &dataset {
         swebench::check_harness_version(&cfg.python, &host)?;
@@ -979,7 +974,7 @@ pub fn run(cfg: &RunConfig) -> Result<RunOutcome, String> {
             .map_err(|e| format!("cannot write {}: {e}", results_path.display()))?;
     }
 
-    let summary = summarize(&cfg.arm, &rows, Utc::now());
+    let summary = summarize(&cfg.arm, &rows, Timestamp::now());
     let text = serde_json::to_string_pretty(&summary).expect("a summary serializes") + "\n";
     write_atomic(&cfg.out.join("summary.json"), text.as_bytes())
         .map_err(|e| format!("cannot write the summary: {e}"))?;

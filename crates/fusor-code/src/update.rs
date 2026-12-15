@@ -302,6 +302,17 @@ mod tests {
     }
 
     #[test]
+    fn golden_update_cache_milliseconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        save(&path, 1_794_225_600_123, Some(&Version::new(0, 10, 0))).unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            r#"{"checked_ms":1794225600123,"latest":"0.10.0"}"#,
+        );
+    }
+
+    #[test]
     fn a_check_time_in_the_future_is_not_fresh() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update.json");

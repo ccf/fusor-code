@@ -5,10 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_protocol::task::TaskState;
-use fusor_protocol::{ContentBlock, LogEvent, ProviderId, Role};
+use fusor_protocol::{ContentBlock, LogEvent, ProviderId, Role, Timestamp};
 use fusor_provider::pricing::PriceTable;
 use fusor_secrets::Scanner;
 use fusor_store::{LogRecord, SessionId, SessionStore};
@@ -221,7 +220,7 @@ pub struct Choice {
     /// The person's first message, on one line.
     pub prompt: String,
     /// When its log was last written.
-    pub last: DateTime<Utc>,
+    pub last: Timestamp,
     /// The lead's own spend in USD, when every billed attempt has a price.
     pub spend: Option<Decimal>,
     /// How to resume this session when `--model` names a different provider.
@@ -390,8 +389,8 @@ pub fn latest(store: &SessionStore, root: &Path) -> Result<Option<SessionId>, St
 }
 
 /// How long ago `then` was, for a person: `just now`, `5m ago`, `3h ago`, `2d ago`.
-fn ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
-    let s = (now - then).num_seconds().max(0);
+fn ago(then: Timestamp, now: Timestamp) -> String {
+    let s = (now - then).whole_seconds().max(0);
     match s {
         0..60 => "just now".into(),
         60..3_600 => format!("{}m ago", s / 60),
@@ -460,7 +459,7 @@ impl Picker {
 
     /// The picker as lines: a heading, then up to [`Picker::ROWS`] choices around the
     /// selected one, each `› 3h ago · $0.42 · <first prompt>`, cut to `width`.
-    pub fn lines(&self, width: u16, now: DateTime<Utc>) -> Vec<String> {
+    pub fn lines(&self, width: u16, now: Timestamp) -> Vec<String> {
         let mut out = match &self.notice {
             Some(notice) => crate::render::wrap(notice, width),
             None => vec!["Resume a session (↑/↓ to move, Enter to resume, Esc to cancel)".into()],
@@ -513,7 +512,7 @@ pub async fn pick(
         let mut events = input.events();
         let mut resize = tokio::time::interval(Duration::from_millis(100));
         let picked = 'picker: loop {
-            let now = Utc::now();
+            let now = Timestamp::now();
             let size = term.size()?;
             term.draw(|f| {
                 let lines: Vec<Line> = picker

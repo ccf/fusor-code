@@ -390,7 +390,7 @@ fn journal_session(e: &Env) -> (Chat<TestBackend>, Arc<LiveLock>) {
         &e.root,
         &e.root,
         false,
-        chrono::Utc::now(),
+        fusor_protocol::Timestamp::now(),
         fusor_protocol::AgentRole::Lead,
         None,
     );
@@ -629,7 +629,7 @@ async fn a_journal_of_mode_switches_alone_leaves_nothing_outstanding() {
         &e.root,
         &e.root,
         false,
-        chrono::Utc::now(),
+        fusor_protocol::Timestamp::now(),
         fusor_protocol::AgentRole::Lead,
         None,
     );

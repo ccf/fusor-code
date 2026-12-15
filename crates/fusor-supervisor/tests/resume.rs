@@ -671,11 +671,11 @@ mod resume {
             },
         );
         resume_with(h, reconcile_first, |journal| {
-            let start = journal[last].ts - chrono::Duration::hours(12);
+            let start = journal[last].ts - time::SignedDuration::hours(12);
             for r in &mut journal[..last] {
                 r.ts = start;
             }
-            journal[last].ts = start + chrono::Duration::seconds(7);
+            journal[last].ts = start + time::SignedDuration::seconds(7);
         })
         .await
     }
@@ -787,7 +787,7 @@ mod resume {
             journal.retain(|r| !matches!(r.entry, J::ReconcileStarted));
             let end = journal[last].ts;
             for r in &mut journal[last + 1..] {
-                r.ts += chrono::Duration::hours(12);
+                r.ts += time::SignedDuration::hours(12);
             }
             for r in &mut journal[..last] {
                 if let J::TaskMoved { to, event, .. } = &r.entry {
@@ -800,7 +800,7 @@ mod resume {
                         S::Takeover => 5,
                         _ => unreachable!(),
                     };
-                    r.ts = end - chrono::Duration::seconds(ago);
+                    r.ts = end - time::SignedDuration::seconds(ago);
                 }
             }
         })

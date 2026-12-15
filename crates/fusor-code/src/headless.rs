@@ -20,7 +20,7 @@ use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{HoldReason, LandMode};
-use fusor_protocol::{CacheIntent, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{CacheIntent, Effort, ModelRef, ProviderId, SessionMeta, Timestamp};
 use fusor_provider::models::{Chosen, ModelRefError, choose_ref, openrouter_claude, opusplan_note};
 use fusor_provider::pairing::{NoPairing, default_pairing};
 use fusor_provider::pricing::PriceTable;
@@ -956,7 +956,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     // A signal cancels the run, which then kills the commands still running and logs
     // `SessionEnded`; the run is always awaited to its end, never dropped.
     let mut outcome = session.run(prompt, cancel.clone()).await;
-    let ended_at = chrono::Utc::now();
+    let ended_at = Timestamp::now();
     // The supervisor ends the run: it parks or cancels what is live, finishes the merge
     // queue and lands or holds the work (Rulings 34, 55 and 64). A signal that came after
     // the lead's session returned is an interrupt all the same.
@@ -1417,7 +1417,7 @@ mod tests {
                 &self.repo,
                 &self.repo,
                 true,
-                chrono::Utc::now(),
+                Timestamp::now(),
                 AgentRole::Lead,
                 None,
             );

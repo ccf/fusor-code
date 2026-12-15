@@ -16,7 +16,7 @@ use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_policy::{PermissionMode, PolicyOverlay};
 use fusor_protocol::journal::{JournalEntry, LandMode};
-use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId, SessionMeta};
+use fusor_protocol::{AgentRole, Effort, ModelRef, ProviderId, SessionMeta, Timestamp};
 use fusor_provider::anthropic::AnthropicProvider;
 use fusor_provider::openai::OpenAiProvider;
 use fusor_provider::openrouter::OpenRouterProvider;
@@ -573,7 +573,7 @@ async fn prepare_resuming(
         &paths.cwd,
         root,
         print,
-        chrono::Utc::now(),
+        Timestamp::now(),
         AgentRole::Lead,
         None,
     );

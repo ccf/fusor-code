@@ -3,7 +3,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use chrono::NaiveDate;
 use fusor_protocol::{CacheTier, ProviderId, Usage};
 use fusor_provider::cache::family;
 use fusor_provider::pricing::{
@@ -12,6 +11,7 @@ use fusor_provider::pricing::{
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::json;
+use time::Date;
 
 fn d(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()
@@ -220,8 +220,8 @@ fn an_unknown_providers_auto_rate_defaults_to_input_unless_explicit() {
     );
 }
 
-fn date(y: i32, m: u32, day: u32) -> NaiveDate {
-    NaiveDate::from_ymd_opt(y, m, day).unwrap()
+fn date(y: i32, m: u8, day: u8) -> Date {
+    Date::from_calendar_date(y, m.try_into().unwrap(), day).unwrap()
 }
 
 /// A scratch directory for one test, removed when dropped.
@@ -238,6 +238,20 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn golden_price_date_display() {
+    for (date, expected) in [
+        ("2024-02-29", "2024-02-29"),
+        ("2026-1-2", "2026-01-02"),
+        ("7-8-9", "0007-08-09"),
+        (" +2000 - 2 - 3 ", "2000-02-03"),
+    ] {
+        let file = json!({"as_of": date, "source": "s", "models": {}});
+        let table = load_price_table(&file.to_string(), None).unwrap();
+        assert_eq!(table.as_of.to_string(), expected);
     }
 }
 

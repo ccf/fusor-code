@@ -56,7 +56,7 @@ fn env() -> Env {
 fn prices() -> PriceTable {
     let d = |s: &str| s.parse::<Decimal>().unwrap();
     PriceTable {
-        as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+        as_of: fusor_protocol::timestamp::parse_date("2026-11-01").unwrap(),
         source: "test".into(),
         models: BTreeMap::from([(
             MODEL.to_owned(),

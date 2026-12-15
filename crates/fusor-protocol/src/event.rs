@@ -4,7 +4,6 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -12,7 +11,7 @@ use serde_json::Value;
 use crate::message::Message;
 use crate::task::TaskId;
 use crate::usage::{Effort, ModelRef, StopReason, Usage};
-use crate::{CacheIntent, CacheTier, present};
+use crate::{CacheIntent, CacheTier, Timestamp, present};
 
 /// A content-addressed blob in the session store, displayed as `fusor://blob/<sha256>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -141,7 +140,7 @@ impl<'de> Deserialize<'de> for RequestMeta {
 /// Session metadata, written to `meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionMeta {
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub cwd: PathBuf,
     pub project_root: PathBuf,
     pub model: ModelRef,
@@ -161,7 +160,7 @@ impl<'de> Deserialize<'de> for SessionMeta {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct LoggedSession {
-            created_at: DateTime<Utc>,
+            created_at: Timestamp,
             cwd: PathBuf,
             project_root: PathBuf,
             model: ModelRef,

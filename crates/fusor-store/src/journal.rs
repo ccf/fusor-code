@@ -2,7 +2,7 @@
 //! session with its own seq, the same record shape as the log and the same torn-tail
 //! recovery (see `jsonl`).
 
-use chrono::{DateTime, Utc};
+use fusor_protocol::Timestamp;
 use fusor_protocol::journal::JournalEntry;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,7 @@ use crate::{LiveLock, SessionId, SessionStore, StoreError};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalRecord {
     pub seq: u64,
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub schema: u32,
     pub entry: JournalEntry,
 }

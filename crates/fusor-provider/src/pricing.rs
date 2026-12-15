@@ -14,11 +14,11 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::NaiveDate;
 use fusor_protocol::{CacheIntent, CacheTier, ModelRef, ProviderId, TierFamily, Usage};
 use rust_decimal::Decimal;
 use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use time::Date;
 
 use crate::cache;
 
@@ -80,7 +80,7 @@ pub struct ModelPrice {
 /// A dated price table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriceTable {
-    pub as_of: NaiveDate,
+    pub as_of: Date,
     pub source: String,
     pub models: BTreeMap<String, ModelPrice>,
 }
@@ -232,7 +232,8 @@ impl<'de> Deserialize<'de> for ModelEntries {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuiltinFile {
-    as_of: NaiveDate,
+    #[serde(deserialize_with = "fusor_protocol::timestamp::deserialize_date")]
+    as_of: Date,
     source: String,
     /// Where the `context_window` values come from; for people, not read.
     #[serde(default, rename = "context_window_source")]
@@ -449,8 +450,8 @@ impl PriceTable {
 
     /// True once `today` is more than 60 days after `as_of`: costs are then labelled
     /// "estimate may be stale".
-    pub fn is_stale(&self, today: NaiveDate) -> bool {
-        (today - self.as_of).num_days() > STALE_AFTER_DAYS
+    pub fn is_stale(&self, today: Date) -> bool {
+        (today - self.as_of).whole_days() > STALE_AFTER_DAYS
     }
 }
 

@@ -49,9 +49,9 @@ test-util = ["fusor-git/test-util"]
 # Self-dependency so this crate's own integration tests get `test-util`.
 fusor-supervisor = { path = ".", features = ["test-util"] }
 rustix.workspace = true
-chrono.workspace = true
 fusor-git = { workspace = true, features = ["test-util"] }
 fusor-provider = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
+time.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

@@ -511,7 +511,7 @@ pub mod sup {
         luna.base.cache_write = [(CacheTier::M30, d("6.25")), (CacheTier::H12, d("10"))].into();
         models.insert(format!("openai:{LUNA}"), luna);
         PriceTable {
-            as_of: chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(),
+            as_of: fusor_protocol::timestamp::parse_date("2026-11-01").unwrap(),
             source: "test".into(),
             models,
         }
@@ -692,7 +692,7 @@ pub mod sup {
                 &self.user,
                 &self.user,
                 !attended,
-                chrono::Utc::now(),
+                fusor_protocol::Timestamp::now(),
                 AgentRole::Lead,
                 None,
             );

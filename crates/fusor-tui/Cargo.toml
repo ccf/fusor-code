@@ -16,7 +16,6 @@ required-features = ["test-rig"]
 
 [dependencies]
 async-trait.workspace = true
-chrono.workspace = true
 crossterm.workspace = true
 fusor-agent.workspace = true
 fusor-policy.workspace = true
@@ -44,4 +43,5 @@ fusor-provider = { workspace = true, features = ["test-util"] }
 fusor-git = { workspace = true, features = ["test-util"] }
 portable-pty.workspace = true
 tempfile.workspace = true
+time.workspace = true
 vt100.workspace = true
