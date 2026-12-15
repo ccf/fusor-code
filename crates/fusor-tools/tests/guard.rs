@@ -320,13 +320,14 @@ fn exec(spec: ExecSpec) -> ExecOutcome {
 const ESCAPEE_READY: &str = "FUSOR_TEST_ESCAPEE_READY";
 /// Where the escapee moves before it reports ready.
 const ESCAPEE_CHDIR: &str = "FUSOR_TEST_ESCAPEE_CHDIR";
-/// Set to make the escapee close its descriptor mark.
+/// Set to make the escapee close its descriptor mark, wherever Fusor put it.
 const ESCAPEE_CLOSE_MARK: &str = "FUSOR_TEST_ESCAPEE_CLOSE_MARK";
 /// Set to make the escapee non-dumpable (Linux).
 const ESCAPEE_NODUMP: &str = "FUSOR_TEST_ESCAPEE_NODUMP";
 
 /// A helper, not a test: when [`ESCAPEE_READY`] is set, this run of the binary leaves its
-/// session with `setsid`, closes [`MARK_FD`] if [`ESCAPEE_CLOSE_MARK`] is set, moves to
+/// session with `setsid`, closes every inherited descriptor if [`ESCAPEE_CLOSE_MARK`] is set
+/// (the mark is on [`MARK_FD`] only when that number was free at the fork), moves to
 /// [`ESCAPEE_CHDIR`] if set, creates the ready file and sleeps.
 ///
 /// The escapee is this binary rather than `sleep` because macOS hides the environment of its
@@ -346,8 +347,14 @@ fn escapee() {
         assert_eq!(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0) }, 0);
     }
     if std::env::var_os(ESCAPEE_CLOSE_MARK).is_some() {
-        // SAFETY: closing a descriptor this process inherited and does not otherwise use.
-        unsafe { libc::close(MARK_FD) };
+        // The mark sits on MARK_FD only when that number was free in the forked child;
+        // otherwise Fusor puts it on the lowest free descriptor from 10 up. Close them all.
+        // SAFETY: closing descriptors this process inherited and does not otherwise use;
+        // its standard streams are /dev/null and stay open.
+        let top = unsafe { libc::getdtablesize() }.clamp(256, 65_536);
+        for fd in 3..top {
+            unsafe { libc::close(fd) };
+        }
     }
     if let Ok(d) = std::env::var(ESCAPEE_CHDIR) {
         std::env::set_current_dir(d).unwrap();
@@ -549,6 +556,40 @@ fn escapee_that_drops_both_marks_is_reported_not_killed() {
         .find(|f| raw(f.pid) == p)
         .unwrap_or_else(|| panic!("not spared: {reaped:?}"));
     assert_eq!(f.marked, None);
+    assert!(alive, "a process with neither mark was killed");
+    assert!(gone(p, Duration::from_secs(2)));
+}
+
+#[test]
+fn escapee_drops_a_mark_that_moved_off_descriptor_250() {
+    let _s = serial();
+    // With 250 taken in this process, Fusor puts the mark on another descriptor. An
+    // escapee that closes what it inherited has still dropped it, and is spared.
+    let held = File::open("/dev/null").unwrap();
+    // SAFETY: dup2 onto a descriptor this test checks is free, and closes below.
+    assert_eq!(
+        unsafe { libc::fcntl(MARK_FD, libc::F_GETFD) },
+        -1,
+        "250 in use"
+    );
+    assert_eq!(unsafe { libc::dup2(held.as_raw_fd(), MARK_FD) }, MARK_FD);
+    let (_t, root, run) = tasks_root("t1");
+    let mark = format!("{}/t1", unique_session());
+    let m = Arc::new(TaskMark::create_in(&root, &run, &mark, Err(NO_CGROUP)).unwrap());
+    let env = sidekick_env(&process_env(), &run, &mark, false);
+    let how = Escape {
+        scrub: true,
+        close_mark: true,
+        ..Escape::default()
+    };
+    let p = spawn_escapee(&run, &env, Some(&m), how);
+    // SAFETY: closing the descriptor this test put on 250.
+    unsafe { libc::close(MARK_FD) };
+
+    let reaped = kill_marked_in(&run, &mark, &[&m]);
+    let alive = !gone(p, Duration::ZERO);
+    let _ = kill_process(pid(p), Signal::KILL);
+    assert!(reaped.killed.is_empty(), "{reaped:?}");
     assert!(alive, "a process with neither mark was killed");
     assert!(gone(p, Duration::from_secs(2)));
 }
