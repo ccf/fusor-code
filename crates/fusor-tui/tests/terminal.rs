@@ -77,6 +77,40 @@ fn the_chat_opens_with_the_banner() {
 }
 
 #[test]
+fn the_banner_shows_the_version_and_the_working_directory() {
+    // Read fusor-code's version, excluding the optional commit shown by --version.
+    let output = Command::new(fusor()).arg("--version").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let version = stdout.split_whitespace().nth(1).unwrap();
+
+    let mut rig = Rig::spawn_in(open(100), false, banner_home("animated"), &[]);
+    rig.wait_for_resting_banner();
+    let project = rig.project.strip_prefix(rig.home.path()).unwrap();
+    let screen = rig.screen();
+    let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
+    assert_eq!(
+        &rows[7..11],
+        [
+            format!("  {TAGLINE}"),
+            String::new(),
+            format!("  Fusor Code v{version}"),
+            format!("  ~/{}", project.display()),
+        ],
+        "{screen}"
+    );
+    let screen = rig.parser.screen();
+    let name = screen.cell(9, 2).unwrap();
+    assert_eq!(name.fgcolor(), vt100::Color::Idx(15));
+    assert!(name.bold());
+    let number = screen.cell(9, 13).unwrap();
+    assert_eq!(number.fgcolor(), vt100::Color::Default);
+    assert!(!number.bold() && !number.dim());
+    assert!(screen.cell(10, 2).unwrap().dim());
+    rig.quit();
+}
+
+#[test]
 fn the_chat_starts_on_a_clear_screen_at_the_top() {
     // What the shell showed moves into scrollback; the banner is the first thing on screen.
     let mut rig = Rig::launch(
@@ -175,8 +209,12 @@ fn exit_leaves_no_rule_behind() {
 fn no_color_shows_a_plain_banner() {
     for env in [[("NO_COLOR", "1")], [("COLORTERM", "256color")]] {
         let mut rig = Rig::launch(open(100), false, banner_home("animated"), &[], None, &env);
-        for text in [LAST_LINE, "✦", TAGLINE] {
+        for text in [LAST_LINE, "✦", TAGLINE, "Fusor Code v", "~/project"] {
             assert_eq!(rig.foreground(text), Some(vt100::Color::Default), "{text}");
+        }
+        for (y, x) in [(9, 2), (9, 13), (10, 2)] {
+            let cell = rig.parser.screen().cell(y, x).unwrap();
+            assert!(!cell.bold() && !cell.dim());
         }
         rig.quit();
     }
@@ -185,9 +223,13 @@ fn no_color_shows_a_plain_banner() {
 #[test]
 fn a_narrow_terminal_gets_no_banner() {
     let home = banner_home("static");
-    for (cols, rows, shown) in [(45, 18, true), (44, 18, false), (45, 17, false)] {
+    for (cols, rows, shown) in [(45, 21, true), (44, 21, false), (45, 20, false)] {
         let mut rig = Rig::spawn_in(open_size(cols, rows), false, home.clone(), &[]);
-        assert_eq!(rig.output.contains('█'), shown, "{}", rig.screen());
+        let screen = rig.screen();
+        assert_eq!(rig.output.contains('█'), shown, "{screen}");
+        for text in ["Fusor Code v", "~/project"] {
+            assert_eq!(screen.contains(text), shown, "{screen}");
+        }
         rig.quit();
     }
 }
@@ -212,15 +254,20 @@ fn a_key_typed_during_the_banner_is_not_lost() {
 
 #[test]
 fn a_resize_during_the_banner_leaves_one_resting_copy() {
-    for (cols, rows) in [(80, 24), (120, 24), (100, 25), (100, 14), (40, 24)] {
+    for (cols, rows) in [(80, 24), (120, 24), (100, 25), (100, 17), (40, 24)] {
         let mut rig = animating_banner();
         rig.resize(cols, rows);
         rig.see("ready (");
+        let screen = rig.screen();
         if cols < 45 {
-            assert!(!rig.screen().contains('█'), "{}", rig.screen());
+            for text in ["█", "Fusor Code v", "~/project"] {
+                assert!(!screen.contains(text), "{screen}");
+            }
         } else {
             assert_eq!(rig.foreground(TAGLINE), Some(TAG_COLOUR));
-            assert_eq!(rig.screen().matches(LAST_LINE).count(), 1);
+            for text in [LAST_LINE, "Fusor Code v", "~/project"] {
+                assert_eq!(screen.matches(text).count(), 1, "{screen}");
+            }
         }
         rig.quit();
     }
@@ -228,17 +275,31 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
 
 #[test]
 fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
-    let mut rig = animating_banner();
-    // Shrink after the sides meet so a second copy is detectable in scrollback.
-    rig.see(LAST_LINE);
-    assert!(!rig.screen().contains(TAGLINE));
-    // Leave four banner rows above the ten-row live region.
-    rig.resize(100, 14);
-    rig.wait_for_resting_banner();
-    let history = rig.screen_with_history();
-    assert_eq!(history.matches(LAST_LINE).count(), 1, "{history}");
-    assert_eq!(rig.screen().lines().nth(1).map(str::trim), Some(LAST_LINE));
-    rig.quit();
+    // Leave seven or four banner rows above the ten-row live region.
+    for (height, tag_row) in [(17, 3), (14, 0)] {
+        let mut rig = animating_banner();
+        // Shrink after the sides meet so a second copy is detectable in scrollback.
+        rig.see(LAST_LINE);
+        assert!(!rig.screen().contains(TAGLINE));
+        rig.resize(100, height);
+        rig.wait_for_resting_banner();
+        let history = rig.screen_with_history();
+        for text in [LAST_LINE, TAGLINE, "Fusor Code v", "~/project"] {
+            assert_eq!(history.matches(text).count(), 1, "{history}");
+        }
+        let screen = rig.screen();
+        let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
+        if height == 17 {
+            assert_eq!(rows[1].trim(), LAST_LINE);
+        } else {
+            assert!(!screen.contains(LAST_LINE));
+        }
+        assert_eq!(rows[tag_row].trim(), TAGLINE);
+        assert_eq!(rows[tag_row + 1], "");
+        assert!(rows[tag_row + 2].starts_with("  Fusor Code v"));
+        assert_eq!(rows[tag_row + 3], "  ~/project");
+        rig.quit();
+    }
 }
 
 #[test]
@@ -252,7 +313,7 @@ fn the_banner_respects_term_and_empty_no_color() {
         None,
         &[("TERM", "dumb")],
     );
-    assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+    rig.assert_no_banner();
     rig.quit();
     let mut rig = Rig::launch(
         open(100),
@@ -276,7 +337,7 @@ fn the_banner_is_not_shown_again_after_clear() {
         r.output.contains("starting a new session")
     });
     rig.see("ready (");
-    assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+    rig.assert_no_banner();
     rig.quit();
 }
 
@@ -293,7 +354,7 @@ fn the_banner_setting_turns_it_off() {
     .unwrap();
     let mut rig = Rig::spawn_in(open(100), false, home, &[]);
     rig.quit();
-    assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+    rig.assert_no_banner();
 }
 
 fn banner_home_with_session(setting: &str) -> Arc<TempDir> {
@@ -312,7 +373,7 @@ fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
     for flag in ["--continue", "--resume"] {
         let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[flag]);
         if flag == "--resume" {
-            assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+            rig.assert_no_banner();
             rig.send("\r");
             rig.see("ready (");
         }
@@ -326,7 +387,7 @@ fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
         rig.see("Resume a session");
         rig.send("\r");
         rig.see("ready (");
-        assert!(!rig.output.contains('█') && !rig.output.contains(TAGLINE));
+        rig.assert_no_banner();
         rig.quit();
     }
 }
@@ -352,6 +413,8 @@ fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
     for text in [
         LAST_LINE,
         TAGLINE,
+        "Fusor Code v",
+        "~/project",
         "earlier prompt",
         "earlier reply",
         "resumed session",
@@ -1462,6 +1525,12 @@ impl Rig {
                     .then_some(glyph)
             })
             .unwrap_or_else(|| panic!("missing spark before working:\n{screen}"))
+    }
+
+    fn assert_no_banner(&self) {
+        for text in ["█", TAGLINE, "Fusor Code", "~/project"] {
+            assert!(!self.output.contains(text), "unexpected {text:?} in output");
+        }
     }
 
     fn assert_animated_first_frame(&self) {

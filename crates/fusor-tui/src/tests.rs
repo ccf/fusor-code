@@ -147,6 +147,7 @@ pub(crate) fn launch(
         cache_intent: Arc::new(|_| CacheIntent::Long),
         resume: None,
         update_notice: None,
+        version: "test",
         banner: None,
         fresh_screen: false,
     }
@@ -362,19 +363,35 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
 }
 
 #[tokio::test]
+async fn the_banner_uses_the_new_width_after_resize() {
+    let e = env();
+    let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);
+    let directory = format!("work/{}/my-project", "a".repeat(70));
+    launch.deps.cwd = launch.deps.policy.home.join(&directory);
+    launch.banner = Some(Banner::Animated);
+    let mut chat = chat(launch);
+    chat.draw().unwrap();
+    assert!(chat.banner.is_some());
+    chat.term.backend_mut().resize(100, 30);
+    chat.draw().unwrap();
+    assert_eq!(chat.committed()[10], format!("  ~/{directory}"));
+    chat.quit().await;
+}
+
+#[tokio::test]
 async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
     use crate::panel::tests::{delegating, fixture};
 
     let fx = fixture();
     let live = LIVE_HEIGHT + panel::MAX_ROWS as u16;
     for (rows, mode) in [
-        (18, Banner::Animated),
-        (19, Banner::Static),
-        (20, Banner::Plain),
         (21, Banner::Animated),
-        (22, Banner::Animated),
-        (23, Banner::Animated),
+        (22, Banner::Static),
+        (23, Banner::Plain),
         (24, Banner::Animated),
+        (25, Banner::Animated),
+        (26, Banner::Animated),
+        (27, Banner::Animated),
     ] {
         let provider = Arc::new(FakeProvider::new(vec![]));
         let (mut launch, _) = delegating(&fx, provider.clone(), provider, None).await;
@@ -388,11 +405,13 @@ async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
         .unwrap();
         chat.draw().unwrap();
         assert_eq!(chat.term.get_frame().area().height, live, "{rows} rows");
-        if rows < live + banner::HEIGHT {
+        if rows < 27 {
             assert!(chat.banner.is_none(), "{rows} rows");
             let committed = chat.committed();
-            assert_eq!(committed.len(), usize::from(banner::HEIGHT));
+            assert_eq!(committed.len(), 11);
             assert!(has(&committed, "sidekicks do the legwork"));
+            assert_eq!(committed[9], "  Fusor Code vtest");
+            assert!(committed[10].ends_with("/user"));
         } else {
             assert!(chat.banner.is_some(), "{rows} rows");
         }

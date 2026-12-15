@@ -1,11 +1,13 @@
 //! The launch wordmark, its "fuse" animation and the status line's spark.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use ratatui::buffer::Buffer;
-use ratatui::style::Color;
+use ratatui::buffer::{Buffer, CellWidth};
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::render::draw_lines;
@@ -30,11 +32,12 @@ pub fn true_colour() -> bool {
         && colour_enabled()
 }
 
-pub(crate) const HEIGHT: u16 = 8;
+pub(crate) const HEIGHT: u16 = 11;
 pub(crate) const MIN_WIDTH: u16 = 45;
 const STEP_MS: u128 = 30;
 const STEPS: u128 = 25;
 
+const INDENT: &str = "  ";
 const ROWS: [&str; 6] = [
     "███████╗██╗   ██╗███████╗ ██████╗ ██████╗",
     "██╔════╝██║   ██║██╔════╝██╔═══██╗██╔══██╗",
@@ -145,11 +148,50 @@ fn fuse(r: usize, c: usize, ch: char, t: f64) -> Option<Rgb> {
     Some(mix(col, WHITE, (0.55 * wave).max(0.9 * heat)))
 }
 
+fn directory(cwd: &Path, home: &Path) -> String {
+    // current_dir resolves symlinks. HOME may still use an alias like /var on macOS.
+    let relative = cwd
+        .strip_prefix(home)
+        .ok()
+        .or_else(|| cwd.strip_prefix(home.canonicalize().ok()?).ok());
+    let mut text = match relative {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => cwd.display().to_string(),
+    };
+    // Even a directory containing a newline must occupy just one terminal row.
+    text.retain(|ch| !ch.is_control());
+    text
+}
+
+fn directory_line(path: &str, width: u16) -> String {
+    let available = usize::from(width).saturating_sub(INDENT.len());
+    // Count cells per grapheme, just as Ratatui renders them.
+    let span = Span::raw(path);
+    let graphemes = || span.styled_graphemes(Style::default());
+    let mut columns: usize = graphemes()
+        .map(|g| usize::from(g.symbol.cell_width()))
+        .sum();
+    if columns <= available {
+        return format!("{INDENT}{path}");
+    }
+    // Drop whole graphemes until the suffix and the ellipsis fit.
+    let mut suffix = path;
+    for g in graphemes() {
+        suffix = &suffix[g.symbol.len()..];
+        columns -= usize::from(g.symbol.cell_width());
+        if columns < available {
+            break;
+        }
+    }
+    format!("{INDENT}…{suffix}")
+}
+
 /// A time in [0, 1] for fuse, or None for the resting banner.
-fn frame(t: Option<f64>) -> Vec<Line<'static>> {
+fn frame(t: Option<f64>, width: u16, version: &str, directory: &str) -> Vec<Line<'static>> {
     let mut lines = Vec::with_capacity(usize::from(HEIGHT));
     for (r, row) in ROWS.iter().enumerate() {
-        let mut line = Line::from("  ");
+        let mut line = Line::from(INDENT);
         for (c, mut ch) in row.chars().enumerate() {
             let col = if (r, c) == CORE {
                 if t.is_some_and(|t| t <= 0.62) {
@@ -173,29 +215,50 @@ fn frame(t: Option<f64>) -> Vec<Line<'static>> {
     }
     lines.push(Line::default());
     let shown = t.map_or(1.0, |t| ease((t - 0.75) / 0.25));
-    lines.push(if shown > 0.0 {
-        let grey = (40.0 + 100.0 * shown) as u8;
-        // The 41-cell tagline centres with one trailing space, trimmed in the preview.
-        Line::styled(format!("  {TAG}"), Color::Rgb(grey, grey, grey + 8))
+    if shown == 0.0 {
+        lines.resize(usize::from(HEIGHT), Line::default());
+        return lines;
+    }
+    let grey = (40.0 + 100.0 * shown) as u8;
+    let fade = Style::new().fg(Color::Rgb(grey, grey, grey + 8));
+    // The 41-cell tagline centres with one trailing space, trimmed in the preview.
+    lines.push(Line::styled(format!("{INDENT}{TAG}"), fade));
+    lines.push(Line::default());
+    let (name, number, path) = if shown < 1.0 {
+        (fade, fade, fade)
     } else {
-        Line::default()
-    });
+        (
+            Style::new().fg(Color::White).add_modifier(Modifier::BOLD),
+            Style::new(),
+            Style::new().add_modifier(Modifier::DIM),
+        )
+    };
+    lines.push(Line::from(vec![
+        Span::raw(INDENT),
+        Span::styled("Fusor Code", name),
+        Span::styled(format!(" v{version}"), number),
+    ]));
+    lines.push(Line::styled(directory_line(directory, width), path));
     lines
 }
 
-/// Until the banner settles, these are the last eight rows above the inline viewport.
+/// Until the banner settles, these are the last `HEIGHT` rows above the inline viewport.
 /// Keep them separate from the transcript tail so a later resize cannot replay the logo.
 pub(crate) struct Opening {
     mode: Banner,
+    version: &'static str,
+    directory: String,
     start: Option<Instant>,
     step: u128,
     previous: Option<Buffer>,
 }
 
 impl Opening {
-    pub fn new(mode: Banner) -> Self {
+    pub fn new(mode: Banner, version: &'static str, cwd: &Path, home: &Path) -> Self {
         Self {
             mode,
+            version,
+            directory: directory(cwd, home),
             start: None,
             step: 0,
             previous: None,
@@ -242,7 +305,7 @@ impl Opening {
             return Ok(false);
         }
         let t = self.time_at(Instant::now());
-        let mut lines = frame(t);
+        let mut lines = frame(t, area.width, self.version, &self.directory);
         if self.mode == Banner::Plain {
             for line in &mut lines {
                 *line = Line::from(line.to_string());
@@ -252,8 +315,12 @@ impl Opening {
         if let Some(old) = &mut self.previous
             && area.width >= old.area.width
         {
-            // On resize the original cells may have moved. Paint the final frame in full.
+            // On resize the cells may have moved and a longer directory may now fit.
             if t.is_none() {
+                old.resize(Rect {
+                    width: area.width,
+                    ..old.area
+                });
                 old.reset();
             }
             let mut next = Buffer::empty(old.area);
@@ -282,13 +349,123 @@ impl Opening {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::layout::Rect;
+    use crate::tests::rows;
+    use ratatui::backend::TestBackend;
+    use ratatui::{TerminalOptions, Viewport};
     use unicode_width::UnicodeWidthChar;
 
     fn picture(t: Option<f64>) -> Buffer {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 44, 8));
-        crate::render::draw_lines(&frame(t), &mut buf);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 44, HEIGHT));
+        crate::render::draw_lines(&frame(t, 44, "test", "~/project"), &mut buf);
         buf
+    }
+
+    fn resting(mode: Banner, version: &'static str, cwd: &str, home: &str, width: u16) -> Buffer {
+        let mut term = Terminal::with_options(
+            TestBackend::new(width, HEIGHT + 1),
+            TerminalOptions {
+                viewport: Viewport::Inline(1),
+            },
+        )
+        .unwrap();
+        let mut opening = Opening::new(mode, version, Path::new(cwd), Path::new(home));
+        assert!(!opening.draw(&mut term).unwrap());
+        term.backend().buffer().clone()
+    }
+
+    #[test]
+    fn the_banner_names_the_version_and_the_directory() {
+        for version in ["preview", "local-build"] {
+            let buf = resting(Banner::Static, version, "/work/repo", "/home/me", 80);
+            assert_eq!(
+                &rows(&buf)[7..11],
+                [
+                    format!("  {TAG}"),
+                    String::new(),
+                    format!("  Fusor Code v{version}"),
+                    "  /work/repo".into()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn fusor_code_is_bold_white_and_the_version_is_not() {
+        let buf = resting(Banner::Static, "preview", "/work", "/home/me", 80);
+        for x in 2..12 {
+            assert_eq!(buf[(x, 9)].fg, Color::White);
+            assert_eq!(buf[(x, 9)].modifier, Modifier::BOLD);
+        }
+        assert_eq!(rows(&buf)[9], "  Fusor Code vpreview");
+        for x in 12..21 {
+            assert_eq!(buf[(x, 9)].fg, Color::Reset);
+            assert_eq!(buf[(x, 9)].modifier, Modifier::empty());
+        }
+        for x in 2..7 {
+            assert_eq!(buf[(x, 10)].fg, Color::Reset);
+            assert_eq!(buf[(x, 10)].modifier, Modifier::DIM);
+        }
+    }
+
+    #[test]
+    fn a_directory_inside_home_is_written_from_the_tilde() {
+        for (cwd, expected) in [
+            ("/Users/ccf", "~"),
+            ("/Users/ccf/git", "~/git"),
+            ("/Users/ccf/git/repo/src", "~/git/repo/src"),
+            ("/Users/ccfoo", "/Users/ccfoo"),
+            ("/work/repo", "/work/repo"),
+        ] {
+            for home in ["/Users/ccf", "/Users/ccf/"] {
+                let buf = resting(Banner::Static, "test", cwd, home, 80);
+                assert_eq!(rows(&buf)[10], format!("  {expected}"), "{home}, {cwd}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_directory_keeps_its_last_components() {
+        let suffix = "/a-long-directory/with/nested/git/my-project";
+        let path = format!("/work/界{suffix}");
+        let width = suffix.len() as u16 + 3;
+        let buf = resting(Banner::Static, "test", &path, "/home/me", width);
+        assert_eq!(rows(&buf)[10], format!("  …{suffix}"));
+        let buf = resting(Banner::Static, "test", suffix, "/home/me", width - 1);
+        assert_eq!(rows(&buf)[10], format!("  {suffix}"));
+        // Ratatui renders the two letters in لا in separate cells.
+        let path = format!("/old/لا{suffix}");
+        let buf = resting(Banner::Static, "test", &path, "/home/me", width + 3);
+        assert_eq!(rows(&buf)[10], format!("  …/لا{suffix}"));
+    }
+
+    #[test]
+    fn the_plain_banner_has_no_styles_on_the_information_lines() {
+        let buf = resting(Banner::Plain, "test", "/work", "/home/me", 80);
+        assert_eq!(&rows(&buf)[9..11], ["  Fusor Code vtest", "  /work"]);
+        for y in [9, 10] {
+            for x in 0..buf.area.width {
+                assert_eq!(buf[(x, y)].fg, Color::Reset);
+                assert_eq!(buf[(x, y)].bg, Color::Reset);
+                assert_eq!(buf[(x, y)].modifier, Modifier::empty());
+            }
+        }
+    }
+
+    #[test]
+    fn the_information_lines_fade_in_with_the_tagline() {
+        for t in [0.0, 0.75] {
+            let buf = picture(Some(t));
+            for y in [7, 9, 10] {
+                assert!(rows(&buf)[y].is_empty());
+            }
+        }
+        for t in [0.8, 0.9, 0.96] {
+            let buf = picture(Some(t));
+            for (x, y, ch) in [(2, 9, "F"), (13, 9, "v"), (2, 10, "~")] {
+                assert_eq!(buf[(x, y)].symbol(), ch);
+                assert_eq!(buf[(x, y)].fg, buf[(2, 7)].fg);
+            }
+        }
     }
 
     #[test]
@@ -320,7 +497,7 @@ mod tests {
 
     #[test]
     fn the_clock_starts_at_the_first_draw() {
-        let mut opening = Opening::new(Banner::Animated);
+        let mut opening = Opening::new(Banner::Animated, "test", Path::new("/"), Path::new("/"));
         // Placing the viewport can take time while waiting for a cursor reply.
         let first = Instant::now() + Duration::from_secs(2);
         for (ms, t) in [
@@ -339,7 +516,7 @@ mod tests {
         let first = picture(Some(0.0));
         assert_eq!(first[(2, 0)].fg, Color::Rgb(177, 216, 255));
         assert_eq!(first[(43, 1)].fg, Color::Rgb(173, 206, 239));
-        for y in 0..8 {
+        for y in 0..HEIGHT {
             for x in 3..43 {
                 assert_eq!(first[(x, y)].symbol(), " ");
             }
@@ -381,7 +558,10 @@ mod tests {
     fn the_last_frame_is_the_resting_banner() {
         assert_eq!(picture(Some(0.75))[(2, 7)].symbol(), " ");
         assert_eq!(picture(Some(0.8))[(2, 7)].fg, Color::Rgb(50, 50, 58));
-        assert_eq!(frame(Some(1.0)), frame(None));
+        assert_eq!(
+            frame(Some(1.0), 44, "test", "~/project"),
+            frame(None, 44, "test", "~/project")
+        );
     }
 
     #[test]
