@@ -105,6 +105,44 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
 }
 
 #[test]
+fn the_input_is_framed_on_screen() {
+    for (env, dim) in [
+        (&[][..], true),
+        (&[("COLORTERM", "256color")], true),
+        (&[("NO_COLOR", "1")], false),
+    ] {
+        let mut rig = Rig::launch(open(80), false, Rig::home(false, vec![]), &[], None, env);
+        let screen = rig.parser.screen();
+        let (editor, col) = screen.cursor_position();
+        assert_eq!(col, 2);
+        assert_eq!(screen.cell(editor, 0).unwrap().contents(), "›");
+        for y in [editor - 1, editor + 1] {
+            for x in 0..80 {
+                let cell = screen.cell(y, x).unwrap();
+                assert_eq!(cell.contents(), "─", "{}", rig.screen());
+                assert_eq!(cell.fgcolor(), vt100::Color::Default);
+                assert_eq!(cell.dim(), dim);
+            }
+        }
+        rig.quit();
+    }
+}
+
+#[test]
+fn exit_leaves_no_rule_behind() {
+    let mut rig = Rig::start(80, false, vec![reply(&"long reply\n".repeat(40))]);
+    assert!(rig.screen().contains('─'), "{}", rig.screen());
+    // Push the conversation into scrollback before clearing the live region.
+    rig.send("start\r");
+    rig.see("long reply");
+    rig.see("ready (");
+    rig.quit();
+    let history = rig.screen_with_history();
+    assert!(history.contains("long reply"), "{history}");
+    assert!(!history.contains('─'), "{history}");
+}
+
+#[test]
 fn no_color_shows_a_plain_banner() {
     for env in [[("NO_COLOR", "1")], [("COLORTERM", "256color")]] {
         let mut rig = Rig::launch(open(100), false, banner_home("animated"), &[], None, &env);
@@ -145,7 +183,7 @@ fn a_key_typed_during_the_banner_is_not_lost() {
 
 #[test]
 fn a_resize_during_the_banner_leaves_one_resting_copy() {
-    for (cols, rows) in [(80, 24), (120, 24), (100, 25), (100, 12), (40, 24)] {
+    for (cols, rows) in [(80, 24), (120, 24), (100, 25), (100, 14), (40, 24)] {
         let mut rig = animating_banner();
         rig.resize(cols, rows);
         rig.see("ready (");
@@ -165,7 +203,8 @@ fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
     // Shrink after the sides meet so a second copy is detectable in scrollback.
     rig.see(LAST_LINE);
     assert!(!rig.screen().contains(TAGLINE));
-    rig.resize(100, 12);
+    // Leave four banner rows above the ten-row live region.
+    rig.resize(100, 14);
     rig.wait_for_resting_banner();
     let history = rig.screen_with_history();
     assert_eq!(history.matches(LAST_LINE).count(), 1, "{history}");
@@ -634,10 +673,9 @@ fn a_line_typed_between_chats_is_not_sent() {
     rig.see("still editing");
     let screen = rig.screen();
     assert!(!rig.output.contains("sentToLead"), "{screen}");
-    assert!(
-        screen.contains("› typed between\n  still editing"),
-        "{screen}"
-    );
+    // The first draft row overwrote the full width of the previous upper rule.
+    let draft = format!("{:<100}\n  still editing", "› typed between");
+    assert!(screen.contains(&draft), "{screen}");
     rig.send("\x03");
     rig.quit();
 }

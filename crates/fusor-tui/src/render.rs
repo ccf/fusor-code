@@ -6,7 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget};
+use ratatui::widgets::{Block, Borders, Paragraph, Widget};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::{App, PromptInput};
@@ -14,8 +14,8 @@ use crate::approvals::{asker_label, lasting_choice, subject};
 use crate::markdown::wrap_line;
 use crate::transcript::{Kind, Row};
 
-/// The live region's height, in rows. A narrow status can use more of this space.
-pub const LIVE_HEIGHT: u16 = 8;
+/// Eight rows for the chat, editor and status, plus the two input rules.
+pub const LIVE_HEIGHT: u16 = 10;
 
 /// Wrap between facts first, then within long hints. Mark a cut even on a full last row.
 fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved: usize) -> Rect {
@@ -135,14 +135,22 @@ pub fn render(app: &App, frame: &mut Frame) {
     } else {
         landing.len()
     };
-    let (mut reserved, mut lines) = match &prompt {
+    // Drop both rules before cutting into the eight chat rows or the task panel.
+    // Approvals replace the editor and can use the whole height, as in prompt_fits.
+    let panel_height = app.panel.height();
+    let framed = prompt.is_none() && area.height >= LIVE_HEIGHT + panel_height;
+    let border = u16::from(framed);
+    let (mut reserved, mut chat) = match &prompt {
         Some(body) => (body.rows(app, area), Vec::new()),
-        None => (editor_rows + extra, chat_lines(app, area.width)),
+        None => (
+            editor_rows + extra + usize::from(2 * border),
+            chat_lines(app, area.width),
+        ),
     };
-    let panel_height = usize::from(app.panel.height());
+    let panel_height = usize::from(panel_height);
     // The update notice needs a spare row after all chat lines, the full
     // panel and the unpacked command list with its landing hint.
-    let mut notice_reserved = reserved + panel_height + lines.len();
+    let mut notice_reserved = reserved + panel_height + chat.len();
     if !popup.is_empty() || app.files.open() {
         notice_reserved += landing.len() + popup.len().saturating_sub(packed.len());
     }
@@ -150,10 +158,14 @@ pub fn render(app: &App, frame: &mut Frame) {
         reserved += panel_height;
     }
     let status = render_status(app, frame, reserved, notice_reserved);
-    let available = area.height - status.height - u16::from(prompt.is_none() && extra > 0);
+    let mut available = area.height - status.height - 2 * border;
+    // Keep a selection visible when there is room beside the editor.
+    if prompt.is_none() && extra > 0 && available > 1 {
+        available -= 1;
+    }
     let editor_rows = editor_rows.min(usize::from(available));
     let editor = Rect {
-        y: status.y - u16::try_from(editor_rows).unwrap_or(1),
+        y: status.y - border - u16::try_from(editor_rows).unwrap_or(1),
         height: u16::try_from(editor_rows).unwrap_or(1),
         ..area
     };
@@ -165,10 +177,6 @@ pub fn render(app: &App, frame: &mut Frame) {
         prompt.is_some(),
     )));
     let panel_rows = u16::try_from(panel.len()).unwrap_or(0);
-    let content = Rect {
-        height: editor.y.saturating_sub(area.y).saturating_sub(panel_rows),
-        ..area
-    };
     if let Some(body) = prompt {
         // A prompt takes the input's place, with the panel at the top.
         Paragraph::new(panel).render(
@@ -191,6 +199,14 @@ pub fn render(app: &App, frame: &mut Frame) {
         return;
     }
 
+    // Keep the visible controls directly above the draft, inside the same frame.
+    let first = area.y + panel_rows + border;
+    let content = Rect {
+        y: first,
+        height: editor.y - first,
+        ..area
+    };
+    let mut lines = Vec::new();
     // The quit dialog takes the place of the landing row and the popup (Ruling T13).
     if let Some((selected, mut rows)) = dialog {
         let room = usize::from(content.height);
@@ -251,26 +267,30 @@ pub fn render(app: &App, frame: &mut Frame) {
             lines.push(Line::styled(format!("{mark}{path}"), style));
         }
     }
-    // Bottom-align the newest rows nearest the editor.
-    let skip = lines.len().saturating_sub(usize::from(content.height));
-    let shown: Vec<Line> = lines.into_iter().skip(skip).collect();
-    let top = content.bottom() - u16::try_from(shown.len()).unwrap_or(content.height);
-    Paragraph::new(shown).render(
-        Rect {
-            y: top,
-            height: content.bottom() - top,
-            ..content
-        },
-        frame.buffer_mut(),
-    );
+    let top = render_bottom(frame, content, lines) - border;
+    if framed {
+        let mut block = Block::new().borders(Borders::TOP | Borders::BOTTOM);
+        if app.colour_enabled {
+            block = block.border_style(Style::new().add_modifier(Modifier::DIM));
+        }
+        frame.render_widget(
+            block,
+            Rect {
+                y: top,
+                height: status.y - top,
+                ..area
+            },
+        );
+    }
 
-    Paragraph::new(panel).render(
+    chat.extend(panel);
+    render_bottom(
+        frame,
         Rect {
-            y: content.bottom(),
-            height: panel_rows,
+            height: top - area.y,
             ..area
         },
-        frame.buffer_mut(),
+        chat,
     );
 
     // The editor: a row per line, up to a few, scrolled to keep the cursor's line in view
@@ -302,6 +322,16 @@ pub fn render(app: &App, frame: &mut Frame) {
             frame.set_cursor_position(Position::new(x.min(editor.right() - 1), y));
         }
     }
+}
+
+/// Bottom-align the last rows that fit and return the first occupied row.
+fn render_bottom(frame: &mut Frame, area: Rect, mut lines: Vec<Line<'_>>) -> u16 {
+    let skip = lines.len().saturating_sub(usize::from(area.height));
+    lines.drain(..skip);
+    let height = u16::try_from(lines.len()).unwrap_or(area.height);
+    let y = area.bottom() - height;
+    frame.render_widget(Paragraph::new(lines), Rect { y, height, ..area });
+    y
 }
 
 /// One row's text after a `label` columns wide, scrolled sideways to keep `cursor` in view in
@@ -503,19 +533,7 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) {
             lines.push(Line::from(spans));
         }
     }
-    let height = u16::try_from(lines.len())
-        .unwrap_or(area.height)
-        .min(area.height);
-    let top = area.bottom() - height;
-    let skip = lines.len() - usize::from(height);
-    Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()).render(
-        Rect {
-            y: top,
-            height,
-            ..area
-        },
-        frame.buffer_mut(),
-    );
+    render_bottom(frame, area, lines);
     if let Some(x) = cursor {
         let x = area.x + u16::try_from(x).unwrap_or(area.width - 1);
         frame.set_cursor_position(Position::new(x.min(area.right() - 1), area.bottom() - 1));
@@ -595,12 +613,171 @@ pub fn wrap(text: &str, width: u16) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{chat, env, launch};
+    use crate::tests::{app, chat, env, launch, rows};
     use fusor_agent::FakeProvider;
     use ratatui::backend::TestBackend;
     use std::sync::Arc;
 
     const UPDATE: &str = "fusor 0.2.0 is out (you have 0.1.0) · cargo install fusor-code";
+
+    fn draw(app: &App, height: u16) -> ratatui::Terminal<TestBackend> {
+        let mut term = ratatui::Terminal::new(TestBackend::new(80, height)).unwrap();
+        term.draw(|frame| render(app, frame)).unwrap();
+        term
+    }
+
+    #[test]
+    fn the_editor_is_framed_by_two_rules() {
+        let (mut a, _rx) = app(&env());
+        for busy in [false, true] {
+            a.busy = busy;
+            let term = draw(&a, LIVE_HEIGHT);
+            let screen = rows(term.backend().buffer());
+            let i = screen.iter().position(|r| r == "›").unwrap();
+            assert_eq!(screen[i - 1], "─".repeat(80));
+            assert_eq!(screen[i + 1], "─".repeat(80));
+            assert_eq!(screen[i + 2..], a.status_rows(80));
+            assert_eq!(term.backend().cursor_position(), Position::new(2, i as u16));
+        }
+    }
+
+    #[test]
+    fn the_frame_grows_with_a_multi_row_draft() {
+        let (mut a, _rx) = app(&env());
+        let mut term = draw(&a, LIVE_HEIGHT);
+        let rule = "─".repeat(80);
+        for (draft, visible) in [
+            ("one\ntwo", &["› one", "  two"][..]),
+            ("one\ntwo\nthree\nfour", &["  two", "  three", "  four"]),
+            ("short", &["› short"]),
+            ("", &["› [pasted 11 lines]"]),
+        ] {
+            a.editor.set(draft);
+            if draft.is_empty() {
+                a.editor.paste(&"line\n".repeat(11));
+            }
+            term.draw(|f| render(&a, f)).unwrap();
+            let screen = rows(term.backend().buffer());
+            let bottom = screen.len() - a.status_rows(80).len() - 1;
+            let first = bottom - visible.len();
+            assert_eq!(screen[first - 1], rule);
+            assert_eq!(screen[first..bottom], *visible);
+            assert_eq!(screen[bottom], rule);
+            assert_eq!(screen.iter().filter(|row| **row == rule).count(), 2);
+            term.backend_mut().assert_cursor_position((
+                visible.last().unwrap().width() as u16,
+                (bottom - 1) as u16,
+            ));
+        }
+    }
+
+    #[test]
+    fn the_rules_are_dim_and_carry_no_colour() {
+        let (mut a, _rx) = app(&env());
+        a.true_colour = false;
+        for (enabled, modifier) in [(true, Modifier::DIM), (false, Modifier::empty())] {
+            a.colour_enabled = enabled;
+            let term = draw(&a, LIVE_HEIGHT);
+            let buf = term.backend().buffer();
+            let editor = term.backend().cursor_position().y;
+            for y in [editor - 1, editor + 1] {
+                for x in 0..buf.area.width {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(cell.symbol(), "─");
+                    assert_eq!(cell.modifier, modifier);
+                    assert_eq!(cell.fg, Color::Reset);
+                    assert_eq!(cell.bg, Color::Reset);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_live_region_drops_the_frame_before_the_editor() {
+        let (mut a, _rx) = app(&env());
+        a.editor.set("one\ntwo\nthree");
+        for height in 2..=10 {
+            let term = draw(&a, height);
+            let screen = rows(term.backend().buffer());
+            assert!(
+                screen[screen.len() - 2..]
+                    .iter()
+                    .any(|r| r.starts_with("ready ("))
+            );
+            let cursor = term.backend().cursor_position();
+            assert_eq!(screen[usize::from(cursor.y)], "  three");
+            assert_eq!(cursor.x, 7);
+            let rules = screen.iter().filter(|row| row.contains('─')).count();
+            assert_eq!(rules, if height < 10 { 0 } else { 2 }, "{screen:?}");
+        }
+        a.editor.set("/");
+        let term = draw(&a, 2);
+        let screen = rows(term.backend().buffer());
+        assert_eq!(screen[0], "› /");
+        assert!(screen[1].starts_with("ready ("));
+    }
+
+    #[test]
+    fn the_frame_leaves_the_chat_lines_their_rows() {
+        let (mut a, _rx) = app(&env());
+        // Eight rows used to leave five for the streaming reply after editor and status.
+        let lines: Vec<_> = (1..=6).map(|i| i.to_string().repeat(80)).collect();
+        a.transcript.delta(&lines.concat());
+        let term = draw(&a, LIVE_HEIGHT);
+        let screen = rows(term.backend().buffer());
+        assert_eq!(screen[..5], lines[1..]);
+        assert_eq!(screen[5], "─".repeat(80));
+    }
+
+    #[test]
+    fn an_approval_uses_the_frame_rows_and_restores_the_framed_draft() {
+        let (mut a, _rx) = app(&env());
+        a.editor.set("draft");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        a.on_request(
+            fusor_agent::ApprovalRequest {
+                tool: "Bash".into(),
+                input: serde_json::json!({"command": "one\ntwo\nthree\nfour\nfive"}),
+                cwd: "/repo".into(),
+                reason: "check".into(),
+                asker: fusor_agent::Asker::Lead,
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        let mut term = draw(&a, LIVE_HEIGHT);
+        assert!(prompt_fits(&a, term.get_frame().area()));
+        let screen = rows(term.backend().buffer()).join("\n");
+        assert!(
+            !screen.contains('─') && !screen.contains("draft"),
+            "{screen}"
+        );
+        for text in ["Allow Bash?", "five", "why: check", "in: /repo", "[y] yes"] {
+            assert!(screen.contains(text), "{screen}");
+        }
+        drop(rx);
+        a.withdraw();
+        term.draw(|f| render(&a, f)).unwrap();
+        let screen = rows(term.backend().buffer()).join("\n");
+        let rule = "─".repeat(80);
+        assert!(
+            screen.contains(&format!("{rule}\n› draft\n{rule}")),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn the_completion_list_shares_the_editors_frame() {
+        let (mut a, _rx) = app(&env());
+        a.editor.set("/sta");
+        let term = draw(&a, LIVE_HEIGHT);
+        let screen = rows(term.backend().buffer());
+        let i = screen.iter().position(|r| r == "› /sta").unwrap();
+        assert_eq!(screen[i - 3], "─".repeat(80));
+        assert!(screen[i - 2].starts_with("/stats "));
+        assert!(screen[i - 1].starts_with("/status "));
+        assert_eq!(screen[i + 1], "─".repeat(80));
+    }
 
     #[tokio::test]
     async fn a_newer_version_shows_one_dim_line() {
@@ -765,7 +942,8 @@ mod tests {
             },
             tx,
         );
-        let screen = narrow_screen_with_notice(&mut c.app, LIVE_HEIGHT);
+        // The five prompt rows and three status rows fit exactly.
+        let screen = narrow_screen_with_notice(&mut c.app, 8);
         for text in [
             "Allow Bash?",
             "cargo doc",

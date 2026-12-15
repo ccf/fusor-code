@@ -1258,7 +1258,7 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
     assert!(has(&s, "› Park and quit"), "{}", s.join("\n"));
 }
 
-/// The chat requested fourteen rows, but the terminal has only ten. A short command
+/// The chat requested sixteen rows, but the terminal has only ten. A short command
 /// must still be readable while answering, with the full card in scrollback.
 #[tokio::test]
 async fn a_short_terminal_with_a_full_panel_keeps_the_approval_command() {
@@ -1339,14 +1339,28 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "⋯ Bash  cargo test --workspace"), "{all}");
     assert!(has(&s, "+3 more"), "{all}");
     assert!(has(&s, "L1 held: "), "{all}");
-    // The editor scrolls to its cursor's line, above the status line's two rows.
+    // The editor scrolls to its cursor's line, above the lower rule and two status rows.
     assert_eq!(a.status_rows(80).len(), 2, "{all}");
     assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
-    let n = s.len() + 1 - a.status_rows(80).len();
+    let n = s.len() - a.status_rows(80).len();
+    assert_eq!(s[n - 1], "─".repeat(80), "{all}");
+    assert_eq!(s[n - 6], "─".repeat(80), "{all}");
+    assert!(s[n - 5].starts_with("L1 held: "), "{all}");
     assert!(
         s[n - 2].ends_with("four") && s[n - 4].ends_with("two"),
         "{all}"
     );
+    // One row short of the full viewport, the panel and draft both stay.
+    let short = layout(80, 15)(&a);
+    assert!(!has(&short, "─"), "{short:?}");
+    for text in [
+        "⋯ Bash  cargo test --workspace",
+        "+3 more",
+        "L1 held: ",
+        "four",
+    ] {
+        assert!(has(&short, text), "{short:?}");
+    }
 
     // The command popup: it fills the rows above the input, and the editor stays.
     let draft = a.editor.take();
@@ -1360,9 +1374,9 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     a.editor.set(&draft);
 
     let (tx, _waiter) = tokio::sync::oneshot::channel();
-    // With a one-row working directory, a two-row path lets the full card fit
-    // exactly. Force a third row at 78 columns per indented line.
-    let file = format!("{}/a.txt", "nested".repeat(26));
+    // With a one-row working directory, a four-row path lets the full card fit
+    // exactly. Force a fifth row at 78 columns per indented line.
+    let file = format!("{}/a.txt", "nested".repeat(52));
     let edit = json!({"file_path": file, "old_string": "old", "new_string": "new"});
     a.on_request(sidekick_req(Path::new("/repo"), "Edit", edit), tx);
     let s = screen(&a);

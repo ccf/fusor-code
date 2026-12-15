@@ -604,7 +604,7 @@ impl<B: Backend> Chat<B> {
         let banner = if let Some(mode) = banner
             && let Ok(size) = backend.size()
             && size.width >= banner::MIN_WIDTH
-            && size.height >= 18
+            && size.height >= LIVE_HEIGHT + banner::HEIGHT
         {
             // Only animate when all eight rows can be repainted above the live region.
             let mut opening = banner::Opening::new(mode);

@@ -18,12 +18,16 @@ pub enum Banner {
     Plain,
 }
 
+pub(crate) fn colour_enabled() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
+}
+
 /// The wordmark and the working spark use the same terminal palette, even when
 /// the wordmark itself is turned off.
 pub fn true_colour() -> bool {
     std::env::var("COLORTERM")
         .is_ok_and(|s| s.eq_ignore_ascii_case("truecolor") || s.eq_ignore_ascii_case("24bit"))
-        && std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
+        && colour_enabled()
 }
 
 pub(crate) const HEIGHT: u16 = 8;

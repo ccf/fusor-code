@@ -10,6 +10,7 @@ Nothing has been released yet. This section becomes the notes for the first rele
 - Chat starts on a clear screen, at the top. What the shell showed moves into scrollback.
 - Chat opens with an animated Fusor logo. Set `launchBanner` to `"static"` or `"off"` to skip the animation or hide the logo.
 - The spark from the Fusor logo pulses in the chat status line while the lead works.
+- Two thin horizontal lines frame the chat input and move with your draft as it grows or shrinks.
 
 ### Cache tiers
 
