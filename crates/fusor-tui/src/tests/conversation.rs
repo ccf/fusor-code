@@ -410,7 +410,6 @@ fn unlogged_events_leave_the_summary_until_the_next_boundary() {
     use fusor_agent::Pause;
 
     for event in [
-        LiveEvent::Paused(Pause::Interrupted),
         LiveEvent::Paused(Pause::BudgetReached),
         LiveEvent::CompactionDone { accepted: false },
     ] {
@@ -425,6 +424,31 @@ fn unlogged_events_leave_the_summary_until_the_next_boundary() {
         a.transcript.user("go on");
         assert!(plain(&mut a).ends_with(&["  Read 1 file".into(), "".into(), "› go on".into()]));
     }
+}
+
+#[test]
+fn an_interrupt_commits_the_calls_that_ran_before_it() {
+    use fusor_agent::Pause;
+
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Read", "a", "", false);
+    run(&mut a, "Read", "b", "", false);
+    a.on_live(LiveEvent::Paused(Pause::Interrupted));
+    // Nothing of the run is left in the live region for the idle chat to show.
+    assert!(a.transcript.live_rows().is_empty());
+    a.transcript.user("next");
+    assert_eq!(
+        plain(&mut a),
+        ["  Read 2 files", "", "  interrupted", "", "› next"]
+    );
+}
+
+#[test]
+fn a_note_drops_its_leading_blank_lines() {
+    let (mut a, _rx) = app(&env());
+    a.transcript.aside_note("first");
+    a.transcript.aside_note("\n\nsecond\n\n");
+    assert_eq!(plain(&mut a), ["  first", "", "  second"]);
 }
 
 #[test]

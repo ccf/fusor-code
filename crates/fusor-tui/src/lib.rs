@@ -977,7 +977,9 @@ impl<B: Backend + Clone> Chat<B> {
             }
             _ => "the session ended; stopping its tasks and finishing their merges",
         };
-        self.app.transcript.aside_note(note);
+        // The session is ending, which the log records: close the open run first, so the
+        // calls it counted sit above this note.
+        self.app.transcript.note(note);
         Some(tokio::spawn(async move { sup.end_run(why).await }))
     }
 

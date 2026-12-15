@@ -327,7 +327,9 @@ impl Transcript {
 
     pub fn interrupted(&mut self) {
         let cut = !self.tail.is_empty() || self.md.holding() || self.attempt_rows > 0;
-        self.block_done();
+        // The calls that ran before the interrupt are committed above its notice, so they
+        // do not read as if they ran after it.
+        self.finish();
         self.attempt_rows = 0;
         self.aside_note(if cut {
             "interrupted · the lead does not see the unfinished answer above"
@@ -400,6 +402,8 @@ impl Transcript {
         while rows.last().is_some_and(|row| row.text.is_empty()) {
             rows.pop();
         }
+        let lead = rows.iter().take_while(|row| row.text.is_empty()).count();
+        rows.drain(..lead);
         if !rows.is_empty() {
             self.separate();
             self.pending.extend(rows);
