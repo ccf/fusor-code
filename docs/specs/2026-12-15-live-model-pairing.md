@@ -12,11 +12,11 @@
 
 ### 1. What the person sees
 
-`/model` with no argument opens the picker, also while the lead works. An approval prompt takes priority over it.
+`/model` with no argument opens the picker, also while the lead works. The open picker or warning owns every key but Ctrl+C, Esc included. An approval prompt takes priority: the picker's keys count as typing for the existing pause, and the picker returns as it was after the answer.
 
 **The picker uses the rows the chat's live area already has.** That area is 10 rows; when delegating it is 16, of which the task panel keeps 6. The picker takes the 10 and never re-creates the viewport. It has no box and no tabs:
 
-- row 1: a bold title and, at the right, the entries in view;
+- row 1: a bold title and, at the right, the rows in view out of the rows the list now has;
 - row 2: one dim line that says what Enter and `s` do;
 - rows 3 to 8: a window of six entries that scrolls with the cursor;
 - row 9: a detail line for the highlighted entry: its model id, window and destination, or why it cannot be chosen and the fix;
@@ -24,31 +24,31 @@
 
 There are three screens, each a plain list. **Select models** opens first: the pairings, then two rows that open **Select lead** and **Select sidekick**. Each of those is a tree of providers with their models.
 
-Each mock is 10 rows by 80 columns, in the glyphs the screen draws. Figures and descriptions are examples. The first is scrolled to its end.
+Each mock is 10 rows and at most 80 columns, in the glyphs the screen draws. Figures and descriptions are examples, and each mock is its own session. The first is scrolled to its end; the second has two providers open.
 
 ```
 Select models                                                           3-8 of 8
 Enter saves your pick as the default for new sessions. s: this session only.
-  3. opus+haiku              Opus 5.5 + Haiku 5.5
-❯ 4. astra+terra             GPT-6.3 Astra + GPT-6.1 Terra              no price
-  5. sol+luna                GPT-6.2 Sol + GPT-6 Luna                   no price
-  6. opus+luna (openrouter)  Opus 5.5 + GPT-6 Luna                        no key
-  ▸ Lead                     Opus 5.5
-  ▸ Sidekick                 GPT-6 Luna
+  3. opus+haiku ✓              Opus 5.5 + Haiku 5.5
+❯ 4. astra+terra               GPT-6.3 Astra + GPT-6.1 Terra            no price
+  5. sol+luna                  GPT-6.2 Sol + GPT-6 Luna                 no price
+  6. opus+luna (openrouter)    Opus 5.5 + GPT-6 Luna                      no key
+  ▸ Lead                       Opus 5.5
+  ▸ Sidekick                   Haiku 5.5
 No price for gpt-6.3-astra or gpt-6.1-terra. Add rows to ~/.fusor/prices.json.
 ↑↓ move · 1-9 jump · / filter · enter save · s this session · esc close
 ```
 
 ```
-Select lead                                                            1-6 of 12
+Select lead                                                           5-10 of 12
 Enter saves your pick as the default for new sessions. s: this session only.
-  ▾ Anthropic
-    1. Opus 5.5 ✓      For complex work and everyday tasks       $4 in / $20 out
-❯   2. Fable 5.2       For the hardest problems                  $8 in / $40 out
-    3. Fable 5.1       The earlier Fable                        $10 in / $50 out
-    4. Sonnet 5.5      For routine work at a lower price         $2 in / $10 out
+❯   4. Sonnet 5.5      For routine work at a lower price         $2 in / $10 out
     5. Haiku 5.5       Fast and cheap, for small tasks      $0.10 in / $0.50 out
-claude-fable-5-2 · 1,000k window · sent to Anthropic, as the lead is now
+  ▾ OpenAI
+    6. GPT-6.3 Astra   Most capable                                     no price
+    7. GPT-6.2 Sol     Fast, for coding and everyday work               no price
+    8. GPT-6.1 Terra   Efficient                                        no price
+claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as the lead is now
 ↑↓ move · ←→ fold · 1-9 jump · / filter · enter save · s this session · esc back
 ```
 
@@ -62,16 +62,18 @@ Enter saves your pick as the default for new sessions. s: this session only.
     4. GPT-6 Luna ✓    Fast and affordable, for easy tasks  $0.10 in / $0.50 out
 ❯ ▸ OpenRouter (3 models)                                                 no key
 No key for OpenRouter. Set OPENROUTER_API_KEY to choose these models.
-↑↓ move · ←→ fold · 1-9 jump · / filter · enter save · s this session · esc back
+↑↓ move · ←→ fold · 1-9 jump · / filter · enter open · s this session · esc back
 ```
 
-- **Names.** A row shows a friendly name; the raw id is on the detail line. The code has no such names today: the status line, the price table and the alias list hold ids only. New work: one bundled table of a name and a short description per model id. A model outside it shows its id.
-- **Marks.** `❯` is the cursor, in the banner's blue; `✓` follows what is in use (`opus+luna` in the first mock, scrolled out of view); `▸` is a row that opens or a folded provider, `▾` an open one. Each reads without colour. None is drawn today.
+- **Names.** A row shows a friendly name; the raw id is on the detail line. The code holds ids only today, so this is new work: one bundled table of a name and a short description per model id. A model outside it shows its id.
+- **Marks.** `❯` is the cursor, in the banner's blue; `✓` follows what is in use; `▸` is a row that opens or a folded provider, `▾` an open one. Each reads without colour. `❯`, `▸` and `▾` are new; `✓` is today's tool-success mark, here uncoloured after a name. The pairing-name column fits the longest bundled name and its mark; a longer name of the person's own is cut with `…`.
 - **What is listed.** Every model with a price row, the person's own `~/.fusor/prices.json` included, and every model a pairing names.
-- **An entry that cannot be chosen** is dimmed, with the reason in place of the price: `no key`, `no price`, or `too large` (section 3). Enter and `s` on it change nothing. A provider with no key is folded and dimmed as a whole.
-- **Keys.** Up and down move; left and right fold and open a provider. A digit moves the cursor to that entry and does not choose it, because a choice can cost money. `/` turns row 2 into a filter line, and Esc clears it. Esc goes back to Select models, and from there closes the picker.
-- **Enter chooses and saves** the choice as the default for new sessions; **`s` chooses for this session only** (section 7). On a pairing either sets both models; on a model, that one. A warning (section 5) replaces the picker in the same rows.
-- **Below 80 columns** the description goes first, then the price, then a pairing's model names; the detail line carries them. The marks, the name and the reason stay.
+- **An entry that cannot be chosen** is dimmed, with the reason in place of the price: `no key`, `no price`, or `too large` (section 3). Enter and `s` on it change nothing. `too large` is the exception: the entry is tagged, and Enter or `s` on it opens the warning, whose only answers are `c` and Esc. A provider with no key is folded and dimmed as a whole, and does not open.
+- **Keys.** Up and down move; left and right, or Enter, fold and open a provider. Esc goes back to Select models, and from there closes the picker. On a Lead, Sidekick or provider row the hint reads `enter open` and `s` does nothing.
+- **Numbers** run through the whole list in screen order, over rows that hold a choice; provider, Lead and Sidekick rows have none. Rows after the ninth show none and are reached with the arrows or the filter. A digit moves the cursor to its entry and chooses nothing, because a choice can cost money.
+- **The filter.** `/` turns row 2 into a filter line. While it is open, every printable key, `s` and digits included, is filter text; only up, down, Enter, Backspace and Esc act. Enter closes the line and keeps the filtered list, where Enter, `s` and digits work as usual. Esc clears the filter; a second Esc goes back. It matches the friendly name, the id and the pairing name, case ignored. A provider row stays while one of its models matches, and a folded provider with a key opens. The title counts the rows left; with none, row 3 reads `No match`.
+- **Enter chooses and saves** the choice as the default for new sessions; **`s` chooses for this session only** (section 7). On a pairing either sets both models; on a model, that one. Enter on the entry in use saves it as the default and changes nothing else. A warning (section 5) replaces the picker in the same rows; Esc on it returns to the picker on the same row, or closes it after a typed form. After Enter or `s`, with no warning or once it is answered, the picker closes and the chat line reports the change.
+- **Below 80 columns** an entry row loses the description first, then the price, then a pairing's model names; the marks, the name and the reason stay. The footer drops `1-9 jump`, then `/ filter`, then the fold hint, and always keeps enter, `s` and esc. Row 2 shortens to `enter: default · s: this session`. The detail line keeps the id or the reason first and cuts the rest with `…`; a dropped price replaces the window there.
 - A session with no supervisor (outside a git repository) has no sidekick to set: its pairings and its Sidekick row are dimmed, and the detail line says so.
 
 Typed forms do the same without the picker, and show the same warning. They last for the session, as `/model NAME` does today:
@@ -98,7 +100,7 @@ A pairing is a name, a lead and a sidekick. Nothing else. The bundled list:
 | `sol+luna` | `openai:gpt-6.2-sol` | `openai:gpt-6-luna` | Luna yes; Sol no |
 | `opus+luna (openrouter)` | `openrouter:anthropic/claude-opus-5.5` | `openrouter:openai/gpt-6-luna` | Yes |
 
-Of the owner's four examples, `fable+sonnet` and `opus+haiku` work today. The other two wait for step 5. Their three new ids are likely, not confirmed: OpenAI's own picker shows the names GPT-6.3-Astra, GPT-6.2-Sol and GPT-6.1 Terra, marks GPT-6-Sol as legacy, and shows no API id (open question 1). None of the three is in the provider code. The nearest are `gpt-6-sol`, which has an effort row and no price, and `gpt-6.1-sol`, named only in a test of the cache options. Each needs a price row to be chosen, and an effort row to go above `high`.
+Of the owner's four examples, `fable+sonnet` and `opus+haiku` work today; the other two wait for step 5. Their three new ids are likely, not confirmed: OpenAI's own picker shows the names GPT-6.3-Astra, GPT-6.2-Sol and GPT-6.1 Terra, marks GPT-6-Sol as legacy, and shows no API id (open question 1). None is in the provider code. The nearest are `gpt-6-sol`, with an effort row and no price, and `gpt-6.1-sol`, named only in a cache test. Each needs a price row to be chosen, and an effort row to go above `high`.
 
 A bundled pairing whose model has no price row stays listed, dimmed; a row in the person's own price file makes it selectable without a release. The launch default does not change: `default_pairing` still chooses by the keys present.
 
@@ -140,15 +142,15 @@ Only turns produced at another destination are affected, so switching back sends
 
 **The window and compaction.** `compact_at` is recomputed from the new model's window at every switch; today it keeps the launch model's value.
 
-**The size of the history** is what the new `compact_at` is compared with: the last request's prompt tokens as the provider reported them, plus an estimate of every message added since (its reply, tool results, new user text). After a compaction there is no reported figure: the session's count is set to 0 and the next real one comes with the next reply. Then the whole request is estimated: system prompt, tools and the replacement history. The estimate is the bytes the request would carry, divided by 3, which errs high. No such estimate exists today; it is one new function, also used by the warning (section 5).
+**The size of the history** is what the new `compact_at` is compared with: the last request's prompt tokens as the provider reported them, plus an estimate of every message added since (its reply, tool results, new user text). After a compaction there is no reported figure until the next reply (the session's count is set to 0), so the whole request is estimated: system prompt, tools and the replacement history. The estimate is the bytes the request would carry, divided by 3, which is meant to err high (verification item 5). No such estimate exists today; it is one new function. The session publishes the size; the picker and the warning read it; the session's own check when the change takes effect decides.
 
-If that size is over the new `compact_at`, the entry shows `too large` and the warning offers one path: compact first, then switch. Compaction on request does not exist today, so this is new work:
+If that size is over the new `compact_at`, the entry shows `too large` and the warning offers one path: compact first, then switch. With automatic compaction off there is no `compact_at` and the size is compared with the window; with no window, nothing is compared and the trial below is the only guard. Compaction on request is new work:
 
 - a new compaction reason, `requested`, beside the threshold and the overflow;
-- it runs on the old model, which still has its cache, before the switch is applied. Today the switch is applied before the threshold check, so that order changes for a pending switch;
+- it runs on the old model, which still has its cache, before the switch is applied. Today the switch comes before the threshold check, so that order changes for a pending switch;
 - the size is taken again when the change takes effect. If it is still over, the change is dropped and the chat says so.
 
-**If the estimate was too low**, the new model refuses its first request as too long. Today's overflow compaction cannot help. It does not run straight after a compaction, because it compacts what the last successful request carried, and that count is then 0. When it does run, it asks the model in use for the summary, and that model has just refused the same history. So the first request after a lead change is a trial. If it is refused for size, the change is undone: the session goes back to the old model, sends the request again there, and the chat says why. A second `model_switch` record, back to the old model, keeps a resume and the stats right. After the new model's first reply, compaction works as today.
+**If the estimate was too low**, the new model refuses its first request as too long. Today's overflow compaction cannot help. Straight after a compaction it does not run: it compacts what the last successful request carried, and that count is then 0. Otherwise it asks the new model to summarise a history it may refuse as well, at full price and with no cache. So the first request after a lead change is a trial, checked before the overflow rule; no overflow compaction runs on it. If it is refused for size, the change is undone: the session goes back to the old model, sends the request again there, and the chat says why. A second `model_switch` record, back to the old model, keeps a resume and the stats right. A resume between the switch record and the first reply loses the trial, so that request can stop the turn with the size error; this is accepted. After the new model's first reply, compaction works as today.
 
 The `/compact` command stays out of this design.
 
@@ -229,7 +231,7 @@ New tasks go to Haiku 5.5. 2 tasks in progress finish on GPT-6 Luna.
 
 ### 7. Persistence
 
-- **Enter in the picker saves.** It writes the choice to user settings, as `lead.model`, `sidekick.model` or both, and the chat names the file. It is written when the choice is confirmed. A change that is later dropped (section 3) leaves the saved default in place, and the chat says so.
+- **Enter in the picker saves.** It writes the choice to user settings, as `lead.model`, `sidekick.model` or both, and the chat names the file. It is written when the choice is confirmed, or at Enter when none is asked. A change that is later dropped or undone (section 3) leaves the saved default and a pairing's sidekick half in place, and the chat says so.
 - **`s` in the picker and every typed form last for the session.** `/model save` then writes the pair in use.
 - **One exception:** a picker opened from the allowance prompt saves nothing (section 9).
 - `--continue` and `--resume` restore the session's last lead: the newest of its lead `model_switch` records and its resume records, else the start record as today. Flags given at the resume win.
@@ -247,10 +249,9 @@ The related sign-in design prompts when a plan's allowance is used up, and one a
 
 - That answer opens this picker on Select sidekick, with the exhausted entries dimmed and marked `allowance used up`.
 - The choice applies at once to new delegation in the running session.
-- A task Waiting on that limit, the one that raised the prompt included, is retried as a new attempt on the new sidekick (section 4).
-- A task the provider paused is restarted the same way when the new sidekick removes the cause, as another provider's model does for a used-up allowance.
-- A running attempt finishes where it is.
+- Tasks follow section 4. One Waiting on that limit, the one that raised the prompt included, is retried as a new attempt on the new sidekick. One the provider paused restarts the same way when the new sidekick removes the cause, as another provider's model does for a used-up allowance. A running attempt finishes where it is.
 - **Enter applies to this session only here.** The choice is a way round a stopped plan, not a new default. Row 2 says so, the hint reads `enter use this session`, and `s` is not offered. `/model save` still works afterwards.
+- Opened this way, the picker is Select sidekick only: Esc returns to the allowance prompt, and Select models and Select lead cannot be reached.
 
 ### 10. Not in this design
 
@@ -276,15 +277,18 @@ None of these is an owner decision; none can be checked without live calls. Step
 
 Each step is one pull request. No new dependencies.
 
-1. **Select lead and the warning, within the lead's destination**, with the names table, the size estimate, compaction on request, the `model_switch` record and the status line. Until steps 2 and 3 land, the picker opens on Select lead with the lead's destination only, Enter and `s` both last for the session, and a typed form that needs a later step answers "not available in this build".
+1. **Select lead and the warning, within the lead's destination**, with the names table, the size estimate, compaction on request, the `model_switch` record and the status line. Until steps 2 and 3 land, the picker opens on Select lead with the lead's destination only, and a typed form that needs a later step answers "not available in this build". Until step 4 Enter lasts for the session: row 2, the hint and `Kept` use the wording of section 9, and `s` is not offered.
    Files: `fusor-protocol/src/event.rs`, `fusor-agent/src/session.rs`, `fusor-code/src/stats.rs`, `fusor-tui/src/{commands,app,status}.rs`, a new `fusor-tui/src/models.rs`.
    Tests:
-   - `the_picker_fits_10_rows_and_80_columns_on_every_screen`
+   - `the_picker_fits_10_rows_at_80_columns_and_keeps_its_choice_keys_at_60`
    - `a_digit_moves_the_cursor_and_chooses_nothing`
+   - `numbers_run_through_open_providers_and_stop_at_nine`
+   - `typing_s_or_a_digit_in_the_filter_chooses_nothing`
    - `a_model_with_no_name_row_shows_its_id`
    - `the_warning_fits_10_rows_and_80_columns`
    - `opening_the_picker_does_not_resize_the_live_area`
    - `an_unavailable_entry_gives_its_reason_and_changes_nothing`
+   - `a_too_large_entry_opens_the_warning_with_compact_first_only`
    - `the_estimate_is_the_history_size_times_the_new_models_write_rate`
    - `text_added_since_the_last_request_counts_toward_the_size`
    - `after_a_compaction_the_whole_request_is_estimated`
@@ -324,13 +328,14 @@ Each step is one pull request. No new dependencies.
    - `limits_and_routing_stay_as_launched_after_a_switch`
    - `a_pair_with_no_tuned_profile_uses_generic_and_says_so`
    - `a_session_with_no_supervisor_has_no_sidekick_to_set`
-   - `the_allowance_answer_opens_select_sidekick_and_enter_saves_nothing`
+   - `the_allowance_answer_opens_select_sidekick_and_enter_saves_nothing_and_esc_returns_to_the_prompt`
 4. **Settings, saving and resume.** Enter in the picker starts to save here.
    Files: `fusor-config/src/settings.rs`, `fusor-code/src/{headless,launch,main}.rs`, `fusor-agent/src/session.rs`, `fusor-supervisor/src/resume.rs`.
    Tests:
    - `a_repository_file_cannot_set_pairings_or_either_model`
    - `enter_writes_the_choice_to_user_settings_only`
    - `s_and_the_typed_forms_write_no_settings`
+   - `the_allowance_picker_still_saves_nothing`
    - `resume_restores_the_newest_of_the_switch_and_resume_records`
    - `resume_stops_when_the_restored_lead_lost_its_key_or_price`
    - `resume_chooses_the_sidekick_again_when_it_is_gone_and_says_so`
@@ -345,4 +350,4 @@ Each step is one pull request. No new dependencies.
 1. **Are these the right ids?** `gpt-6.3-astra`, `gpt-6.1-terra` and `gpt-6.2-sol` are read off the display names in OpenAI's picker, not off its model pages. Recommended: confirm each against its model page when step 5 adds its rows; until then `astra+terra` and `sol+luna` stay listed and dimmed.
 2. **Which model keys should a repository lose?** A trusted repository can today set `lead.model`, `sidekick.model`, the any-scope `model` (which accepts `provider:model`) and `profile.level`, and 0.1.0 is released with that. Recommended: make the first two user-only and refuse a repository's `model` when it names a provider, with a changelog note. Leave `profile.level` settable.
 3. **Is 20,000 tokens the right threshold for skipping the confirmation?** Recommended: yes for now, as one constant; at today's highest bundled rate it is under a dollar.
-4. **Should Enter save?** This design makes Enter the lasting choice and `s` the session-only one, the reverse of its first draft. Recommended: yes. The pickers of three other terminal coding agents all make Enter the lasting choice, and people arrive with that habit. The allowance prompt is the one exception (section 9). The owner can overturn this; only sections 1, 7 and 9 change.
+4. **Should Enter save?** This design makes Enter the lasting choice and `s` the session-only one, the reverse of its first draft. Recommended: yes. The pickers of three other terminal coding agents all make Enter the lasting choice, and people arrive with that habit. The allowance prompt is the one exception (section 9). The owner can overturn this; sections 1, 7 and 9 change, with section 5's `Kept` row and build steps 1, 3 and 4 and their tests.
