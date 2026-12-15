@@ -1,0 +1,35 @@
+# Changelog
+
+Notable changes to Fusor, newest first. Versions follow [Semantic Versioning](https://semver.org/).
+Entries are written for people who use Fusor or script against it.
+
+## [Unreleased]
+
+Nothing has been released yet. This section becomes the notes for the first release.
+
+### Cache tiers
+
+- Each provider's prompt-cache tiers go by the provider's own names: `5m` and `1h` for
+  Anthropic, `30m` and `12h` for OpenAI, and `auto` where the provider decides the lifetime.
+- `fusor stats` heads each cache-write column with the tier name.
+- `fusor stats --json`, and `fusor.model_usage` in `fusor -p --output-format json`, report
+  `cache_writes: {"<tier>": tokens}` on every model, provider subtotal and total.
+- `providers.<id>.cacheTtl` accepts `short`, `long`, or one of that provider's tier names.
+- Your own `~/.fusor/prices.json` may give write rates as `cache_write: {"<tier>": rate}`.
+  The older `cache_write_5m` and `cache_write_1h` keys still load. For a model whose only
+  tier is `auto`, `cache_write_5m` is its write rate and `cache_write_1h` is not used.
+
+### Deprecated
+
+- `cache_write_5m` and `cache_write_1h` in `fusor stats --json` and in `fusor.model_usage`.
+  They are the sums of the short tiers and of the long tiers, and will be removed in the
+  release after the first. Read `cache_writes`.
+
+### For scripts
+
+- In `fusor -p --output-format stream-json`, each event line is the session log record
+  itself. Its `usage` carries `cache_writes`, keyed by tier name. The final result line
+  keeps `usage.cache_creation.ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`,
+  which are the short-tier and long-tier sums.
+- A session log written by this version is refused by an older build, which reports the
+  record as one it cannot parse.
