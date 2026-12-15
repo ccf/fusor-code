@@ -5,8 +5,29 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
-Nothing has been released yet. This section becomes the notes for the first release, 0.1.0.
+## [0.1.0] - 2026-12-15
 
+The first release. Fusor is a coding agent for the terminal: a lead model plans and decides,
+and hands the token-heavy tasks to cheaper sidekick models. It runs on macOS and Linux, as an
+interactive chat (`fusor`) and unattended (`fusor -p`). See the [README](README.md).
+
+### Known limits
+
+- This build has no operating-system sandbox. See [Security notes](docs/security-notes.md).
+- Only the Anthropic path has run against a live key. The OpenAI and OpenRouter paths are
+  covered by tests against hand-written responses from a mock server.
+- On a filesystem that cannot swap two files atomically, a landing can overwrite an edit you
+  save to the same file at the same moment. See "Landings and your own edits" in the
+  security notes.
+- A wide table in the lead's answer wraps poorly in a terminal narrower than about 40 columns.
+
+### Chat
+
+- The conversation uses one marker column: a blue `●` leads the lead's prose, `›` your own
+  message, and `✓` or `✗` a tool call, which shows its name, its argument and how long it
+  took, with its output beneath it. Consecutive successful reads, searches and fetches fold
+  into one line such as `Read 3 files, searched 2 patterns`; Ctrl+O shows them one by one. A
+  call you were asked about is never folded.
 - Chat starts on a clear screen, at the top. What the shell showed moves into scrollback.
 - Chat opens with an animated Fusor logo. Set `launchBanner` to `"static"` or `"off"` to skip the animation or hide the logo.
 - The launch banner shows the Fusor Code version and the directory where you started chat.
@@ -37,10 +58,9 @@ Nothing has been released yet. This section becomes the notes for the first rele
   pinned. This includes writes that older logs recorded as `1h`, which builds before the
   first release counted in `cache_write_1h`.
 
-### Dependencies
+### Times
 
-- `chrono` is replaced by `time`. Every timestamp Fusor writes keeps its exact form.
-  With an invalid `TZ` value, rate-limit wait and reset times are shown in UTC.
+- With an invalid `TZ` value, rate-limit wait and reset times are shown in UTC.
 
 ### For scripts
 
