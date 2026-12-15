@@ -4,7 +4,7 @@
 
 1. Install [rustup](https://rustup.rs). The toolchain and components pinned in
    `rust-toolchain.toml` are installed on first build.
-2. Install cargo-deny for the licence check: `cargo install cargo-deny --locked`.
+2. Install cargo-deny for the dependency checks: `cargo install cargo-deny --locked`.
 3. Enable the repository's git hooks:
 
    ```sh
