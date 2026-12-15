@@ -1,6 +1,6 @@
-//! The launch wordmark and its "fuse" animation.
+//! The launch wordmark, its "fuse" animation and the status line's spark.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::Backend;
@@ -16,6 +16,14 @@ pub enum Banner {
     Animated,
     Static,
     Plain,
+}
+
+/// The wordmark and the working spark use the same terminal palette, even when
+/// the wordmark itself is turned off.
+pub fn true_colour() -> bool {
+    std::env::var("COLORTERM")
+        .is_ok_and(|s| s.eq_ignore_ascii_case("truecolor") || s.eq_ignore_ascii_case("24bit"))
+        && std::env::var_os("NO_COLOR").is_none_or(|s| s.is_empty())
 }
 
 pub(crate) const HEIGHT: u16 = 8;
@@ -41,13 +49,34 @@ const CORE: (usize, usize) = (2, 12);
 type Rgb = [f64; 3];
 /// Every letter but the U is this one blue, so the U is the only warm thing on screen.
 const BLUE: Rgb = [59., 157., 255.];
-const WARM: [(f64, Rgb); 3] = [
-    (0.0, [255., 209., 102.]),
-    (0.55, [255., 154., 60.]),
-    (1.0, [255., 93., 93.]),
-];
+const AMBER: Rgb = [255., 209., 102.];
+const ORANGE: Rgb = [255., 154., 60.];
+const WARM: [(f64, Rgb); 3] = [(0.0, AMBER), (0.55, ORANGE), (1.0, [255., 93., 93.])];
 const WHITE: Rgb = [255.; 3];
 const SPARK: Rgb = [255., 243., 176.];
+const DOT: char = '·';
+
+pub(crate) const SPARK_STEP: Duration = Duration::from_millis(220);
+
+/// A pulse from the warm ramp up to the resting spark in the U, then back down.
+pub(crate) fn spark(elapsed: Duration) -> (char, Color) {
+    let step = elapsed.as_millis() / SPARK_STEP.as_millis();
+    match step % 4 {
+        0 => (DOT, colour(ORANGE)),
+        2 => {
+            let (row, col) = CORE;
+            let star = ROWS[row].chars().nth(col).expect("the spark in the U");
+            (star, colour(SPARK))
+        }
+        _ => ('✧', colour(AMBER)),
+    }
+}
+
+fn colour(rgb: Rgb) -> Color {
+    // Python rounds ties to even, and only rounds after all the mixes.
+    let [red, green, blue] = rgb.map(|v| v.round_ties_even() as u8);
+    Color::Rgb(red, green, blue)
+}
 
 fn mix(a: Rgb, b: Rgb, k: f64) -> Rgb {
     let k = k.clamp(0.0, 1.0);
@@ -118,7 +147,7 @@ fn frame(t: Option<f64>) -> Vec<Line<'static>> {
         for (c, mut ch) in row.chars().enumerate() {
             let col = if (r, c) == CORE {
                 if t.is_some_and(|t| t <= 0.62) {
-                    ch = '·';
+                    ch = DOT;
                 }
                 (t.is_none_or(|t| t >= 0.5)).then_some(SPARK)
             } else if ch == ' ' {
@@ -129,9 +158,7 @@ fn frame(t: Option<f64>) -> Vec<Line<'static>> {
                 Some(rest(r, c, ch))
             };
             if let Some(col) = col {
-                // Python rounds ties to even, and only rounds after all the mixes.
-                let [red, green, blue] = col.map(|v| v.round_ties_even() as u8);
-                line.push_span(Span::styled(ch.to_string(), Color::Rgb(red, green, blue)));
+                line.push_span(Span::styled(ch.to_string(), colour(col)));
             } else {
                 line.push_span(" ");
             }
@@ -250,6 +277,7 @@ impl Opening {
 mod tests {
     use super::*;
     use ratatui::layout::Rect;
+    use unicode_width::UnicodeWidthChar;
 
     fn picture(t: Option<f64>) -> Buffer {
         let mut buf = Buffer::empty(Rect::new(0, 0, 44, 8));
@@ -258,9 +286,33 @@ mod tests {
     }
 
     #[test]
-    fn the_clock_starts_at_the_first_draw() {
-        use std::time::Duration;
+    fn the_spark_cycles_through_four_steps() {
+        let dot = ('·', Color::Rgb(255, 154, 60));
+        let outline = ('✧', Color::Rgb(255, 209, 102));
+        let star = ('✦', Color::Rgb(255, 243, 176));
+        for (ms, expected) in [
+            (0, dot),
+            (219, dot),
+            (220, outline),
+            (440, star),
+            (660, outline),
+            (879, outline),
+            (880, dot),
+        ] {
+            assert_eq!(spark(Duration::from_millis(ms)), expected, "{ms} ms");
+        }
+    }
 
+    #[test]
+    fn every_spark_glyph_is_one_column_wide() {
+        for ms in [0, 220, 440, 660] {
+            let (glyph, _) = spark(Duration::from_millis(ms));
+            assert_eq!(glyph.width(), Some(1), "{glyph}");
+        }
+    }
+
+    #[test]
+    fn the_clock_starts_at_the_first_draw() {
         let mut opening = Opening::new(Banner::Animated);
         // Placing the viewport can take time while waiting for a cursor reply.
         let first = Instant::now() + Duration::from_secs(2);

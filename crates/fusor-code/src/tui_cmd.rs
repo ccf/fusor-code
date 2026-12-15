@@ -191,9 +191,7 @@ fn banner(setting: LaunchBanner) -> Option<Banner> {
     if setting == LaunchBanner::Off || std::env::var("TERM").as_deref() == Ok("dumb") {
         return None;
     }
-    let true_colour = std::env::var("COLORTERM")
-        .is_ok_and(|s| s.eq_ignore_ascii_case("truecolor") || s.eq_ignore_ascii_case("24bit"));
-    if !true_colour || std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty()) {
+    if !fusor_tui::true_colour() {
         Some(Banner::Plain)
     } else if setting == LaunchBanner::Static {
         Some(Banner::Static)

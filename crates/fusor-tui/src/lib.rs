@@ -46,7 +46,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::App;
-pub use crate::banner::Banner;
+pub use crate::banner::{Banner, true_colour};
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
@@ -797,6 +797,7 @@ impl<B: Backend> Chat<B> {
         let mut second = tokio::time::interval(Duration::from_secs(1));
         let mut tasks = tokio::time::interval(panel::POLL);
         tasks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pulse = None;
         let mut dirty = true;
         let mut keys_open = true;
         let mut checking = true;
@@ -804,6 +805,20 @@ impl<B: Backend> Chat<B> {
         let mut joined = None;
         let mut ending: Option<JoinHandle<RunReport>> = None;
         let (joined, report) = loop {
+            // Start the clock once per busy stretch. Drop the interval on idle so it
+            // cannot wake the loop, even if the lead stops between two frames.
+            if self.app.busy && !self.app.ending {
+                pulse.get_or_insert_with(|| {
+                    self.app.spark = banner::spark(Duration::ZERO);
+                    let start = tokio::time::Instant::now();
+                    let step = banner::SPARK_STEP;
+                    let mut timer = tokio::time::interval_at(start + step, step);
+                    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    (start, timer)
+                });
+            } else {
+                pulse = None;
+            }
             tokio::select! {
                 ev = events.next(), if keys_open => match ev {
                     Some(Ok(ev)) => { self.on_event(ev); dirty = true; }
@@ -838,6 +853,14 @@ impl<B: Backend> Chat<B> {
                     dirty |= self.app.lift_guard(std::time::Instant::now());
                 }
                 _ = second.tick(), if self.app.tools.is_running() => dirty = true,
+                elapsed = async {
+                    let (start, timer) = pulse.as_mut().expect("guarded");
+                    timer.tick().await;
+                    start.elapsed()
+                }, if pulse.is_some() => {
+                    self.app.spark = banner::spark(elapsed);
+                    dirty |= self.app.shows_spark();
+                }
                 Some(done) = next_resolved(&mut self.landings) => {
                     self.on_resolved(done);
                     dirty = true;

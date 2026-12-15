@@ -325,16 +325,67 @@ fn approval_is_answerable_under_a_pty() {
 }
 
 #[test]
-fn an_unparsable_input_sequence_does_not_freeze_the_chat() {
-    let pair = open(120);
-    let original = pair.master.get_termios().unwrap();
+fn the_spark_pulses_while_the_lead_works() {
+    for env in [&[][..], &[("NO_COLOR", "1")], &[("COLORTERM", "256color")]] {
+        let mut rig = Rig::launch(open(100), false, Rig::home(true, held()), &[], None, env);
+        rig.send("start\r");
+        rig.see("first stream");
+        let first = rig.working_spark();
+        let colour = rig.foreground(&format!("{first} working (")).unwrap();
+        assert_eq!(colour == vt100::Color::Default, !env.is_empty(), "{env:?}");
+        assert_eq!(rig.foreground("working ("), Some(vt100::Color::Default));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while rig.parser.callbacks().drawing || rig.working_spark() == first {
+            assert!(
+                rig.read(deadline).is_ok(),
+                "the spark stayed at {first}:\n{}",
+                rig.screen()
+            );
+        }
+        rig.interrupt_and_quit();
+    }
+}
+
+#[test]
+fn the_spark_goes_when_the_lead_is_done() {
+    let mut rig = finish_working_turn();
+    let history = rig.screen_with_history();
+    assert!(
+        !history.lines().any(|row| row.starts_with(['·', '✧', '✦'])),
+        "{history}"
+    );
+    rig.quit();
+}
+
+#[test]
+fn an_idle_chat_stays_silent() {
+    let mut rig = finish_working_turn();
+    // The synchronized ready frame has ended. Even a redraw of identical cells writes bytes.
+    assert_eq!(
+        rig.bytes.recv_timeout(Duration::from_secs(1)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    rig.quit();
+}
+
+// Let the turn finish normally only after seeing the indicator on a busy frame.
+fn finish_working_turn() -> Rig {
+    let (mut rig, mut release) = gated_tool(open(120));
+    rig.working_spark();
+    writeln!(release, "tool done").unwrap();
+    rig.see("finished the tool");
+    rig.see("ready (");
+    rig
+}
+
+fn gated_tool(pair: PtyPair) -> (Rig, fs::File) {
     let script = vec![
         json!({"type":"tool_use", "id":"b1", "name":"Bash",
             "input":{"command":"read line < gate && echo \"$line\""}}),
         reply("finished the tool"),
     ];
     let mut rig = Rig::spawn(pair, false, script, false);
-    // Hold the tool on a FIFO until the junk is in the PTY. Open both ends here
+    // Hold the tool on a FIFO until the test releases it. Open both ends here
     // so a failure to start the tool can't block the test itself.
     let gate = rig.project.join("gate");
     assert!(
@@ -344,7 +395,7 @@ fn an_unparsable_input_sequence_does_not_freeze_the_chat() {
             .unwrap()
             .success()
     );
-    let mut release = fs::OpenOptions::new()
+    let release = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(gate)
@@ -353,6 +404,14 @@ fn an_unparsable_input_sequence_does_not_freeze_the_chat() {
     rig.see("waiting for your answer");
     rig.send("y");
     rig.see("⋯ Bash");
+    (rig, release)
+}
+
+#[test]
+fn an_unparsable_input_sequence_does_not_freeze_the_chat() {
+    let pair = open(120);
+    let original = pair.master.get_termios().unwrap();
+    let (mut rig, mut release) = gated_tool(pair);
     rig.send("\x1b[999z");
     writeln!(release, "tool done").unwrap();
     rig.see("tool done");
@@ -1313,6 +1372,19 @@ impl Rig {
 
     fn screen(&self) -> String {
         self.parser.screen().contents()
+    }
+
+    fn working_spark(&self) -> char {
+        let screen = self.screen();
+        screen
+            .lines()
+            .find_map(|row| {
+                let mut chars = row.chars();
+                let glyph = chars.next()?;
+                (matches!(glyph, '·' | '✧' | '✦') && chars.as_str().starts_with(" working ("))
+                    .then_some(glyph)
+            })
+            .unwrap_or_else(|| panic!("missing spark before working:\n{screen}"))
     }
 
     fn assert_animated_first_frame(&self) {

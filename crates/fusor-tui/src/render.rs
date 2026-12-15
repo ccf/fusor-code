@@ -50,6 +50,11 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved:
         .map(|r| Line::styled(r, Style::new().add_modifier(Modifier::DIM)))
         .collect();
     Paragraph::new(lines).render(status, frame.buffer_mut());
+    if app.true_colour && app.shows_spark() {
+        // The spark was packed and wrapped with the text. Only its first cell is bright.
+        frame.buffer_mut()[(status.x, status.y)]
+            .set_style(Style::new().fg(app.spark.1).remove_modifier(Modifier::DIM));
+    }
     status
 }
 
