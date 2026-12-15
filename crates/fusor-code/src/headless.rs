@@ -910,6 +910,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         meter,
         requests: _,
         update_check: _,
+        launch_banner: _,
         profile,
         sidekick: _,
         cache_intent: _,

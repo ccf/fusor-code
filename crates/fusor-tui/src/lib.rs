@@ -5,6 +5,7 @@
 
 mod app;
 mod approvals;
+mod banner;
 mod chat_inbox;
 mod commands;
 mod complete;
@@ -45,6 +46,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::App;
+pub use crate::banner::Banner;
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
@@ -98,6 +100,8 @@ pub struct TuiLaunch {
     pub resume: Option<Resumed>,
     /// A release notice to show when the status area has room.
     pub update_notice: Option<String>,
+    /// Present only on the first chat of this process.
+    pub banner: Option<Banner>,
 }
 
 /// Resolves a model's cache intent from the settings, as launch does.
@@ -380,6 +384,7 @@ struct Ended {
 struct Chat<B: Backend> {
     app: App,
     term: Terminal<B>,
+    banner: Option<banner::Opening>,
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
     last_size: Option<ratatui::layout::Size>,
@@ -428,6 +433,7 @@ impl<B: Backend> Chat<B> {
             cache_note,
             resume,
             update_notice,
+            banner,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
@@ -575,6 +581,20 @@ impl<B: Backend> Chat<B> {
             } else {
                 0
             };
+        let (banner, height) = if let Some(mode) = banner
+            && let Ok(size) = backend.size()
+            && size.width >= banner::MIN_WIDTH
+            && size.height >= 18
+        {
+            // On a short delegating screen, keep all eight banner rows visible above
+            // the viewport. The panel already adapts to the space above the editor.
+            (
+                Some(banner::Opening::new(mode)),
+                height.min(size.height - banner::HEIGHT),
+            )
+        } else {
+            (None, height)
+        };
         let term = Terminal::with_options(
             backend,
             TerminalOptions {
@@ -585,6 +605,7 @@ impl<B: Backend> Chat<B> {
         Ok(Self {
             app,
             term,
+            banner,
             recent: Vec::new(),
             last_size: None,
             replay_at: None,
@@ -630,6 +651,7 @@ impl<B: Backend> Chat<B> {
     }
 
     fn on_event(&mut self, ev: Event) {
+        self.finish_banner();
         match ev {
             Event::Key(k) => {
                 self.app.on_key(k);
@@ -649,6 +671,12 @@ impl<B: Backend> Chat<B> {
             }
             Event::Paste(text) => self.app.on_paste(&text),
             _ => {}
+        }
+    }
+
+    fn finish_banner(&mut self) {
+        if let Some(banner) = &mut self.banner {
+            banner.finish();
         }
     }
 
@@ -680,10 +708,11 @@ impl<B: Backend> Chat<B> {
         if let Some(old) = self.last_size.replace(size)
             && old != size
         {
+            self.finish_banner();
             // insert_before needs the new viewport before draw's automatic resize.
             self.term.autoresize().map_err(io)?;
             // Changing only the height can postpone a replay, but never starts one.
-            if old.width != size.width || self.replay_at.is_some() {
+            if (old.width != size.width && !self.recent.is_empty()) || self.replay_at.is_some() {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
             }
         }
@@ -705,6 +734,16 @@ impl<B: Backend> Chat<B> {
     }
 
     fn flush_transcript(&mut self, width: u16) -> std::io::Result<()> {
+        // This includes a resumed session's replay, already waiting on the first draw.
+        if let Some(banner) = &mut self.banner {
+            if banner
+                .draw(&mut self.term)
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+            {
+                return Ok(());
+            }
+            self.banner = None;
+        }
         let start = if self.replay_due() {
             self.replay_at = None;
             0
@@ -761,6 +800,8 @@ impl<B: Backend> Chat<B> {
                     dirty = true;
                 }
                 Some((req, tx)) = recv(&mut self.requests) => {
+                    // The person must see the full prompt and any diff before answering.
+                    self.finish_banner();
                     self.app.on_request(req, tx);
                     dirty = true;
                 }
@@ -797,8 +838,8 @@ impl<B: Backend> Chat<B> {
                 rep = async { ending.as_mut().expect("guarded").await }, if ending.is_some() => {
                     break (joined.take().expect("set with ending"), rep.ok());
                 }
-                _ = tick.tick(), if dirty || self.replay_at.is_some() => {
-                    if dirty || self.replay_due() {
+                _ = tick.tick(), if dirty || self.replay_at.is_some() || self.banner.is_some() => {
+                    if dirty || self.replay_due() || self.banner.as_ref().is_some_and(banner::Opening::due) {
                         let _ = self.draw();
                         dirty = false;
                     }
@@ -924,6 +965,7 @@ impl<B: Backend> Chat<B> {
         };
         // Use the existing viewport. Drawing it again after a missed resize would
         // ask for the cursor position just as we are trying to leave.
+        self.finish_banner();
         let width = self.term.get_frame().area().width;
         let _ = self.flush_transcript(width);
         // The live region is cleared from its top, where the shell's prompt then appears. Not

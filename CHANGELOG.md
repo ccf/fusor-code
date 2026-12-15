@@ -7,6 +7,8 @@ Entries are written for people who use Fusor or script against it.
 
 Nothing has been released yet. This section becomes the notes for the first release.
 
+- Chat opens with an animated Fusor logo. Set `launchBanner` to `"static"` or `"off"` to skip the animation or hide the logo.
+
 ### Cache tiers
 
 - Each provider's prompt-cache tiers go by the provider's own names: `5m` and `1h` for

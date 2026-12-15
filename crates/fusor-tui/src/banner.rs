@@ -1,0 +1,349 @@
+//! The launch wordmark and its "fuse" animation.
+
+use std::time::Instant;
+
+use ratatui::Terminal;
+use ratatui::backend::Backend;
+use ratatui::buffer::Buffer;
+use ratatui::style::Color;
+use ratatui::text::{Line, Span};
+
+use crate::render::draw_lines;
+
+/// The first chat's banner after applying the user's colour and motion preferences.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Banner {
+    Animated,
+    Static,
+    Plain,
+}
+
+pub(crate) const HEIGHT: u16 = 8;
+pub(crate) const MIN_WIDTH: u16 = 45;
+const STEP_MS: u128 = 30;
+const STEPS: u128 = 25;
+
+const ROWS: [&str; 6] = [
+    "███████╗██╗   ██╗███████╗ ██████╗ ██████╗",
+    "██╔════╝██║   ██║██╔════╝██╔═══██╗██╔══██╗",
+    "█████╗  ██║ ✦ ██║███████╗██║   ██║██████╔╝",
+    "██╔══╝  ██║   ██║╚════██║██║   ██║██╔══██╗",
+    "██║     ╚██████╔╝███████║╚██████╔╝██║  ██║",
+    "╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝",
+];
+const TAG: &str = "a lead plans  ·  sidekicks do the legwork";
+
+// The preview includes the blank cell at the end of the first row.
+const WIDTH: usize = 42;
+const U: std::ops::Range<usize> = 8..17;
+const CORE: (usize, usize) = (2, 12);
+
+type Rgb = [f64; 3];
+const COOL: [(f64, Rgb); 4] = [
+    (0.0, [59., 157., 255.]),
+    (0.3, [109., 94., 252.]),
+    (0.65, [180., 77., 245.]),
+    (1.0, [240., 70., 143.]),
+];
+const WARM: [(f64, Rgb); 3] = [
+    (0.0, [255., 209., 102.]),
+    (0.55, [255., 154., 60.]),
+    (1.0, [255., 93., 93.]),
+];
+const WHITE: Rgb = [255.; 3];
+const SPARK: Rgb = [255., 243., 176.];
+
+fn mix(a: Rgb, b: Rgb, k: f64) -> Rgb {
+    let k = k.clamp(0.0, 1.0);
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * k)
+}
+
+fn ramp(stops: &[(f64, Rgb)], t: f64) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    for &[(a, ca), (b, cb)] in stops.array_windows() {
+        if t <= b {
+            return mix(ca, cb, (t - a) / (b - a));
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+fn ease(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn rest(r: usize, c: usize, ch: char) -> Rgb {
+    let col = if U.contains(&c) {
+        ramp(&WARM, r as f64 / 5.0)
+    } else {
+        ramp(&COOL, c as f64 / (WIDTH - 1) as f64)
+    };
+    if ch == '█' {
+        col
+    } else {
+        mix([0.; 3], col, 0.55)
+    }
+}
+
+fn fuse(r: usize, c: usize, ch: char, t: f64) -> Option<Rgb> {
+    let centre = CORE.1 as f64;
+    let reach = ease(t / 0.5);
+    let left = centre * reach;
+    let end = (WIDTH - 1) as f64;
+    let right = end - (end - centre) * reach;
+    let x = c as f64;
+    if x > left && x < right {
+        return None;
+    }
+    let col = rest(r, c, ch);
+    if t < 0.5 {
+        let side = if x <= left { COOL[0].1 } else { COOL[3].1 };
+        let edge = (x - left).abs().min((x - right).abs());
+        let glow = 0.6 * (1.0 - edge / 2.5).max(0.0);
+        return Some(mix(mix(side, col, 0.35), WHITE, glow));
+    }
+    let k = (t - 0.5) / 0.5;
+    let dist = (x - centre).abs();
+    let wave = (1.0 - (dist - k * WIDTH as f64 * 0.9).abs() / 4.0).max(0.0) * (1.0 - k);
+    let heat = if U.contains(&c) {
+        1.0 - ease(k / 0.6)
+    } else {
+        0.0
+    };
+    Some(mix(col, WHITE, (0.55 * wave).max(0.9 * heat)))
+}
+
+/// A time in [0, 1] for fuse, or None for the resting banner.
+fn frame(t: Option<f64>) -> Vec<Line<'static>> {
+    let mut lines = Vec::with_capacity(usize::from(HEIGHT));
+    for (r, row) in ROWS.iter().enumerate() {
+        let mut line = Line::from("  ");
+        for (c, mut ch) in row.chars().enumerate() {
+            let col = if (r, c) == CORE {
+                if t.is_some_and(|t| t <= 0.62) {
+                    ch = '·';
+                }
+                (t.is_none_or(|t| t >= 0.5)).then_some(SPARK)
+            } else if ch == ' ' {
+                None
+            } else if let Some(t) = t {
+                fuse(r, c, ch, t)
+            } else {
+                Some(rest(r, c, ch))
+            };
+            if let Some(col) = col {
+                // Python rounds ties to even, and only rounds after all the mixes.
+                let [red, green, blue] = col.map(|v| v.round_ties_even() as u8);
+                line.push_span(Span::styled(ch.to_string(), Color::Rgb(red, green, blue)));
+            } else {
+                line.push_span(" ");
+            }
+        }
+        lines.push(line);
+    }
+    lines.push(Line::default());
+    let shown = t.map_or(1.0, |t| ease((t - 0.75) / 0.25));
+    lines.push(if shown > 0.0 {
+        let grey = (40.0 + 100.0 * shown) as u8;
+        // The 41-cell tagline centres with one trailing space, trimmed in the preview.
+        Line::styled(format!("  {TAG}"), Color::Rgb(grey, grey, grey + 8))
+    } else {
+        Line::default()
+    });
+    lines
+}
+
+/// Until the banner settles, these are the last eight rows above the inline viewport.
+/// Keep them separate from the transcript tail so a later resize cannot replay the logo.
+pub(crate) struct Opening {
+    mode: Banner,
+    start: Option<Instant>,
+    step: u128,
+    previous: Option<Buffer>,
+}
+
+impl Opening {
+    pub fn new(mode: Banner) -> Self {
+        Self {
+            mode,
+            start: None,
+            step: 0,
+            previous: None,
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if self.mode == Banner::Animated {
+            self.mode = Banner::Static;
+        }
+    }
+
+    pub fn due(&self) -> bool {
+        self.start
+            .is_none_or(|start| start.elapsed().as_millis() / STEP_MS > self.step)
+    }
+
+    // Anchor frame zero to the first paint, after the terminal has answered the
+    // cursor query. Skip late frames instead of extending the animation.
+    fn time_at(&mut self, now: Instant) -> Option<f64> {
+        let start = *self.start.get_or_insert(now);
+        self.step = (now - start).as_millis() / STEP_MS;
+        (self.mode == Banner::Animated && self.step < STEPS)
+            .then_some(self.step as f64 / STEPS as f64)
+    }
+
+    /// Insert once, then repaint only changing cells in place. The usual live draw
+    /// restores the editor cursor. Returns true while transcript insertion must wait.
+    pub fn draw<B: Backend>(&mut self, term: &mut Terminal<B>) -> Result<bool, B::Error> {
+        let area = term.get_frame().area();
+        // Ratatui clears the screen on a horizontal shrink. Don't reinsert a
+        // clipped wordmark if the new terminal is too narrow.
+        if area.width < MIN_WIDTH {
+            return Ok(false);
+        }
+        let t = self.time_at(Instant::now());
+        let mut lines = frame(t);
+        if self.mode == Banner::Plain {
+            for line in &mut lines {
+                *line = Line::from(line.to_string());
+            }
+        }
+
+        if let Some(old) = &mut self.previous
+            && let Some(y) = area.y.checked_sub(HEIGHT)
+        {
+            // On resize the original cells may have moved. Paint the final frame in full.
+            if t.is_none() {
+                old.reset();
+            }
+            let mut next = Buffer::empty(old.area);
+            draw_lines(&lines, &mut next);
+            term.backend_mut()
+                .draw(old.diff_iter(&next).map(|(x, r, cell)| (x, y + r, cell)))?;
+            self.previous = Some(next);
+        } else {
+            // A horizontal shrink clears the screen, including the reserved rows.
+            term.insert_before(HEIGHT, |buf| {
+                draw_lines(&lines, buf);
+                if t.is_some() {
+                    self.previous = Some(buf.clone());
+                }
+            })?;
+        }
+        Ok(t.is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn picture(t: Option<f64>) -> Buffer {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 44, 8));
+        crate::render::draw_lines(&frame(t), &mut buf);
+        buf
+    }
+
+    #[test]
+    fn the_clock_starts_at_the_first_draw() {
+        use std::time::Duration;
+
+        let mut opening = Opening::new(Banner::Animated);
+        // Placing the viewport can take time while waiting for a cursor reply.
+        let first = Instant::now() + Duration::from_secs(2);
+        for (ms, t) in [
+            (0, Some(0.0)),
+            (29, Some(0.0)),
+            (30, Some(0.04)),
+            (749, Some(0.96)),
+            (750, None),
+        ] {
+            assert_eq!(opening.time_at(first + Duration::from_millis(ms)), t);
+        }
+    }
+
+    #[test]
+    fn the_first_frame_shows_only_the_two_edges() {
+        let first = picture(Some(0.0));
+        assert_eq!(first[(2, 0)].fg, Color::Rgb(177, 216, 255));
+        assert_eq!(first[(43, 1)].fg, Color::Rgb(234, 177, 201));
+        for y in 0..8 {
+            for x in 3..43 {
+                assert_eq!(first[(x, y)].symbol(), " ");
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_sides_meet_at_the_u_at_half_time() {
+        let before = picture(Some(0.499));
+        assert_eq!(before[(13, 4)].symbol(), "█");
+        assert_eq!(before[(14, 4)].symbol(), " ");
+        assert_eq!(before[(15, 4)].symbol(), "█");
+        let meeting = picture(Some(0.5));
+        assert_eq!(meeting[(14, 4)].fg, Color::Rgb(255, 242, 237));
+    }
+
+    #[test]
+    fn the_u_flashes_then_cools_to_warm() {
+        for (t, expected) in [
+            (0.5, Color::Rgb(255, 250, 240)),
+            (0.6, Color::Rgb(255, 240, 204)),
+            (0.8, Color::Rgb(255, 209, 102)),
+        ] {
+            assert_eq!(picture(Some(t))[(10, 0)].fg, expected);
+        }
+        // The ripple crosses the O before reaching the R.
+        assert_eq!(picture(Some(0.7))[(28, 0)].fg, Color::Rgb(195, 120, 248));
+        assert_eq!(picture(Some(0.8))[(36, 0)].fg, Color::Rgb(219, 107, 204));
+    }
+
+    #[test]
+    fn the_spark_is_a_dot_then_a_star() {
+        for (t, glyph) in [(0.499, " "), (0.5, "·"), (0.62, "·"), (0.621, "✦")] {
+            assert_eq!(picture(Some(t))[(14, 2)].symbol(), glyph);
+        }
+    }
+
+    #[test]
+    fn the_last_frame_is_the_resting_banner() {
+        assert_eq!(picture(Some(0.75))[(2, 7)].symbol(), " ");
+        assert_eq!(picture(Some(0.8))[(2, 7)].fg, Color::Rgb(50, 50, 58));
+        assert_eq!(frame(Some(1.0)), frame(None));
+    }
+
+    #[test]
+    fn resting_colours_match_the_reference() {
+        let rest = picture(None);
+        // Zero-based coordinates and RGB values from the Python preview.
+        for (r, c, rgb) in [
+            (0, 0, (59, 157, 255)),
+            (0, 7, (48, 67, 139)),
+            (0, 8, (255, 209, 102)),
+            (4, 12, (255, 120, 78)),
+            (5, 9, (140, 51, 51)),
+            (2, 12, (255, 243, 176)),
+            (0, 17, (132, 88, 250)),
+            (0, 26, (177, 78, 245)),
+            (0, 34, (211, 73, 193)),
+            (1, 41, (132, 38, 79)),
+            (7, 0, (140, 140, 148)),
+        ] {
+            assert_eq!(
+                rest[(c + 2, r)].fg,
+                Color::Rgb(rgb.0, rgb.1, rgb.2),
+                "{r},{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_readme_logo_is_the_launch_banner() {
+        let readme = include_str!("../../../README.md");
+        let (_, block) = readme.split_once("```text\n").unwrap();
+        let (logo, _) = block.split_once("\n```").unwrap();
+        assert_eq!(logo, format!("{}\n\n{TAG}", ROWS.join("\n")));
+    }
+}

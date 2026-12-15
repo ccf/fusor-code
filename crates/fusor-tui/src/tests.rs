@@ -147,6 +147,7 @@ pub(crate) fn launch(
         cache_intent: Arc::new(|_| CacheIntent::Long),
         resume: None,
         update_notice: None,
+        banner: None,
     }
 }
 

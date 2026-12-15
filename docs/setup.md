@@ -14,4 +14,15 @@ and Fusor refuses to read the file if group or others can.
 Interactive chat checks the crates.io index for a newer `fusor-code` at most once a day.
 To turn it off, export `FUSOR_NO_UPDATE_CHECK=1` or set `"updateCheck": false` in `~/.fusor/settings.json`.
 
+## Launch banner
+
+The first chat shows the Fusor logo, including when you use `--continue` or `--resume`.
+In `~/.fusor/settings.json`, set `"launchBanner": "static"` to skip the animation
+or `"launchBanner": "off"` to hide the logo. The default is `"animated"`. Typing,
+pasting or resizing the terminal ends the animation immediately.
+
+Colour and animation require `COLORTERM=truecolor` or `COLORTERM=24bit`. Otherwise,
+or when `NO_COLOR` is nonempty, the logo is plain and still. Fusor skips it in
+terminals smaller than 45 columns or 18 rows, with `TERM=dumb`, and in print mode.
+
 [Back to the README](../README.md)

@@ -641,6 +641,7 @@ pub(crate) async fn delegating_at(
         cache_intent: Arc::new(|_| fusor_protocol::CacheIntent::Long),
         resume: resume.map(|_| crate::Resumed::default()),
         update_notice: None,
+        banner: None,
     };
     (l, sup)
 }

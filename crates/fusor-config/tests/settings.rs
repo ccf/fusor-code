@@ -5,8 +5,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use fusor_config::{
-    ConfigPaths, KeyRef, NEVER_READ, ParseReport, ReadFs, RecordingFs, SandboxSettings, Scope,
-    StdFs, TrustState, load_settings,
+    ConfigPaths, KeyRef, LaunchBanner, NEVER_READ, ParseReport, ReadFs, RecordingFs,
+    SandboxSettings, Scope, StdFs, TrustState, load_settings,
 };
 use fusor_protocol::Effort;
 use serde_json::{Value, json};
@@ -1665,6 +1665,40 @@ fn non_object_sandbox_in_other_layers_is_dropped() {
                 "{name} {sandbox}: {report:?}"
             );
         }
+    }
+}
+
+#[test]
+fn only_the_user_can_set_the_launch_banner() {
+    let t = Tree::new();
+    assert_eq!(load(&t, None).0.launch_banner(), LaunchBanner::Animated);
+    write(&t.fusor_project(), json!({ "launchBanner": "animated" }));
+    for (name, expected) in [
+        ("animated", LaunchBanner::Animated),
+        ("static", LaunchBanner::Static),
+        ("off", LaunchBanner::Off),
+    ] {
+        write(&t.fusor_user(), json!({ "launchBanner": name }));
+        let (merged, report) = load(&t, None);
+        assert_eq!(merged.launch_banner(), expected);
+        assert_eq!(
+            report.refused_repo_keys,
+            [key(&t.fusor_project(), "/launchBanner")]
+        );
+        assert!(report.file_errors.is_empty(), "{report:?}");
+    }
+}
+
+#[test]
+fn invalid_launch_banner_values_are_reported_and_skipped() {
+    let t = Tree::new();
+    for invalid in [json!("unknown"), json!(true)] {
+        write(&t.fusor_user(), json!({ "launchBanner": invalid }));
+        let (merged, report) = load(&t, None);
+        assert!(merged.value.get("launchBanner").is_none());
+        assert_eq!(merged.launch_banner(), LaunchBanner::Animated);
+        assert_eq!(report.file_errors.len(), 1, "{report:?}");
+        assert!(report.file_errors[0].1.starts_with("/launchBanner:"));
     }
 }
 
