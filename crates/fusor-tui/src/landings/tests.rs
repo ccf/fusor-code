@@ -164,7 +164,7 @@ async fn apply_lands_and_the_row_clears() {
     );
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(
-        has(&c.committed(), "↳ L1 landed in your working tree"),
+        has(&c.committed(), "  L1 landed in your working tree"),
         "{}",
         c.screen()
     );
@@ -278,7 +278,7 @@ async fn revert_asks_then_restores_the_tree() {
     resolved(&mut c).await;
     assert!(reverted(&fx, &sup));
     assert_eq!(sup.landings().list()[0].state, LandingState::Reverted);
-    assert!(has(&c.committed(), "↳ L1 reverted"), "{}", c.screen());
+    assert!(has(&c.committed(), "  L1 reverted"), "{}", c.screen());
     // The tree is as it was before the task: nothing of it, the person's files untouched.
     assert_eq!(user_file(&fx, "build.rs"), None);
     assert_eq!(user_file(&fx, "done.txt"), None);
@@ -349,7 +349,7 @@ async fn an_immediate_apply_that_holds_again_keeps_the_first_hold_note() {
     ));
     c.draw().unwrap();
     let notes = c.committed().join("\n");
-    assert!(notes.contains("↳ L1 is still held"), "{notes}");
+    assert!(notes.contains("  L1 is still held"), "{notes}");
     assert_eq!(notes.matches("held · L1").count(), 1, "{notes}");
     assert!(notes.contains("held · L1: held as asked"), "{notes}");
     c.quit().await;
@@ -437,7 +437,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     c.on_event(key(KeyCode::Tab));
     c.on_event(key(KeyCode::Char('a')));
     resolved(&mut c).await;
-    assert!(has(&c.committed(), "↳ L1 is still held"), "{}", c.screen());
+    assert!(has(&c.committed(), "  L1 is still held"), "{}", c.screen());
     // Said once: the first hold's note, then the outcome line, not the note again.
     let notes = c
         .committed()
@@ -454,7 +454,7 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     resolved(&mut c).await;
     assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
     assert!(
-        has(&c.committed(), "↳ L1 landed in your working tree: done.txt"),
+        has(&c.committed(), "  L1 landed in your working tree: done.txt"),
         "{}",
         c.screen()
     );
@@ -850,8 +850,13 @@ async fn a_resumed_session_with_held_landings_exits_needs_you() {
         // Nothing here is live or held by a supervisor: no dialog.
         assert!(c.app.quit_dialog.is_none() && c.app.quitting, "{cmd}");
         c.draw().unwrap();
-        // The narrow test screen wraps the note: its rows are joined back.
-        let said = c.committed()[before..].join("");
+        // The note follows one blank row and wraps within the apply command.
+        let rows = c.committed();
+        assert_eq!(rows[before], "");
+        let said: String = rows[before + 1..]
+            .iter()
+            .map(|line| line.strip_prefix("  ").expect("indented note"))
+            .collect();
         let addr = format!("{}/L1", id.tag());
         assert!(
             said.contains(&format!("{addr} stays held"))
@@ -900,7 +905,7 @@ async fn each_quit_choice_waits_for_a_resolve_in_flight() {
             assert!(!c.app.quitting && c.app.quit_dialog.is_none());
             drop(gate);
             resolved(&mut c).await;
-            assert!(has(&c.committed(), "↳ L1 landed in your working tree"));
+            assert!(has(&c.committed(), "  L1 landed in your working tree"));
             assert_eq!(user_file(&fx, "done.txt").as_deref(), Some("done\n"));
             c.quit().await;
             continue;

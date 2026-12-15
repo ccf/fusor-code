@@ -456,6 +456,77 @@ fn approval_is_answerable_under_a_pty() {
 }
 
 #[test]
+fn without_true_colour_the_mark_is_ansi_blue_and_with_no_color_it_is_plain() {
+    for (env, colour) in [
+        (&[("COLORTERM", "256color")][..], vt100::Color::Idx(4)),
+        (&[("NO_COLOR", "1")], vt100::Color::Default),
+        (&[], vt100::Color::Rgb(59, 157, 255)),
+    ] {
+        let home = Rig::home(true, vec![reply("streaming")]);
+        let mut rig = Rig::launch(open(80), false, home, &[], None, env);
+        rig.send("start\r");
+        rig.see("streaming");
+        assert_eq!(rig.foreground("● streaming"), Some(colour), "{env:?}");
+        assert_eq!(rig.foreground("streaming"), Some(vt100::Color::Default));
+        rig.send("\x1b");
+        rig.see("interrupted");
+        rig.see("ready (");
+        assert_eq!(rig.foreground("● streaming"), Some(colour), "{env:?}");
+        rig.quit();
+    }
+}
+
+#[test]
+fn the_summary_is_committed_once() {
+    // Push the entire run off screen. A count committed early would remain in history.
+    let script = vec![
+        json!({"type":"tool_use", "id":"r1", "name":"Read", "input":{"file_path":"a.txt"}}),
+        json!({"type":"tool_use", "id":"g1", "name":"Glob", "input":{"pattern":"*.txt"}}),
+        json!({"type":"tool_use", "id":"r2", "name":"Read", "input":{"file_path":"b.txt"}}),
+        reply(&format!("{}done reading", "closing prose\n".repeat(30))),
+    ];
+    let mut rig = Rig::start(80, false, script);
+    for name in ["a.txt", "b.txt"] {
+        fs::write(rig.project.join(name), name).unwrap();
+    }
+    rig.send("read files\r");
+    rig.see("done reading");
+    rig.see("ready (");
+    rig.quit();
+    let history = rig.screen_with_history();
+    let rows: Vec<_> = history
+        .lines()
+        .map(str::trim_end)
+        .skip_while(|line| *line != "› read files")
+        .take_while(|line| !line.contains("closing prose"))
+        .collect();
+    assert_eq!(
+        rows,
+        ["› read files", "", "  Read 2 files, searched 1 pattern", ""],
+        "{history}"
+    );
+}
+
+#[test]
+fn a_running_call_uses_the_working_spark() {
+    let (mut rig, mut release) = gated_tool(open(120));
+    let spark = rig.working_spark();
+    let running = format!("{spark} Bash(read line < gate && echo \"$line\")");
+    let screen = rig.screen();
+    assert!(screen.lines().any(|l| l.trim_end() == running), "{screen}");
+    writeln!(release, "tool done").unwrap();
+    rig.see("finished the tool");
+    rig.see("ready (");
+    let history = rig.screen_with_history();
+    assert!(
+        history.contains("✓ Bash(read line < gate && echo \"$line\") · "),
+        "{history}"
+    );
+    assert!(!history.contains(&running), "{history}");
+    rig.quit();
+}
+
+#[test]
 fn the_spark_pulses_while_the_lead_works() {
     for env in [&[][..], &[("NO_COLOR", "1")], &[("COLORTERM", "256color")]] {
         let mut rig = Rig::launch(open(100), false, Rig::home(true, held()), &[], None, env);
@@ -534,7 +605,12 @@ fn gated_tool(pair: PtyPair) -> (Rig, fs::File) {
     rig.send("start\r");
     rig.see("waiting for your answer");
     rig.send("y");
-    rig.see("⋯ Bash");
+    rig.wait_for("running Bash", |rig| {
+        rig.screen().lines().any(|line| {
+            line.strip_prefix(['⋅', '✧', '✦'])
+                .is_some_and(|rest| rest.starts_with(" Bash("))
+        })
+    });
     (rig, release)
 }
 

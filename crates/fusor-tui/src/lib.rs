@@ -801,6 +801,9 @@ impl<B: Backend + Clone> Chat<B> {
                 return Ok(());
             }
             self.banner = None;
+            if width >= banner::MIN_WIDTH {
+                self.app.transcript.after_banner();
+            }
         }
         let start = if self.replay_due() {
             self.replay_at = None;
@@ -810,7 +813,7 @@ impl<B: Backend + Clone> Chat<B> {
         };
         self.recent.extend(self.app.transcript.take_pending());
         if start < self.recent.len() {
-            let lines = row_lines(&self.recent[start..], width);
+            let lines = row_lines(&self.recent[start..], width, &self.app);
             self.recent
                 .drain(..self.recent.len().saturating_sub(resume::TAIL_LINES));
             if full_height {
@@ -835,8 +838,6 @@ impl<B: Backend + Clone> Chat<B> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // How often a prompt is checked for an asker that stopped waiting.
         let mut withdrawn = tokio::time::interval(Duration::from_millis(100));
-        // The running tool calls' clocks.
-        let mut second = tokio::time::interval(Duration::from_secs(1));
         let mut tasks = tokio::time::interval(panel::POLL);
         tasks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pulse = None;
@@ -881,14 +882,13 @@ impl<B: Backend + Clone> Chat<B> {
                     dirty |= self.app.withdraw();
                     dirty |= self.app.lift_guard(std::time::Instant::now());
                 }
-                _ = second.tick(), if self.app.tools.is_running() => dirty = true,
                 elapsed = async {
                     let (start, timer) = pulse.as_mut().expect("guarded");
                     timer.tick().await;
                     start.elapsed()
                 }, if pulse.is_some() => {
                     self.app.spark = banner::spark(elapsed);
-                    dirty |= self.app.shows_spark();
+                    dirty |= self.app.shows_spark() || self.app.tools.is_running();
                 }
                 Some(done) = next_resolved(&mut self.landings) => {
                     self.on_resolved(done);
@@ -1012,9 +1012,7 @@ impl<B: Backend + Clone> Chat<B> {
                 }),
             };
         }
-        self.app.transcript.finish();
-        let unfinished = self.app.tools.finish();
-        self.app.transcript.rows(unfinished);
+        self.app.transcript.unfinished(&mut self.app.tools);
         let quit = self.app.quitting
             && !self.cancel.is_cancelled()
             && outcome == Some(TurnOutcome::Interrupted);

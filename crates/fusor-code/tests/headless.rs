@@ -96,6 +96,25 @@ fn print_mode_has_no_banner() {
 }
 
 #[test]
+fn print_mode_output_is_unchanged() {
+    let env = Env::new();
+    fs::write(env.repo.path().join("a.txt"), "hello\n").unwrap();
+    env.respond_then(
+        tool_call(
+            "r1",
+            "Read",
+            json!({"file_path": "a.txt"}),
+            usage(10, 0, 0, 5),
+        ),
+        end_turn("**hello**\n- from `a.txt`", usage(10, 0, 0, 5)),
+    );
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"**hello**\n- from `a.txt`\n");
+    assert_eq!(events(&env.log(), "tool_call")[0]["name"], "Read");
+}
+
+#[test]
 fn text_output_prints_the_final_message() {
     let env = Env::new();
     env.respond(end_turn("hello there", usage(10, 0, 0, 5)));

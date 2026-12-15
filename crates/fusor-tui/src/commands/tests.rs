@@ -506,8 +506,11 @@ fn land_is_a_listed_command() {
     type_into(&mut a, "/help");
     key(&mut a, KeyCode::Enter);
     let help = texts(&a.transcript.take_pending());
-    assert!(help.iter().any(|l| l.starts_with("  /land ")), "{help:?}");
-    assert!(help.iter().any(|l| l.starts_with("  /resume ")), "{help:?}");
+    assert!(help.iter().any(|l| l.starts_with("    /land ")), "{help:?}");
+    assert!(
+        help.iter().any(|l| l.starts_with("    /resume ")),
+        "{help:?}"
+    );
     type_into(&mut a, "/res");
     key(&mut a, KeyCode::Tab);
     assert_eq!(a.editor.text(), "/resume ");
@@ -515,7 +518,10 @@ fn land_is_a_listed_command() {
     type_into(&mut a, "/land");
     key(&mut a, KeyCode::Enter);
     let said = texts(&a.transcript.take_pending());
-    assert_eq!(said, ["delegation is off: this session has no landings"]);
+    assert_eq!(
+        said,
+        ["", "  delegation is off: this session has no landings"]
+    );
     assert_eq!(a.notice, None);
 }
 

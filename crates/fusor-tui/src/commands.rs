@@ -138,9 +138,7 @@ pub fn run(app: &mut App, line: &str) {
 }
 
 fn notes(app: &mut App, lines: &[String]) {
-    for l in lines {
-        app.transcript.aside_note(l);
-    }
+    app.transcript.aside_note(&lines.join("\n"));
 }
 
 fn help(app: &mut App) {

@@ -24,7 +24,7 @@ use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::status::{Status, pack};
 use crate::tool_rows::ToolRows;
-use crate::transcript::Transcript;
+use crate::transcript::{Kind, Row, Transcript};
 
 /// How far the person is in answering the prompt on screen.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -222,8 +222,8 @@ impl App {
         let completing = key.code == KeyCode::Tab && self.editor.text().starts_with('/');
         if !ctrl && !completing && self.landings.takes_key(&key, now) {
             let (took, lines) = self.landings.on_key(key);
-            for l in &lines {
-                self.transcript.aside_note(l);
+            if !lines.is_empty() {
+                self.transcript.aside_note(&lines.join("\n"));
             }
             if took {
                 return;
@@ -257,10 +257,7 @@ impl App {
             KeyCode::Char('a') if ctrl => self.editor.home(),
             KeyCode::Char('e') if ctrl => self.editor.end(),
             KeyCode::Char('u') if ctrl => self.editor.clear_to_start(),
-            KeyCode::Char('o') if ctrl => {
-                let rows = self.tools.toggle();
-                self.transcript.aside(rows);
-            }
+            KeyCode::Char('o') if ctrl => self.transcript.toggle(&mut self.tools),
             KeyCode::Char(c) if !ctrl => self.editor.insert(c),
             KeyCode::Tab => {
                 if let Some(t) = commands::complete(self.editor.text()) {
@@ -373,7 +370,12 @@ impl App {
     /// A resolve of a held landing finished: the transcript says how.
     pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
         let line = self.landings.resolved(done);
-        self.transcript.aside_note(&line);
+        if done.2.is_err() {
+            // Keep the error's ↳ in the marker column.
+            self.transcript.aside([Row::new(Kind::Note, line)]);
+        } else {
+            self.transcript.aside_note(line.trim_start_matches("↳ "));
+        }
         if let (id, _, Ok(fusor_supervisor::landing::LandingOutcome::Held { .. })) = done {
             self.said_held = Some(*id);
         }
@@ -421,6 +423,7 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
+        self.transcript.close_run();
         self.landings.clear_focus();
         if quiet_long_enough(self.last_key, now) {
             self.bell = true;
@@ -449,8 +452,8 @@ impl App {
             format!("why: {}", req.reason),
             format!("in: {}", req.cwd.display()),
         ];
-        self.transcript.prompt_card(&card);
-        self.transcript.aside(crate::diff::for_request(&req));
+        self.transcript
+            .prompt_card(&card, crate::diff::for_request(&req));
     }
 
     /// A key while a prompt is on screen: `y` Yes, `a` Yes and don't ask again (a command
@@ -531,7 +534,7 @@ impl App {
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
             self.transcript.aside_note(&format!(
-                "↳ allowed, and not asked again{whom} · {} {}",
+                "allowed, and not asked again{whom} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
             ));
@@ -546,10 +549,10 @@ impl App {
         self.prompt = PromptInput::Choosing;
         self.notice = None;
         let note = match &answer {
-            Answer::Yes => "↳ allowed".to_owned(),
-            Answer::YesRule { .. } => "↳ allowed, and not asked again".to_owned(),
-            Answer::No { comment: None } => "↳ denied".to_owned(),
-            Answer::No { comment: Some(c) } => format!("↳ denied: {c}"),
+            Answer::Yes => "allowed".to_owned(),
+            Answer::YesRule { .. } => "allowed, and not asked again".to_owned(),
+            Answer::No { comment: None } => "denied".to_owned(),
+            Answer::No { comment: Some(c) } => format!("denied: {c}"),
         };
         if let Some(req) = self.approvals.answer(answer) {
             self.transcript.aside_note(&format!(
@@ -597,9 +600,9 @@ impl App {
                 before,
                 existing,
             } => {
-                self.transcript.block_done();
                 // An asked file change's prompt showed its diff.
                 let asked = matches!(decision, Decision::Ask { .. });
+                self.transcript.tool_started(&name, asked);
                 self.tools
                     .call(&id, &name, input, (before, existing), asked, &self.cwd);
             }
@@ -608,9 +611,11 @@ impl App {
                 content,
                 is_error,
             } => {
-                let rows = self.tools.result(&id, is_error, &content);
-                self.transcript.rows(rows);
+                self.transcript
+                    .tool_result(&mut self.tools, &id, is_error, content, None);
             }
+            // This accounts for a model response before its tools execute. Only
+            // the end of the person's turn closes a run of tool-only responses.
             LiveEvent::TurnDone { usage, .. } => {
                 self.status.context = Some(usage.prompt_tokens());
                 self.transcript.attempt_done();
@@ -618,7 +623,7 @@ impl App {
             // "Would stop here": the lead is idle unless a message is already waiting for it.
             // Nothing is drawn for the pause itself, since most pauses end the run at once.
             LiveEvent::Paused(Pause::EndTurn) => {
-                self.transcript.block_done();
+                self.transcript.finish();
                 self.interrupting = false;
                 if let Some(text) = self.send_after.take() {
                     // The turn ended before the send-now's interrupt reached it: that fire
@@ -672,7 +677,7 @@ impl App {
                     self.send(text);
                 }
             }
-            LiveEvent::Paused(_) => {}
+            LiveEvent::Paused(_) => self.transcript.finish(),
             // A new turn: the person's messages, or a task's result, resumed the lead.
             LiveEvent::Resumed => self.busy = true,
             // The supervisor refused them: back to the editor, before any draft, with why.
