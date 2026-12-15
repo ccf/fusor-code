@@ -1,13 +1,11 @@
-```text
-███████╗██╗   ██╗███████╗ ██████╗ ██████╗
-██╔════╝██║   ██║██╔════╝██╔═══██╗██╔══██╗
-█████╗  ██║   ██║███████╗██║   ██║██████╔╝
-██╔══╝  ██║   ██║╚════██║██║   ██║██╔══██╗
-██║     ╚██████╔╝███████║╚██████╔╝██║  ██║
-╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fusor-logo-dark.svg" />
+    <img src="docs/assets/fusor-logo-light.svg" alt="Fusor" width="640" />
+  </picture>
+</p>
 
-a lead plans  ·  sidekicks do the legwork
-```
+<p align="center"><em>a lead plans · sidekicks do the legwork</em></p>
 
 **Fusor** is a coding agent for your terminal. A frontier lead model plans the work and
 makes the decisions. It hands the token-heavy tasks, such as searching, reading, editing
