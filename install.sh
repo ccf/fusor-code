@@ -74,7 +74,9 @@ mv "$tmp/fusor" "$dir/.fusor.new.$$"
 chmod 755 "$dir/.fusor.new.$$"
 mv "$dir/.fusor.new.$$" "$dir/fusor"
 
-echo "Installed $("$dir/fusor" --version) to $dir/fusor"
+# A binary that cannot start here (an older glibc, a noexec mount) is not an install.
+installed="$("$dir/fusor" --version)" || fail "installed $dir/fusor, but it does not run on this machine"
+echo "Installed $installed to $dir/fusor"
 case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "Add $dir to your PATH to run it as 'fusor'." ;;
