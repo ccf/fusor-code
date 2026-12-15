@@ -841,6 +841,22 @@ fn a_line_typed_while_quitting_reaches_the_shell() {
 }
 
 #[test]
+fn a_reader_stalled_before_its_read_does_not_swallow_a_line_typed_while_quitting() {
+    let mut rig = Rig::shell(
+        r#"FUSOR_RIG_STALL_READER=40 FUSOR_RIG_WAIT=finish "$@" && { printf 'shell ready\n'; read l; printf 'GOT[%s]' "$l"; }"#,
+        vec![],
+    );
+    rig.send("\x04");
+    rig.see("[rig finish]");
+    rig.send("hello\n");
+    rig.see("shell ready");
+    // Unblock read even if fusor swallowed the first line.
+    rig.send("second\n");
+    rig.wait_for_exit(0);
+    assert!(rig.output.contains("GOT[hello]"), "{}", rig.screen());
+}
+
+#[test]
 fn a_line_typed_between_chats_is_not_sent() {
     let mut rig = Rig::shell(
         r#"FUSOR_RIG_WAIT=between exec "$@""#,

@@ -2252,6 +2252,30 @@ fn ctrl_o_mid_line_keeps_the_answer_line_whole() {
 }
 
 #[tokio::test]
+async fn quitting_waits_only_briefly_for_a_stuck_reader() {
+    let mut input = Input {
+        events: Some(mpsc::channel(1).1),
+        ..Input::default()
+    };
+    let events = input.events();
+    std::thread::scope(|scope| {
+        let _stuck = events.reading.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let start = Instant::now();
+            drop(events);
+            let _ = tx.send(start.elapsed());
+        });
+        // A blocking lock would hang the test if we waited forever here.
+        let elapsed = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(
+            (90..=150).contains(&elapsed.as_millis()),
+            "waited {elapsed:?}"
+        );
+    });
+}
+
+#[tokio::test]
 async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
     let key = |c| {
         Ok(Event::Key(KeyEvent::new(
