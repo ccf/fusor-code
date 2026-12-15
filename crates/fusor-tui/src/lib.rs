@@ -179,6 +179,12 @@ impl Stream for Events<'_> {
     }
 }
 
+/// How long a chat that is letting go of input waits for the reader to leave its read. A
+/// reader that is only slow needs a few milliseconds; on a starved machine a 100 ms bound
+/// was not enough and a typed line was read after the chat had let go. A reader stuck in
+/// a read delays quit by this much, once.
+const READER_WAIT: Duration = Duration::from_millis(250);
+
 impl Drop for Events<'_> {
     fn drop(&mut self) {
         self.paused.store(true, Ordering::Release);
@@ -188,7 +194,7 @@ impl Drop for Events<'_> {
         // behind crossterm's own lock): it may then still read what is typed next.
         let start = Instant::now();
         while let Err(TryLockError::WouldBlock) = self.reading.try_lock() {
-            if start.elapsed() >= Duration::from_millis(100) {
+            if start.elapsed() >= READER_WAIT {
                 break;
             }
             std::thread::sleep(Duration::from_millis(1));
