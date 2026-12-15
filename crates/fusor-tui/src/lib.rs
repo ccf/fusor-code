@@ -23,8 +23,8 @@ mod tool_rows;
 mod transcript;
 
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event};
@@ -130,6 +130,7 @@ pub struct ChatEnd {
 pub struct Input {
     events: Option<mpsc::Receiver<Stamped>>,
     paused: Arc<AtomicBool>,
+    reading: Arc<Mutex<()>>,
     /// Which reader's turn it is. Each chat or picker takes the next number, and an
     /// event read during an earlier turn is dropped, not handed to the next reader.
     turn: Arc<AtomicU64>,
@@ -144,6 +145,7 @@ struct Events<'a> {
     rx: &'a mut mpsc::Receiver<Stamped>,
     turn: u64,
     paused: &'a AtomicBool,
+    reading: &'a Mutex<()>,
     hangup: tokio::time::Interval,
 }
 
@@ -180,6 +182,17 @@ impl Stream for Events<'_> {
 impl Drop for Events<'_> {
     fn drop(&mut self) {
         self.paused.store(true, Ordering::Release);
+        // Wait out a read that passed the pause check. A malformed sequence
+        // can block crossterm indefinitely, so quit must be able to give up. The
+        // bound also ends the wait for a reader that is only slow (descheduled, or
+        // behind crossterm's own lock): it may then still read what is typed next.
+        let start = Instant::now();
+        while let Err(TryLockError::WouldBlock) = self.reading.try_lock() {
+            if start.elapsed() >= Duration::from_millis(100) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -190,6 +203,7 @@ impl Input {
         let rx = self.events.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel(64);
             let paused = self.paused.clone();
+            let reading = self.reading.clone();
             let turns = self.turn.clone();
             // Crossterm's poll itself reads bytes. Don't leave it waiting for
             // the next key across a pause. An input sequence crossterm can't
@@ -201,6 +215,11 @@ impl Input {
                 const IDLE: Duration = Duration::from_millis(15);
                 let stdin = std::io::stdin();
                 let mut wait = Duration::ZERO;
+                let mut pending = Vec::new();
+                #[cfg(all(feature = "test-rig", debug_assertions))]
+                let stall = std::env::var("FUSOR_RIG_STALL_READER")
+                    .ok()
+                    .and_then(|ms| ms.parse().ok());
                 while !tx.is_closed() {
                     if paused.load(Ordering::Acquire) {
                         std::thread::sleep(IDLE);
@@ -211,26 +230,50 @@ impl Input {
                     if fusor_tools::poll_input(&stdin, wait).is_err() {
                         break;
                     }
+                    let guard = reading.lock().unwrap();
                     if paused.load(Ordering::Acquire) || tx.is_closed() {
                         continue;
                     }
                     // Stamp before reading: an event read in one turn and sent
                     // after the next has started still belongs to the old one.
                     let turn = turns.load(Ordering::Acquire);
-                    // Even with no new bytes there may be a resize or more
-                    // keys buffered by the last read or cursor query.
-                    let next = match event::poll(Duration::ZERO) {
-                        Ok(false) => {
-                            wait = IDLE;
-                            continue;
+                    #[cfg(all(feature = "test-rig", debug_assertions))]
+                    if let Some(ms) = stall {
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
+                    // Allow a full crossterm tty buffer (1024 bytes) of keys
+                    // on this turn, but yield the lock under continuous input.
+                    wait = IDLE;
+                    let mut failed = false;
+                    for _ in 0..1024 {
+                        let next = match event::poll(Duration::ZERO) {
+                            Ok(false) => break,
+                            Ok(true) => event::read(),
+                            Err(e) => Err(e),
+                        };
+                        wait = Duration::ZERO;
+                        failed = next.is_err();
+                        // Deliver in order before another poll can stall. With the
+                        // channel full, stop reading: the event is sent once the lock
+                        // is released, so a later read that blocks cannot strand it.
+                        match tx.try_reserve() {
+                            Ok(slot) => slot.send((turn, next)),
+                            Err(_) => {
+                                pending.push(next);
+                                break;
+                            }
                         }
-                        Ok(true) if paused.load(Ordering::Acquire) => continue,
-                        Ok(true) => event::read(),
-                        Err(e) => Err(e),
-                    };
-                    wait = Duration::ZERO;
-                    let failed = next.is_err();
-                    if tx.blocking_send((turn, next)).is_err() || failed {
+                        if failed {
+                            break;
+                        }
+                    }
+                    drop(guard);
+                    for next in pending.drain(..) {
+                        if tx.blocking_send((turn, next)).is_err() {
+                            return;
+                        }
+                    }
+                    if failed {
                         break;
                     }
                 }
@@ -243,6 +286,7 @@ impl Input {
             rx,
             turn,
             paused: &self.paused,
+            reading: &self.reading,
             hangup,
         }
     }
