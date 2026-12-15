@@ -1,0 +1,75 @@
+# Unattended runs
+
+How `fusor -p` runs one prompt with no one at the keyboard, what its flags do, and what its
+exit code and JSON result tell a script.
+
+`fusor -p PROMPT --land in-place` runs one prompt unattended. The lead model
+plans the work and hands tasks to a sidekick model. Each task runs in its own
+checkout outside your repo. Its acceptance commands must pass and the lead must
+accept its diff before it merges into a private integration branch. The lead's
+own edits go straight into your working tree, as in a lead-only run; the
+sidekicks' merged work reaches it only at the end of the run.
+
+- `--land in-place` runs the final gates on the merged work, then writes it
+  into your working tree. `--land hold` runs the same gates and records the
+  result as a held landing for you to apply later. With `-p`, choose one of
+  these modes unless you pass `--no-delegate`.
+- `--no-delegate` runs the lead alone, with no delegation tools or prompt.
+  The lead edits your working tree directly. If you also pass `--land`, Fusor
+  warns you and ignores it. The lead also runs alone outside a git repo, in a
+  repo Fusor does not support yet (a partial clone, a sparse checkout or
+  `core.autocrlf=true`), or when the first snapshot of your tree fails. Fusor
+  prints one line saying why, and the JSON result records it in
+  `fusor.delegation`.
+- `--model ID` and `--sidekick-model ID` pick the lead and sidekick models,
+  as an alias or `provider:model`. Without them, the lead is the `lead.model`
+  setting in `~/.fusor/settings.json`, else Claude Code's `model` setting; the
+  sidekick is the `sidekick.model` setting. Anything left unnamed comes from
+  the default pairing, chosen by the keys present: Anthropic and OpenAI keys
+  give Opus 5.5 with GPT-6 Luna; otherwise an OpenRouter key gives the same
+  pair through OpenRouter; otherwise an Anthropic key gives Opus 5.5 with Haiku
+  5.5. Every model needs a price.
+- `--approve-exec-config` approves changes to executable config, such as build
+  scripts, git hooks and CI files, before the run starts. Without it, an
+  unattended run parks a task that changes them, and the run exits 7. The flag
+  changes nothing else: deny rules, the protected paths of tool calls and the
+  acceptance-command checks still apply, and a removed test or an overridden
+  gate still holds the final landing. It is for eval and CI runs only, needs
+  `-p`, and is recorded in the session and in the JSON result.
+
+Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
+`$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`. Fusor refuses
+a tasks root inside or around your repo or its own directories, and exits 2
+naming the setting to change.
+
+Other flags that matter for an unattended run:
+
+- `--output-format text|json|stream-json`: the final message; one result object; or one
+  line per session log event as it is written, then the result object.
+- `--max-turns N` stops after that many model turns. `--max-budget-usd N` stops before a
+  request once the session has spent that many US dollars.
+- `--effort` sets the lead's reasoning effort. `--level standard|max` sets both models'
+  efforts and the delegation limits.
+- `--permission-mode` takes `default`, `acceptEdits`, `plan`, `dontAsk` or
+  `bypassPermissions`.
+- `--settings FILE` applies a settings file over user and project settings.
+- `--trust` trusts the project for this run only, without recording it.
+- With `-p` and no prompt, the prompt is read from stdin when stdin is not a terminal.
+
+Exit codes: 0 done, 1 failed, 2 usage, 3 untrusted project, 4 paused, 5 turn or
+spend limit reached, 6 refused, 7 the run left something for you (a parked
+task, a held or unwritten landing, or failed final gates), 130 interrupted.
+
+With delegation, the `--output-format json` result says what the run left for
+you under `fusor.outcome`: `needs_you` is true when it exits 7, and `left`
+names why. `left.parked` and `left.queued` list the tasks parked or still in
+the merge queue. `left.landings` lists the landings left held, tree-moved,
+interrupted or queued, each with its `address` for `fusor land`, its `state`
+and, when held, its `reason`. `left.pending` lists the merged tasks that no
+landing records yet, each with why its run did not land it (`not_landed`).
+`left.final_gates_failed`, `left.final_refused` (the reason, or null) and
+`left.stopped` say whether the final gates failed, the final landing was
+refused or the supervisor stopped. A run whose turn completed keeps `subtype:
+success` and `fusor.outcome.kind: completed` even when it exits 7.
+
+[Back to the README](../README.md)

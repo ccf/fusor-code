@@ -4,7 +4,7 @@
 
 1. Install [rustup](https://rustup.rs). The toolchain and components pinned in
    `rust-toolchain.toml` are installed on first build.
-2. Install cargo-deny for the licence check: `cargo install cargo-deny --locked`.
+2. Install cargo-deny for the dependency checks: `cargo install cargo-deny --locked`.
 3. Enable the repository's git hooks:
 
    ```sh
@@ -17,14 +17,21 @@
 
 ## Checks
 
-CI runs these on Ubuntu 24.04 and macOS for every pull request:
+CI runs these on Ubuntu 24.04 and macOS for every pull request and every push to `main`:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo deny check licenses
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo test --locked -p fusor-tui --features test-rig --test terminal
+cargo deny check
 ```
+
+It also runs clippy with the terminal-rig feature on, the cgroup tests on Linux, and
+`node --test npm/*.test.js` for the npm launcher.
+
+`cargo deny check` covers advisories as well as licences, so a newly published advisory
+fails every open pull request until it is fixed or ignored in `deny.toml` with a reason.
 
 Dependencies must be licensed under Apache-2.0, MIT, BSD-2-Clause,
 BSD-3-Clause, ISC, Unicode-3.0 or Zlib. `deny.toml` rejects anything else.
