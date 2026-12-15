@@ -112,11 +112,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          G=/sys/fs/cgroup/fusor-ci
-          sudo mkdir $G
-          sudo chown -R "$USER" $G
-          sudo chown "$USER" $G/cgroup.procs $G/cgroup.subtree_control
-          echo $$ | sudo tee $G/cgroup.procs
+          # A self-hosted machine may outlive the job: name the cgroup after the run and
+          # remove it at the end, so the next run on the same machine can make its own.
+          G=/sys/fs/cgroup/fusor-ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT
+          home=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+          cleanup() {
+            echo $$ | sudo tee "$home/cgroup.procs" >/dev/null || true
+            sudo rmdir "$G" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sudo mkdir "$G"
+          sudo chown -R "$USER" "$G"
+          sudo chown "$USER" "$G/cgroup.procs" "$G/cgroup.subtree_control"
+          echo $$ | sudo tee "$G/cgroup.procs"
           FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-tools --test cgroup
           FUSOR_CGROUP_REQUIRED=1 cargo test --locked -p fusor-supervisor --test reconcile \
             -- --exact reconcile_kills_a_journalled_cgroups_members 2>&1 | tee "$RUNNER_TEMP/reconcile.log"
