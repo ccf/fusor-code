@@ -151,7 +151,7 @@ fn main() -> ExitCode {
 
 /// On Linux, marks the process non-dumpable, so other processes of the same user, tool
 /// commands included, cannot read its memory or `/proc/<pid>/environ`, which holds the
-/// provider key. macOS has no equivalent: see "Security notes" in the README.
+/// provider key. macOS has no equivalent: see `docs/security-notes.md`.
 fn deny_environment_reads() {
     #[cfg(target_os = "linux")]
     if let Err(e) =
