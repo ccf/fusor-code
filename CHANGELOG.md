@@ -14,7 +14,9 @@ Nothing has been released yet. This section becomes the notes for the first rele
 - `fusor stats` heads each cache-write column with the tier name.
 - `fusor stats --json`, and `fusor.model_usage` in `fusor -p --output-format json`, report
   `cache_writes: {"<tier>": tokens}` on every model, provider subtotal and total.
-- `providers.<id>.cacheTtl` accepts `short`, `long`, or one of that provider's tier names.
+- `providers.<id>.cacheTtl` accepts `short` or `long` for every provider. It also accepts
+  `5m` and `1h` for Anthropic, `30m` and `12h` for OpenAI, and all four for OpenRouter.
+  It does not accept `auto`.
 - Your own `~/.fusor/prices.json` may give write rates as `cache_write: {"<tier>": rate}`.
   The older `cache_write_5m` and `cache_write_1h` keys still load. For a model whose only
   tier is `auto`, `cache_write_5m` is its write rate and `cache_write_1h` is not used.
@@ -24,6 +26,14 @@ Nothing has been released yet. This section becomes the notes for the first rele
 - `cache_write_5m` and `cache_write_1h` in `fusor stats --json` and in `fusor.model_usage`.
   They are the sums of the short tiers and of the long tiers, and will be removed in the
   release after the first. Read `cache_writes`.
+  For a model whose only tier is `auto`, writes count in `cache_write_5m` even with `long`
+  pinned. This includes writes that older logs recorded as `1h`, which builds before the
+  first release counted in `cache_write_1h`.
+
+### Dependencies
+
+- `chrono` is replaced by `time`. Every timestamp Fusor writes keeps its exact form.
+  With an invalid `TZ` value, rate-limit wait and reset times are shown in UTC.
 
 ### For scripts
 
