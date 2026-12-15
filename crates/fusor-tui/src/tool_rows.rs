@@ -285,10 +285,12 @@ impl ToolRows {
     }
 }
 
-/// Output hangs from its call. Preserve indentation in the text itself.
+/// Trim blank lines before counting the preview, keeping indentation and internal blanks.
 pub fn output_rows(content: &str) -> Vec<Row> {
     content
+        .trim_end()
         .lines()
+        .skip_while(|line| line.trim().is_empty())
         .enumerate()
         .map(|(i, line)| {
             let indent = if i == 0 { "  └ " } else { "    " };
@@ -496,6 +498,37 @@ mod tests {
         // Short output is shown whole, with no count.
         bash(&mut t, "t2");
         assert_eq!(texts(&t.result("t2", false, "ok\n"))[1..], ["  └ ok"]);
+    }
+
+    #[test]
+    fn a_remainder_never_counts_only_trailing_blanks() {
+        let mut tools = ToolRows::default();
+        bash(&mut tools, "t1");
+        let rows = tools.result("t1", false, "1\n2\n3\n4\n5\n\n\n");
+        assert_eq!(
+            texts(&rows)[1..],
+            ["  └ 1", "    2", "    3", "    4", "    5"]
+        );
+        assert_eq!(tools.toggle().len(), 1);
+        assert!(output_rows(" \n\t\n").is_empty());
+        assert_eq!(
+            texts(&output_rows("\n  \n  indented\n")),
+            ["  └   indented"]
+        );
+    }
+
+    #[test]
+    fn a_patch_preview_ignores_only_outer_blank_context() {
+        let input = json!({
+            "type": "update_file",
+            "path": "a.txt",
+            "diff": "@@\n \n-old\n+new\n \n context\n+\n \n*** End of File\n"
+        });
+        let rows = finished("apply_patch", input, false, "");
+        assert_eq!(
+            texts(&rows)[1..],
+            ["  └ -old", "    +new", "", "     context", "    +"]
+        );
     }
 
     #[test]

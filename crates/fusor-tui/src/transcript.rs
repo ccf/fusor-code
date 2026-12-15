@@ -294,15 +294,11 @@ impl Transcript {
     /// An open summary can still be replaced. For an already committed summary
     /// the individual calls are appended once, like the last hidden output.
     pub fn toggle(&mut self, tools: &mut ToolRows) {
-        let rows = tools.toggle();
+        let mut rows = tools.toggle().into_iter();
         self.quiet.counts.clear();
-        for row in rows {
-            if row.kind == Kind::Note {
-                self.block([row]);
-            } else {
-                self.pending.push(row);
-            }
-        }
+        // The mode notice is one block, the optional heading and hidden rows another.
+        self.block(rows.next());
+        self.block(rows);
         if let Some(summary) = self.quiet.committed.take() {
             self.block([Row::note(format!("the calls in \"{summary}\":"))]);
         }
@@ -324,25 +320,14 @@ impl Transcript {
         }
     }
 
-    /// Shows a block alongside a streaming answer, leaving its tail and markdown intact.
-    pub fn aside(&mut self, rows: impl IntoIterator<Item = Row>) {
-        self.close_run();
-        self.block(rows);
-    }
-
+    /// Live-only notes go above any open summary or streaming answer.
     pub fn aside_note(&mut self, text: &str) {
-        self.aside(text.lines().map(Row::note));
-    }
-
-    /// The lead's logged tool call already closed its run. Answering a
-    /// sidekick's prompt must leave the lead's open summary intact.
-    pub fn approval_answer(&mut self, text: &str) {
         self.block(text.lines().map(Row::note));
     }
 
     pub fn interrupted(&mut self) {
         let cut = !self.tail.is_empty() || self.md.holding() || self.attempt_rows > 0;
-        self.finish();
+        self.block_done();
         self.attempt_rows = 0;
         self.aside_note(if cut {
             "interrupted · the lead does not see the unfinished answer above"
@@ -351,8 +336,9 @@ impl Transcript {
         });
     }
 
+    /// A note at a session boundary, such as compaction or resume.
     pub fn note(&mut self, text: &str) {
-        self.block_done();
+        self.finish();
         self.aside_note(text);
     }
 
@@ -366,7 +352,7 @@ impl Transcript {
                 let prefix = if i == 0 { "? " } else { "  " };
                 Row::new(Kind::Prompt, format!("{prefix}{l}"))
             });
-        self.aside(card.chain(diff));
+        self.block(card.chain(diff));
     }
 
     /// The banner can finish before a message arrives or after replay was queued.
@@ -408,9 +394,13 @@ impl Transcript {
         self.pending.extend(rows);
     }
 
-    fn block(&mut self, rows: impl IntoIterator<Item = Row>) {
-        let mut rows = rows.into_iter().peekable();
-        if rows.peek().is_some() {
+    /// Append a block without closing a quiet run or flushing the lead's answer.
+    pub fn block(&mut self, rows: impl IntoIterator<Item = Row>) {
+        let mut rows: Vec<_> = rows.into_iter().collect();
+        while rows.last().is_some_and(|row| row.text.is_empty()) {
+            rows.pop();
+        }
+        if !rows.is_empty() {
             self.separate();
             self.pending.extend(rows);
             // If this was an aside, resume the same answer after a separator.

@@ -558,7 +558,7 @@ impl<B: Backend + Clone> Chat<B> {
                 .cloned()
                 .unwrap_or_else(fusor_secrets::Scanner::empty);
             app.transcript
-                .aside(resume::transcript_tail(&log, &deps.cwd, &scanner));
+                .block(resume::transcript_tail(&log, &deps.cwd, &scanner));
             if let Some(note) = cache_note {
                 app.transcript.note(&note);
             }
@@ -707,13 +707,18 @@ impl<B: Backend + Clone> Chat<B> {
     }
 
     fn on_request(&mut self, req: ApprovalRequest, tx: oneshot::Sender<Answered>) {
-        // Requests travel on a separate channel. Apply the logged calls and
-        // results leading up to this prompt before it can be drawn or answered.
-        while let Ok(ev) = self.live.try_recv() {
-            self.on_live(ev);
-        }
+        self.drain_before_prompt(Self::on_live);
         self.finish_banner();
         self.app.on_request(req, tx);
+    }
+
+    fn drain_before_prompt(&mut self, mut apply: impl FnMut(&mut Self, LiveEvent)) {
+        // Requests travel on a separate channel. Catch up on already queued
+        // calls and results without letting new events delay the prompt.
+        for _ in 0..self.live.len() {
+            let Ok(ev) = self.live.try_recv() else { break };
+            apply(self, ev);
+        }
     }
 
     fn on_event(&mut self, ev: Event) {
@@ -832,8 +837,7 @@ impl<B: Backend + Clone> Chat<B> {
         self.recent.extend(self.app.transcript.take_pending());
         if start < self.recent.len() {
             let lines = row_lines(&self.recent[start..], width, &self.app);
-            self.recent
-                .drain(..self.recent.len().saturating_sub(resume::TAIL_LINES));
+            resume::retain_tail(&mut self.recent);
             if full_height {
                 scroll_lines(&mut self.term, &lines)
             } else {
@@ -973,7 +977,7 @@ impl<B: Backend + Clone> Chat<B> {
             }
             _ => "the session ended; stopping its tasks and finishing their merges",
         };
-        self.app.transcript.note(note);
+        self.app.transcript.aside_note(note);
         Some(tokio::spawn(async move { sup.end_run(why).await }))
     }
 

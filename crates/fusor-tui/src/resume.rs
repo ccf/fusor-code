@@ -160,18 +160,8 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
     }
     t.unfinished(&mut tools);
     let mut rows = t.take_pending();
-    if rows.len() > TAIL_LINES {
-        let cut = rows.len() - TAIL_LINES;
-        rows.drain(..cut);
-        // A cut can leave only a continuation of an answer, possibly after a blank.
-        if let Some(first) = rows.iter_mut().find(|r| r.kind != Kind::Blank)
-            && first.kind == Kind::Assistant
-            && let Some(line) = &mut first.line
-            && line.spans.first().is_some_and(|s| s.content == "  ")
-        {
-            line.spans.splice(..1, [Span::raw("●"), Span::raw(" ")]);
-            first.text = line.to_string();
-        }
+    let cut = retain_tail(&mut rows);
+    if cut > 0 {
         if rows[0].kind != Kind::Blank {
             rows.insert(0, Row::new(Kind::Blank, ""));
         }
@@ -183,6 +173,25 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
         );
     }
     rows
+}
+
+/// Keep the rows for a resume or resize replay and return how many were omitted.
+pub(crate) fn retain_tail(rows: &mut Vec<Row>) -> usize {
+    let cut = rows.len().saturating_sub(TAIL_LINES);
+    if cut == 0 {
+        return 0;
+    }
+    rows.drain(..cut);
+    // A cut can leave only a continuation of an answer, possibly after a blank.
+    if let Some(first) = rows.iter_mut().find(|r| r.kind != Kind::Blank)
+        && first.kind == Kind::Assistant
+        && let Some(line) = &mut first.line
+        && line.spans.first().is_some_and(|s| s.content == "  ")
+    {
+        line.spans.splice(..1, [Span::raw("●"), Span::raw(" ")]);
+        first.text = line.to_string();
+    }
+    cut
 }
 
 /// Reconcile's report covers all sessions in this repo. A live supervisor has already

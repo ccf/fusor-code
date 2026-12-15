@@ -363,6 +363,49 @@ async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
 }
 
 #[tokio::test]
+async fn the_approval_drain_stops_at_the_events_already_queued() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let (tx, rx) = mpsc::unbounded_channel();
+    c.live = rx;
+    tx.send(delta("first")).unwrap();
+    tx.send(LiveEvent::BlockDone).unwrap();
+
+    c.drain_before_prompt(|c, ev| {
+        if ev == LiveEvent::BlockDone {
+            tx.send(delta("later")).unwrap();
+        }
+        c.on_live(ev);
+    });
+    assert_eq!(c.app.transcript.take_pending()[0].text, "● first");
+    assert_eq!(c.live.try_recv(), Ok(delta("later")));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_resize_replay_cut_mid_answer_starts_with_the_mark() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.app.transcript.delta(&format!(
+        "dropped\n**visible**\n{}",
+        "more\n".repeat(resume::TAIL_LINES - 1)
+    ));
+    c.app.transcript.finish();
+    c.draw().unwrap();
+    assert_eq!(c.committed()[..2], ["● dropped", "  visible"]);
+
+    c.term.backend_mut().resize(100, 30);
+    c.draw().unwrap();
+    let start = c.committed().len();
+    *c.replay_at.as_mut().unwrap() = Instant::now();
+    c.draw().unwrap();
+    let replay = &c.committed()[start..];
+    assert_eq!(replay.len(), resume::TAIL_LINES);
+    assert_eq!(replay[..2], ["● visible", "  more"]);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn the_banner_uses_the_new_width_after_resize() {
     let e = env();
     let mut launch = launch(&e, Arc::new(FakeProvider::default()), None);

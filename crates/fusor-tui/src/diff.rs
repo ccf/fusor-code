@@ -195,9 +195,16 @@ fn v4a(diff: &str) -> Vec<DiffLine> {
             out.push(line(Change::Added, t));
         } else if let Some(t) = l.strip_prefix('-') {
             out.push(line(Change::Removed, t));
-        } else {
+        } else if !out.is_empty() || !l.trim().is_empty() {
             out.push(line(Change::Context, l.strip_prefix(' ').unwrap_or(l)));
         }
+    }
+    // Blank context has no line number here. Keep it only between visible rows.
+    while out
+        .last()
+        .is_some_and(|l| l.change == Change::Context && l.text.trim().is_empty())
+    {
+        out.pop();
     }
     out
 }

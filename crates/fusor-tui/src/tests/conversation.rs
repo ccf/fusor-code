@@ -222,6 +222,92 @@ fn a_sidekick_prompt_does_not_split_the_leads_run() {
     }
 }
 
+/// Hold the second read until the live-only blocks are on screen. Removing just
+/// those blocks should leave the lead's replay, including its separators.
+async fn between_lead_reads(show: impl FnOnce(&mut Chat<TestBackend>, &Env)) -> Vec<String> {
+    let e = env();
+    fs::write(e.root.join("a.txt"), "alpha").unwrap();
+    let held = Arc::new(HeldProvider::new(vec![
+        turn(vec![read_call("r1")], StopReason::ToolUse),
+        turn(vec![read_call("r2")], StopReason::ToolUse),
+        end("done"),
+    ]));
+    let mut c = chat(launch(&e, held.clone(), None));
+    c.send("check");
+    held.release();
+    c.pump_until(|c| c.live_region().contains("Read 1 file"))
+        .await;
+    let start = c.recent.len();
+    show(&mut c, &e);
+    c.draw().unwrap();
+    let end = c.recent.len();
+    assert!(c.live_region().contains("Read 1 file"), "{}", c.screen());
+    held.release();
+    held.release();
+    c.idle().await;
+    let mut live = c.recent.clone();
+    let extra = live.drain(start..end).map(|r| r.text).collect();
+    let id = c.quit().await.id;
+    let log = e.store.read_log(&id).unwrap();
+    assert_eq!(
+        live,
+        resume::transcript_tail(&log, &e.root, &Scanner::empty())
+    );
+    assert_eq!(live[2].text, "  Read 2 files");
+    extra
+}
+
+#[tokio::test]
+async fn a_sidekicks_card_does_not_split_the_leads_run() {
+    let rows = between_lead_reads(|c, e| {
+        let (tx, mut waiter) = oneshot::channel();
+        c.on_request(
+            ApprovalRequest {
+                tool: "Edit".into(),
+                input: json!({"file_path": "a.txt", "old_string": "alpha", "new_string": "beta"}),
+                cwd: e.root.clone(),
+                reason: "update".into(),
+                asker: fusor_agent::Asker::Sidekick {
+                    task: fusor_protocol::task::TaskId(1),
+                    model: "test".into(),
+                },
+                class: fusor_protocol::AskClass::Person,
+            },
+            tx,
+        );
+        c.draw().unwrap();
+        c.app.pause();
+        c.on_event(key(KeyCode::Char('y')));
+        assert_eq!(waiter.try_recv().unwrap().answer, fusor_agent::Answer::Yes);
+    })
+    .await;
+    assert_eq!(rows[..2], ["", "? t1 · test asks to run Edit:"]);
+    assert_eq!(rows[rows.len() - 2..], ["", "  allowed · Edit a.txt"]);
+}
+
+#[tokio::test]
+async fn a_task_note_does_not_split_the_leads_run() {
+    let rows =
+        between_lead_reads(|c, _| c.app.on_tasks(vec![], vec!["task finished".into()])).await;
+    assert_eq!(rows, ["", "  task finished"]);
+}
+
+#[tokio::test]
+async fn a_landing_outcome_does_not_split_the_leads_run() {
+    use fusor_protocol::journal::LandingId;
+    use fusor_supervisor::landing::{LandingError, Resolution};
+
+    let rows = between_lead_reads(|c, _| {
+        c.on_resolved((
+            LandingId(1),
+            Resolution::Apply,
+            Err(LandingError::Failed("file changed".into())),
+        ));
+    })
+    .await;
+    assert_eq!(rows, ["", "↳ L1 not applied: file changed"]);
+}
+
 #[tokio::test]
 async fn a_run_split_is_the_same_live_and_replayed() {
     let e = env();
@@ -320,7 +406,49 @@ async fn a_task_result_after_a_silent_turn_starts_a_new_run_on_replay() {
 }
 
 #[test]
-fn anything_else_closes_the_run() {
+fn unlogged_events_leave_the_summary_until_the_next_boundary() {
+    use fusor_agent::Pause;
+
+    for event in [
+        LiveEvent::Paused(Pause::Interrupted),
+        LiveEvent::Paused(Pause::BudgetReached),
+        LiveEvent::CompactionDone { accepted: false },
+    ] {
+        let (mut a, _rx) = app(&env());
+        run(&mut a, "Read", "a", "", false);
+        a.on_live(event);
+        assert_eq!(
+            a.transcript.live_rows(),
+            [crate::transcript::Row::note("Read 1 file")]
+        );
+        a.transcript.take_pending();
+        a.transcript.user("go on");
+        assert!(plain(&mut a).ends_with(&["  Read 1 file".into(), "".into(), "› go on".into()]));
+    }
+}
+
+#[test]
+fn a_quit_notice_does_not_split_the_leads_run() {
+    let (mut a, _rx) = app(&env());
+    a.busy = true;
+    type_into(&mut a, "later");
+    press(&mut a, key(KeyCode::Enter));
+    run(&mut a, "Read", "a", "", false);
+    a.quit();
+    run(&mut a, "Read", "b", "", false);
+    a.transcript.finish();
+    assert_eq!(
+        plain(&mut a),
+        [
+            "  1 queued message not sent: you quit",
+            "",
+            "  Read 2 files"
+        ]
+    );
+}
+
+#[test]
+fn only_logged_events_close_the_run() {
     let (mut a, _rx) = app(&env());
     run(&mut a, "Read", "a", "", false);
     a.on_live(delta("one"));
@@ -332,10 +460,12 @@ fn anything_else_closes_the_run() {
     assert!(lines[5].starts_with("✓ Edit(x) · "));
     run(&mut a, "Grep", "x", "", false);
     a.transcript.aside_note("two");
-    assert_eq!(plain(&mut a), ["", "  Searched 1 pattern", "", "  two"]);
+    assert_eq!(plain(&mut a), ["", "  two"]);
     run(&mut a, "WebFetch", "a", "", false);
     a.transcript.prompt_card(&["allow?".into()], vec![]);
-    assert_eq!(plain(&mut a), ["", "  Fetched 1 page", "", "? allow?"]);
+    assert_eq!(plain(&mut a), ["", "? allow?"]);
+    a.transcript.finish();
+    assert_eq!(plain(&mut a), ["", "  Searched 1 pattern, fetched 1 page"]);
 }
 
 #[test]
@@ -424,6 +554,32 @@ fn blocks_are_separated_by_exactly_one_blank_row() {
             "● done",
         ]
     );
+}
+
+#[test]
+fn trailing_blank_lines_never_double_the_gap() {
+    let (mut a, _rx) = app(&env());
+    run(&mut a, "Bash", "printf", "a\n\n", false);
+    a.transcript.aside_note("x\n\n");
+    a.transcript.prompt_card(&["allow?\n   \n".into()], vec![]);
+    a.transcript.user("yes\n\n");
+    a.transcript.aside_note("   \n\n");
+    a.transcript.note("next");
+    assert_eq!(
+        plain(&mut a)[1..],
+        [
+            "  └ a", "", "  x", "", "? allow?", "", "› yes", "", "  next"
+        ]
+    );
+
+    // Ctrl+O reveals the hidden tail once, then shows new calls in full.
+    run(&mut a, "Bash", "seq", "1\n2\n3\n4\n5\n6\n\n", false);
+    press(&mut a, ctrl('o'));
+    a.transcript.note("next");
+    assert!(plain(&mut a).ends_with(&["    6".into(), "".into(), "  next".into()]));
+    run(&mut a, "Bash", "printf", "a\nb\n\n", false);
+    a.transcript.note("next");
+    assert_eq!(plain(&mut a)[2..], ["  └ a", "    b", "", "  next"]);
 }
 
 #[test]
@@ -524,9 +680,15 @@ fn a_multiline_note_keeps_blank_lines() {
 }
 
 #[test]
-fn empty_output_and_prompt_lines_do_not_split_blocks() {
+fn blank_lines_inside_output_are_kept_as_part_of_the_block() {
     let (mut a, _rx) = app(&env());
-    run(&mut a, "Bash", "echo", "one\n\n   \nsecond\n", false);
+    run(
+        &mut a,
+        "Bash",
+        "echo",
+        "\n  \none\n\n   \nsecond\n\n",
+        false,
+    );
     a.transcript
         .prompt_card(&["ask".into(), "begin\n\nend".into()], vec![]);
     a.colour_enabled = true;

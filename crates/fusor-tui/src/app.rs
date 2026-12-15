@@ -370,7 +370,7 @@ impl App {
     /// A resolve of a held landing finished: the transcript says how.
     pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
         let line = self.landings.resolved(done);
-        self.transcript.aside([Row::new(Kind::Note, line)]);
+        self.transcript.block([Row::new(Kind::Note, line)]);
         if let (id, _, Ok(fusor_supervisor::landing::LandingOutcome::Held { .. })) = done {
             self.said_held = Some(*id);
         }
@@ -446,7 +446,7 @@ impl App {
             format!("why: {}", req.reason),
             format!("in: {}", req.cwd.display()),
         ];
-        // Writing the card closes the run. A live-only prompt can be a sidekick's.
+        // The lead's own request already closed its run in tool_started.
         self.transcript
             .prompt_card(&card, crate::diff::for_request(&req));
     }
@@ -528,7 +528,7 @@ impl App {
                 (fusor_agent::Asker::Lead, _) | (_, true) => String::new(),
                 (a, false) => format!(" in {}", crate::approvals::asker_task(a)),
             };
-            self.transcript.approval_answer(&format!(
+            self.transcript.aside_note(&format!(
                 "allowed, and not asked again{whom} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
@@ -550,7 +550,7 @@ impl App {
             Answer::No { comment: Some(c) } => format!("denied: {c}"),
         };
         if let Some(req) = self.approvals.answer(answer) {
-            self.transcript.approval_answer(&format!(
+            self.transcript.aside_note(&format!(
                 "{note} · {} {}",
                 req.tool,
                 first_line(&subject(&req))
@@ -672,7 +672,8 @@ impl App {
                     self.send(text);
                 }
             }
-            LiveEvent::Paused(_) => self.transcript.finish(),
+            // Other pauses have no corresponding end-of-turn record in the log.
+            LiveEvent::Paused(_) => self.transcript.block_done(),
             // A new turn: the person's messages, or a task's result, resumed the lead.
             LiveEvent::Resumed => self.busy = true,
             // The supervisor refused them: back to the editor, before any draft, with why.
@@ -696,11 +697,12 @@ impl App {
                     "Compacting the conversation: the last request did not fit…"
                 }
             }),
-            LiveEvent::CompactionDone { accepted } => self.transcript.note(if accepted {
-                "Conversation compacted"
-            } else {
-                "Compaction did not finish; kept the full history"
-            }),
+            LiveEvent::CompactionDone { accepted: true } => {
+                self.transcript.note("Conversation compacted")
+            }
+            LiveEvent::CompactionDone { accepted: false } => self
+                .transcript
+                .aside_note("Compaction did not finish; kept the full history"),
             LiveEvent::RateLimitWait { provider, until } => self
                 .transcript
                 .rate_limit_wait(&fusor_agent::live::wait_line(provider, until)),
@@ -768,10 +770,12 @@ impl App {
         dropped += usize::from(self.send_after.take().is_some());
         match dropped {
             0 => {}
-            1 => self.transcript.note("1 queued message not sent: you quit"),
+            1 => self
+                .transcript
+                .aside_note("1 queued message not sent: you quit"),
             n => self
                 .transcript
-                .note(&format!("{n} queued messages not sent: you quit")),
+                .aside_note(&format!("{n} queued messages not sent: you quit")),
         }
         let _ = self.user.send(UserInput::Quit);
         // The supervisor can cancel the tasks only once the lead stops and takes Quit.
