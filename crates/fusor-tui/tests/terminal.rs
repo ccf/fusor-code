@@ -998,7 +998,8 @@ fn ctrl_j_newline_in_tmux() {
     };
     rig.send("first line\nsecond line");
     rig.see("second line");
-    let screen = rig.screen();
+    // tmux pads the row the draft overwrote; the claim is about the text.
+    let screen = rig.trimmed_screen();
     assert!(screen.contains("› first line\n  second line"), "{screen}");
     assert!(!screen.contains("received the message"), "{screen}");
     rig.send("\r");
