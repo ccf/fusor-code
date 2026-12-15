@@ -39,12 +39,8 @@ const U: std::ops::Range<usize> = 8..17;
 const CORE: (usize, usize) = (2, 12);
 
 type Rgb = [f64; 3];
-const COOL: [(f64, Rgb); 4] = [
-    (0.0, [59., 157., 255.]),
-    (0.3, [109., 94., 252.]),
-    (0.65, [180., 77., 245.]),
-    (1.0, [240., 70., 143.]),
-];
+/// Every letter but the U is this one blue, so the U is the only warm thing on screen.
+const BLUE: Rgb = [59., 157., 255.];
 const WARM: [(f64, Rgb); 3] = [
     (0.0, [255., 209., 102.]),
     (0.55, [255., 154., 60.]),
@@ -77,7 +73,7 @@ fn rest(r: usize, c: usize, ch: char) -> Rgb {
     let col = if U.contains(&c) {
         ramp(&WARM, r as f64 / 5.0)
     } else {
-        ramp(&COOL, c as f64 / (WIDTH - 1) as f64)
+        BLUE
     };
     if ch == '█' {
         col
@@ -98,7 +94,7 @@ fn fuse(r: usize, c: usize, ch: char, t: f64) -> Option<Rgb> {
     }
     let col = rest(r, c, ch);
     if t < 0.5 {
-        let side = if x <= left { COOL[0].1 } else { COOL[3].1 };
+        let side = BLUE;
         let edge = (x - left).abs().min((x - right).abs());
         let glow = 0.6 * (1.0 - edge / 2.5).max(0.0);
         return Some(mix(mix(side, col, 0.35), WHITE, glow));
@@ -283,7 +279,7 @@ mod tests {
     fn the_first_frame_shows_only_the_two_edges() {
         let first = picture(Some(0.0));
         assert_eq!(first[(2, 0)].fg, Color::Rgb(177, 216, 255));
-        assert_eq!(first[(43, 1)].fg, Color::Rgb(234, 177, 201));
+        assert_eq!(first[(43, 1)].fg, Color::Rgb(173, 206, 239));
         for y in 0..8 {
             for x in 3..43 {
                 assert_eq!(first[(x, y)].symbol(), " ");
@@ -311,8 +307,8 @@ mod tests {
             assert_eq!(picture(Some(t))[(10, 0)].fg, expected);
         }
         // The ripple crosses the O before reaching the R.
-        assert_eq!(picture(Some(0.7))[(28, 0)].fg, Color::Rgb(195, 120, 248));
-        assert_eq!(picture(Some(0.8))[(36, 0)].fg, Color::Rgb(219, 107, 204));
+        assert_eq!(picture(Some(0.7))[(28, 0)].fg, Color::Rgb(106, 180, 255));
+        assert_eq!(picture(Some(0.8))[(36, 0)].fg, Color::Rgb(95, 175, 255));
     }
 
     #[test]
@@ -332,18 +328,19 @@ mod tests {
     #[test]
     fn resting_colours_match_the_reference() {
         let rest = picture(None);
-        // Zero-based coordinates and RGB values from the Python preview.
+        // Zero-based coordinates. Blocks are the one blue, shadow characters 55 percent of it,
+        // the U its warm ramp, the spark pale gold.
         for (r, c, rgb) in [
             (0, 0, (59, 157, 255)),
-            (0, 7, (48, 67, 139)),
+            (0, 7, (32, 86, 140)),
             (0, 8, (255, 209, 102)),
             (4, 12, (255, 120, 78)),
             (5, 9, (140, 51, 51)),
             (2, 12, (255, 243, 176)),
-            (0, 17, (132, 88, 250)),
-            (0, 26, (177, 78, 245)),
-            (0, 34, (211, 73, 193)),
-            (1, 41, (132, 38, 79)),
+            (0, 17, (59, 157, 255)),
+            (0, 27, (59, 157, 255)),
+            (0, 35, (59, 157, 255)),
+            (1, 41, (32, 86, 140)),
             (7, 0, (140, 140, 148)),
         ] {
             assert_eq!(
