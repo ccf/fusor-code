@@ -211,7 +211,7 @@ pub(crate) fn end(s: &str) -> Result<ScriptedTurn, ProviderError> {
     turn(vec![text(s)], StopReason::EndTurn)
 }
 
-fn rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+pub(crate) fn rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
     let w = usize::from(buf.area.width);
     buf.content()
         .chunks(w)
@@ -331,6 +331,37 @@ pub(crate) fn has(lines: &[String], s: &str) -> bool {
 }
 
 #[tokio::test]
+async fn the_viewport_takes_a_single_spare_row_at_launch_and_on_resize() {
+    use crate::panel::tests::{delegating, fixture};
+
+    let e = env();
+    let fx = fixture();
+    let provider = Arc::new(FakeProvider::default());
+    let plain = launch(&e, provider.clone(), None);
+    let (with_panel, _) = delegating(&fx, provider.clone(), provider, None).await;
+    for (launch, live) in [
+        (plain, LIVE_HEIGHT),
+        (with_panel, LIVE_HEIGHT + panel::MAX_ROWS as u16),
+    ] {
+        let mut chat = Chat::start(
+            launch,
+            TestBackend::new(80, live + 1),
+            false,
+            watch::channel(None).1,
+        )
+        .unwrap();
+        chat.draw().unwrap();
+        assert_eq!(chat.term.get_frame().area().height, live + 1);
+        for (rows, expected) in [(live + 2, live), (live + 1, live + 1), (live, live)] {
+            chat.term.backend_mut().resize(80, rows);
+            chat.draw().unwrap();
+            assert_eq!(chat.term.get_frame().area().height, expected, "{rows} rows");
+        }
+        chat.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
     use crate::panel::tests::{delegating, fixture};
 
@@ -342,6 +373,8 @@ async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
         (20, Banner::Plain),
         (21, Banner::Animated),
         (22, Banner::Animated),
+        (23, Banner::Animated),
+        (24, Banner::Animated),
     ] {
         let provider = Arc::new(FakeProvider::new(vec![]));
         let (mut launch, _) = delegating(&fx, provider.clone(), provider, None).await;
@@ -1341,7 +1374,7 @@ async fn esc_right_after_enter_interrupts_that_message() {
 }
 
 /// An app with no session behind it, and the receiver of what it sends.
-fn app(e: &Env) -> (App, mpsc::UnboundedReceiver<UserInput>) {
+pub(crate) fn app(e: &Env) -> (App, mpsc::UnboundedReceiver<UserInput>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let history = History::load(Some(history_path(&e.base.join("fusor"), &e.root)));
     let app = App::new(
@@ -1889,9 +1922,9 @@ async fn write_diff_uses_the_file_before_the_call() {
 #[tokio::test]
 async fn edit_prompt_shows_the_diff() {
     let e = env();
-    // A path too long for one row, so the prompt does not fit the live region whatever the
-    // temp directory's length.
-    let dir = format!("src/{}", "nested".repeat(14));
+    // Both the path and the reason wrap to at least three rows, so the prompt
+    // overflows even with a short temporary directory.
+    let dir = format!("src/{}", "nested".repeat(26));
     let file = format!("{dir}/lib.rs");
     fs::create_dir_all(e.root.join(&dir)).unwrap();
     fs::write(e.root.join(&file), "fn a() {}\nfn b() {}\n").unwrap();

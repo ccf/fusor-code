@@ -281,12 +281,8 @@ pub async fn run(
     if launch.fresh_screen {
         clear_screen();
     }
-    let mut chat = match Chat::start(
-        launch,
-        CrosstermBackend::new(std::io::stdout()),
-        true,
-        updates,
-    ) {
+    let stdout = std::io::stdout();
+    let mut chat = match Chat::start(launch, CrosstermBackend::new(&stdout), true, updates) {
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
@@ -399,6 +395,45 @@ struct Ended {
     resume: bool,
 }
 
+/// A single row above the viewport isn't a valid terminal scroll region.
+/// Give it to the live chat instead.
+fn live_height(rows: u16, delegating: bool) -> u16 {
+    let mut height = LIVE_HEIGHT;
+    if delegating {
+        height += panel::MAX_ROWS as u16;
+    }
+    height + u16::from(rows == height + 1)
+}
+
+fn inline_terminal<B: Backend>(backend: B, height: u16) -> Result<Terminal<B>, B::Error> {
+    Terminal::with_options(
+        backend,
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
+    )
+}
+
+/// With no room above the viewport, ratatui's insert_before still tries to
+/// scroll just the top row. Instead paint the finished rows over the live
+/// frame and scroll them off the screen with line feeds at the bottom.
+fn scroll_lines<B: Backend>(
+    term: &mut Terminal<B>,
+    lines: &[ratatui::text::Line<'_>],
+) -> Result<(), B::Error> {
+    let area = term.get_frame().area();
+    for chunk in lines.chunks(usize::from(area.height.max(1))) {
+        draw_lines(chunk, term.current_buffer_mut());
+        term.flush()?;
+        term.set_cursor_position((0, area.bottom().saturating_sub(1)))?;
+        term.backend_mut().append_lines(chunk.len() as u16)?;
+        // The screen is blank again. Start the next diff with two empty buffers.
+        term.current_buffer_mut().reset();
+        term.swap_buffers();
+    }
+    Ok(())
+}
+
 /// A running chat: the app, its terminal and the session task.
 struct Chat<B: Backend> {
     app: App,
@@ -406,7 +441,7 @@ struct Chat<B: Backend> {
     banner: Option<banner::Opening>,
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
-    last_size: Option<ratatui::layout::Size>,
+    last_size: ratatui::layout::Size,
     /// A width change needs one replay once the window has stopped moving.
     replay_at: Option<Instant>,
     /// The supervisor's tasks and journal, when the session delegates.
@@ -430,7 +465,7 @@ struct Chat<B: Backend> {
     text: TuiText,
 }
 
-impl<B: Backend> Chat<B> {
+impl<B: Backend + Clone> Chat<B> {
     /// Creates the session and starts its task, which waits for the person's first message.
     /// An error is the exit code and what to print.
     fn start(
@@ -594,17 +629,12 @@ impl<B: Backend> Chat<B> {
             let first = inbox.first_message(&c).await?;
             Some(session.run(first, c).await)
         });
-        // With delegation the panel's rows sit above the input, so the live region is taller.
-        let height = LIVE_HEIGHT
-            + if delegating {
-                panel::MAX_ROWS as u16
-            } else {
-                0
-            };
+        let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
+        let size = backend.size().map_err(cannot_draw)?;
+        let height = live_height(size.height, delegating);
         let banner = if let Some(mode) = banner
-            && let Ok(size) = backend.size()
             && size.width >= banner::MIN_WIDTH
-            && size.height >= 18
+            && size.height >= LIVE_HEIGHT + banner::HEIGHT
         {
             // Only animate when all eight rows can be repainted above the live region.
             let mut opening = banner::Opening::new(mode);
@@ -615,19 +645,13 @@ impl<B: Backend> Chat<B> {
         } else {
             None
         };
-        let term = Terminal::with_options(
-            backend,
-            TerminalOptions {
-                viewport: Viewport::Inline(height),
-            },
-        )
-        .map_err(|e| (1, format!("cannot draw on the terminal: {e}")))?;
+        let term = inline_terminal(backend, height).map_err(cannot_draw)?;
         Ok(Self {
             app,
             term,
             banner,
             recent: Vec::new(),
-            last_size: None,
+            last_size: size,
             replay_at: None,
             watcher,
             landings: sup.clone().map(landings::Driver::new),
@@ -725,12 +749,20 @@ impl<B: Backend> Chat<B> {
     fn draw_inner(&mut self) -> std::io::Result<()> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
         let size = self.term.size().map_err(io)?;
-        if let Some(old) = self.last_size.replace(size)
-            && old != size
-        {
+        let old = self.last_size;
+        if old != size {
             self.finish_banner();
             // insert_before needs the new viewport before draw's automatic resize.
             self.term.autoresize().map_err(io)?;
+            // Ratatui keeps the requested inline height across resizes. Reopen at
+            // the cleared viewport's origin when the spare row comes or goes.
+            let height = live_height(size.height, self.app.delegating);
+            if height != live_height(old.height, self.app.delegating) {
+                let top = self.term.get_frame().area().as_position();
+                self.term.set_cursor_position(top).map_err(io)?;
+                self.term = inline_terminal(self.term.backend().clone(), height).map_err(io)?;
+            }
+            self.last_size = size;
             // Changing only the height can postpone a replay, but never starts one.
             if (old.width != size.width && !self.recent.is_empty()) || self.replay_at.is_some() {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
@@ -754,11 +786,13 @@ impl<B: Backend> Chat<B> {
     }
 
     fn flush_transcript(&mut self, width: u16) -> std::io::Result<()> {
+        let full_height = self.term.get_frame().area().height == self.last_size.height;
         // This includes a resumed session's replay, already waiting on the first draw.
         if let Some(banner) = &mut self.banner {
-            if banner
-                .draw(&mut self.term)
-                .map_err(|e| std::io::Error::other(e.to_string()))?
+            if !full_height
+                && banner
+                    .draw(&mut self.term)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?
             {
                 return Ok(());
             }
@@ -775,10 +809,14 @@ impl<B: Backend> Chat<B> {
             let lines = row_lines(&self.recent[start..], width);
             self.recent
                 .drain(..self.recent.len().saturating_sub(resume::TAIL_LINES));
-            let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-            self.term
-                .insert_before(height, |buf| draw_lines(&lines, buf))
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if full_height {
+                scroll_lines(&mut self.term, &lines)
+            } else {
+                let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+                self.term
+                    .insert_before(height, |buf| draw_lines(&lines, buf))
+            }
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         }
         Ok(())
     }

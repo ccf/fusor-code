@@ -57,6 +57,7 @@ pub struct App {
     /// The current pulse frame, shared by status layout and drawing.
     pub spark: (char, Color),
     pub true_colour: bool,
+    pub colour_enabled: bool,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
     /// it stops; shown in the transcript then, so they never split its answer.
     steer: Arc<Steering>,
@@ -139,6 +140,7 @@ impl App {
             busy: false,
             spark: banner::spark(Duration::ZERO),
             true_colour: banner::true_colour(),
+            colour_enabled: banner::colour_enabled(),
             steer,
             interrupt,
             interrupting: false,
