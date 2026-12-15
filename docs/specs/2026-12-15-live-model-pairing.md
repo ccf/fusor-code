@@ -1,6 +1,6 @@
-# Change the lead and the sidekick during a session
+# Fusions: change the lead and the sidekick during a session
 
-**Status:** proposed, 2026-12-15; revised after a design review and the owner's review of the picker. **Owner direction:** the lead and the sidekick can both be changed in a running session. The model command shows a tree of leads, a tree of sidekicks and a few bundled pairings. The person is warned that a new model re-reads the whole context with no cache.
+**Status:** proposed, 2026-12-15; revised after a design review and two owner reviews of the picker. **Owner direction:** the lead and the sidekick can both be changed in a running session. The model command lists the **fusions** (a lead with a sidekick), a tree of leads and a tree of sidekicks, in a roomy terminal. The person is warned that a new model re-reads the whole context with no cache.
 
 ## The problem
 
@@ -14,67 +14,79 @@
 
 `/model` with no argument opens the picker, also while the lead works. The open picker or warning owns every key but Ctrl+C, Esc included. An approval prompt takes priority: the picker's keys count as typing for the existing pause, and the picker returns as it was after the answer.
 
-**The picker uses the rows the chat's live area already has.** That area is 10 rows; when delegating it is 16, of which the task panel keeps 6. The picker takes the 10 and never re-creates the viewport. It has no box and no tabs:
+**A fusion is shown as its two friendly names joined by the spark:** `Opus 5.5 ✦ GPT-6 Luna`, lead first, always. `✦` is the spark of the launch banner and the working spinner, in the banner's spark colour; it reads without colour. A person cannot type it, so a fusion also has a slug, `fable+sonnet`, for `/model`, `--fusion` and the settings key. The picker shows the slug on the detail line only.
 
-- row 1: a bold title and, at the right, the rows in view out of the rows the list now has;
-- row 2: one dim line that says what Enter and `s` do;
-- rows 3 to 8: a window of six entries that scrolls with the cursor;
-- row 9: a detail line for the highlighted entry: its model id, window and destination, or why it cannot be chosen and the fix;
-- row 10: the key hints.
+**The layout assumes a terminal of at least 100 columns by 30 rows.** It has no box and no tabs: a bold title, a dim subtitle that says what Enter and `s` do, the list with a blank row between its groups, a detail line, and the key hints, each set off by a blank row. The detail line gives the highlighted entry's slug or model id, window and destination, or why it cannot be chosen and the fix. Nothing scrolls while the list fits.
 
-There are three screens, each a plain list. **Select models** opens first: the pairings, then two rows that open **Select lead** and **Select sidekick**. Each of those is a tree of providers with their models.
+**Select fusion** opens first: every fusion, then two rows that open **Select lead** and **Select sidekick**, each a tree of providers with every one that has a key open at once.
 
-Each mock is 10 rows and at most 80 columns, in the glyphs the screen draws. Figures and descriptions are examples, and each mock is its own session. The first is scrolled to its end; the second has two providers open.
+In the mocks, figures and descriptions are examples, and each is its own session. The first is 16 rows, the second 21; both are 96 columns wide.
 
 ```
-Select models                                                           3-8 of 8
+Select fusion
 Enter saves your pick as the default for new sessions. s: this session only.
-  3. opus+haiku ✓              Opus 5.5 + Haiku 5.5
-❯ 4. astra+terra               GPT-6.3 Astra + GPT-6.1 Terra            no price
-  5. sol+luna                  GPT-6.2 Sol + GPT-6 Luna                 no price
-  6. opus+luna (openrouter)    Opus 5.5 + GPT-6 Luna                      no key
-  ▸ Lead                       Opus 5.5
-  ▸ Sidekick                   Haiku 5.5
-No price for gpt-6.3-astra or gpt-6.1-terra. Add rows to ~/.fusor/prices.json.
+
+  1. Opus 5.5 ✦ GPT-6 Luna             default
+  2. Fable 5.2 ✦ Sonnet 5.5 ✓
+  3. Opus 5.5 ✦ Haiku 5.5
+❯ 4. GPT-6.3 Astra ✦ GPT-6.1 Terra                                                      no price
+  5. GPT-6.2 Sol ✦ GPT-6 Luna                                                           no price
+  6. Opus 5.5 ✦ GPT-6 Luna             via OpenRouter                                     no key
+
+  ▸ Lead                               Fable 5.2
+  ▸ Sidekick                           Sonnet 5.5
+
+astra+terra · no price for gpt-6.3-astra or gpt-6.1-terra. Add rows to ~/.fusor/prices.json.
+
 ↑↓ move · 1-9 jump · / filter · enter save · s this session · esc close
 ```
 
 ```
-Select lead                                                           5-10 of 12
+Select lead
 Enter saves your pick as the default for new sessions. s: this session only.
-❯   4. Sonnet 5.5      For routine work at a lower price         $2 in / $10 out
-    5. Haiku 5.5       Fast and cheap, for small tasks      $0.10 in / $0.50 out
+
+  ▾ Anthropic
+    1. Fable 5.2         Most capable                                            $8 in / $40 out
+    2. Fable 5.1         Earlier Fable                                          $10 in / $50 out
+    3. Opus 5.5 ✓        For long coding work                                    $4 in / $20 out
+❯   4. Sonnet 5.5        Routine work, lower price                               $2 in / $10 out
+    5. Haiku 5.5         Fast and cheap                                     $0.10 in / $0.50 out
+
   ▾ OpenAI
-    6. GPT-6.3 Astra   Most capable                                     no price
-    7. GPT-6.2 Sol     Fast, for coding and everyday work               no price
-    8. GPT-6.1 Terra   Efficient                                        no price
+    6. GPT-6.3 Astra     Most capable                                                   no price
+    7. GPT-6.2 Sol       Fast, for everyday coding                                      no price
+    8. GPT-6.1 Terra     Efficient                                                      no price
+    9. GPT-6 Luna        Fast and affordable                                $0.10 in / $0.50 out
+
+  ▸ OpenRouter (3 models)                                                                 no key
+
 claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as the lead is now
+
 ↑↓ move · ←→ fold · 1-9 jump · / filter · enter save · s this session · esc back
 ```
 
-```
-Select sidekick                                                         2-7 of 7
-Enter saves your pick as the default for new sessions. s: this session only.
-  ▾ OpenAI
-    1. GPT-6.3 Astra   Most capable                                     no price
-    2. GPT-6.2 Sol     Fast, for coding and everyday work               no price
-    3. GPT-6.1 Terra   Efficient                                        no price
-    4. GPT-6 Luna ✓    Fast and affordable, for easy tasks  $0.10 in / $0.50 out
-❯ ▸ OpenRouter (3 models)                                                 no key
-No key for OpenRouter. Set OPENROUTER_API_KEY to choose these models.
-↑↓ move · ←→ fold · 1-9 jump · / filter · enter open · s this session · esc back
-```
-
-- **Names.** A row shows a friendly name; the raw id is on the detail line. The code holds ids only today, so this is new work: one bundled table of a name and a short description per model id. A model outside it shows its id.
-- **Marks.** `❯` is the cursor, in the banner's blue; `✓` follows what is in use; `▸` is a row that opens or a folded provider, `▾` an open one. Each reads without colour. `❯`, `▸` and `▾` are new; `✓` is today's tool-success mark, here uncoloured after a name. The pairing-name column fits the longest bundled name and its mark; a longer name of the person's own is cut with `…`.
-- **What is listed.** Every model with a price row, the person's own `~/.fusor/prices.json` included, and every model a pairing names.
-- **An entry that cannot be chosen** is dimmed, with the reason in place of the price: `no key`, `no price`, or `too large` (section 3). Enter and `s` on it change nothing. `too large` is the exception: the entry is tagged, and Enter or `s` on it opens the warning, whose only answers are `c` and Esc. A provider with no key is folded and dimmed as a whole, and does not open.
-- **Keys.** Up and down move; left and right, or Enter, fold and open a provider. Esc goes back to Select models, and from there closes the picker. On a Lead, Sidekick or provider row the hint reads `enter open` and `s` does nothing.
+- **Names.** A row shows a friendly name; the raw id is on the detail line. This is new work, since the code holds ids only: one bundled table of a name and a short description per model id. A model outside it shows its id.
+- **Marks.** `❯` is the cursor, in the banner's blue; `✓` follows what is in use; `▸` is a row that opens or a folded provider, `▾` an open one. Each reads without colour. `❯`, `▸` and `▾` are new; `✓` is today's tool-success mark, here uncoloured. A name too long for its column is cut with `…`.
+- **The note column** of a fusion row is dim: `default` for the one new sessions start with, `via OpenRouter` to tell apart two with the same names, its slug for a person's own.
+- **What is listed.** Every model with a price row, the person's own `~/.fusor/prices.json` included, and every model a fusion names.
+- **An entry that cannot be chosen** is dimmed, with the reason at the right: `no key`, `no price`, or `too large` (section 3). Enter and `s` on it change nothing. `too large` is the exception: the entry is tagged, and Enter or `s` on it opens the warning, whose only answers are `c` and Esc. A provider with no key is folded and dimmed as a whole, and does not open.
+- **Keys.** Up and down move; left and right, or Enter, fold and open a provider. Esc goes back to Select fusion, and from there closes the picker. On a Lead, Sidekick or provider row the hint reads `enter open` and `s` does nothing.
 - **Numbers** run through the whole list in screen order, over rows that hold a choice; provider, Lead and Sidekick rows have none. Rows after the ninth show none and are reached with the arrows or the filter. A digit moves the cursor to its entry and chooses nothing, because a choice can cost money.
-- **The filter.** `/` turns row 2 into a filter line. While it is open, every printable key, `s` and digits included, is filter text; only up, down, Enter, Backspace and Esc act. Enter closes the line and keeps the filtered list, where Enter, `s` and digits work as usual. Esc clears the filter; a second Esc goes back. It matches the friendly name, the id and the pairing name, case ignored. A provider row stays while one of its models matches, and a folded provider with a key opens. The title counts the rows left; with none, row 3 reads `No match`.
-- **Enter chooses and saves** the choice as the default for new sessions; **`s` chooses for this session only** (section 7). On a pairing either sets both models; on a model, that one. Enter on the entry in use saves it as the default and changes nothing else. A warning (section 5) replaces the picker in the same rows; Esc on it returns to the picker on the same row, or closes it after a typed form. After Enter or `s`, with no warning or once it is answered, the picker closes and the chat line reports the change.
-- **Below 80 columns** an entry row loses the description first, then the price, then a pairing's model names; the marks, the name and the reason stay. The footer drops `1-9 jump`, then `/ filter`, then the fold hint, and always keeps enter, `s` and esc. Row 2 shortens to `enter: default · s: this session`. The detail line keeps the id or the reason first and cuts the rest with `…`; a dropped price replaces the window there.
-- A session with no supervisor (outside a git repository) has no sidekick to set: its pairings and its Sidekick row are dimmed, and the detail line says so.
+- **The filter.** `/` turns the subtitle into a filter line. While it is open, every printable key, `s` and digits included, is filter text; only up, down, Enter, Backspace and Esc act. Enter closes the line and keeps the filtered list, where Enter, `s` and digits work as usual. Esc clears the filter; a second Esc goes back. It matches the friendly name, the id and the slug, case ignored. A provider row stays while one of its models matches, and a folded provider with a key opens. The title's right counts the rows left; with none, the list reads `No match`.
+- **Enter chooses and saves** the choice as the default for new sessions; **`s` chooses for this session only** (section 7). On a fusion either sets both models; on a model, that one. Enter on the entry in use saves it as the default and changes nothing else. A warning (section 5) replaces the picker in the same rows; Esc on it returns to the picker on the same row, or closes it after a typed form. After Enter or `s`, with no warning or once it is answered, the picker closes and the chat line reports the change.
+- A session with no supervisor (outside a git repository) has no sidekick to set: its fusions and its Sidekick row are dimmed, and the detail line says so.
+
+**A smaller terminal** loses, in order:
+
+- **Blank rows.** Then the list scrolls in a window that follows the cursor, and the title's right shows the rows in view out of the list's rows. The floor is 10 rows: title, subtitle, six entries, detail line, hints. Under 10 the picker does not open, and the chat says `The picker needs 10 rows; this terminal has 8. Use /model NAME.`
+- **The description or note column**, then the price. The marks, the name and the reason stay. The detail line keeps the slug, id or reason first and cuts the rest with `…`; a dropped price replaces the window there.
+- **The subtitle**, under 80 columns shortened to `enter: default · s: this session`. The footer then drops `1-9 jump`, `/ filter` and the fold hint, in that order, and always keeps enter, `s` and esc.
+
+**Rows for the picker.** Today the live area's height is set at launch, 10 rows or 16 where the session delegates (the task panel has up to 6), and re-created only on a resize, never for content: an approval prompt too tall for it is written above it. So this is new work:
+
+- **Opening** re-creates the area from its top row at the picker's height plus the task panel's, up to the terminal's height. If it would pass the bottom of the screen, finished chat lines scroll up; they are already final.
+- **While open**, the task panel stays on top and keeps updating, as above an approval prompt; short of rows, it gives way before the picker goes under its floor. The chat rows, the input frame and the status line are not drawn, and text in the input is kept. Finished chat lines still print above.
+- **Closing** clears the area and re-creates it at its usual height from the same top row. The rows below stay blank until new chat lines move the area down. The picker and the warning are drawn only inside the live area, so nothing of them stays in the scrollback.
 
 Typed forms do the same without the picker, and show the same warning. They last for the session, as `/model NAME` does today:
 
@@ -82,16 +94,16 @@ Typed forms do the same without the picker, and show the same warning. They last
 |---|---|
 | `/model NAME` | Sets the lead, as today, now at any provider |
 | `/model sidekick NAME` | Sets the sidekick |
-| `/model LEAD+SIDEKICK` | Sets both: a pairing's name, else two model names joined by `+` |
-| `/model save` | Makes the pair in use the default for new sessions |
+| `/model LEAD+SIDEKICK` | Sets both: a fusion's slug, else two model names joined by `+` |
+| `/model save` | Makes the fusion in use the default for new sessions |
 
-Afterwards the status line shows the sidekick next to the lead, `opus-5-5 > luna`, and a lead change that waits as `opus-5-5 (sonnet-5-5 next turn)`. `/status` shows the lead, the sidekick, the pairing's name if the two match one, the profile label, and the "code goes to" line for the new pair.
+Afterwards the status line shows the fusion where the lead's id is today, `Opus 5.5 ✦ GPT-6 Luna`, and a waiting lead change as `Opus 5.5 (Sonnet 5.5 next turn) ✦ GPT-6 Luna`. `/status` shows the fusion, its slug if any, the profile label, and the "code goes to" line for the new pair.
 
-### 2. Pairings
+### 2. Fusions
 
-A pairing is a name, a lead and a sidekick. Nothing else. The bundled list:
+A fusion is a slug, a lead and a sidekick. Nothing else. The bundled list, in the picker's order:
 
-| Name | Lead | Sidekick | In the price table today |
+| Slug | Lead | Sidekick | In the price table today |
 |---|---|---|---|
 | `opus+luna` | `anthropic:claude-opus-5-5` | `openai:gpt-6-luna` | Yes; today's default |
 | `fable+sonnet` | `anthropic:claude-fable-5-2` | `anthropic:claude-sonnet-5-5` | Yes |
@@ -100,19 +112,19 @@ A pairing is a name, a lead and a sidekick. Nothing else. The bundled list:
 | `sol+luna` | `openai:gpt-6.2-sol` | `openai:gpt-6-luna` | Luna yes; Sol no |
 | `opus+luna (openrouter)` | `openrouter:anthropic/claude-opus-5.5` | `openrouter:openai/gpt-6-luna` | Yes |
 
-Of the owner's four examples, `fable+sonnet` and `opus+haiku` work today; the other two wait for step 5. Their three new ids are likely, not confirmed: OpenAI's own picker shows the names GPT-6.3-Astra, GPT-6.2-Sol and GPT-6.1 Terra, marks GPT-6-Sol as legacy, and shows no API id (open question 1). None is in the provider code. The nearest are `gpt-6-sol`, with an effort row and no price, and `gpt-6.1-sol`, named only in a cache test. Each needs a price row to be chosen, and an effort row to go above `high`.
+`astra+terra` and `sol+luna` wait for step 5. Their three new ids are likely, not confirmed: OpenAI's own picker shows the names and no API id (open question 1). None is in the provider code; the nearest are `gpt-6-sol`, with an effort row and no price, and `gpt-6.1-sol`, named only in a cache test. Each needs a price row to be chosen, and an effort row to go above `high`.
 
-A bundled pairing whose model has no price row stays listed, dimmed; a row in the person's own price file makes it selectable without a release. The launch default does not change: `default_pairing` still chooses by the keys present.
+A bundled fusion whose model has no price row stays listed, dimmed; a row in the person's own price file makes it selectable without a release. The launch default does not change: `default_pairing` still chooses by the keys present.
 
-**A person's own pairings** go in user settings:
+**A person's own fusions** go in user settings, each under its slug:
 
 ```json
-"pairings": { "cheap": { "lead": "sonnet", "sidekick": "haiku" } }
+"fusions": { "cheap": { "lead": "sonnet", "sidekick": "haiku" } }
 ```
 
-Each side is a model name as `--model` accepts it. A name that matches a bundled one replaces it. An entry that does not parse is a settings error.
+Each side is a model name as `--model` accepts it. A slug that matches a bundled one replaces it. An entry that does not parse is a settings error.
 
-**Pairings and profiles stay two things.** A profile is tuning for one exact pair. When the pair changes, the profile is looked up again by the existing exact match (`for_pairing`), and only its efforts are taken (section 4). A pair with no tuned profile uses `generic`, as today, and `/status` says so: `profile generic@N/standard (no tuning for this pair)`.
+**Fusions and profiles stay two things.** A fusion is a choice of two models. A profile is tuning for one exact pair, and no screen calls it a fusion. Today's code names (`pairing.rs`, `default_pairing`, `for_pairing`) stay. When the pair changes, the profile is looked up again by the existing exact match (`for_pairing`), and only its efforts are taken (section 4). A pair with no tuned profile uses `generic`, as today, and `/status` says so: `profile generic@N/standard (no tuning for this pair)`.
 
 ### 3. Changing the lead
 
@@ -158,9 +170,9 @@ The `/compact` command stays out of this design.
 
 **The log.** A new event is written to the lead's session log when a change takes effect:
 
-`model_switch { role: lead | sidekick, from, to, pairing, profile, prompt_tokens, estimate_usd, confirmed }`
+`model_switch { role: lead | sidekick, from, to, fusion, profile, prompt_tokens, estimate_usd, confirmed }`
 
-`from` and `to` are full model references with their provider. `estimate_usd` is absent when no estimate was shown. `meta.json` is not rewritten. An older binary refuses this line, as it refuses any record it does not know.
+`from` and `to` are full model references with their provider; `fusion` is the slug, if the pair has one. `estimate_usd` is absent when no estimate was shown. `meta.json` is not rewritten. An older binary refuses this line, as it refuses any record it does not know.
 
 **Stats.** A turn records a bare model id, and stats takes the provider from the session's start or resume record. So stats reads a lead `model_switch` as it reads a resume record: turns after it are keyed at `to`'s provider. Otherwise the provider subtotals, the cache-tier family and the miss classification are wrong.
 
@@ -192,17 +204,17 @@ The supervisor's sidekick becomes replaceable. Each attempt already builds a fre
 
 ### 5. The warning
 
-Shown before a lead change takes effect, in place of the picker and in the same 10 rows, with one answer:
+Shown before a lead change takes effect, in place of the picker and in its rows, with one answer:
 
 ```
 Change the lead to Sonnet 5.5?
 Sonnet 5.5 has nothing cached here: its first request re-reads everything.
+
   History    412,000 tokens at $4.00 per million (1h cache write)
   Estimate   about $1.65 for the first request, then cached reads as usual
   When       at the next request
   Sent to    Anthropic, as now
   Kept       as the default for new sessions
-
 
 enter change · c compact first, then change · esc keep Opus 5.5
 ```
@@ -212,7 +224,7 @@ enter change · c compact first, then change · esc keep Opus 5.5
 - **A new destination** changes the `Sent to` row: `OpenAI as well, from the next turn`, or `OpenAI through OpenRouter as well` for a new upstream vendor. With it the warning is never skipped, whatever the size.
 - **`Kept`** says what the key pressed in the picker chose: `as the default for new sessions`, or `for this session only`.
 - **Too large** replaces the answer row with `c compact first, then change · esc keep`.
-- **A pairing** uses the two spare rows for the sidekick's lines, with one answer for both.
+- **A fusion** is titled `Change to Fable 5.2 ✦ Sonnet 5.5?` and adds the sidekick's lines under the lead's, with one answer for both.
 
 **For the sidekick** nothing is re-read: every attempt starts from an empty conversation. The message asks for confirmation only when a destination is added or tasks are in progress, waiting or paused:
 
@@ -224,15 +236,15 @@ New tasks go to Haiku 5.5. 2 tasks in progress finish on GPT-6 Luna.
 ### 6. Safety and scope
 
 - **Only models with a key and a price**, by the check launch makes. The picker makes no network call.
-- **A repository cannot set `pairings`, `lead.model` or `sidekick.model`.** `pairings` is a user-only key. A trusted repository's settings file can set the other two today; this design makes them user-only, because a repository that chooses the model chooses where the code is sent. A repository file that sets one gets the existing refusal. That does not close the matter: the any-scope `model` key is the lead's fallback and accepts `provider:model`, and a repository can set `profile.level` (open question 2).
+- **A repository cannot set `fusions`, `lead.model` or `sidekick.model`.** `fusions` is a user-only key. A trusted repository's settings file can set the other two today; this design makes them user-only, because a repository that chooses the model chooses where the code is sent. A repository file that sets one gets the existing refusal. That does not close the matter: the any-scope `model` key is the lead's fallback and accepts `provider:model`, and a repository can set `profile.level` (open question 2).
 - **Where the code is sent.** The "code goes to" line in `/status` is recomputed at every change, and a change that adds a destination says so before the answer.
 - **Permissions do not move.** The permission mode, the sandbox, approvals, limits and routing rules such as `keep_on_lead` are untouched, as is the policy crate.
 - **Nothing switches on its own.** Every change comes from a person's choice in the session, or from a flag or setting at launch. A resume is no exception.
 
 ### 7. Persistence
 
-- **Enter in the picker saves.** It writes the choice to user settings, as `lead.model`, `sidekick.model` or both, and the chat names the file. It is written when the choice is confirmed, or at Enter when none is asked. A change that is later dropped or undone (section 3) leaves the saved default and a pairing's sidekick half in place, and the chat says so.
-- **`s` in the picker and every typed form last for the session.** `/model save` then writes the pair in use.
+- **Enter in the picker saves.** It writes the choice to user settings, as `lead.model`, `sidekick.model` or both, and the chat names the file. It is written when the choice is confirmed, or at Enter when none is asked. A change that is later dropped or undone (section 3) leaves the saved default and a fusion's sidekick half in place, and the chat says so.
+- **`s` in the picker and every typed form last for the session.** `/model save` then writes the fusion in use.
 - **One exception:** a picker opened from the allowance prompt saves nothing (section 9).
 - `--continue` and `--resume` restore the session's last lead: the newest of its lead `model_switch` records and its resume records, else the start record as today. Flags given at the resume win.
 - If the restored lead has lost its key or its price, the resume stops and names what is missing, as launch does today; `--model` chooses another.
@@ -241,7 +253,7 @@ New tasks go to Haiku 5.5. 2 tasks in progress finish on GPT-6 Luna.
 
 ### 8. Unattended runs
 
-`-p` has no picker and no live change. The choices are made at launch: `--model`, `--sidekick-model`, a new `--pairing NAME` (bundled or user; refused with either of the other two), or the settings keys. Nothing in a `-p` run changes model part-way, including on an error.
+`-p` has no picker and no live change. The choices are made at launch: `--model`, `--sidekick-model`, a new `--fusion NAME` (a slug, bundled or user; refused with either of the other two), or the settings keys. Nothing in a `-p` run changes model part-way, including on an error.
 
 ### 9. The sign-in design
 
@@ -250,8 +262,8 @@ The related sign-in design prompts when a plan's allowance is used up, and one a
 - That answer opens this picker on Select sidekick, with the exhausted entries dimmed and marked `allowance used up`.
 - The choice applies at once to new delegation in the running session.
 - Tasks follow section 4. One Waiting on that limit, the one that raised the prompt included, is retried as a new attempt on the new sidekick. One the provider paused restarts the same way when the new sidekick removes the cause, as another provider's model does for a used-up allowance. A running attempt finishes where it is.
-- **Enter applies to this session only here.** The choice is a way round a stopped plan, not a new default. Row 2 says so, the hint reads `enter use this session`, and `s` is not offered. `/model save` still works afterwards.
-- Opened this way, the picker is Select sidekick only: Esc returns to the allowance prompt, and Select models and Select lead cannot be reached.
+- **Enter applies to this session only here.** The choice is a way round a stopped plan, not a new default. The subtitle says so, the hint reads `enter use this session`, and `s` is not offered. `/model save` still works afterwards.
+- Opened this way, the picker is Select sidekick only: Esc returns to the allowance prompt, and Select fusion and Select lead cannot be reached.
 
 ### 10. Not in this design
 
@@ -270,23 +282,27 @@ None of these is an owner decision; none can be checked without live calls. Step
 1. **A change to another destination mid-turn.** It waits for the next turn until a live run shows each provider, and each OpenRouter upstream, accepts a tool round whose reasoning was dropped.
 2. **That another destination's reasoning is refused.** It is inferred from the request shapes; the view drops it either way.
 3. **Same-destination replay**: another of a provider's own models' thinking signatures or encrypted reasoning. Today's switch already sends them.
-4. **An OpenAI model as the lead**, end to end. The default pairing has never chosen one.
+4. **An OpenAI model as the lead**, end to end. The launch default has never chosen one.
 5. **That bytes divided by 3 is not under a provider's own token count** for a real history. The trial request (section 3) covers the case where it is.
 
 ## Build order
 
 Each step is one pull request. No new dependencies.
 
-1. **Select lead and the warning, within the lead's destination**, with the names table, the size estimate, compaction on request, the `model_switch` record and the status line. Until steps 2 and 3 land, the picker opens on Select lead with the lead's destination only, and a typed form that needs a later step answers "not available in this build". Until step 4 Enter lasts for the session: row 2, the hint and `Kept` use the wording of section 9, and `s` is not offered.
-   Files: `fusor-protocol/src/event.rs`, `fusor-agent/src/session.rs`, `fusor-code/src/stats.rs`, `fusor-tui/src/{commands,app,status}.rs`, a new `fusor-tui/src/models.rs`.
+1. **Select lead and the warning, within the lead's destination**, with the names table, the size estimate, compaction on request, the `model_switch` record and the status line. Until steps 2 and 3 land, the picker opens on Select lead with the lead's destination only, and a typed form that needs a later step answers "not available in this build". Until step 4 Enter lasts for the session: the subtitle, the hint and `Kept` use the wording of section 9, and `s` is not offered.
+   Files: `fusor-protocol/src/event.rs`, `fusor-agent/src/session.rs`, `fusor-code/src/stats.rs`, `fusor-tui/src/{lib,render,commands,app,status}.rs`, a new `fusor-tui/src/models.rs`.
    Tests:
-   - `the_picker_fits_10_rows_at_80_columns_and_keeps_its_choice_keys_at_60`
+   - `the_picker_shows_every_row_at_30_rows_by_100_columns`
+   - `the_picker_fits_10_rows_and_keeps_its_choice_keys_at_60_columns`
+   - `under_10_rows_the_picker_does_not_open_and_the_chat_says_so`
    - `a_digit_moves_the_cursor_and_chooses_nothing`
    - `numbers_run_through_open_providers_and_stop_at_nine`
    - `typing_s_or_a_digit_in_the_filter_chooses_nothing`
    - `a_model_with_no_name_row_shows_its_id`
    - `the_warning_fits_10_rows_and_80_columns`
-   - `opening_the_picker_does_not_resize_the_live_area`
+   - `the_picker_takes_its_rows_and_gives_them_back`
+   - `the_task_panel_stays_above_the_open_picker`
+   - `a_closed_picker_leaves_nothing_in_the_scrollback`
    - `an_unavailable_entry_gives_its_reason_and_changes_nothing`
    - `a_too_large_entry_opens_the_warning_with_compact_first_only`
    - `the_estimate_is_the_history_size_times_the_new_models_write_rate`
@@ -313,11 +329,14 @@ Each step is one pull request. No new dependencies.
    - `a_provider_built_at_the_switch_scans_its_requests_for_secrets`
    - `a_turn_after_a_cross_provider_switch_is_keyed_at_the_new_provider`
    - `request_bytes_are_unchanged_without_a_switch` (golden bytes for each provider)
-3. **The sidekick and the pairings**, with Select models, Select sidekick and the allowance entry point.
+3. **The sidekick and the fusions**, with Select fusion, Select sidekick and the allowance entry point.
    Files: `fusor-supervisor/src/{supervisor,machine,profile,resume}.rs`, `fusor-provider/src/pairing.rs`, `fusor-tui/src/{commands,models}.rs`.
    Tests:
-   - `every_bundled_pairing_names_models_that_parse`
-   - `a_pairing_with_no_price_row_is_listed_and_cannot_be_chosen`
+   - `every_bundled_fusion_names_models_that_parse`
+   - `a_fusion_row_shows_lead_spark_sidekick_and_its_slug_on_the_detail_line`
+   - `two_fusions_with_the_same_names_differ_by_their_note`
+   - `the_status_line_shows_the_fusion_lead_first`
+   - `a_fusion_with_no_price_row_is_listed_and_cannot_be_chosen`
    - `a_running_attempt_finishes_on_the_model_it_started_with`
    - `a_retry_after_a_switch_uses_the_new_sidekick`
    - `a_waiting_task_is_retried_on_the_new_sidekick_without_using_an_attempt`
@@ -332,22 +351,22 @@ Each step is one pull request. No new dependencies.
 4. **Settings, saving and resume.** Enter in the picker starts to save here.
    Files: `fusor-config/src/settings.rs`, `fusor-code/src/{headless,launch,main}.rs`, `fusor-agent/src/session.rs`, `fusor-supervisor/src/resume.rs`.
    Tests:
-   - `a_repository_file_cannot_set_pairings_or_either_model`
+   - `a_repository_file_cannot_set_fusions_or_either_model`
    - `enter_writes_the_choice_to_user_settings_only`
    - `s_and_the_typed_forms_write_no_settings`
    - `the_allowance_picker_still_saves_nothing`
    - `resume_restores_the_newest_of_the_switch_and_resume_records`
    - `resume_stops_when_the_restored_lead_lost_its_key_or_price`
    - `resume_chooses_the_sidekick_again_when_it_is_gone_and_says_so`
-   - `pairing_flag_is_refused_with_a_model_flag`
+   - `fusion_flag_is_refused_with_a_model_flag`
    - `print_mode_never_changes_model`
 5. **Added models.** GPT-6.3 Astra, GPT-6.2 Sol and GPT-6.1 Terra, once their ids are confirmed: a price row, an effort row and a name row each.
    Files: `fusor-provider/prices.json`, `fusor-provider/src/{models,pairing}.rs`, `fusor-provider/src/openai/request.rs`, and a profile file for each pair that gets tuning.
-   Tests: `every_bundled_pairing_has_a_price_row_for_both_models`, `the_new_aliases_resolve`.
+   Tests: `every_bundled_fusion_has_a_price_row_for_both_models`, `the_new_aliases_resolve`.
 
 ## Open questions for the owner
 
 1. **Are these the right ids?** `gpt-6.3-astra`, `gpt-6.1-terra` and `gpt-6.2-sol` are read off the display names in OpenAI's picker, not off its model pages. Recommended: confirm each against its model page when step 5 adds its rows; until then `astra+terra` and `sol+luna` stay listed and dimmed.
-2. **Which model keys should a repository lose?** A trusted repository can today set `lead.model`, `sidekick.model`, the any-scope `model` (which accepts `provider:model`) and `profile.level`, and 0.1.0 is released with that. Recommended: make the first two user-only and refuse a repository's `model` when it names a provider, with a changelog note. Leave `profile.level` settable.
+2. **Which model keys should a repository lose?** Section 6 lists what a trusted repository can set today, and 0.1.0 is released with that. Recommended: make `lead.model` and `sidekick.model` user-only and refuse a repository's `model` when it names a provider, with a changelog note. Leave `profile.level` settable.
 3. **Is 20,000 tokens the right threshold for skipping the confirmation?** Recommended: yes for now, as one constant; at today's highest bundled rate it is under a dollar.
-4. **Should Enter save?** This design makes Enter the lasting choice and `s` the session-only one, the reverse of its first draft. Recommended: yes. The pickers of three other terminal coding agents all make Enter the lasting choice, and people arrive with that habit. The allowance prompt is the one exception (section 9). The owner can overturn this; sections 1, 7 and 9 change, with section 5's `Kept` row and build steps 1, 3 and 4 and their tests.
+4. **Should Enter save?** It does here, with `s` for the session only and the allowance prompt the one exception (section 9). Recommended: yes. The pickers of three other terminal coding agents do the same, and people arrive with that habit. Overturning it changes sections 1, 7 and 9, section 5's `Kept` row and build steps 1, 3 and 4.
