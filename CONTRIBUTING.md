@@ -17,7 +17,7 @@
 
 ## Checks
 
-CI runs these on Ubuntu 24.04 and macOS for every pull request and every push to `main`:
+CI runs these on Linux and macOS for every pull request and every push to `main`:
 
 ```sh
 cargo fmt --all --check
@@ -32,6 +32,10 @@ It also runs clippy with the terminal-rig feature on, the cgroup tests on Linux,
 
 `cargo deny check` covers advisories as well as licences, so a newly published advisory
 fails every open pull request until it is fixed or ignored in `deny.toml` with a reason.
+
+The Linux job runs on GitHub's Ubuntu 24.04 runner unless the repository variable
+`CI_RUNNER_LINUX` names a self-hosted runner class. The release workflow always uses
+GitHub's runners.
 
 Dependencies must be licensed under Apache-2.0, MIT, BSD-2-Clause,
 BSD-3-Clause, ISC, Unicode-3.0 or Zlib. `deny.toml` rejects anything else.
