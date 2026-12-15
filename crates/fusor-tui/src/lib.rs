@@ -253,13 +253,15 @@ impl Input {
                         };
                         wait = Duration::ZERO;
                         failed = next.is_err();
-                        // Deliver in order before another poll can stall.
-                        if pending.is_empty()
-                            && let Ok(slot) = tx.try_reserve()
-                        {
-                            slot.send((turn, next));
-                        } else {
-                            pending.push(next);
+                        // Deliver in order before another poll can stall. With the
+                        // channel full, stop reading: the event is sent once the lock
+                        // is released, so a later read that blocks cannot strand it.
+                        match tx.try_reserve() {
+                            Ok(slot) => slot.send((turn, next)),
+                            Err(_) => {
+                                pending.push(next);
+                                break;
+                            }
                         }
                         if failed {
                             break;
