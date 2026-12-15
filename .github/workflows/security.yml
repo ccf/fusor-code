@@ -1,0 +1,61 @@
+name: Security
+
+# Trivy reads the lockfiles and the workflow and packaging files. It adds the GitHub
+# advisory database and misconfiguration checks to what `cargo deny` already checks in CI.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Advisories are published at any time, so also scan when nothing has changed.
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  trivy:
+    name: trivy
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # To publish the findings under Security → Code scanning.
+      security-events: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Pinned to a commit: this action had a script-injection advisory in 2026-02.
+      # It is given no secret; the job's token can read the repository and write findings.
+      - name: Scan and fail on high or critical findings
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+      - name: Scan again for the code-scanning report
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: MEDIUM,HIGH,CRITICAL
+          format: sarif
+          output: trivy.sarif
+          skip-setup-trivy: true
+      - name: Publish to code scanning
+        # A pull request from a fork has a read-only token and cannot publish.
+        if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
