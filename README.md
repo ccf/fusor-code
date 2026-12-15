@@ -15,13 +15,34 @@ and running checks, to cheaper sidekick models, so a session costs less without 
 the lead's judgement.
 
 > [!NOTE]
-> Fusor is pre-release. There are no published packages yet, nothing is stable, and it runs
-> on macOS and Linux only. See [Status](#status).
+> Fusor is at version 0.1, its first release. It runs on macOS and Linux only, and
+> commands, settings and output formats can still change between releases. See
+> [Status](#status).
 
 ## Install
 
-Until the first release, build from source. You need [rustup](https://rustup.rs); the
-toolchain pinned in `rust-toolchain.toml` installs itself on the first build.
+Any one of these installs `fusor`:
+
+```sh
+npm install -g fusor-code
+brew install ccf/fusor/fusor-code
+curl -fsSL https://raw.githubusercontent.com/ccf/fusor-code/main/install.sh | sh
+cargo install fusor-code --locked
+```
+
+- **npm** needs Node.js 22.15 LTS or 24 and later, with optional dependencies on.
+- **curl** downloads the binary for your machine from the
+  [latest release](https://github.com/ccf/fusor-code/releases/latest), checks it against the
+  release's `SHA256SUMS` and puts it in `~/.local/bin`. Set `FUSOR_INSTALL_DIR` to put it
+  elsewhere, or `FUSOR_VERSION` to pick a release. Read
+  [install.sh](install.sh) first if you prefer.
+- **cargo** builds from source, which takes several minutes.
+
+The prebuilt binaries cover macOS and Linux on arm64 and x64. On Linux they need glibc 2.35
+or later. Check the install with `fusor --version`.
+
+To build from a checkout instead, you need [rustup](https://rustup.rs); the toolchain
+pinned in `rust-toolchain.toml` installs itself on the first build.
 
 ```sh
 git clone https://github.com/ccf/fusor-code.git
@@ -29,18 +50,6 @@ cd fusor-code
 cargo build --release
 ./target/release/fusor --version
 ```
-
-Once packages are published, any one of these installs `fusor`:
-
-```sh
-npm install -g fusor-code
-brew install ccf/fusor/fusor-code
-cargo install fusor-code --locked
-```
-
-The prebuilt binaries cover macOS and Linux on arm64 and x64. On Linux they need glibc 2.35
-or later. For npm, use Node.js 22.15 LTS or 24 and later, with optional dependencies on.
-Check the install with `fusor --version`.
 
 ## Get started
 
@@ -168,12 +177,11 @@ do and do not protect against, and [SECURITY.md](SECURITY.md) to report a flaw.
 
 ## Status
 
-Pre-release. Interactive chat, unattended runs, delegation and landings work on macOS and
-Linux. Only the Anthropic path has been run against a live key so far; the OpenAI and
-OpenRouter paths are covered only by tests against hand-written responses from a mock
-server. Expect
-breaking changes until the first release. [CHANGELOG.md](CHANGELOG.md) tracks what a
-release will contain.
+Version 0.1, the first release. Interactive chat, unattended runs, delegation and landings
+work on macOS and Linux. Only the Anthropic path has been run against a live key so far; the
+OpenAI and OpenRouter paths are covered only by tests against hand-written responses from a
+mock server. Expect breaking changes between 0.x releases; [CHANGELOG.md](CHANGELOG.md)
+lists what each release changes and its known limits.
 
 ## Docs
 
