@@ -31,4 +31,16 @@ still read a dropped file's contents from the harness repository's objects
 (`git cat-file --batch-all-objects`), a shell command can reach a listed file in
 ways the policy cannot see (a path built at run time, a script that opens it).
 
+## Landings and your own edits
+
+Before a landing writes a file into your working tree, Fusor reads what is there and checks
+again that it has not changed; a file that changed is left alone and the landing is reported
+as "tree moved". One case can get past that check. If you rewrite the same file in place, to
+the same size, within the same tick of the filesystem's clock as the check, and the filesystem
+cannot swap two files atomically, the landing overwrites your edit. This needs a filesystem
+with coarse timestamps: Linux kernels before 6.13, HFS+, FAT and some network mounts. It does
+not happen on macOS APFS or on current Linux kernels. To be safe on such a filesystem, do not
+edit a file a landing is about to write, or run with `--land hold` and apply the landing when
+you are not editing.
+
 [Back to the README](../README.md)
