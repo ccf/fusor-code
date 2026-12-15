@@ -35,12 +35,17 @@ ways the policy cannot see (a path built at run time, a script that opens it).
 
 Before a landing writes a file into your working tree, Fusor reads what is there and checks
 again that it has not changed; a file that changed is left alone and the landing is reported
-as "tree moved". One case can get past that check. If you rewrite the same file in place, to
-the same size, within the same tick of the filesystem's clock as the check, and the filesystem
-cannot swap two files atomically, the landing overwrites your edit. This needs a filesystem
-with coarse timestamps: Linux kernels before 6.13, HFS+, FAT and some network mounts. It does
-not happen on macOS APFS or on current Linux kernels. To be safe on such a filesystem, do not
-edit a file a landing is about to write, or run with `--land hold` and apply the landing when
-you are not editing.
+as "tree moved". Where the filesystem can swap two files atomically, as macOS APFS and the
+common Linux filesystems can, Fusor also checks the file it swapped out and puts it back if
+it was not what it expected.
+
+Where the filesystem cannot do that, Fusor checks the file and then renames the new one over
+it. An edit you save to that file between the check and the rename is overwritten, on any
+kernel and with any timestamps. On a filesystem with coarse timestamps (Linux kernels before
+6.13, HFS+, FAT and some network mounts) the exposed time is longer: a same-size edit made in
+place within one tick of the filesystem's clock, while the file is being read, is also missed.
+
+Do not edit a file while a landing is writing it. To choose the moment yourself, run with
+`--land hold` and apply the landing when you are not editing.
 
 [Back to the README](../README.md)

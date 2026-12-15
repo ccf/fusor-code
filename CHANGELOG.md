@@ -16,8 +16,9 @@ interactive chat (`fusor`) and unattended (`fusor -p`). See the [README](README.
 - This build has no operating-system sandbox. See [Security notes](docs/security-notes.md).
 - Only the Anthropic path has run against a live key. The OpenAI and OpenRouter paths are
   covered by tests against hand-written responses from a mock server.
-- On a filesystem that stamps coarse times, a landing can overwrite an edit you make to the
-  same file at the same moment. See "Landings and your own edits" in the security notes.
+- On a filesystem that cannot swap two files atomically, a landing can overwrite an edit you
+  save to the same file at the same moment. See "Landings and your own edits" in the
+  security notes.
 - A wide table in the lead's answer wraps poorly in a terminal narrower than about 40 columns.
 
 ### Chat
