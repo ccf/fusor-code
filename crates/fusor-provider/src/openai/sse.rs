@@ -14,11 +14,12 @@ use futures::stream::{self, BoxStream, Stream, StreamExt};
 use reqwest::header::HeaderMap;
 use serde_json::{Map, Value, json};
 
-use super::request::{APPLY_PATCH, ITEM_ID_KEY};
+use super::plan;
+use super::request::{APPLY_PATCH, ITEM_ID_KEY, Wire};
 use crate::anthropic::INVALID_JSON_KEY;
 use crate::anthropic::sse::Decoder;
 use crate::cache::RequestCache;
-use crate::errors::classify_openai;
+use crate::errors::{classify_openai, classify_openai_plan};
 use crate::provider::{ProviderError, StreamEvent};
 
 fn error(class: ErrorClass, message: impl Into<Box<str>>) -> ProviderError {
@@ -64,6 +65,7 @@ fn usage(u: &Value, cache: RequestCache) -> Usage {
 /// The state of one response as its events arrive.
 struct Accumulator {
     cache: RequestCache,
+    wire: Wire,
     done: Vec<(u64, ContentBlock)>,
     tool_use: bool,
     refusal: bool,
@@ -146,8 +148,10 @@ impl Accumulator {
         data: &str,
         out: &mut VecDeque<Result<StreamEvent, ProviderError>>,
     ) -> Result<bool, ProviderError> {
-        let mut event: Value = serde_json::from_str(data)
-            .map_err(|e| invalid(format!("malformed stream event: {e}")))?;
+        let mut event: Value = serde_json::from_str(data).map_err(|e| match self.wire {
+            Wire::Key => invalid(format!("malformed stream event: {e}")),
+            Wire::Plan => invalid(plan::INVALID_EVENT),
+        })?;
         match event["type"].as_str().unwrap_or("") {
             "response.output_text.delta" => {
                 let delta = event["delta"].as_str().unwrap_or("").to_owned();
@@ -174,8 +178,16 @@ impl Accumulator {
                 return Ok(true);
             }
             "response.failed" | "error" => {
-                let class = classify_openai(None, &HeaderMap::new(), data);
-                let mut e = error(class, data);
+                let mut e = match self.wire {
+                    Wire::Key => {
+                        let class = classify_openai(None, &HeaderMap::new(), data);
+                        error(class, data)
+                    }
+                    Wire::Plan => {
+                        let failure = classify_openai_plan(None, &HeaderMap::new(), data);
+                        error(failure.class, plan::plan_message(failure.code.as_deref()))
+                    }
+                };
                 let u = &event["response"]["usage"];
                 e.usage = u.is_object().then(|| usage(u, self.cache));
                 return Err(e);
@@ -207,6 +219,7 @@ impl<S> State<S> {
 pub fn events<S, B, E>(
     input: S,
     cache: RequestCache,
+    wire: Wire,
 ) -> BoxStream<'static, Result<StreamEvent, ProviderError>>
 where
     S: Stream<Item = Result<B, E>> + Send + Unpin + 'static,
@@ -218,6 +231,7 @@ where
         decoder: Decoder::default(),
         acc: Accumulator {
             cache,
+            wire,
             done: Vec::new(),
             tool_use: false,
             refusal: false,
@@ -252,10 +266,10 @@ where
                     }
                     Err(e) => st.fail(e),
                 },
-                Some(Err(e)) => st.fail(error(
-                    ErrorClass::Dropped,
-                    format!("stream interrupted: {e}"),
-                )),
+                Some(Err(e)) => st.fail(match st.acc.wire {
+                    Wire::Key => error(ErrorClass::Dropped, format!("stream interrupted: {e}")),
+                    Wire::Plan => error(ErrorClass::Dropped, plan::CUT_STREAM),
+                }),
                 None => st.fail(error(
                     ErrorClass::Dropped,
                     "stream ended before the response completed",
@@ -277,7 +291,9 @@ mod tests {
 
     async fn run(body: &str) -> Vec<Result<StreamEvent, ProviderError>> {
         let chunks: Vec<Result<Vec<u8>, String>> = vec![Ok(body.as_bytes().to_vec())];
-        events(stream::iter(chunks), cache()).collect().await
+        events(stream::iter(chunks), cache(), Wire::Key)
+            .collect()
+            .await
     }
 
     fn sse(events: &[&str]) -> String {
@@ -304,6 +320,19 @@ mod tests {
         let err = got.last().unwrap().as_ref().unwrap_err();
         assert_eq!(err.class, ErrorClass::Overloaded);
         assert_eq!(err.usage.map(|u| u.input), Some(7));
+        assert_eq!(&*err.message, failed);
+    }
+
+    #[tokio::test]
+    async fn a_key_stream_keeps_its_two_error_texts() {
+        let got = run(&sse(&["not JSON"])).await;
+        let err = got.last().unwrap().as_ref().unwrap_err();
+        assert!(err.message.starts_with("malformed stream event: "));
+
+        let input = stream::iter([Err::<Vec<u8>, _>("connection reset")]);
+        let mut stream = events(input, cache(), Wire::Key);
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(&*err.message, "stream interrupted: connection reset");
     }
 
     #[tokio::test]

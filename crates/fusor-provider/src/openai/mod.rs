@@ -14,9 +14,12 @@
 //! - the native `apply_patch` tool, its call and its output (2026-11-16):
 //!   https://developers.openai.com/api/docs/guides/tools-apply-patch
 
+mod plan;
 mod request;
 mod sse;
 
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -32,6 +35,8 @@ use crate::provider::{
     ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids, wire_bytes,
 };
 
+use plan::PlanAccess;
+pub use plan::{PlanStop, PlanTokenSource};
 pub use request::{APPLY_PATCH, ITEM_ID_KEY, build_body, build_plan_body, effort_for};
 
 fn provider_error(class: ErrorClass, status: Option<u16>, message: String) -> ProviderError {
@@ -43,12 +48,30 @@ fn provider_error(class: ErrorClass, status: Option<u16>, message: String) -> Pr
     }
 }
 
-/// Streams Responses API responses. `Debug` never shows the key.
-#[derive(Debug)]
+enum Auth {
+    Key {
+        base_url: Url,
+        api_key: SecretString,
+        client: reqwest::Client,
+    },
+    Plan(PlanAccess),
+}
+
+/// Streams Responses API responses. `Debug` never shows a key or token.
 pub struct OpenAiProvider {
-    base_url: Url,
-    api_key: SecretString,
-    client: reqwest::Client,
+    auth: Auth,
+}
+
+impl fmt::Debug for OpenAiProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.auth {
+            Auth::Key { base_url, .. } => f
+                .debug_struct("OpenAiProvider")
+                .field("base_url", base_url)
+                .finish(),
+            Auth::Plan(_) => f.write_str("OpenAiProvider(plan)"),
+        }
+    }
 }
 
 impl OpenAiProvider {
@@ -76,21 +99,38 @@ impl OpenAiProvider {
             .build()
             .expect("the HTTP client's TLS backend initialises");
         Self {
-            base_url,
-            api_key,
-            client,
+            auth: Auth::Key {
+                base_url,
+                api_key,
+                client,
+            },
+        }
+    }
+
+    /// A plan client for OpenAI's fixed API origin.
+    pub fn plan(source: Arc<dyn PlanTokenSource>) -> Self {
+        Self {
+            auth: Auth::Plan(PlanAccess::new(source)),
+        }
+    }
+
+    /// For tests with an HTTP server on 127.0.0.1 and an explicit port.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn plan_at_loopback(base: Url, source: Arc<dyn PlanTokenSource>) -> Self {
+        Self {
+            auth: Auth::Plan(PlanAccess::at_loopback(base, source)),
         }
     }
 
     /// `{base_url}/v1/responses`, keeping any path prefix and query on the base URL.
-    fn endpoint(&self) -> Result<Url, ProviderError> {
-        let mut url = self.base_url.clone();
+    fn endpoint(base_url: &Url) -> Result<Url, ProviderError> {
+        let mut url = base_url.clone();
         url.path_segments_mut()
             .map_err(|()| {
                 provider_error(
                     ErrorClass::Invalid,
                     None,
-                    format!("base URL {} cannot take a path", self.base_url),
+                    format!("base URL {} cannot take a path", base_url),
                 )
             })?
             .pop_if_empty()
@@ -98,15 +138,15 @@ impl OpenAiProvider {
         Ok(url)
     }
 
-    fn headers(&self) -> Result<HeaderMap, ProviderError> {
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", self.api_key.expose_secret()))
+    fn headers(api_key: &SecretString) -> Result<HeaderMap, ProviderError> {
+        let mut auth = HeaderValue::from_str(&format!("Bearer {}", api_key.expose_secret()))
             .map_err(|_| {
-            provider_error(
-                ErrorClass::Auth,
-                None,
-                "the API key is not a valid header value".to_owned(),
-            )
-        })?;
+                provider_error(
+                    ErrorClass::Auth,
+                    None,
+                    "the API key is not a valid header value".to_owned(),
+                )
+            })?;
         auth.set_sensitive(true);
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, auth);
@@ -125,11 +165,18 @@ impl Provider for OpenAiProvider {
         &self,
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+        let (base_url, api_key, client) = match &self.auth {
+            Auth::Plan(plan) => return plan.stream(req).await,
+            Auth::Key {
+                base_url,
+                api_key,
+                client,
+            } => (base_url, api_key, client),
+        };
         let (body, cache) = request::build(req, request::Wire::Key);
-        let resp = self
-            .client
-            .post(self.endpoint()?)
-            .headers(self.headers()?)
+        let resp = client
+            .post(Self::endpoint(base_url)?)
+            .headers(Self::headers(api_key)?)
             .body(wire_bytes(body))
             .send()
             .await
@@ -160,16 +207,24 @@ impl Provider for OpenAiProvider {
                 format!("expected an event stream, got content-type {content_type:?}"),
             ));
         }
-        Ok(sse::events(resp.bytes_stream(), cache))
+        Ok(sse::events(resp.bytes_stream(), cache, request::Wire::Key))
     }
 
-    /// `GET /v1/models`, which costs nothing and lists the models the key can use.
+    /// `GET /v1/models`, which costs nothing and lists the available models.
     async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
-        let url = join(&self.base_url, &["v1", "models"])?;
-        let mut headers = self.headers()?;
+        let (base_url, api_key, client) = match &self.auth {
+            Auth::Plan(plan) => return plan.models().await.map(Some),
+            Auth::Key {
+                base_url,
+                api_key,
+                client,
+            } => (base_url, api_key, client),
+        };
+        let url = join(base_url, &["v1", "models"])?;
+        let mut headers = Self::headers(api_key)?;
         headers.remove(CONTENT_TYPE);
         list_ids(
-            &self.client,
+            client,
             url,
             headers,
             classify_openai,
