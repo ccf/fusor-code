@@ -54,7 +54,10 @@ struct Status {
     cool_down_until: Option<Instant>,
     // The sole exception to keeping no token between calls. A retry or another
     // session can ask for current immediately after a failed replacement.
-    rejected: Option<SecretString>,
+    // Kept only until a token is handed out or the record says the sign-in ended.
+    rejected: Vec<SecretString>,
+    // Counts the refreshes of a rejected token that failed for now.
+    failed: u64,
     cause: Option<Cause>,
 }
 
@@ -93,6 +96,8 @@ impl PlanSource {
 
     async fn get(&self, rejected: Option<SecretString>) -> Result<SecretString, PlanStop> {
         let (answer, answered) = oneshot::channel();
+        // Read before the wait for the gate, to see a failure during the wait.
+        let seen = self.0.status().failed;
         {
             let mut tasks = self.0.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks.handles.retain(|task| !task.is_finished());
@@ -100,7 +105,7 @@ impl PlanSource {
             let shared = Arc::clone(&self.0);
             tasks.handles.push(tokio::spawn(async move {
                 let gate = shared.gate.lock().await;
-                let (result, tail) = shared.access(rejected).await;
+                let (result, tail) = shared.access(rejected, seen).await;
                 let result = shared.answer(result);
                 drop(gate);
                 let _ = answer.send(result);
@@ -123,45 +128,66 @@ impl Shared {
     async fn access(
         &self,
         rejected: Option<SecretString>,
+        seen: u64,
     ) -> (Result<Access, RefreshError>, Option<JoinHandle<()>>) {
         let ctx = Ctx {
             fusor_dir: &self.fusor_dir,
             client: &self.client,
             scanner: &self.scanner,
         };
-        let previous = self.status().rejected.take();
-        let Some(token) = rejected.as_ref().or(previous.as_ref()) else {
-            return self.due(&ctx).await;
-        };
-        // Let refresh compare under the record lock if necessary. This also
-        // covers an expired token whose earliest refresh time is still ahead.
-        let why = Why::Rejected(token.expose_secret());
-        let (result, tail) = refresh_with_tail(&ctx, &self.launch_sub, why).await;
-        // On current, success without a refresh task means the record already
-        // held a different token. Apply its usual due check.
-        let (result, tail) = if rejected.is_none() && result.is_ok() && tail.is_none() {
-            self.due(&ctx).await
-        } else {
-            (result, tail)
-        };
-        match result {
-            Err(error) => {
-                self.status().rejected = rejected.or(previous);
-                (Err(error), tail)
-            }
-            // A repeated grant or a late 401 for an older token can still
-            // leave us with a known rejected value.
-            Ok(access)
-                if rejected
-                    .iter()
-                    .chain(&previous)
-                    .any(|old| access.token.expose_secret() == old.expose_secret()) =>
-            {
-                self.status().rejected = Some(access.token);
-                (Err(RefreshError::Transient), tail)
-            }
-            Ok(access) => (Ok(access), tail),
+        let replacing = rejected.is_some();
+        // A rejected token joins the remembered ones. It never displaces one.
+        let mut known = std::mem::take(&mut self.status().rejected);
+        let same =
+            |old: &SecretString, new: &SecretString| old.expose_secret() == new.expose_secret();
+        known.extend(rejected.filter(|new| !known.iter().any(|old| same(old, new))));
+        // The refresh of a rejected token that this caller waited behind
+        // failed for now. Its answer is shared, with no second request.
+        if !known.is_empty() && self.status().failed != seen {
+            self.status().rejected = known;
+            return (Err(RefreshError::Transient), None);
         }
+
+        // Refresh compares under the record lock. Success without a refresh
+        // task means that the record holds a different token. A rejected token
+        // is refreshed whatever the cool-down and its earliest refresh time say.
+        let mut answer = None;
+        for token in &known {
+            let why = Why::Rejected(token.expose_secret());
+            let (result, tail) = refresh_with_tail(&ctx, &self.launch_sub, why).await;
+            let differs = result.is_ok() && tail.is_none();
+            answer = Some((result, tail));
+            if !differs {
+                break;
+            }
+        }
+        // Not settled when no remembered token is the stored one. A replacement
+        // then takes the stored token, and current applies its usual due check.
+        let settled = answer
+            .as_ref()
+            .is_some_and(|(result, tail)| result.is_err() || tail.is_some());
+        let (result, tail) = match answer {
+            Some(answer) if replacing || settled => answer,
+            _ => self.due(&ctx).await,
+        };
+
+        let mut status = self.status();
+        match &result {
+            // A token handed out is the stored one and no remembered one, or it
+            // was granted in this call. A grant is handed out even when it
+            // repeats a rejected token: the request's second 401 then pauses.
+            // Either way, and when the sign-in ended, nothing is remembered.
+            Ok(_) | Err(RefreshError::Ended(_)) => {}
+            Err(RefreshError::Transient) => {
+                if settled {
+                    status.failed = status.failed.wrapping_add(1);
+                }
+                status.rejected = known;
+            }
+            Err(RefreshError::Store(_)) => status.rejected = known,
+        }
+        drop(status);
+        (result, tail)
     }
 
     async fn due(&self, ctx: &Ctx<'_>) -> (Result<Access, RefreshError>, Option<JoinHandle<()>>) {
@@ -200,6 +226,7 @@ impl Shared {
             Ok(access) => {
                 self.scanner
                     .learn("chatgpt access token", access.token.expose_secret());
+                self.status().cause = None;
                 return Ok(access.token);
             }
             Err(RefreshError::Transient) => return Err(PlanStop::Unavailable),
@@ -287,7 +314,9 @@ mod tests {
     use fusor_provider::errors::{RetryAction, retry_action};
     use fusor_provider::openai::{OpenAiProvider, PlanStop, PlanTokenSource};
     use fusor_provider::retry::{FakeClock, RetryPolicy, with_retries};
-    use fusor_provider::{ModelRequest, Provider, ProviderError, Providers, StreamEvent};
+    use fusor_provider::{
+        ModelRequest, Provider, ProviderError, Providers, StreamEvent, SystemBlock,
+    };
     use fusor_secrets::Scanner;
     use secrecy::{ExposeSecret, SecretString};
     use serde_json::json;
@@ -546,40 +575,128 @@ mod tests {
         assert_eq!(r.refreshes().await, 2);
     }
 
-    #[tokio::test]
-    async fn a_grant_repeating_the_rejected_token_is_unavailable() {
-        let r = Rig::start(IN_DATE).await;
-        let repeated =
-            r.fake
-                .grant_with(json!({}), PLAN_SCOPE, json!({"access_token": OLD_ACCESS}));
+    fn repeated(r: &Rig) -> ResponseTemplate {
         r.fake
-            .token_answers(vec![repeated, ResponseTemplate::new(500)])
+            .grant_with(json!({}), PLAN_SCOPE, json!({"access_token": OLD_ACCESS}))
+    }
+
+    #[tokio::test]
+    async fn a_grant_repeating_the_rejected_token_is_handed_out_once() {
+        let r = Rig::start(IN_DATE).await;
+        r.fake
+            .token_answers(vec![repeated(&r), ResponseTemplate::new(500)])
+            .await;
+        let old = SecretString::from(OLD_ACCESS);
+        token(r.source.replace(&old).await, OLD_ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+        assert!(r.record().tokens.unwrap().refresh_token == REFRESH);
+        // The grant cleared the rejection: nothing more is refreshed.
+        token(r.source.current().await, OLD_ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+
+        // Even a due refresh of another process's token can repeat the value
+        // that was rejected here. It was granted, so it is handed out.
+        assert!(matches!(
+            r.source.replace(&old).await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 2);
+        let mut other = signed_in(DUE);
+        other.tokens.as_mut().unwrap().access_token = "fake-rotated-access".into();
+        r.write(&other);
+        r.fake.token_answers(vec![repeated(&r)]).await;
+        token(r.source.current().await, OLD_ACCESS);
+        assert_eq!(r.refreshes().await, 3);
+        token(r.source.current().await, OLD_ACCESS);
+        assert_eq!(r.refreshes().await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_second_rejected_token_does_not_displace_the_first() {
+        let r = Rig::start(IN_DATE).await;
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500), r.grant()])
             .await;
         let old = SecretString::from(OLD_ACCESS);
         assert!(matches!(
             r.source.replace(&old).await,
             Err(PlanStop::Unavailable)
         ));
+        // A late 401 for an earlier token arrives while the record cannot be read.
+        let path = store::path(r.dir.path());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let earlier = SecretString::from("fake-earlier-access");
+        assert!(matches!(
+            r.source.replace(&earlier).await,
+            Err(PlanStop::SignInEnded)
+        ));
+        assert_eq!(r.source.cause(), Some(Cause::Unreadable));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(r.refreshes().await, 1);
+        token(r.source.current().await, ACCESS);
+        assert_eq!(r.refreshes().await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_that_ended_forgets_the_rejected_token() {
+        let r = Rig::start(IN_DATE).await;
+        r.fake.token_answers(vec![ResponseTemplate::new(500)]).await;
+        let old = SecretString::from(OLD_ACCESS);
+        assert!(matches!(
+            r.source.replace(&old).await,
+            Err(PlanStop::Unavailable)
+        ));
+        let original = r.record();
+        r.write(&signed_out());
         assert!(matches!(
             r.source.current().await,
+            Err(PlanStop::SignInEnded)
+        ));
+        // Nothing is remembered now, so the record's token is not refused.
+        r.write(&original);
+        token(r.source.current().await, OLD_ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+    }
+
+    #[tokio::test]
+    async fn callers_that_waited_behind_a_failed_replace_share_its_answer() {
+        let r = Rig::start(IN_DATE).await;
+        r.fake
+            .token_answer_delayed(Duration::from_millis(200), ResponseTemplate::new(500))
+            .await;
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let source = r.source.clone();
+            let old = SecretString::from(OLD_ACCESS);
+            tasks.push(tokio::spawn(async move { source.replace(&old).await }));
+        }
+        for task in tasks {
+            assert!(matches!(task.await.unwrap(), Err(PlanStop::Unavailable)));
+        }
+        assert_eq!(r.refreshes().await, 1);
+        // A caller that arrives after the failure makes its own attempt.
+        r.fake.token_answers(vec![ResponseTemplate::new(500)]).await;
+        let old = SecretString::from(OLD_ACCESS);
+        assert!(matches!(
+            r.source.replace(&old).await,
             Err(PlanStop::Unavailable)
         ));
         assert_eq!(r.refreshes().await, 2);
+    }
 
-        // Even a due refresh of another process's token can repeat the value
-        // that was rejected here.
-        let mut other = signed_in(DUE);
-        other.tokens.as_mut().unwrap().access_token = "fake-rotated-access".into();
-        r.write(&other);
-        let repeated =
-            r.fake
-                .grant_with(json!({}), PLAN_SCOPE, json!({"access_token": OLD_ACCESS}));
-        r.fake.token_answers(vec![repeated]).await;
+    #[tokio::test]
+    async fn the_cause_is_cleared_when_a_token_is_handed_out() {
+        let r = Rig::start(IN_DATE).await;
+        let original = r.record();
+        r.write(&signed_out());
         assert!(matches!(
             r.source.current().await,
-            Err(PlanStop::Unavailable)
+            Err(PlanStop::SignInEnded)
         ));
-        assert_eq!(r.refreshes().await, 3);
+        assert_eq!(r.source.cause(), Some(Cause::NotSignedIn));
+        r.write(&original);
+        token(r.source.current().await, OLD_ACCESS);
+        assert_eq!(r.source.cause(), None);
     }
 
     #[tokio::test]
@@ -675,30 +792,41 @@ mod tests {
     async fn a_failed_refresh_is_not_repeated_while_the_stored_token_lasts() {
         assert_eq!(COOL_DOWN, Duration::from_secs(45));
         let r = Rig::start(DUE).await;
-        let source = r.with_cool_down(Duration::from_millis(300));
         r.fake
             .token_answers(vec![ResponseTemplate::new(500); 2])
             .await;
-        eight_callers(&source, OLD_ACCESS).await;
+        eight_callers(&r.source, OLD_ACCESS).await;
         assert_eq!(r.refreshes().await, 1);
-        token(source.current().await, OLD_ACCESS);
+        token(r.source.current().await, OLD_ACCESS);
         assert_eq!(r.refreshes().await, 1);
         let old = SecretString::from(OLD_ACCESS);
         assert!(matches!(
-            source.replace(&old).await,
+            r.source.replace(&old).await,
             Err(PlanStop::Unavailable)
         ));
         assert_eq!(r.refreshes().await, 2);
+        // The rejection is remembered from here on, so this test cannot show
+        // the cool-down ending:
+        // `the_cool_down_rechecks_the_account_and_expires_without_a_rejection`
+        // proves that.
+    }
 
-        let original = r.record();
-        r.write(&signed_out());
-        assert!(matches!(source.current().await, Err(PlanStop::SignInEnded)));
-        assert_eq!(source.cause(), Some(Cause::NotSignedIn));
-        r.write(&original);
-        r.fake.token_answers(vec![r.grant()]).await;
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        token(source.current().await, ACCESS);
-        assert_eq!(r.refreshes().await, 3);
+    #[tokio::test]
+    async fn a_failed_refresh_of_an_expired_token_starts_the_cool_down() {
+        let r = Rig::start(EXPIRED).await;
+        r.fake.token_answers(vec![ResponseTemplate::new(500)]).await;
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 1);
+        // Another process stores a token that is due but still lasts. The
+        // issuer failed a moment ago, so it is handed out with no request.
+        let mut other = signed_in(DUE);
+        other.tokens.as_mut().unwrap().access_token = "fake-rotated-access".into();
+        r.write(&other);
+        token(r.source.current().await, "fake-rotated-access");
+        assert_eq!(r.refreshes().await, 1);
     }
 
     #[tokio::test]
@@ -793,6 +921,53 @@ mod tests {
             assert_eq!(r.refreshes().await, 1);
             r.rotated();
         }
+    }
+
+    #[tokio::test]
+    async fn a_repeated_grant_still_pauses_after_one_refresh_and_one_retry() {
+        let r = Rig::start(IN_DATE).await;
+        let responses = FakeResponses::start().await;
+        let provider = r.provider(&responses);
+        responses.answers(vec![ResponseTemplate::new(401); 8]).await;
+        r.fake
+            .token_answers(vec![repeated(&r), repeated(&r), repeated(&r)])
+            .await;
+        // The second turn makes the same requests again, not more.
+        for turn in 1..=2 {
+            let error = provider.stream(&request()).await.err().unwrap();
+            paused(&error);
+            assert_eq!(error.status, Some(401));
+            assert_eq!(r.refreshes().await, turn);
+            sent(&responses, &[OLD_ACCESS; 4][..turn * 2]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wrapped_provider_refuses_what_the_shared_scanner_knows() {
+        let r = Rig::start(IN_DATE).await;
+        let responses = FakeResponses::start().await;
+        responses.answers(vec![FakeResponses::completed()]).await;
+        let provider = r.provider(&responses);
+        let refused = async |text: &str| {
+            let holding = ModelRequest {
+                system: vec![SystemBlock {
+                    text: format!("it holds {text} here"),
+                    cache: false,
+                }],
+                ..request()
+            };
+            let error = provider.stream(&holding).await.err().unwrap();
+            assert_eq!(error.class, ErrorClass::Invalid);
+            assert!(!error.message.to_string().contains(text));
+        };
+        r.scanner.learn("FAKE_VARIABLE", "fake-known-value");
+        refused("fake-known-value").await;
+        assert!(responses.bodies().await.is_empty());
+        // Only the source has read the record, so only it can have taught the
+        // wrapper's scanner the token.
+        complete(provider.as_ref()).await.unwrap();
+        refused(OLD_ACCESS).await;
+        sent(&responses, &[OLD_ACCESS]).await;
     }
 
     #[tokio::test]
