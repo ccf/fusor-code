@@ -628,6 +628,7 @@ fn invalid_permission_rules_are_reported_at_startup() {
 /// returned path and became `sleep 30`.
 fn start_sleeping_run(env: &Env) -> (std::process::Child, u32) {
     let pid_file = env.markers.path().join("pid");
+    let stderr_file = env.markers.path().join("stderr");
     let command = format!("echo $$ > {}; exec sleep 30", pid_file.display());
     env.respond_then(
         tool_call(
@@ -643,7 +644,9 @@ fn start_sleeping_run(env: &Env) -> (std::process::Child, u32) {
         .args(RUN)
         .args(["--trust", "--permission-mode", "bypassPermissions"])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        // To a file, not a pipe nobody reads: the run's notes can be longer than a pipe
+        // holds, and the run would then block before its tool call.
+        .stderr(fs::File::create(&stderr_file).unwrap())
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -656,7 +659,11 @@ fn start_sleeping_run(env: &Env) -> (std::process::Child, u32) {
         }
         if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
             let _ = child.kill();
-            panic!("the command never started: {:?}", child.wait_with_output());
+            panic!(
+                "the command never started: {:?}\n{}",
+                child.wait(),
+                fs::read_to_string(&stderr_file).unwrap_or_default()
+            );
         }
         std::thread::sleep(Duration::from_millis(50));
     }
