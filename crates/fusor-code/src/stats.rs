@@ -974,6 +974,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_turn_after_a_cross_provider_switch_is_keyed_at_the_new_provider() {
+        cross_provider_rows(None).await;
+    }
+
+    #[tokio::test]
+    async fn a_billed_refusal_that_was_undone_is_keyed_at_the_new_provider() {
+        let refused = Usage {
+            input: 71,
+            output: 8,
+            ..Usage::default()
+        };
+        cross_provider_rows(Some(refused)).await;
+    }
+
+    /// One turn at Anthropic and one after a change to OpenAI. With `refused`, OpenAI
+    /// refuses that request, billed for `refused`, and it is sent again at Anthropic.
+    async fn cross_provider_rows(refused: Option<Usage>) {
         use std::sync::Arc;
 
         use fusor_agent::{
@@ -981,7 +997,8 @@ mod tests {
             SpendMeter, SwitchRequest, TurnOutcome,
         };
         use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
-        use fusor_protocol::{ContentBlock, Message, Role, StopReason};
+        use fusor_protocol::{ContentBlock, ErrorClass, Message, Role, StopReason};
+        use fusor_provider::ProviderError;
         use fusor_provider::retry::FakeClock;
         use fusor_tools::{ProcessGroups, ToolRegistry};
         use tokio_util::sync::CancellationToken;
@@ -1036,7 +1053,16 @@ mod tests {
             ..Usage::default()
         };
         let old = Arc::new(FakeProvider::new(vec![reply(first), reply(second)]));
-        let new = Arc::new(FakeProvider::new(vec![reply(second)]).with_id(ProviderId::OpenAi));
+        let answer = match refused {
+            Some(usage) => Err(ProviderError {
+                class: ErrorClass::Invalid,
+                status: Some(400),
+                message: "refused".into(),
+                usage: Some(usage),
+            }),
+            None => reply(second),
+        };
+        let new = Arc::new(FakeProvider::new(vec![answer]).with_id(ProviderId::OpenAi));
         let deps = |session| SessionDeps {
             provider: old.clone(),
             tools: ToolRegistry::m0_default(),
@@ -1082,7 +1108,7 @@ mod tests {
             *s.id()
         };
         let reopened = CreatedSession::reopen(&store, &id).unwrap();
-        let mut s = Session::resume(deps(Some(reopened)), cfg).unwrap();
+        let mut s = Session::resume(deps(Some(reopened)), cfg.clone()).unwrap();
         s.model_switch()
             .request(SwitchRequest {
                 provider: Some(new.clone()),
@@ -1091,17 +1117,22 @@ mod tests {
             .unwrap();
         assert_eq!(s.run("two".into(), CancellationToken::new()).await, done);
 
+        let spend = s.spend_usd();
+        drop(s);
+
         let summary = Summary::from_session(&store, &id, &prices).unwrap();
-        let a = turn_cost(prices.require_ref(&opus).unwrap(), &first);
-        let b = turn_cost(prices.require_ref(&luna).unwrap(), &second);
-        let anthropic = Tally {
-            usage: first,
-            cost_usd: Some(a),
-        };
-        let openai = Tally {
-            usage: second,
-            cost_usd: Some(b),
-        };
+        let mut anthropic = Tally::default();
+        let mut openai = Tally::default();
+        let cost = |m, u| Some(turn_cost(prices.require_ref(m).unwrap(), u));
+        anthropic.add(&first, cost(&opus, &first));
+        // The refused request is billed at the provider that refused it, and the same
+        // request answered at the old one is billed there.
+        let at_new = refused.unwrap_or(second);
+        openai.add(&at_new, cost(&luna, &at_new));
+        if refused.is_some() {
+            anthropic.add(&second, cost(&opus, &second));
+        }
+        let total = anthropic.cost_usd.unwrap() + openai.cost_usd.unwrap();
         assert_eq!(
             summary.models,
             BTreeMap::from([
@@ -1114,13 +1145,17 @@ mod tests {
             summary.providers(),
             BTreeMap::from([("anthropic".into(), anthropic), ("openai".into(), openai),])
         );
-        assert_eq!(summary.total.cost_usd, Some(a + b));
+        assert_eq!(summary.total.cost_usd, Some(total));
+        assert_eq!(spend, total);
         let log = store.read_log(&id).unwrap();
         assert_eq!(
-            summary.total.cost_usd,
-            fusor_agent::billed_costs(&log, &prices).sum::<Option<Decimal>>()
+            fusor_agent::billed_costs(&log, &prices).sum::<Option<Decimal>>(),
+            Some(total)
         );
-        assert_eq!(old.requests().len(), 1);
+        let reopened = CreatedSession::reopen(&store, &id).unwrap();
+        let resumed = Session::resume(deps(Some(reopened)), cfg).unwrap();
+        assert_eq!(resumed.spend_usd(), total);
+        assert_eq!(old.requests().len(), 1 + usize::from(refused.is_some()));
         assert_eq!(new.requests().len(), 1);
         assert_eq!(new.requests()[0].model, luna.model);
     }

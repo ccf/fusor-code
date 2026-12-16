@@ -821,14 +821,24 @@ impl App {
             }
             LiveEvent::ModelSwitched { from, to, undone } => {
                 let line = if let Some(class) = undone {
-                    let refusal = match class {
-                        ErrorClass::Invalid => "the request as invalid",
+                    // What to fix, from the class alone: none of the provider's text.
+                    let why = match class {
+                        ErrorClass::Invalid => "refused the request as invalid",
                         ErrorClass::ContextOverflow => {
-                            "the conversation as too long for its window"
+                            "refused the conversation as too long for its window"
                         }
-                        _ => "the request",
+                        ErrorClass::Auth => "refused the key",
+                        ErrorClass::CreditsExhausted => "has no credit",
+                        ErrorClass::RetiredModel => "does not offer that model",
+                        ErrorClass::SpendCap => "has reached its spend limit",
+                        ErrorClass::SignInEnded => "ended the sign-in",
+                        ErrorClass::PlanLimit => "has reached the plan's limit",
+                        // The session retries these, and never undoes a change for one.
+                        ErrorClass::Overloaded
+                        | ErrorClass::Dropped
+                        | ErrorClass::RateLimited { .. } => "refused the request",
                     };
-                    format!("model: back to {to}. {from} refused {refusal}.")
+                    format!("model: back to {to}. {from} {why}.")
                 } else if self
                     .ctl
                     .as_ref()

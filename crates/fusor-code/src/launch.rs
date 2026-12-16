@@ -1224,6 +1224,23 @@ mod tests {
         assert!(error.message.starts_with("the request was not sent"));
         assert!(error.message.contains("DEPLOY_TOKEN"));
         assert!(!error.message.contains(DEPLOY));
+        // The sign-in teaches the launch's scanner its tokens after launch. A client built
+        // earlier must refuse them too: it holds that scanner, not one made from the same
+        // launch-time values.
+        const LATER: &str = "fake-token-learned-after-the-launch";
+        launch
+            .deps
+            .scanner
+            .as_ref()
+            .unwrap()
+            .learn("LATER_TOKEN", LATER);
+        let req = switch_request("gpt-6-luna", &format!("sign in with {LATER}"));
+        let error = client.stream(&req).await.err().unwrap();
+        assert_eq!(error.class, ErrorClass::Invalid);
+        assert_eq!(error.status, None);
+        assert!(error.message.starts_with("the request was not sent"));
+        assert!(error.message.contains("LATER_TOKEN"));
+        assert!(!error.message.contains(LATER));
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 

@@ -97,7 +97,7 @@ Until 2e is merged, a typed change of OpenRouter vendor under 20,000 tokens is s
 - **D20. Wording.** Status line: `Opus 5.5 (GPT-6 Luna next turn)`. Warning: `  When       at the start of the next turn` and `  Sent to    OpenAI as well, from the next turn`, or `OpenAI through OpenRouter as well, from the next turn`. Picker detail line: `sent to OpenAI, from the next turn`. Notes and `/status`: see "What the person is told".
 - **D21. A `local:` model is not listed.** Typed, it gets the refusal `provider local is not available yet`. Reason: launch refuses it the same way (`headless.rs:222` to `230`).
 - **D22. The estimate is the same arithmetic for every provider.** Size times the new model's cache-write rate for its resolved tier. Reason: the price table has that rate for OpenAI and OpenRouter rows too.
-- **D23. The trial also undoes a first request that a new destination refuses as invalid.** When the first request after a change is refused with the class `Invalid`, the refusal carries an HTTP status, and the model in use is at another destination than the model the trial would go back to, the session undoes the change exactly as it does for an overflow: the old model, the old client, one `model_switch` record back, and the same request sent again there. The chat says so in its own note, which names the class and none of the provider's text. Reason: a session must never be left unable to continue because another provider refused a turn it did not produce. The HTTP status tells a provider's refusal from the two the program makes itself, which have none: the secret scan's (`scanning.rs:41`) and the spend meter's (`session.rs:1221`). A change inside the destination is not undone for it: there the provider refused its own turns, and the old model would be sent the same ones.
+- **D23. The trial also undoes a first request that a new destination refuses in a way that would strand the person there.** Changed by the lead on 2026-12-16, after the 2d review: it first covered the class `Invalid` alone, with any HTTP status. The rule now: when the first request after a change is refused, the model in use is at another destination than the model the trial would go back to (the change crossed providers or OpenRouter vendors), the refusal carries an HTTP status of 400 or more, and its class is one the session does not retry, the session undoes the change exactly as it does for an overflow: the old model, the old client, one `model_switch` record back, and the same request sent again there. The classes are those whose retry action is to pause or to fail (`errors.rs`, `retry_action`): `Invalid`, `Auth` (a stale key, 401 or 403), `CreditsExhausted` (402), `SpendCap`, `RetiredModel` (a model the account cannot use, 404), `SignInEnded` and `PlanLimit`. `Overloaded`, `Dropped` and `RateLimited` are retried at the new destination as before and are never undone. The chat says so in its own note, which is worded from the class and holds none of the provider's text. Reason: a session must never be left unable to continue at a provider that cannot serve it, whether because that provider refused a turn it did not produce or because the key, the credit or the model is not there. Without the undo each of these pauses or ends the run with the log's last lead record at the new provider. The status tells a provider's refusal from those the program makes itself. Two have no status: the secret scan's (`scanning.rs:41`) and the spend meter's (`session.rs:1221`). One has a 2xx status: an answer that is not an event stream, which the program makes `Invalid` with the status it came with (`anthropic/mod.rs:159`, `openai/mod.rs:208`, `openrouter/mod.rs:163`); it is not undone and ends the run as before. A change inside the destination is not undone for any of them: there the provider refused its own turns, its own key or its own model, and the old model would meet the same.
 - **D24. A superseded model is not listed at any provider unless it is in use or waiting.** `SUPERSEDED` is keyed by provider: an entry is a provider and an id, and it hides that id in that provider's group only. A row is shown when its model is the lead, or the change that waits, at that same provider. An id with the same name at another provider, or the same model reached through OpenRouter, is another entry and needs its own. Today the list holds Anthropic's `claude-fable-5-1` alone, so no OpenAI or OpenRouter row is hidden. Reason: pull request 177's rule, said once for every group.
 
 ## Decided by the lead
@@ -119,6 +119,10 @@ Four more rulings came with the review of this plan, the same day:
 - A resend follows the turn rule like any request; D4 is withdrawn.
 - A resume that sends the conversation to another destination than it was last at says so in one chat note (2e, Task 13). That a resume goes back to the first model at all is fixed in step 4.
 - The three live checks, and the fourth this revision adds, gate the first release that holds 2e.
+
+One more came with the review of 2d, the same day:
+
+- The undo covers every first-request refusal that would strand the person at the new destination: an HTTP status of 400 or more and a class the session does not retry (D23, extended).
 
 ## The design the parts share
 
@@ -231,11 +235,13 @@ In `switch_before_request`, after the turn rule and before the size check:
 
 `switch_model` (`session.rs:903`) puts a given client in `self.provider` and keeps the old one in `Undo`, which gains a `provider` field. The undo (`session.rs:1273` to `1277`) passes it back in its `SwitchRequest`. So the trial's resend goes to the old provider.
 
-**The trial undoes two refusals** (D23). The arm that undoes (`session.rs:1269` to `1280`) fires today when the class is `ContextOverflow` and a trial is held. It now also fires when all of these hold:
+**The trial undoes two kinds of refusal** (D23, extended after the 2d review). The arm that undoes (`session.rs:1269` to `1280`) fires today when the class is `ContextOverflow` and a trial is held. It now also fires when all of these hold:
 
-- the class is `Invalid`;
-- the error's `status` is `Some`: a provider answered the request with an HTTP error (`anthropic/mod.rs:144`, `openai/mod.rs:187` on, `openrouter/mod.rs:148`). An error that arrives inside a stream has no status (`openai/sse.rs:28`) and is not undone;
+- the class is one the session does not retry: `retry_action` (`errors.rs`) gives `Pause` or `Fail`. That is `Invalid`, `Auth`, `CreditsExhausted`, `SpendCap`, `RetiredModel`, `SignInEnded` and `PlanLimit`. `Overloaded`, `Dropped` and `RateLimited` are retried as today;
+- the error's `status` is 400 or more: a provider answered the request with an HTTP error (`anthropic/mod.rs:144`, `openai/mod.rs:187` on, `openrouter/mod.rs:148`). An error that arrives inside a stream has no status (`openai/sse.rs:28`) and is not undone. Nor is a 2xx answer that is not an event stream, which the program itself makes `Invalid` with its 2xx status;
 - a trial is held, and `Destination::of` of its model is not `Destination::of(&self.cfg.model)`.
+
+The two status conditions are one function, `strands` (`session.rs`).
 
 What it does is the same in both cases: `switch_model` with the trial's model, price, settings and client, then `resend = true`. The trial is spent, so a second refusal ends the run as today. The live event says which refusal it was: `LiveEvent::ModelSwitched.undone` (`live.rs:76`) changes from `bool` to `Option<ErrorClass>`, `None` for a change and the refusal's class for an undo. `switch_model`'s last parameter changes the same way. The log gains nothing: the refused attempt is already a `ProviderError` record with its class (`session.rs:1147` to `1160`), and the undo is a `model_switch` record like any other.
 
@@ -295,7 +301,7 @@ After `c`, the note at the answer is `model: openai:gpt-6-luna from the next tur
 **After an undo** the note has three parts:
 
 - `model: back to anthropic:claude-opus-5-5.`, as today;
-- the refusal: `openai:gpt-6-luna refused the conversation as too long for its window.`, as today, or for D23 `openai:gpt-6-luna refused the request as invalid.` The class is all it holds. The provider's own text is in the log's `ProviderError` record, redacted, and is not shown;
+- the refusal: `openai:gpt-6-luna refused the conversation as too long for its window.`, as today, or for D23 a sentence worded from the class, which says what to fix: `openai:gpt-6-luna refused the request as invalid.`, `refused the key.` (`Auth`), `has no credit.` (`CreditsExhausted`), `does not offer that model.` (`RetiredModel`), `has reached its spend limit.` (`SpendCap`), `ended the sign-in.` (`SignInEnded`), `has reached the plan's limit.` (`PlanLimit`). The class is all it holds. The provider's own text is in the log's `ProviderError` record, redacted, and is not shown;
 - when the undo crossed destinations, ` This conversation is sent to Anthropic again.`
 
 The last part speaks of the lead's conversation only. It does not say that nothing more goes to the other provider, because that can be false: the sidekick may be there (`default_pairing` puts it on `openai:gpt-6-luna`, `fusor-provider/src/pairing.rs:68` to `73`), and another change to that destination may still wait, since the undo does not clear the slot.
@@ -305,7 +311,7 @@ The last part speaks of the lead's conversation only. It does not say that nothi
 - A `SwitchRequest` is built in one place in the chat, `request_change` (`commands.rs:245`). It is reached from the typed command and from the picker's and the warning's keys, and from nowhere else. Commands run only from the person's input line (`commands::run`, `commands.rs:116`).
 - No setting is read after launch. Step 2 adds no settings key.
 - The client is built from the key found at launch and from two settings that are honoured only from the person's own file: the base URL (`settings.rs:644`) and OpenRouter's zero-retention switch (`settings.rs:670` to `672`).
-- Nothing switches on an error, a rate limit or a price. The one change the session makes by itself is the undo, for a first request refused as too long or (D23) as invalid. It goes back to where the conversation already was, and never to a third place.
+- Nothing switches on an error, a rate limit or a price. The one change the session makes by itself is the undo, for a first request refused as too long or (D23) refused by a new destination in a way the session does not retry. It goes back to where the conversation already was, and never to a third place.
 
 **Permissions do not move.** The permission mode, the sandbox setting, approvals, limits and routing are untouched. `crates/fusor-policy` is frozen. Do not touch it.
 
@@ -645,8 +651,8 @@ The chat does not use the clients yet. `Chat::start` binds the new field with `p
 - The client check in `switch_before_request`, after the turn rule.
 - `SwitchDrop::NoProvider` (`live.rs:13`). The drop event carries the size and `limit: 0`.
 - `Undo.provider` (`session.rs:388`); `switch_model` (line 903) swaps the client; the undo passes the old one back (lines 1273 to 1277).
-- The undo of an invalid refusal (D23), as "The trial undoes two refusals" says: the guard of the arm at `session.rs:1269` to `1272`; `undone: Option<ErrorClass>` in `live.rs:76` and in `switch_model`. The two call sites pass `None` (`session.rs:897`) and the refusal's class (`session.rs:1277`). The doc comment of `Undo` (line 387) says both refusals.
-- `app.rs:822` to `826`: the undo's note takes its middle sentence from the class. `ContextOverflow` keeps today's words. `Invalid` gives `model: back to TO. FROM refused the request as invalid.` Nothing of the provider's message is in the event, so none can be shown.
+- The undo of a refusal that strands (D23), as "The trial undoes two kinds of refusal" says: the guard of the arm at `session.rs:1269` to `1272`; `undone: Option<ErrorClass>` in `live.rs:76` and in `switch_model`. The two call sites pass `None` (`session.rs:897`) and the refusal's class (`session.rs:1277`). The doc comment of `Undo` (line 387) says both refusals.
+- `app.rs:822` to `826`: the undo's note takes its middle sentence from the class. `ContextOverflow` keeps today's words. `Invalid` gives `model: back to TO. FROM refused the request as invalid.` The other classes D23 names give `FROM refused the key.`, `FROM has no credit.`, `FROM does not offer that model.`, `FROM has reached its spend limit.`, `FROM ended the sign-in.` and `FROM has reached the plan's limit.` Nothing of the provider's message is in the event, so none can be shown.
 - `app.rs:853`: the new arm. The note is `model: not changed to REF. No client was built for its provider; choose it again.`
 
 **Write the first test below before the arm is changed, and see it fail**: the run ends `Failed { class: Invalid }`, and the Anthropic fake receives nothing after the refusal.
@@ -734,11 +740,11 @@ cargo test -p fusor-code --lib stats::
 4. The session uses a given client only when its `id()` is the model's provider, and keeps its own only when the model is at the session's provider. Every other case drops the change.
 5. The check comes before the size check, so a change that cannot apply asks for no summary.
 6. `Undo` holds the old client, and the undo's request passes it back.
-7. The undo fires for exactly two refusals: `ContextOverflow` with a trial held, as before; and `Invalid` with an HTTP status, a trial held, and the trial's model at another destination than the model in use. It fires once: the trial is taken before `switch_model` runs. No text of the provider's message is in `LiveEvent::ModelSwitched` or in the chat's note.
-8. Reproduce the new claim: take the `Invalid` case out of the guard, and see `a_first_request_refused_as_invalid_goes_back_to_the_old_provider` fail with `Failed { class: Invalid }`. Then drop the status test, and see `a_refusal_the_program_made_is_not_undone` fail.
+7. The undo fires for exactly two kinds of refusal: `ContextOverflow` with a trial held, as before; and a class the session does not retry with an HTTP status of 400 or more, a trial held, and the trial's model at another destination than the model in use (D23, extended after the 2d review). It fires once: the trial is taken before `switch_model` runs. No text of the provider's message is in `LiveEvent::ModelSwitched` or in the chat's note.
+8. Reproduce the new claim: take the `Invalid` case out of the guard, and see `a_first_request_refused_as_invalid_goes_back_to_the_old_provider` fail with `Failed { class: Invalid }`. Then drop the status test, and see `a_refusal_the_program_made_is_not_undone` fail. Reduce the classes to `Invalid` alone, and see `a_first_request_refused_for_the_key_goes_back_to_the_old_provider` fail with `Paused { class: Auth }`. Accept any status, and see `an_invalid_answer_with_a_success_status_is_not_undone` fail.
 9. `a_provider_built_at_the_switch_keeps_zero_retention` fails when the closure passes `false` for `zdr`.
 10. `stats.rs` changed only in its test module.
-11. The chat still refuses another provider (`commands.rs:219`): nothing can ask for a cross-provider change yet. A change of OpenRouter vendor can already be undone for an invalid refusal.
+11. The chat still refuses another provider (`commands.rs:219`): nothing can ask for a cross-provider change yet. A change of OpenRouter vendor can already be undone for a refusal D23 names.
 12. Reproduce one claim: let `switch_model` keep the session's client always, and see `a_cross_provider_switch_waits_for_the_next_turn` fail because the third request reaches the Anthropic fake.
 13. The integrator's run of `cargo test -p fusor-code` is green.
 
@@ -747,6 +753,14 @@ cargo test -p fusor-code --lib stats::
 ## Part 2e: Select lead and the warning across destinations
 
 **Base:** 2d's merge commit.
+
+### What the review of 2d leaves to 2e
+
+- The builder (`LeadProviders::build`) fails with one of two sentences: the missing-key sentence (`set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup``) or the client's own build error. For either, the chat shows `not switched: {e}` and leaves the picker open. Nothing reaches the session's handle.
+- The client in a `SwitchRequest` is the builder's result and nothing else, and it is attached for every change, inside the provider too. The session installs any client whose id is the model's provider and cannot tell a scanned client from a bare one, so the builder is the only source (`SwitchRequest.provider`'s doc comment).
+- `LeadProviders.keyed` is for display only: the `no key` row and whether a group opens. Whether a change can be made is the builder's answer, never `keyed`'s.
+- The undo's notes gain their third part, ` This conversation is sent to Anthropic again.`, for every class D23 names.
+- The notes must read sensibly for this sequence, which 2d pins in `a_change_that_waited_through_an_undo_takes_the_resend` and `a_second_refusal_after_a_waiting_change_ends_at_the_first_provider`: the lead is at Anthropic; a change to OpenAI applies; while its first request is in flight the person chooses an OpenRouter model; OpenAI refuses and the change is undone; the resend starts the same turn, so the waiting change applies and the same request goes to OpenRouter; if OpenRouter refuses too, that change is undone and the request is answered at Anthropic. The chat then shows `now`, `back to`, `now` and perhaps `back to` again within one request. Each hop is one the person asked for or its undo.
 
 ### Files
 
@@ -982,7 +996,7 @@ The spec's first five items are settled by step 2's first live run. No test in t
 
 What happens if one fails in a session, and why the gate is still needed:
 
-- The first request after a change of destination is covered. The new provider refuses it as invalid, and the trial undoes the change (D23): the conversation goes back to the old model, the request is sent again there, and the chat says so. The session goes on.
+- The first request after a change of destination is covered. The new provider refuses it as invalid, or for the key, the credit or the model (D23), and the trial undoes the change: the conversation goes back to the old model, the request is sent again there, and the chat says so. The session goes on.
 - A later request is not covered. The trial is spent at the first request that succeeds. If a provider accepts the first request and refuses a later one as invalid, the run ends with the class of the refusal: the loop returns `stopped_by(..)` (`session.rs:1307`) and the chat exits. It does not stop only the turn, and the person is not left in the chat to change back with `/model`.
 - A resume is not covered either ("Out of scope", resume). After the run ends so, a resume returns to the first model, and `--model` at the other provider is refused (`session.rs:540`). If the refused turn is in the history, each resume meets it again.
 
@@ -1000,8 +1014,9 @@ So the undo keeps a session alive through the likeliest failure, the first reque
 - The size shown in the warning counts the blocks the view will drop, so it errs high for a new destination (correction 14).
 - `/status` and `-p`'s line name a destination by provider only: `openrouter (lead openai/gpt-6-luna)` (`headless.rs:325` to `338`). The vendor is in the model id. The warning and the notes name the vendor in words.
 - A key added while the chat runs is not seen until the next launch (D13).
-- A provider's HTTP refusal of class `Invalid` on the first request after a change of destination is undone whatever its cause (D23). A cause the old provider shares, such as a tool schema both refuse, is then refused again there, and the run ends as it would have, one hop and two `model_switch` records later.
-- An invalid refusal that arrives inside a stream, with no HTTP status, is not undone (D23). The three providers answer a request they cannot read with an HTTP error before any stream starts.
+- A provider's HTTP refusal on the first request after a change of destination, of a class the session does not retry, is undone whatever its cause (D23). A cause the old provider shares, such as a tool schema both refuse, is then refused again there, and the run ends as it would have, one hop and two `model_switch` records later.
+- A refusal that arrives inside the event stream, with no HTTP status, is not undone, whatever its class (D23): the run pauses or ends at the new destination as before. The three providers answer a request they cannot read, a bad key and an unknown model with an HTTP error before any stream starts.
+- A 2xx answer that is not an event stream is not undone either (D23): the program makes it `Invalid` itself, and the run ends as before.
 - An own turn's empty text block goes back to its own provider as stored, as today. Only a foreign one is dropped (D6).
 - A change to another destination that is asked for while a refused first request is being undone applies at the undo's resend, when that history is a start (D4, withdrawn). It is what the person asked for last, and it gets a trial of its own.
 - OpenAI's key and plan wires are one destination. So reasoning items made on one are "own" on the other after a relaunch with different access, and go back as stored. For the sign-in design to settle before plan access is selectable (2c review).

@@ -349,6 +349,13 @@ impl From<PriceError> for SessionError {
 pub struct SwitchRequest {
     pub model: ModelRef,
     /// The client for the new model's provider, when it is not the one the session uses.
+    ///
+    /// The only source of a client is the builder launch hands the chat
+    /// (`LeadProviders::build`), which is the function launch builds its own client with:
+    /// it wraps the client in the launch's secret scanner and gives it the user's base URL,
+    /// zero-retention setting and key. The session installs any client whose id is the
+    /// model's provider, for a change inside the provider too, and cannot tell a scanned
+    /// client from a bare one. One built anywhere else would send requests unscanned.
     pub provider: Option<Arc<dyn Provider>>,
     pub cache_intent: CacheIntent,
     /// The new model's compaction threshold, as launch computes one.
@@ -389,8 +396,8 @@ struct PendingSwitch {
     keep_threshold: bool,
 }
 
-/// Where to resend the same history after an overflow or an HTTP refusal as invalid
-/// at a new destination.
+/// Where to resend the same history after an overflow, or after an HTTP refusal at a new
+/// destination that the session does not retry.
 struct Undo {
     model: ModelRef,
     provider: Arc<dyn Provider>,
@@ -1323,11 +1330,9 @@ impl Session {
                 // that last answered, without asking the new one for a summary.
                 (Err(e), None)
                     if let Some(undo) = self.trial.take_if(|undo| {
-                        e.class == ErrorClass::ContextOverflow
-                            // An internal refusal (e.g. the secret scan) has no HTTP status.
-                            || (e.class == ErrorClass::Invalid
-                                && e.status.is_some()
-                                && Destination::of(&undo.model) != Destination::of(&self.cfg.model))
+                        let crossed =
+                            Destination::of(&undo.model) != Destination::of(&self.cfg.model);
+                        e.class == ErrorClass::ContextOverflow || (crossed && strands(&e))
                     }) =>
                 {
                     let request = SwitchRequest {
@@ -2423,6 +2428,18 @@ fn attributed(messages: usize, origins: usize) -> Result<(), ProviderError> {
         .into(),
         usage: None,
     })
+}
+
+/// Whether the new destination refused a request in a way that would leave the person
+/// there, unable to go on (decision D23): an HTTP error of a class the session does not
+/// retry. A refusal the program makes itself has no status (the secret scan, the spend
+/// meter) or a 2xx one (an answer that is not an event stream), and is not the provider's.
+fn strands(e: &ProviderError) -> bool {
+    e.status.is_some_and(|status| status >= 400)
+        && matches!(
+            retry_action(&e.class),
+            RetryAction::Pause | RetryAction::Fail
+        )
 }
 
 /// The outcome for an error `with_retries` gave up on. Any rate limit it returns waited

@@ -713,12 +713,18 @@ async fn the_status_line_goes_back_when_a_change_is_dropped() {
 
 #[tokio::test]
 async fn an_undo_says_which_refusal_it_was() {
-    for (class, refusal) in [
+    for (class, why) in [
         (
             ErrorClass::ContextOverflow,
-            "the conversation as too long for its window",
+            "refused the conversation as too long for its window",
         ),
-        (ErrorClass::Invalid, "the request as invalid"),
+        (ErrorClass::Invalid, "refused the request as invalid"),
+        (ErrorClass::Auth, "refused the key"),
+        (ErrorClass::CreditsExhausted, "has no credit"),
+        (ErrorClass::RetiredModel, "does not offer that model"),
+        (ErrorClass::SpendCap, "has reached its spend limit"),
+        (ErrorClass::SignInEnded, "ended the sign-in"),
+        (ErrorClass::PlanLimit, "has reached the plan's limit"),
     ] {
         let e = env();
         let mut c = chat(launch_with_other(&e, Arc::new(FakeProvider::default())));
@@ -729,8 +735,7 @@ async fn an_undo_says_which_refusal_it_was() {
             to: anthropic(FIRST),
             undone: Some(class),
         });
-        let note =
-            format!("  model: back to anthropic:{FIRST}. anthropic:{OTHER} refused {refusal}.");
+        let note = format!("  model: back to anthropic:{FIRST}. anthropic:{OTHER} {why}.");
         assert!(texts(&c.app.transcript.take_pending()).contains(&note));
         assert!(c.app.status_line().contains(OPUS));
         c.quit().await;
