@@ -2,13 +2,15 @@
 
 use std::borrow::Cow;
 
-use crate::{Found, Hit, Scanner, rules};
+use crate::{Found, Hit, Known, Scanner, rules};
 
-/// Redacts a byte stream: the same output and hits as [`Scanner::redact`] over the whole,
-/// whatever the chunking. It holds back the last [`Scanner::hold`] bytes (the larger of
-/// [`crate::MAX_SECRET_BYTES`] and the longest known value) until the next chunk or
-/// [`StreamRedactor::finish`] can decide them, so it never emits a byte a later chunk could
-/// make part of a secret. A match runs on over any match (known value or format token) that
+/// With a fixed set of secrets, any chunking gives the same output and hits as
+/// [`Scanner::redact`] over the whole. Each push uses the current set, so a value added
+/// with [`Scanner::learn`] is redacted in bytes pushed afterwards. Bytes already returned
+/// cannot be recalled. The look-back for each chunk is the larger of
+/// [`crate::MAX_SECRET_BYTES`] and the longest known value.
+///
+/// A match runs on over any match (known value or format token) that
 /// starts inside it and ends past it, so no tail of a secret is left; it emits the marker at
 /// the match's start and drops bytes until it ends. A PEM header that starts inside a match
 /// turns the match into a PEM block from its start. Inside a PEM block it emits the marker
@@ -20,7 +22,6 @@ use crate::{Found, Hit, Scanner, rules};
 pub struct StreamRedactor {
     scanner: Scanner,
     known_only: bool,
-    hold: usize,
     /// Input not yet decided.
     buf: Vec<u8>,
     /// The input offset of `buf[0]`.
@@ -43,7 +44,6 @@ impl StreamRedactor {
         StreamRedactor {
             scanner: scanner.clone(),
             known_only,
-            hold: scanner.hold(),
             buf: Vec::new(),
             offset: 0,
             before: Vec::new(),
@@ -62,17 +62,19 @@ impl StreamRedactor {
 
     /// Takes the next chunk; returns the redacted bytes that are now decided.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let known = self.scanner.snapshot();
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        self.run(false, &mut out);
+        self.run(&known, false, false, &mut out);
         out
     }
 
     /// Ends the input; returns the rest of the redacted bytes and every hit, in order (none
     /// for a stream without hits). A PEM block with no footer runs to the end.
     pub fn finish(mut self) -> (Vec<u8>, Vec<Hit>) {
+        let known = self.scanner.snapshot();
         let mut out = Vec::new();
-        self.run(true, &mut out);
+        self.run(&known, true, false, &mut out);
         if let Some(pem) = self.pem.take() {
             let end = self.offset + self.buf.len();
             self.hit(pem.kind, pem.start, end);
@@ -87,24 +89,18 @@ impl StreamRedactor {
     /// secret all are. What it returns, after what `push` returned, is a prefix of the
     /// redaction of the input with any continuation.
     pub fn finish_cut(mut self) -> Vec<u8> {
+        let known = self.scanner.snapshot();
         let mut out = Vec::new();
-        loop {
-            if self.pem.is_some() && !self.close_pem(true) {
-                break;
-            }
-            if !self.scan(true, true, &mut out) {
-                break;
-            }
-        }
+        self.run(&known, true, true, &mut out);
         out
     }
 
-    fn run(&mut self, eof: bool, out: &mut Vec<u8>) {
+    fn run(&mut self, known: &Known, eof: bool, cut: bool, out: &mut Vec<u8>) {
         loop {
-            if self.pem.is_some() && !self.close_pem(eof) {
+            if self.pem.is_some() && !self.close_pem(known, eof) {
                 return;
             }
-            if !self.scan(eof, false, out) {
+            if !self.scan(known, eof, cut, out) {
                 return;
             }
         }
@@ -120,10 +116,11 @@ impl StreamRedactor {
     /// Decides every position it can; returns whether it stopped at a PEM header. At a `cut`
     /// (with `eof`) it also stops, outside a match, at the first position where a match could
     /// still begin and run past the end.
-    fn scan(&mut self, eof: bool, cut: bool, out: &mut Vec<u8>) -> bool {
+    fn scan(&mut self, known: &Known, eof: bool, cut: bool, out: &mut Vec<u8>) -> bool {
+        let hold = known.hold();
         let mut i = 0;
         let mut opened = false;
-        while i < self.buf.len() && (eof || self.buf.len() - i >= self.hold) {
+        while i < self.buf.len() && (eof || self.buf.len() - i >= hold) {
             let at = self.offset + i;
             if self.span.as_ref().is_some_and(|span| at >= span.end) {
                 self.close_span();
@@ -135,13 +132,11 @@ impl StreamRedactor {
             };
             if cut
                 && self.span.is_none()
-                && self
-                    .scanner
-                    .may_continue(&self.buf, i, &left, self.known_only)
+                && known.may_continue(&self.buf, i, &left, self.known_only)
             {
                 break;
             }
-            let found = self.scanner.found_at(&self.buf, i, &left, self.known_only);
+            let found = known.found_at(&self.buf, i, &left, self.known_only);
             if let Some(span) = &mut self.span {
                 // Inside a match: the same matching as outside, with the real left context,
                 // so a match that starts here and runs past the end extends it.
@@ -213,10 +208,12 @@ impl StreamRedactor {
     /// block closed; if not, keeps only the bytes a footer split across chunks could start
     /// with. A block that a match turned into one and whose footer comes before that match's
     /// end goes on as a match to that end.
-    fn close_pem(&mut self, eof: bool) -> bool {
+    fn close_pem(&mut self, known: &Known, eof: bool) -> bool {
         let mut j = 0;
         while j < self.buf.len() && (eof || self.buf.len() - j >= rules::PEM_LINE_MAX) {
-            if let Some(len) = rules::pem_footer_at(&self.buf, j) {
+            if known.starts[usize::from(self.buf[j])]
+                && let Some(len) = rules::pem_footer_at(&self.buf, j)
+            {
                 let pem = self.pem.take().expect("inside a PEM block");
                 let end = self.offset + j + len;
                 if end < pem.floor {

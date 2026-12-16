@@ -1,6 +1,9 @@
 //! The `fusor` command-line interface.
 
 mod config_cmd;
+
+#[allow(dead_code)] // Step 5 wires sign-in into the CLI and removes this allowance.
+mod chatgpt;
 mod credentials;
 mod headless;
 mod land_cmd;

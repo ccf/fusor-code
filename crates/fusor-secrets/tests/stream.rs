@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use fusor_secrets::{Hit, KnownSecrets, MAX_SECRET_BYTES, Scanner};
 
@@ -259,6 +260,57 @@ fn the_look_back_covers_the_longest_known_value_whatever_its_name() {
         assert_eq!(String::from_utf8(out).unwrap(), expect, "split at {i}");
         assert_eq!(hits.len(), 2, "split at {i}");
     }
+}
+
+#[test]
+fn a_learned_token_is_redacted_by_every_clone_and_an_open_stream() {
+    let scanner = Scanner::empty();
+    let clone = scanner.clone();
+    let shared = Arc::new(scanner.clone());
+    let value = "!fake-value-2048".repeat(128);
+    assert_eq!(value.len(), 2048);
+    assert!(value.len() > MAX_SECRET_BYTES);
+    let prefix = filler();
+    let mut streams = Vec::new();
+    for cut in [1, MAX_SECRET_BYTES - 1, MAX_SECRET_BYTES, 1024, 2047] {
+        for (mut stream, records) in [
+            (clone.stream(), true),
+            (scanner.stream_without_hits(), false),
+        ] {
+            let out = stream.push(prefix.as_bytes());
+            streams.push((cut, stream, records, out));
+        }
+    }
+
+    scanner.learn("chatgpt token", &value);
+    let marker = "[redacted: chatgpt token]";
+    let text = format!("{prefix}{value}");
+    let expected = format!("{prefix}{marker}");
+    for reader in [&clone, shared.as_ref()] {
+        let redacted = reader.redact(&text);
+        assert_eq!(redacted.text, expected);
+        assert_eq!(redacted.hits.len(), 1);
+        assert_eq!(reader.known_hits(&text), redacted.hits);
+    }
+    for (cut, mut stream, records, mut out) in streams {
+        let (left, right) = value.as_bytes().split_at(cut);
+        out.extend(stream.push(left));
+        out.extend(stream.push(right));
+        let (tail, hits) = stream.finish();
+        out.extend(tail);
+        assert_eq!(hits.len(), usize::from(records));
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches(marker).count(), 1, "split at {cut}");
+        assert!(!out.contains(&value[..16]));
+        assert_eq!(out, expected, "split at {cut}");
+    }
+    let debug = format!("{scanner:?}");
+    assert!(debug.contains("chatgpt token") && !debug.contains(&value));
+    scanner.learn("duplicate", &value);
+    scanner.learn("too short", "1234567");
+    assert_eq!(format!("{scanner:?}"), debug);
+    assert_eq!(clone.redact(&text).text, expected);
+    assert!(clone.known_hits("1234567").is_empty());
 }
 
 #[test]

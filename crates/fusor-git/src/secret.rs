@@ -22,6 +22,10 @@ pub const SECRET_NAMES: [&str; 8] = [
     "credentials.json",
 ];
 
+/// Fusor's ChatGPT sign-in token file and its temporary. A policy test pins
+/// `SECRET_NAMES` to the policy's own copy, so these names stay separate.
+pub const TOKEN_FILE_NAMES: [&str; 2] = ["chatgpt-auth.json", "chatgpt-auth.json.tmp"];
+
 /// Private SSH key names; `<name>.pub` is the public half and is not a secret.
 pub const SSH_KEYS: [&str; 4] = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
 
@@ -32,7 +36,8 @@ pub const SECRET_DIRS: [&str; 4] = [".ssh", ".gnupg", ".aws", ".docker"];
 /// `.pub` exemption reads, so the fold can widen what is secret but never what is exempt
 /// (`id_rsa.\u{ff50}\u{ff55}\u{ff42}` folds to `id_rsa.pub` yet is another file).
 fn secret_file_name(name: &str, lower: &str) -> bool {
-    if SECRET_NAMES.contains(&name) || name.starts_with(".env.") {
+    if SECRET_NAMES.contains(&name) || TOKEN_FILE_NAMES.contains(&name) || name.starts_with(".env.")
+    {
         return true;
     }
     if SSH_KEYS.iter().any(|k| name.starts_with(k)) && !lower.ends_with(".pub") {
@@ -101,6 +106,20 @@ mod tests {
     use std::path::Path;
 
     use super::{is_env_family, is_secret_name};
+
+    #[test]
+    fn both_token_file_names_are_secret_names() {
+        for p in [
+            "chatgpt-auth.json",
+            "a/b/chatgpt-auth.json.tmp",
+            "ChatGPT-Auth.JSON",
+        ] {
+            assert!(is_secret_name(Path::new(p)), "{p}");
+        }
+        for p in ["chatgpt-auth.lock", "host-id", "chatgpt-models.json"] {
+            assert!(!is_secret_name(Path::new(p)), "{p}");
+        }
+    }
 
     #[test]
     fn spike_17_list() {
