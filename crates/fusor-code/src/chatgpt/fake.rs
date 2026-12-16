@@ -1,11 +1,17 @@
 //! A loopback issuer for ChatGPT sign-in tests.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use fusor_protocol::Timestamp;
 use ring::{rand::SystemRandom, rsa, signature::RSA_PKCS1_SHA256};
 use serde_json::{Value, json};
+use time::SignedDuration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use url::Url;
 use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 use super::issuer::{Issuer, IssuerClient};
 use super::random;
@@ -90,11 +96,14 @@ impl FakeIssuer {
         let Value::Object(fields) = extra else {
             panic!("extra grant fields must be an object");
         };
-        grant.as_object_mut().unwrap().extend(fields);
+        // A null override omits the field from the reply.
+        let body = grant.as_object_mut().unwrap();
+        body.extend(fields);
+        body.retain(|_, value| !value.is_null());
         ResponseTemplate::new(200).set_body_json(grant)
     }
 
-    async fn post_answer(&self, endpoint: &str, answer: ResponseTemplate) {
+    async fn post_answer(&self, endpoint: &str, answer: impl Respond + 'static) {
         Mock::given(method("POST"))
             .and(path(endpoint))
             .respond_with(answer)
@@ -118,6 +127,32 @@ impl FakeIssuer {
 
     pub(crate) async fn revocation_response(&self, answer: ResponseTemplate) {
         self.post_answer(REVOCATION, answer).await;
+    }
+
+    pub(crate) async fn token_answer_after(
+        &self,
+        before: impl Fn() + Send + Sync + 'static,
+        answer: ResponseTemplate,
+    ) {
+        self.post_answer(TOKEN, after(before, answer)).await;
+    }
+
+    pub(crate) async fn revocation_answer_after(
+        &self,
+        before: impl Fn() + Send + Sync + 'static,
+        status: u16,
+    ) {
+        self.post_answer(REVOCATION, after(before, ResponseTemplate::new(status)))
+            .await;
+    }
+
+    pub(crate) async fn key_set_answer_after(&self, before: impl Fn() + Send + Sync + 'static) {
+        let answer = ResponseTemplate::new(200).set_body_json(self.key_set());
+        key_set_mock(after(before, answer))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&self.server)
+            .await;
     }
 
     async fn bodies(&self, endpoint: &str) -> Vec<Vec<(String, String)>> {
@@ -201,8 +236,73 @@ fn discovery_mock(response: ResponseTemplate) -> Mock {
         .respond_with(response)
 }
 
-fn key_set_mock(response: ResponseTemplate) -> Mock {
+fn key_set_mock(response: impl Respond + 'static) -> Mock {
     Mock::given(method("GET"))
         .and(path("/.well-known/jwks.json"))
         .respond_with(response)
+}
+
+fn after(before: impl Fn() + Send + Sync + 'static, answer: ResponseTemplate) -> impl Respond {
+    move |_: &Request| {
+        before();
+        answer.clone()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Browser<'a> {
+    Approve { client_id: Option<&'a str> },
+    Deny(&'a str),
+    WrongState,
+}
+
+pub(crate) async fn browse(url: &str, answer: Browser<'_>) {
+    let url = Url::parse(url).unwrap();
+    let param = |name: &str| url.query_pairs().find(|(k, _)| k == name).unwrap().1;
+    let mut redirect = Url::parse(&param("redirect_uri")).unwrap();
+    assert_eq!(redirect.host_str(), Some("127.0.0.1"));
+    let port = redirect.port_or_known_default().unwrap();
+    let wrong = matches!(answer, Browser::WrongState);
+    let state = param("state");
+    {
+        let mut pairs = redirect.query_pairs_mut();
+        pairs.append_pair("state", if wrong { "fake-wrong" } else { &state });
+        if let Browser::Deny(error) = answer {
+            pairs.append_pair("error", error);
+        } else {
+            pairs.append_pair("code", "fake-code-1");
+            if let Browser::Approve {
+                client_id: Some(id),
+            } = answer
+            {
+                pairs.append_pair("client_id", id);
+            }
+        }
+    }
+    let target = &redirect[url::Position::BeforePath..];
+    let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status).await.unwrap();
+    let expected = if wrong { "400" } else { "200" };
+    assert_eq!(status.split_whitespace().nth(1), Some(expected));
+}
+
+#[derive(Clone)]
+pub(crate) struct TestClock(Arc<Mutex<Timestamp>>);
+
+impl TestClock {
+    pub(crate) fn at(text: &str) -> Self {
+        Self(Arc::new(Mutex::new(text.parse().unwrap())))
+    }
+
+    pub(crate) fn advance(&self, seconds: i64) {
+        *self.0.lock().unwrap() += SignedDuration::seconds(seconds);
+    }
+
+    pub(crate) fn reader(&self) -> impl Fn() -> Timestamp + Send + 'static + use<> {
+        let clock = self.clone();
+        move || *clock.0.lock().unwrap()
+    }
 }
