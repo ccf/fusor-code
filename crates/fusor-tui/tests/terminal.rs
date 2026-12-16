@@ -260,6 +260,49 @@ fn a_resize_under_the_picker_keeps_the_rows_that_arrived_while_it_was_open() {
     }
 }
 
+// An inline resize scrolls the top of an area that no longer fits into the scrollback. A
+// long reply puts the picker at the bottom of the screen, where the terminal moves its rows.
+#[test]
+fn a_terminal_made_shorter_than_the_open_picker_keeps_none_of_it_after_it_closes() {
+    let long = (1..=30)
+        .map(|i| format!("line-{i}."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (answer, last) in [("hello", "hello"), (long.as_str(), "line-30.")] {
+        for (rows, filter) in [(12, false), (10, false), (12, true), (10, true)] {
+            let mut rig = Rig::spawn(open_size(120, 24), false, vec![reply(answer)], false);
+            rig.send("start\r");
+            rig.see(last);
+            rig.see("ready (");
+            rig.send("/model\r");
+            rig.see("Select lead");
+            if filter {
+                rig.send("/son");
+                rig.see("1 match");
+            }
+            rig.resize(120, rows);
+            rig.see("Select lead");
+            if filter {
+                // Two Escs sent together would be read as one key.
+                rig.send("\x1b");
+                rig.wait_for("the filter cleared", |r| !r.screen().contains("1 match"));
+            }
+            rig.send("\x1b");
+            rig.see("ready (");
+            let history = rig.screen_with_history();
+            let case = format!("{rows} rows, filter {filter}");
+            for text in ["Select lead", "/son", "Anthropic", "esc close"] {
+                assert!(!history.contains(text), "{case}: {text}\n{history}");
+            }
+            for line in answer.lines().chain(["› start"]) {
+                assert_eq!(history.matches(line).count(), 1, "{case}:\n{history}");
+            }
+            assert_eq!(history.matches('─').count(), 240, "{case}:\n{history}");
+            rig.quit();
+        }
+    }
+}
+
 // An approval prompt's frame places no cursor either. Without delegation the only rows that
 // arrive above a prompt already on screen are a width change's replay.
 #[test]
@@ -1297,6 +1340,119 @@ fn ctrl_x_ctrl_s_sends_now_in_tmux() {
     rig.interrupt_and_quit();
 }
 
+// The resize tests above run in the vt100 crate, which is not tmux: tmux moves rows into
+// its history when a pane gets shorter, pulls them back when it grows, and with
+// scroll-on-clear, its default, saves the screen when it is erased from the top-left.
+fn long_reply() -> String {
+    (1..=30)
+        .map(|i| format!("line-{i}."))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A 120 by 24 pane with a reply longer than it, then the picker over it.
+fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String)> {
+    let mut rig = Rig::tmux_sized(120, 24, vec![reply(&long_reply())])?;
+    rig.send("start\r");
+    rig.pane_shows("the reply", |pane| {
+        pane.contains("line-30.") && pane.contains("ready (")
+    });
+    let before = rig.pane();
+    rig.send("/model\r");
+    rig.pane_shows("the picker", |pane| pane.contains("❯   3. Opus 5.5"));
+    Some((rig, before))
+}
+
+/// The pane after the picker opened over a full screen and closed: the picker is three rows
+/// taller than the chat's own area, which keeps its top when the picker closes.
+fn closed_over(before: &str) -> String {
+    let rows = before.lines().skip(3).chain(["", "", ""]);
+    rows.flat_map(|row| [row, "\n"]).collect()
+}
+
+#[test]
+fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
+    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+        return;
+    };
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        pane.contains("ready (") && !pane.contains("Select lead")
+    });
+    assert_one_copy_in_tmux(&rig, "close");
+    assert_eq!(rig.pane(), closed_over(&before));
+    rig.quit();
+}
+
+/// Nothing of the closed picker, and one copy of everything else, in the pane and its history.
+fn assert_one_copy_in_tmux(rig: &Rig, case: &str) {
+    let history = rig.pane_history();
+    for text in ["Select lead", "Anthropic", "Sonnet 5.5", "esc close"] {
+        assert!(!history.contains(text), "{case}: {text}\n{history}");
+    }
+    for line in long_reply().lines().chain(["› start", "ready ("]) {
+        assert_eq!(
+            history.matches(line).count(),
+            1,
+            "{case}: {line}\n{history}"
+        );
+    }
+    assert_eq!(history.matches('─').count(), 240, "{case}:\n{history}");
+}
+
+#[test]
+fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
+    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+        return;
+    };
+    // A key after each resize: the frame that shows it was drawn at the new size.
+    rig.resize_pane(120, 10);
+    rig.send("\x1b[B");
+    rig.pane_shows("the picker at 10 rows", |pane| {
+        pane.contains("❯   4. Sonnet 5.5")
+    });
+    rig.resize_pane(120, 24);
+    rig.send("\x1b[A");
+    rig.pane_shows("the picker at 24 rows", |pane| {
+        pane.contains("❯   3. Opus 5.5")
+    });
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        pane.contains("ready (") && !pane.contains("Select lead")
+    });
+    assert_one_copy_in_tmux(&rig, "shrink, grow, close");
+    // The live area is under the end of the reply again, where closing the picker leaves
+    // it with no resize at all: the picker's three extra rows are blank below it.
+    assert_eq!(rig.pane(), closed_over(&before));
+    rig.quit();
+}
+
+#[test]
+fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
+    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+        return;
+    };
+    rig.resize_pane(120, 10);
+    rig.send("\x1b[B");
+    rig.pane_shows("the picker at 10 rows", |pane| {
+        pane.contains("❯   4. Sonnet 5.5")
+    });
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        pane.contains("ready (") && !pane.contains("Select lead")
+    });
+    assert_one_copy_in_tmux(&rig, "shrink, close");
+    rig.resize_pane(120, 24);
+    rig.send("z");
+    rig.pane_shows("the draft at 24 rows", |pane| pane.contains("› z"));
+    assert_one_copy_in_tmux(&rig, "shrink, close, grow");
+    rig.send("\x7f");
+    rig.pane_shows("an empty draft", |pane| !pane.contains("› z"));
+    // The live area is at the bottom again, under the end of the reply.
+    assert_eq!(rig.pane(), before);
+    rig.quit();
+}
+
 #[test]
 fn narrow_status_includes_the_sandbox() {
     let mut rig = Rig::start(40, true, held());
@@ -1562,18 +1718,33 @@ impl Rig {
     }
 
     fn tmux(hold: bool, script: Vec<Value>) -> Option<Self> {
-        if let Err(e) = Command::new("tmux").arg("-V").output() {
-            assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
-            // Write directly so the reason is visible even with libtest capture on.
-            writeln!(
-                std::io::stderr().lock(),
-                "skipping {} because tmux is not installed",
-                std::thread::current().name().unwrap_or("tmux key test")
-            )
-            .unwrap();
+        Self::has_tmux().then(|| Self::spawn(open(100), hold, script, true))
+    }
+
+    fn has_tmux() -> bool {
+        let Err(e) = Command::new("tmux").arg("-V").output() else {
+            return true;
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        // Write directly so the reason is visible even with libtest capture on.
+        writeln!(
+            std::io::stderr().lock(),
+            "skipping {} because tmux is not installed",
+            std::thread::current().name().unwrap_or("tmux test")
+        )
+        .unwrap();
+        false
+    }
+
+    /// A pane of exactly this size: the client's terminal is one row taller, for tmux's
+    /// status line.
+    fn tmux_sized(cols: u16, rows: u16, script: Vec<Value>) -> Option<Self> {
+        if !Self::has_tmux() {
             return None;
         }
-        Some(Self::spawn(open(100), hold, script, true))
+        let rig = Self::spawn(open_size(cols, rows + 1), false, script, true);
+        assert_eq!(rig.pane_size(), format!("{cols}x{rows}"));
+        Some(rig)
     }
 
     fn spawn(pair: PtyPair, hold: bool, script: Vec<Value>, tmux: bool) -> Self {
@@ -1768,6 +1939,80 @@ impl Rig {
             )
             .unwrap();
         basic_formatted_to_plain(&capture).collect()
+    }
+
+    /// Asks the rig's own tmux server, which is not the one the person running the tests uses.
+    fn tmux_says(&self, args: &[&str]) -> String {
+        let socket = self.process.socket.as_deref().expect("a rig in tmux");
+        let out = Command::new("tmux")
+            .env_remove("TMUX_TMPDIR")
+            .args(["-u", "-L", socket])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "tmux {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn pane_size(&self) -> String {
+        let size = self.tmux_says(&["display-message", "-p", "#{pane_width}x#{pane_height}"]);
+        size.trim_end().to_owned()
+    }
+
+    /// The pane's rows as tmux holds them, without the client's status line.
+    fn pane(&self) -> String {
+        self.tmux_says(&["capture-pane", "-p"])
+    }
+
+    fn pane_history(&self) -> String {
+        self.tmux_says(&["capture-pane", "-p", "-S", "-", "-E", "-"])
+    }
+
+    /// tmux and the chat inside it each act on a change in their own time.
+    fn pane_waits(&mut self, what: &str, ready: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready(self) {
+            assert!(
+                Instant::now() < deadline,
+                "expected {what} in a {} pane:\n{}",
+                self.pane_size(),
+                self.pane_history()
+            );
+            // Keep the client's output drained while waiting.
+            let step = Instant::now() + Duration::from_millis(20);
+            if self.read(step) == Err(mpsc::RecvTimeoutError::Disconnected) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    fn pane_shows(&mut self, what: &str, ready: impl Fn(&str) -> bool) {
+        self.pane_waits(what, |rig| ready(&rig.pane()));
+    }
+
+    /// tmux moves the pane's rows at once and tells the program inside a moment later.
+    /// A key sent in between is drawn at the old size, so this returns once the chat's
+    /// own terminal has the new one.
+    fn resize_pane(&mut self, cols: u16, rows: u16) {
+        let (x, y) = (cols.to_string(), rows.to_string());
+        self.tmux_says(&["resize-window", "-x", &x, "-y", &y]);
+        let size = format!("{cols}x{rows}");
+        self.pane_waits(&size, |rig| rig.pane_size() == size);
+        let tty = self.tmux_says(&["display-message", "-p", "#{pane_tty}"]);
+        let tty = fs::File::open(tty.trim_end()).unwrap();
+        let told = format!("{rows} {cols}");
+        self.pane_waits(&format!("the chat's terminal at {told}"), |_| {
+            let out = Command::new("stty")
+                .arg("size")
+                .stdin(tty.try_clone().unwrap())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim_end() == told
+        });
     }
 
     fn foreground(&self, text: &str) -> Option<vt100::Color> {

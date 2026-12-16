@@ -194,7 +194,7 @@ impl App {
         self.picker = None;
     }
 
-    /// Enter opened the picker, and its repeat is not taken for a moment.
+    /// Enter opened the picker or kept its filter, and its repeat is not taken for a moment.
     pub fn wait_out_enter(&mut self) {
         self.closed_by = Some((Instant::now(), KeyCode::Enter, false));
     }
@@ -632,7 +632,7 @@ impl App {
     }
 
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
-    /// Into a prompt's comment it goes on one line.
+    /// Into a prompt's comment it goes on one line. A visible filter takes printable text.
     pub fn on_paste(&mut self, text: &str) {
         self.landings.clear_focus();
         // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
@@ -641,7 +641,14 @@ impl App {
         if self.guarded(now) {
             self.guard = Some(now);
         }
-        if self.picker.is_some() && !matches!(self.prompt, PromptInput::Comment(_)) {
+        if let Some(picker) = &mut self.picker
+            && !matches!(self.prompt, PromptInput::Comment(_))
+        {
+            if self.approvals.current().is_none()
+                && let Some(ctl) = &self.ctl
+            {
+                picker.paste(ctl, text);
+            }
             return;
         }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");

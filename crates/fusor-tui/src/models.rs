@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
 use fusor_protocol::{ModelRef, ProviderId};
 use fusor_provider::pricing::{ModelPrice, PriceTable};
@@ -166,6 +166,8 @@ enum Cursor {
 pub(crate) struct Picker {
     cursor: Cursor,
     folded: HashSet<ProviderId>,
+    filter: String,
+    filter_open: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -196,6 +198,47 @@ impl Picker {
                 Cursor::Model(m.clone())
             }),
             folded: HashSet::new(),
+            filter: String::new(),
+            filter_open: false,
+        }
+    }
+
+    /// Filtering and folding leave the area at the height of the full list.
+    fn visible_groups(&self, ctl: &Controls) -> (Vec<Group>, u16) {
+        let mut groups = groups(ctl.switch.prices(), &ctl.model);
+        let height = expanded_height(&groups);
+        if !self.filter.is_empty() {
+            let text = self.filter.to_lowercase();
+            for group in &mut groups {
+                group.models.retain(|model| {
+                    label(model).0.to_lowercase().contains(&text)
+                        || model.model.to_lowercase().contains(&text)
+                });
+            }
+            groups.retain(|g| !g.models.is_empty());
+        }
+        (groups, height)
+    }
+
+    fn folded(&self, provider: ProviderId) -> bool {
+        self.filter.is_empty() && self.folded.contains(&provider)
+    }
+
+    /// Keep the new selection if a later edit brings the old row back.
+    fn refilter(&mut self, ctl: &Controls) {
+        let (groups, _) = self.visible_groups(ctl);
+        let rows = self.rows(&groups);
+        if let Some(row) = rows.get(self.position(&rows)) {
+            self.cursor = row.cursor();
+        }
+    }
+
+    /// A copied id often comes with a space or a newline around it.
+    pub(crate) fn paste(&mut self, ctl: &Controls, text: &str) {
+        if self.filter_open {
+            let text: String = text.chars().filter(|&c| filter_text(c)).collect();
+            self.filter.push_str(text.trim());
+            self.refilter(ctl);
         }
     }
 
@@ -205,7 +248,7 @@ impl Picker {
         let mut number = 0;
         for group in groups {
             rows.push(Row::Provider(group));
-            if !self.folded.contains(&group.provider) {
+            if !self.folded(group.provider) {
                 for model in &group.models {
                     number += 1;
                     rows.push(Row::Model(number, model));
@@ -228,19 +271,72 @@ impl Picker {
     }
 }
 
+/// Not control characters, nor the zero-width and bidirectional format characters, which
+/// would give "No match" for a filter that looks right.
+fn filter_text(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
+    let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
+        return;
+    };
     if key.code == KeyCode::Esc {
-        app.close_overlay_by(key);
+        if picker.filter_open || !picker.filter.is_empty() {
+            picker.filter_open = false;
+            picker.filter.clear();
+            picker.refilter(ctl);
+        } else {
+            app.close_overlay_by(key);
+        }
+        return;
+    }
+    if picker.filter_open
+        && let KeyCode::Char(c) = key.code
+    {
+        if (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) && filter_text(c) {
+            picker.filter.push(c);
+            picker.refilter(ctl);
+        }
         return;
     }
     if !key.modifiers.is_empty() {
         return;
     }
-    let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
+    if picker.filter_open {
+        match key.code {
+            KeyCode::Up | KeyCode::Down => {}
+            KeyCode::Enter => {
+                picker.filter_open = false;
+                // Its repeat would choose the highlighted row.
+                app.wait_out_enter();
+                return;
+            }
+            KeyCode::Backspace => {
+                picker.filter.pop();
+                picker.refilter(ctl);
+                return;
+            }
+            _ => return,
+        }
+    } else if key.code == KeyCode::Char('/') {
+        picker.filter_open = true;
         return;
-    };
-    let groups = groups(ctl.switch.prices(), &ctl.model);
+    }
+    let (groups, _) = picker.visible_groups(ctl);
     let rows = picker.rows(&groups);
+    if rows.is_empty() {
+        return;
+    }
     let i = picker.position(&rows);
     match (key.code, rows[i]) {
         (KeyCode::Up, _) if i > 0 => picker.cursor = rows[i - 1].cursor(),
@@ -254,11 +350,13 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
                 picker.cursor = row.cursor();
             }
         }
-        (KeyCode::Left, Row::Model(_, model)) => {
+        (KeyCode::Left, Row::Model(_, model)) if picker.filter.is_empty() => {
             picker.folded.insert(model.provider);
             picker.cursor = Cursor::Provider(model.provider);
         }
-        (KeyCode::Left | KeyCode::Right | KeyCode::Enter, Row::Provider(group)) => {
+        (KeyCode::Left | KeyCode::Right | KeyCode::Enter, Row::Provider(group))
+            if picker.filter.is_empty() =>
+        {
             let provider = group.provider;
             if key.code == KeyCode::Left
                 || (key.code == KeyCode::Enter && !picker.folded.contains(&provider))
@@ -289,6 +387,12 @@ struct Facts<'a> {
     ctl: &'a Controls,
     waiting: Option<ModelRef>,
     size: u64,
+}
+
+struct Columns {
+    name: usize,
+    description: bool,
+    price: bool,
 }
 
 impl<'a> Facts<'a> {
@@ -325,6 +429,15 @@ impl<'a> Facts<'a> {
     }
 
     fn detail(&self, model: &ModelRef) -> String {
+        self.detail_with(model, |price| {
+            price.context_window.map_or_else(
+                || "window unknown".to_owned(),
+                |n| format!("{}k window", separated(n / 1_000)),
+            )
+        })
+    }
+
+    fn detail_with(&self, model: &ModelRef, info: fn(&ModelPrice) -> String) -> String {
         let id = &model.model;
         let Some(price) = self.price(model) else {
             return format!("{id} · no price · add it to ~/.fusor/prices.json");
@@ -345,18 +458,58 @@ impl<'a> Facts<'a> {
                 format!("{id} · {large} · enter compacts first")
             };
         }
-        let window = price.context_window.map_or_else(
-            || "window unknown".to_owned(),
-            |n| format!("{}k window", separated(n / 1_000)),
-        );
+        let info = info(price);
         let destination = match (model.provider, vendor(id)) {
             (OpenRouter, v) if !v.is_empty() => format!("{} through OpenRouter", vendor_name(v)),
             _ => provider_name(model.provider).to_owned(),
         };
         if waits {
-            format!("{id} · {WAITS} · {window} · sent to {destination}")
+            format!("{id} · {WAITS} · {info} · sent to {destination}")
         } else {
-            format!("{id} · {window} · sent to {destination}, as now")
+            format!("{id} · {info} · sent to {destination}, as now")
+        }
+    }
+
+    fn price_text(&self, model: &ModelRef, show_rates: bool) -> String {
+        let Some(price) = self.price(model) else {
+            return "no price".to_owned();
+        };
+        let mut text = if show_rates {
+            rates(price)
+        } else {
+            String::new()
+        };
+        if self.too_large(model, price).is_some() {
+            if show_rates {
+                text.push_str("  ");
+            }
+            text.push_str("too large");
+        }
+        text
+    }
+
+    /// Measure the whole list, including rows outside the scrolling window and rows the
+    /// filter hides, so the columns stay where they are while a filter is typed. The
+    /// name column already includes its gap before the next column.
+    fn columns(&self, width: usize) -> Columns {
+        let mut name = 18;
+        let mut with_description = 0;
+        let mut price = 0;
+        for group in groups(self.ctl.switch.prices(), &self.ctl.model) {
+            for model in &group.models {
+                let (text, description) = label(model);
+                name = name.max(text.width() + self.mark(model).width() + 2);
+                let suffix = self.price_text(model, true).width();
+                with_description = with_description.max(description.width() + 2 + suffix);
+                price = price.max(suffix);
+            }
+        }
+        let name = name.min(32);
+        let room = width.saturating_sub(7 + name);
+        Columns {
+            name,
+            description: with_description <= room,
+            price: price <= room,
         }
     }
 
@@ -365,7 +518,7 @@ impl<'a> Facts<'a> {
         cursor: Span<'static>,
         number: usize,
         model: &ModelRef,
-        column: usize,
+        columns: &Columns,
         width: usize,
     ) -> Line<'static> {
         let prefix = if number <= 9 {
@@ -375,31 +528,39 @@ impl<'a> Facts<'a> {
         };
         let (name, description) = label(model);
         let mark = self.mark(model);
-        let mut text = shorten(name, column - mark.width());
+        let suffix = self.price_text(model, columns.price);
+        // Even when rates go, leave room for the reason at the right.
+        let gap = if suffix.is_empty() { 0 } else { 2 };
+        let column = columns
+            .name
+            .min(width.saturating_sub(7 + suffix.width() + gap));
+        let mut text = shorten(name, column.saturating_sub(mark.width()));
         text.push_str(mark);
-        text.push_str(&" ".repeat(column - text.width()));
-        let mut line = Line::from(vec![
-            cursor,
-            Span::raw(prefix),
-            Span::raw(text),
-            Span::raw(description).dim(),
-        ]);
-        if let Some(price) = self.price(model) {
-            let mut rates = format!(
-                "{} in / {} out",
-                rate(price.base.input),
-                rate(price.base.output)
-            );
-            if self.too_large(model, price).is_some() {
-                rates.push_str("  too large");
-            }
-            right(&mut line, Span::raw(rates), width);
-            line
+        let mut line = Line::from(vec![cursor, Span::raw(prefix)]);
+        if columns.description {
+            text.push_str(&" ".repeat(column.saturating_sub(text.width())));
+            line.push_span(text);
+            line.push_span(Span::raw(description).dim());
         } else {
-            right(&mut line, Span::raw("no price"), width);
+            line.push_span(text);
+        }
+        if !suffix.is_empty() {
+            right(&mut line, Span::raw(suffix), width);
+        }
+        if self.price(model).is_none() {
             line.dim()
+        } else {
+            line
         }
     }
+}
+
+fn rates(price: &ModelPrice) -> String {
+    format!(
+        "{} in / {} out",
+        rate(price.base.input),
+        rate(price.base.output)
+    )
 }
 
 fn rate(value: Decimal) -> String {
@@ -439,6 +600,42 @@ fn shorten(text: &str, width: usize) -> String {
     out
 }
 
+/// `shorten` for a line of spans, which keep their styles.
+fn fit(line: Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width {
+        return line;
+    }
+    let mut room = width.saturating_sub(1);
+    let mut spans = Vec::new();
+    let mut last = "";
+    for span in &line.spans {
+        let mut text = String::new();
+        for grapheme in span.styled_graphemes(Style::new()) {
+            let w = grapheme.symbol.width();
+            if w > room {
+                // A name already cut to nothing is not marked twice.
+                if last != "…" {
+                    text.push('…');
+                }
+                spans.push(Span::styled(text, span.style));
+                return Line { spans, ..line };
+            }
+            text.push_str(grapheme.symbol);
+            last = grapheme.symbol;
+            room -= w;
+        }
+        spans.push(Span::styled(text, span.style));
+    }
+    Line { spans, ..line }
+}
+
+/// The title's count keeps a space before it, or is left out.
+fn counted(title: &mut Line<'static>, count: String, width: usize) {
+    if title.width() + 1 + count.width() <= width {
+        right(title, Span::raw(count).dim(), width);
+    }
+}
+
 fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
     let gap = width.saturating_sub(line.width() + suffix.width());
     line.push_span(" ".repeat(gap));
@@ -446,6 +643,72 @@ fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
 }
 
 impl Picker {
+    fn subtitle(&self, width: usize) -> String {
+        if self.filter_open {
+            // Keep the slash and the cursor's cell, scrolling the text from the left.
+            let mut skip = (self.filter.width() + 2).saturating_sub(width);
+            let mut start = 0;
+            let span = Span::raw(&self.filter);
+            for grapheme in span.styled_graphemes(Style::new()) {
+                if skip == 0 {
+                    break;
+                }
+                skip = skip.saturating_sub(grapheme.symbol.width());
+                start += grapheme.symbol.len();
+            }
+            format!("/{}", &self.filter[start..])
+        } else if !self.filter.is_empty() {
+            shorten(&format!("Filter: {}", self.filter), width)
+        } else if width < 80 {
+            shorten("enter: this session", width)
+        } else {
+            "Enter uses your pick for this session only.".to_owned()
+        }
+    }
+
+    fn footer(&self, hint: &str, width: usize) -> String {
+        let (enter, esc) = if self.filter_open {
+            // Enter keeps the filter with no match too.
+            ("enter keep · ", "esc clear")
+        } else if self.filter.is_empty() {
+            (hint, "esc close")
+        } else {
+            (hint, "esc clear filter")
+        };
+        let Some(mut room) = width.checked_sub(enter.width() + esc.width()) else {
+            return match width {
+                _ if enter.is_empty() => "esc",
+                11.. => "enter · esc",
+                9.. => "enter esc",
+                5.. => "↵ esc",
+                _ => "↵esc",
+            }
+            .to_owned();
+        };
+        // Reserve hints in order of importance, then print them in keyboard order.
+        let mut fit = |text: &'static str| {
+            if let Some(left) = room.checked_sub(text.width()) {
+                room = left;
+                text
+            } else {
+                ""
+            }
+        };
+        let arrows = fit("↑↓ move · ");
+        if self.filter_open {
+            let typing = fit("type to filter · ");
+            return format!("{typing}{arrows}{enter}{esc}");
+        }
+        let fold = if self.filter.is_empty() {
+            fit("←→ fold · ")
+        } else {
+            ""
+        };
+        let filter = fit("/ filter · ");
+        let jump = fit("1-9 jump · ");
+        format!("{arrows}{fold}{jump}{filter}{enter}{esc}")
+    }
+
     fn lines(
         &self,
         groups: &[Group],
@@ -458,35 +721,31 @@ impl Picker {
         let rows = self.rows(groups);
         let index = self.position(&rows);
         let facts = Facts::new(ctl);
-        let column = rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Model(_, model) => {
-                    Some(label(model).0.width() + facts.mark(model).width() + 2)
-                }
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-            .clamp(18, 32);
+        let columns = facts.columns(width);
 
         let roomy = rows.len() + groups.len().saturating_sub(1) + 7 <= usize::from(height);
         let capacity = usize::from(height.saturating_sub(4));
         let first = (index + 1).saturating_sub(capacity);
         let last = (first + capacity).min(rows.len());
         let mut title = Line::from(Span::raw("Select lead").bold());
-        if rows.len() > capacity {
+        if self.filter_open || !self.filter.is_empty() {
+            let n = groups.iter().map(|g| g.models.len()).sum::<usize>();
+            let count = if n == 1 {
+                "1 match".to_owned()
+            } else {
+                format!("{n} matches")
+            };
+            counted(&mut title, count, width);
+        } else if rows.len() > capacity {
             let count = format!("{}-{last} of {}", first + 1, rows.len());
-            right(&mut title, Span::raw(count).dim(), width);
+            counted(&mut title, count, width);
         }
-        let subtitle = if width < 80 {
-            "enter: this session"
-        } else {
-            "Enter uses your pick for this session only."
-        };
-        let mut lines = vec![title, Line::from(subtitle).dim()];
+        let mut lines = vec![title, Line::from(self.subtitle(width)).dim()];
         if roomy {
             lines.push(Line::default());
+        }
+        if rows.is_empty() {
+            lines.push(Line::from("No match").dim());
         }
         for (i, row) in rows.iter().enumerate().take(last).skip(first) {
             let cursor = if i == index {
@@ -500,7 +759,7 @@ impl Picker {
                         lines.push(Line::default());
                     }
                     let name = provider_name(group.provider);
-                    let text = if self.folded.contains(&group.provider) {
+                    let text = if self.folded(group.provider) {
                         format!(" ▸ {name} ({})", models_text(group.models.len()))
                     } else {
                         format!(" ▾ {name}")
@@ -508,14 +767,17 @@ impl Picker {
                     lines.push(Line::from(vec![cursor, Span::raw(text)]));
                 }
                 Row::Model(n, model) => {
-                    lines.push(facts.model_line(cursor, *n, model, column, width))
+                    lines.push(facts.model_line(cursor, *n, model, &columns, width))
                 }
             }
         }
-        let (detail, hint) = match rows[index] {
-            Row::Provider(group) => {
+        let (detail, hint) = match rows.get(index) {
+            None => (String::new(), ""),
+            Some(Row::Provider(group)) => {
                 let name = provider_name(group.provider);
-                let hint = if self.folded.contains(&group.provider) {
+                let hint = if !self.filter.is_empty() {
+                    ""
+                } else if self.folded(group.provider) {
                     "enter open · "
                 } else {
                     "enter fold · "
@@ -525,35 +787,40 @@ impl Picker {
                     hint,
                 )
             }
-            Row::Model(_, model) => {
+            Some(Row::Model(_, model)) => {
                 let hint = if facts.price(model).is_some() {
                     "enter use this session · "
                 } else {
                     ""
                 };
-                (facts.detail(model), hint)
+                let detail = if columns.price {
+                    facts.detail(model)
+                } else {
+                    facts.detail_with(model, rates)
+                };
+                (detail, hint)
             }
         };
         if roomy {
             lines.push(Line::default());
         }
-        // Never cut silently: a line that does not fit ends in `…`.
         lines.push(Line::from(shorten(&detail, width)));
         if roomy {
             lines.push(Line::default());
         }
-        lines.push(Line::from(format!("↑↓ move · ←→ fold · 1-9 jump · {hint}esc close")).dim());
-        lines
+        lines.push(Line::from(self.footer(hint, width)).dim());
+        // Never cut silently: a line that does not fit ends in `…`.
+        lines.into_iter().map(|line| fit(line, width)).collect()
     }
 }
 
-pub(crate) fn render(app: &App, frame: &mut Frame) {
+pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
     let (Some(picker), Some(ctl)) = (&app.picker, &app.ctl) else {
-        return;
+        return None;
     };
     let area = frame.area();
-    let groups = groups(ctl.switch.prices(), &ctl.model);
-    let height = expanded_height(&groups).min(area.height);
+    let (groups, height) = picker.visible_groups(ctl);
+    let height = height.min(area.height);
     let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
     panel.truncate(usize::from(area.height - height));
     draw_lines(&panel, frame.buffer_mut());
@@ -571,7 +838,12 @@ pub(crate) fn render(app: &App, frame: &mut Frame) {
         ..area
     };
     let lines = picker.lines(&groups, ctl, rect.width, rect.height, style);
+    if picker.filter_open {
+        let col = lines[1].width().min(usize::from(rect.width - 1));
+        frame.set_cursor_position((rect.x + col as u16, rect.y + 1));
+    }
     Paragraph::new(lines).render(rect, frame.buffer_mut());
+    picker.filter_open.then_some(rect.y + 1)
 }
 
 #[cfg(test)]

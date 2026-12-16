@@ -41,6 +41,7 @@ use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::layout::Position;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -195,6 +196,8 @@ impl Stream for Events<'_> {
 /// was not enough and a typed line was read after the chat had let go. A reader stuck in
 /// a read delays quit by this much, once.
 const READER_WAIT: Duration = Duration::from_millis(250);
+/// How many draws may fail one after another before the loop stops trying on its own.
+const DRAW_RETRIES: u8 = 5;
 
 impl Drop for Events<'_> {
     fn drop(&mut self) {
@@ -507,6 +510,8 @@ struct Chat<B: Backend> {
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
     last_size: ratatui::layout::Size,
+    /// The terminal's cursor as the last draw left it, in rows below the area's top.
+    cursor_row: u16,
     /// A width change needs one replay once the window has stopped moving.
     replay_at: Option<Instant>,
     /// The supervisor's tasks and journal, when the session delegates.
@@ -725,6 +730,7 @@ impl<B: Backend + Clone> Chat<B> {
             banner,
             recent: Vec::new(),
             last_size: size,
+            cursor_row: 0,
             replay_at: None,
             watcher,
             landings: sup.clone().map(landings::Driver::new),
@@ -838,6 +844,19 @@ impl<B: Backend + Clone> Chat<B> {
         r
     }
 
+    /// Draws, and says whether a redraw stays pending. A draw that failed is tried again on
+    /// the next tick: an idle chat has no other event to draw on. After [`DRAW_RETRIES`]
+    /// failures in a row it waits for the next event, so a terminal that never answers does
+    /// not keep the loop asking.
+    fn redraw(&mut self, failed: &mut u8) -> bool {
+        if self.draw().is_ok() {
+            *failed = 0;
+            return false;
+        }
+        *failed = failed.saturating_add(1);
+        *failed < DRAW_RETRIES
+    }
+
     fn replay_due(&self) -> bool {
         self.replay_at.is_some_and(|at| Instant::now() >= at)
     }
@@ -853,17 +872,25 @@ impl<B: Backend + Clone> Chat<B> {
         height + u16::from(rows == height + 1)
     }
 
-    fn remake(&mut self, given: u16) -> Result<(), B::Error> {
-        let top = self.term.get_frame().area().as_position();
+    fn remake(&mut self, given: u16, top: Position) -> Result<(), B::Error> {
         self.term.set_cursor_position(top)?;
+        // The cursor is on the area's top row now, and stays there if the next step fails:
+        // a retry must not count the editor's rows from it again.
+        self.cursor_row = 0;
         // Making the new terminal asks where the cursor is, which can fail. Nothing is
         // cleared before it exists, so a failure leaves the old area as it was drawn.
         let mut term = inline_terminal(self.term.backend().clone(), given)?;
         // It starts with blank buffers, even when the old area was taller. Making it may
         // have scrolled the old area up, and its own top went up with it.
         let top = term.get_frame().area().as_position();
+        // Row by row: tmux takes an erase to the end of the screen from its top-left for
+        // a clear, saves the rows into its history and stops pulling history back.
+        let rows = term.size()?.height;
+        for y in top.y..rows {
+            term.set_cursor_position(Position::new(0, y))?;
+            term.backend_mut().clear_region(ClearType::CurrentLine)?;
+        }
         term.set_cursor_position(top)?;
-        term.backend_mut().clear_region(ClearType::AfterCursor)?;
         self.term = term;
         self.height = given;
         Ok(())
@@ -875,10 +902,27 @@ impl<B: Backend + Clone> Chat<B> {
         let old = self.last_size;
         if old != size {
             self.finish_banner();
-            // insert_before needs the new viewport before draw's automatic resize.
-            self.term.autoresize().map_err(io)?;
-            self.last_size = size;
             self.app.set_rows(size.height);
+            // ratatui's resize scrolls by the old height, which puts the top rows of an
+            // area that no longer fits into the scrollback. Make the shorter area from
+            // the old one's top instead, so only the rows above it scroll. The terminal
+            // may have moved its rows, so the top is counted from where the cursor is.
+            let top = if size.height < self.height && old.width == size.width {
+                let at = self.term.get_cursor_position().map_err(io)?;
+                // A row off the screen is not the area's top, and nothing is cleared from it.
+                let row = at.y.checked_sub(self.cursor_row);
+                row.filter(|&row| row < size.height)
+            } else {
+                None
+            };
+            if let Some(row) = top {
+                let given = self.wanted_height(size.height).min(size.height);
+                self.remake(given, Position::new(0, row)).map_err(io)?;
+            } else {
+                // insert_before needs the new viewport before draw's automatic resize.
+                self.term.autoresize().map_err(io)?;
+            }
+            self.last_size = size;
             // Changing only the height can postpone a replay, but never starts one.
             if (old.width != size.width && !self.recent.is_empty()) || self.replay_at.is_some() {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
@@ -886,8 +930,9 @@ impl<B: Backend + Clone> Chat<B> {
         }
         // Asking for more rows than fit scrolls blank lines into the history.
         let given = self.wanted_height(size.height).min(size.height);
+        let top = self.term.get_frame().area().as_position();
         if given != self.height
-            && let Err(e) = self.remake(given)
+            && let Err(e) = self.remake(given, top)
         {
             // The picker is not left open over an area that was never made for it. The
             // area is as it was, so this draw goes on in it and shows why the picker closed.
@@ -910,17 +955,18 @@ impl<B: Backend + Clone> Chat<B> {
         }
         self.flush_transcript(area.width)?;
         let app = &self.app;
-        let mut placed = false;
+        let mut placed = None;
         self.term
             .draw(|f| placed = render::render_cursor(app, f))
             .map_err(io)?;
-        if !placed {
+        let top = self.term.get_frame().area().as_position();
+        if placed.is_none() {
             // A frame that places no cursor leaves the terminal's where the last write
             // ended, which after rows were written above is outside the area. A resize
             // places the area from that row, so park the hidden cursor inside it.
-            let top = self.term.get_frame().area().as_position();
             self.term.set_cursor_position(top).map_err(io)?;
         }
+        self.cursor_row = placed.map_or(0, |row| row.saturating_sub(top.y));
         Ok(())
     }
 
@@ -976,6 +1022,8 @@ impl<B: Backend + Clone> Chat<B> {
         tasks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pulse = None;
         let mut dirty = true;
+        // Draws that failed one after another.
+        let mut failed = 0;
         let mut keys_open = true;
         let mut checking = true;
         // The session's end, kept while the supervisor ends the run.
@@ -1039,8 +1087,7 @@ impl<B: Backend + Clone> Chat<B> {
                 }
                 _ = tick.tick(), if dirty || self.replay_at.is_some() || self.banner.is_some() => {
                     if dirty || self.replay_due() || self.banner.as_ref().is_some_and(banner::Opening::due) {
-                        let _ = self.draw();
-                        dirty = false;
+                        dirty = self.redraw(&mut failed);
                     }
                 }
             }

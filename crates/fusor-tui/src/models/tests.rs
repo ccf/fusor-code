@@ -589,6 +589,8 @@ async fn a_closed_picker_leaves_nothing_in_the_scrollback() {
 struct Flaky {
     inner: TestBackend,
     silent: Arc<AtomicBool>,
+    /// How many more times it answers before it stops.
+    answers: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -632,6 +634,11 @@ impl Backend for Flaky {
         if self.silent.load(Ordering::Relaxed) {
             return Err(NoAnswer);
         }
+        let left = self.answers.load(Ordering::Relaxed);
+        if left == 0 {
+            return Err(NoAnswer);
+        }
+        self.answers.store(left - 1, Ordering::Relaxed);
         sure(self.inner.get_cursor_position())
     }
 
@@ -675,6 +682,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     let backend = Flaky {
         inner: TestBackend::new(80, 30),
         silent: silent.clone(),
+        answers: Arc::new(AtomicU64::new(u64::MAX)),
     };
     let launch = launch(&e, Arc::new(FakeProvider::default()), None);
     let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
@@ -738,10 +746,181 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     .expect("the session ends after /quit");
 }
 
+/// A chat under a 30-line reply, with a draft typed, so the cursor is below the area's top.
+/// The draft has three lines and the cursor is on the first, four rows down: a top counted
+/// twice from there is still on a 9-row screen.
+async fn drafting_under_a_long_reply(e: &Env, backend: Flaky) -> (Chat<Flaky>, Vec<String>) {
+    let reply: Vec<String> = (1..=30).map(|i| format!("line-{i}.")).collect();
+    let fake = Arc::new(FakeProvider::new(vec![end(&reply.join("\n"))]));
+    let launch = launch(e, fake, None);
+    let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
+        panic!("start failed");
+    };
+    for ch in "start".chars() {
+        c.on_event(key(KeyCode::Char(ch)));
+    }
+    c.on_event(key(KeyCode::Enter));
+    c.draw().unwrap();
+    while c.app.busy {
+        let wait = std::time::Duration::from_secs(10);
+        let ev = tokio::time::timeout(wait, c.live.recv()).await;
+        c.on_live(ev.expect("the reply in time").expect("a live session"));
+        c.draw().unwrap();
+    }
+    for ch in ['a', 'b'] {
+        c.on_event(key(KeyCode::Char(ch)));
+        c.on_event(ctrl('j'));
+    }
+    c.on_event(key(KeyCode::Char('c')));
+    for _ in 0..2 {
+        c.on_event(key(KeyCode::Up));
+    }
+    c.draw().unwrap();
+    assert_eq!(c.cursor_row, 4);
+    (c, reply)
+}
+
+/// Makes the terminal shorter as tmux and xterm do: the cursor's row becomes the last one,
+/// the rows that no longer fit above it go to the scrollback and those below it are lost.
+fn shorten(term: &mut TestBackend, rows: u16) {
+    let Size { width, height } = term.size().unwrap();
+    let at = term.get_cursor_position().unwrap();
+    term.set_cursor_position((0, height - 1)).unwrap();
+    term.append_lines(at.y + 1 - rows).unwrap();
+    term.resize(width, rows);
+    term.set_cursor_position((at.x, rows - 1)).unwrap();
+}
+
+fn everything(term: &TestBackend) -> Vec<String> {
+    let mut all = rows(term.scrollback());
+    all.extend(rows(term.buffer()));
+    all
+}
+
+// Making the shorter area asks for the cursor a second time, after it was moved to the
+// area's top. The retry must not count the draft's rows from there again.
+#[tokio::test]
+async fn a_shrink_retried_after_its_second_cursor_query_fails_keeps_every_reply_line() {
+    let e = env();
+    let answers = Arc::new(AtomicU64::new(u64::MAX));
+    let backend = Flaky {
+        inner: TestBackend::new(80, 30),
+        silent: Arc::new(AtomicBool::new(false)),
+        answers: answers.clone(),
+    };
+    let (mut c, reply) = drafting_under_a_long_reply(&e, backend).await;
+
+    shorten(&mut c.term.backend_mut().inner, 9);
+    answers.store(1, Ordering::Relaxed);
+    assert!(c.draw().is_err());
+    answers.store(u64::MAX, Ordering::Relaxed);
+    c.draw().unwrap();
+
+    assert_eq!(c.height, 9);
+    let all = everything(&c.term.backend().inner);
+    for line in &reply {
+        let count = all.iter().filter(|row| row.contains(line.as_str())).count();
+        assert_eq!(count, 1, "{line}\n{}", all.join("\n"));
+    }
+    assert!(has(&all, "› a"), "{}", all.join("\n"));
+}
+
+// The loop's own step: an idle chat gets no other event to draw on, so a draw that failed
+// stays pending for the next tick, but not for ever from a terminal that never answers.
+#[tokio::test]
+async fn a_failed_draw_stays_pending_for_a_few_ticks_and_no_longer() {
+    let e = env();
+    let answers = Arc::new(AtomicU64::new(u64::MAX));
+    let backend = || Flaky {
+        inner: TestBackend::new(80, 30),
+        silent: Arc::new(AtomicBool::new(false)),
+        answers: answers.clone(),
+    };
+    #[track_caller]
+    fn shrunk(c: &Chat<Flaky>, reply: &[String]) {
+        assert_eq!(c.height, 9);
+        let all = everything(&c.term.backend().inner);
+        for line in reply {
+            let count = all.iter().filter(|row| row.contains(line.as_str())).count();
+            assert_eq!(count, 1, "{line}\n{}", all.join("\n"));
+        }
+        assert!(has(&all, "› a"), "{}", all.join("\n"));
+    }
+    let (mut c, reply) = drafting_under_a_long_reply(&e, backend()).await;
+    let mut failed = 0;
+
+    // One failure, and the next tick's attempt shows the shorter layout.
+    shorten(&mut c.term.backend_mut().inner, 9);
+    let old = everything(&c.term.backend().inner);
+    answers.store(0, Ordering::Relaxed);
+    assert!(c.redraw(&mut failed));
+    assert_eq!(everything(&c.term.backend().inner), old);
+    assert_eq!(c.height, 10);
+    answers.store(u64::MAX, Ordering::Relaxed);
+    assert!(!c.redraw(&mut failed));
+    assert_eq!(failed, 0);
+    shrunk(&c, &reply);
+
+    // A terminal that never answers is asked a few times, each changing nothing.
+    let f = env();
+    let (mut c, reply) = drafting_under_a_long_reply(&f, backend()).await;
+    shorten(&mut c.term.backend_mut().inner, 9);
+    let old = everything(&c.term.backend().inner);
+    answers.store(0, Ordering::Relaxed);
+    for attempt in 1..=crate::DRAW_RETRIES {
+        let pending = c.redraw(&mut failed);
+        assert_eq!(pending, attempt < crate::DRAW_RETRIES, "attempt {attempt}");
+        assert_eq!(everything(&c.term.backend().inner), old);
+    }
+    // An event sets the redraw pending again: one more attempt, and no more after it fails.
+    c.on_event(key(KeyCode::Right));
+    assert!(!c.redraw(&mut failed));
+    assert_eq!(everything(&c.term.backend().inner), old);
+    // The terminal answers the attempt after the next event, and the count starts again.
+    answers.store(u64::MAX, Ordering::Relaxed);
+    c.on_event(key(KeyCode::Left));
+    assert!(!c.redraw(&mut failed));
+    assert_eq!(failed, 0);
+    shrunk(&c, &reply);
+}
+
+// A cursor reported below the last row puts the area's top where it cannot be. Nothing is
+// cleared from that row: the resize is ratatui's own, as it is when the width changes too.
+#[tokio::test]
+async fn a_shrink_with_the_cursor_reported_off_the_screen_is_left_to_the_library() {
+    let (e, f) = (env(), env());
+    let mut chats = Vec::new();
+    for env in [&e, &f] {
+        let fake = Arc::new(FakeProvider::new(vec![end("hello")]));
+        let mut c = chat(launch(env, fake, None));
+        c.send("first");
+        c.idle().await;
+        c.send("/model");
+        area(&mut c, 13);
+        // The picker parks the cursor on its top row, so the report is the top itself.
+        assert_eq!(c.cursor_row, 0);
+        let term = c.term.backend_mut();
+        term.resize(80, 12);
+        term.set_cursor_position((0, 12)).unwrap();
+        chats.push(c);
+    }
+    let [c, library] = &mut chats[..] else {
+        unreachable!()
+    };
+    library.last_size.width += 1;
+
+    c.draw().unwrap();
+    library.draw().unwrap();
+
+    assert_eq!(area(c, 12), area(library, 12));
+    assert_eq!(c.screen(), library.screen());
+    assert!(c.live_region().contains("Select lead"));
+}
+
 const OPUS_ID: &str = "claude-opus-5-5";
 const SONNET_ID: &str = "claude-sonnet-5-5";
 const FABLE_ID: &str = "claude-fable-5-1";
-const FOOTER: &str = "↑↓ move · ←→ fold · 1-9 jump · enter use this session · esc close";
+const FOOTER: &str = "↑↓ move · ←→ fold · 1-9 jump · / filter · enter use this session · esc close";
 const ROOMY: [&str; 13] = [
     "Select lead",
     "Enter uses your pick for this session only.",
@@ -1038,7 +1217,10 @@ async fn an_unavailable_entry_gives_its_reason_and_changes_nothing() {
 async fn an_entry_that_cannot_be_chosen_drops_the_enter_and_s_hints() {
     let e = env();
     let mut c = without_fable(&e);
-    for footer in [FOOTER, "↑↓ move · ←→ fold · 1-9 jump · esc close"] {
+    for footer in [
+        FOOTER,
+        "↑↓ move · ←→ fold · 1-9 jump · / filter · esc close",
+    ] {
         let screen = rendered(&c.app, 100, 13);
         assert_eq!(screen[12], footer);
         assert!(!screen[12].contains("s this session"));
@@ -1400,7 +1582,7 @@ async fn left_folds_the_provider_and_enter_opens_it() {
     assert_eq!(folded[5], "Anthropic · 5 models");
     assert_eq!(
         folded[7],
-        "↑↓ move · ←→ fold · 1-9 jump · enter open · esc close"
+        "↑↓ move · ←→ fold · 1-9 jump · / filter · enter open · esc close"
     );
     assert!(!has(&folded, "Opus"));
     c.type_str("1sS");
@@ -1411,7 +1593,7 @@ async fn left_folds_the_provider_and_enter_opens_it() {
     assert!(open[6].contains("Opus 5.5 ✓"));
     assert_eq!(
         open[12],
-        "↑↓ move · ←→ fold · 1-9 jump · enter fold · esc close"
+        "↑↓ move · ←→ fold · 1-9 jump · / filter · enter fold · esc close"
     );
     press(&mut c, KeyCode::Enter);
     assert_eq!(rendered(&c.app, 100, 13), folded);
@@ -1711,4 +1893,670 @@ async fn a_change_of_vendor_under_the_open_picker_re_makes_the_list_and_the_area
         "model: already openrouter:openai/gpt-6-luna"
     ));
     c.quit().await;
+}
+
+const FILTER_FOOTER: &str = "type to filter · ↑↓ move · enter keep · esc clear";
+
+#[tokio::test]
+async fn typing_s_or_a_digit_in_the_filter_chooses_nothing() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let on_opus = |c: &Chat<TestBackend>| {
+        let picker = c.app.picker.as_ref().unwrap();
+        matches!(&picker.cursor, Cursor::Model(m) if m.model == OPUS_ID)
+    };
+    // Every row has a 5 in it, so all five are listed and 5 would jump to the last.
+    c.type_str("/5");
+    let screen = rendered(&c.app, 100, 13);
+    assert_eq!(screen[0], format!("Select lead{:>85}", "5 matches"));
+    assert_eq!(screen[6], ROOMY[6]);
+    assert!(on_opus(&c));
+    c.type_str("s");
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('S'),
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(rendered(&c.app, 100, 13)[1], "/5sS");
+    assert!(on_opus(&c));
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    assert!(c.app.editor.is_empty());
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_repeated_enter_that_keeps_the_filter_chooses_nothing() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let waiting = |c: &Chat<TestBackend>| c.app.ctl.as_ref().unwrap().waiting();
+    let before = c.committed();
+    c.type_str("/son");
+    // A held Enter: the repeat lands on the one row left, which is not the model in use.
+    for _ in 0..2 {
+        press(&mut c, KeyCode::Enter);
+        let picker = c.app.picker.as_ref().unwrap();
+        assert!(!picker.filter_open);
+        assert_eq!(picker.filter, "son");
+        assert!(matches!(&picker.cursor, Cursor::Model(m) if m.model == SONNET_ID));
+        assert_eq!(waiting(&c), None);
+        assert_eq!(c.committed(), before);
+    }
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert_eq!(waiting(&c), Some(model(Anthropic, SONNET_ID)));
+
+    // Any other key ends the wait: the Enter after it is meant.
+    c.send("/model");
+    c.type_str("/hai");
+    press(&mut c, KeyCode::Enter);
+    press(&mut c, KeyCode::Down);
+    assert!(c.app.picker.is_some());
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert_eq!(waiting(&c), Some(model(Anthropic, "claude-haiku-5-5")));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_held_esc_that_clears_the_filter_does_not_interrupt_a_working_lead() {
+    let e = env();
+    let mut c = working(&e).await;
+    c.send("/model");
+    c.type_str("/5");
+    press(&mut c, KeyCode::Esc);
+    let picker = c.app.picker.as_ref().unwrap();
+    assert!(!picker.filter_open && picker.filter.is_empty());
+    // The repeats: one closes the picker, and the rest are not taken.
+    for _ in 0..3 {
+        press(&mut c, KeyCode::Esc);
+        assert!(c.app.picker.is_none());
+        assert!(c.app.busy && !c.app.interrupting && !c.app.quitting);
+    }
+    c.app.pause();
+    c.on_event(key(KeyCode::Esc));
+    assert!(c.app.interrupting);
+    c.idle().await;
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_filter_matches_the_name_and_the_id_in_any_case() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.type_str("/SONNET");
+    let one = rendered(&c.app, 100, 13);
+    assert_eq!(one[0], format!("Select lead{:>85}", "1 match"));
+    assert_eq!(one[1], "/SONNET");
+    assert_eq!(one[3], "  ▾ Anthropic");
+    assert_eq!(one[4], ROOMY[7].replace("    4.", "❯   1."));
+    assert_eq!(one[5], "");
+    assert_eq!(
+        one[6],
+        "claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as now"
+    );
+    assert_eq!(one[8], FILTER_FOOTER);
+    // Only the friendly name contains the space and the decimal point.
+    c.type_str(" 5.5");
+    assert_eq!(rendered(&c.app, 100, 13)[3..], one[3..]);
+    press(&mut c, KeyCode::Esc);
+    c.type_str("/5-5");
+    let three = rendered(&c.app, 100, 13);
+    assert_eq!(three[0], format!("Select lead{:>85}", "3 matches"));
+    assert_eq!(three[3], "  ▾ Anthropic");
+    assert_eq!(three[4], ROOMY[6].replace("❯   3.", "    1."));
+    assert_eq!(three[5], ROOMY[7].replace("    4.", "❯   2."));
+    assert_eq!(three[6], ROOMY[8].replacen("5.", "3.", 1));
+    assert_eq!(three[7], "");
+    press(&mut c, KeyCode::Esc);
+    c.type_str("/zzz");
+    c.draw().unwrap();
+    let none = rendered(&c.app, 100, 13);
+    assert_eq!(none[0], format!("Select lead{:>85}", "0 matches"));
+    assert_eq!(
+        none[1..8],
+        ["/zzz", "", "No match", "", "", "", FILTER_FOOTER]
+    );
+    let y = area(&mut c, 13).y + 3;
+    assert!(
+        c.term.backend().buffer()[(0, y)]
+            .modifier
+            .contains(Modifier::DIM)
+    );
+    press(&mut c, KeyCode::Enter);
+    let kept = rendered(&c.app, 100, 13);
+    assert_eq!(kept[0], none[0]);
+    assert_eq!(kept[1], "Filter: zzz");
+    assert_eq!(kept[7], "↑↓ move · 1-9 jump · / filter · esc clear filter");
+    for key in [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Char('1'),
+        KeyCode::Enter,
+    ] {
+        press(&mut c, key);
+        assert_eq!(rendered(&c.app, 100, 13), kept);
+    }
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn enter_keeps_the_filter_and_digits_work_again() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.send("/5-5");
+    assert!(c.app.picker.is_some());
+    let screen = rendered(&c.app, 100, 13);
+    assert_eq!(screen[0], format!("Select lead{:>85}", "3 matches"));
+    assert_eq!(screen[1], "Filter: 5-5");
+    assert_eq!(
+        screen[10],
+        "↑↓ move · 1-9 jump · / filter · enter use this session · esc clear filter"
+    );
+    press(&mut c, KeyCode::Left);
+    assert_eq!(rendered(&c.app, 100, 13), screen);
+    c.type_str("2");
+    assert_eq!(
+        rendered(&c.app, 100, 13)[5],
+        ROOMY[7].replace("    4.", "❯   2.")
+    );
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().waiting(),
+        Some(model(Anthropic, SONNET_ID))
+    );
+    assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn esc_clears_the_filter_and_a_second_esc_closes() {
+    let e = env();
+    for keep in [false, true] {
+        let mut c = opened(picker_launch(&e, Arc::default()));
+        c.type_str("/5-5");
+        if keep {
+            press(&mut c, KeyCode::Enter);
+        }
+        press(&mut c, KeyCode::Esc);
+        assert!(c.app.picker.is_some());
+        assert_eq!(rendered(&c.app, 100, 13), ROOMY);
+        close_picker(&mut c);
+        assert!(c.app.editor.is_empty());
+        assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_filter_opens_a_folded_provider_and_the_fold_returns() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let original = area(&mut c, 13);
+    press(&mut c, KeyCode::Left);
+    let folded = rendered(&c.app, 100, 13);
+    c.send("/5-5");
+    press(&mut c, KeyCode::Down);
+    assert_eq!(rendered(&c.app, 100, 13)[4], ROOMY[6].replace("3.", "1."));
+    press(&mut c, KeyCode::Up);
+    let open = rendered(&c.app, 100, 13);
+    assert_eq!(open[3], "❯ ▾ Anthropic");
+    assert_eq!(open[8], "Anthropic · 3 models");
+    assert_eq!(open[10], "↑↓ move · 1-9 jump · / filter · esc clear filter");
+    for key in [KeyCode::Enter, KeyCode::Left, KeyCode::Right] {
+        press(&mut c, key);
+        assert_eq!(rendered(&c.app, 100, 13), open);
+    }
+    press(&mut c, KeyCode::Esc);
+    assert_eq!(rendered(&c.app, 100, 13), folded);
+    assert_eq!(area(&mut c, 13), original);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn slash_reopens_a_kept_filter_with_its_text() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.send("/5-5");
+    assert!(c.app.picker.is_some());
+    c.type_str("/");
+    assert_eq!(rendered(&c.app, 100, 13)[1], "/5-5");
+    c.type_str("x");
+    assert_eq!(rendered(&c.app, 100, 13)[1], "/5-5x");
+    press(&mut c, KeyCode::Backspace);
+    press(&mut c, KeyCode::Down);
+    assert_eq!(
+        rendered(&c.app, 100, 13)[5],
+        ROOMY[7].replace("    4.", "❯   2.")
+    );
+    press(&mut c, KeyCode::Up);
+    assert_eq!(rendered(&c.app, 100, 13)[4], ROOMY[6].replace("3.", "1."));
+    press(&mut c, KeyCode::Enter);
+    c.on_event(ctrl('c'));
+    assert!(c.app.picker.is_none());
+    assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_filter_line_shows_the_cursor() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let top = area(&mut c, 13).y;
+    c.type_str("/5-5");
+    c.draw().unwrap();
+    assert_eq!(
+        c.term.backend().cursor_position(),
+        Position::new(4, top + 1)
+    );
+    let mut term = ratatui::Terminal::new(TestBackend::new(100, 13)).unwrap();
+    term.draw(|f| assert!(crate::render::render_cursor(&c.app, f).is_some()))
+        .unwrap();
+    press(&mut c, KeyCode::Enter);
+    term.draw(|f| assert!(crate::render::render_cursor(&c.app, f).is_none()))
+        .unwrap();
+    assert_eq!(c.term.backend().cursor_position(), Position::new(0, top));
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn only_printable_text_reaches_the_open_filter() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.type_str("//");
+    c.on_event(Event::Paste("S\r\n5\t\u{1b}é".into()));
+    for code in [KeyCode::Left, KeyCode::Right, KeyCode::Delete, KeyCode::Tab] {
+        c.on_event(key(code));
+    }
+    c.on_event(ctrl('d'));
+    // The screen hides control characters, so the text itself is looked at.
+    assert_eq!(c.app.picker.as_ref().unwrap().filter, "/S5é");
+    assert_eq!(rendered(&c.app, 100, 13)[1], "//S5é");
+    press(&mut c, KeyCode::Backspace);
+    let mut rx = ask(&mut c.app);
+    c.on_event(Event::Paste("hidden".into()));
+    c.app.pause();
+    c.type_str("y");
+    assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
+    assert_eq!(rendered(&c.app, 100, 13)[1], "//S5");
+    assert!(c.app.editor.is_empty());
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_filter_does_not_match_the_description() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    assert!(ROOMY[8].contains("Fast and cheap"));
+    c.type_str("/fast");
+    let screen = rendered(&c.app, 100, 13);
+    assert_eq!(screen[0], format!("Select lead{:>85}", "0 matches"));
+    assert_eq!(screen[3], "No match");
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_paste_loses_its_padding_and_invisible_characters_are_never_filter_text() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let filter = |c: &Chat<TestBackend>| c.app.picker.as_ref().unwrap().filter.clone();
+    let one = format!("Select lead{:>85}", "1 match");
+    c.type_str("/");
+    c.on_event(Event::Paste(" claude-sonnet-5-5 \n".into()));
+    assert_eq!(filter(&c), SONNET_ID);
+    assert_eq!(rendered(&c.app, 100, 13)[0], one);
+    press(&mut c, KeyCode::Esc);
+    // Zero-width and bidirectional format characters, typed or pasted.
+    let hidden = "\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{202a}\u{202e}\u{2060}\u{2066}\u{2069}\u{feff}\u{61c}\u{ad}";
+    c.type_str("/son");
+    c.type_str(hidden);
+    c.type_str("net");
+    assert_eq!(filter(&c), "sonnet");
+    assert_eq!(rendered(&c.app, 100, 13)[0], one);
+    press(&mut c, KeyCode::Esc);
+    c.type_str("/");
+    c.on_event(Event::Paste(format!("\u{feff} son{hidden}net\u{200b} ")));
+    assert_eq!(filter(&c), "sonnet");
+    // A space typed inside the filter stays: the name has one.
+    c.type_str(" 5.5");
+    assert_eq!(filter(&c), "sonnet 5.5");
+    assert_eq!(rendered(&c.app, 100, 13)[0], one);
+    c.on_event(Event::Paste(" x y ".into()));
+    assert_eq!(filter(&c), "sonnet 5.5x y");
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_match_count_replaces_the_scrolling_count() {
+    let e = env();
+    let mut l = picker_launch(&e, Arc::default());
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices.models.insert("claude-extra".into(), price);
+    let mut c = opened(l);
+    c.type_str("/CLAUDE");
+    let title = format!("Select lead{:>85}", "6 matches");
+    assert_eq!(rendered(&c.app, 100, 10)[0], title);
+    for _ in 0..3 {
+        press(&mut c, KeyCode::Down);
+    }
+    let last = rendered(&c.app, 100, 10);
+    assert_eq!(last[0], title);
+    assert_eq!(
+        last[7],
+        format!("❯   6. claude-extra{:>77}", "$4 in / $20 out")
+    );
+    press(&mut c, KeyCode::Esc);
+    assert_eq!(
+        rendered(&c.app, 100, 10)[0],
+        format!("Select lead{:>85}", "2-7 of 7")
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_picker_fits_10_rows_and_keeps_its_choice_keys_at_60_columns() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    assert_eq!(
+        rendered(&c.app, 60, 10),
+        [
+            "Select lead",
+            "enter: this session",
+            "  ▾ Anthropic",
+            "    1. Fable 5.2                             $8 in / $40 out",
+            "    2. Fable 5.1                            $10 in / $50 out",
+            "❯   3. Opus 5.5 ✓                            $4 in / $20 out",
+            "    4. Sonnet 5.5                            $2 in / $10 out",
+            "    5. Haiku 5.5                        $0.10 in / $0.50 out",
+            "claude-opus-5-5 · 1,000k window · sent to Anthropic, as now",
+            "↑↓ move · ←→ fold · enter use this session · esc close",
+        ]
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_narrow_picker_drops_the_description_then_the_price() {
+    let e = env();
+    let mut c = without_fable(&e);
+    assert_eq!(
+        rendered(&c.app, 67, 10)[3..8],
+        [
+            "    1. Fable 5.2         Most capable               $8 in / $40 out",
+            "    2. Fable 5.1         Earlier Fable                     no price",
+            "❯   3. Opus 5.5 ✓        For long coding work       $4 in / $20 out",
+            "    4. Sonnet 5.5        Routine work, lower price  $2 in / $10 out",
+            "    5. Haiku 5.5         Fast and cheap        $0.10 in / $0.50 out",
+        ]
+    );
+    assert_eq!(
+        rendered(&c.app, 66, 10)[3..8],
+        [
+            "    1. Fable 5.2                                   $8 in / $40 out",
+            "    2. Fable 5.1                                          no price",
+            "❯   3. Opus 5.5 ✓                                  $4 in / $20 out",
+            "    4. Sonnet 5.5                                  $2 in / $10 out",
+            "    5. Haiku 5.5                              $0.10 in / $0.50 out",
+        ]
+    );
+    assert_eq!(
+        rendered(&c.app, 45, 10)[3..9],
+        [
+            "    1. Fable 5.2              $8 in / $40 out",
+            "    2. Fable 5.1                     no price",
+            "❯   3. Opus 5.5 ✓             $4 in / $20 out",
+            "    4. Sonnet 5.5             $2 in / $10 out",
+            "    5. Haiku 5.5         $0.10 in / $0.50 out",
+            "claude-opus-5-5 · 1,000k window · sent to An…",
+        ]
+    );
+    assert_eq!(
+        rendered(&c.app, 44, 10)[3..9],
+        [
+            "    1. Fable 5.2",
+            "    2. Fable 5.1                    no price",
+            "❯   3. Opus 5.5 ✓",
+            "    4. Sonnet 5.5",
+            "    5. Haiku 5.5",
+            "claude-opus-5-5 · $4 in / $20 out · sent to…",
+        ]
+    );
+    press(&mut c, KeyCode::Up);
+    assert_eq!(
+        rendered(&c.app, 44, 10)[8],
+        "claude-fable-5-1 · no price · add it to ~/.…"
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_narrow_footer_drops_jump_then_filter_then_fold() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    for (width, footer) in [
+        (76, FOOTER),
+        (
+            70,
+            "↑↓ move · ←→ fold · / filter · enter use this session · esc close",
+        ),
+        (60, "↑↓ move · ←→ fold · enter use this session · esc close"),
+        (50, "↑↓ move · enter use this session · esc close"),
+        (44, "↑↓ move · enter use this session · esc close"),
+        (40, "enter use this session · esc close"),
+    ] {
+        assert_eq!(rendered(&c.app, width, 10)[9], footer, "{width}");
+    }
+    c.type_str("/5-5");
+    assert_eq!(
+        rendered(&c.app, 44, 13)[10],
+        "↑↓ move · enter keep · esc clear"
+    );
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(
+        rendered(&c.app, 44, 13)[10],
+        "enter use this session · esc clear filter"
+    );
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn under_80_columns_the_subtitle_is_short() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    assert_eq!(rendered(&c.app, 79, 10)[1], "enter: this session");
+    assert_eq!(
+        rendered(&c.app, 80, 10)[1],
+        "Enter uses your pick for this session only."
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_long_name_is_cut_with_an_ellipsis() {
+    let e = env();
+    let mut l = picker_launch(&e, Arc::default());
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices.models.insert("x".repeat(40), price);
+    let mut c = opened(l);
+    assert_eq!(
+        rendered(&c.app, 100, 14)[9],
+        format!("    6. {}…{:>57}", "x".repeat(31), "$4 in / $20 out")
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_narrow_picker_keeps_the_too_large_reason() {
+    let e = env();
+    let (mut c, _) = large(&e, Arc::new(|m| (m.model == SONNET_ID).then_some(5_000))).await;
+    c.send("/model");
+    press(&mut c, KeyCode::Down);
+    let screen = rendered(&c.app, 44, 10);
+    assert_eq!(screen[6], format!("❯   4. Sonnet 5.5{:>27}", "too large"));
+    assert_eq!(screen[8], "claude-sonnet-5-5 · too large (6,021 of 5,0…");
+    assert_eq!(screen[9], "↑↓ move · enter use this session · esc close");
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_long_filter_keeps_the_cursor_after_the_last_grapheme() {
+    let e = env();
+    let mut c = chat_sized(picker_launch(&e, Arc::default()), 44, 13);
+    c.send("/model");
+    c.type_str("/");
+    c.on_event(Event::Paste(format!("{}♥️", "x".repeat(41))));
+    c.draw().unwrap();
+    let backend = c.term.backend();
+    assert_eq!(backend.cursor_position(), Position::new(43, 1));
+    assert_eq!(backend.buffer()[(0, 1)].symbol(), "/");
+    assert_eq!(backend.buffer()[(41, 1)].symbol(), "♥️");
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_long_name_leaves_space_for_its_reason() {
+    let e = env();
+    let mut l = picker_launch(&e, Arc::default());
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices.models.insert("x".repeat(40), price);
+    l.compact_at = Arc::new(|m| m.model.starts_with('x').then_some(0));
+    let mut c = opened(l);
+    assert_eq!(
+        rendered(&c.app, 44, 14)[9],
+        format!("    6. {}…  too large", "x".repeat(25))
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+/// The picker's lines before the frame cuts them, which a look at the screen cannot tell
+/// from lines that fit.
+fn uncut(c: &Chat<TestBackend>, width: u16, height: u16) -> Vec<String> {
+    let ctl = c.app.ctl.as_ref().unwrap();
+    let picker = c.app.picker.as_ref().unwrap();
+    let (groups, _) = picker.visible_groups(ctl);
+    picker
+        .lines(&groups, ctl, width, height, Default::default())
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn under_20_columns_whatever_is_cut_ends_in_an_ellipsis() {
+    let e = env();
+    let (mut c, _) = large(&e, Arc::new(|m| (m.model == SONNET_ID).then_some(5_000))).await;
+    c.send("/model");
+    let check = |c: &Chat<TestBackend>, what: &str| {
+        for width in 4..=24 {
+            for line in uncut(c, width, 13) {
+                assert!(
+                    line.width() <= usize::from(width),
+                    "{what} {width}: {line:?}"
+                );
+            }
+        }
+    };
+    check(&c, "open");
+    assert_eq!(uncut(&c, 19, 13)[1], "enter: this session");
+    assert_eq!(uncut(&c, 18, 13)[1], "enter: this sessi…");
+    assert_eq!(uncut(&c, 10, 13)[0], "Select le…");
+    assert_eq!(
+        uncut(&c, 9, 13)[3..9],
+        [
+            "  ▾ Anth…",
+            "    1. F…",
+            "    2. F…",
+            "❯   3. …",
+            "    4. …",
+            "    5. H…",
+        ]
+    );
+    assert_eq!(uncut(&c, 8, 13)[4], "    1. …");
+    assert_eq!(uncut(&c, 7, 13)[4], "    1.…");
+    press(&mut c, KeyCode::Left);
+    check(&c, "folded");
+    assert_eq!(uncut(&c, 19, 13)[3], "❯ ▸ Anthropic (5 m…");
+    press(&mut c, KeyCode::Right);
+    c.type_str("/5-5");
+    check(&c, "filter open");
+    // The count keeps a space before it, or goes.
+    assert_eq!(uncut(&c, 21, 13)[0], "Select lead 3 matches");
+    assert_eq!(uncut(&c, 20, 13)[0], "Select lead");
+    press(&mut c, KeyCode::Enter);
+    check(&c, "filter kept");
+    assert_eq!(uncut(&c, 20, 13)[0], "Select lead");
+    assert_eq!(uncut(&c, 10, 13)[1], "Filter: 5…");
+    c.type_str("/zzz");
+    check(&c, "no match");
+    press(&mut c, KeyCode::Esc);
+    // The scrolling count too.
+    assert_eq!(uncut(&c, 19, 8)[0], "Select lead");
+    assert_eq!(uncut(&c, 20, 8)[0], "Select lead 1-4 of 6");
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_columns_do_not_change_while_a_filter_is_typed() {
+    let e = env();
+    let mut c = without_fable(&e);
+    let all = rendered(&c.app, 66, 10);
+    c.type_str("/haiku");
+    // Haiku's description would fit beside its price were it measured alone.
+    assert_eq!(
+        rendered(&c.app, 66, 10)[4],
+        all[7].replace("    5.", "❯   1.")
+    );
+    press(&mut c, KeyCode::Backspace);
+    press(&mut c, KeyCode::Backspace);
+    c.type_str("x");
+    press(&mut c, KeyCode::Backspace);
+    let hai = rendered(&c.app, 66, 10);
+    assert_eq!(hai[4], all[7].replace("    5.", "❯   1."));
+    // The name column is as wide as the longest name in the full list.
+    press(&mut c, KeyCode::Esc);
+    let mut c2 = {
+        let mut l = picker_launch(&e, Arc::default());
+        let price = l.deps.prices.models[OPUS_ID].clone();
+        l.deps.prices.models.insert("x".repeat(24), price);
+        opened(l)
+    };
+    let wide = rendered(&c2.app, 100, 14);
+    c2.type_str("/haiku");
+    assert_eq!(
+        rendered(&c2.app, 100, 14)[4],
+        wide[8].replace("    5.", "❯   1.")
+    );
+    press(&mut c2, KeyCode::Esc);
+    close_picker(&mut c2);
+    close_picker(&mut c);
+    c.quit().await;
+    c2.quit().await;
 }
