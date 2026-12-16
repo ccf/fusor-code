@@ -22,6 +22,7 @@ pub(crate) mod issuer;
 pub(crate) mod listener;
 pub(crate) mod random;
 pub(crate) mod refresh;
+pub(crate) mod source;
 pub(crate) mod token;
 
 #[cfg(test)]

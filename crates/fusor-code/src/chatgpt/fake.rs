@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use fusor_protocol::Timestamp;
 use ring::{rand::SystemRandom, rsa, signature::RSA_PKCS1_SHA256};
+use secrecy::SecretString;
 use serde_json::{Value, json};
 use time::SignedDuration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -334,5 +335,67 @@ impl TestClock {
     pub(crate) fn reader(&self) -> impl Fn() -> Timestamp + Send + Sync + 'static + use<> {
         let clock = self.clone();
         move || *clock.0.lock().unwrap()
+    }
+}
+
+/// The plan provider's Responses endpoint, separate from the issuer.
+pub(crate) struct FakeResponses {
+    server: MockServer,
+}
+
+impl FakeResponses {
+    pub(crate) async fn start() -> Self {
+        Self {
+            server: MockServer::start().await,
+        }
+    }
+
+    pub(crate) fn uri(&self) -> String {
+        self.server.uri()
+    }
+
+    pub(crate) async fn answers(&self, answers: Vec<ResponseTemplate>) {
+        for answer in answers {
+            Mock::given(method("POST"))
+                .and(path("/v1/responses"))
+                .respond_with(answer)
+                .up_to_n_times(1)
+                .mount(&self.server)
+                .await;
+        }
+    }
+
+    pub(crate) fn completed() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_raw(
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+            "text/event-stream",
+        )
+    }
+
+    pub(crate) async fn bearer_tokens(&self) -> Vec<SecretString> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|request| {
+                let token = request.headers["authorization"]
+                    .to_str()
+                    .unwrap()
+                    .strip_prefix("Bearer ")
+                    .unwrap();
+                SecretString::from(token)
+            })
+            .collect()
+    }
+
+    pub(crate) async fn bodies(&self) -> Vec<Vec<u8>> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|request| request.body)
+            .collect()
     }
 }
