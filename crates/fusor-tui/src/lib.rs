@@ -859,14 +859,23 @@ impl<B: Backend + Clone> Chat<B> {
 
     fn remake(&mut self, given: u16, top: Position) -> Result<(), B::Error> {
         self.term.set_cursor_position(top)?;
+        // The cursor is on the area's top row now, and stays there if the next step fails:
+        // a retry must not count the editor's rows from it again.
+        self.cursor_row = 0;
         // Making the new terminal asks where the cursor is, which can fail. Nothing is
         // cleared before it exists, so a failure leaves the old area as it was drawn.
         let mut term = inline_terminal(self.term.backend().clone(), given)?;
         // It starts with blank buffers, even when the old area was taller. Making it may
         // have scrolled the old area up, and its own top went up with it.
         let top = term.get_frame().area().as_position();
+        // Row by row: tmux takes an erase to the end of the screen from its top-left for
+        // a clear, saves the rows into its history and stops pulling history back.
+        let rows = term.size()?.height;
+        for y in top.y..rows {
+            term.set_cursor_position(Position::new(0, y))?;
+            term.backend_mut().clear_region(ClearType::CurrentLine)?;
+        }
         term.set_cursor_position(top)?;
-        term.backend_mut().clear_region(ClearType::AfterCursor)?;
         self.term = term;
         self.height = given;
         Ok(())
@@ -879,15 +888,21 @@ impl<B: Backend + Clone> Chat<B> {
         if old != size {
             self.finish_banner();
             self.app.set_rows(size.height);
-            if size.height < self.height && old.width == size.width {
-                // ratatui's resize scrolls by the old height, which puts the top rows of an
-                // area that no longer fits into the scrollback. Make the shorter area from
-                // the old one's top instead, so only the rows above it scroll. The terminal
-                // may have moved its rows, so the top is counted from where the cursor is.
+            // ratatui's resize scrolls by the old height, which puts the top rows of an
+            // area that no longer fits into the scrollback. Make the shorter area from
+            // the old one's top instead, so only the rows above it scroll. The terminal
+            // may have moved its rows, so the top is counted from where the cursor is.
+            let top = if size.height < self.height && old.width == size.width {
                 let at = self.term.get_cursor_position().map_err(io)?;
-                let top = Position::new(0, at.y.saturating_sub(self.cursor_row));
+                // A row off the screen is not the area's top, and nothing is cleared from it.
+                let row = at.y.checked_sub(self.cursor_row);
+                row.filter(|&row| row < size.height)
+            } else {
+                None
+            };
+            if let Some(row) = top {
                 let given = self.wanted_height(size.height).min(size.height);
-                self.remake(given, top).map_err(io)?;
+                self.remake(given, Position::new(0, row)).map_err(io)?;
             } else {
                 // insert_before needs the new viewport before draw's automatic resize.
                 self.term.autoresize().map_err(io)?;

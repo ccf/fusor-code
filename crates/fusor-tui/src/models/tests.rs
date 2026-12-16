@@ -589,6 +589,8 @@ async fn a_closed_picker_leaves_nothing_in_the_scrollback() {
 struct Flaky {
     inner: TestBackend,
     silent: Arc<AtomicBool>,
+    /// How many more times it answers before it stops.
+    answers: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -632,6 +634,11 @@ impl Backend for Flaky {
         if self.silent.load(Ordering::Relaxed) {
             return Err(NoAnswer);
         }
+        let left = self.answers.load(Ordering::Relaxed);
+        if left == 0 {
+            return Err(NoAnswer);
+        }
+        self.answers.store(left - 1, Ordering::Relaxed);
         sure(self.inner.get_cursor_position())
     }
 
@@ -675,6 +682,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     let backend = Flaky {
         inner: TestBackend::new(80, 30),
         silent: silent.clone(),
+        answers: Arc::new(AtomicU64::new(u64::MAX)),
     };
     let launch = launch(&e, Arc::new(FakeProvider::default()), None);
     let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
@@ -736,6 +744,118 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     )
     .await
     .expect("the session ends after /quit");
+}
+
+/// A chat under a 30-line reply, with a draft typed, so the cursor is below the area's top.
+/// The draft has three lines and the cursor is on the first, four rows down: a top counted
+/// twice from there is still on a 9-row screen.
+async fn drafting_under_a_long_reply(e: &Env, backend: Flaky) -> (Chat<Flaky>, Vec<String>) {
+    let reply: Vec<String> = (1..=30).map(|i| format!("line-{i}.")).collect();
+    let fake = Arc::new(FakeProvider::new(vec![end(&reply.join("\n"))]));
+    let launch = launch(e, fake, None);
+    let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
+        panic!("start failed");
+    };
+    for ch in "start".chars() {
+        c.on_event(key(KeyCode::Char(ch)));
+    }
+    c.on_event(key(KeyCode::Enter));
+    c.draw().unwrap();
+    while c.app.busy {
+        let wait = std::time::Duration::from_secs(10);
+        let ev = tokio::time::timeout(wait, c.live.recv()).await;
+        c.on_live(ev.expect("the reply in time").expect("a live session"));
+        c.draw().unwrap();
+    }
+    for ch in ['a', 'b'] {
+        c.on_event(key(KeyCode::Char(ch)));
+        c.on_event(ctrl('j'));
+    }
+    c.on_event(key(KeyCode::Char('c')));
+    for _ in 0..2 {
+        c.on_event(key(KeyCode::Up));
+    }
+    c.draw().unwrap();
+    assert_eq!(c.cursor_row, 4);
+    (c, reply)
+}
+
+/// Makes the terminal shorter as tmux and xterm do: the cursor's row becomes the last one,
+/// the rows that no longer fit above it go to the scrollback and those below it are lost.
+fn shorten(term: &mut TestBackend, rows: u16) {
+    let Size { width, height } = term.size().unwrap();
+    let at = term.get_cursor_position().unwrap();
+    term.set_cursor_position((0, height - 1)).unwrap();
+    term.append_lines(at.y + 1 - rows).unwrap();
+    term.resize(width, rows);
+    term.set_cursor_position((at.x, rows - 1)).unwrap();
+}
+
+fn everything(term: &TestBackend) -> Vec<String> {
+    let mut all = rows(term.scrollback());
+    all.extend(rows(term.buffer()));
+    all
+}
+
+// Making the shorter area asks for the cursor a second time, after it was moved to the
+// area's top. The retry must not count the draft's rows from there again.
+#[tokio::test]
+async fn a_shrink_retried_after_its_second_cursor_query_fails_keeps_every_reply_line() {
+    let e = env();
+    let answers = Arc::new(AtomicU64::new(u64::MAX));
+    let backend = Flaky {
+        inner: TestBackend::new(80, 30),
+        silent: Arc::new(AtomicBool::new(false)),
+        answers: answers.clone(),
+    };
+    let (mut c, reply) = drafting_under_a_long_reply(&e, backend).await;
+
+    shorten(&mut c.term.backend_mut().inner, 9);
+    answers.store(1, Ordering::Relaxed);
+    assert!(c.draw().is_err());
+    answers.store(u64::MAX, Ordering::Relaxed);
+    c.draw().unwrap();
+
+    assert_eq!(c.height, 9);
+    let all = everything(&c.term.backend().inner);
+    for line in &reply {
+        let count = all.iter().filter(|row| row.contains(line.as_str())).count();
+        assert_eq!(count, 1, "{line}\n{}", all.join("\n"));
+    }
+    assert!(has(&all, "› a"), "{}", all.join("\n"));
+}
+
+// A cursor reported below the last row puts the area's top where it cannot be. Nothing is
+// cleared from that row: the resize is ratatui's own, as it is when the width changes too.
+#[tokio::test]
+async fn a_shrink_with_the_cursor_reported_off_the_screen_is_left_to_the_library() {
+    let (e, f) = (env(), env());
+    let mut chats = Vec::new();
+    for env in [&e, &f] {
+        let fake = Arc::new(FakeProvider::new(vec![end("hello")]));
+        let mut c = chat(launch(env, fake, None));
+        c.send("first");
+        c.idle().await;
+        c.send("/model");
+        area(&mut c, 13);
+        // The picker parks the cursor on its top row, so the report is the top itself.
+        assert_eq!(c.cursor_row, 0);
+        let term = c.term.backend_mut();
+        term.resize(80, 12);
+        term.set_cursor_position((0, 12)).unwrap();
+        chats.push(c);
+    }
+    let [c, library] = &mut chats[..] else {
+        unreachable!()
+    };
+    library.last_size.width += 1;
+
+    c.draw().unwrap();
+    library.draw().unwrap();
+
+    assert_eq!(area(c, 12), area(library, 12));
+    assert_eq!(c.screen(), library.screen());
+    assert!(c.live_region().contains("Select lead"));
 }
 
 const OPUS_ID: &str = "claude-opus-5-5";
