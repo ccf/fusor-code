@@ -548,8 +548,10 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
     assert_eq!(rebuilt.last().unwrap(), &fake.requests()[0]);
 }
 
+/// The run ended with a call unanswered. The person's first prompt after the resume
+/// starts a turn, though it follows the synthetic results.
 #[tokio::test]
-async fn after_a_tool_round_cut_short_a_change_of_destination_waits_one_more_turn() {
+async fn after_a_tool_round_cut_short_the_persons_prompt_applies_a_change_of_destination() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint, SwitchRequest};
@@ -626,9 +628,22 @@ async fn after_a_tool_round_cut_short_a_change_of_destination_waits_one_more_tur
         [ContentBlock::ToolResult { tool_use_id, content, is_error: true, .. }]
         if tool_use_id == "t1" && content == INTERRUPTED));
     assert_eq!(user_text(&reqs[0].messages[3]), Some("go on"));
-    assert_eq!(reqs[0].model, "anthropic/claude-opus-5.5");
+    assert_eq!(reqs[0].model, "openai/gpt-6-luna");
     assert_eq!(user_text(reqs[1].messages.last().unwrap()), Some("next"));
     assert_eq!(reqs[1].model, "openai/gpt-6-luna");
+    // One record, written at the first request after the resume.
+    let log = e.store.read_log(&id).unwrap();
+    let at = |want: fn(&LogEvent) -> bool| -> Vec<usize> {
+        (0..log.len()).filter(|i| want(&log[*i].event)).collect()
+    };
+    let changes = at(|ev| matches!(ev, LogEvent::ModelSwitch { .. }));
+    let turns = at(|ev| matches!(ev, LogEvent::ModelTurn { .. }));
+    let resumed = at(|ev| matches!(ev, LogEvent::SessionResumed { .. }));
+    assert_eq!(changes.len(), 1);
+    assert_eq!(turns.len(), 3);
+    assert!(resumed[0] < changes[0] && turns[0] < changes[0] && changes[0] < turns[1]);
+    let rebuilt = rebuild_requests(&e.store, &id).unwrap();
+    assert_eq!(rebuilt[1..], reqs);
 }
 
 #[tokio::test]

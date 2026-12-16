@@ -471,7 +471,8 @@ pub struct Session {
     policy: Policy,
     store: Arc<SessionStore>,
     price: ModelPrice,
-    /// A model switch waiting for the next request.
+    /// A model switch waiting for the next request or, to another destination, for the
+    /// start of the next turn.
     switch: ModelSwitch,
     trial: Option<Undo>,
     on_demand: Option<OnDemand>,
@@ -486,6 +487,10 @@ pub struct Session {
     specs: Vec<ToolSpec>,
     prefix_len: usize,
     history: Vec<Message>,
+    /// The history's last user message carries text a person typed, which the messages
+    /// do not say. Set as each user message joins the history; a run's prompt is the
+    /// first to, so a resumed history needs none read from its log.
+    spoke: bool,
     /// The next user message's blocks, sent before the next request.
     outbox: Vec<ContentBlock>,
     /// Instructions queued in `outbox` until that user message enters history.
@@ -700,6 +705,7 @@ impl Session {
             lock,
             ctx,
             history: std::mem::take(&mut replay.history),
+            spoke: false,
             outbox: Vec::new(),
             outbox_instructions: Vec::new(),
             events: Vec::new(),
@@ -831,7 +837,7 @@ impl Session {
     }
 
     fn at_turn_start(&self) -> bool {
-        at_turn_start(&self.history)
+        at_turn_start(&self.history, self.spoke)
     }
 
     /// Check the flushed history before changing the model that will see it. Break off
@@ -1670,6 +1676,8 @@ impl Session {
             messages: count(n),
             message: message.clone(),
         })?;
+        // A summary of the whole history is now its last user message.
+        self.spoke &= n < self.history.len();
         replace_history(&mut self.history, &mut self.placed, n, message);
         self.prompt_tokens = 0;
         self.last_ok = 0;
@@ -2120,6 +2128,9 @@ impl Session {
             instructions: Some(instructions),
             typed: (message.role == Role::User).then(|| typed.to_vec()),
         })?;
+        if message.role == Role::User {
+            self.spoke = !typed.is_empty();
+        }
         self.history.push(message);
         self.publish_size();
         Ok(())
@@ -2348,18 +2359,41 @@ fn text(s: String) -> ContentBlock {
     }
 }
 
-/// A paused reply leaves an assistant message last. A tool round leaves results,
-/// possibly followed by more text or a separate prompt after a resume.
-fn at_turn_start(history: &[Message]) -> bool {
-    if history.last().is_some_and(|m| m.role == Role::Assistant) {
+/// Whether a request with this flushed history starts a turn. `spoke` says that the last
+/// user message carries text a person typed; the history cannot tell that text from the
+/// program's own.
+///
+/// A turn starts when the person speaks: every tool call of the last assistant message
+/// has its result, and the last message, system notes aside, is a user message with the
+/// person's text. So it does after a tool round cut short by an interrupt or a resume,
+/// and not between tool rounds, where the last message holds only results and the
+/// program's text. A user message with no result since the last assistant message is a
+/// start whoever wrote it: a runtime event after a reply of text, or a summary. A reply
+/// last, as a paused one leaves for its resend, is never a start.
+fn at_turn_start(history: &[Message], spoke: bool) -> bool {
+    let after = history
+        .iter()
+        .rposition(|m| m.role == Role::Assistant)
+        .map_or(0, |i| i + 1);
+    let tail = &history[after..];
+    if after > 0 && tail.iter().all(|m| m.role != Role::User) {
         return false;
     }
-    !history
+    let answered = |id: &str| {
+        tail.iter()
+            .flat_map(|m| &m.content)
+            .any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id))
+    };
+    let open = history[..after].last().is_some_and(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if !answered(id)))
+    });
+    let results = tail
         .iter()
-        .rev()
-        .take_while(|m| m.role != Role::Assistant)
         .flat_map(|m| &m.content)
-        .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+        .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
+    !open && (spoke || !results)
 }
 
 fn has_tool_use(m: &Message) -> bool {
@@ -2402,39 +2436,111 @@ mod tests {
 
     #[test]
     fn a_turn_starts_only_where_no_tool_call_is_open() {
+        // `said`: the last user message carries text a person typed (`spoke`).
+        let (said, quiet) = (true, false);
         let user = || msg(Role::User, "go on");
         let reply = || msg(Role::Assistant, "one");
-        let summary = msg(Role::User, "<fusor_summary>earlier</fusor_summary>");
-        assert!(at_turn_start(&[]));
-        assert!(at_turn_start(&[user()]));
-        assert!(at_turn_start(&[summary, user()]));
-        assert!(at_turn_start(&[reply(), user()]));
-        assert!(at_turn_start(&[user(), msg(Role::System, "files")]));
-        assert!(!at_turn_start(&[user(), reply()]));
-
-        let call = Message {
+        let files = || msg(Role::System, "files");
+        let summary = || msg(Role::User, "<fusor_summary>earlier</fusor_summary>");
+        let result = |id: &str, content: &str| ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: content.into(),
+            is_error: true,
+            extra: Map::new(),
+        };
+        let call = |ids: &[&str]| Message {
             role: Role::Assistant,
-            content: vec![ContentBlock::ToolUse {
-                id: "r".into(),
-                name: "Read".into(),
-                input: serde_json::json!({"file_path": "f.txt"}),
-                extra: Map::new(),
-            }],
+            content: ids
+                .iter()
+                .map(|id| ContentBlock::ToolUse {
+                    id: (*id).into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({"file_path": "f.txt"}),
+                    extra: Map::new(),
+                })
+                .collect(),
         };
-        let mut results = Message {
+        let results = |ids: &[&str]| Message {
             role: Role::User,
-            content: vec![ContentBlock::ToolResult {
-                tool_use_id: "r".into(),
-                content: "interrupted".into(),
-                is_error: true,
-                extra: Map::new(),
-            }],
+            content: ids.iter().map(|id| result(id, "interrupted")).collect(),
         };
-        assert!(!at_turn_start(&[call.clone(), results.clone()]));
-        assert!(!at_turn_start(&[call.clone(), results.clone(), user()]));
-        results.content.push(text("go on".into()));
-        assert!(!at_turn_start(&[call.clone(), results.clone()]));
-        assert!(at_turn_start(&[call, results, reply(), user()]));
+        let with = |mut m: Message, t: &str| {
+            m.content.push(text(t.into()));
+            m
+        };
+
+        // Before any reply: the person's prompt, a sidekick's brief, or an old log's.
+        assert!(at_turn_start(&[], quiet));
+        assert!(at_turn_start(&[user()], said));
+        assert!(at_turn_start(&[user()], quiet));
+        // After a reply of text: the person's next message, or the runtime's next event.
+        assert!(at_turn_start(&[user(), reply(), user()], said));
+        assert!(at_turn_start(&[user(), reply(), user()], quiet));
+        // A summary: alone, as a requested or threshold compaction leaves it, or before the
+        // tail an overflow compaction kept, which ends as the refused request did.
+        assert!(at_turn_start(&[summary()], quiet));
+        assert!(at_turn_start(&[summary(), reply(), user()], said));
+        assert!(at_turn_start(&[summary(), reply(), user()], quiet));
+        assert!(!at_turn_start(
+            &[summary(), call(&["r"]), results(&["r"])],
+            quiet
+        ));
+        // A system note after the last user message changes nothing.
+        assert!(at_turn_start(&[user(), files()], said));
+        assert!(at_turn_start(&[user(), reply(), user(), files()], quiet));
+        assert!(!at_turn_start(
+            &[call(&["r"]), results(&["r"]), files()],
+            quiet
+        ));
+        assert!(at_turn_start(
+            &[call(&["r"]), with(results(&["r"]), "go on"), files()],
+            said
+        ));
+        // A reply last: a paused turn's resend, or a reply whose calls have no answer yet.
+        assert!(!at_turn_start(&[user(), reply()], said));
+        assert!(!at_turn_start(&[user(), call(&["r"])], said));
+
+        // Between tool rounds: results alone, real or synthetic, and results with text the
+        // program wrote after them (a runtime event, a loaded instruction file).
+        assert!(!at_turn_start(&[call(&["r"]), results(&["r"])], quiet));
+        assert!(!at_turn_start(
+            &[
+                call(&["r"]),
+                with(results(&["r"]), "<event>task done</event>")
+            ],
+            quiet
+        ));
+        // The same, then a separate message of program text: a runtime event after an
+        // interrupt.
+        assert!(!at_turn_start(
+            &[call(&["r"]), results(&["r"]), msg(Role::User, "<event/>")],
+            quiet
+        ));
+        // The person speaks after the round: in the message of its results (typed while
+        // the lead worked, or after an interrupt during the calls), or in the next one
+        // (after an interrupt of the request that carried them, or a resume).
+        assert!(at_turn_start(
+            &[call(&["r"]), with(results(&["r"]), "go on")],
+            said
+        ));
+        assert!(at_turn_start(
+            &[call(&["r"]), results(&["r"]), user()],
+            said
+        ));
+        assert!(at_turn_start(
+            &[call(&["r"]), results(&["r"]), reply(), user()],
+            quiet
+        ));
+        // Never with a call open, whoever spoke.
+        assert!(!at_turn_start(
+            &[call(&["r", "s"]), results(&["r"]), user()],
+            said
+        ));
+        assert!(!at_turn_start(&[call(&["r"]), user()], said));
+        assert!(at_turn_start(
+            &[call(&["r", "s"]), results(&["r", "s"]), user()],
+            said
+        ));
     }
 
     #[test]

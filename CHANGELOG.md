@@ -9,7 +9,10 @@ Entries are written for people who use Fusor or script against it.
 
 - At OpenRouter, switching the lead to a different upstream vendor now takes effect
   at the start of the next turn. Tool calls in the current turn stay with the same
-  vendor. The status line shows the waiting change as `(NAME next turn)`.
+  vendor. A turn starts with your next message, so after an interrupt the change
+  applies as soon as you write again. The status line shows the waiting change as
+  `(NAME next turn)`, and the warning's estimate for such a change reads
+  `about $X at this size; more if this turn adds to it`.
 
 ## [0.2.0] - 2026-12-16
 

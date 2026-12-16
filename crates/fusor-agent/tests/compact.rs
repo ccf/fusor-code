@@ -502,17 +502,25 @@ fn routed_session(
     script: Vec<Result<ScriptedTurn, ProviderError>>,
     inbox: Option<Arc<dyn Inbox>>,
 ) -> (Session, Arc<FakeProvider>) {
-    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
-
-    let fake = Arc::new(FakeProvider::new(script).with_id(ProviderId::OpenRouter));
-    let mut deps = session_deps(
+    routed_with(
         e,
-        fake.clone(),
+        script,
         Opts {
             inbox,
             ..Opts::default()
         },
-    );
+    )
+}
+
+fn routed_with(
+    e: &Env,
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    o: Opts,
+) -> (Session, Arc<FakeProvider>) {
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+
+    let fake = Arc::new(FakeProvider::new(script).with_id(ProviderId::OpenRouter));
+    let mut deps = session_deps(e, fake.clone(), o);
     let bundled = load_price_table(BUILTIN_PRICES, None).unwrap();
     for id in [OPUS, HAIKU, LUNA] {
         let key = upstream(id).to_string();
@@ -525,16 +533,30 @@ fn routed_session(
     (Session::new(deps, config).unwrap(), fake)
 }
 
-/// Act at successive safe points and start a second turn after the first ends.
+/// Act at successive safe points and start a second turn after the first ends. An
+/// interrupt is answered with what the person does then, and their "go on".
 #[derive(Default)]
 struct TwoTurns {
     actions: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    /// What each safe point brings, in order; nothing once they run out.
+    brings: Mutex<VecDeque<Vec<LeadEvent>>>,
+    /// Run once, before each tool call.
+    before_call: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    interrupted: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     sent: std::sync::atomic::AtomicBool,
 }
 
 impl TwoTurns {
     fn then(&self, action: impl FnOnce() + Send + 'static) {
         self.actions.lock().unwrap().push_back(Box::new(action));
+    }
+
+    fn bring(&self, events: Vec<LeadEvent>) {
+        self.brings.lock().unwrap().push_back(events);
+    }
+
+    fn when_interrupted(&self, action: impl FnOnce() + Send + 'static) {
+        *self.interrupted.lock().unwrap() = Some(Box::new(action));
     }
 }
 
@@ -544,14 +566,44 @@ impl Inbox for TwoTurns {
         if let Some(action) = self.actions.lock().unwrap().pop_front() {
             action();
         }
-        SafePoint::default()
+        SafePoint {
+            events: self.brings.lock().unwrap().pop_front().unwrap_or_default(),
+            deadline: false,
+        }
+    }
+
+    async fn before_call(&self) {
+        if let Some(action) = self.before_call.lock().unwrap().take() {
+            action();
+        }
     }
 
     async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        if why == Pause::Interrupted {
+            let action = self.interrupted.lock().unwrap().take();
+            action.expect("one interrupt")();
+            return Some(vec![LeadEvent::human("go on")]);
+        }
         assert_eq!(why, Pause::EndTurn);
         (!self.sent.swap(true, std::sync::atomic::Ordering::Relaxed))
             .then(|| vec![LeadEvent::human("next")])
     }
+}
+
+/// The cache tier each request was logged with, in order.
+fn tiers(log: &[LogEvent]) -> Vec<CacheTier> {
+    log.iter()
+        .filter_map(|event| match event {
+            LogEvent::ModelTurn { request, .. } => Some(request.cache_tier),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has_result(m: &Message) -> bool {
+    m.content
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
 }
 
 #[tokio::test]
@@ -594,6 +646,137 @@ async fn a_change_of_openrouter_upstream_waits_for_the_next_turn() {
         LogEvent::ModelSwitch { from: Some(from), to, .. },
         LogEvent::ModelTurn { .. },
     ] if *from == upstream(OPUS) && *to == upstream(LUNA)));
+    // The tier is the new upstream's from the request that names it.
+    assert_eq!(tiers(&log), [CacheTier::H1, CacheTier::H1, CacheTier::H12]);
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+}
+
+/// The person leaves a failing upstream: Esc, the other vendor, "go on". The change does
+/// not wait for the old vendor to end the turn it could not finish.
+#[tokio::test]
+async fn after_an_interrupt_a_change_of_destination_applies_when_the_person_speaks() {
+    // The interrupt lands on the request that carries the results, or on the call itself.
+    for during_call in [false, true] {
+        let e = env();
+        let inbox = Arc::new(TwoTurns::default());
+        let interrupt = Arc::new(TurnInterrupt::new());
+        let script = vec![read("r1", "f.txt", 100), end("one"), end("two")];
+        let (mut s, fake) = routed_with(
+            &e,
+            script,
+            Opts {
+                inbox: Some(inbox.clone()),
+                interrupt: Some(interrupt.clone()),
+                ..Opts::default()
+            },
+        );
+        let fire = move || interrupt.fire();
+        if during_call {
+            *inbox.before_call.lock().unwrap() = Some(Box::new(fire));
+        } else {
+            inbox.then(fire);
+        }
+        let switch = s.model_switch();
+        inbox.when_interrupted(move || switch.request(routed_change(LUNA)).unwrap());
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("two")
+        );
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 3, "{during_call}");
+        assert_eq!(reqs[0].model, OPUS);
+        // The interrupted request never reached the old vendor; the next goes to the new.
+        assert_eq!(reqs[1].model, LUNA);
+        assert_eq!(reqs[2].model, LUNA);
+        let sent = &reqs[1].messages;
+        assert_eq!(sent.len(), if during_call { 3 } else { 4 });
+        assert!(has_result(&sent[2]));
+        assert_eq!(texts(sent.last().unwrap()), ["go on"]);
+        let log = events(&e.store, s.id());
+        assert_eq!(switches(&log), [(OPUS, LUNA)]);
+        let turns: Vec<_> = log
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    LogEvent::ModelTurn { .. } | LogEvent::ModelSwitch { .. }
+                )
+            })
+            .collect();
+        assert!(matches!(
+            turns.as_slice(),
+            [
+                LogEvent::ModelTurn { .. },
+                LogEvent::ModelSwitch { .. },
+                LogEvent::ModelTurn { .. },
+                LogEvent::ModelTurn { .. },
+            ]
+        ));
+        assert_eq!(s.model_switch().waiting(), None);
+        assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+    }
+}
+
+/// What the safe point between two tool rounds brings decides: the person's message
+/// starts a turn there, the runtime's event does not.
+#[tokio::test]
+async fn between_tool_rounds_only_the_persons_message_starts_a_turn() {
+    for (event, second) in [
+        (LeadEvent::human("and the tests"), LUNA),
+        (LeadEvent::runtime("<event>task 1 is done</event>"), OPUS),
+    ] {
+        let e = env();
+        let inbox = Arc::new(TwoTurns::default());
+        let script = vec![read("r1", "f.txt", 100), end("one"), end("two")];
+        let (mut s, fake) = routed_session(&e, script, Some(inbox.clone()));
+        let switch = s.model_switch();
+        inbox.then(move || switch.request(routed_change(LUNA)).unwrap());
+        inbox.bring(vec![event.clone()]);
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("two")
+        );
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 3);
+        // The event follows the results in their message.
+        let carried = reqs[1].messages.last().unwrap();
+        assert!(has_result(carried));
+        assert_eq!(texts(carried), [event.text.as_str()]);
+        assert_eq!(reqs[1].model, second, "{event:?}");
+        assert_eq!(reqs[2].model, LUNA);
+        assert_eq!(switches(&events(&e.store, s.id())), [(OPUS, LUNA)]);
+        assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+    }
+}
+
+/// A paused reply is resent with the reply last: no turn starts there, though no tool
+/// result follows it.
+#[tokio::test]
+async fn a_change_of_destination_waits_through_a_paused_reply() {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let script = vec![
+        read("r1", "f.txt", 100),
+        turn(
+            vec![text("thinking")],
+            StopReason::PauseTurn,
+            usage(100, 10),
+        ),
+        end("one"),
+        end("two"),
+    ];
+    let (mut s, fake) = routed_session(&e, script, Some(inbox.clone()));
+    let switch = s.model_switch();
+    inbox.then(move || switch.request(routed_change(LUNA)).unwrap());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    let reqs = fake.requests();
+    let models: Vec<_> = reqs.iter().map(|r| r.model.as_str()).collect();
+    assert_eq!(models, [OPUS, OPUS, OPUS, LUNA]);
+    assert_eq!(reqs[2].messages.last().unwrap().role, Role::Assistant);
+    assert_eq!(switches(&events(&e.store, s.id())), [(OPUS, LUNA)]);
     assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
 }
 

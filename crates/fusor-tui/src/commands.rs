@@ -51,16 +51,18 @@ impl Controls {
         self.switch.waiting().filter(|w| *w != self.model)
     }
 
-    pub fn crosses(&self, model: &ModelRef) -> bool {
-        Destination::of(model) != Destination::of(&self.model)
-    }
-
     pub fn change_time(&self, model: &ModelRef) -> &'static str {
-        if self.crosses(model) {
-            "next turn"
-        } else {
-            "next request"
-        }
+        change_time(&self.model, model)
+    }
+}
+
+/// When a change of the lead from `lead` to `model` takes effect, as every line that
+/// names one says it: a change to another destination waits for the next turn.
+pub(crate) fn change_time(lead: &ModelRef, model: &ModelRef) -> &'static str {
+    if Destination::of(model) != Destination::of(lead) {
+        "next turn"
+    } else {
+        "next request"
     }
 }
 
@@ -69,7 +71,8 @@ pub const COMMANDS: [(&str, &str); 12] = [
     ("/help", "list the commands"),
     (
         "/model",
-        "[name] choose the lead's model from a list, or switch to NAME from the next request",
+        "[name] choose the lead's model from a list, or switch to NAME from the next request \
+         (the next turn, when NAME is sent somewhere else)",
     ),
     (
         "/permissions",

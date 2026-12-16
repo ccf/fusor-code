@@ -2709,12 +2709,33 @@ fn the_warning_says_when_a_change_of_destination_takes_effect() {
     let rows = warning_rows(&facts, 96, 10);
     assert_eq!(rows[5], "  When       at the start of the next turn");
     assert!(rows[9].ends_with("esc keep Opus 5.5 (Haiku 5.5 next request)"));
+    // The rest of the turn is sent first, so the figure is no ceiling and does not say so.
+    let estimate = "  Estimate   about $1.65 at this size; more if this turn adds to it";
+    assert_eq!(rows[4], estimate);
+    // The short form keeps the row, and the narrow one wraps it as it does the others.
+    facts.waiting = None;
+    assert_eq!(warning_rows(&facts, 80, 8)[3], estimate);
+    let narrow = warning_rows(&facts, 60, 10);
+    assert_eq!(
+        narrow[3..6],
+        [
+            "  Estimate   about $1.65 at this size; more if this turn add",
+            "s to it",
+            "  (shown in full above)",
+        ]
+    );
+    facts.estimate.as_mut().unwrap().dollars = Decimal::new(4, 3);
+    assert_eq!(
+        warning_rows(&facts, 96, 10)[4],
+        "  Estimate   under $0.01 at this size; more if this turn adds to it"
+    );
 
     let mut facts = mock_warning(&lead, &haiku);
     facts.waiting = Some(luna);
     let rows = warning_rows(&facts, 96, 10);
     assert_eq!(rows[5], "  When       at the next request");
     assert!(rows[9].ends_with("esc keep Opus 5.5 (GPT-6 Luna next turn)"));
+    assert_eq!(rows[4], WARNING[4]);
 }
 
 #[test]

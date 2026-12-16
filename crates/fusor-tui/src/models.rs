@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::banner;
-use crate::commands::{self, Change, Controls};
+use crate::commands::{self, Change, Controls, change_time};
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
@@ -973,11 +973,7 @@ impl WarningFacts<'_> {
     fn keep(&self) -> String {
         match &self.waiting {
             Some(next) => {
-                let when = if Destination::of(next) != Destination::of(self.lead) {
-                    "next turn"
-                } else {
-                    "next request"
-                };
+                let when = change_time(self.lead, next);
                 format!("esc keep {} ({} {when})", name(self.lead), name(next))
             }
             None if self.limit.is_some() => "esc keep".to_owned(),
@@ -1002,6 +998,8 @@ impl WarningFacts<'_> {
             ));
         }
         let keep = self.keep();
+        let destination = Destination::of(self.target);
+        let crosses = destination != Destination::of(self.lead);
         let (subtitle, cost, answers) = if let Some(limit) = self.limit {
             (
                 format!(
@@ -1016,12 +1014,20 @@ impl WarningFacts<'_> {
                 None => "cost unknown".to_owned(),
                 Some(est) => {
                     let amount = crate::status::usd(est.dollars);
-                    let amount = if amount == "<$0.01" {
-                        "under $0.01".to_owned()
-                    } else {
-                        format!("up to about {amount}")
+                    let small = amount == "<$0.01";
+                    let amount = |about: &str| match small {
+                        true => "under $0.01".to_owned(),
+                        false => format!("{about} {amount}"),
                     };
-                    format!("{amount} to re-read this history, then cached reads")
+                    // A change to another destination waits while the turn goes on and
+                    // the history grows, so its figure is no ceiling.
+                    if crosses {
+                        let amount = amount("about");
+                        format!("{amount} at this size; more if this turn adds to it")
+                    } else {
+                        let amount = amount("up to about");
+                        format!("{amount} to re-read this history, then cached reads")
+                    }
                 }
             };
             (
@@ -1032,13 +1038,13 @@ impl WarningFacts<'_> {
                 "enter change · c compact first, then change · ",
             )
         };
-        let destination = Destination::of(self.target);
         let mut sent = sent_to(&destination);
-        let when = if destination == Destination::of(self.lead) {
-            sent.push_str(", as now");
-            "at the next request"
+        let time = change_time(self.lead, self.target);
+        let when = if crosses {
+            format!("at the start of the {time}")
         } else {
-            "at the start of the next turn"
+            sent.push_str(", as now");
+            format!("at the {time}")
         };
         [
             format!("Change the lead to {target}?"),
