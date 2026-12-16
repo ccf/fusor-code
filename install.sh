@@ -3,7 +3,8 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/ccf/fusor-code/main/install.sh | sh
 #
-# FUSOR_VERSION      the version to install, such as 0.1.0 (default: the latest release)
+# FUSOR_VERSION      the version to install, such as 0.1.0 (default: the latest release).
+#                    On an Intel Mac, only 0.1.0 has a build.
 # FUSOR_INSTALL_DIR  where to put the binary (default: $HOME/.local/bin)
 set -eu
 
@@ -36,6 +37,12 @@ esac
 target="$arch-$os"
 
 version="${FUSOR_VERSION:-}"
+# Only 0.1.0 has an Intel macOS build. Refuse anything else before downloading.
+if [ "$target" = "x86_64-apple-darwin" ] && [ "$version" != "0.1.0" ]; then
+  fail "Fusor 0.1.0 was the last version with an Intel macOS build.
+To install it, set FUSOR_VERSION=0.1.0 and run this script again.
+To build the latest version from source, run cargo install fusor-code --locked."
+fi
 if [ -z "$version" ]; then
   # The latest release's address ends in its tag.
   latest="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")" ||

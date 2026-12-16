@@ -13,6 +13,10 @@ function packageFor(platform, arch, header = {}) {
       throw new Error("Linux requires glibc 2.35 or later. Builds for musl are unavailable.");
     }
   }
+  if (target === "darwin-x64") {
+    throw new Error("Fusor 0.1.0 was the last version with an Intel macOS build. " +
+      "To install it, run npm install -g fusor-code@0.1.0.");
+  }
   const name = Object.keys(optionalDependencies).find(id => id.endsWith(`/${target}`));
   if (!name) throw new Error(`Unsupported platform ${target}.`);
   return name;

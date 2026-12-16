@@ -54,8 +54,6 @@ jobs:
         include:
           - runner: macos-15
             target: aarch64-apple-darwin
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
@@ -80,9 +78,9 @@ jobs:
         run: |
           rustc -vV | grep -Fx "host: $TARGET"
           cargo test --locked --workspace
-          # Two at a time: each terminal test starts its own fusor in a pty, and the whole
-          # suite in parallel starves the slowest runner (macos-15-intel) enough to change
-          # the timing the tests are about.
+          # Two at a time: each terminal test starts its own fusor in a pty. The whole suite
+          # in parallel starved the Intel macOS runner, which 0.1.0 used, enough to change the
+          # timing the tests are about. Two at a time keeps a slow runner safe.
           cargo test --locked -p fusor-tui --features test-rig --test terminal -- --test-threads=2
       - name: Build and archive fusor
         run: |
@@ -140,7 +138,7 @@ jobs:
       - name: Checksum the archives and render the formula
         run: |
           sha256sum fusor-"$VERSION"-*.tar.gz > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 4
+          test "$(wc -l < SHA256SUMS)" -eq 3
           sed "s/{{VERSION}}/$VERSION/g" packaging/homebrew/fusor-code.rb.tmpl > fusor-code.rb
           while read -r digest archive; do
             target=${archive#"fusor-$VERSION-"}
@@ -259,7 +257,7 @@ jobs:
             { echo "Trusted publishing needs npm 11.5.1 or later" >&2; exit 1; }
       # npm view stays anonymous; only npm publish uses the OIDC exchange.
       # npm adds provenance itself when the repository is public.
-      - name: Publish the four binaries before the launcher
+      - name: Publish the three binaries before the launcher
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |

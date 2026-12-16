@@ -5,6 +5,17 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Removed
+
+- Intel Macs no longer get a prebuilt binary. The release has builds for macOS on Apple
+  silicon, Linux on x86_64 and Linux on arm64. Fusor 0.1.0 was the last version with an Intel
+  macOS build, and it stays available. On an Intel Mac, run `npm install -g fusor-code@0.1.0`,
+  or run the install script with `FUSOR_VERSION=0.1.0`. To get the latest version, build it
+  from source with `cargo install fusor-code --locked`. npm, the install script and Homebrew
+  now refuse an Intel Mac with a message that says this.
+
+### Added
+
 - `install.sh` installs the binary from a release with one `curl` command. It checks the
   download against the release's `SHA256SUMS`.
 
