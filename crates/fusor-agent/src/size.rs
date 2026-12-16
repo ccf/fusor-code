@@ -27,6 +27,7 @@ pub fn prefix_len(system: &[SystemBlock], tools: &[ToolSpec]) -> usize {
         model: String::new(),
         system: system.to_vec(),
         messages: Vec::new(),
+        origins: Vec::new(),
         tools: tools.to_vec(),
         max_tokens: 0,
         effort: Effort::Medium,

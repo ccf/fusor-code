@@ -23,6 +23,7 @@ fn pin_request() -> ModelRequest {
                 extra: Map::new(),
             }],
         }],
+        origins: Vec::new(),
         tools: vec![
             ToolSpec {
                 name: "read".into(),

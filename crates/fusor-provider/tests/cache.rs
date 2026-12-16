@@ -65,6 +65,7 @@ fn req(model: &str, intent: CacheIntent) -> ModelRequest {
                 }],
             },
         ],
+        origins: Vec::new(),
         tools: vec![tool("read"), tool("list")],
         max_tokens: 1000,
         effort: Effort::Medium,

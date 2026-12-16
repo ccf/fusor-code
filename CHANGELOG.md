@@ -7,6 +7,9 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- When you switch upstream vendors at OpenRouter, the new vendor receives the
+  conversation's text, tool calls and results without the previous vendor's
+  reasoning. Switch back and the first vendor gets its own reasoning again.
 - At OpenRouter, switching the lead to a different upstream vendor now takes effect
   at the start of the next turn. Tool calls in the current turn stay with the same
   vendor. A turn starts with your next message, so after an interrupt the change

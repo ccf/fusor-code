@@ -198,7 +198,7 @@ pub(super) fn build(req: &ModelRequest, wire: Wire) -> (Value, RequestCache) {
         .join("\n\n");
     let mut input = Vec::new();
     let mut patch_calls = HashSet::new();
-    for m in &req.messages {
+    for m in crate::view::messages(req, ProviderId::OpenAi).iter() {
         push_items(m, &mut input, &mut patch_calls, wire == Wire::Key);
     }
     let tools: Vec<Value> = req

@@ -160,7 +160,7 @@ pub(super) fn build(req: &ModelRequest, zdr: bool) -> (Value, RequestCache) {
     let cache = RequestCache::new(ProviderId::OpenRouter, &req.model, req.cache_intent);
     let control = cache_control(cache.tier);
     let mut messages: Vec<Value> = system_message(req, control.as_ref()).into_iter().collect();
-    for m in &req.messages {
+    for m in crate::view::messages(req, ProviderId::OpenRouter).iter() {
         push_messages(m, &mut messages);
     }
     let tools: Vec<Value> = req

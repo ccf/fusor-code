@@ -151,3 +151,166 @@ fn old_logs_still_rebuild() {
         assert_eq!((system, tools), (req.system.clone(), req.tools.clone()));
     }
 }
+
+mod origins {
+    use super::*;
+    use fusor_protocol::{
+        AgentRole, CacheIntent, CacheTier, ContentBlock, Effort, Message, ModelRef, ProviderId,
+        RequestMeta, Role, SessionMeta, StopReason, Timestamp, Usage,
+    };
+    use fusor_provider::{Destination, ModelRequest, openrouter};
+    use serde_json::json;
+
+    const OPUS: &str = "anthropic/claude-opus-5.5";
+    const LUNA: &str = "openai/gpt-6-luna";
+
+    fn model(provider: ProviderId, name: &str) -> ModelRef {
+        ModelRef {
+            provider,
+            model: name.into(),
+        }
+    }
+
+    // Each turn has a fresh prompt, an optional change before the request, and
+    // a reply that logs only its bare model id.
+    fn rebuild(start: bool, turns: &[(&str, Option<LogEvent>)]) -> Vec<ModelRequest> {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(&tmp.path().join("fusor")).unwrap();
+        let meta = SessionMeta {
+            created_at: Timestamp::now(),
+            cwd: "/repo".into(),
+            project_root: "/repo".into(),
+            model: model(ProviderId::OpenRouter, OPUS),
+            effort: Effort::Medium,
+            cache_intent: CacheIntent::Long,
+            cache_tier: CacheTier::H1,
+            unattended: false,
+            fusor_version: "0.0.1".into(),
+            parent: None,
+            role: AgentRole::Lead,
+            approve_exec_config: false,
+        };
+        let (id, lock) = store.create_session(&meta).unwrap();
+        let prefix = store
+            .put_blob(&lock, br#"{"tools":[],"system":[]}"#)
+            .unwrap();
+        let append = |event: &LogEvent| store.append(&lock, event).unwrap();
+        if start {
+            append(&LogEvent::SessionStarted { meta });
+        }
+        let text = |s: &str| ContentBlock::Text {
+            text: s.into(),
+            extra: Default::default(),
+        };
+        for (i, (name, event)) in turns.iter().enumerate() {
+            if let Some(event) = event {
+                append(event);
+            }
+            append(&LogEvent::HistoryMessage {
+                message: Message {
+                    role: Role::User,
+                    content: vec![text("next")],
+                },
+                instructions: None,
+                typed: None,
+            });
+            append(&LogEvent::ModelTurn {
+                model: (*name).into(),
+                request: RequestMeta {
+                    effort: Effort::Medium,
+                    cache_intent: CacheIntent::Long,
+                    cache_tier: CacheTier::H1,
+                    max_tokens: 1000,
+                    prefix: prefix.clone(),
+                    message_count: (2 * i + 1) as u32,
+                },
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentBlock::Raw(
+                            json!({"type":"reasoning.text","text":format!("detail {i}")}),
+                        ),
+                        text("answer"),
+                    ],
+                },
+                usage: Usage::default(),
+                cost_usd: Default::default(),
+                stop: StopReason::EndTurn,
+                duration_ms: 0,
+            });
+        }
+        rebuild_requests(&store, &id).unwrap()
+    }
+
+    #[test]
+    fn a_log_with_no_start_record_gives_no_origins() {
+        let reqs = rebuild(false, &[(OPUS, None), (LUNA, None)]);
+        assert_eq!(reqs[0].origins, [None]);
+        assert_eq!(reqs[1].origins, [None, None, None]);
+    }
+
+    #[test]
+    fn a_turn_logged_with_no_switch_record_is_filed_under_its_own_vendor() {
+        let reqs = rebuild(true, &[(OPUS, None), (LUNA, None), (LUNA, None)]);
+        let req = &reqs[2];
+        assert_eq!(
+            req.origins,
+            [
+                None,
+                Some(Destination::at(ProviderId::OpenRouter, OPUS)),
+                None,
+                Some(Destination::at(ProviderId::OpenRouter, LUNA)),
+                None,
+            ]
+        );
+        let body = openrouter::build_body(req, false);
+        assert!(body["messages"][1].get("reasoning_details").is_none());
+        assert_eq!(body["messages"][1]["content"], "answer");
+        assert_eq!(
+            body["messages"][3]["reasoning_details"],
+            json!([{"type":"reasoning.text","text":"detail 1"}])
+        );
+    }
+
+    #[test]
+    fn only_a_lead_switch_or_resume_changes_the_provider_of_later_replies() {
+        let change = |role| LogEvent::ModelSwitch {
+            role,
+            from: Some(model(ProviderId::OpenRouter, OPUS)),
+            to: model(ProviderId::OpenAi, "gpt-6-luna"),
+            fusion: None,
+            profile: None,
+            prompt_tokens: 100,
+            estimate_usd: None,
+            confirmed: true,
+        };
+        let resumed = model(ProviderId::Anthropic, "claude-opus-5-5");
+        let reqs = rebuild(
+            true,
+            &[
+                (OPUS, Some(change(AgentRole::Sidekick))),
+                ("gpt-6-luna", Some(change(AgentRole::Lead))),
+                (
+                    &resumed.model,
+                    Some(LogEvent::SessionResumed {
+                        model: resumed.clone(),
+                        fusor_version: "test".into(),
+                    }),
+                ),
+                (&resumed.model, None),
+            ],
+        );
+        assert_eq!(
+            reqs[3].origins,
+            [
+                None,
+                Some(Destination::at(ProviderId::OpenRouter, OPUS)),
+                None,
+                Some(Destination::at(ProviderId::OpenAi, "gpt-6-luna")),
+                None,
+                Some(Destination::of(&resumed)),
+                None,
+            ]
+        );
+    }
+}

@@ -755,6 +755,7 @@ fn request() -> ModelRequest {
                 extra: Map::new(),
             }],
         }],
+        origins: Vec::new(),
         tools: vec![],
         max_tokens: 1024,
         effort: Effort::Medium,

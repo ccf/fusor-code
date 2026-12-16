@@ -63,6 +63,7 @@ fn req(messages: Vec<Message>) -> ModelRequest {
             },
         ],
         messages,
+        origins: Vec::new(),
         tools: vec![tool("read"), tool("write")],
         max_tokens: 64000,
         effort: Effort::Max,
@@ -673,6 +674,7 @@ fn pin_request() -> ModelRequest {
                 extra: Map::new(),
             }],
         }],
+        origins: Vec::new(),
         tools: vec![
             ToolSpec {
                 name: "read".into(),

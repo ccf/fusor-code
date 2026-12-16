@@ -188,6 +188,7 @@ fn pin_request(model: &str) -> ModelRequest {
             },
         ],
         messages: pin_history(),
+        origins: Vec::new(),
         tools: vec![
             ToolSpec {
                 name: "read".into(),
@@ -283,5 +284,38 @@ async fn request_bytes_are_unchanged_without_a_switch() {
         expected.extend_from_slice(extra);
         expected.sort_unstable();
         assert_eq!(names, expected);
+    }
+}
+
+#[test]
+fn request_bytes_are_unchanged_within_a_destination() {
+    use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};
+    use fusor_provider::Destination;
+
+    let lines: Vec<_> = include_str!("fixtures/request_pin.jsonl").lines().collect();
+    assert_eq!(lines.len(), 6);
+    for all_messages in [false, true] {
+        let own = |provider, model: &str| {
+            let mut req = pin_request(model);
+            let destination = Destination::at(provider, model);
+            req.origins = req
+                .messages
+                .iter()
+                .map(|m| (all_messages || m.role == Role::Assistant).then(|| destination.clone()))
+                .collect();
+            req
+        };
+        let luna = own(OpenAi, "gpt-6-luna");
+        let bodies = [
+            anthropic::build_body(&own(Anthropic, OPUS)),
+            openai::build_body(&luna),
+            openai::build_plan_body(&luna),
+            openrouter::build_body(&own(OpenRouter, ROUTED_OPUS), false),
+            openrouter::build_body(&own(OpenRouter, "openai/gpt-6-luna"), false),
+            openrouter::build_body(&own(OpenRouter, "~anthropic/claude-opus-5.5"), true),
+        ];
+        for (i, body) in bodies.iter().enumerate() {
+            assert_eq!(serde_json::to_vec(body).unwrap(), lines[i].as_bytes());
+        }
     }
 }

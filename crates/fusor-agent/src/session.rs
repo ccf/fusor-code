@@ -487,6 +487,8 @@ pub struct Session {
     specs: Vec<ToolSpec>,
     prefix_len: usize,
     history: Vec<Message>,
+    /// The destination of each reply, aligned with history through compaction and resume.
+    origins: Vec<Option<Destination>>,
     /// The history's last user message carries text a person typed, which the messages
     /// do not say. Set as each user message joins the history; a run's prompt is the
     /// first to, so a resumed history needs none read from its log.
@@ -705,6 +707,7 @@ impl Session {
             lock,
             ctx,
             history: std::mem::take(&mut replay.history),
+            origins: replay.origins,
             spoke: false,
             outbox: Vec::new(),
             outbox_instructions: Vec::new(),
@@ -1108,10 +1111,12 @@ impl Session {
                 continue;
             }
 
+            debug_assert_eq!(self.history.len(), self.origins.len());
             let req = ModelRequest {
                 model: self.cfg.model.model.clone(),
                 system: self.system.clone(),
                 messages: self.history.clone(),
+                origins: self.origins.clone(),
                 tools: self.specs.clone(),
                 max_tokens: self.cfg.max_tokens,
                 effort: self.cfg.effort,
@@ -1335,6 +1340,7 @@ impl Session {
             self.trial = None;
             let request = self.request_meta(&req)?;
             self.history.push(message.clone());
+            self.origins.push(Some(Destination::of(&self.cfg.model)));
             self.publish_size();
             self.log(&LogEvent::ModelTurn {
                 model: req.model,
@@ -1561,10 +1567,13 @@ impl Session {
         self.show(LiveEvent::CompactionStarted { reason });
         let mut messages = self.history[..n].to_vec();
         messages.push(instruction());
+        let mut origins = self.origins[..n].to_vec();
+        origins.push(None);
         let req = ModelRequest {
             model: self.cfg.model.model.clone(),
             system: self.system.clone(),
             messages,
+            origins,
             tools: self.specs.clone(),
             max_tokens: self.cfg.max_tokens,
             effort: self.cfg.effort,
@@ -1681,7 +1690,13 @@ impl Session {
         // the flag true to its meaning. After a summary of the whole history it cannot be
         // observed: that history holds no tool result, so it is a start whoever spoke.
         self.spoke &= n < self.history.len();
-        replace_history(&mut self.history, &mut self.placed, n, message);
+        replace_history(
+            &mut self.history,
+            &mut self.origins,
+            &mut self.placed,
+            n,
+            message,
+        );
         self.prompt_tokens = 0;
         self.last_ok = 0;
         self.publish_size();
@@ -2135,6 +2150,7 @@ impl Session {
             self.spoke = !typed.is_empty();
         }
         self.history.push(message);
+        self.origins.push(None);
         self.publish_size();
         Ok(())
     }

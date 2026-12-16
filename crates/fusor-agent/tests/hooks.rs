@@ -2388,6 +2388,7 @@ async fn request_holding_a_known_value_is_refused() {
             role: Role::User,
             content: vec![text("go")],
         }],
+        origins: Vec::new(),
         tools: vec![],
         max_tokens: 100,
         effort: Effort::Medium,
