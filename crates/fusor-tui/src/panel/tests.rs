@@ -639,6 +639,8 @@ pub(crate) async fn delegating_at(
         text: crate::tests::test_text(),
         cache_note: None,
         cache_intent: Arc::new(|_| fusor_protocol::CacheIntent::Long),
+        compact_at: Arc::new(|_| None),
+        auto_compact: false,
         resume: resume.map(|_| crate::Resumed::default()),
         update_notice: None,
         version: "test",

@@ -708,17 +708,21 @@ impl App {
                     format!(
                         "model: back to {to}. {from} refused the conversation as too long for its window."
                     )
+                } else if self
+                    .ctl
+                    .as_ref()
+                    .is_some_and(|ctl| ctl.auto_compact && (ctl.compact_at)(&to).is_none())
+                {
+                    // What a launch on this model says.
+                    format!(
+                        "model: now {to}. Compaction is off: its context window is unknown; \
+                         add `context_window` to its entry in ~/.fusor/prices.json"
+                    )
                 } else {
                     format!("model: now {to}")
                 };
-                // A later /model command may already have put another choice on screen.
-                if self
-                    .ctl
-                    .as_ref()
-                    .is_some_and(|ctl| ctl.model == from || ctl.model == to)
-                {
-                    self.show_model(to);
-                }
+                // Events arrive in order, each with the session's model at that moment.
+                self.show_model(to);
                 self.transcript.aside_note(&line);
             }
             LiveEvent::ModelSwitchDropped {
@@ -728,10 +732,7 @@ impl App {
                 limit,
                 why,
             } => {
-                // A later /model command may already have put another choice on screen.
-                if self.ctl.as_ref().is_some_and(|ctl| ctl.model == to) {
-                    self.show_model(kept);
-                }
+                self.show_model(kept);
                 let reason = match why {
                     SwitchDrop::TooLarge => {
                         format!("The conversation is about {size} tokens and its limit is {limit}.")
@@ -881,7 +882,8 @@ impl App {
     /// What the chat is doing, then the session's facts.
     fn status_parts(&self) -> Vec<String> {
         let mut parts = vec![self.state()];
-        parts.extend(self.status.facts());
+        let next = self.ctl.as_ref().and_then(Controls::waiting);
+        parts.extend(self.status.facts(next.as_ref().map(|m| m.model.as_str())));
         parts
     }
 

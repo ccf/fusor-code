@@ -38,12 +38,16 @@ impl Default for Status {
 }
 
 impl Status {
-    /// The facts in the order they show, each a piece the line may wrap between.
-    pub fn facts(&self) -> Vec<String> {
-        let mut out: Vec<String> = [&self.model, &self.effort]
+    /// The facts in the order they show, each a piece the line may wrap between. `next`
+    /// is a model change that has yet to take effect.
+    pub fn facts(&self, next: Option<&str>) -> Vec<String> {
+        let model = match next {
+            Some(next) => format!("{} ({next} next request)", self.model),
+            None => self.model.clone(),
+        };
+        let mut out: Vec<String> = [model, self.effort.clone()]
             .into_iter()
             .filter(|s| !s.is_empty())
-            .cloned()
             .collect();
         out.push(self.context_use());
         out.push(self.spend());
