@@ -8,7 +8,7 @@ Fusor reaches OpenAI only with an API key, billed per token. OpenAI now lets an 
 
 ## What OpenAI requires
 
-Read on 2026-12-15 from `https://developers.openai.com/siwc/token-sharing-open-source` and its sub-pages, `/siwc/quickstart`, `/siwc/ui-ux-guidelines`, and the help article `help.openai.com/en/articles/20001542`. The limits page is titled a preview, so each step's builder re-reads the page it implements. Points marked **unconfirmed** are inferred or contradicted between pages; the manual check (section 9) or OpenAI ("Before release") settles them. Fusor names no eligible plan; the granted scope decides (section 2).
+Read on 2026-12-15 from `https://developers.openai.com/siwc/token-sharing-open-source` and its sub-pages, `/siwc/quickstart`, `/siwc/ui-ux-guidelines`, and the help article `help.openai.com/en/articles/20001542`. The limits page is titled a preview, so each step's builder re-reads the page it implements. Points marked **unconfirmed** are inferred or contradicted between pages; the manual check (section 9) settles them. Fusor names no eligible plan; the granted scope decides (section 2). Fusor is open-source and the programme's terms apply, so no step waits for a confirmation from OpenAI.
 
 ## Scope
 
@@ -20,7 +20,7 @@ Not added:
 - **Reuse of another tool's stored login:** Fusor registers its own client and reads no other program's token file.
 - **The vendor's app-server route** (a second installed program) and **ChatGPT's `backend-api` endpoints** (forbidden by the programme).
 - A device-code flow, more than one account signed in at once, per-project accounts, and an OS keychain (the programme asks for an owner-only file).
-- An allowance meter, a reset-time estimate, a dollar estimate for plan turns, a turn limit of Fusor's own on plan usage (section 7).
+- An allowance meter (the programme's pages document no usage figure), a reset-time estimate, a dollar estimate for plan turns except the blended rate, a turn limit of Fusor's own on plan usage (section 7).
 - WebSocket transport and `previous_response_id`.
 
 ## Design
@@ -46,7 +46,7 @@ Not added:
 
 Plan access that cannot be used stops launch with exit 2 when a role would use OpenAI: `ChatGPT sign-in ended [or: does not include plan usage]. Run fusor login.` An unreadable record names its own remedy (section 8). With `auth: "chatgpt"` and no sign-in the text is `No ChatGPT sign-in. Run fusor login.` Only when a key is present does either add `, or pass --openai-auth api-key to use your API key`.
 
-For the default pairing, OpenAI counts as available when a sign-in exists or `auth` is `"chatgpt"`, usable or not: an Anthropic key with `auth: "chatgpt"` and no sign-in stops at launch instead of falling silently to another metered sidekick.
+For the default fusion, OpenAI counts as available when a sign-in exists or `auth` is `"chatgpt"`, usable or not: an Anthropic key with `auth: "chatgpt"` and no sign-in stops at launch instead of falling silently to another metered sidekick.
 
 The access and the account are fixed at each launch (a `/clear` or `/resume` in a chat is a launch). Within a session only the person's answer to a prompt changes the access (section 7); the account never changes.
 
@@ -54,7 +54,7 @@ The access and the account are fixed at each launch (a `/clear` or `/resume` in 
 
 - The destinations line (`-p`, `setup`, `/status`): `openai (sidekick gpt-6-luna, ChatGPT plan)` or `(…, API key)`.
 - The chat's status line: `Using ChatGPT plan` after the name of a model on the plan.
-- `/status` adds `Manage usage: https://chatgpt.com/settings/usage`.
+- `/status` adds `Manage usage: https://chatgpt.com/settings/usage`, and the live-pairing design's blended-rate line beside its plan line.
 - The first chat after a sign-in prints `You're using your ChatGPT plan` and the notice of section 7, and waits for Enter (`Got it`), which alone sets `notice_shown`; an unattended run prints the notice each time.
 
 **No browser.** Fusor runs the system opener and always prints the URL. Over SSH, sign in on a machine with a browser and **move** `chatgpt-auth.json` across (a copy left behind would end the remote sign-in at its next refresh or `fusor logout`), or use `fusor login --no-browser --port <n>` with an SSH port forward.
@@ -102,7 +102,7 @@ The access and the account are fixed at each launch (a `/clear` or `/resume` in 
 ### 4. Secret hygiene
 
 - **Tool environments (`fusor-tools/src/env.rs`).** No token is ever put in or read from an environment variable.
-- **File tools (`fusor-policy/src/paths.rs`).** `FUSOR_SECRET_FILES` must gain `chatgpt-auth.json` and `chatgpt-auth.json.tmp`; the owner approves this policy change and step 1 does not ship without it. `host-id` and the lock file hold no secret.
+- **File tools (`fusor-policy/src/paths.rs`).** `FUSOR_SECRET_FILES` must gain `chatgpt-auth.json` and `chatgpt-auth.json.tmp`; the owner approved this edit to the otherwise frozen crate on 2026-12-15. `host-id` and the lock file hold no secret.
 - **Commits (`fusor-git/src/secret.rs`).** Both names join the secret names.
 - **Scanner (`fusor-secrets`).** `Scanner` gains `learn(value)`, called by the token source with every access and refresh token before use. The known set moves behind one shared lock, so a learned value reaches every clone, and an open stream reads its look-back length per chunk (`stream.rs:42-47`). No format rule: the tokens' prefixes are **unconfirmed**.
 - **Logs.** `RequestMeta` carries no headers. The token types have no `Debug`. The authorisation URL, the callback query and token-endpoint bodies are never logged.
@@ -118,21 +118,21 @@ The access and the account are fixed at each launch (a `/clear` or `/resume` in 
 
 **Base URL.** Under plan access the provider is built with the constant `https://api.openai.com` and never reads `providers.openai.baseUrl`, so no setting can send a plan token to a gateway. With that setting present, plan access selected and a role on OpenAI, launch stops with exit 2 and names the two ways out: remove the setting, or `--openai-auth api-key` to keep the gateway on the key. `fusor login` says this before opening the browser.
 
-### 6. Models and pairing
+### 6. Models and fusions
 
 - **List.** `GET /v1/models` under plan access is documented as `{models: [{slug, display_name, visibility}]}`; that it differs from the key's `data[].id` is **unconfirmed**, so the reader accepts both. For the plan shape Fusor keeps `visibility == "list"`, sends `slug`, shows `display_name`. It is fetched at sign-in, by `fusor setup`, and at launch when its copy (`~/.fusor/chatgpt-models.json`, no secret) is over a day old.
-- **Pairing** (section 1). Claude by key with a sign-in gives today's default pairing, the lead on the key and the sidekick on the plan; a sign-in alone gives none, as an OpenAI key alone gives none today.
+- **Fusion** (section 1). Claude by key with a sign-in gives today's default fusion, the lead on the key and the sidekick on the plan; a sign-in alone gives none, as an OpenAI key alone gives none today.
 - **A model the plan does not list** stops launch with a usage error that prints the listed slugs; Fusor never substitutes one. `fusor login` warns when the list lacks the default sidekick.
-- **Prices.** A model on the plan needs no price row: the launch gate, `/model` and `setup` skip the check. Marking and pricing are per request (section 7).
+- **Prices.** A plan model's rates are looked up by the price-table id its slug maps to; step 5 gives every plan model Fusor lists a price row. One without (`no price · plan`) can still be chosen, with no rates or blended rate: the launch gate, `/model` and `setup` skip the check. Marking and pricing are per request (section 7).
 - **Context window.** A plan model takes it from the price row when its slug is a price-table id, otherwise from `autoCompactWindow`; a plan lead with neither stops at launch and names the setting, unless `autoCompactEnabled` is `false`, when the chat shows the window as unknown. Whether the plan's slugs are the table's ids is **unconfirmed**; if not, resuming a plan session under the key needs `--model` and choice 2 is not offered.
 
 ### 7. Cost, and when plan access stops
 
-Fusor cannot know what a plan turn costs, so it never shows a dollar figure for one and never calls it free.
+Fusor cannot know what a plan turn costs, so it never shows a dollar cost or sum for one and never calls it free. List token rates and the blended rate as used are shown; only there does a plan-covered request count, at list rates.
 
 **The notice** (first session, and `fusor login`): `Turns on your ChatGPT plan use your plan's allowance. If you allowed it in ChatGPT, they can also spend your credits. Fusor cannot show what they cost; dollar budgets do not count them.`
 
-**Marking and sums, per request.** The access, the billing mark and the price are taken per request from the provider that served it, never from a marker fixed in the session. A `ModelTurn` or `ProviderError` served under the plan carries `billing: "plan"`, writes `cost_usd: 0` and charges no meter, even when `response.failed` carries usage; one served by the key omits the field and is priced and metered as today. A session moved to the key (choice 2) thus logs plan records, then metered ones. Every dollar sum (session, per model, per task, compaction, takeover) leaves marked records out, so a plan model with no price row cannot make a total `null`. On resume `billed_attempts` skips marked attempts. Marked records feed a plan tally per model: turns (successful requests), failed attempts, reported tokens.
+**Marking and sums, per request.** The access, the billing mark and the price are taken per request from the provider that served it, never from a marker fixed in the session. A `ModelTurn` or `ProviderError` served under the plan carries `billing: "plan"`, writes `cost_usd: 0` and charges no meter, even when `response.failed` carries usage; one served by the key omits the field and is priced and metered as today. A session moved to the key (choice 2) thus logs plan records, then metered ones. Every dollar sum (session, per model, per task, compaction, takeover) leaves marked records out, so a plan model with no price row cannot make a total `null`. On resume `billed_attempts` skips marked attempts. A marked record keeps its tokens by kind; marked records feed a plan tally per model: turns (successful requests), failed attempts, tokens.
 
 | Output | Metered | Plan |
 |---|---|---|
@@ -157,7 +157,7 @@ The first such pause closes plan delegation: `delegate start` on a plan sidekick
 
 1. **Buy more usage.** Fusor shows `https://chatgpt.com/settings/usage`. `I have, try again` reopens plan delegation; if the limit still holds, the next task pauses and the prompt returns.
 2. **Use my OpenAI API key for the rest of this session.** Offered only when a key exists and every OpenAI model in use, lead and sidekick, has a price row. The swap applies to sessions started after the answer, so delegation reopens on the key, and to a paused lead that is itself on the plan, through an explicit access switch beside the existing model switch, from its next request. A sidekick already running keeps the access it started with. The status line says `API key`; what the key serves is metered, shown, and counted by every dollar budget. The choice is journalled, lasts until this session ends and is **not saved**: the next launch, a `--resume`, and a `/clear` or `/resume` in the same process follow section 1 again; the journal entry is a record only and is never replayed. The prompt names the setting for a lasting change.
-3. **Use a different sidekick.** Opens the sidekick selection of the model command, specified in `docs/specs/2026-12-15-live-model-pairing.md`. The chosen sidekick applies to new delegation in the running session as that design specifies, with its warning that a new model rereads the whole context with no cache. Tasks already paused keep the sidekick they started with and are restarted by `--resume` or as that design says. Saving the choice as the default is that design's "save as default" action; this prompt saves nothing on its own. **Dependency:** until that design is built, choice 3 is not offered; the prompt instead names `--sidekick-model` and the `sidekick.model` setting for the next launch, saying that the setting in `~/.fusor/settings.json` covers every project and that the flag overrides it. Fusor writes neither.
+3. **Use a different sidekick.** Opens the model command's picker on Select sidekick only, as `docs/specs/2026-12-15-live-model-pairing.md` specifies: Enter applies the choice to this session's new delegation and saves nothing, with that design's warning that a new model rereads the whole context with no cache; Esc returns to this prompt. Paused tasks follow that design; `/model save` makes the choice a default afterwards. **Dependency:** until that design is built, choice 3 is not offered; the prompt instead names `--sidekick-model` and the `sidekick.model` setting for the next launch, saying that the setting in `~/.fusor/settings.json` covers every project and that the flag overrides it. Fusor writes neither.
 
 **A lead on the plan** cannot carry on through either cause: its turn pauses. A chat shows the same prompt and waits; an unattended run exits 4, or 7 when a task is also left paused, as today.
 
@@ -197,15 +197,11 @@ Where sections 2, 3 and 7 do not already say what the person sees:
 - whether a session continues under the other access with its encrypted reasoning items replayed, as choice 2's access switch and a resume with `--openai-auth api-key` assume; if not, both drop those items;
 - what a second registration for the same account returns.
 
-## Before release
-
-Confirm with OpenAI, since no page states them or pages disagree: the terms a developer accepts; whether a tool must be accepted as a partner (the quickstart says "open-source partners"); which plans are eligible ("Plus and Pro" against "all ChatGPT users"); that a terminal's text line satisfies the button and "Using ChatGPT plan" guidelines.
-
 ## Build order
 
-Each step is one pull request that builds and passes alone. Nothing a person can reach changes until step 5, the schema bump included; cost comes before the commands, so main never prices a plan turn from the price table. Only choice 3 of prompt (b) has a prerequisite outside these steps, the live-pairing design; the sign-in does not wait for it and ships naming the setting and the flag. The bullets under a step are its tests.
+Each step is one pull request that builds and passes alone. Nothing a person can reach changes until step 5, the schema bump included; cost comes before the commands, so main never prices a plan turn from the price table, except in the blended rate. Only choice 3 of prompt (b) has a prerequisite outside these steps, the live-pairing design; the sign-in does not wait for it and ships naming the setting and the flag. The bullets under a step are its tests.
 
-1. **Record, lock and hygiene.** Files: `fusor-code/src/chatgpt/store.rs`, `credentials.rs`, `fusor-secrets/src/{lib,stream}.rs`, `fusor-git/src/secret.rs`, `fusor-policy/src/paths.rs` (owner-approved). No new dependency.
+1. **Record, lock and hygiene.** Files: `fusor-code/src/chatgpt/store.rs`, `credentials.rs`, `fusor-secrets/src/{lib,stream}.rs`, `fusor-git/src/secret.rs`, `fusor-policy/src/paths.rs` (owner-approved, 2026-12-15). No new dependency.
    - record: `an_unreadable_record_is_refused_and_names_its_own_remedy` (readable by others, damaged, newer, foreign), `forget_deletes_a_record_it_cannot_read`, `a_stray_temporary_file_is_removed_and_never_read`, `a_lock_held_too_long_is_a_transient_error`, `the_host_id_and_client_ids_survive_sign_out`
    - hygiene: `a_learned_token_is_redacted_by_every_clone_and_an_open_stream`, `the_file_tools_cannot_read_the_token_file_or_its_temporary`
 2. **The flow,** as a library with no command. Files: `fusor-code/src/chatgpt/{flow,listener,idtoken}.rs`. Dependencies, all in the lock file already: `sha2`, `getrandom`, `base64`, `ring` (RS256). No JWT or browser-opener crate.
@@ -216,28 +212,26 @@ Each step is one pull request that builds and passes alone. Nothing a person can
    - requests: `plan_request_bytes_match_the_golden_file`, `api_key_request_bytes_are_unchanged`, `the_plan_client_follows_no_redirect`, `the_model_list_reads_both_shapes`
    - classes: `a_401_refreshes_once_then_pauses_as_sign_in_ended`, `a_record_changed_by_another_process_pauses_the_session`, `a_plan_limit_even_mid_stream_is_a_plan_limit_and_is_not_retried`, `each_new_class_has_a_hint_and_a_panel_text_and_the_static_hint_names_no_key`
 4. **Cost, and the prompts.** Files: `fusor-agent/src/{session,meter,rebuild}.rs`, `fusor-supervisor/src/{supervisor,end_run,tools,resume}.rs`, `fusor-code/src/{output,stats,tui_cmd}.rs`, `fusor-tui/src/{app,render,lib,commands,panel,chat_inbox}.rs`, `docs/headless.md`. New signals: a provider reports its access, which the session reads per request; a live event `PlanAccessStopped { cause, tasks }` from the supervisor to the chat; `RunReport.plan_access`; a journal entry for the stop and for each answer; `Supervisor::reopen_plan_delegation`; `Supervisor::use_openai_key`, which replaces the OpenAI entry of `Providers` for sessions started afterwards; an access switch beside `ModelSwitch` for the lead. `fusor-tui` cannot depend on `fusor-code`, so `Controls` gains injected hooks set from `tui_cmd.rs`. This step builds the prompt row, the handlers and the hooks; the names `/login` and `/sidekick` join `COMMANDS` only in step 5.
-   - cost: `a_metered_record_is_unchanged`, `a_plan_turn_or_failed_plan_attempt_adds_nothing_to_any_dollar_sum`, `a_plan_model_without_a_price_row_leaves_the_total_a_number`, `no_output_shows_a_dollar_figure_for_a_plan_model`, `a_resumed_session_prices_no_plan_attempt`
+   - cost: `a_metered_record_is_unchanged`, `a_plan_turn_or_failed_plan_attempt_adds_nothing_to_any_dollar_sum`, `a_plan_model_without_a_price_row_leaves_the_total_a_number`, `no_output_shows_a_dollar_figure_for_a_plan_model` and `a_resumed_session_prices_no_plan_attempt`, both except the blended rate
    - the pause: `a_plan_pause_pauses_the_task_and_the_lead_carries_on`, `delegation_to_a_plan_sidekick_is_refused_after_a_plan_pause_and_the_lead_may_do_the_work`, `the_lead_keeps_working_while_a_prompt_is_pending`
    - prompts: `no_default_enter_esc_or_stray_key_selects_the_api_key`, `a_sign_in_ended_prompt_signs_in_from_the_chat_and_reopens_delegation`, `a_declined_or_failed_sign_in_leaves_the_lead_working_alone`, `login_in_a_chat_with_no_launch_sign_in_starts_nothing`, `the_sign_in_url_reaches_neither_the_log_nor_the_lead`, `after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again`
    - the key: `the_key_is_used_only_after_the_person_chooses_it_and_its_cost_is_metered`, `the_key_choice_needs_a_key_and_a_price_row_for_every_openai_model_in_use`, `the_key_choice_ends_with_the_session_and_is_not_replayed_on_resume_or_clear`, `a_session_running_at_the_answer_keeps_its_marking_and_a_plan_lead_moved_to_the_key_is_priced`
    - the sidekick: `without_live_pairing_the_prompt_names_the_setting_and_the_flag_and_writes_nothing`; with it, `a_sidekick_chosen_at_the_prompt_applies_to_new_delegation_and_is_not_saved`
    - unattended: `an_unattended_run_asks_nothing_says_it_once_and_exits_7_with_a_paused_task`, `a_cancelled_paused_task_still_shows_in_plan_access_and_the_exit_is_the_leads`, `a_lead_on_the_plan_exits_4_at_a_plan_limit_with_no_task_left`
-5. **Commands, selection, pairing, what shows, and the schema bump.** Files: `main.rs`, `setup.rs`, `launch.rs`, `headless.rs`, `pairing.rs`, `fusor-config/src/settings.rs`, `fusor-store/src/schema.rs`, `fusor-tui/src/{status,commands}.rs`, README, `SECURITY.md`.
+5. **Commands, selection, fusion, what shows, and the schema bump.** Files: `main.rs`, `setup.rs`, `launch.rs`, `headless.rs`, `pairing.rs`, `fusor-config/src/settings.rs`, `fusor-store/src/schema.rs`, `fusor-tui/src/{status,commands}.rs`, README, `SECURITY.md`.
    - selection: `a_sign_in_wins_over_a_key_and_the_setting_reverses_it`, `a_repository_cannot_choose_the_access`, `only_a_sign_out_no_record_or_a_never_signed_in_record_lets_the_key_be_chosen`, `a_failed_first_sign_in_says_the_key_stays_in_use`
    - launch stops: `an_ended_sign_in_or_one_without_plan_usage_stops_launch_and_never_uses_the_key`, `the_launch_stop_offers_the_key_only_when_one_is_present`, `auth_chatgpt_without_a_sign_in_stops_launch_and_picks_no_other_sidekick`, `plan_access_with_any_base_url_set_refuses_to_launch`, `a_plan_lead_with_no_known_context_window_stops_launch_unless_compaction_is_off`, `a_model_the_plan_does_not_list_stops_launch_with_the_list`
    - store: `fusor_login_opens_the_store_and_migrates_it`, `a_schema_2_store_migrates_to_3_and_its_log_reads_unchanged`
    - what shows: `claude_by_key_pairs_with_a_plan_sidekick`, `the_destinations_line_names_the_access`, `no_tool_environment_carries_a_token`, `an_unattended_run_does_not_mark_the_notice_shown`
 
-## Open questions for the owner
+## Decided by the owner, 2026-12-15
 
-Settled and not asked: what happens when plan access stops (section 7).
-
-1. **Both a key and a sign-in, no setting: which wins?** Recommended: the sign-in; an ended one stops launch instead of yielding to the key (section 1).
-2. **Should a sign-in alone give a default pairing?** Recommended: no, as with an OpenAI key alone (section 6).
-3. **The plan does not list today's default sidekick.** Recommended: stop with the list and warn at sign-in; no preference order yet (section 6).
-4. **No turn limit of Fusor's own on plan usage.** Recommended: none; the provider's per-app limit is the cap (section 7).
-5. **Choice 2 moves a lead on OpenAI to the key.** Decided here as yes, through the explicit access switch; the owner may overrule, and choice 2 is then not offered to a plan lead (section 7).
-6. **The `fusor-policy` change.** Recommended: approve `chatgpt-auth.json` and `chatgpt-auth.json.tmp` as secret files (section 4).
-7. **A configured base URL and a sign-in.** Recommended: stop at launch until the person removes the setting or chooses the key (section 5).
-8. **The schema bump.** Recommended: to 3, in step 5; users of that release lose downgrade (section 7).
-9. **Release before OpenAI confirms the points under "Before release"?** Recommended: ship steps 1 to 4 and hold step 5.
+1. A key and a sign-in with no setting: the sign-in wins (section 1).
+2. A sign-in alone gives no default fusion (section 6).
+3. A plan without the default sidekick: launch stops with the plan's list; sign-in warns (section 6).
+4. No turn limit of Fusor's own on plan usage (section 7).
+5. Choice 2 also moves an OpenAI lead, through the access switch (section 7).
+6. The `fusor-policy` edit adding both token files as secret files is approved (section 4).
+7. A custom base URL with plan access stops launch (section 5).
+8. The schema moves to 3 in step 5 (section 7).
+9. All five steps are built; none waits for OpenAI: Fusor is open-source and the terms apply.
