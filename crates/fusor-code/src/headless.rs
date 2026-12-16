@@ -929,6 +929,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         deps,
         cfg,
         plan: _,
+        providers: _,
         prompt,
         prices,
         store,

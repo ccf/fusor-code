@@ -81,7 +81,7 @@ fn switched(from: &str, to: &str, undone: bool) -> LiveEvent {
     LiveEvent::ModelSwitched {
         from: anthropic(from),
         to: anthropic(to),
-        undone,
+        undone: undone.then_some(ErrorClass::ContextOverflow),
     }
 }
 
@@ -709,6 +709,32 @@ async fn the_status_line_goes_back_when_a_change_is_dropped() {
     assert!(screen.contains("of 1000000 tokens"), "{screen}");
     assert!(!screen.contains("next: "), "{screen}");
     c.quit().await;
+}
+
+#[tokio::test]
+async fn an_undo_says_which_refusal_it_was() {
+    for (class, refusal) in [
+        (
+            ErrorClass::ContextOverflow,
+            "the conversation as too long for its window",
+        ),
+        (ErrorClass::Invalid, "the request as invalid"),
+    ] {
+        let e = env();
+        let mut c = chat(launch_with_other(&e, Arc::new(FakeProvider::default())));
+        c.on_live(switched(FIRST, OTHER, false));
+        assert!(c.app.status_line().contains(SONNET));
+        c.on_live(LiveEvent::ModelSwitched {
+            from: anthropic(OTHER),
+            to: anthropic(FIRST),
+            undone: Some(class),
+        });
+        let note =
+            format!("  model: back to anthropic:{FIRST}. anthropic:{OTHER} refused {refusal}.");
+        assert!(texts(&c.app.transcript.take_pending()).contains(&note));
+        assert!(c.app.status_line().contains(OPUS));
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

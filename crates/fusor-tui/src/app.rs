@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, LiveEvent, Pause, SwitchDrop, TurnInterrupt, check_input,
 };
-use fusor_protocol::{CompactionReason, Decision, ModelRef};
+use fusor_protocol::{CompactionReason, Decision, ErrorClass, ModelRef};
 use fusor_secrets::Scanner;
 use ratatui::style::Color;
 use tokio::sync::{mpsc, oneshot};
@@ -820,10 +820,15 @@ impl App {
                 }
             }
             LiveEvent::ModelSwitched { from, to, undone } => {
-                let line = if undone {
-                    format!(
-                        "model: back to {to}. {from} refused the conversation as too long for its window."
-                    )
+                let line = if let Some(class) = undone {
+                    let refusal = match class {
+                        ErrorClass::Invalid => "the request as invalid",
+                        ErrorClass::ContextOverflow => {
+                            "the conversation as too long for its window"
+                        }
+                        _ => "the request",
+                    };
+                    format!("model: back to {to}. {from} refused {refusal}.")
                 } else if self
                     .ctl
                     .as_ref()
@@ -851,6 +856,9 @@ impl App {
             } => {
                 self.show_model(kept);
                 let reason = match why {
+                    SwitchDrop::NoProvider => {
+                        "No client was built for its provider; choose it again.".into()
+                    }
                     SwitchDrop::TooLarge => {
                         format!("The conversation is about {size} tokens and its limit is {limit}.")
                     }

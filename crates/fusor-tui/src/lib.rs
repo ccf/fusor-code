@@ -23,6 +23,7 @@ mod status;
 mod tool_rows;
 mod transcript;
 
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -34,7 +35,8 @@ use fusor_agent::{
     Answered, ApprovalRequest, LeadConfig, LiveEvent, Session, SessionDeps, SessionError,
     TurnInterrupt, TurnOutcome,
 };
-use fusor_protocol::{CacheIntent, ModelRef};
+use fusor_protocol::{CacheIntent, ModelRef, ProviderId};
+use fusor_provider::Provider;
 use fusor_provider::pricing::PriceTable;
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::reconcile::ReconcileReport;
@@ -80,10 +82,22 @@ pub struct TuiText {
     pub reconcile_notes: fn(&ReconcileReport) -> Vec<String>,
 }
 
+type BuildProvider = Arc<dyn Fn(ProviderId) -> Result<Arc<dyn Provider>, String> + Send + Sync>;
+
+/// The provider clients a change of the lead may use.
+#[derive(Clone)]
+pub struct LeadProviders {
+    /// The providers with a key at launch.
+    pub keyed: BTreeSet<ProviderId>,
+    /// Reuse launch's client or build it once on demand.
+    pub build: BuildProvider,
+}
+
 /// Everything the chat needs, built by `fusor-code`'s launch.
 pub struct TuiLaunch {
     pub deps: SessionDeps,
     pub cfg: LeadConfig,
+    pub providers: LeadProviders,
     /// The approval requests, the lead's and the supervisor's.
     pub requests: Option<Requests>,
     /// The supervisor, when the session delegates.
@@ -547,6 +561,7 @@ impl<B: Backend + Clone> Chat<B> {
         let TuiLaunch {
             mut deps,
             cfg,
+            providers: _,
             requests,
             sup,
             cancel,

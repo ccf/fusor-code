@@ -238,6 +238,7 @@ async fn chat(
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
+        providers: launch.providers,
         requests: launch.requests,
         sup: launch.sup,
         cancel: launch.cancel,

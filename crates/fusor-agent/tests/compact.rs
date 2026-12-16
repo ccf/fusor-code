@@ -21,7 +21,7 @@ use fusor_protocol::{
     LogEvent, Message, ModelRef, ProviderId, Role, StopReason, Usage,
 };
 use fusor_provider::prefix::prefix_bytes;
-use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
+use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
 use fusor_provider::retry::{FakeClock, RetryPolicy};
 use fusor_provider::{Destination, ModelRequest, Provider, ProviderError, openrouter};
 use fusor_store::{SessionId, SessionStore};
@@ -101,6 +101,7 @@ fn prices() -> PriceTable {
         }
         models.insert(name.into(), price);
     }
+    models.insert(openai().to_string(), models[OTHER].clone());
     PriceTable {
         as_of: fusor_protocol::timestamp::parse_date("2026-11-01").unwrap(),
         source: "test".into(),
@@ -477,7 +478,7 @@ async fn a_switch_writes_one_model_switch_record_when_it_takes_effect() {
     assert!(live_events(&mut rx).contains(&LiveEvent::ModelSwitched {
         from: model(MODEL),
         to: model(OTHER),
-        undone: false,
+        undone: None,
     }));
     assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
 }
@@ -604,6 +605,458 @@ fn has_result(m: &Message) -> bool {
     m.content
         .iter()
         .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
+}
+
+const GPT: &str = "gpt-6-luna";
+
+fn openai() -> ModelRef {
+    ModelRef {
+        provider: ProviderId::OpenAi,
+        model: GPT.into(),
+    }
+}
+
+fn openai_fake(reply: Result<ScriptedTurn, ProviderError>) -> Arc<FakeProvider> {
+    Arc::new(FakeProvider::new(vec![reply]).with_id(ProviderId::OpenAi))
+}
+
+fn to_openai(fake: Arc<FakeProvider>) -> SwitchRequest {
+    SwitchRequest {
+        provider: Some(fake),
+        ..SwitchRequest::new(openai(), CacheIntent::Short, None)
+    }
+}
+
+fn invalid() -> Result<ScriptedTurn, ProviderError> {
+    Err(ProviderError {
+        class: ErrorClass::Invalid,
+        status: Some(400),
+        message: "private refusal text".into(),
+        usage: None,
+    })
+}
+
+fn resume(e: &Env, s: Session, fake: Arc<FakeProvider>) -> Session {
+    let id = *s.id();
+    drop(s);
+    let mut deps = session_deps(e, fake, Opts::default());
+    deps.session = Some(fusor_agent::CreatedSession::reopen(&e.store, &id).unwrap());
+    Session::resume(deps, cfg(Some(AT))).unwrap()
+}
+
+/// One successful turn, a refused first request at OpenAI, and a resend at Anthropic.
+async fn refused_trial(
+    e: &Env,
+    class: ErrorClass,
+    billed: Option<Usage>,
+) -> (Session, Arc<FakeProvider>) {
+    let inbox = Arc::new(TwoTurns::default());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut s, old) = session(
+        e,
+        vec![end("one"), end("two")],
+        Opts {
+            inbox: Some(inbox.clone()),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    let new = openai_fake(Err(ProviderError {
+        class: class.clone(),
+        status: Some(400),
+        message: "private refusal text".into(),
+        usage: billed,
+    }));
+    let switch = s.model_switch();
+    let request = to_openai(new.clone());
+    inbox.then(move || switch.request(request).unwrap());
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    let sent = old.requests();
+    assert_eq!(
+        outcome,
+        completed("two"),
+        "Anthropic requests: {}",
+        sent.len()
+    );
+    assert_eq!(sent.len(), 2);
+    assert_eq!(new.requests().len(), 1);
+    let refused = &new.requests()[0];
+    assert_eq!(refused.model, GPT);
+    assert_eq!(sent[1].model, MODEL);
+    assert_eq!(sent[1].messages, refused.messages);
+    assert_eq!(sent[1].origins, refused.origins);
+    assert_eq!(sent[1].cache_intent, CacheIntent::Long);
+    assert_eq!(s.model_switch().waiting(), None);
+    let log = events(&e.store, s.id());
+    assert_eq!(switches(&log), [(MODEL, GPT), (GPT, MODEL)]);
+    let i = log
+        .iter()
+        .position(|ev| matches!(ev, LogEvent::ProviderError { .. }))
+        .unwrap();
+    let [
+        LogEvent::ModelSwitch {
+            from: Some(old_model),
+            to,
+            ..
+        },
+        LogEvent::ProviderError {
+            class: why,
+            model: Some(failed),
+            usage,
+            ..
+        },
+        LogEvent::ModelSwitch {
+            from: Some(from),
+            to: restored,
+            ..
+        },
+    ] = &log[i - 1..=i + 1]
+    else {
+        panic!("expected a switch, refusal and undo: {log:?}");
+    };
+    assert_eq!(old_model, &model(MODEL));
+    assert_eq!(to, &openai());
+    assert_eq!(why, &class);
+    assert_eq!(failed, to);
+    assert_eq!(*usage, billed);
+    assert_eq!(from, to);
+    assert_eq!(restored, old_model);
+    assert!(live_events(&mut rx).contains(&LiveEvent::ModelSwitched {
+        from: openai(),
+        to: model(MODEL),
+        undone: Some(class),
+    }));
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
+    (s, old)
+}
+
+#[tokio::test]
+async fn a_first_request_refused_as_invalid_goes_back_to_the_old_provider() {
+    let e = env();
+    let (s, old) = refused_trial(&e, ErrorClass::Invalid, None).await;
+    let fake = Arc::new(FakeProvider::new(vec![end("three")]));
+    let mut resumed = resume(&e, s, fake.clone());
+    assert_eq!(
+        resumed.run("again".into(), CancellationToken::new()).await,
+        completed("three")
+    );
+    let mut sent = old.requests();
+    let last = &fake.requests()[0];
+    let n = sent[1].messages.len();
+    assert_eq!(last.messages[..n], sent[1].messages);
+    assert_eq!(last.origins[..n], sent[1].origins);
+    assert_eq!(texts(&last.messages[n]), ["two"]);
+    assert_eq!(last.origins[n], Some(Destination::of(&model(MODEL))));
+    sent.push(last.clone());
+    assert_eq!(rebuild_requests(&e.store, resumed.id()).unwrap(), sent);
+}
+
+async fn across_providers(e: &Env) -> (Session, Vec<ModelRequest>, ModelRequest) {
+    let inbox = Arc::new(TwoTurns::default());
+    let (mut s, old) = session(
+        e,
+        vec![read("r", "f.txt", 50), end("one")],
+        Opts {
+            inbox: Some(inbox.clone()),
+            ..Opts::default()
+        },
+    );
+    let new = openai_fake(end("two"));
+    let switch = s.model_switch();
+    let request = to_openai(new.clone());
+    inbox.then(move || switch.request(request).unwrap());
+    let (first, second) = (old.clone(), new.clone());
+    inbox.then(move || {
+        assert_eq!(first.requests().len(), 2);
+        assert!(second.requests().is_empty());
+    });
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    let [last] = new.requests().try_into().unwrap();
+    (s, old.requests(), last)
+}
+
+#[tokio::test]
+async fn a_cross_provider_switch_waits_for_the_next_turn() {
+    let e = env();
+    let (s, mut sent, last) = across_providers(&e).await;
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|r| r.model == MODEL));
+    assert_eq!(last.model, GPT);
+    assert_eq!(texts(&last.messages[3]), ["one"]);
+    let opus = Some(Destination::of(&model(MODEL)));
+    assert_eq!(last.origins, [None, opus.clone(), None, opus, None]);
+    let log = events(&e.store, s.id());
+    let turns: Vec<_> = log
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                LogEvent::ModelTurn { .. } | LogEvent::ModelSwitch { .. }
+            )
+        })
+        .collect();
+    assert!(matches!(turns.as_slice(), [
+        LogEvent::ModelTurn { .. },
+        LogEvent::ModelTurn { .. },
+        LogEvent::ModelSwitch { from: Some(old), to, .. },
+        LogEvent::ModelTurn { model: id, .. }
+    ] if old == &model(MODEL) && to == &openai() && id == GPT));
+    sent.push(last);
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
+}
+
+#[tokio::test]
+async fn a_request_in_flight_is_answered_and_billed_on_the_old_model() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let held = Arc::new(HeldProvider::new(vec![read("r", "f.txt", 50), end("one")]));
+    let new = openai_fake(end("two"));
+    let mut s = session_on(
+        &e,
+        held.clone(),
+        Opts {
+            inbox: Some(Arc::new(TwoTurns::default())),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    held.release();
+    let choose = async {
+        while let Some(event) = rx.recv().await {
+            if let LiveEvent::TextDelta(delta) = event {
+                assert_eq!(delta, "one");
+                assert_eq!(held.requests()[1].model, MODEL);
+                switch.request(to_openai(new.clone())).unwrap();
+                held.release();
+                return;
+            }
+        }
+        panic!("no reply in flight");
+    };
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(s.run("go".into(), CancellationToken::new()), choose)
+    })
+    .await
+    .expect("the held reply should be released after its first delta");
+    assert_eq!(outcome, completed("two"));
+    assert_eq!(texts(&new.requests()[0].messages[3]), ["one"]);
+    let rows = prices();
+    let costs: Vec<_> = events(&e.store, s.id())
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LogEvent::ModelTurn { cost_usd, .. } => Some(cost_usd),
+            _ => None,
+        })
+        .collect();
+    let first = turn_cost(&rows.models[MODEL], &usage(50, 10));
+    let second = turn_cost(&rows.models[MODEL], &usage(100, 10));
+    let third = turn_cost(rows.require_ref(&openai()).unwrap(), &usage(100, 10));
+    assert_eq!(costs, [first, second, third]);
+    assert_eq!(s.spend_usd(), first + second + third);
+}
+
+#[tokio::test]
+async fn spend_restored_on_resume_equals_live_spend_after_a_cross_provider_switch() {
+    let e = env();
+    let (s, _, _) = across_providers(&e).await;
+    let spend = s.spend_usd();
+    let resumed = resume(&e, s, Arc::new(FakeProvider::default()));
+    assert_eq!(resumed.spend_usd(), spend);
+}
+
+async fn dropped_client(given: bool) {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let inbox = Arc::new(TwoTurns::default());
+    let (mut s, old) = session(
+        &e,
+        vec![end("one"), end("two")],
+        Opts {
+            live: Some(tx),
+            inbox: Some(inbox.clone()),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    let request = SwitchRequest {
+        provider: given.then_some(old.clone() as Arc<dyn Provider>),
+        compact_always: true,
+        ..SwitchRequest::new(openai(), CacheIntent::Short, Some(1))
+    };
+    inbox.then(move || switch.request(request).unwrap());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    let sent = old.requests();
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent.iter()
+            .all(|r| r.model == MODEL && r.cache_intent == CacheIntent::Long)
+    );
+    let log = events(&e.store, s.id());
+    assert!(started(&log).is_empty());
+    assert!(switches(&log).is_empty());
+    assert_eq!(s.model_switch().waiting(), None);
+    assert!(live_events(&mut rx).iter().any(|ev| matches!(ev,
+        LiveEvent::ModelSwitchDropped { to, kept, size, limit: 0, why: SwitchDrop::NoProvider }
+        if to == &openai() && kept == &model(MODEL) && *size >= 100
+    )));
+}
+
+#[tokio::test]
+async fn a_change_with_no_client_for_its_provider_is_dropped() {
+    dropped_client(false).await;
+}
+
+#[tokio::test]
+async fn a_client_of_another_provider_than_the_models_is_refused() {
+    dropped_client(true).await;
+}
+
+const INVALID: TurnOutcome = TurnOutcome::Failed {
+    class: ErrorClass::Invalid,
+};
+
+#[tokio::test]
+async fn an_invalid_refusal_inside_the_destination_ends_the_run_as_before() {
+    let e = env();
+    let (mut s, fake) = session(&e, vec![invalid()], Opts::default());
+    s.model_switch().request(change(OTHER, None)).unwrap();
+    assert_eq!(s.run("go".into(), CancellationToken::new()).await, INVALID);
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(switches(&events(&e.store, s.id())), [(MODEL, OTHER)]);
+}
+
+#[tokio::test]
+async fn a_first_invalid_refusal_at_another_openrouter_vendor_is_undone() {
+    let e = env();
+    let (mut s, fake) = routed_session(&e, vec![invalid(), end("back")], None);
+    s.model_switch().request(routed_change(LUNA)).unwrap();
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("back")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs[0].model, LUNA);
+    assert_eq!(reqs[1].model, OPUS);
+    assert_eq!(
+        switches(&events(&e.store, s.id())),
+        [(OPUS, LUNA), (LUNA, OPUS)]
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_the_program_made_is_not_undone() {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let new = openai_fake(err(ErrorClass::Invalid));
+    let (mut s, old) = session(
+        &e,
+        vec![end("one")],
+        Opts {
+            inbox: Some(inbox.clone()),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    let request = to_openai(new.clone());
+    inbox.then(move || switch.request(request).unwrap());
+    assert_eq!(s.run("go".into(), CancellationToken::new()).await, INVALID);
+    assert_eq!(old.requests().len(), 1);
+    assert_eq!(new.requests().len(), 1);
+    assert_eq!(switches(&events(&e.store, s.id())), [(MODEL, GPT)]);
+}
+
+#[tokio::test]
+async fn a_second_invalid_refusal_ends_the_run() {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let (mut s, old) = session(
+        &e,
+        vec![end("one"), invalid()],
+        Opts {
+            inbox: Some(inbox.clone()),
+            ..Opts::default()
+        },
+    );
+    let new = openai_fake(invalid());
+    let switch = s.model_switch();
+    let request = to_openai(new.clone());
+    inbox.then(move || switch.request(request).unwrap());
+    assert_eq!(s.run("go".into(), CancellationToken::new()).await, INVALID);
+    assert_eq!(old.requests().len(), 2);
+    assert_eq!(new.requests().len(), 1);
+    assert_eq!(
+        switches(&events(&e.store, s.id())),
+        [(MODEL, GPT), (GPT, MODEL)]
+    );
+}
+
+#[tokio::test]
+async fn a_first_request_refused_for_size_goes_back_to_the_old_provider() {
+    let e = env();
+    let refused = usage(71, 8);
+    let (s, _) = refused_trial(&e, ErrorClass::ContextOverflow, Some(refused)).await;
+    let rows = prices();
+    let one = turn_cost(&rows.models[MODEL], &usage(100, 10));
+    let failed = turn_cost(rows.require_ref(&openai()).unwrap(), &refused);
+    let spend = s.spend_usd();
+    assert_eq!(spend, one + failed + one);
+    let log = e.store.read_log(s.id()).unwrap();
+    assert_eq!(
+        fusor_agent::billed_costs(&log, &rows).sum::<Option<Decimal>>(),
+        Some(spend)
+    );
+    let resumed = resume(&e, s, Arc::new(FakeProvider::default()));
+    assert_eq!(resumed.spend_usd(), spend);
+}
+
+#[tokio::test]
+async fn a_change_back_to_the_first_provider_uses_the_client_it_is_given() {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let (mut s, first) = session(
+        &e,
+        vec![read("r", "f.txt", 100)],
+        Opts {
+            inbox: Some(inbox.clone()),
+            ..Opts::default()
+        },
+    );
+    let new = openai_fake(end("one"));
+    let back = Arc::new(FakeProvider::new(vec![end("two")]));
+    let switch = s.model_switch();
+    let request = to_openai(new.clone());
+    inbox.bring(vec![LeadEvent::human("continue")]);
+    inbox.then(move || switch.request(request).unwrap());
+    let switch = s.model_switch();
+    let request = SwitchRequest {
+        provider: Some(back.clone()),
+        ..change(MODEL, None)
+    };
+    inbox.then(move || switch.request(request).unwrap());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    assert_eq!(first.requests().len(), 1);
+    assert_eq!(new.requests()[0].model, GPT);
+    assert_eq!(back.requests()[0].model, MODEL);
+    assert_eq!(
+        back.requests()[0].origins,
+        [
+            None,
+            Some(Destination::of(&model(MODEL))),
+            None,
+            Some(Destination::of(&openai())),
+            None
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1706,7 +2159,7 @@ async fn a_first_request_refused_for_size_goes_back_to_the_old_model() {
     assert!(live_events(&mut rx).contains(&LiveEvent::ModelSwitched {
         from: model(OTHER),
         to: model(MODEL),
-        undone: true,
+        undone: Some(ErrorClass::ContextOverflow),
     }));
 }
 
@@ -1809,11 +2262,13 @@ async fn a_change_back_to_the_last_model_that_answered_clears_the_trial() {
     let (reqs, log, live) = interrupted_trial(MODEL).await;
     assert_eq!(reqs[2].model, MODEL);
     assert_eq!(switches(&log), [(MODEL, OTHER), (OTHER, MODEL)]);
-    assert!(
-        !live
-            .iter()
-            .any(|event| matches!(event, LiveEvent::ModelSwitched { undone: true, .. }))
-    );
+    assert!(!live.iter().any(|event| matches!(
+        event,
+        LiveEvent::ModelSwitched {
+            undone: Some(_),
+            ..
+        }
+    )));
     assert_eq!(started(&log), [(CompactionReason::Overflow, 1)]);
     assert_eq!(reqs[3].messages.last(), Some(&instruction()));
 }
