@@ -130,6 +130,8 @@ Each was checked against the code at the base commit. The plan works as written 
 
 ## Differences from OpenAI's pages for the lead to rule on
 
+**Ruled by the lead, 2026-12-15: all seven stand as recommended below.** Items 1, 6 and 7 are checked again on the first live run.
+
 Each is a place where the pages and this plan or the spec part ways, or where the pages are silent on something the plan decides. The plan changed only where the change is the more cautious reading, or where the lead already asked for it.
 
 1. **`earliest_refresh_at` (D9; spec section 2, "Refresh").** The plan said: "`earliest_refresh_at` is the time the tokens were stored plus 60 seconds." The pages list `earliest_refresh_at` among the token response's fields. **Changed, as the lead asked:** the field is used when present, and the old rule is the fall-back. Two points are left to rule on. The notes do not give the field's form, so the plan reads a number of seconds since 1970 or an RFC 3339 time, and treats anything else as absent. And the plan sets no floor: a value sooner than 60 seconds away is stored as given. Recommended: keep both until the first live run shows the real form.
