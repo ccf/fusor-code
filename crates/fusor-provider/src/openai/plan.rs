@@ -30,8 +30,14 @@ pub enum PlanStop {
 #[async_trait]
 pub trait PlanTokenSource: Send + Sync {
     /// The token for the next request. Called before every request.
+    ///
+    /// It may be called again straight after a failed `replace`, by a retry or by
+    /// another session. An implementation should remember the token it was told was
+    /// rejected and not hand it out again while it has nothing better.
     async fn current(&self) -> Result<SecretString, PlanStop>;
     /// A token to replace one the API just answered with a 401.
+    ///
+    /// Several sessions may call this with the same rejected token.
     async fn replace(&self, rejected: &SecretString) -> Result<SecretString, PlanStop>;
 }
 
@@ -115,7 +121,7 @@ impl PlanOrigin {
 pub(super) struct PlanAccess {
     origin: PlanOrigin,
     source: Arc<dyn PlanTokenSource>,
-    pub(super) client: reqwest::Client,
+    client: reqwest::Client,
 }
 
 impl PlanAccess {
@@ -289,6 +295,7 @@ mod tests {
         assert!(origin.owns(&Url::parse("https://api.openai.com:443/v1/models").unwrap()));
         for foreign in [
             "http://api.openai.com/v1/responses",
+            "http://api.openai.com:443/x",
             "https://api.openai.com:8443/x",
             "https://api.openai.com.example.test/x",
             "https://example.test/x",
@@ -315,16 +322,37 @@ mod tests {
         let file = read("plan.rs");
         let (code, _) = file.rsplit_once("#[cfg(test)]\nmod tests").unwrap();
         let gate = r#"feature = "test-util""#;
-        for once in ["api.openai.com", "expose_secret", gate] {
-            assert_eq!(code.matches(once).count(), 1, "{once}");
+        for (pinned, count) in [
+            ("api.openai.com", 1),
+            ("expose_secret", 1),
+            (gate, 1),
+            // The origin's field, the fixed origin and the loopback parameter.
+            ("base:", 3),
+            // The client's field and its one builder.
+            ("Client", 2),
+            ("Client::builder", 1),
+            ("Policy::none()", 1),
+            (".https_only(", 1),
+        ] {
+            assert_eq!(code.matches(pinned).count(), count, "{pinned}");
         }
         for banned in [
             "tracing::",
+            "log::",
             "println!",
             "eprintln!",
+            "print!",
+            "eprint!",
             "dbg!",
+            "{:?}",
+            ":?}",
             "backend-api",
             "base_url",
+            "env::",
+            ".base =",
+            "&mut ",
+            ".proxy(",
+            "danger_",
         ] {
             assert!(!code.contains(banned), "{banned}");
         }

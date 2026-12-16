@@ -52,6 +52,7 @@ enum Auth {
     Key {
         base_url: Url,
         api_key: SecretString,
+        client: reqwest::Client,
     },
     Plan(PlanAccess),
 }
@@ -59,7 +60,6 @@ enum Auth {
 /// Streams Responses API responses. `Debug` never shows a key or token.
 pub struct OpenAiProvider {
     auth: Auth,
-    client: reqwest::Client,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -99,26 +99,26 @@ impl OpenAiProvider {
             .build()
             .expect("the HTTP client's TLS backend initialises");
         Self {
-            auth: Auth::Key { base_url, api_key },
-            client,
+            auth: Auth::Key {
+                base_url,
+                api_key,
+                client,
+            },
         }
     }
 
     /// A plan client for OpenAI's fixed API origin.
     pub fn plan(source: Arc<dyn PlanTokenSource>) -> Self {
-        Self::from_plan(PlanAccess::new(source))
+        Self {
+            auth: Auth::Plan(PlanAccess::new(source)),
+        }
     }
 
     /// For tests with an HTTP server on 127.0.0.1 and an explicit port.
     #[cfg(any(test, feature = "test-util"))]
     pub fn plan_at_loopback(base: Url, source: Arc<dyn PlanTokenSource>) -> Self {
-        Self::from_plan(PlanAccess::at_loopback(base, source))
-    }
-
-    fn from_plan(plan: PlanAccess) -> Self {
         Self {
-            client: plan.client.clone(),
-            auth: Auth::Plan(plan),
+            auth: Auth::Plan(PlanAccess::at_loopback(base, source)),
         }
     }
 
@@ -165,13 +165,16 @@ impl Provider for OpenAiProvider {
         &self,
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
-        let (base_url, api_key) = match &self.auth {
+        let (base_url, api_key, client) = match &self.auth {
             Auth::Plan(plan) => return plan.stream(req).await,
-            Auth::Key { base_url, api_key } => (base_url, api_key),
+            Auth::Key {
+                base_url,
+                api_key,
+                client,
+            } => (base_url, api_key, client),
         };
         let (body, cache) = request::build(req, request::Wire::Key);
-        let resp = self
-            .client
+        let resp = client
             .post(Self::endpoint(base_url)?)
             .headers(Self::headers(api_key)?)
             .body(wire_bytes(body))
@@ -209,15 +212,19 @@ impl Provider for OpenAiProvider {
 
     /// `GET /v1/models`, which costs nothing and lists the available models.
     async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
-        let (base_url, api_key) = match &self.auth {
+        let (base_url, api_key, client) = match &self.auth {
             Auth::Plan(plan) => return plan.models().await.map(Some),
-            Auth::Key { base_url, api_key } => (base_url, api_key),
+            Auth::Key {
+                base_url,
+                api_key,
+                client,
+            } => (base_url, api_key, client),
         };
         let url = join(base_url, &["v1", "models"])?;
         let mut headers = Self::headers(api_key)?;
         headers.remove(CONTENT_TYPE);
         list_ids(
-            &self.client,
+            client,
             url,
             headers,
             classify_openai,

@@ -448,6 +448,20 @@ async fn an_api_key_provider_is_untouched_by_plan_mode() {
     done(&p).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     assert_eq!(other.received_requests().await.unwrap().len(), 1);
+
+    // A key's mid-stream failure keeps the key path's class and the event as its message.
+    let event = json!({"type":"response.failed","response":{
+        "error":{"code":"invalid_api_key","message":"Incorrect API key provided."},
+        "usage":{"input_tokens":7,"output_tokens":2}
+    }})
+    .to_string();
+    let server = serve([stream_ending_in(&event)]).await;
+    let p = OpenAiProvider::new(Url::parse(&server.uri()).unwrap(), "test-openai-key".into());
+    let e = after_delta(&p).await;
+    assert_eq!(e.class, ErrorClass::Auth);
+    assert_eq!(e.status, None);
+    assert_eq!(&*e.message, event);
+    assert_eq!(e.usage.map(|u| (u.input, u.output)), Some((7, 2)));
 }
 
 fn stream_ending_in(data: &str) -> ResponseTemplate {
