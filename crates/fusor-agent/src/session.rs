@@ -815,59 +815,74 @@ impl Session {
 
     /// Check the flushed history before changing the model that will see it. Break off
     /// building the request if the turn is interrupted during a requested compaction.
-    async fn switch_before_request(&mut self) -> Result<ControlFlow<()>, StoreError> {
-        let Some(pending) = self.switch.pending() else {
-            return Ok(ControlFlow::Continue(()));
-        };
-        let request = &pending.request;
-        if request.model == self.cfg.model {
-            self.switch.finish(&pending);
-            return Ok(ControlFlow::Continue(()));
-        }
-        let compact_at = if pending.keep_threshold {
-            self.cfg.compact_at
-        } else {
-            request.compact_at
-        };
-        let limit = compact_at.or(pending.price.context_window);
-        let mut size = self.history_size();
-        let mut why = SwitchDrop::TooLarge;
-        if request.compact_first && limit.is_some_and(|limit| size >= limit) {
-            match self
-                .compact(CompactionReason::Requested, self.history.len())
-                .await?
-            {
-                Compacted::Interrupted => return Ok(ControlFlow::Break(())),
-                Compacted::Rejected => why = SwitchDrop::CompactionFailed,
-                Compacted::Accepted => {
-                    size = self.history_size();
-                    why = SwitchDrop::StillTooLarge;
+    ///
+    /// Loops until nothing waits, so a choice that replaced another during its summary is
+    /// handled before this request and not after it. Each pass takes its request out of
+    /// the slot or finds another there.
+    async fn switch_before_request(&mut self, resent: bool) -> Result<ControlFlow<()>, StoreError> {
+        while let Some(pending) = self.switch.pending() {
+            let request = &pending.request;
+            if request.model == self.cfg.model {
+                self.switch.finish(&pending);
+                continue;
+            }
+            let compact_at = if pending.keep_threshold {
+                self.cfg.compact_at
+            } else {
+                request.compact_at
+            };
+            let limit = compact_at.or(pending.price.context_window);
+            let mut size = self.history_size();
+            let mut why = SwitchDrop::TooLarge;
+            if request.compact_first && limit.is_some_and(|limit| size >= limit) {
+                // A resend continues the history as it stands, so the summary and the
+                // change wait for the next ordinary request.
+                if resent {
+                    break;
+                }
+                match self
+                    .compact(CompactionReason::Requested, self.history.len())
+                    .await?
+                {
+                    Compacted::Interrupted => return Ok(ControlFlow::Break(())),
+                    Compacted::Rejected => why = SwitchDrop::CompactionFailed,
+                    Compacted::Accepted => {
+                        size = self.history_size();
+                        why = SwitchDrop::StillTooLarge;
+                    }
                 }
             }
-        }
-        // A rejected summary reports the failure against its original choice. An
-        // accepted summary stands even if the choice was cancelled or replaced.
-        if !self.switch.finish(&pending) && why != SwitchDrop::CompactionFailed {
-            return Ok(ControlFlow::Continue(()));
-        }
-        if let Some(limit) = limit
-            && size >= limit
-        {
-            self.show(LiveEvent::ModelSwitchDropped {
-                to: request.model.clone(),
-                kept: self.cfg.model.clone(),
-                size,
-                limit,
-                why,
-            });
-            return Ok(ControlFlow::Continue(()));
-        }
+            let rejected = why == SwitchDrop::CompactionFailed;
+            // False if the choice was cancelled or replaced during its summary. An
+            // accepted summary stands either way.
+            let ours = self.switch.finish(&pending);
+            // A rejected summary is reported against the choice it was for when another
+            // took its place. A cancelled choice has nothing left to report.
+            let report = ours || (rejected && self.switch.pending().is_some());
+            if report
+                && let Some(limit) = limit
+                && (rejected || size >= limit)
+            {
+                self.show(LiveEvent::ModelSwitchDropped {
+                    to: request.model.clone(),
+                    kept: self.cfg.model.clone(),
+                    size,
+                    limit,
+                    why,
+                });
+                continue;
+            }
+            // Only a request this pass took out of the slot, whose history fits, applies.
+            if !ours || rejected {
+                continue;
+            }
 
-        let PendingSwitch {
-            mut request, price, ..
-        } = Arc::unwrap_or_clone(pending);
-        request.compact_at = compact_at;
-        self.switch_model(request, price, size, false)?;
+            let PendingSwitch {
+                mut request, price, ..
+            } = Arc::unwrap_or_clone(pending);
+            request.compact_at = compact_at;
+            self.switch_model(request, price, size, false)?;
+        }
         Ok(ControlFlow::Continue(()))
     }
 
@@ -1046,7 +1061,7 @@ impl Session {
                 }
             }
             self.flush()?;
-            if self.switch_before_request().await?.is_break() {
+            if self.switch_before_request(resent).await?.is_break() {
                 continue;
             }
             if !resent

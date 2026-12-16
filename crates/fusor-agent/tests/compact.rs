@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use fusor_agent::{
     COMPACT_INSTRUCTION, Compactor, DenyAll, FakeProvider, HeldProvider, Inbox, LeadConfig,
-    LeadEvent, LiveEvent, Pause, SafePoint, ScriptedTurn, Session, SessionDeps, SpendMeter,
-    SwitchDrop, SwitchRequest, TurnInterrupt, TurnOutcome, compact_at, rebuild_requests, size,
+    LeadEvent, LiveEvent, ModelSwitch, Pause, SafePoint, ScriptedTurn, Session, SessionDeps,
+    SpendMeter, SwitchDrop, SwitchRequest, TurnInterrupt, TurnOutcome, compact_at,
+    rebuild_requests, size,
 };
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
@@ -93,6 +94,11 @@ fn prices() -> PriceTable {
     for (name, window) in [(OTHER, Some(WINDOW)), (NO_WINDOW, None)] {
         let mut price = models[MODEL].clone();
         price.context_window = window;
+        // A different rate, so a turn charged at the wrong model's price shows in the spend.
+        if name == OTHER {
+            price.base.input = d("3");
+            price.base.output = d("15");
+        }
         models.insert(name.into(), price);
     }
     PriceTable {
@@ -595,6 +601,53 @@ async fn a_switch_too_large_for_the_new_model_is_dropped() {
     );
 }
 
+/// Run one tool round, then ask for OTHER with `limit` as its threshold.
+async fn change_at_limit(limit: u64) -> (Vec<LogEvent>, Vec<LiveEvent>) {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut s, _) = session(
+        &e,
+        vec![read("r1", "f.txt", 100), end("done")],
+        Opts {
+            compact_at: None,
+            after_first: Some(change(OTHER, Some(limit))),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    (events(&e.store, s.id()), live_events(&mut rx))
+}
+
+#[tokio::test]
+async fn a_size_equal_to_the_limit_drops_the_change_and_one_under_applies() {
+    let dropped = |live: &[LiveEvent]| {
+        live.iter().find_map(|event| match event {
+            LiveEvent::ModelSwitchDropped { size, limit, .. } => Some((*size, *limit)),
+            _ => None,
+        })
+    };
+    // A limit of one only measures the history.
+    let (_, live) = change_at_limit(1).await;
+    let (size, _) = dropped(&live).unwrap();
+    assert!(size > 100);
+
+    let (log, live) = change_at_limit(size).await;
+    assert_eq!(dropped(&live), Some((size, size)));
+    assert!(switches(&log).is_empty());
+
+    let (log, live) = change_at_limit(size + 1).await;
+    assert_eq!(dropped(&live), None);
+    assert!(log.iter().any(|event| matches!(
+        event,
+        LogEvent::ModelSwitch { to, prompt_tokens, .. }
+            if *to == model(OTHER) && *prompt_tokens == size
+    )));
+}
+
 #[tokio::test]
 async fn with_no_threshold_the_size_is_compared_with_the_window() {
     for to in [OTHER, NO_WINDOW] {
@@ -773,61 +826,197 @@ async fn wait_for_summary(rx: &mut mpsc::UnboundedReceiver<LiveEvent>) {
     panic!("missing requested compaction");
 }
 
-#[tokio::test]
-async fn a_rejected_summary_reports_the_drop_and_keeps_a_newer_choice() {
-    let e = env();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let held = Arc::new(HeldProvider::new(vec![
-        read("r1", "f.txt", 100 * AT),
-        read("bad-summary", "f.txt", 100 * AT),
-        end("done"),
-    ]));
-    let mut s = session_on(&e, held.clone(), compact_first(50 * AT, tx));
-    let switch = s.model_switch();
-    held.release();
-    let watch = async {
-        wait_for_summary(&mut rx).await;
-        switch.request(change(NO_WINDOW, None)).unwrap();
-        held.release();
-        held.release();
-    };
-    let (outcome, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
-    assert_eq!(outcome, completed("done"));
-    assert_eq!(held.requests()[2].model, MODEL);
-    assert_eq!(switch.waiting(), Some(model(NO_WINDOW)));
-    assert!(live_events(&mut rx).iter().any(|event| matches!(
-        event,
-        LiveEvent::ModelSwitchDropped { to, why: SwitchDrop::CompactionFailed, .. }
-            if *to == model(OTHER)
-    )));
+/// What a change that compacts first left behind once its held summary was let go.
+struct Summarised {
+    requests: Vec<ModelRequest>,
+    log: Vec<LogEvent>,
+    drops: Vec<LiveEvent>,
+    switched: bool,
+    waiting: Option<ModelRef>,
 }
 
-#[tokio::test]
-async fn a_change_cancelled_while_its_summary_is_held_is_not_applied() {
+/// Ask for OTHER with a compaction first, run `act` on the choice while the summary is
+/// held, then let the summary and the last request go.
+async fn while_summary_is_held(
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    act: impl FnOnce(&ModelSwitch),
+) -> Summarised {
     let e = env();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let held = Arc::new(HeldProvider::new(compact_first_script()));
+    let held = Arc::new(HeldProvider::new(script));
     let mut s = session_on(&e, held.clone(), compact_first(50 * AT, tx));
     let switch = s.model_switch();
     held.release();
     let watch = async {
         wait_for_summary(&mut rx).await;
         assert_eq!(switch.waiting(), Some(model(OTHER)));
-        assert!(switch.cancel());
+        act(&switch);
         held.release();
         held.release();
     };
     let (outcome, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
     assert_eq!(outcome, completed("done"));
+    let live = live_events(&mut rx);
+    Summarised {
+        requests: held.requests(),
+        log: events(&e.store, s.id()),
+        switched: live
+            .iter()
+            .any(|event| matches!(event, LiveEvent::ModelSwitched { .. })),
+        drops: live
+            .into_iter()
+            .filter(|event| matches!(event, LiveEvent::ModelSwitchDropped { .. }))
+            .collect(),
+        waiting: switch.waiting(),
+    }
+}
+
+fn rejected_summary_script() -> Vec<Result<ScriptedTurn, ProviderError>> {
+    vec![
+        read("r1", "f.txt", 100 * AT),
+        read("bad-summary", "f.txt", 100 * AT),
+        end("done"),
+    ]
+}
+
+#[tokio::test]
+async fn a_choice_that_replaces_one_being_summarised_is_used_for_the_next_request() {
+    for accepted in [false, true] {
+        let script = if accepted {
+            compact_first_script()
+        } else {
+            rejected_summary_script()
+        };
+        let run = while_summary_is_held(script, |switch| {
+            switch.request(change(NO_WINDOW, None)).unwrap();
+        })
+        .await;
+        let models: Vec<_> = run.requests.iter().map(|req| req.model.as_str()).collect();
+        assert_eq!(models, [MODEL, MODEL, NO_WINDOW], "accepted: {accepted}");
+        assert_eq!(run.requests[1].messages.last(), Some(&instruction()));
+        assert_eq!(replaced(&run.log).len(), usize::from(accepted));
+        assert_eq!(switches(&run.log), [(MODEL, NO_WINDOW)]);
+        assert_eq!(run.waiting, None);
+        // Only a rejected summary is reported, against the choice that asked for it.
+        if accepted {
+            assert!(run.drops.is_empty(), "{:?}", run.drops);
+        } else {
+            let [
+                LiveEvent::ModelSwitchDropped {
+                    to,
+                    kept,
+                    why: SwitchDrop::CompactionFailed,
+                    ..
+                },
+            ] = run.drops.as_slice()
+            else {
+                panic!("expected one drop: {:?}", run.drops);
+            };
+            assert_eq!((to, kept), (&model(OTHER), &model(MODEL)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_cancelled_while_its_summary_is_held_is_not_applied() {
+    for accepted in [false, true] {
+        let script = if accepted {
+            compact_first_script()
+        } else {
+            rejected_summary_script()
+        };
+        let run = while_summary_is_held(script, |switch| assert!(switch.cancel())).await;
+        assert_eq!(replaced(&run.log).len(), usize::from(accepted));
+        assert!(switches(&run.log).is_empty());
+        assert_eq!(run.requests[2].model, MODEL);
+        assert_eq!(run.waiting, None);
+        // The person took the choice back, so there is nothing to report either way.
+        assert!(
+            run.drops.is_empty(),
+            "accepted: {accepted}: {:?}",
+            run.drops
+        );
+        assert!(!run.switched);
+    }
+}
+
+/// A paused turn is resent as it stands: a compaction would summarise away the paused
+/// message the resend continues.
+#[tokio::test]
+async fn a_compact_first_change_waits_through_a_resend() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let paused = Message {
+        role: Role::Assistant,
+        content: vec![text("thinking")],
+    };
+    let held = Arc::new(HeldProvider::new(vec![
+        turn(
+            paused.content.clone(),
+            StopReason::PauseTurn,
+            usage(100 * AT, 10),
+        ),
+        turn(
+            vec![
+                text("more"),
+                tool_use("r1", "Read", json!({"file_path": "f.txt"})),
+            ],
+            StopReason::ToolUse,
+            usage(100 * AT, 10),
+        ),
+        summary("SUMMARY", 100 * AT, 10),
+        end("done"),
+    ]));
+    let mut s = session_on(
+        &e,
+        held.clone(),
+        Opts {
+            compact_at: Some(200 * AT),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    let watch = async {
+        let mut asked = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                // The paused reply is streaming: the change arrives before the resend.
+                LiveEvent::TextDelta(_) if !asked => {
+                    asked = true;
+                    switch
+                        .request(SwitchRequest {
+                            compact_first: true,
+                            ..change(OTHER, Some(50 * AT))
+                        })
+                        .unwrap();
+                    held.release();
+                }
+                // The next request has started, as a resend or as a summary.
+                LiveEvent::TextDelta(_) | LiveEvent::CompactionStarted { .. } => {
+                    let waiting = switch.waiting();
+                    for _ in 0..3 {
+                        held.release();
+                    }
+                    return waiting;
+                }
+                _ => {}
+            }
+        }
+        panic!("the paused turn was not resent");
+    };
+    let (outcome, waiting) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+    assert_eq!(outcome, completed("done"));
+    let reqs = held.requests();
+    let models: Vec<_> = reqs.iter().map(|req| req.model.as_str()).collect();
+    assert_eq!(models, [MODEL, MODEL, MODEL, OTHER]);
+    assert_eq!(reqs[1].messages.last(), Some(&paused));
+    assert_eq!(waiting, Some(model(OTHER)));
+    assert_eq!(reqs[2].messages.last(), Some(&instruction()));
     let log = events(&e.store, s.id());
-    assert_eq!(replaced(&log).len(), 1);
-    assert!(switches(&log).is_empty());
-    assert_eq!(held.requests()[2].model, MODEL);
+    assert_eq!(started(&log), [(CompactionReason::Requested, 4)]);
+    assert_eq!(switches(&log), [(MODEL, OTHER)]);
     assert_eq!(switch.waiting(), None);
-    assert!(!live_events(&mut rx).iter().any(|event| matches!(
-        event,
-        LiveEvent::ModelSwitchDropped { .. } | LiveEvent::ModelSwitched { .. }
-    )));
 }
 
 #[tokio::test]
@@ -857,6 +1046,9 @@ async fn a_first_request_refused_for_size_goes_back_to_the_old_model() {
     let script = vec![
         read("r1", "f.txt", 2 * AT),
         err(ErrorClass::ContextOverflow),
+        // Back on the old model, whose threshold the undo restores: this prompt is over it.
+        read("r2", "f.txt", 2 * AT),
+        summary("SUMMARY", 2 * AT, 10),
         end("done"),
     ];
     let (mut s, fake) = session(
@@ -878,16 +1070,30 @@ async fn a_first_request_refused_for_size_goes_back_to_the_old_model() {
         completed("done")
     );
     let reqs = fake.requests();
-    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs.len(), 5);
     assert_eq!(reqs[1].model, OTHER);
     assert_eq!(reqs[2].model, MODEL);
     assert_eq!(reqs[1].messages, reqs[2].messages);
     assert_eq!(reqs[2].cache_intent, CacheIntent::Long);
+    assert!(reqs[2..].iter().all(|req| req.model == MODEL));
     let log = events(&e.store, s.id());
-    assert!(started(&log).is_empty());
+    // The new model had no threshold. The old model's is back: its next turn compacts.
+    assert_eq!(started(&log), [(CompactionReason::Threshold, 5)]);
+    assert_eq!(reqs[3].messages.last(), Some(&instruction()));
     assert_eq!(switches(&log), [(MODEL, OTHER), (OTHER, MODEL)]);
+    // Four billed requests, all on the old model at $5 a million input tokens and $25
+    // output; the refused one reported no usage. The new model's rates are $3 and $15.
+    //   r1, r2 and the summary: 2,000 in, 10 out = 0.01 + 0.00025 = 0.01025 each
+    //   the last turn: 100 in, 10 out = 0.0005 + 0.00025 = 0.00075
+    //   3 * 0.01025 + 0.00075 = 0.0315
+    // Kept at the refused model's rates after the undo, the last three would cost
+    // 2 * 0.00615 + 0.00045, and the total would be 0.023.
+    assert_eq!(s.spend_usd(), "0.0315".parse::<Decimal>().unwrap());
+    let refusal = log
+        .iter()
+        .position(|event| matches!(event, LogEvent::ProviderError { .. }))
+        .unwrap();
     let [
-        ..,
         LogEvent::ModelSwitch { .. },
         LogEvent::ProviderError {
             class: ErrorClass::ContextOverflow,
@@ -896,8 +1102,7 @@ async fn a_first_request_refused_for_size_goes_back_to_the_old_model() {
         },
         undo @ LogEvent::ModelSwitch { .. },
         LogEvent::ModelTurn { .. },
-        LogEvent::SessionEnded { .. },
-    ] = log.as_slice()
+    ] = &log[refusal - 1..refusal + 3]
     else {
         panic!("expected a switch, refusal and undo: {log:?}");
     };
