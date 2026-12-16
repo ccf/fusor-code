@@ -1,11 +1,11 @@
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{
-    Answer, Answered, ApprovalRequest, Asker, FakeProvider, HeldProvider, LiveEvent,
+    Answer, Answered, ApprovalRequest, Asker, FakeProvider, HeldProvider, LiveEvent, SwitchRequest,
 };
 use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};
 use fusor_protocol::{ModelRef, ProviderId};
@@ -111,7 +111,9 @@ async fn the_model_command_opens_the_picker_and_esc_closes_it() {
 #[tokio::test]
 async fn keys_typed_in_the_picker_do_not_reach_the_input() {
     let e = env();
-    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    // A fixed table with every model priced: Up lands on a row that Enter can choose.
+    let fake = Arc::new(FakeProvider::default());
+    let mut c = chat(picker_launch(&e, fake.clone()));
     let mode = c.app.status.mode;
     c.send("/model");
     let before = c.committed();
@@ -124,12 +126,26 @@ async fn keys_typed_in_the_picker_do_not_reach_the_input() {
     )));
     c.on_event(ctrl('d'));
     c.on_event(ctrl('o'));
+    c.draw().unwrap();
+    assert!(c.live_region().contains("❯   2. Fable 5.1"));
+    assert_eq!(c.committed(), before);
+    assert!(c.app.editor.is_empty());
+    assert_eq!(c.app.status.mode, mode);
+    assert!(!c.app.quitting);
+    // Enter is the picker's too: it chooses the row and sends nothing typed here.
     c.on_event(key(KeyCode::Enter));
     c.draw().unwrap();
-    assert!(c.live_region().contains("Select lead"));
-    assert_eq!(c.committed(), before);
-    c.on_event(key(KeyCode::Esc));
-    assert!(c.app.editor.is_empty());
+    assert!(c.app.picker.is_none());
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().waiting(),
+        Some(model(Anthropic, FABLE_ID))
+    );
+    let mut after = c.committed();
+    assert!(!has(&after, "hello"));
+    after.retain(|row| !before.contains(row));
+    assert!(after[0].contains("model: anthropic:claude-fable-5-1 from the next request."));
+    assert!(c.app.editor.is_empty() && !c.app.busy);
+    assert!(fake.requests().is_empty());
     assert_eq!(c.app.status.mode, mode);
     assert!(!c.app.quitting);
     c.quit().await;
@@ -879,7 +895,7 @@ async fn at_openrouter_the_picker_lists_only_the_leads_vendor() {
     );
     assert_eq!(
         screen[7],
-        detail.chars().take(96).collect::<String>().trim_end()
+        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as the lead i…"
     );
     close_picker(&mut c);
     c.send("/model openrouter:openai/gpt-6-luna");
@@ -1004,9 +1020,14 @@ async fn an_unavailable_entry_gives_its_reason_and_changes_nothing() {
         screen[10],
         "claude-fable-5-1 · no price · add it to ~/.fusor/prices.json"
     );
+    let before = c.committed();
     c.on_event(key(KeyCode::Enter));
+    c.draw().unwrap();
     assert!(c.app.picker.is_some());
     assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    // Nothing was asked of the session, so it refused nothing and no note was written.
+    assert_eq!(c.app.notice, None);
+    assert_eq!(c.committed(), before);
     assert_eq!(rendered(&c.app, 100, 13), screen);
     close_picker(&mut c);
     c.quit().await;
@@ -1029,9 +1050,8 @@ async fn an_entry_that_cannot_be_chosen_drops_the_enter_and_s_hints() {
     c.quit().await;
 }
 
-#[tokio::test]
-async fn a_too_large_row_is_tagged_and_keeps_its_enter_hint() {
-    let e = env();
+/// A chat whose first turn left the published size at `LARGE`.
+async fn large(e: &Env, limit: crate::CompactAt) -> (Chat<TestBackend>, Arc<FakeProvider>) {
     let mut turn = end("large").unwrap();
     turn.usage.input = 6_000;
     let fake = Arc::new(FakeProvider::new(vec![
@@ -1039,23 +1059,29 @@ async fn a_too_large_row_is_tagged_and_keeps_its_enter_hint() {
         end("summary"),
         end("two"),
     ]));
-    let mut l = picker_launch(&e, fake.clone());
-    l.compact_at = Arc::new(|m| (m.model == SONNET_ID).then_some(5_000));
+    let mut l = picker_launch(e, fake.clone());
+    l.compact_at = limit;
     let mut c = chat_sized(l, 100, 30);
     c.send("first");
     c.idle().await;
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.size(), LARGE);
+    (c, fake)
+}
+
+const LARGE: u64 = 6_021;
+
+#[tokio::test]
+async fn a_too_large_row_is_tagged_and_keeps_its_enter_hint() {
+    let e = env();
+    let (mut c, fake) = large(&e, Arc::new(|m| (m.model == SONNET_ID).then_some(5_000))).await;
     c.send("/model");
     press(&mut c, KeyCode::Down);
     let screen = rendered(&c.app, 100, 13);
     assert!(screen[7].ends_with("$2 in / $10 out  too large"));
     assert_eq!(screen[12], FOOTER);
-    let detail = detail_for(&c.app, &model(Anthropic, SONNET_ID));
-    assert!(detail.contains("too large"));
-    assert!(
-        detail.ends_with("its limit is 5,000 · enter compacts first"),
-        "{detail}"
-    );
-    assert_eq!(screen[10], detail.chars().take(96).collect::<String>());
+    let detail = "claude-sonnet-5-5 · too large (6,021 of 5,000 tokens) · enter compacts first";
+    assert_eq!(detail_for(&c.app, &model(Anthropic, SONNET_ID)), detail);
+    assert_eq!(screen[10], detail);
     press(&mut c, KeyCode::Enter);
     assert!(c.app.picker.is_none());
     c.send("second");
@@ -1064,6 +1090,169 @@ async fn a_too_large_row_is_tagged_and_keeps_its_enter_hint() {
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[1].model, OPUS_ID);
     assert_eq!(requests[2].model, SONNET_ID);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_model_in_use_is_never_too_large() {
+    let e = env();
+    // The lead's own threshold is under the published size: the next request compacts.
+    let (mut c, fake) = large(&e, Arc::new(|m| (m.model == OPUS_ID).then_some(5_000))).await;
+    c.send("/model");
+    let screen = rendered(&c.app, 100, 13);
+    assert_eq!(screen[6], ROOMY[6]);
+    assert!(!has(&screen, "too large") && !has(&screen, "compacts"));
+    assert_eq!(screen[10], ROOMY[10]);
+    assert_eq!(screen[12], FOOTER);
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(has(
+        &c.committed(),
+        "model: already anthropic:claude-opus-5-5"
+    ));
+    assert_eq!(fake.requests().len(), 1);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_limit_equal_to_the_size_is_too_large() {
+    let e = env();
+    let limit = Arc::new(AtomicU64::new(LARGE));
+    let at = limit.clone();
+    let compact_at: crate::CompactAt =
+        Arc::new(move |m| (m.model == SONNET_ID).then(|| at.load(Ordering::Relaxed)));
+    let (mut c, _) = large(&e, compact_at).await;
+    c.send("/model");
+    press(&mut c, KeyCode::Down);
+    let screen = rendered(&c.app, 100, 13);
+    assert!(screen[7].ends_with("$2 in / $10 out  too large"));
+    assert_eq!(
+        screen[10],
+        "claude-sonnet-5-5 · too large (6,021 of 6,021 tokens) · enter compacts first"
+    );
+    limit.store(LARGE + 1, Ordering::Relaxed);
+    let screen = rendered(&c.app, 100, 13);
+    assert!(screen[7].ends_with("$2 in / $10 out"));
+    assert_eq!(
+        screen[10],
+        "claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as the lead is now"
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_waiting_row_that_is_too_large_says_first_that_it_waits() {
+    let e = env();
+    let (mut c, _) = large(&e, Arc::new(|m| (m.model == SONNET_ID).then_some(5_000))).await;
+    c.send("/model claude-sonnet-5-5");
+    c.send("/model");
+    press(&mut c, KeyCode::Down);
+    let screen = rendered(&c.app, 100, 13);
+    assert!(screen[7].contains("Sonnet 5.5 →"));
+    assert!(screen[7].ends_with("$2 in / $10 out  too large"));
+    assert_eq!(
+        screen[10],
+        "claude-sonnet-5-5 · waits for the next request · too large (6,021 of 5,000 tokens)"
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+const HAIKU_ROUTED: &str = "anthropic/claude-haiku-5.5";
+
+/// The bundled table with the lead at OpenRouter, where the ids are the longest bundled.
+fn routed_launch(e: &Env) -> TuiLaunch {
+    let mut l = launch(e, Arc::new(FakeProvider::default()), None);
+    l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    l.cfg.model = model(OpenRouter, "anthropic/claude-opus-5.5");
+    l
+}
+
+#[tokio::test]
+async fn the_detail_forms_fit_96_columns_for_the_longest_bundled_id() {
+    let longest = NAMES.iter().map(|row| row.1.len()).max().unwrap();
+    assert_eq!(HAIKU_ROUTED.len(), longest);
+    let e = env();
+    let mut l = routed_launch(&e);
+    l.compact_at = Arc::new(|m| (m.model == HAIKU_ROUTED).then_some(160_000));
+    let mut c = opened(l);
+    let haiku = model(OpenRouter, HAIKU_ROUTED);
+    let ctl = c.app.ctl.as_ref().unwrap();
+    let facts = |waiting: Option<&ModelRef>| Facts {
+        ctl,
+        waiting: waiting.cloned(),
+        size: 850_021,
+    };
+    for (waiting, detail, width) in [
+        (
+            None,
+            "anthropic/claude-haiku-5.5 · too large (850,021 of 160,000 tokens) · enter compacts first",
+            89,
+        ),
+        (
+            Some(&haiku),
+            "anthropic/claude-haiku-5.5 · waits for the next request · too large (850,021 of 160,000 tokens)",
+            95,
+        ),
+    ] {
+        assert_eq!(facts(waiting).detail(&haiku), detail);
+        assert_eq!(detail.width(), width);
+    }
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis() {
+    let e = env();
+    // In use at OpenRouter: 98 columns.
+    let mut c = opened(routed_launch(&e));
+    assert_eq!(
+        rendered(&c.app, 100, 10)[7],
+        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as the lead i…"
+    );
+    close_picker(&mut c);
+    // Waiting at OpenRouter: what Enter left waiting is said before the cut.
+    c.send(&format!("/model openrouter:{HAIKU_ROUTED}"));
+    c.send("/model");
+    press(&mut c, KeyCode::Down);
+    let screen = rendered(&c.app, 100, 10);
+    assert!(screen[5].contains("Haiku 5.5 →"));
+    assert_eq!(
+        detail_for(&c.app, &model(OpenRouter, HAIKU_ROUTED)),
+        "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent to Anthropic through OpenRouter"
+    );
+    assert_eq!(
+        screen[7],
+        "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent to Anthropic thr…"
+    );
+    assert_eq!(screen[7].width(), 96);
+    // A narrower terminal cuts at its own width.
+    let narrow = rendered(&c.app, 80, 10);
+    assert_eq!(
+        narrow[7],
+        "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent …"
+    );
+    assert_eq!(narrow[7].width(), 80);
+    close_picker(&mut c);
+    c.quit().await;
+
+    // A very long id from a person's price file.
+    let mut l = picker_launch(&e, Arc::default());
+    let id = format!("claude-{}", "long-".repeat(20));
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices.models.insert(id.clone(), price);
+    l.compact_at = Arc::new(|m| m.model.contains("long").then_some(0));
+    let mut c = opened(l);
+    c.type_str("6");
+    let screen = rendered(&c.app, 100, 14);
+    assert!(screen[9].ends_with("$4 in / $20 out  too large"));
+    assert_eq!(screen[11], format!("{}…", &id[..95]));
+    let whole = detail_for(&c.app, &model(Anthropic, &id));
+    assert!(whole.starts_with(&format!("{id} · too large (")), "{whole}");
+    assert!(whole.ends_with(" of 0 tokens) · enter compacts first"));
+    close_picker(&mut c);
     c.quit().await;
 }
 
@@ -1081,12 +1270,10 @@ async fn a_waiting_change_is_marked_on_its_row() {
     assert!(screen[6].contains("Opus 5.5 ✓"));
     assert!(screen[7].contains("Sonnet 5.5 →"));
     press(&mut c, KeyCode::Down);
-    let detail = "claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as the lead is now · waits for the next request";
+    let detail =
+        "claude-sonnet-5-5 · waits for the next request · 1,000k window · sent to Anthropic";
     assert_eq!(detail_for(&c.app, &model(Anthropic, SONNET_ID)), detail);
-    assert_eq!(
-        rendered(&c.app, 100, 13)[10],
-        detail.chars().take(96).collect::<String>()
-    );
+    assert_eq!(rendered(&c.app, 100, 13)[10], detail);
     close_picker(&mut c);
     c.send("hello");
     c.idle().await;
@@ -1239,8 +1426,11 @@ async fn enter_chooses_the_model_for_the_session() {
     let fake = Arc::new(FakeProvider::new(vec![end("one")]));
     let mut c = opened(picker_launch(&e, fake.clone()));
     press(&mut c, KeyCode::Down);
+    // A pick clears an earlier notice, as the typed command does.
+    c.app.notice = Some("not switched: an earlier refusal".into());
     press(&mut c, KeyCode::Enter);
     assert!(c.app.picker.is_none());
+    assert_eq!(c.app.notice, None);
     assert!(has(
         &c.committed(),
         "model: anthropic:claude-sonnet-5-5 from the next request."
@@ -1263,6 +1453,7 @@ async fn enter_on_the_model_in_use_cancels_a_waiting_change() {
     let mut c = chat(picker_launch(&e, fake.clone()));
     c.send("/model claude-sonnet-5-5");
     c.send("/model");
+    c.app.pause();
     press(&mut c, KeyCode::Enter);
     assert!(c.app.picker.is_none());
     let live = c.live_region();
@@ -1278,6 +1469,7 @@ async fn enter_on_the_model_in_use_cancels_a_waiting_change() {
         Some(model(Anthropic, OPUS_ID))
     );
     c.send("/model");
+    c.app.pause();
     press(&mut c, KeyCode::Enter);
     assert!(has(
         &c.committed(),
@@ -1317,5 +1509,205 @@ async fn the_picker_follows_a_change_that_takes_effect_while_it_is_open() {
     assert!(after[7].contains("Sonnet 5.5 ✓"));
     assert!(!has(&after[..9], "→"));
     close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_arrow_is_read_from_the_session_at_each_draw() {
+    let e = env();
+    let mut c = chat_sized(picker_launch(&e, Arc::default()), 100, 30);
+    c.send("/model claude-sonnet-5-5");
+    c.send("/model");
+    assert!(rendered(&c.app, 100, 13)[7].contains("Sonnet 5.5 →"));
+    let ask = |c: &Chat<TestBackend>, id: &str| {
+        let ctl = c.app.ctl.as_ref().unwrap();
+        let next = model(Anthropic, id);
+        let request = SwitchRequest::new(next.clone(), (ctl.cache_intent)(&next), None);
+        ctl.switch.request(request).unwrap();
+    };
+    // The session's handle changes under the open picker, with no key and no event.
+    ask(&c, OPUS_ID);
+    c.draw().unwrap();
+    assert!(!c.live_region().contains(" →"));
+    assert!(!has(&rendered(&c.app, 100, 13)[..9], "→"));
+    ask(&c, "claude-haiku-5-5");
+    c.draw().unwrap();
+    assert!(c.live_region().contains("Haiku 5.5 →"));
+    assert!(rendered(&c.app, 100, 13)[8].contains("Haiku 5.5 →"));
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_repeated_enter_as_the_picker_opens_chooses_nothing() {
+    let e = env();
+    let mut c = chat(picker_launch(&e, Arc::default()));
+    c.send("/model claude-sonnet-5-5");
+    let before = c.committed();
+    c.send("/model");
+    // The cursor opens on the model in use, where Enter would cancel the waiting change.
+    for _ in 0..2 {
+        press(&mut c, KeyCode::Enter);
+        assert!(c.app.picker.is_some());
+        assert_eq!(
+            c.app.ctl.as_ref().unwrap().waiting(),
+            Some(model(Anthropic, SONNET_ID))
+        );
+        assert_eq!(c.committed(), before);
+    }
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert!(c.committed().join("\n").contains("is cancelled"));
+    assert_eq!(c.app.ctl.as_ref().unwrap().waiting(), None);
+
+    // Any other key ends the wait: the Enter after it is meant.
+    c.send("/model");
+    press(&mut c, KeyCode::Down);
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().waiting(),
+        Some(model(Anthropic, SONNET_ID))
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_repeated_enter_after_a_pick_does_not_reach_the_editor() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let pick = |c: &mut Chat<TestBackend>| {
+        c.send("/model");
+        press(c, KeyCode::Down);
+        press(c, KeyCode::Enter);
+        assert!(c.app.picker.is_none());
+        // A draft the repeat would send.
+        c.app.editor.set("draft");
+    };
+    let mut c = chat(picker_launch(&e, fake.clone()));
+    pick(&mut c);
+    for _ in 0..2 {
+        press(&mut c, KeyCode::Enter);
+        assert_eq!(c.app.editor.text(), "draft");
+        assert!(!c.app.busy && fake.requests().is_empty());
+    }
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.editor.is_empty() && c.app.busy);
+    c.idle().await;
+    assert_eq!(fake.requests().len(), 1);
+
+    // Any other key ends the wait: the Enter after it sends.
+    pick(&mut c);
+    c.type_str("!");
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.editor.is_empty() && c.app.busy);
+    c.idle().await;
+    assert_eq!(fake.requests().len(), 2);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_bare_price_key_with_a_colon_is_listed() {
+    let mut prices = picker_prices();
+    let price = prices.models[OPUS_ID].clone();
+    for key in ["claude-x:1m", "openai:gpt-x", "anthropic:claude-y:1m"] {
+        prices.models.insert(key.into(), price.clone());
+    }
+    let listed = &groups(&prices, &model(Anthropic, OPUS_ID))[0].models;
+    let ids = listed.iter().map(|m| m.model.as_str()).collect::<Vec<_>>();
+    assert_eq!(ids[5..], ["claude-x:1m", "claude-y:1m"]);
+    assert!(listed.iter().all(|m| prices.lookup_ref(m).is_some()));
+
+    let e = env();
+    let mut l = picker_launch(&e, Arc::default());
+    l.deps.prices = prices;
+    let mut c = opened(l);
+    let screen = rendered(&c.app, 100, 15);
+    assert_eq!(
+        screen[9],
+        format!("    6. claude-x:1m{:>78}", "$4 in / $20 out")
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_provider_with_one_model_says_1_model() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.cfg.model = model(ProviderId::Local, "one");
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices.models = [("local:one".to_owned(), price)].into();
+    let mut c = opened(l);
+    press(&mut c, KeyCode::Left);
+    let screen = rendered(&c.app, 100, 10);
+    assert_eq!(screen[3], "❯ ▸ Local (1 model)");
+    assert_eq!(screen[5], "Local · 1 model");
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_change_of_vendor_under_the_open_picker_re_makes_the_list_and_the_area() {
+    let e = env();
+    let mut l = routed_launch(&e);
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    for id in ["a", "b", "c"] {
+        let key = format!("openrouter:anthropic/extra-{id}");
+        l.deps.prices.models.insert(key, price.clone());
+    }
+    let luna = model(OpenRouter, "openai/gpt-6-luna");
+    let mut c = chat_sized(l, 100, 30);
+    c.send("/model openrouter:openai/gpt-6-luna");
+    let before = c.committed();
+    c.send("/model");
+    let tall = area(&mut c, 13);
+    for _ in 0..4 {
+        press(&mut c, KeyCode::Down);
+    }
+    assert!(c.live_region().contains("❯   5. anthropic/extra-c"));
+    c.on_live(LiveEvent::ModelSwitched {
+        from: model(OpenRouter, "anthropic/claude-opus-5.5"),
+        to: luna,
+        undone: false,
+    });
+    c.draw().unwrap();
+    // The switch's note went above the area, which gave back the rows it no longer needs.
+    let short = area(&mut c, 10);
+    assert!(short.bottom() <= tall.bottom());
+    let live = c.live_region();
+    let live = live.lines().collect::<Vec<_>>();
+    assert_eq!(
+        live[..4],
+        [
+            "Select lead",
+            "Enter uses your pick for this session only.",
+            "",
+            "  ▾ OpenRouter",
+        ]
+    );
+    assert!(live[4].starts_with("❯   1. GPT-6 Luna ✓ "));
+    assert_eq!(live[5], "");
+    assert_eq!(
+        live[6],
+        "openai/gpt-6-luna · 1,050k window · sent to OpenAI through OpenRouter, as the lead is now"
+    );
+    assert_eq!(live[8], FOOTER);
+    assert!(live[9..].iter().all(|row| row.is_empty()));
+    assert!(!live.iter().any(|row| row.contains("anthropic/")));
+    assert_eq!(c.live_region().matches("Select lead").count(), 1);
+    let mut after = c.committed();
+    after.retain(|row| !before.contains(row));
+    assert!(!has(&after, "Select lead") && !has(&after, "anthropic/extra"));
+    // The cursor is on a row the keys can use.
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert!(has(
+        &c.committed(),
+        "model: already openrouter:openai/gpt-6-luna"
+    ));
     c.quit().await;
 }

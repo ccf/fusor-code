@@ -86,6 +86,16 @@ fn provider_name(provider: ProviderId) -> &'static str {
     }
 }
 
+const PROVIDERS: [ProviderId; 4] = [Anthropic, OpenAi, OpenRouter, Local];
+
+fn models_text(count: usize) -> String {
+    if count == 1 {
+        "1 model".to_owned()
+    } else {
+        format!("{count} models")
+    }
+}
+
 fn vendor(id: &str) -> &str {
     id.split_once('/').map_or("", |(vendor, _)| vendor)
 }
@@ -110,7 +120,11 @@ fn groups(prices: &PriceTable, lead: &ModelRef) -> Vec<Group> {
     let here = |id: &str| provider != OpenRouter || vendor(id) == vendor(&lead.model);
     let mut extra = BTreeSet::new();
     for key in prices.models.keys() {
-        let (prefix, id) = key.split_once(':').unwrap_or((Anthropic.as_str(), key));
+        // A colon in a bare id is part of the id: only a provider's name is a prefix.
+        let (prefix, id) = key
+            .split_once(':')
+            .filter(|(prefix, _)| PROVIDERS.iter().any(|p| p.as_str() == *prefix))
+            .unwrap_or((Anthropic.as_str(), key));
         if prefix == provider.as_str() && here(id) {
             extra.insert(id);
         }
@@ -257,11 +271,18 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Enter, Row::Model(_, model))
             if ctl.switch.prices().lookup_ref(model).is_some() =>
         {
+            // As the typed command does before it runs.
+            app.notice = None;
             commands::change_model(app, model.clone());
+            if app.picker.is_none() {
+                app.close_overlay_by(key);
+            }
         }
         _ => {}
     }
 }
+
+const WAITS: &str = "waits for the next request";
 
 /// Read a consistent set of marks and history size for just this draw.
 struct Facts<'a> {
@@ -293,7 +314,11 @@ impl<'a> Facts<'a> {
         self.ctl.switch.prices().lookup_ref(model)
     }
 
+    /// Never the model in use: Enter there changes nothing, so nothing is compacted for it.
     fn too_large(&self, model: &ModelRef, price: &ModelPrice) -> Option<u64> {
+        if *model == self.ctl.model {
+            return None;
+        }
         (self.ctl.compact_at)(model)
             .or(price.context_window)
             .filter(|&limit| self.size >= limit)
@@ -304,12 +329,21 @@ impl<'a> Facts<'a> {
         let Some(price) = self.price(model) else {
             return format!("{id} · no price · add it to ~/.fusor/prices.json");
         };
+        // What Enter does, or what already waits, comes straight after the id: the line is
+        // cut from the right when it does not fit.
+        let waits = Some(model) == self.waiting.as_ref();
         if let Some(limit) = self.too_large(model, price) {
-            return format!(
-                "{id} · too large · about {} tokens here, its limit is {} · enter compacts first",
+            let large = format!(
+                "too large ({} of {} tokens)",
                 separated(self.size),
                 separated(limit)
             );
+            // A waiting change was asked for with its compaction, so Enter adds nothing.
+            return if waits {
+                format!("{id} · {WAITS} · {large}")
+            } else {
+                format!("{id} · {large} · enter compacts first")
+            };
         }
         let window = price.context_window.map_or_else(
             || "window unknown".to_owned(),
@@ -319,11 +353,11 @@ impl<'a> Facts<'a> {
             (OpenRouter, v) if !v.is_empty() => format!("{} through OpenRouter", vendor_name(v)),
             _ => provider_name(model.provider).to_owned(),
         };
-        let mut text = format!("{id} · {window} · sent to {destination}, as the lead is now");
-        if Some(model) == self.waiting.as_ref() {
-            text.push_str(" · waits for the next request");
+        if waits {
+            format!("{id} · {WAITS} · {window} · sent to {destination}")
+        } else {
+            format!("{id} · {window} · sent to {destination}, as the lead is now")
         }
-        text
     }
 
     fn model_line(
@@ -467,7 +501,7 @@ impl Picker {
                     }
                     let name = provider_name(group.provider);
                     let text = if self.folded.contains(&group.provider) {
-                        format!(" ▸ {name} ({} models)", group.models.len())
+                        format!(" ▸ {name} ({})", models_text(group.models.len()))
                     } else {
                         format!(" ▾ {name}")
                     };
@@ -486,7 +520,10 @@ impl Picker {
                 } else {
                     "enter fold · "
                 };
-                (format!("{name} · {} models", group.models.len()), hint)
+                (
+                    format!("{name} · {}", models_text(group.models.len())),
+                    hint,
+                )
             }
             Row::Model(_, model) => {
                 let hint = if facts.price(model).is_some() {
@@ -500,7 +537,8 @@ impl Picker {
         if roomy {
             lines.push(Line::default());
         }
-        lines.push(Line::from(detail));
+        // Never cut silently: a line that does not fit ends in `…`.
+        lines.push(Line::from(shorten(&detail, width)));
         if roomy {
             lines.push(Line::default());
         }

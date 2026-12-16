@@ -184,6 +184,7 @@ fn model(app: &mut App, arg: &str) {
             app.note_picker_floor();
         } else {
             app.picker = Some(Picker::open(ctl));
+            app.wait_out_enter();
         }
         return;
     }
