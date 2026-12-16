@@ -113,7 +113,7 @@ delegation limits. More in [Keys and models](docs/setup.md).
 
 | Command | What it does |
 |---|---|
-| `/model` | open the lead model picker, or switch the lead with `/model NAME` |
+| `/model` | open the lead model picker, or switch the lead with `/model NAME`; a long conversation asks first and shows what the switch could cost |
 | `/permissions` | show or switch the permission mode: `default`, `acceptEdits` or `plan` |
 | `/status` | model, context, spend, mode and where your code is sent |
 | `/cost` | what the session has spent so far, per model |
@@ -181,8 +181,9 @@ do and do not protect against, and [SECURITY.md](SECURITY.md) to report a flaw.
 
 ## Status
 
-Version 0.1, the first release. Interactive chat, unattended runs, delegation and landings
-work on macOS and Linux. Only the Anthropic path has been run against a live key so far; the
+Version 0.2. Interactive chat, unattended runs, delegation and landings work on macOS on Apple
+silicon and on Linux. A session log written by 0.2 after a model change cannot be read by 0.1.
+Only the Anthropic path has been run against a live key so far; the
 OpenAI and OpenRouter paths are covered only by tests against hand-written responses from a
 mock server. Expect breaking changes between 0.x releases; [CHANGELOG.md](CHANGELOG.md)
 lists what each release changes and its known limits.
