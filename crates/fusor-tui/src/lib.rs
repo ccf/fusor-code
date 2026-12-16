@@ -499,6 +499,8 @@ fn scroll_lines<B: Backend>(
 struct Chat<B: Backend> {
     app: App,
     term: Terminal<B>,
+    /// The height passed to ratatui, which it keeps across resizes.
+    height: u16,
     banner: Option<banner::Opening>,
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
@@ -699,6 +701,7 @@ impl<B: Backend + Clone> Chat<B> {
         });
         let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
         let size = backend.size().map_err(cannot_draw)?;
+        app.set_rows(size.height);
         let height = live_height(size.height, delegating);
         let banner = if let Some(mut opening) = banner
             && size.width >= banner::MIN_WIDTH
@@ -716,6 +719,7 @@ impl<B: Backend + Clone> Chat<B> {
         Ok(Self {
             app,
             term,
+            height,
             banner,
             recent: Vec::new(),
             last_size: size,
@@ -836,6 +840,29 @@ impl<B: Backend + Clone> Chat<B> {
         self.replay_at.is_some_and(|at| Instant::now() >= at)
     }
 
+    fn wanted_height(&self, rows: u16) -> u16 {
+        let Some(mut height) = self.app.overlay_rows() else {
+            return live_height(rows, self.app.delegating);
+        };
+        if self.app.delegating {
+            height += panel::MAX_ROWS as u16;
+        }
+        let height = height.min(rows);
+        height + u16::from(rows == height + 1)
+    }
+
+    fn remake(&mut self, given: u16) -> Result<(), B::Error> {
+        let top = self.term.get_frame().area().as_position();
+        self.term.set_cursor_position(top)?;
+        // The new terminal starts with blank buffers, even when the old area was taller.
+        self.term
+            .backend_mut()
+            .clear_region(ClearType::AfterCursor)?;
+        self.term = inline_terminal(self.term.backend().clone(), given)?;
+        self.height = given;
+        Ok(())
+    }
+
     fn draw_inner(&mut self) -> std::io::Result<()> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
         let size = self.term.size().map_err(io)?;
@@ -844,19 +871,17 @@ impl<B: Backend + Clone> Chat<B> {
             self.finish_banner();
             // insert_before needs the new viewport before draw's automatic resize.
             self.term.autoresize().map_err(io)?;
-            // Ratatui keeps the requested inline height across resizes. Reopen at
-            // the cleared viewport's origin when the spare row comes or goes.
-            let height = live_height(size.height, self.app.delegating);
-            if height != live_height(old.height, self.app.delegating) {
-                let top = self.term.get_frame().area().as_position();
-                self.term.set_cursor_position(top).map_err(io)?;
-                self.term = inline_terminal(self.term.backend().clone(), height).map_err(io)?;
-            }
             self.last_size = size;
+            self.app.set_rows(size.height);
             // Changing only the height can postpone a replay, but never starts one.
             if (old.width != size.width && !self.recent.is_empty()) || self.replay_at.is_some() {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
             }
+        }
+        // Asking for more rows than fit scrolls blank lines into the history.
+        let given = self.wanted_height(size.height).min(size.height);
+        if given != self.height {
+            self.remake(given).map_err(io)?;
         }
         let area = self.term.get_frame().area();
         // A prompt too tall for the live region, or one with a diff, is written in full above
@@ -1013,6 +1038,7 @@ impl<B: Backend + Clone> Chat<B> {
     ) -> Option<JoinHandle<RunReport>> {
         // Nothing typed from here on reaches anyone (it stays in the editor).
         self.app.ending = true;
+        self.app.close_overlay();
         let sup = self.sup.clone()?;
         let why = match joined {
             _ if self.cancel.is_cancelled() => RunEnd::Interrupted,

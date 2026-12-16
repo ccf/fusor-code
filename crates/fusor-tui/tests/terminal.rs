@@ -192,6 +192,38 @@ fn a_terminal_one_row_taller_than_the_live_region_does_not_tear() {
 }
 
 #[test]
+fn the_picker_opens_and_closes_on_a_real_terminal() {
+    let mut rig = Rig::start(100, false, vec![reply("hello")]);
+    rig.send("start\r");
+    rig.see("hello");
+    rig.see("ready (");
+    let before = rig.trimmed_screen();
+    rig.send("/model\r");
+    rig.see("Select lead");
+    assert!(!rig.screen().contains("ready ("), "{}", rig.screen());
+    rig.send("\x1b");
+    rig.see("ready (");
+    assert_eq!(rig.trimmed_screen(), before);
+    let history = rig.screen_with_history();
+    assert!(!history.contains("Select lead"), "{history}");
+    assert_eq!(history.matches("hello").count(), 1, "{history}");
+    assert_eq!(history.matches('─').count(), 200, "{history}");
+    assert!(!rig.output.contains("\x1b[1;1r"), "{history}");
+    rig.quit();
+}
+
+#[test]
+fn under_10_rows_the_picker_says_so_on_a_real_terminal() {
+    let mut rig = Rig::spawn(open_size(80, 8), false, vec![], false);
+    rig.send("/model\r");
+    let note = "The picker needs 10 rows; this terminal has 8. Use /model NAME.";
+    rig.wait_for(note, |r| r.screen_with_history().contains(note));
+    let history = rig.screen_with_history();
+    assert_eq!(history.matches(note).count(), 1, "{history}");
+    rig.quit();
+}
+
+#[test]
 fn exit_leaves_no_rule_behind() {
     let mut rig = Rig::start(80, false, vec![reply(&"long reply\n".repeat(40))]);
     assert!(rig.screen().contains('─'), "{}", rig.screen());

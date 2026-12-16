@@ -84,6 +84,9 @@ pub struct App {
     pub status: Status,
     /// What the slash commands act on, once the session exists.
     pub ctl: Option<Controls>,
+    pub picker: Option<models::Picker>,
+    /// Terminal rows, including the space above the live area.
+    pub rows: u16,
     /// `/clear` ended the session: `fusor` starts a new one (Ruling T12).
     pub cleared: bool,
     /// The quit dialog, while it asks what to do with live work (Ruling T13).
@@ -154,6 +157,8 @@ impl App {
             resume: false,
             status,
             ctl: None,
+            picker: None,
+            rows: u16::MAX,
             cleared: false,
             quit_dialog: None,
             end_choice: None,
@@ -172,6 +177,30 @@ impl App {
             user,
             cwd,
         }
+    }
+
+    pub fn overlay_rows(&self) -> Option<u16> {
+        self.picker.as_ref().map(|_| models::PICKER_ROWS)
+    }
+
+    pub fn close_overlay(&mut self) {
+        self.picker = None;
+    }
+
+    pub fn set_rows(&mut self, rows: u16) {
+        self.rows = rows;
+        if self.picker.is_some() && rows < models::PICKER_FLOOR {
+            self.close_overlay();
+            self.note_picker_floor();
+        }
+    }
+
+    pub fn note_picker_floor(&mut self) {
+        self.transcript.aside_note(&format!(
+            "The picker needs {} rows; this terminal has {}. Use /model NAME.",
+            models::PICKER_FLOOR,
+            self.rows
+        ));
     }
 
     pub fn on_key(&mut self, key: KeyEvent) {
@@ -194,13 +223,20 @@ impl App {
             crate::quit::on_key(self, key, ctrl);
             return;
         }
+        if ctrl && key.code == KeyCode::Char('c') && self.picker.is_some() {
+            self.close_overlay();
+            return;
+        }
         if self.busy && ctrl && key.code == KeyCode::Char('c') {
             self.interrupt();
             return;
         }
         if self.guarded(now) && self.approvals.current().is_some() {
-            // Typing goes on into the draft, and the pause starts again.
+            // Restart the pause, but never type into a draft hidden by the picker.
             self.guard = Some(now);
+            if self.picker.is_some() {
+                return;
+            }
             self.files.close();
             match key.code {
                 KeyCode::Char(c) if !ctrl => self.editor.insert(c),
@@ -213,7 +249,11 @@ impl App {
             self.prompt_key(key, ctrl);
             return;
         }
-        // A prompt comes first, then the command or file popup, then the held landing.
+        if self.picker.is_some() {
+            models::on_key(self, key);
+            return;
+        }
+        // The command or file popup comes before a held landing.
         if !ctrl && self.files.key(&mut self.editor, key.code) {
             return;
         }
@@ -573,6 +613,9 @@ impl App {
         if self.guarded(now) {
             self.guard = Some(now);
         }
+        if self.picker.is_some() && !matches!(self.prompt, PromptInput::Comment(_)) {
+            return;
+        }
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if let PromptInput::Comment(editor) = &mut self.prompt {
             editor.paste(&text.replace('\n', " "));
@@ -863,7 +906,8 @@ impl App {
 
     /// The commands the popup offers for what is typed, while no prompt is on screen.
     pub fn popup(&self) -> Vec<(&'static str, &'static str)> {
-        if self.approvals.current().is_some() || self.quit_dialog.is_some() {
+        if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.picker.is_some()
+        {
             return Vec::new();
         }
         commands::popup(self.editor.text())

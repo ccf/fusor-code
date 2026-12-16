@@ -15,6 +15,7 @@ use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::TuiText;
 use crate::app::App;
+use crate::models::{PICKER_FLOOR, Picker};
 use crate::status::SANDBOX;
 
 pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
@@ -55,7 +56,7 @@ pub const COMMANDS: [(&str, &str); 12] = [
     ("/help", "list the commands"),
     (
         "/model",
-        "[name] show the lead's model, or switch it from the next request",
+        "[name] choose the lead's model from a list, or switch to NAME from the next request",
     ),
     (
         "/permissions",
@@ -177,14 +178,17 @@ fn model(app: &mut App, arg: &str) {
         return no_session(app);
     };
     if arg.is_empty() {
-        let mut line = format!(
-            "model: {} · /model NAME switches it from the next request",
-            ctl.model
-        );
-        if let Some(next) = ctl.waiting() {
-            line.push_str(&format!(" · {next} waits for the next request"));
+        if app.quitting || app.ending {
+            app.notice = Some("not available: the session is ending".into());
+        } else if app.rows < PICKER_FLOOR {
+            app.note_picker_floor();
+        } else {
+            app.picker = Some(Picker::default());
         }
-        app.transcript.aside_note(&line);
+        return;
+    }
+    if matches!(arg.split_whitespace().next(), Some("save" | "sidekick")) || arg.contains('+') {
+        app.notice = Some("not available in this build".into());
         return;
     }
     let env = |var: &str| std::env::var(var).ok();

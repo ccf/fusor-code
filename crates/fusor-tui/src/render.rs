@@ -126,6 +126,10 @@ pub fn render(app: &App, frame: &mut Frame) {
     if area.height < 2 || area.width < 4 {
         return;
     }
+    if app.approvals.current().is_none() && app.overlay_rows().is_some() {
+        crate::models::render(app, frame);
+        return;
+    }
     let draft = app.editor.display();
     let text_lines: Vec<&str> = draft.text().split('\n').collect();
     let editor_rows = text_lines.len().min(EDITOR_ROWS);
