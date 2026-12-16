@@ -1,6 +1,11 @@
 //! Browser sign-in for ChatGPT.
 
-use std::{fmt, io, path::Path};
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use fusor_protocol::Timestamp;
 use fusor_secrets::Scanner;
@@ -64,6 +69,7 @@ fn authorise_url(
     reconsent: bool,
 ) -> String {
     let mut url = endpoints.authorization().clone();
+    url.set_fragment(None);
     url.query_pairs_mut()
         .clear()
         .append_pair("response_type", "code")
@@ -92,7 +98,7 @@ pub(crate) fn has_plan_scope(scope: &str) -> bool {
 
 pub(crate) struct Ctx<'a> {
     pub(crate) fusor_dir: &'a Path,
-    pub(crate) client: &'a IssuerClient,
+    pub(crate) client: &'a Arc<IssuerClient>,
     pub(crate) scanner: &'a Scanner,
 }
 
@@ -103,7 +109,10 @@ pub(crate) struct Options {
 }
 
 pub(crate) struct SignedIn {
+    pub(crate) sub: String,
     pub(crate) email: Option<String>,
+    // False when the record already named this account or held a client ID for it.
+    pub(crate) new_account: bool,
     pub(crate) plan_usage: bool,
     pub(crate) old_tokens_revoked: Option<bool>,
 }
@@ -185,7 +194,7 @@ pub(crate) fn port_for(options: &Options, choice: &ClientChoice) -> Port {
     )
 }
 
-fn empty_record() -> Record {
+pub(super) fn empty_record() -> Record {
     Record {
         state: State::None,
         account: None,
@@ -197,23 +206,27 @@ fn empty_record() -> Record {
     }
 }
 
-// The guard lives only on the blocking task, even when the read or write fails.
-async fn locked<T: Send + 'static>(
-    dir: &Path,
-    work: impl FnOnce(&store::Locked) -> Result<T, SignInError> + Send + 'static,
-) -> Result<T, SignInError> {
-    let home = dir.to_owned();
-    tokio::task::spawn_blocking(move || work(&store::lock(&home)?))
-        .await
-        .map_err(|_| {
-            Store(StoreError::Io {
-                path: store::path(dir),
-                error: io::Error::other("sign-in record task failed"),
-            })
-        })?
+fn task_failed(dir: &Path) -> StoreError {
+    StoreError::Io {
+        path: store::path(dir),
+        error: io::Error::other("sign-in record task failed"),
+    }
 }
 
-fn drop_client(lock: &store::Locked, id: &str) -> Result<(), SignInError> {
+// The guard lives only on the blocking task, even when the read or write fails.
+// The outer error is the lock's own; what the work returns is passed through.
+pub(super) async fn locked<T: Send + 'static>(
+    dir: &Path,
+    wait: Duration,
+    work: impl FnOnce(&store::Locked) -> T + Send + 'static,
+) -> Result<T, StoreError> {
+    let home = dir.to_owned();
+    tokio::task::spawn_blocking(move || Ok(work(&store::lock_within(&home, wait)?)))
+        .await
+        .map_err(|_| task_failed(dir))?
+}
+
+fn drop_client(lock: &store::Locked, id: &str) -> Result<(), StoreError> {
     if let Some(mut record) = lock.load()? {
         let count = record.clients.len();
         record.clients.retain(|_, saved| saved != id);
@@ -222,6 +235,19 @@ fn drop_client(lock: &store::Locked, id: &str) -> Result<(), SignInError> {
         } else if record.clients.len() == count {
             return Ok(());
         }
+        lock.write(&record)?;
+    }
+    Ok(())
+}
+
+// A pending client is kept so that a transient failure does not lose an issued ID.
+// An answer that shows the ID is not this person's to use ends that reason. An
+// account's own client ID is never pending, so this leaves it alone.
+fn clear_pending(lock: &store::Locked, id: &str) -> Result<(), StoreError> {
+    if let Some(mut record) = lock.load()?
+        && record.pending_client.as_deref() == Some(id)
+    {
+        record.pending_client = None;
         lock.write(&record)?;
     }
     Ok(())
@@ -245,7 +271,13 @@ async fn sign_in_within(
     let (dir, client, scanner) = (ctx.fusor_dir, ctx.client, ctx.scanner);
     let consent = options.reconsent;
     let switch = options.switch;
-    let choice = choose(store::load(dir)?, switch);
+    let record = store::load(dir)?;
+    // Kept whatever client is chosen: the record may be gone after the wait.
+    let prior = record
+        .as_ref()
+        .and_then(|record| record.account.as_ref())
+        .map(|account| account.sub.clone());
+    let choice = choose(record, switch);
     let host = host::load_or_create(dir).map_err(HostId)?;
     let endpoints = client.discover().await.map_err(Discovery)?;
     let listener = Listener::bind(port_for(options, &choice))
@@ -272,22 +304,86 @@ async fn sign_in_within(
     let id = match (&choice, returned) {
         (ClientChoice::New, ClientId::Given(id)) if id != NEW_CLIENT => {
             let pending = id.clone();
-            locked(dir, move |lock| Ok(lock.set_pending_client(&pending)?)).await?;
+            locked(dir, store::LOCK_WAIT, move |lock| {
+                lock.set_pending_client(&pending)
+            })
+            .await??;
             id
         }
         (ClientChoice::New, _) => return Err(NoClientId),
         (_, ClientId::Absent) => choice.id().to_owned(),
         (_, ClientId::Given(id)) if id == choice.id() => id,
+        (ClientChoice::Pending(sent), _) => {
+            // Best effort: the refusal is the answer either way.
+            let sent = sent.clone();
+            let _ = locked(dir, store::LOCK_WAIT, move |lock| {
+                clear_pending(lock, &sent)
+            })
+            .await;
+            return Err(OtherClient);
+        }
         _ => return Err(OtherClient),
     };
-    let exchange = token::exchange(client, scanner, &code, &attempt.verifier, &redirect, &id);
+    let rest = Rest {
+        dir: dir.to_owned(),
+        client: Arc::clone(client),
+        scanner: scanner.clone(),
+        code,
+        attempt,
+        redirect,
+        id,
+        prior,
+        switch,
+    };
+    // A caller that drops this future must not strand a grant: the task ends on its own.
+    tokio::spawn(finish(rest, now))
+        .await
+        .map_err(|_| task_failed(dir))?
+}
+
+struct Rest {
+    dir: PathBuf,
+    client: Arc<IssuerClient>,
+    scanner: Scanner,
+    code: SecretString,
+    attempt: Attempt,
+    redirect: String,
+    id: String,
+    prior: Option<String>,
+    switch: bool,
+}
+
+async fn finish(
+    rest: Rest,
+    now: impl Fn() -> Timestamp + Send + 'static,
+) -> Result<SignedIn, SignInError> {
+    let Rest {
+        dir,
+        client,
+        scanner,
+        code,
+        attempt,
+        redirect,
+        id,
+        prior,
+        switch,
+    } = rest;
+    let (dir, client) = (dir.as_path(), client.as_ref());
+    let exchange = token::exchange(client, &scanner, &code, &attempt.verifier, &redirect, &id);
     let grant = match exchange.await {
         Ok(grant) => grant,
         Err(TokenError::Refused(Refusal::InvalidClient)) => {
-            locked(dir, move |lock| drop_client(lock, &id)).await?;
+            locked(dir, store::LOCK_WAIT, move |lock| drop_client(lock, &id)).await??;
             return Err(ClientDropped);
         }
-        Err(error) => return Err(Exchange(error)),
+        Err(error) => {
+            if error == TokenError::Refused(Refusal::InvalidGrant) {
+                // Only a client ID that is still pending. Best effort: the refusal is the
+                // answer either way.
+                let _ = locked(dir, store::LOCK_WAIT, move |lock| clear_pending(lock, &id)).await;
+            }
+            return Err(Exchange(error));
+        }
     };
     let issued = now();
     let malformed = || Exchange(TokenError::Malformed);
@@ -307,14 +403,19 @@ async fn sign_in_within(
         let used = id.clone();
         let refresh_token = refresh.clone();
         let write = move |lock: &store::Locked| {
-            let mut record = lock.load()?.unwrap_or_else(empty_record);
+            let loaded = lock.load()?;
             let sub = claims.sub;
-            let other_now = record.account.as_ref().is_some_and(|a| a.sub != sub);
-            let other_before =
-                matches!(choice, ClientChoice::Account { sub: prior, .. } if prior != sub);
+            let account = loaded.as_ref().and_then(|record| record.account.as_ref());
+            let known = account.is_some_and(|a| a.sub == sub);
+            let other_now = account.is_some() && !known;
+            let other_before = prior.is_some_and(|prior| prior != sub);
             if !switch && (other_now || other_before) {
+                // Only a client ID that is still pending. Best effort, as above.
+                let _ = clear_pending(lock, &used);
                 return Err(OtherAccount);
             }
+            let mut record = loaded.unwrap_or_else(empty_record);
+            let new_account = !known && !record.clients.contains_key(&sub);
             // The running session may have rotated its tokens during the browser wait.
             // Capture its client too, before a switch back replaces that same entry.
             let old = if switch {
@@ -339,7 +440,7 @@ async fn sign_in_within(
             if record.pending_client.as_ref() == Some(&used) {
                 record.pending_client = None;
             }
-            record.clients.insert(sub, used);
+            record.clients.insert(sub.clone(), used);
             let lifetime =
                 SignedDuration::seconds(i64::try_from(grant.expires_in).map_err(|_| malformed())?);
             record.tokens = Some(Tokens {
@@ -357,13 +458,15 @@ async fn sign_in_within(
             record.notice_shown = false;
             lock.write(&record)?;
             let result = SignedIn {
+                sub,
                 email: claims.email,
+                new_account,
                 plan_usage,
                 old_tokens_revoked: None,
             };
             Ok((result, old))
         };
-        locked(dir, write).await
+        locked(dir, store::LOCK_WAIT, write).await?
     }
     .await;
     let (mut result, old) = match saved {
@@ -454,6 +557,40 @@ mod tests {
                 assert!(expected.is_empty());
             }
         }
+        // A query or a fragment on the discovered endpoint is not carried into the URL.
+        let odd = FakeIssuer::start().await;
+        let mut document = odd.discovery();
+        let endpoint = format!("{}/api/accounts/authorize", odd.uri());
+        document["authorization_endpoint"] = format!("{endpoint}?login_hint=fake#fake-part").into();
+        odd.with_discovery(document).await;
+        let client = odd.client();
+        let endpoints = client.discover().await.unwrap();
+        assert_eq!(endpoints.authorization().fragment(), Some("fake-part"));
+        let url = authorise_url(
+            endpoints,
+            &ClientChoice::New,
+            &host,
+            &redirect,
+            &attempt,
+            false,
+        );
+        assert!(url.starts_with(&format!("{endpoint}?response_type=code&")));
+        assert!(!url.contains('#') && !url.contains("fake-part") && !url.contains("login_hint"));
+        assert!(url.ends_with("&agent_name_hint=Fusor"));
+
+        // Each attempt has its own state, nonce and challenge.
+        let mut rig = Rig::start(None).await;
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let denied = rig.run(Browser::Deny("access_denied"), |_| {}).await;
+            assert!(matches!(denied, Err(Denied { .. })));
+            seen.push(rig.query());
+        }
+        for name in ["state", "nonce", "code_challenge"] {
+            assert!(seen[0][name].len() >= 43 && seen[1][name].len() >= 43);
+            assert_ne!(seen[0][name], seen[1][name], "{name}");
+        }
+
         for answer in [Browser::Deny("access_denied"), Browser::WrongState] {
             let mut rig = Rig::start(Some(signed_in())).await;
             let error = rig.run(answer, |_| {}).await.err().unwrap();
@@ -538,12 +675,24 @@ mod tests {
         }
     }
 
+    // What the test waits for, checked every 10 ms for up to ten seconds.
+    async fn eventually(mut done: impl AsyncFnMut() -> bool) {
+        for _ in 0..1000 {
+            if done().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the abandoned sign-in did not finish");
+    }
+
     struct Rig {
         dir: tempfile::TempDir,
         fake: FakeIssuer,
         scanner: Scanner,
         clock: TestClock,
         switch: bool,
+        reconsent: bool,
         claims: Value,
         extra: Value,
         response: Option<ResponseTemplate>,
@@ -564,6 +713,7 @@ mod tests {
                 scanner: Scanner::empty(),
                 clock: TestClock::at(START),
                 switch: false,
+                reconsent: false,
                 claims: json!({"sub":"first", "email":EMAIL, "exp":at(3600).timestamp_millis()/1000}),
                 extra: json!({}),
                 response: None,
@@ -606,16 +756,46 @@ mod tests {
             answer: Browser<'_>,
             during: impl FnOnce(&Path),
         ) -> Result<SignedIn, SignInError> {
+            self.drive(answer, during, false).await.unwrap()
+        }
+
+        // The caller gives up (a Ctrl-C, say) once the token request has arrived and
+        // before it is answered. Nothing is returned: there is no caller any more.
+        async fn abandon(&mut self, answer: Browser<'_>) {
+            assert!(self.drive(answer, |_| {}, true).await.is_none());
+        }
+
+        async fn drive(
+            &mut self,
+            answer: Browser<'_>,
+            during: impl FnOnce(&Path),
+            abandon: bool,
+        ) -> Option<Result<SignedIn, SignInError>> {
             let mut limits = Limits::SPEC;
             if matches!(answer, Browser::WrongState) {
                 limits.wait = Duration::from_millis(100);
             }
+            let client = Arc::new(self.fake.client());
             let ctx = Ctx {
                 fusor_dir: self.dir.path(),
                 scanner: &self.scanner,
-                client: &self.fake.client(),
+                client: &client,
             };
-            let options = options(self.switch);
+            let options = Options {
+                reconsent: self.reconsent,
+                ..options(self.switch)
+            };
+            let (arrived, mut token_request) = tokio::sync::mpsc::unbounded_channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            if abandon {
+                // The fake holds its answer until the test has dropped the sign-in.
+                let released = std::sync::Mutex::new(released);
+                self.on_token = Box::new(move || {
+                    arrived.send(()).unwrap();
+                    let wait = Duration::from_secs(10);
+                    released.lock().unwrap().recv_timeout(wait).unwrap();
+                });
+            }
             let (send, recv) = tokio::sync::oneshot::channel::<String>();
             let present = move |url: &str| send.send(url.to_owned()).unwrap();
             let login = sign_in_within(&ctx, &options, present, &limits, self.clock.reader());
@@ -640,12 +820,30 @@ mod tests {
                 browse(&url, answer).await;
                 url
             };
-            let (result, url) = tokio::join!(login, browser);
+            let (result, url) = if abandon {
+                let mut login = Box::pin(login);
+                let until_the_token_request = async {
+                    let url = browser.await;
+                    token_request.recv().await.unwrap();
+                    url
+                };
+                let url = tokio::select! {
+                    biased;
+                    url = until_the_token_request => url,
+                    _ = &mut login => panic!("the sign-in ended before its token request"),
+                };
+                drop(login);
+                release.send(()).unwrap();
+                (None, url)
+            } else {
+                let (result, url) = tokio::join!(login, browser);
+                (Some(result), url)
+            };
             self.url = url;
             assert!(
                 !self.url.contains("fake-old-access") && !self.url.contains("fake-old-refresh")
             );
-            if let Err(error) = &result {
+            if let Some(Err(error)) = &result {
                 for text in [error.to_string(), format!("{error:?}")] {
                     for value in ["fake-code-1", ACCESS, REFRESH, &self.id] {
                         assert!(value.is_empty() || !text.contains(value));
@@ -666,6 +864,7 @@ mod tests {
             let result = r.run(REGISTER, |_| {}).await.unwrap();
             assert!(result.plan_usage && result.old_tokens_revoked.is_none());
             assert_eq!(result.email.as_deref(), Some(EMAIL));
+            assert!(result.sub == "first" && result.new_account);
             let record = r.record();
             assert!(record.state == State::SignedIn && record.plan_usage && !record.notice_shown);
             assert!(record.account == signed_in().account && record.pending_client.is_none());
@@ -725,11 +924,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_client_id_is_kept_when_the_exchange_fails() {
-        let refused = TokenError::Refused(Refusal::InvalidGrant);
         let transient = TokenError::Transient(HttpError::Status(500));
+        let not_a_grant = ResponseTemplate::new(200).set_body_json(json!({"access_token":ACCESS}));
         for (response, expected) in [
-            (refusal("invalid_grant"), refused),
             (ResponseTemplate::new(500), transient),
+            (not_a_grant, TokenError::Malformed),
         ] {
             let mut r = Rig::start(None).await;
             r.response = Some(response);
@@ -743,9 +942,6 @@ mod tests {
             });
             let error = r.run(REGISTER, |_| {}).await.err().unwrap();
             assert!(matches!(&error, Exchange(e) if *e == expected));
-            if matches!(expected, TokenError::Refused(_)) {
-                assert!(error.to_string().contains("Sign in again"));
-            }
             let pending = r.record();
             assert!(pending.state == State::None && pending.tokens.is_none());
             assert_eq!(pending.pending_client.as_deref(), Some(ISSUED));
@@ -759,6 +955,75 @@ mod tests {
         }
     }
 
+    // An ID that the answer shows is not this person's to use is not sent again.
+    #[tokio::test]
+    async fn a_pending_client_id_that_an_answer_disproves_is_cleared() {
+        let refused = TokenError::Refused(Refusal::InvalidGrant);
+        let pending = |id: &str| Record {
+            pending_client: Some(id.into()),
+            ..empty_record()
+        };
+        // A refused code, for a new registration and for a pending client sent again.
+        for prior in [None, Some(pending(ISSUED))] {
+            let answer = if prior.is_none() { REGISTER } else { REUSE };
+            let mut r = Rig::start(prior).await;
+            r.response = Some(refusal("invalid_grant"));
+            let dir = r.dir.path().to_owned();
+            r.on_token = Box::new(move || {
+                let lock = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+                assert_eq!(
+                    lock.load().unwrap().unwrap().pending_client.as_deref(),
+                    Some(ISSUED)
+                );
+            });
+            let error = r.run(answer, |_| {}).await.err().unwrap();
+            assert!(error.to_string().contains("Sign in again"));
+            assert!(matches!(error, Exchange(e) if e == refused));
+            assert!(r.record() == empty_record());
+            assert!(r.run(Browser::Deny("access_denied"), |_| {}).await.is_err());
+            assert_eq!(r.query()["client_id"], NEW_CLIENT);
+            assert_eq!(r.query()["agent_name_hint"], "Fusor");
+        }
+        // Another process replaced the pending client during the wait: that one stays.
+        let mut r = Rig::start(Some(pending(ISSUED))).await;
+        r.response = Some(refusal("invalid_grant"));
+        let replace = |dir: &Path| write(dir, &pending("fake-other-client"));
+        assert!(r.run(REUSE, replace).await.is_err());
+        assert!(r.record() == pending("fake-other-client"));
+        // A refused code for an account's own client ID leaves a pending client alone.
+        let mut record = signed_in();
+        record.pending_client = Some(ISSUED.into());
+        let mut r = Rig::start(Some(record.clone())).await;
+        r.response = Some(refusal("invalid_grant"));
+        assert!(r.run(REUSE, |_| {}).await.is_err());
+        assert!(r.record() == record);
+        // The pending client came back as another ID, or as one that cannot be used.
+        for id in [OLD, "fake bad id"] {
+            let mut r = Rig::start(Some(pending(ISSUED))).await;
+            let result = r
+                .run(
+                    Browser::Approve {
+                        client_id: Some(id),
+                    },
+                    |_| {},
+                )
+                .await;
+            assert!(matches!(result, Err(OtherClient)));
+            assert!(r.record() == empty_record());
+            assert!(r.fake.token_bodies().await.is_empty());
+        }
+        // The pending client signed another account in.
+        let mut record = signed_out();
+        record.clients.clear();
+        record.pending_client = Some(ISSUED.into());
+        let mut r = Rig::start(Some(record.clone())).await;
+        r.claims["sub"] = "second".into();
+        assert!(matches!(r.run(REUSE, |_| {}).await, Err(OtherAccount)));
+        record.pending_client = None;
+        assert!(r.record() == record);
+        r.revoked(REFRESH, ISSUED, 1).await;
+    }
+
     #[tokio::test]
     async fn callback_client_ids_are_checked_before_any_exchange_or_write() {
         let account = || Some(signed_in());
@@ -768,6 +1033,7 @@ mod tests {
                 ..empty_record()
             })
         };
+        let cleared = fs::read(Rig::start(Some(empty_record())).await.file()).unwrap();
         for (prior, id, ok) in [
             (None, Some(ISSUED), true),
             (None, Some(NEW_CLIENT), false),
@@ -784,8 +1050,13 @@ mod tests {
             (pending(), Some("fake bad id"), false),
         ] {
             let new = prior.is_none();
+            // A pending client that is not confirmed is cleared, and nothing else changes.
+            let was_pending = prior.as_ref().is_some_and(|r| r.pending_client.is_some());
             let mut r = Rig::start(prior).await;
-            let before = (!new).then(|| fs::read(r.file()).unwrap());
+            let mut before = (!new).then(|| fs::read(r.file()).unwrap());
+            if was_pending {
+                before = Some(cleared.clone());
+            }
             let result = r.run(Browser::Approve { client_id: id }, |_| {}).await;
             r.learned("fake-code-1");
             let forms = r.fake.token_bodies().await;
@@ -875,22 +1146,25 @@ mod tests {
         assert!(matches!(r.run(REGISTER, |_| {}).await, Err(OtherClient)));
         assert!(r.fake.token_bodies().await.is_empty());
         assert!(r.record() == signed_in());
-        for case in ["signed in", "signed out", "dropped", "forgotten"] {
+        for case in ["signed in", "signed out", "dropped", "forgotten", "both"] {
             let mut record = if case == "signed out" {
                 signed_out()
             } else {
                 signed_in()
             };
-            if case == "dropped" {
+            // "both": the account has no client ID, so the sign-in is a new registration,
+            // and the record is removed during the wait.
+            let new = case == "dropped" || case == "both";
+            if new {
                 record.clients.clear();
             }
             let mut r = Rig::start(Some(record.clone())).await;
             let before = fs::read(r.file()).unwrap();
             r.claims["sub"] = "second".into();
-            let answer = if case == "dropped" { REGISTER } else { REUSE };
+            let answer = if new { REGISTER } else { REUSE };
             let error = r
                 .run(answer, |dir| {
-                    if case == "forgotten" {
+                    if case == "forgotten" || case == "both" {
                         fs::remove_file(store::path(dir)).unwrap();
                     }
                 })
@@ -900,15 +1174,12 @@ mod tests {
             assert!(matches!(error, OtherAccount));
             assert!(error.to_string().contains("--switch"));
             match case {
-                "dropped" => {
-                    record.pending_client = Some(ISSUED.into());
-                    assert!(r.record() == record);
-                }
                 "forgotten" => assert!(!r.file().exists()),
+                // The registration wrote its pending client and the refusal cleared it.
+                "both" => assert!(r.record() == empty_record()),
                 _ => assert!(fs::read(r.file()).unwrap() == before),
             }
-            r.revoked(REFRESH, if case == "dropped" { ISSUED } else { OLD }, 1)
-                .await;
+            r.revoked(REFRESH, if new { ISSUED } else { OLD }, 1).await;
             for secret in [ACCESS, REFRESH, &r.id] {
                 r.learned(secret);
             }
@@ -958,7 +1229,8 @@ mod tests {
         let mut record = signed_in();
         record.pending_client = Some(ISSUED.into());
         let mut r = Rig::start(Some(record)).await;
-        r.run(REUSE, |_| {}).await.unwrap();
+        let result = r.run(REUSE, |_| {}).await.unwrap();
+        assert!(result.sub == "first" && !result.new_account);
         assert_eq!(r.query()["client_id"], OLD);
         assert_eq!(r.record().pending_client.as_deref(), Some(ISSUED));
         assert!(r.fake.revocation_bodies().await.is_empty());
@@ -988,9 +1260,10 @@ mod tests {
         let valid = fs::read_to_string(r.file()).unwrap();
         let mut missing: Value = serde_json::from_str(&valid).unwrap();
         missing["tokens"] = Value::Null;
+        let client = Arc::new(r.fake.client());
         let ctx = Ctx {
             fusor_dir: r.dir.path(),
-            client: &r.fake.client(),
+            client: &client,
             scanner: &r.scanner,
         };
         let options = options(false);
@@ -1060,6 +1333,7 @@ mod tests {
                 r.fake.revocation_answers(vec![503; 3]).await;
             }
             let result = r.run(REGISTER, |_| {}).await.unwrap();
+            assert!(result.sub == "second" && result.new_account);
             assert_eq!(r.query()["client_id"], "dynamic_agent_client");
             assert_eq!(seen.try_recv().unwrap(), "second");
             let record = r.record();
@@ -1110,6 +1384,7 @@ mod tests {
         r.fake.revocation_answers(vec![200]).await;
         let result = r.run(REGISTER, |_| {}).await.unwrap();
         assert_eq!(r.record().clients["first"], ISSUED);
+        assert!(result.sub == "first" && !result.new_account);
         assert_eq!(result.old_tokens_revoked, Some(true));
         r.revoked("fake-old-refresh", OLD, 1).await;
     }
@@ -1122,6 +1397,92 @@ mod tests {
         let result = r.run(REGISTER, |_| {}).await.unwrap();
         assert_eq!(r.record().account.unwrap().sub, "second");
         assert_eq!(result.old_tokens_revoked, None);
+        assert!(r.fake.revocation_bodies().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reauthorisation_resets_plan_usage_and_the_notice() {
+        for (scope, plan) in [("openid profile", false), (PLAN_SCOPE, true)] {
+            let mut r = Rig::start(Some(signed_in())).await;
+            r.extra["scope"] = scope.into();
+            let result = r.run(REUSE, |_| {}).await.unwrap();
+            assert_eq!(result.plan_usage, plan);
+            assert!(result.sub == "first" && !result.new_account);
+            let record = r.record();
+            assert_eq!(record.plan_usage, plan);
+            assert!(record.state == State::SignedIn && !record.notice_shown);
+            assert_eq!(record.tokens.unwrap().scope, scope);
+        }
+        // An account the record names, whose client ID was dropped, is not a new one.
+        let mut record = signed_out();
+        record.clients.clear();
+        let mut r = Rig::start(Some(record)).await;
+        let result = r.run(REGISTER, |_| {}).await.unwrap();
+        assert!(result.sub == "first" && !result.new_account);
+    }
+
+    #[tokio::test]
+    async fn the_storing_time_is_read_after_the_wait_for_the_lock() {
+        let mut r = Rig::start(Some(signed_in())).await;
+        let (dir, clock) = (r.dir.path().to_owned(), r.clock.clone());
+        // Another process holds the record while the key set is on its way back.
+        let hold = move || {
+            let lock = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+            let clock = clock.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                clock.advance(1000);
+                drop(lock);
+            });
+        };
+        r.fake.key_set_answer_after(hold).await;
+        r.run(REUSE, |_| {}).await.unwrap();
+        let t = r.record().tokens.unwrap();
+        assert_eq!(t.refresh_issued_at, at(0));
+        assert_eq!(t.expires_at, at(3600));
+        assert_eq!(t.earliest_refresh_at, at(1060));
+    }
+
+    #[tokio::test]
+    async fn asking_for_consent_again_reaches_the_url() {
+        for reconsent in [false, true] {
+            let mut r = Rig::start(Some(signed_in())).await;
+            r.reconsent = reconsent;
+            r.run(REUSE, |_| {}).await.unwrap();
+            let prompt = r.query().get("prompt").cloned();
+            assert_eq!(prompt.as_deref(), reconsent.then_some("consent"));
+            assert_eq!(r.query()["scope"], SCOPES.join(" "));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_whose_caller_gives_up_still_stores_or_revokes_its_grant() {
+        // A switch: the new account is stored and the old tokens are revoked.
+        let mut r = Rig::start(Some(signed_in())).await;
+        r.switch = true;
+        r.claims["sub"] = "second".into();
+        r.fake.revocation_answers(vec![200]).await;
+        r.abandon(REGISTER).await;
+        eventually(async || r.fake.revocation_bodies().await.len() == 1).await;
+        r.revoked("fake-old-refresh", OLD, 1).await;
+        let record = r.record();
+        assert_eq!(record.account.unwrap().sub, "second");
+        assert!(record.tokens.unwrap().refresh_token == REFRESH);
+
+        // A grant that fails its check: it is revoked and nothing is stored.
+        let mut r = Rig::start(Some(signed_in())).await;
+        r.claims["nonce"] = "fake-wrong-nonce".into();
+        r.fake.revocation_answers(vec![200]).await;
+        r.abandon(REUSE).await;
+        eventually(async || r.fake.revocation_bodies().await.len() == 1).await;
+        r.revoked(REFRESH, OLD, 1).await;
+        assert!(r.record() == signed_in());
+
+        // A refused client ID is still dropped from the record.
+        let mut r = Rig::start(Some(signed_in())).await;
+        r.response = Some(refusal("invalid_client"));
+        r.abandon(REUSE).await;
+        eventually(async || r.record().clients.is_empty()).await;
         assert!(r.fake.revocation_bodies().await.is_empty());
     }
 }
