@@ -15,7 +15,7 @@ and running checks, to cheaper sidekick models, so a session costs less without 
 the lead's judgement.
 
 > [!NOTE]
-> Fusor is at version 0.1, its first release. It runs on macOS and Linux only, and
+> Fusor is at version 0.2, an early release. It runs on macOS and Linux only, and
 > commands, settings and output formats can still change between releases. See
 > [Status](#status).
 
