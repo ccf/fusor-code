@@ -204,7 +204,7 @@ impl IssuerClient {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(HttpError::classify)? {
-            if bytes.len() + chunk.len() > MAX_BODY {
+            if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
                 return Err(HttpError::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
