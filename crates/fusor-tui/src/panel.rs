@@ -181,6 +181,8 @@ fn pause_text(c: &ErrorClass) -> &'static str {
         ErrorClass::SpendCap => "spend cap reached",
         ErrorClass::CreditsExhausted => "out of credits",
         ErrorClass::Auth => "the key was refused",
+        ErrorClass::SignInEnded => "ChatGPT sign-in ended",
+        ErrorClass::PlanLimit => "ChatGPT plan limit reached",
         ErrorClass::RetiredModel => "the model is retired",
         ErrorClass::Overloaded => "provider overloaded",
         ErrorClass::Dropped => "connection dropped",

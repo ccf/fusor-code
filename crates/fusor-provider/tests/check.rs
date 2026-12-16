@@ -38,6 +38,14 @@ fn url(server: &MockServer, suffix: &str) -> Url {
     Url::parse(&format!("{}{suffix}", server.uri())).unwrap()
 }
 
+fn plan_models() -> serde_json::Value {
+    json!({"models": [
+        {"slug": "gpt-6-luna", "display_name": "Luna", "visibility": "list"},
+        {"slug": "hidden-one", "display_name": "H", "visibility": "hide"},
+        {"slug": "no-visibility"}
+    ]})
+}
+
 #[tokio::test]
 async fn anthropic_check_lists_the_keys_models() {
     let server = serve(
@@ -55,6 +63,14 @@ async fn anthropic_check_lists_the_keys_models() {
     let e = bad.check().await.unwrap_err();
     assert_eq!(e.class, ErrorClass::Auth, "{e}");
     assert_eq!(e.status, Some(401));
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(plan_models()))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    assert_eq!(p.check().await.unwrap(), Some(vec![]));
 }
 
 #[tokio::test]
@@ -69,6 +85,37 @@ async fn openai_check_lists_the_keys_models() {
     assert_eq!(p.check().await.unwrap(), Some(vec!["gpt-6-luna".into()]));
     let bad = OpenAiProvider::new(url(&server, ""), SecretString::from("wrong"));
     assert_eq!(bad.check().await.unwrap_err().class, ErrorClass::Auth);
+}
+
+#[tokio::test]
+async fn the_model_list_reads_both_shapes() {
+    let data = json!([{"id": "first"}, {"id": "second"}]);
+    for (body, expected) in [
+        (json!({"data": data}), vec!["first", "second"]),
+        (plan_models(), vec!["gpt-6-luna"]),
+        (
+            json!({"data": data, "models": plan_models()["models"]}),
+            vec!["first", "second"],
+        ),
+        (
+            json!({"data": [], "models": plan_models()["models"]}),
+            vec![],
+        ),
+        (
+            json!({"data": null, "models": plan_models()["models"]}),
+            vec!["gpt-6-luna"],
+        ),
+        (json!({}), vec![]),
+    ] {
+        let server = serve(
+            "/v1/models",
+            ("authorization", format!("Bearer {KEY}")),
+            body,
+        )
+        .await;
+        let p = OpenAiProvider::new(url(&server, ""), SecretString::from(KEY));
+        assert_eq!(p.check().await.unwrap().unwrap(), expected);
+    }
 }
 
 #[tokio::test]
@@ -96,6 +143,14 @@ async fn openrouter_check_tests_the_key_then_lists_models() {
     );
     let bad = OpenRouterProvider::new(url(&server, "/api"), SecretString::from("wrong"), false);
     assert_eq!(bad.check().await.unwrap_err().class, ErrorClass::Auth);
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(plan_models()))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    assert_eq!(p.check().await.unwrap(), Some(vec![]));
 }
 
 /// A server that answers one request with HTTP 200 and then hangs up partway through the

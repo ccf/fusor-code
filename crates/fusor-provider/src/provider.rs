@@ -112,13 +112,14 @@ pub(crate) fn join(base: &Url, segments: &[&str]) -> Result<Url, ProviderError> 
     Ok(url)
 }
 
-/// GETs `url` with `headers` and returns the `id` of each item of the body's `data` list.
+/// GETs `url` with `headers` and reads model ids with the provider's list reader.
 /// A failed request or status is classified by `classify`, as a request's would be.
 pub(crate) async fn list_ids(
     client: &reqwest::Client,
     url: Url,
     headers: HeaderMap,
     classify: fn(Option<u16>, &HeaderMap, &str) -> ErrorClass,
+    read: fn(&serde_json::Value) -> Vec<String>,
 ) -> Result<Vec<String>, ProviderError> {
     let error = |class, status, message: String| ProviderError {
         class,
@@ -158,10 +159,28 @@ pub(crate) async fn list_ids(
             format!("the model list is not JSON: {e}"),
         )
     })?;
-    Ok(v["data"]
+    Ok(read(&v))
+}
+
+pub(crate) fn data_ids(v: &serde_json::Value) -> Vec<String> {
+    v["data"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| m["id"].as_str().map(str::to_owned))
-        .collect())
+        .collect()
+}
+
+/// OpenAI's usual list takes precedence, even when it is empty.
+pub(crate) fn model_ids(v: &serde_json::Value) -> Vec<String> {
+    if v["data"].is_array() {
+        return data_ids(v);
+    }
+    v["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| m["visibility"] == "list")
+        .filter_map(|m| m["slug"].as_str().map(str::to_owned))
+        .collect()
 }

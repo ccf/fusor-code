@@ -60,6 +60,13 @@ impl RequestCache {
         }
     }
 
+    pub fn provider_decided() -> Self {
+        Self {
+            family: TierFamily::ProviderDecided,
+            tier: CacheTier::Auto,
+        }
+    }
+
     /// A split from the provider. A model with just one tier gets both counts there.
     pub fn split_writes(self, short: u64, long: u64) -> CacheWrites {
         let mut writes = CacheWrites::default();

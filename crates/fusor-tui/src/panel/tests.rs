@@ -103,6 +103,25 @@ fn provider_waits_and_pauses_show_with_their_reason() {
 }
 
 #[test]
+fn each_new_class_has_a_hint_and_a_panel_text_and_the_static_hint_names_no_key() {
+    let mut p = Panel::default();
+    let mut ended = row(1, TaskState::Running);
+    ended.paused = Some(ErrorClass::SignInEnded);
+    let mut limited = row(2, TaskState::Running);
+    limited.paused = Some(ErrorClass::PlanLimit);
+    p.update(vec![ended, limited], SystemTime::now());
+    let t = texts(&p, 120);
+    assert!(
+        t[0].contains("running, paused: ChatGPT sign-in ended"),
+        "{t:?}"
+    );
+    assert!(
+        t[1].contains("running, paused: ChatGPT plan limit reached"),
+        "{t:?}"
+    );
+}
+
+#[test]
 fn ended_tasks_drop_off_after_the_next_prompt_and_the_bell_marks_each_stop() {
     let mut p = Panel::default();
     assert!(!p.update(vec![row(1, TaskState::Running)], SystemTime::now()));
