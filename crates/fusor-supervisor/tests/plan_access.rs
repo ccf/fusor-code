@@ -1,4 +1,8 @@
 //! Plan access in a delegating session, with separate scripted providers for each role.
+//!
+//! The scripted provider stands on a plan only in a debug build, so this file is
+//! empty in a release-mode test run.
+#![cfg(debug_assertions)]
 
 mod common;
 
