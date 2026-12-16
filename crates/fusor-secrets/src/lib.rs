@@ -6,8 +6,9 @@
 //!   added with [`Scanner::learn`], each at least [`MIN_KNOWN_LEN`] characters.
 //!   They are matched exactly, anywhere in the text, as
 //!   written and, when that differs, trimmed of leading and trailing ASCII whitespace (a value
-//!   read from a file keeps its newline). All clones redact a learned value in bytes pushed
-//!   after learning it. Bytes already returned by a stream cannot be recalled.
+//!   read from a file keeps its newline). After a value is learned, all clones redact its
+//!   occurrences that begin in bytes a stream has not yet returned. Bytes already returned
+//!   cannot be recalled.
 //! - **Formats** are the token shapes in `rules.rs`, each citing the public page its shape
 //!   comes from, and PEM private-key blocks.
 //!

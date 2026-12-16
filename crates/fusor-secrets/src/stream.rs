@@ -6,8 +6,9 @@ use crate::{Found, Hit, Known, Scanner, rules};
 
 /// With a fixed set of secrets, any chunking gives the same output and hits as
 /// [`Scanner::redact`] over the whole. Each push uses the current set, so a value added
-/// with [`Scanner::learn`] is redacted in bytes pushed afterwards. Bytes already returned
-/// cannot be recalled. The look-back for each chunk is the larger of
+/// with [`Scanner::learn`] is redacted wherever an occurrence begins in bytes not yet
+/// returned. Bytes already returned cannot be recalled, so an occurrence that began in
+/// them keeps its tail. The look-back for each chunk is the larger of
 /// [`crate::MAX_SECRET_BYTES`] and the longest known value.
 ///
 /// A match runs on over any match (known value or format token) that
@@ -97,7 +98,7 @@ impl StreamRedactor {
 
     fn run(&mut self, known: &Known, eof: bool, cut: bool, out: &mut Vec<u8>) {
         loop {
-            if self.pem.is_some() && !self.close_pem(known, eof) {
+            if self.pem.is_some() && !self.close_pem(eof) {
                 return;
             }
             if !self.scan(known, eof, cut, out) {
@@ -208,12 +209,10 @@ impl StreamRedactor {
     /// block closed; if not, keeps only the bytes a footer split across chunks could start
     /// with. A block that a match turned into one and whose footer comes before that match's
     /// end goes on as a match to that end.
-    fn close_pem(&mut self, known: &Known, eof: bool) -> bool {
+    fn close_pem(&mut self, eof: bool) -> bool {
         let mut j = 0;
         while j < self.buf.len() && (eof || self.buf.len() - j >= rules::PEM_LINE_MAX) {
-            if known.starts[usize::from(self.buf[j])]
-                && let Some(len) = rules::pem_footer_at(&self.buf, j)
-            {
+            if let Some(len) = rules::pem_footer_at(&self.buf, j) {
                 let pem = self.pem.take().expect("inside a PEM block");
                 let end = self.offset + j + len;
                 if end < pem.floor {

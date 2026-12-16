@@ -14,8 +14,9 @@ use serde_json::{Map, Value, json};
 
 use crate::credentials::write_whole_via;
 
-pub(crate) const FILE: &str = "chatgpt-auth.json";
-pub(crate) const TMP_FILE: &str = "chatgpt-auth.json.tmp";
+// Git's secret-file check owns the names, so a snapshot can never capture either file.
+pub(crate) const FILE: &str = fusor_git::secret::TOKEN_FILE_NAMES[0];
+pub(crate) const TMP_FILE: &str = fusor_git::secret::TOKEN_FILE_NAMES[1];
 pub(crate) const LOCK_FILE: &str = "chatgpt-auth.lock";
 pub(crate) const HOST_ID_FILE: &str = "host-id";
 pub(crate) const ISSUER: &str = "https://auth.openai.com";
@@ -165,13 +166,20 @@ fn parse(path: &Path, text: &str) -> Result<Record, StoreError> {
         return Err(damaged());
     };
     // A future version need not have any of today's other fields.
-    let version = fields
-        .remove("version")
-        .and_then(|v| v.as_u64())
-        .ok_or_else(damaged)?;
-    if version == 0 {
+    let Some(Value::Number(number)) = fields.remove("version") else {
         return Err(damaged());
-    }
+    };
+    let version = match number.as_u64() {
+        Some(0) => return Err(damaged()),
+        Some(version) => version,
+        // Not a u64: a fraction, a negative, or too large. Only a number above this
+        // version can come from a later Fusor. Rounding up keeps 1.5 above 1, and the
+        // cast saturates.
+        None => match number.as_f64() {
+            Some(float) if float > VERSION as f64 => float.ceil() as u64,
+            _ => return Err(damaged()),
+        },
+    };
     if version > VERSION {
         return Err(StoreError::Newer {
             path: path.to_owned(),
@@ -374,8 +382,27 @@ impl Locked {
         load(&self.fusor_dir)?;
         let path = path(&self.fusor_dir);
         let tmp = tmp_path(&self.fusor_dir);
-        write_whole_via(&path, &tmp, render(record).as_bytes(), 0o600)
+        let text = render(record);
+        // Never write what load would refuse: only forget could remove it again. The
+        // fault is the caller's, not the file's, and the text names no field value.
+        if parse(&path, &text).is_err() {
+            let error = io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refused to write a sign-in record that could not be loaded again",
+            );
+            return Err(StoreError::Io { path, error });
+        }
+        write_whole_via(&path, &tmp, text.as_bytes(), 0o600)
             .map_err(|error| StoreError::Io { path, error })
+    }
+
+    /// Discard even an unreadable record under the lock already held, keeping the
+    /// host ID and the lock file. Try both files before reporting the first failure.
+    pub(crate) fn forget(self) -> Result<bool, StoreError> {
+        let tmp = remove_if_present(tmp_path(&self.fusor_dir));
+        let record = remove_if_present(path(&self.fusor_dir));
+        tmp?;
+        record
     }
 
     /// Return the removed tokens so the caller can compare them to the ones it revoked.
@@ -393,11 +420,10 @@ impl Locked {
     }
 }
 
-/// Discard even an unreadable record, keeping the host ID and the lock file.
+/// [`Locked::forget`] for a caller that holds no lock. Calling it while this
+/// process holds one waits out the whole lock timeout.
 pub(crate) fn forget(fusor_dir: &Path) -> Result<bool, StoreError> {
-    let _locked = lock(fusor_dir)?;
-    remove_if_present(tmp_path(fusor_dir))?;
-    remove_if_present(path(fusor_dir))
+    lock(fusor_dir)?.forget()
 }
 
 fn remove_if_present(path: PathBuf) -> Result<bool, StoreError> {
@@ -744,5 +770,111 @@ mod tests {
             locked.write(&signed_in()).unwrap();
             assert!(locked.load().unwrap() == Some(signed_in()));
         }
+    }
+
+    #[test]
+    fn a_record_that_would_not_load_is_never_written() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let file = path(home);
+        let locked = lock(home).unwrap();
+        locked.write(&signed_in()).unwrap();
+        let before = fs::read(&file).unwrap();
+
+        let mut no_account = signed_in();
+        no_account.account = None;
+        let mut no_tokens = signed_in();
+        no_tokens.tokens = None;
+        let with_tokens = |state| {
+            let mut record = signed_in();
+            record.state = state;
+            record
+        };
+        for record in [
+            no_account,
+            no_tokens,
+            with_tokens(State::Ended),
+            with_tokens(State::SignedOut),
+            with_tokens(State::None),
+        ] {
+            let err = locked.write(&record).err().unwrap();
+            let message = err.to_string();
+            let StoreError::Io { error, .. } = err else {
+                panic!("the file on disk is not at fault");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(!message.contains(ACCESS) && !message.contains(REFRESH));
+            assert!(!message.contains("first") && !message.contains("fake-client"));
+            assert_eq!(fs::read(&file).unwrap(), before);
+            assert!(!tmp_path(home).exists());
+            assert!(locked.load().unwrap() == Some(signed_in()));
+        }
+    }
+
+    #[test]
+    fn forget_works_under_a_lock_already_held() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let locked = lock(home).unwrap();
+        locked.write(&signed_in()).unwrap();
+        plant(&tmp_path(home), "stray", 0o600);
+        let start = Instant::now();
+        assert!(locked.forget().unwrap());
+        assert!(start.elapsed() < LOCK_WAIT);
+        assert!(!path(home).exists());
+        assert!(!tmp_path(home).exists());
+        // The lock is released, and with nothing left neither form finds a record.
+        assert!(!lock_within(home, Duration::ZERO).unwrap().forget().unwrap());
+        assert!(!forget(home).unwrap());
+    }
+
+    #[test]
+    fn forget_removes_the_record_even_when_the_temporary_will_not_go() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let locked = lock(home).unwrap();
+        locked.write(&signed_in()).unwrap();
+        drop(locked);
+        let tmp = tmp_path(home);
+        fs::create_dir(&tmp).unwrap();
+
+        let err = forget(home).err().unwrap();
+        assert!(matches!(&err, StoreError::Io { path, .. } if *path == tmp));
+        assert!(!path(home).exists());
+        assert!(tmp.is_dir());
+    }
+
+    #[test]
+    fn a_version_too_large_to_count_is_newer_not_damaged() {
+        let dir = TempDir::new().unwrap();
+        let file = path(dir.path());
+        let record = |version: &str| {
+            render(&signed_in()).replacen("\"version\": 1,", &format!("\"version\": {version},"), 1)
+        };
+        // Neither fits a u64, and each is greater than this version.
+        for version in ["99999999999999999999999", "1e30", "2.0", "1.5"] {
+            let text = record(version);
+            assert!(text.contains(version));
+            plant(&file, &text, 0o600);
+            let err = load(dir.path()).err().unwrap();
+            assert!(matches!(err, StoreError::Newer { .. }), "{version}");
+            let message = err.to_string();
+            assert!(message.contains("upgrade Fusor"));
+            assert!(!message.contains(version));
+            assert!(!message.contains(ACCESS) && !message.contains(REFRESH));
+        }
+        // No Fusor wrote these: version 1 is the integer 1.
+        for version in ["1.0", "0.5", "-2", "-1e30", "\"2\""] {
+            plant(&file, &record(version), 0o600);
+            let err = load(dir.path()).err().unwrap();
+            assert!(matches!(err, StoreError::Damaged { .. }), "{version}");
+        }
+    }
+
+    #[test]
+    fn the_file_names_are_the_ones_git_treats_as_secret() {
+        assert_eq!([FILE, TMP_FILE], fusor_git::secret::TOKEN_FILE_NAMES);
+        assert_eq!(FILE, "chatgpt-auth.json");
+        assert_eq!(TMP_FILE, "chatgpt-auth.json.tmp");
     }
 }
