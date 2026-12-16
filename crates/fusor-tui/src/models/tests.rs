@@ -741,7 +741,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
 const OPUS_ID: &str = "claude-opus-5-5";
 const SONNET_ID: &str = "claude-sonnet-5-5";
 const FABLE_ID: &str = "claude-fable-5-1";
-const FOOTER: &str = "↑↓ move · ←→ fold · 1-9 jump · enter use this session · esc close";
+const FOOTER: &str = "↑↓ move · ←→ fold · 1-9 jump · / filter · enter use this session · esc close";
 const ROOMY: [&str; 13] = [
     "Select lead",
     "Enter uses your pick for this session only.",
@@ -1038,7 +1038,10 @@ async fn an_unavailable_entry_gives_its_reason_and_changes_nothing() {
 async fn an_entry_that_cannot_be_chosen_drops_the_enter_and_s_hints() {
     let e = env();
     let mut c = without_fable(&e);
-    for footer in [FOOTER, "↑↓ move · ←→ fold · 1-9 jump · esc close"] {
+    for footer in [
+        FOOTER,
+        "↑↓ move · ←→ fold · 1-9 jump · / filter · esc close",
+    ] {
         let screen = rendered(&c.app, 100, 13);
         assert_eq!(screen[12], footer);
         assert!(!screen[12].contains("s this session"));
@@ -1400,7 +1403,7 @@ async fn left_folds_the_provider_and_enter_opens_it() {
     assert_eq!(folded[5], "Anthropic · 5 models");
     assert_eq!(
         folded[7],
-        "↑↓ move · ←→ fold · 1-9 jump · enter open · esc close"
+        "↑↓ move · ←→ fold · 1-9 jump · / filter · enter open · esc close"
     );
     assert!(!has(&folded, "Opus"));
     c.type_str("1sS");
@@ -1411,7 +1414,7 @@ async fn left_folds_the_provider_and_enter_opens_it() {
     assert!(open[6].contains("Opus 5.5 ✓"));
     assert_eq!(
         open[12],
-        "↑↓ move · ←→ fold · 1-9 jump · enter fold · esc close"
+        "↑↓ move · ←→ fold · 1-9 jump · / filter · enter fold · esc close"
     );
     press(&mut c, KeyCode::Enter);
     assert_eq!(rendered(&c.app, 100, 13), folded);
@@ -1710,5 +1713,457 @@ async fn a_change_of_vendor_under_the_open_picker_re_makes_the_list_and_the_area
         &c.committed(),
         "model: already openrouter:openai/gpt-6-luna"
     ));
+    c.quit().await;
+}
+
+const FILTER_FOOTER: &str = "type to filter · ↑↓ move · enter keep · esc clear";
+
+#[tokio::test]
+async fn typing_s_or_a_digit_in_the_filter_chooses_nothing() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.type_str("/s5");
+    c.on_event(Event::Key(KeyEvent::new(
+        KeyCode::Char('S'),
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(rendered(&c.app, 100, 13)[1], "/s5S");
+    let picker = c.app.picker.as_ref().unwrap();
+    assert!(matches!(&picker.cursor, Cursor::Model(m) if m.model == OPUS_ID));
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    assert!(c.app.editor.is_empty());
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_filter_matches_the_name_and_the_id_in_any_case() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.type_str("/SONNET");
+    let one = rendered(&c.app, 100, 13);
+    assert_eq!(one[0], format!("Select lead{:>85}", "1 match"));
+    assert_eq!(one[1], "/SONNET");
+    assert_eq!(one[3], "  ▾ Anthropic");
+    assert_eq!(one[4], ROOMY[7].replace("    4.", "❯   1."));
+    assert_eq!(one[5], "");
+    assert_eq!(
+        one[6],
+        "claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as now"
+    );
+    assert_eq!(one[8], FILTER_FOOTER);
+    // Only the friendly name contains the space and the decimal point.
+    c.type_str(" 5.5");
+    assert_eq!(rendered(&c.app, 100, 13)[3..], one[3..]);
+    press(&mut c, KeyCode::Esc);
+    c.type_str("/5-5");
+    let three = rendered(&c.app, 100, 13);
+    assert_eq!(three[0], format!("Select lead{:>85}", "3 matches"));
+    assert_eq!(three[3], "  ▾ Anthropic");
+    assert_eq!(three[4], ROOMY[6].replace("❯   3.", "    1."));
+    assert_eq!(three[5], ROOMY[7].replace("    4.", "❯   2."));
+    assert_eq!(three[6], ROOMY[8].replacen("5.", "3.", 1));
+    assert_eq!(three[7], "");
+    press(&mut c, KeyCode::Esc);
+    c.type_str("/zzz");
+    c.draw().unwrap();
+    let none = rendered(&c.app, 100, 13);
+    assert_eq!(none[0], format!("Select lead{:>85}", "0 matches"));
+    assert_eq!(
+        none[1..8],
+        [
+            "/zzz",
+            "",
+            "No match",
+            "",
+            "",
+            "",
+            "type to filter · ↑↓ move · esc clear"
+        ]
+    );
+    let y = area(&mut c, 13).y + 3;
+    assert!(
+        c.term.backend().buffer()[(0, y)]
+            .modifier
+            .contains(Modifier::DIM)
+    );
+    press(&mut c, KeyCode::Enter);
+    let kept = rendered(&c.app, 100, 13);
+    assert_eq!(kept[1], "Filter: zzz");
+    assert_eq!(kept[7], "↑↓ move · 1-9 jump · / filter · esc clear filter");
+    for key in [
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Char('1'),
+        KeyCode::Enter,
+    ] {
+        press(&mut c, key);
+        assert_eq!(rendered(&c.app, 100, 13), kept);
+    }
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn enter_keeps_the_filter_and_digits_work_again() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.send("/5-5");
+    assert!(c.app.picker.is_some());
+    let screen = rendered(&c.app, 100, 13);
+    assert_eq!(screen[1], "Filter: 5-5");
+    assert_eq!(
+        screen[10],
+        "↑↓ move · 1-9 jump · / filter · enter use this session · esc clear filter"
+    );
+    press(&mut c, KeyCode::Left);
+    assert_eq!(rendered(&c.app, 100, 13), screen);
+    c.type_str("2");
+    assert_eq!(
+        rendered(&c.app, 100, 13)[5],
+        ROOMY[7].replace("    4.", "❯   2.")
+    );
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().waiting(),
+        Some(model(Anthropic, SONNET_ID))
+    );
+    assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn esc_clears_the_filter_and_a_second_esc_closes() {
+    let e = env();
+    for keep in [false, true] {
+        let mut c = opened(picker_launch(&e, Arc::default()));
+        c.type_str("/5-5");
+        if keep {
+            press(&mut c, KeyCode::Enter);
+        }
+        press(&mut c, KeyCode::Esc);
+        assert!(c.app.picker.is_some());
+        assert_eq!(rendered(&c.app, 100, 13), ROOMY);
+        close_picker(&mut c);
+        assert!(c.app.editor.is_empty());
+        assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_filter_opens_a_folded_provider_and_the_fold_returns() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let original = area(&mut c, 13);
+    press(&mut c, KeyCode::Left);
+    let folded = rendered(&c.app, 100, 13);
+    c.send("/5-5");
+    press(&mut c, KeyCode::Down);
+    assert_eq!(rendered(&c.app, 100, 13)[4], ROOMY[6].replace("3.", "1."));
+    press(&mut c, KeyCode::Up);
+    let open = rendered(&c.app, 100, 13);
+    assert_eq!(open[3], "❯ ▾ Anthropic");
+    assert_eq!(open[8], "Anthropic · 3 models");
+    assert_eq!(open[10], "↑↓ move · 1-9 jump · / filter · esc clear filter");
+    for key in [KeyCode::Enter, KeyCode::Left, KeyCode::Right] {
+        press(&mut c, key);
+        assert_eq!(rendered(&c.app, 100, 13), open);
+    }
+    press(&mut c, KeyCode::Esc);
+    assert_eq!(rendered(&c.app, 100, 13), folded);
+    assert_eq!(area(&mut c, 13), original);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn slash_reopens_a_kept_filter_with_its_text() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.send("/5-5");
+    assert!(c.app.picker.is_some());
+    c.type_str("/");
+    assert_eq!(rendered(&c.app, 100, 13)[1], "/5-5");
+    c.type_str("x");
+    assert_eq!(rendered(&c.app, 100, 13)[1], "/5-5x");
+    press(&mut c, KeyCode::Backspace);
+    press(&mut c, KeyCode::Down);
+    assert_eq!(
+        rendered(&c.app, 100, 13)[5],
+        ROOMY[7].replace("    4.", "❯   2.")
+    );
+    press(&mut c, KeyCode::Up);
+    assert_eq!(rendered(&c.app, 100, 13)[4], ROOMY[6].replace("3.", "1."));
+    press(&mut c, KeyCode::Enter);
+    c.on_event(ctrl('c'));
+    assert!(c.app.picker.is_none());
+    assert!(c.app.editor.is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_filter_line_shows_the_cursor() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let top = area(&mut c, 13).y;
+    c.type_str("/5-5");
+    c.draw().unwrap();
+    assert_eq!(
+        c.term.backend().cursor_position(),
+        Position::new(4, top + 1)
+    );
+    let mut term = ratatui::Terminal::new(TestBackend::new(100, 13)).unwrap();
+    term.draw(|f| assert!(crate::render::render_cursor(&c.app, f)))
+        .unwrap();
+    press(&mut c, KeyCode::Enter);
+    term.draw(|f| assert!(!crate::render::render_cursor(&c.app, f)))
+        .unwrap();
+    assert_eq!(c.term.backend().cursor_position(), Position::new(0, top));
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn only_printable_text_reaches_the_open_filter() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.type_str("//");
+    c.on_event(Event::Paste("S\r\n5\t\u{1b}é".into()));
+    for code in [KeyCode::Left, KeyCode::Right, KeyCode::Delete, KeyCode::Tab] {
+        c.on_event(key(code));
+    }
+    c.on_event(ctrl('d'));
+    assert_eq!(rendered(&c.app, 100, 13)[1], "//S5é");
+    press(&mut c, KeyCode::Backspace);
+    let mut rx = ask(&mut c.app);
+    c.on_event(Event::Paste("hidden".into()));
+    c.app.pause();
+    c.type_str("y");
+    assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
+    assert_eq!(rendered(&c.app, 100, 13)[1], "//S5");
+    assert!(c.app.editor.is_empty());
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_match_count_replaces_the_scrolling_count() {
+    let e = env();
+    let mut l = picker_launch(&e, Arc::default());
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices.models.insert("claude-extra".into(), price);
+    let mut c = opened(l);
+    c.type_str("/CLAUDE");
+    let title = format!("Select lead{:>85}", "6 matches");
+    assert_eq!(rendered(&c.app, 100, 10)[0], title);
+    for _ in 0..3 {
+        press(&mut c, KeyCode::Down);
+    }
+    let last = rendered(&c.app, 100, 10);
+    assert_eq!(last[0], title);
+    assert_eq!(
+        last[7],
+        format!("❯   6. claude-extra{:>77}", "$4 in / $20 out")
+    );
+    press(&mut c, KeyCode::Esc);
+    assert_eq!(
+        rendered(&c.app, 100, 10)[0],
+        format!("Select lead{:>85}", "2-7 of 7")
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_picker_fits_10_rows_and_keeps_its_choice_keys_at_60_columns() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    assert_eq!(
+        rendered(&c.app, 60, 10),
+        [
+            "Select lead",
+            "enter: this session",
+            "  ▾ Anthropic",
+            "    1. Fable 5.2                             $8 in / $40 out",
+            "    2. Fable 5.1                            $10 in / $50 out",
+            "❯   3. Opus 5.5 ✓                            $4 in / $20 out",
+            "    4. Sonnet 5.5                            $2 in / $10 out",
+            "    5. Haiku 5.5                        $0.10 in / $0.50 out",
+            "claude-opus-5-5 · 1,000k window · sent to Anthropic, as now",
+            "↑↓ move · ←→ fold · enter use this session · esc close",
+        ]
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_narrow_picker_drops_the_description_then_the_price() {
+    let e = env();
+    let mut c = without_fable(&e);
+    assert_eq!(
+        rendered(&c.app, 67, 10)[3..8],
+        [
+            "    1. Fable 5.2         Most capable               $8 in / $40 out",
+            "    2. Fable 5.1         Earlier Fable                     no price",
+            "❯   3. Opus 5.5 ✓        For long coding work       $4 in / $20 out",
+            "    4. Sonnet 5.5        Routine work, lower price  $2 in / $10 out",
+            "    5. Haiku 5.5         Fast and cheap        $0.10 in / $0.50 out",
+        ]
+    );
+    assert_eq!(
+        rendered(&c.app, 66, 10)[3..8],
+        [
+            "    1. Fable 5.2                                   $8 in / $40 out",
+            "    2. Fable 5.1                                          no price",
+            "❯   3. Opus 5.5 ✓                                  $4 in / $20 out",
+            "    4. Sonnet 5.5                                  $2 in / $10 out",
+            "    5. Haiku 5.5                              $0.10 in / $0.50 out",
+        ]
+    );
+    assert_eq!(
+        rendered(&c.app, 45, 10)[3..9],
+        [
+            "    1. Fable 5.2              $8 in / $40 out",
+            "    2. Fable 5.1                     no price",
+            "❯   3. Opus 5.5 ✓             $4 in / $20 out",
+            "    4. Sonnet 5.5             $2 in / $10 out",
+            "    5. Haiku 5.5         $0.10 in / $0.50 out",
+            "claude-opus-5-5 · 1,000k window · sent to An…",
+        ]
+    );
+    assert_eq!(
+        rendered(&c.app, 44, 10)[3..9],
+        [
+            "    1. Fable 5.2",
+            "    2. Fable 5.1                    no price",
+            "❯   3. Opus 5.5 ✓",
+            "    4. Sonnet 5.5",
+            "    5. Haiku 5.5",
+            "claude-opus-5-5 · $4 in / $20 out · sent to…",
+        ]
+    );
+    press(&mut c, KeyCode::Up);
+    assert_eq!(
+        rendered(&c.app, 44, 10)[8],
+        "claude-fable-5-1 · no price · add it to ~/.…"
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_narrow_footer_drops_jump_then_filter_then_fold() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    for (width, footer) in [
+        (76, FOOTER),
+        (
+            70,
+            "↑↓ move · ←→ fold · / filter · enter use this session · esc close",
+        ),
+        (60, "↑↓ move · ←→ fold · enter use this session · esc close"),
+        (50, "↑↓ move · enter use this session · esc close"),
+        (44, "↑↓ move · enter use this session · esc close"),
+        (40, "enter use this session · esc close"),
+    ] {
+        assert_eq!(rendered(&c.app, width, 10)[9], footer, "{width}");
+    }
+    c.type_str("/5-5");
+    assert_eq!(
+        rendered(&c.app, 44, 13)[10],
+        "↑↓ move · enter keep · esc clear"
+    );
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(
+        rendered(&c.app, 44, 13)[10],
+        "enter use this session · esc clear filter"
+    );
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn under_80_columns_the_subtitle_is_short() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    assert_eq!(rendered(&c.app, 79, 10)[1], "enter: this session");
+    assert_eq!(
+        rendered(&c.app, 80, 10)[1],
+        "Enter uses your pick for this session only."
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_long_name_is_cut_with_an_ellipsis() {
+    let e = env();
+    let mut l = picker_launch(&e, Arc::default());
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices.models.insert("x".repeat(40), price);
+    let mut c = opened(l);
+    assert_eq!(
+        rendered(&c.app, 100, 14)[9],
+        format!("    6. {}…{:>57}", "x".repeat(31), "$4 in / $20 out")
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_narrow_picker_keeps_the_too_large_reason() {
+    let e = env();
+    let (mut c, _) = large(&e, Arc::new(|m| (m.model == SONNET_ID).then_some(5_000))).await;
+    c.send("/model");
+    press(&mut c, KeyCode::Down);
+    let screen = rendered(&c.app, 44, 10);
+    assert_eq!(screen[6], format!("❯   4. Sonnet 5.5{:>27}", "too large"));
+    assert_eq!(screen[8], "claude-sonnet-5-5 · too large (6,021 of 5,0…");
+    assert_eq!(screen[9], "↑↓ move · enter use this session · esc close");
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_long_filter_keeps_the_cursor_after_the_last_grapheme() {
+    let e = env();
+    let mut c = chat_sized(picker_launch(&e, Arc::default()), 44, 13);
+    c.send("/model");
+    c.type_str("/");
+    c.on_event(Event::Paste(format!("{}♥️", "x".repeat(41))));
+    c.draw().unwrap();
+    let backend = c.term.backend();
+    assert_eq!(backend.cursor_position(), Position::new(43, 1));
+    assert_eq!(backend.buffer()[(0, 1)].symbol(), "/");
+    assert_eq!(backend.buffer()[(41, 1)].symbol(), "♥️");
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_long_name_leaves_space_for_its_reason() {
+    let e = env();
+    let mut l = picker_launch(&e, Arc::default());
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices.models.insert("x".repeat(40), price);
+    l.compact_at = Arc::new(|m| m.model.starts_with('x').then_some(0));
+    let mut c = opened(l);
+    assert_eq!(
+        rendered(&c.app, 44, 14)[9],
+        format!("    6. {}…  too large", "x".repeat(25))
+    );
+    close_picker(&mut c);
     c.quit().await;
 }
