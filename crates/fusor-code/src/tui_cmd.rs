@@ -440,7 +440,7 @@ mod tests {
                         effort: Effort::Medium,
                         cache_intent: CacheIntent::Long,
                         cache_tier: CacheTier::H1,
-                        max_tokens: 1000,
+                        max_tokens: Some(1000),
                         prefix,
                         message_count: 1,
                     },
@@ -456,6 +456,7 @@ mod tests {
                     cost_usd: "0.25".parse().unwrap(),
                     stop: StopReason::EndTurn,
                     duration_ms: 5,
+                    billing: None,
                 },
             )
             .unwrap();

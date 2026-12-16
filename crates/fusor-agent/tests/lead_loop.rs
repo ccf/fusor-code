@@ -1074,6 +1074,84 @@ async fn volatile_env_facts_are_not_in_system_prompt() {
 }
 
 #[tokio::test]
+async fn a_key_session_logs_the_same_fields_and_charges_as_before() {
+    fn keys(value: &Value) -> Vec<&str> {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    let e = env();
+    let script = vec![err(ErrorClass::Overloaded, Some(usage(7))), end("ok")];
+    let (deps, fake, _) = deps_with(
+        &e,
+        script,
+        policy(&e, PermissionMode::Default, true),
+        vec![],
+        None,
+        Arc::new(FakeClock::new()),
+    );
+    let meter = deps.meter.clone();
+    let mut s = Session::new(deps, cfg()).unwrap();
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+
+    let path = e
+        .base
+        .join("fusor/sessions")
+        .join(s.id().to_string())
+        .join("log.jsonl");
+    let log = fs::read_to_string(path).unwrap();
+    let events: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].take())
+        .filter(|event| event["type"] == "model_turn" || event["type"] == "provider_error")
+        .collect();
+    let [error, turn] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(
+        keys(error),
+        ["type", "class", "attempt", "model", "usage", "message"]
+    );
+    assert_eq!(
+        keys(turn),
+        [
+            "type",
+            "model",
+            "request",
+            "message",
+            "usage",
+            "cost_usd",
+            "stop",
+            "duration_ms"
+        ]
+    );
+    assert_eq!(
+        keys(&turn["request"]),
+        [
+            "effort",
+            "cache_intent",
+            "cache_tier",
+            "max_tokens",
+            "prefix",
+            "message_count"
+        ]
+    );
+    assert_eq!(turn["request"]["max_tokens"], requests[1].max_tokens);
+    let cost = turn_cost(&price(), &usage(10));
+    assert_eq!(turn["cost_usd"], json!(cost));
+    let total = turn_cost(&price(), &usage(7)) + cost;
+    assert_eq!(meter.spent(), total);
+    assert_eq!(s.spend_usd(), total);
+}
+
+#[tokio::test]
 async fn every_turn_logged_with_usage_and_cost() {
     let e = env();
     let u1 = Usage {
@@ -1120,7 +1198,7 @@ async fn every_turn_logged_with_usage_and_cost() {
         assert_eq!(request.effort, Effort::Medium);
         assert_eq!(request.cache_intent, CacheIntent::Long);
         assert_eq!(request.cache_tier, CacheTier::H1);
-        assert_eq!(request.max_tokens, 64_000);
+        assert_eq!(request.max_tokens, Some(64_000));
         assert_eq!(request.message_count as usize, reqs[i].messages.len());
     }
     assert_eq!(turns[0].4, StopReason::ToolUse);
@@ -1167,6 +1245,7 @@ async fn failed_attempt_usage_counts_toward_spend() {
         model: Some(cfg().model),
         usage: Some(usage(2_400)),
         message: Some("scripted failure".into()),
+        billing: None,
     }));
 
     // Every attempt fails: each attempt's usage is charged once, and the final error is not

@@ -866,7 +866,7 @@ fn turn_on(
             effort: Effort::Medium,
             cache_intent: tier.intent(),
             cache_tier: tier,
-            max_tokens: 64_000,
+            max_tokens: Some(64_000),
             prefix,
             message_count: 1,
         },
@@ -881,6 +881,7 @@ fn turn_on(
         cost_usd: Decimal::new(1, 3),
         stop: StopReason::ToolUse,
         duration_ms: ms,
+        billing: None,
     };
     (ended, event)
 }
@@ -1300,6 +1301,7 @@ fn a_failed_attempt_after_a_model_switch_is_priced_at_the_switched_model() {
             ..Usage::default()
         }),
         message: None,
+        billing: None,
     };
     let id = one_task_fixture(
         &env,
@@ -1335,6 +1337,7 @@ fn stats_billed_failed_requests_in_an_abandoned_takeover_are_wasted() {
                     ..Usage::default()
                 }),
                 message: None,
+                billing: None,
             },
         )
     };
@@ -1698,6 +1701,7 @@ fn failed(at: Timestamp, input: u64) -> (Timestamp, LogEvent) {
             ..Usage::default()
         }),
         message: None,
+        billing: None,
     };
     (at, e)
 }
@@ -1815,6 +1819,7 @@ fn an_unbilled_summary_failure_ends_the_compaction() {
                     model: None,
                     usage: None,
                     message: None,
+                    billing: None,
                 },
             ),
             failed(at(13), 1_000_000),

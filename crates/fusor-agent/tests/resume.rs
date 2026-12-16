@@ -255,6 +255,97 @@ async fn resumed_session_sends_the_old_history() {
 }
 
 #[test]
+fn a_resumed_session_starts_with_metered_spend_only() {
+    use fusor_protocol::{Billing, ErrorClass, Timestamp};
+    use fusor_provider::pricing::turn_cost;
+
+    let e = env();
+    let model = |name: &str| ModelRef {
+        provider: ProviderId::OpenAi,
+        model: name.into(),
+    };
+    let cfg = LeadConfig {
+        model: model("gpt-6-luna"),
+        ..cfg()
+    };
+    let meta = cfg.meta(
+        &e.root,
+        &e.root,
+        true,
+        Timestamp::now(),
+        AgentRole::Lead,
+        None,
+    );
+    let (id, lock) = e.store.create_session(&meta).unwrap();
+    let prefix = e
+        .store
+        .put_blob(&lock, br#"{"tools":[],"system":[]}"#)
+        .unwrap();
+    let turn = |billing: Option<Billing>, cost_usd, message_count| LogEvent::ModelTurn {
+        model: cfg.model.model.clone(),
+        request: RequestMeta {
+            effort: cfg.effort,
+            cache_intent: cfg.cache_intent,
+            cache_tier: if billing.is_some() {
+                CacheTier::Auto
+            } else {
+                cfg.cache_tier()
+            },
+            max_tokens: billing.is_none().then_some(cfg.max_tokens),
+            prefix: prefix.clone(),
+            message_count,
+        },
+        message: Message {
+            role: Role::Assistant,
+            content: vec![text("ok")],
+        },
+        usage: usage(),
+        cost_usd,
+        stop: StopReason::EndTurn,
+        duration_ms: 1,
+        billing,
+    };
+    let failure = |model, billing| LogEvent::ProviderError {
+        class: ErrorClass::Overloaded,
+        attempt: 1,
+        model: Some(model),
+        usage: Some(usage()),
+        message: None,
+        billing,
+    };
+    let metered = Decimal::new(50, 2);
+    let marked = Some(Billing::Plan);
+    for event in [
+        LogEvent::SessionStarted { meta },
+        turn(None, metered, 0),
+        turn(marked, Decimal::new(999, 2), 1),
+        failure(cfg.model.clone(), marked),
+        failure(model("no-such-model"), marked),
+        failure(cfg.model.clone(), None),
+    ] {
+        e.store.append(&lock, &event).unwrap();
+    }
+    drop(lock);
+
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (mut d, _) = deps(&e, vec![], Some(created));
+    d.provider = Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi));
+    d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    let cost = turn_cost(d.prices.require_ref(&cfg.model).unwrap(), &usage());
+    assert!(cost > Decimal::ZERO);
+    let session = Session::resume(d, cfg).unwrap();
+    assert_eq!(session.spend_usd(), metered + cost);
+    assert!(matches!(
+        events(&e.store, &id).last(),
+        Some(LogEvent::SessionResumed { .. })
+    ));
+    let requests = rebuild_requests(&e.store, &id).unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].max_tokens, LeadConfig::DEFAULT_MAX_TOKENS);
+    assert_eq!(requests[1].max_tokens, 0);
+}
+
+#[test]
 fn an_old_openai_log_restores_the_same_spend() {
     let e = env();
     let log = include_str!("fixtures/old_openai.jsonl");
@@ -467,7 +558,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
                 effort: Effort::Medium,
                 cache_intent: CacheIntent::Long,
                 cache_tier: CacheTier::H1,
-                max_tokens: 1000,
+                max_tokens: Some(1000),
                 prefix,
                 message_count: 1,
             },
@@ -476,6 +567,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
             cost_usd: Decimal::ZERO,
             stop: StopReason::ToolUse,
             duration_ms: 5,
+            billing: None,
         },
         LogEvent::ToolCall {
             id: "t1".into(),

@@ -22,7 +22,7 @@ pub use prompt::{
     DELEGATION_PROMPT, SIDEKICK_PROMPT, env_facts, lead_system_prompt, sidekick_system,
     system_prompt,
 };
-pub use rebuild::{billed_attempts, billed_costs, rebuild_requests};
+pub use rebuild::{billed_attempts, billed_costs, has_plan_records, rebuild_requests};
 pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{
     CreatedSession, LeadConfig, ModelSwitch, Session, SessionDeps, SessionError, SwitchRequest,

@@ -103,6 +103,27 @@ fn provider(server: &MockServer, source: &Arc<Script>) -> OpenAiProvider {
     OpenAiProvider::plan_at_loopback(Url::parse(&server.uri()).unwrap(), source.clone())
 }
 
+#[test]
+fn only_a_plan_provider_reports_plan_access() {
+    use fusor_provider::Access;
+    use fusor_provider::anthropic::AnthropicProvider;
+    use fusor_provider::openrouter::OpenRouterProvider;
+
+    let url = Url::parse("http://127.0.0.1:12345").unwrap();
+    let source = Script::new(&[], &[]);
+    let provider = OpenAiProvider::plan_at_loopback(url.clone(), source.clone());
+    assert_eq!(provider.access(), Access::Plan);
+    assert!(source.calls.lock().unwrap().is_empty());
+
+    let key = SecretString::from("fake-key");
+    let openai = OpenAiProvider::new(url.clone(), key.clone());
+    let anthropic = AnthropicProvider::new(url.clone(), key.clone());
+    let router = OpenRouterProvider::new(url, key, false);
+    assert_eq!(openai.access(), Access::Metered);
+    assert_eq!(anthropic.access(), Access::Metered);
+    assert_eq!(router.access(), Access::Metered);
+}
+
 fn completed() -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_raw(
         "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",

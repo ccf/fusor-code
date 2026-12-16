@@ -1307,7 +1307,7 @@ mod tests {
                     effort: meta.effort,
                     cache_intent: meta.cache_intent,
                     cache_tier: meta.cache_tier,
-                    max_tokens: 1000,
+                    max_tokens: Some(1000),
                     prefix: launch.store.put_blob(session.lock(), b"prefix").unwrap(),
                     message_count: 0,
                 },
@@ -1319,6 +1319,7 @@ mod tests {
                 cost_usd: "0.50".parse().unwrap(),
                 stop: StopReason::EndTurn,
                 duration_ms: 1,
+                billing: None,
             };
             for event in [LogEvent::SessionStarted { meta }, turn] {
                 launch.store.append(session.lock(), &event).unwrap();
@@ -1383,6 +1384,7 @@ mod tests {
                         ..Usage::default()
                     }),
                     message: None,
+                    billing: None,
                 },
             )
             .unwrap();

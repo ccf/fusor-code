@@ -736,6 +736,7 @@ async fn restored_spend_counts_a_billed_failed_attempt() {
         model: None,
         usage,
         message: None,
+        billing: None,
     };
     let usage = Usage {
         input: 10_000,
@@ -784,6 +785,7 @@ async fn restored_spend_prices_a_failed_attempt_at_its_own_model() {
             ..Usage::default()
         }),
         message: None,
+        billing: None,
     };
     e.store.append(lock, &failed).unwrap();
     let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);

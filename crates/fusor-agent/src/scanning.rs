@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fusor_protocol::{ErrorClass, ProviderId};
-use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
+use fusor_provider::{Access, ModelRequest, Provider, ProviderError, StreamEvent};
 use fusor_secrets::{Hit, Redacted, Scanner};
 use fusor_tools::envelope::MAX_ATTR_CHARS;
 use futures::stream::BoxStream;
@@ -27,6 +27,14 @@ pub struct ScanningProvider {
 impl Provider for ScanningProvider {
     fn id(&self) -> ProviderId {
         self.inner.id()
+    }
+
+    fn access(&self) -> Access {
+        self.inner.access()
+    }
+
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        self.inner.check().await
     }
 
     /// Refuses with `Invalid`, naming the variable and never the value, before anything is
@@ -194,4 +202,46 @@ fn nonce(rest: &str) -> Option<&str> {
     let n = rest.get(..32)?;
     (n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && rest[32..].starts_with('"'))
         .then_some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FakeProvider;
+
+    struct WithModels;
+
+    #[async_trait]
+    impl Provider for WithModels {
+        fn id(&self) -> ProviderId {
+            ProviderId::OpenAi
+        }
+
+        async fn stream(
+            &self,
+            _: &ModelRequest,
+        ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+            panic!("checking models must not stream a turn")
+        }
+
+        async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+            Ok(Some(vec!["m".into()]))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wrapper_reports_its_inner_providers_access_and_forwards_the_check() {
+        let wrap = |inner: Arc<dyn Provider>| ScanningProvider {
+            inner,
+            scanner: Arc::new(Scanner::empty()),
+        };
+        let scripted = wrap(Arc::new(FakeProvider::new(vec![]).on_plan()));
+        assert_eq!(scripted.access(), Access::Plan);
+        let key = wrap(Arc::new(FakeProvider::new(vec![])));
+        assert_eq!(key.access(), Access::Metered);
+        assert_eq!(
+            wrap(Arc::new(WithModels)).check().await,
+            Ok(Some(vec!["m".into()]))
+        );
+    }
 }

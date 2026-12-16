@@ -78,10 +78,23 @@ impl fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// Who pays for a request this provider serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// An API key billed per token. Dollar budgets count these requests.
+    Metered,
+    /// The person's ChatGPT plan. Fusor cannot price these requests.
+    Plan,
+}
+
 /// A model provider that streams responses.
 #[async_trait]
 pub trait Provider: Send + Sync {
     fn id(&self) -> ProviderId;
+
+    fn access(&self) -> Access {
+        Access::Metered
+    }
 
     /// Sends `req` and returns its event stream. An error before the response starts
     /// returns `Err`; an error mid-stream is the stream's last item.
