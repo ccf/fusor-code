@@ -338,6 +338,23 @@ pub enum LogEvent {
         messages: u32,
         message: Message,
     },
+    /// The lead's or the sidekicks' model changed. Written to the lead's log when the change
+    /// takes effect, before the first request that uses it.
+    ModelSwitch {
+        role: AgentRole,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<ModelRef>,
+        to: ModelRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fusion: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        prompt_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimate_usd: Option<Decimal>,
+        #[serde(default)]
+        confirmed: bool,
+    },
 }
 
 /// Why the lead compacts.
@@ -348,6 +365,8 @@ pub enum CompactionReason {
     Threshold,
     /// The provider refused a request as too long for the context window.
     Overflow,
+    /// A person asked for it before a model change.
+    Requested,
 }
 
 /// An inbox event that never reached the model.

@@ -10,3 +10,4 @@
 {"type":"session_ended","outcome":{"paused":{"class":"spend_cap"}}}
 {"type":"session_ended","outcome":{"failed":{"class":"auth"}}}
 {"type":"session_resumed","model":{"provider":"openai","model":"gpt-5.5"},"fusor_version":"0.0.1"}
+{"type":"model_switch","role":"lead","from":{"provider":"openai","model":"gpt-5.5"},"to":{"provider":"openai","model":"gpt-6-luna"},"fusion":"luna+sonnet","profile":"work","prompt_tokens":42000,"estimate_usd":"0.42","confirmed":true}

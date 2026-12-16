@@ -10,12 +10,13 @@ mod prompt;
 mod rebuild;
 pub mod scanning;
 mod session;
+pub mod size;
 
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
 pub use compact::{COMPACT_INSTRUCTION, Compactor, compact_at};
 pub use fake::{FakeProvider, HeldProvider, ScriptedTurn};
 pub use inbox::{Inbox, LeadEvent, Pause, SafePoint, TurnInterrupt};
-pub use live::LiveEvent;
+pub use live::{LiveEvent, SwitchDrop};
 pub use meter::SpendMeter;
 pub use prompt::{
     DELEGATION_PROMPT, SIDEKICK_PROMPT, env_facts, lead_system_prompt, sidekick_system,
@@ -24,6 +25,6 @@ pub use prompt::{
 pub use rebuild::{billed_attempts, billed_costs, rebuild_requests};
 pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{
-    CreatedSession, LeadConfig, ModelSwitch, Session, SessionDeps, SessionError, TurnOutcome,
-    refused,
+    CreatedSession, LeadConfig, ModelSwitch, Session, SessionDeps, SessionError, SwitchRequest,
+    TurnOutcome, refused,
 };

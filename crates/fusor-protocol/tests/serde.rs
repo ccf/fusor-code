@@ -2,9 +2,9 @@ use std::time::Duration;
 
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, AskClass, BlobRef, CacheIntent, CacheTier, CacheWrites, ContentBlock, Decision,
-    Effort, ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId,
-    RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Usage,
+    AgentRole, AskClass, BlobRef, CacheIntent, CacheTier, CacheWrites, CompactionReason,
+    ContentBlock, Decision, Effort, ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef,
+    ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Usage,
 };
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
@@ -572,6 +572,22 @@ fn log_events_match_golden_lines() {
             },
             fusor_version: "0.0.1".into(),
         },
+        LogEvent::ModelSwitch {
+            role: AgentRole::Lead,
+            from: Some(ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-5.5".into(),
+            }),
+            to: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-6-luna".into(),
+            },
+            fusion: Some("luna+sonnet".into()),
+            profile: Some("work".into()),
+            prompt_tokens: 42_000,
+            estimate_usd: Some(Decimal::new(42, 2)),
+            confirmed: true,
+        },
     ];
     let lines: Vec<&str> = include_str!("fixtures/log_events.jsonl").lines().collect();
     assert_eq!(lines.len(), expected.len());
@@ -598,6 +614,42 @@ fn log_events_match_golden_lines() {
             );
         assert_eq!(serde_json::to_string(&got).unwrap(), current);
     }
+}
+
+#[test]
+fn a_model_switch_record_reads_without_its_optional_fields() {
+    let line = r#"{"type":"model_switch","role":"sidekick","to":{"provider":"openai","model":"gpt-6-luna"},"prompt_tokens":0}"#;
+    let event: LogEvent = serde_json::from_str(line).unwrap();
+    assert_eq!(
+        event,
+        LogEvent::ModelSwitch {
+            role: AgentRole::Sidekick,
+            from: None,
+            to: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-6-luna".into(),
+            },
+            fusion: None,
+            profile: None,
+            prompt_tokens: 0,
+            estimate_usd: None,
+            confirmed: false,
+        }
+    );
+    let wire = serde_json::to_value(event).unwrap();
+    for key in ["from", "fusion", "profile", "estimate_usd"] {
+        assert!(wire.get(key).is_none());
+    }
+}
+
+#[test]
+fn a_requested_compaction_serializes_as_requested() {
+    let reason = CompactionReason::Requested;
+    assert_eq!(serde_json::to_value(reason).unwrap(), json!("requested"));
+    assert_eq!(
+        serde_json::from_value::<CompactionReason>(json!("requested")).unwrap(),
+        reason
+    );
 }
 
 /// The two optional fields the resume fixes and the failed-attempt fix added: written when

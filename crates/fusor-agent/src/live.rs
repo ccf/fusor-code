@@ -1,10 +1,20 @@
 //! What a running session shows as it happens, for a terminal UI (Ruling T8).
 
-use fusor_protocol::{CompactionReason, Decision, ErrorClass, ProviderId, Timestamp, Usage};
+use fusor_protocol::{
+    CompactionReason, Decision, ErrorClass, ModelRef, ProviderId, Timestamp, Usage,
+};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::inbox::Pause;
+
+/// Why a requested model change did not take effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchDrop {
+    TooLarge,
+    StillTooLarge,
+    CompactionFailed,
+}
 
 /// One thing a session did, sent on `SessionDeps.live` as it happens. The channel is
 /// unbounded, so the session never waits on whoever reads it, and a dropped receiver changes
@@ -59,6 +69,20 @@ pub enum LiveEvent {
     CompactionStarted { reason: CompactionReason },
     /// The summary replaced the history (`accepted`), or the history was kept.
     CompactionDone { accepted: bool },
+    /// The lead changed models, or went back after a refused first request.
+    ModelSwitched {
+        from: ModelRef,
+        to: ModelRef,
+        undone: bool,
+    },
+    /// The conversation did not fit. The lead stays on `kept`.
+    ModelSwitchDropped {
+        to: ModelRef,
+        kept: ModelRef,
+        size: u64,
+        limit: u64,
+        why: SwitchDrop,
+    },
     /// The provider's rate limit asked for a wait, which the session now waits out before
     /// it sends again.
     RateLimitWait {

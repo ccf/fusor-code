@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use fusor_agent::{
     COMPACT_INSTRUCTION, Compactor, DenyAll, FakeProvider, HeldProvider, Inbox, LeadConfig,
-    LeadEvent, LiveEvent, Pause, SafePoint, ScriptedTurn, Session, SessionDeps, SpendMeter,
-    TurnInterrupt, TurnOutcome, compact_at, rebuild_requests,
+    LeadEvent, LiveEvent, ModelSwitch, Pause, SafePoint, ScriptedTurn, Session, SessionDeps,
+    SpendMeter, SwitchDrop, SwitchRequest, TurnInterrupt, TurnOutcome, compact_at,
+    rebuild_requests, size,
 };
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
@@ -19,6 +20,7 @@ use fusor_protocol::{
     AgentRole, CacheIntent, CacheTier, CompactionReason, ContentBlock, Effort, ErrorClass,
     LogEvent, Message, ModelRef, ProviderId, Role, StopReason, Usage,
 };
+use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
 use fusor_provider::retry::{FakeClock, RetryPolicy};
 use fusor_provider::{ModelRequest, Provider, ProviderError};
@@ -31,6 +33,20 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const MODEL: &str = "claude-opus-5-5";
+const OTHER: &str = "claude-sonnet-5-5";
+const NO_WINDOW: &str = "claude-haiku-5-5";
+const WINDOW: u64 = 200_000;
+
+fn model(name: &str) -> ModelRef {
+    ModelRef {
+        provider: ProviderId::Anthropic,
+        model: name.into(),
+    }
+}
+
+fn change(to: &str, at: Option<u64>) -> SwitchRequest {
+    SwitchRequest::new(model(to), CacheIntent::Short, at)
+}
 
 /// The threshold every threshold test sets: a turn whose prompt holds this many tokens
 /// compacts at the next safe point.
@@ -75,6 +91,16 @@ fn prices() -> PriceTable {
             context_window: Some(1_000_000),
         },
     );
+    for (name, window) in [(OTHER, Some(WINDOW)), (NO_WINDOW, None)] {
+        let mut price = models[MODEL].clone();
+        price.context_window = window;
+        // A different rate, so a turn charged at the wrong model's price shows in the spend.
+        if name == OTHER {
+            price.base.input = d("3");
+            price.base.output = d("15");
+        }
+        models.insert(name.into(), price);
+    }
     PriceTable {
         as_of: fusor_protocol::timestamp::parse_date("2026-11-01").unwrap(),
         source: "test".into(),
@@ -121,6 +147,7 @@ impl Compactor for Unreadable {
 }
 
 struct Opts {
+    after_first: Option<SwitchRequest>,
     compact_at: Option<u64>,
     compactor: Option<Arc<dyn Compactor>>,
     on_demand: Option<OnDemand>,
@@ -132,6 +159,7 @@ struct Opts {
 impl Default for Opts {
     fn default() -> Self {
         Self {
+            after_first: None,
             compact_at: Some(AT),
             compactor: None,
             on_demand: None,
@@ -139,6 +167,24 @@ impl Default for Opts {
             inbox: None,
             interrupt: None,
         }
+    }
+}
+
+/// Run an action once, after the first tool round and before its results are flushed.
+#[derive(Default)]
+struct AtSafePoint(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[async_trait]
+impl Inbox for AtSafePoint {
+    async fn at_safe_point(&self) -> SafePoint {
+        if let Some(action) = self.0.lock().unwrap().take() {
+            action();
+        }
+        SafePoint::default()
+    }
+
+    async fn wait(&self, why: Pause, _cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        (why == Pause::Interrupted).then(|| vec![LeadEvent::human("go on")])
     }
 }
 
@@ -165,7 +211,12 @@ fn session(
     (session_on(e, fake.clone(), o), fake)
 }
 
-fn session_on(e: &Env, provider: Arc<dyn Provider>, o: Opts) -> Session {
+fn session_on(e: &Env, provider: Arc<dyn Provider>, mut o: Opts) -> Session {
+    let point = Arc::new(AtSafePoint::default());
+    if o.after_first.is_some() {
+        assert!(o.inbox.is_none());
+        o.inbox = Some(point.clone());
+    }
     let deps = SessionDeps {
         provider,
         tools: ToolRegistry::m0_default(),
@@ -202,7 +253,17 @@ fn session_on(e: &Env, provider: Arc<dyn Provider>, o: Opts) -> Session {
         compactor: o.compactor,
         interrupt: o.interrupt,
     };
-    Session::new(deps, cfg(o.compact_at)).unwrap()
+    let s = Session::new(deps, cfg(o.compact_at)).unwrap();
+    if let Some(request) = o.after_first {
+        let switch = s.model_switch();
+        let store = e.store.clone();
+        let id = *s.id();
+        *point.0.lock().unwrap() = Some(Box::new(move || {
+            switch.request(request).unwrap();
+            assert!(switches(&events(&store, &id)).is_empty());
+        }));
+    }
+    s
 }
 
 /// On-demand instructions for the project, which load a nested `CLAUDE.md` on a read below it.
@@ -333,9 +394,924 @@ fn completed(s: &str) -> TurnOutcome {
     TurnOutcome::Completed { text: s.into() }
 }
 
+fn switches(log: &[LogEvent]) -> Vec<(&str, &str)> {
+    log.iter()
+        .filter_map(|event| match event {
+            LogEvent::ModelSwitch { from, to, .. } => {
+                Some((from.as_ref().unwrap().model.as_str(), to.model.as_str()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn live_events(rx: &mut mpsc::UnboundedReceiver<LiveEvent>) -> Vec<LiveEvent> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+#[tokio::test]
+async fn a_switch_writes_one_model_switch_record_when_it_takes_effect() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let estimate = Decimal::new(42, 2);
+    let (mut s, fake) = session(
+        &e,
+        vec![read("r1", "f.txt", 100), end("done")],
+        Opts {
+            after_first: Some(SwitchRequest {
+                profile: Some("work".into()),
+                confirmed: true,
+                estimate_usd: Some(estimate),
+                ..change(OTHER, None)
+            }),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].model, MODEL);
+    assert_eq!(reqs[1].model, OTHER);
+    assert_eq!(reqs[1].cache_intent, CacheIntent::Short);
+    let added = &reqs[1].messages[reqs[0].messages.len()..];
+    let log = events(&e.store, s.id());
+    let turns: Vec<_> = log
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                LogEvent::ModelTurn { .. } | LogEvent::ModelSwitch { .. }
+            )
+        })
+        .collect();
+    assert!(matches!(
+        turns.as_slice(),
+        [
+            LogEvent::ModelTurn { .. },
+            LogEvent::ModelSwitch { .. },
+            LogEvent::ModelTurn { .. }
+        ]
+    ));
+    assert_eq!(
+        turns[1],
+        &LogEvent::ModelSwitch {
+            role: AgentRole::Lead,
+            from: Some(model(MODEL)),
+            to: model(OTHER),
+            fusion: None,
+            profile: Some("work".into()),
+            prompt_tokens: 100 + size::tokens(size::message_bytes(added)),
+            estimate_usd: Some(estimate),
+            confirmed: true,
+        }
+    );
+    assert!(live_events(&mut rx).contains(&LiveEvent::ModelSwitched {
+        from: model(MODEL),
+        to: model(OTHER),
+        undone: false,
+    }));
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+}
+
+#[tokio::test]
+async fn a_switch_recomputes_compact_at() {
+    for (old, new, compacts) in [(Some(AT), Some(100 * AT), false), (None, Some(AT), true)] {
+        let e = env();
+        let mut script = vec![read("r1", "f.txt", 100), read("r2", "f.txt", 2 * AT)];
+        if compacts {
+            script.push(summary("SUMMARY", 2 * AT, 10));
+        }
+        script.push(end("done"));
+        let (mut s, fake) = session(
+            &e,
+            script,
+            Opts {
+                compact_at: old,
+                after_first: Some(change(OTHER, new)),
+                ..Opts::default()
+            },
+        );
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        let reqs = fake.requests();
+        assert_eq!(reqs[1].model, OTHER);
+        assert_eq!(reqs[2].model, OTHER);
+        assert_eq!(reqs[2].messages.last() == Some(&instruction()), compacts);
+        assert_eq!(
+            started(&events(&e.store, s.id())).len(),
+            usize::from(compacts)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_switch_can_be_replaced_or_cancelled() {
+    for cancel in [false, true] {
+        let e = env();
+        let (mut s, fake) = session(&e, vec![end("done")], Opts::default());
+        let switch = s.model_switch();
+        switch.request(change(OTHER, None)).unwrap();
+        assert!(switch.request(change("unpriced", None)).is_err());
+        assert_eq!(switch.waiting(), Some(model(OTHER)));
+        if cancel {
+            assert!(switch.cancel());
+            assert!(!switch.cancel());
+            assert_eq!(switch.waiting(), None);
+        } else {
+            switch.request(change(NO_WINDOW, None)).unwrap();
+            assert_eq!(switch.waiting(), Some(model(NO_WINDOW)));
+        }
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        assert_eq!(switch.waiting(), None);
+        let log = events(&e.store, s.id());
+        if cancel {
+            assert!(switches(&log).is_empty());
+            assert_eq!(fake.requests()[0].model, MODEL);
+        } else {
+            assert_eq!(switches(&log), [(MODEL, NO_WINDOW)]);
+            assert_eq!(fake.requests()[0].model, NO_WINDOW);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_switch_to_the_model_in_use_writes_no_record() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut s, fake) = session(
+        &e,
+        vec![end("done")],
+        Opts {
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    s.model_switch().request(change(MODEL, Some(1))).unwrap();
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    assert!(switches(&events(&e.store, s.id())).is_empty());
+    assert_eq!(fake.requests()[0].cache_intent, CacheIntent::Long);
+    assert!(!live_events(&mut rx).iter().any(|event| matches!(
+        event,
+        LiveEvent::ModelSwitched { .. } | LiveEvent::ModelSwitchDropped { .. }
+    )));
+}
+
+#[tokio::test]
+async fn a_switch_too_large_for_the_new_model_is_dropped() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut s, fake) = session(
+        &e,
+        vec![read("r1", "f.txt", 2 * AT), end("done")],
+        Opts {
+            compact_at: None,
+            after_first: Some(change(OTHER, Some(AT))),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    assert!(switches(&events(&e.store, s.id())).is_empty());
+    let reqs = fake.requests();
+    assert_eq!(reqs[1].model, MODEL);
+    let added = &reqs[1].messages[reqs[0].messages.len()..];
+    assert!(
+        live_events(&mut rx).contains(&LiveEvent::ModelSwitchDropped {
+            to: model(OTHER),
+            kept: model(MODEL),
+            size: 2 * AT + size::tokens(size::message_bytes(added)),
+            limit: AT,
+            why: SwitchDrop::TooLarge,
+        })
+    );
+}
+
+/// Run one tool round, then ask for OTHER with `limit` as its threshold.
+async fn change_at_limit(limit: u64) -> (Vec<LogEvent>, Vec<LiveEvent>) {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut s, _) = session(
+        &e,
+        vec![read("r1", "f.txt", 100), end("done")],
+        Opts {
+            compact_at: None,
+            after_first: Some(change(OTHER, Some(limit))),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    (events(&e.store, s.id()), live_events(&mut rx))
+}
+
+#[tokio::test]
+async fn a_size_equal_to_the_limit_drops_the_change_and_one_under_applies() {
+    let dropped = |live: &[LiveEvent]| {
+        live.iter().find_map(|event| match event {
+            LiveEvent::ModelSwitchDropped { size, limit, .. } => Some((*size, *limit)),
+            _ => None,
+        })
+    };
+    // A limit of one only measures the history.
+    let (_, live) = change_at_limit(1).await;
+    let (size, _) = dropped(&live).unwrap();
+    assert!(size > 100);
+
+    let (log, live) = change_at_limit(size).await;
+    assert_eq!(dropped(&live), Some((size, size)));
+    assert!(switches(&log).is_empty());
+
+    let (log, live) = change_at_limit(size + 1).await;
+    assert_eq!(dropped(&live), None);
+    assert!(log.iter().any(|event| matches!(
+        event,
+        LogEvent::ModelSwitch { to, prompt_tokens, .. }
+            if *to == model(OTHER) && *prompt_tokens == size
+    )));
+}
+
+#[tokio::test]
+async fn with_no_threshold_the_size_is_compared_with_the_window() {
+    for to in [OTHER, NO_WINDOW] {
+        let e = env();
+        let (mut s, fake) = session(
+            &e,
+            vec![read("r1", "f.txt", 2 * WINDOW), end("done")],
+            Opts {
+                compact_at: None,
+                after_first: Some(change(to, None)),
+                ..Opts::default()
+            },
+        );
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        let log = events(&e.store, s.id());
+        if to == OTHER {
+            assert_eq!(fake.requests()[1].model, MODEL);
+            assert!(switches(&log).is_empty());
+        } else {
+            assert_eq!(fake.requests()[1].model, NO_WINDOW);
+            assert_eq!(switches(&log), [(MODEL, NO_WINDOW)]);
+        }
+    }
+}
+
+fn compact_first(limit: u64, live: mpsc::UnboundedSender<LiveEvent>) -> Opts {
+    Opts {
+        compact_at: Some(200 * AT),
+        after_first: Some(SwitchRequest {
+            compact_first: true,
+            ..change(OTHER, Some(limit))
+        }),
+        live: Some(live),
+        ..Opts::default()
+    }
+}
+
+fn compact_first_script() -> Vec<Result<ScriptedTurn, ProviderError>> {
+    vec![
+        read("r1", "f.txt", 100 * AT),
+        summary("SUMMARY", 100 * AT, 10),
+        end("done"),
+    ]
+}
+
+#[tokio::test]
+async fn compact_first_runs_on_the_old_model_before_the_switch() {
+    let e = env();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (mut s, fake) = session(&e, compact_first_script(), compact_first(50 * AT, tx));
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[1].model, MODEL);
+    assert_eq!(reqs[1].cache_intent, CacheIntent::Long);
+    assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+    assert_eq!(reqs[2].model, OTHER);
+    assert_eq!(reqs[2].messages.len(), 1);
+    assert_eq!(
+        texts(&reqs[2].messages[0])[0],
+        "<fusor_summary>\nSUMMARY\n</fusor_summary>"
+    );
+    let log = events(&e.store, s.id());
+    let changes: Vec<_> = log
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                LogEvent::CompactionStarted { .. }
+                    | LogEvent::HistoryReplaced { .. }
+                    | LogEvent::ModelSwitch { .. }
+            )
+        })
+        .collect();
+    let [
+        LogEvent::CompactionStarted {
+            reason: CompactionReason::Requested,
+            messages: 3,
+        },
+        LogEvent::HistoryReplaced { messages: 3, .. },
+        LogEvent::ModelSwitch { prompt_tokens, .. },
+    ] = changes.as_slice()
+    else {
+        panic!("unexpected history changes: {changes:?}");
+    };
+    assert_eq!(
+        *prompt_tokens,
+        size::tokens(prefix_bytes(&reqs[2]).len() + size::message_bytes(&reqs[2].messages))
+    );
+}
+
+#[tokio::test]
+async fn a_history_still_over_the_window_drops_the_change() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut s, fake) = session(&e, compact_first_script(), compact_first(50, tx));
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let log = events(&e.store, s.id());
+    assert!(switches(&log).is_empty());
+    assert_eq!(replaced(&log).len(), 1);
+    let req = &fake.requests()[2];
+    assert_eq!(req.model, MODEL);
+    assert!(
+        live_events(&mut rx).contains(&LiveEvent::ModelSwitchDropped {
+            to: model(OTHER),
+            kept: model(MODEL),
+            size: size::tokens(prefix_bytes(req).len() + size::message_bytes(&req.messages)),
+            limit: 50,
+            why: SwitchDrop::StillTooLarge,
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_requested_compaction_drops_the_change() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let script = vec![
+        read("r1", "f.txt", 100 * AT),
+        read("bad-summary", "f.txt", 100 * AT),
+        read("r2", "f.txt", 400 * AT),
+        summary("AUTOMATIC", 400 * AT, 10),
+        end("done"),
+    ];
+    let (mut s, fake) = session(&e, script, compact_first(50 * AT, tx));
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 5);
+    assert!(reqs.iter().all(|req| req.model == MODEL));
+    assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+    assert_eq!(reqs[2].messages, reqs[1].messages[..3]);
+    assert_eq!(reqs[3].messages.last(), Some(&instruction()));
+    let log = events(&e.store, s.id());
+    assert_eq!(
+        started(&log),
+        [
+            (CompactionReason::Requested, 3),
+            (CompactionReason::Threshold, 5)
+        ]
+    );
+    assert_eq!(replaced(&log).len(), 1);
+    assert!(switches(&log).is_empty());
+    assert!(live_events(&mut rx).iter().any(|event| matches!(
+        event,
+        LiveEvent::ModelSwitchDropped {
+            why: SwitchDrop::CompactionFailed,
+            ..
+        }
+    )));
+}
+
+async fn wait_for_summary(rx: &mut mpsc::UnboundedReceiver<LiveEvent>) {
+    while let Some(event) = rx.recv().await {
+        match event {
+            LiveEvent::CompactionStarted {
+                reason: CompactionReason::Requested,
+            } => return,
+            LiveEvent::ModelSwitchDropped { .. } | LiveEvent::ModelSwitched { .. } => {
+                panic!("change resolved before the summary: {event:?}")
+            }
+            _ => {}
+        }
+    }
+    panic!("missing requested compaction");
+}
+
+/// What a change that compacts first left behind once its held summary was let go.
+struct Summarised {
+    requests: Vec<ModelRequest>,
+    log: Vec<LogEvent>,
+    drops: Vec<LiveEvent>,
+    switched: bool,
+    waiting: Option<ModelRef>,
+}
+
+/// Ask for OTHER with a compaction first, run `act` on the choice while the summary is
+/// held, then let the summary and the last request go.
+async fn while_summary_is_held(
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    act: impl FnOnce(&ModelSwitch),
+) -> Summarised {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let held = Arc::new(HeldProvider::new(script));
+    let mut s = session_on(&e, held.clone(), compact_first(50 * AT, tx));
+    let switch = s.model_switch();
+    held.release();
+    let watch = async {
+        wait_for_summary(&mut rx).await;
+        assert_eq!(switch.waiting(), Some(model(OTHER)));
+        act(&switch);
+        held.release();
+        held.release();
+    };
+    let (outcome, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+    assert_eq!(outcome, completed("done"));
+    let live = live_events(&mut rx);
+    Summarised {
+        requests: held.requests(),
+        log: events(&e.store, s.id()),
+        switched: live
+            .iter()
+            .any(|event| matches!(event, LiveEvent::ModelSwitched { .. })),
+        drops: live
+            .into_iter()
+            .filter(|event| matches!(event, LiveEvent::ModelSwitchDropped { .. }))
+            .collect(),
+        waiting: switch.waiting(),
+    }
+}
+
+fn rejected_summary_script() -> Vec<Result<ScriptedTurn, ProviderError>> {
+    vec![
+        read("r1", "f.txt", 100 * AT),
+        read("bad-summary", "f.txt", 100 * AT),
+        end("done"),
+    ]
+}
+
+#[tokio::test]
+async fn a_choice_that_replaces_one_being_summarised_is_used_for_the_next_request() {
+    for accepted in [false, true] {
+        let script = if accepted {
+            compact_first_script()
+        } else {
+            rejected_summary_script()
+        };
+        let run = while_summary_is_held(script, |switch| {
+            switch.request(change(NO_WINDOW, None)).unwrap();
+        })
+        .await;
+        let models: Vec<_> = run.requests.iter().map(|req| req.model.as_str()).collect();
+        assert_eq!(models, [MODEL, MODEL, NO_WINDOW], "accepted: {accepted}");
+        assert_eq!(run.requests[1].messages.last(), Some(&instruction()));
+        assert_eq!(replaced(&run.log).len(), usize::from(accepted));
+        assert_eq!(switches(&run.log), [(MODEL, NO_WINDOW)]);
+        assert_eq!(run.waiting, None);
+        // Only a rejected summary is reported, against the choice that asked for it.
+        if accepted {
+            assert!(run.drops.is_empty(), "{:?}", run.drops);
+        } else {
+            let [
+                LiveEvent::ModelSwitchDropped {
+                    to,
+                    kept,
+                    why: SwitchDrop::CompactionFailed,
+                    ..
+                },
+            ] = run.drops.as_slice()
+            else {
+                panic!("expected one drop: {:?}", run.drops);
+            };
+            assert_eq!((to, kept), (&model(OTHER), &model(MODEL)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_cancelled_while_its_summary_is_held_is_not_applied() {
+    for accepted in [false, true] {
+        let script = if accepted {
+            compact_first_script()
+        } else {
+            rejected_summary_script()
+        };
+        let run = while_summary_is_held(script, |switch| assert!(switch.cancel())).await;
+        assert_eq!(replaced(&run.log).len(), usize::from(accepted));
+        assert!(switches(&run.log).is_empty());
+        assert_eq!(run.requests[2].model, MODEL);
+        assert_eq!(run.waiting, None);
+        // The person took the choice back, so there is nothing to report either way.
+        assert!(
+            run.drops.is_empty(),
+            "accepted: {accepted}: {:?}",
+            run.drops
+        );
+        assert!(!run.switched);
+    }
+}
+
+/// A paused turn is resent as it stands: a compaction would summarise away the paused
+/// message the resend continues.
+#[tokio::test]
+async fn a_compact_first_change_waits_through_a_resend() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let paused = Message {
+        role: Role::Assistant,
+        content: vec![text("thinking")],
+    };
+    let held = Arc::new(HeldProvider::new(vec![
+        turn(
+            paused.content.clone(),
+            StopReason::PauseTurn,
+            usage(100 * AT, 10),
+        ),
+        turn(
+            vec![
+                text("more"),
+                tool_use("r1", "Read", json!({"file_path": "f.txt"})),
+            ],
+            StopReason::ToolUse,
+            usage(100 * AT, 10),
+        ),
+        summary("SUMMARY", 100 * AT, 10),
+        end("done"),
+    ]));
+    let mut s = session_on(
+        &e,
+        held.clone(),
+        Opts {
+            compact_at: Some(200 * AT),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    let watch = async {
+        let mut asked = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                // The paused reply is streaming: the change arrives before the resend.
+                LiveEvent::TextDelta(_) if !asked => {
+                    asked = true;
+                    switch
+                        .request(SwitchRequest {
+                            compact_first: true,
+                            ..change(OTHER, Some(50 * AT))
+                        })
+                        .unwrap();
+                    held.release();
+                }
+                // The next request has started, as a resend or as a summary.
+                LiveEvent::TextDelta(_) | LiveEvent::CompactionStarted { .. } => {
+                    let waiting = switch.waiting();
+                    for _ in 0..3 {
+                        held.release();
+                    }
+                    return waiting;
+                }
+                _ => {}
+            }
+        }
+        panic!("the paused turn was not resent");
+    };
+    let (outcome, waiting) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+    assert_eq!(outcome, completed("done"));
+    let reqs = held.requests();
+    let models: Vec<_> = reqs.iter().map(|req| req.model.as_str()).collect();
+    assert_eq!(models, [MODEL, MODEL, MODEL, OTHER]);
+    assert_eq!(reqs[1].messages.last(), Some(&paused));
+    assert_eq!(waiting, Some(model(OTHER)));
+    assert_eq!(reqs[2].messages.last(), Some(&instruction()));
+    let log = events(&e.store, s.id());
+    assert_eq!(started(&log), [(CompactionReason::Requested, 4)]);
+    assert_eq!(switches(&log), [(MODEL, OTHER)]);
+    assert_eq!(switch.waiting(), None);
+}
+
+#[tokio::test]
+async fn an_interrupted_requested_compaction_leaves_the_change_waiting() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let held = Arc::new(HeldProvider::new(compact_first_script()));
+    let mut s = session_on(&e, held.clone(), compact_first(50 * AT, tx));
+    held.release();
+    let cancel = CancellationToken::new();
+    let watch = async {
+        wait_for_summary(&mut rx).await;
+        cancel.cancel();
+    };
+    let (outcome, ()) = tokio::join!(s.run("go".into(), cancel.clone()), watch);
+    assert_eq!(outcome, TurnOutcome::Interrupted);
+    assert_eq!(s.model_switch().waiting(), Some(model(OTHER)));
+    let log = events(&e.store, s.id());
+    assert!(replaced(&log).is_empty());
+    assert!(switches(&log).is_empty());
+}
+
+#[tokio::test]
+async fn a_first_request_refused_for_size_goes_back_to_the_old_model() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let script = vec![
+        read("r1", "f.txt", 2 * AT),
+        err(ErrorClass::ContextOverflow),
+        // Back on the old model, whose threshold the undo restores: this prompt is over it.
+        read("r2", "f.txt", 2 * AT),
+        summary("SUMMARY", 2 * AT, 10),
+        end("done"),
+    ];
+    let (mut s, fake) = session(
+        &e,
+        script,
+        Opts {
+            after_first: Some(SwitchRequest {
+                profile: Some("work".into()),
+                confirmed: true,
+                estimate_usd: Some(Decimal::ONE),
+                ..change(OTHER, None)
+            }),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs[1].model, OTHER);
+    assert_eq!(reqs[2].model, MODEL);
+    assert_eq!(reqs[1].messages, reqs[2].messages);
+    assert_eq!(reqs[2].cache_intent, CacheIntent::Long);
+    assert!(reqs[2..].iter().all(|req| req.model == MODEL));
+    let log = events(&e.store, s.id());
+    // The new model had no threshold. The old model's is back: its next turn compacts.
+    assert_eq!(started(&log), [(CompactionReason::Threshold, 5)]);
+    assert_eq!(reqs[3].messages.last(), Some(&instruction()));
+    assert_eq!(switches(&log), [(MODEL, OTHER), (OTHER, MODEL)]);
+    // Four billed requests, all on the old model at $5 a million input tokens and $25
+    // output; the refused one reported no usage. The new model's rates are $3 and $15.
+    //   r1, r2 and the summary: 2,000 in, 10 out = 0.01 + 0.00025 = 0.01025 each
+    //   the last turn: 100 in, 10 out = 0.0005 + 0.00025 = 0.00075
+    //   3 * 0.01025 + 0.00075 = 0.0315
+    // Kept at the refused model's rates after the undo, the last three would cost
+    // 2 * 0.00615 + 0.00045, and the total would be 0.023.
+    assert_eq!(s.spend_usd(), "0.0315".parse::<Decimal>().unwrap());
+    let refusal = log
+        .iter()
+        .position(|event| matches!(event, LogEvent::ProviderError { .. }))
+        .unwrap();
+    let [
+        LogEvent::ModelSwitch { .. },
+        LogEvent::ProviderError {
+            class: ErrorClass::ContextOverflow,
+            model: Some(refused),
+            ..
+        },
+        undo @ LogEvent::ModelSwitch { .. },
+        LogEvent::ModelTurn { .. },
+    ] = &log[refusal - 1..refusal + 3]
+    else {
+        panic!("expected a switch, refusal and undo: {log:?}");
+    };
+    assert_eq!(refused, &model(OTHER));
+    let added = &reqs[2].messages[reqs[0].messages.len()..];
+    assert_eq!(
+        undo,
+        &LogEvent::ModelSwitch {
+            role: AgentRole::Lead,
+            from: Some(model(OTHER)),
+            to: model(MODEL),
+            fusion: None,
+            profile: Some("work".into()),
+            prompt_tokens: 2 * AT + size::tokens(size::message_bytes(added)),
+            estimate_usd: None,
+            confirmed: false,
+        }
+    );
+    assert!(live_events(&mut rx).contains(&LiveEvent::ModelSwitched {
+        from: model(OTHER),
+        to: model(MODEL),
+        undone: true,
+    }));
+}
+
+#[tokio::test]
+async fn after_the_new_models_first_reply_an_overflow_compacts_as_today() {
+    let e = env();
+    let script = vec![
+        read("r1", "f.txt", 100),
+        read("r2", "f.txt", 100),
+        err(ErrorClass::ContextOverflow),
+        summary("SUMMARY", 100, 10),
+        end("done"),
+    ];
+    let (mut s, fake) = session(
+        &e,
+        script,
+        Opts {
+            after_first: Some(change(OTHER, None)),
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 5);
+    assert!(reqs[1..].iter().all(|req| req.model == OTHER));
+    assert_eq!(reqs[3].messages.last(), Some(&instruction()));
+    let log = events(&e.store, s.id());
+    assert_eq!(started(&log), [(CompactionReason::Overflow, 3)]);
+    assert_eq!(switches(&log), [(MODEL, OTHER)]);
+}
+
+/// Interrupt B mid-stream. The inbox resumes the same session and the next choice
+/// overflows. Only a return to A should need a summary.
+async fn interrupted_trial(next: &str) -> (Vec<ModelRequest>, Vec<LogEvent>, Vec<LiveEvent>) {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut script = vec![
+        read("r1", "f.txt", 100),
+        end("held"),
+        err(ErrorClass::ContextOverflow),
+    ];
+    if next == MODEL {
+        script.push(summary("SUMMARY", 100, 10));
+    }
+    script.push(end("done"));
+    let held = Arc::new(HeldProvider::new(script));
+    let interrupt = Arc::new(TurnInterrupt::new());
+    let mut s = session_on(
+        &e,
+        held.clone(),
+        Opts {
+            after_first: Some(change(OTHER, None)),
+            interrupt: Some(interrupt.clone()),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    held.release();
+    let watch = async {
+        while let Some(event) = rx.recv().await {
+            if let LiveEvent::TextDelta(delta) = event {
+                assert_eq!(delta, "held");
+                assert_eq!(held.requests()[1].model, OTHER);
+                interrupt.fire();
+                switch.request(change(next, None)).unwrap();
+                held.release();
+                held.release();
+                return;
+            }
+        }
+        panic!("B did not start streaming");
+    };
+    let (outcome, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+    assert_eq!(outcome, completed("done"));
+    let live = live_events(&mut rx);
+    assert!(live.contains(&LiveEvent::Paused(Pause::Interrupted)));
+    (held.requests(), events(&e.store, s.id()), live)
+}
+
+#[tokio::test]
+async fn a_second_change_before_any_reply_goes_back_to_the_last_model_that_answered() {
+    let (reqs, log, _) = interrupted_trial(NO_WINDOW).await;
+    assert_eq!(reqs.len(), 4);
+    assert_eq!(reqs[2].model, NO_WINDOW);
+    assert_eq!(reqs[3].model, MODEL);
+    assert_eq!(reqs[3].messages, reqs[2].messages);
+    assert_eq!(
+        switches(&log),
+        [(MODEL, OTHER), (OTHER, NO_WINDOW), (NO_WINDOW, MODEL)]
+    );
+    assert!(started(&log).is_empty());
+}
+
+#[tokio::test]
+async fn a_change_back_to_the_last_model_that_answered_clears_the_trial() {
+    let (reqs, log, live) = interrupted_trial(MODEL).await;
+    assert_eq!(reqs[2].model, MODEL);
+    assert_eq!(switches(&log), [(MODEL, OTHER), (OTHER, MODEL)]);
+    assert!(
+        !live
+            .iter()
+            .any(|event| matches!(event, LiveEvent::ModelSwitched { undone: true, .. }))
+    );
+    assert_eq!(started(&log), [(CompactionReason::Overflow, 1)]);
+    assert_eq!(reqs[3].messages.last(), Some(&instruction()));
+}
+
 /// The JSON size of a request's messages.
 fn size(r: &ModelRequest) -> usize {
     serde_json::to_string(&r.messages).unwrap().len()
+}
+
+#[tokio::test]
+async fn text_added_since_the_last_request_counts_toward_the_size() {
+    let e = env();
+    let (mut s, _) = session(
+        &e,
+        vec![
+            read("r1", "f.txt", 10_000),
+            turn(vec![text("done")], StopReason::EndTurn, usage(20_000, 10)),
+        ],
+        Opts {
+            compact_at: None,
+            ..Opts::default()
+        },
+    );
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reply = events(&e.store, s.id())
+        .into_iter()
+        .rev()
+        .find_map(|event| match event {
+            LogEvent::ModelTurn { message, .. } => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    let actual = s.model_switch().size();
+    assert!(actual > 20_000);
+    assert_eq!(actual, 20_000 + size::tokens(size::message_bytes(&[reply])));
+}
+
+#[tokio::test]
+async fn after_a_compaction_the_whole_request_is_estimated() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let held = Arc::new(HeldProvider::new(vec![
+        read("r1", "f.txt", 2 * AT),
+        summary("SUMMARY", 2 * AT, 10),
+        end("done"),
+    ]));
+    let mut s = session_on(
+        &e,
+        held.clone(),
+        Opts {
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    held.release();
+    held.release();
+    let watch = async {
+        while let Some(event) = rx.recv().await {
+            if let LiveEvent::CompactionDone { accepted } = event {
+                assert!(accepted);
+                let actual = switch.size();
+                held.release();
+                return actual;
+            }
+        }
+        panic!("missing CompactionDone");
+    };
+    let (outcome, actual) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+    assert_eq!(outcome, completed("done"));
+    let req = &held.requests()[2];
+    assert_ne!(actual, 0);
+    assert_ne!(actual, 2 * AT);
+    assert_eq!(
+        actual,
+        size::tokens(prefix_bytes(req).len() + size::message_bytes(&req.messages))
+    );
 }
 
 #[tokio::test]

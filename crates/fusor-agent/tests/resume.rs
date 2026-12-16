@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use fusor_agent::{
     CreatedSession, DenyAll, FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps,
-    SpendMeter, TurnOutcome, rebuild_requests,
+    SpendMeter, TurnOutcome, rebuild_requests, size,
 };
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
@@ -19,7 +19,7 @@ use fusor_protocol::{
 use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{BUILTIN_PRICES, ModelPrice, PriceTable, Rates, load_price_table};
 use fusor_provider::retry::{FakeClock, RetryPolicy};
-use fusor_provider::{ModelRequest, ProviderError};
+use fusor_provider::{ModelRequest, ProviderError, SystemBlock};
 use fusor_store::{LogRecord, SessionId, SessionStore};
 use fusor_tools::{ProcessGroups, ToolRegistry};
 use rust_decimal::Decimal;
@@ -977,4 +977,52 @@ async fn resume_after_a_compaction_sends_the_compacted_history() {
     let mut all = first.requests();
     all.extend(second.requests());
     assert_eq!(rebuild_requests(&e.store, &id).unwrap(), all);
+}
+
+#[tokio::test]
+async fn a_resumed_session_sizes_its_whole_request_until_its_first_reply() {
+    let e = env();
+    // The first run's prompt was reported as 100 tokens, under a small system prompt.
+    let (d, _) = deps(&e, vec![end("one")], None);
+    let mut s = Session::new(d, cfg()).unwrap();
+    let id = *s.id();
+    s.run("first".into(), CancellationToken::new()).await;
+    // A session that was not resumed: the reported prompt plus the reply since.
+    let reply = Message {
+        role: Role::Assistant,
+        content: vec![text("one")],
+    };
+    let reported = 100 + size::tokens(size::message_bytes(std::slice::from_ref(&reply)));
+    assert_eq!(s.model_switch().size(), reported);
+    drop(s);
+
+    // Resumed under a system prompt far larger than the one that count covered.
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (mut d, second) = deps(&e, vec![end("two")], Some(created));
+    d.system = Some(vec![SystemBlock {
+        text: "x".repeat(90_000),
+        cache: true,
+    }]);
+    let mut s = Session::resume(d, cfg()).unwrap();
+    let switch = s.model_switch();
+    let at_open = switch.size();
+    s.run("second".into(), CancellationToken::new()).await;
+
+    // What the resumed session held before its prompt: everything the request carried
+    // but its last message.
+    let req = &second.requests()[0];
+    let held = &req.messages[..req.messages.len() - 1];
+    let whole = size::tokens(prefix_bytes(req).len() + size::message_bytes(held));
+    assert!(whole > 30_000, "{whole}");
+    assert!(at_open >= whole, "{at_open} < {whole}");
+
+    // Its own first reply reports a prompt that covers this prefix.
+    let reply = Message {
+        role: Role::Assistant,
+        content: vec![text("two")],
+    };
+    assert_eq!(
+        switch.size(),
+        100 + size::tokens(size::message_bytes(std::slice::from_ref(&reply)))
+    );
 }

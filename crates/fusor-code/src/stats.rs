@@ -10,7 +10,9 @@ use std::str::FromStr;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
-use fusor_protocol::{CacheTier, LogEvent, ModelRef, ProviderId, TierFamily, Timestamp, Usage};
+use fusor_protocol::{
+    AgentRole, CacheTier, LogEvent, ModelRef, ProviderId, TierFamily, Timestamp, Usage,
+};
 use fusor_provider::cache;
 use fusor_provider::pricing::{
     BUILTIN_PRICES, PriceTable, load_price_table, row_family, turn_cost,
@@ -148,7 +150,7 @@ pub struct Summary {
 impl Summary {
     /// Each completed turn counts at the `cost_usd` it logged. A failed attempt that was
     /// billed (a `ProviderError` with usage) is priced at its requested model, falling
-    /// back to the initial model for older logs. A missing price leaves the cost unknown.
+    /// back to the current lead model. A missing price leaves the cost unknown.
     fn from_log(id: &SessionId, records: &[LogRecord], prices: &PriceTable) -> Self {
         let mut s = Self {
             logged: true,
@@ -203,8 +205,12 @@ impl Summary {
                     s.logged_tier(id, family, meta.cache_tier);
                     requested = Some(meta.model.clone());
                 }
-                // A resumed session's requests go to the model it was resumed with.
-                LogEvent::SessionResumed { model, .. } => requested = Some(model.clone()),
+                LogEvent::SessionResumed { model, .. }
+                | LogEvent::ModelSwitch {
+                    role: AgentRole::Lead,
+                    to: model,
+                    ..
+                } => requested = Some(model.clone()),
                 LogEvent::CompactionStarted { messages, .. } => {
                     started += 1;
                     compacting = Some(*messages);
@@ -614,7 +620,12 @@ fn wasted(
                 requested = Some(&meta.model);
                 continue;
             }
-            LogEvent::SessionResumed { model: m, .. } => {
+            LogEvent::SessionResumed { model: m, .. }
+            | LogEvent::ModelSwitch {
+                role: AgentRole::Lead,
+                to: m,
+                ..
+            } => {
                 requested = Some(m);
                 continue;
             }
@@ -957,9 +968,96 @@ mod tests {
 
     use fusor_protocol::journal::{BranchState, LandMode};
     use fusor_protocol::task::GitSha;
-    use fusor_protocol::{AgentRole, CacheIntent, Effort, ModelRef, ProviderId, SessionMeta};
+    use fusor_protocol::{CacheIntent, Effort, ModelRef, ProviderId, SessionMeta};
 
     use super::*;
+
+    #[test]
+    fn a_turn_after_a_lead_model_switch_is_keyed_at_its_provider() {
+        use fusor_protocol::{BlobRef, Message, RequestMeta, Role, StopReason};
+
+        let id = "019f1249-592a-7522-8f05-01ca8dd70bf6".parse().unwrap();
+        let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+        let ts = Timestamp::now();
+        let record = |seq, event| LogRecord {
+            seq,
+            ts,
+            schema: 1,
+            event,
+        };
+        let meta = SessionMeta {
+            created_at: ts,
+            cwd: "/repo".into(),
+            project_root: "/repo".into(),
+            model: ModelRef {
+                provider: ProviderId::Anthropic,
+                model: "claude-opus-5-5".into(),
+            },
+            effort: Effort::Medium,
+            cache_intent: CacheIntent::Long,
+            cache_tier: CacheTier::H1,
+            unattended: false,
+            fusor_version: "0.0.1".into(),
+            parent: None,
+            role: AgentRole::Lead,
+            approve_exec_config: false,
+        };
+        let to = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        for (role, key) in [
+            (AgentRole::Lead, "openai:gpt-6-luna"),
+            (AgentRole::Sidekick, "anthropic:gpt-6-luna"),
+        ] {
+            let log = [
+                record(1, LogEvent::SessionStarted { meta: meta.clone() }),
+                record(
+                    2,
+                    LogEvent::ModelSwitch {
+                        role,
+                        from: Some(meta.model.clone()),
+                        to: to.clone(),
+                        fusion: None,
+                        profile: None,
+                        prompt_tokens: 100,
+                        estimate_usd: None,
+                        confirmed: false,
+                    },
+                ),
+                record(
+                    3,
+                    LogEvent::ModelTurn {
+                        model: to.model.clone(),
+                        request: RequestMeta {
+                            effort: Effort::Medium,
+                            cache_intent: CacheIntent::Long,
+                            cache_tier: CacheTier::H12,
+                            max_tokens: 1000,
+                            prefix: BlobRef {
+                                sha256: "00ff".into(),
+                                len: 42,
+                            },
+                            message_count: 1,
+                        },
+                        message: Message {
+                            role: Role::Assistant,
+                            content: Vec::new(),
+                        },
+                        usage: Usage {
+                            input: 100,
+                            ..Usage::default()
+                        },
+                        cost_usd: Decimal::ZERO,
+                        stop: StopReason::EndTurn,
+                        duration_ms: 10,
+                    },
+                ),
+            ];
+            let summary = Summary::from_log(&id, &log, &prices);
+            assert_eq!(summary.models.keys().collect::<Vec<_>>(), [key]);
+        }
+    }
 
     #[test]
     fn golden_price_dates_in_stats_and_print_json() {
