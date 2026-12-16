@@ -4,7 +4,7 @@ use std::fmt;
 use std::time::{Duration, UNIX_EPOCH};
 
 use fusor_protocol::Timestamp;
-use fusor_secrets::Scanner;
+use fusor_secrets::{MIN_KNOWN_LEN, Scanner};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use time::SignedDuration;
@@ -13,6 +13,10 @@ use super::issuer::{DiscoveryError, HttpError, IssuerClient};
 
 // OpenAI's sign-in page, read 2026-12-15. Confirm on the first live run.
 pub(crate) const RESOURCE: &str = "https://api.openai.com/v1";
+// 31 days in seconds. A refresh token lasts 30 days, so no grant lasts longer.
+const MAX_EXPIRES_IN: u64 = 2_678_400;
+const MAX_SCOPE: usize = 1024;
+const MAX_REFRESH_SECONDS: i64 = 100_000_000_000;
 
 pub(crate) struct Grant {
     pub(crate) access_token: SecretString,
@@ -23,28 +27,46 @@ pub(crate) struct Grant {
     pub(crate) earliest_refresh_at: Option<Timestamp>,
 }
 
+// A closed set: the codes Fusor acts on, from OpenAI's errors page, read
+// 2026-12-15. No text from an answer is kept, so an error cannot carry a secret
+// that the issuer echoes as its code.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Refusal {
     InvalidGrant,
     InvalidClient,
-    Other(String),
+    InvalidRefreshToken,
+    TokenExpired,
+    RefreshTokenExpired,
+    RefreshTokenInvalidated,
+    RefreshTokenReused,
+    Unknown,
 }
 
 impl Refusal {
-    fn from_code(code: &str, scanner: &Scanner) -> Self {
+    fn from_code(code: &str) -> Self {
         match code {
             "invalid_grant" => Self::InvalidGrant,
             "invalid_client" => Self::InvalidClient,
-            _ if (1..=64).contains(&code.len())
-                && code
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                && scanner.known_hits(code).is_empty() =>
-            {
-                Self::Other(code.to_owned())
-            }
-            _ => Self::Other("unknown".to_owned()),
+            "invalid_refresh_token" => Self::InvalidRefreshToken,
+            "token_expired" => Self::TokenExpired,
+            "refresh_token_expired" => Self::RefreshTokenExpired,
+            "refresh_token_invalidated" => Self::RefreshTokenInvalidated,
+            "refresh_token_reused" => Self::RefreshTokenReused,
+            _ => Self::Unknown,
         }
+    }
+
+    fn code(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::InvalidGrant => "invalid_grant",
+            Self::InvalidClient => "invalid_client",
+            Self::InvalidRefreshToken => "invalid_refresh_token",
+            Self::TokenExpired => "token_expired",
+            Self::RefreshTokenExpired => "refresh_token_expired",
+            Self::RefreshTokenInvalidated => "refresh_token_invalidated",
+            Self::RefreshTokenReused => "refresh_token_reused",
+            Self::Unknown => return None,
+        })
     }
 }
 
@@ -59,7 +81,7 @@ impl TokenError {
     pub(crate) fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::Transient(_) | Self::Malformed | Self::Refused(Refusal::Other(_))
+            Self::Transient(_) | Self::Malformed | Self::Refused(Refusal::Unknown)
         )
     }
 }
@@ -72,12 +94,11 @@ impl fmt::Display for TokenError {
                 f.write_str("the sign-in server returned a malformed token response")
             }
             Self::Refused(reason) => {
-                let code = match reason {
-                    Refusal::InvalidGrant => "invalid_grant",
-                    Refusal::InvalidClient => "invalid_client",
-                    Refusal::Other(code) => code,
-                };
-                write!(f, "the sign-in server refused the token request ({code})")
+                f.write_str("the sign-in server refused the token request")?;
+                match reason.code() {
+                    Some(code) => write!(f, " ({code})"),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -141,29 +162,49 @@ async fn request(
     if (400..=499).contains(&status)
         && let Some(code) = text("error")
     {
-        return Err(failure(TokenError::Refused(Refusal::from_code(
-            code, scanner,
-        ))));
+        return Err(failure(TokenError::Refused(Refusal::from_code(code))));
     }
     if status != 200 {
         return Err(failure(TokenError::Transient(HttpError::Status(status))));
     }
-    let expires_in = answer.get("expires_in").and_then(Value::as_u64);
-    let (Some(access_token), Some(expires_in)) = (access_token, expires_in) else {
-        return Err((TokenError::Malformed, leftover(refresh_token)));
+    // The scanner learns nothing shorter than this, so no caller may hold it.
+    let learnable = |token: &SecretString| token.expose_secret().chars().count() >= MIN_KNOWN_LEN;
+    let refresh_token_fits = refresh_token.as_ref().is_none_or(learnable);
+    let scope = text("scope");
+    let scope_fits = scope.is_none_or(|scope| {
+        scope.len() <= MAX_SCOPE && scope.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+    });
+    let expires_in = answer
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .filter(|seconds| (1..=MAX_EXPIRES_IN).contains(seconds));
+    let (Some(access_token), Some(expires_in), true, true) = (
+        access_token.filter(learnable),
+        expires_in,
+        refresh_token_fits,
+        scope_fits,
+    ) else {
+        return Err((
+            TokenError::Malformed,
+            leftover(refresh_token.filter(learnable)),
+        ));
     };
     Ok(Grant {
         access_token,
         refresh_token,
         id_token,
         expires_in,
-        scope: text("scope").map(str::to_owned),
+        scope: scope.map(str::to_owned),
         earliest_refresh_at: answer.get("earliest_refresh_at").and_then(refresh_time),
     })
 }
 
 fn refresh_time(value: &Value) -> Option<Timestamp> {
     if let Some(seconds) = value.as_i64() {
+        // Seconds. A larger number is milliseconds or nonsense: treat it as absent.
+        if seconds >= MAX_REFRESH_SECONDS {
+            return None;
+        }
         return Timestamp::from(UNIX_EPOCH).checked_add(SignedDuration::seconds(seconds));
     }
     // Timestamp also accepts older log formats. Require RFC 3339 field widths
@@ -203,6 +244,10 @@ pub(crate) async fn exchange(
     redirect_uri: &str,
     client_id: &str,
 ) -> Result<Grant, TokenError> {
+    // Both stay secret until the exchange completes, and its caller may not have
+    // learned them. Learn them before anything is sent.
+    scanner.learn("chatgpt sign-in code", code.expose_secret());
+    scanner.learn("chatgpt sign-in verifier", verifier.expose_secret());
     let pairs = [
         ("grant_type", "authorization_code"),
         ("client_id", client_id),
@@ -250,10 +295,12 @@ async fn revoke_with(
     ];
     let mut delay = first_wait;
     for attempt in 1..=4 {
-        match client.post_form(endpoints.revocation(), &pairs).await {
-            Ok((200, _)) => return Revoked::Yes,
-            Ok((500..=599, _))
-            | Err(HttpError::Timeout | HttpError::Connect | HttpError::Other)
+        match client
+            .post_form_status(endpoints.revocation(), &pairs)
+            .await
+        {
+            Ok(200) => return Revoked::Yes,
+            Ok(500..=599) | Err(HttpError::Timeout | HttpError::Connect | HttpError::Other)
                 if attempt < 4 =>
             {
                 tokio::time::sleep(delay).await;
@@ -355,20 +402,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refusal_keeps_only_a_clean_code() {
+    async fn a_refusal_keeps_no_text_from_the_answer() {
         use Refusal::*;
+        let long = "a".repeat(64);
         for (code, expected) in [
             ("invalid_grant", InvalidGrant),
             ("invalid_client", InvalidClient),
-            (
-                "subscription_sharing_x",
-                Other("subscription_sharing_x".into()),
-            ),
-            (&"a".repeat(64), Other("a".repeat(64))),
-            ("bad code", Other("unknown".into())),
-            ("Uppercase", Other("unknown".into())),
-            ("", Other("unknown".into())),
-            (&"a".repeat(100), Other("unknown".into())),
+            ("invalid_refresh_token", InvalidRefreshToken),
+            ("token_expired", TokenExpired),
+            ("refresh_token_expired", RefreshTokenExpired),
+            ("refresh_token_invalidated", RefreshTokenInvalidated),
+            ("refresh_token_reused", RefreshTokenReused),
+            ("subscription_sharing_x", Unknown),
+            ("invalid_request", Unknown),
+            ("something_new", Unknown),
+            (long.as_str(), Unknown),
+            ("bad code", Unknown),
+            ("INVALID_GRANT", Unknown),
+            ("invalid_grant ", Unknown),
+            ("", Unknown),
         ] {
             let fake = FakeIssuer::start().await;
             fake.token_answers(vec![ResponseTemplate::new(400).set_body_json(json!({
@@ -377,20 +429,131 @@ mod tests {
             .await;
             let error = attempt(&fake, &Scanner::empty()).await.err().unwrap();
             check_error(&error);
-            assert_eq!(error.is_transient(), matches!(expected, Other(_)));
+            let known = expected != Unknown;
+            assert_eq!(error.is_transient(), !known, "{code}");
+            // A code is shown only when it is one of the fixed words.
+            let shown = "the sign-in server refused the token request";
+            if known {
+                assert_eq!(error.to_string(), format!("{shown} ({code})"));
+            } else {
+                assert_eq!(error.to_string(), shown);
+                assert_eq!(format!("{error:?}"), "Refused(Unknown)");
+            }
             assert_eq!(error, TokenError::Refused(expected));
         }
-        // An echoed token can have the same alphabet as an error code.
+
+        // A secret echoed as the code: a piece of a token, a token too short for
+        // the scanner to learn, and a secret of the request.
+        let verifier = "fake_verifier_1";
+        for body in [
+            json!({
+                "error": "abcdefghij_klmnopqrst",
+                "refresh_token": "abcdefghij_klmnopqrst_uvwxyz_0123456789",
+            }),
+            json!({"error": "abc1234", "access_token": "abc1234"}),
+            json!({"error": verifier}),
+            json!({"error": "fake_secret_1", "access_token": "fake_secret_1"}),
+        ] {
+            let fake = FakeIssuer::start().await;
+            fake.token_answers(vec![ResponseTemplate::new(400).set_body_json(&body)])
+                .await;
+            let error = exchange(
+                &fake.client(),
+                &Scanner::empty(),
+                &SecretString::from(CODE),
+                &SecretString::from(verifier),
+                REDIRECT,
+                CLIENT,
+            )
+            .await
+            .err()
+            .unwrap();
+            let echoed = body["error"].as_str().unwrap();
+            for text in [error.to_string(), format!("{error:?}")] {
+                assert!(!text.contains(echoed), "{echoed} is in {text}");
+            }
+            assert_eq!(error, TokenError::Refused(Unknown));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exchange_learns_the_code_and_the_verifier_before_any_request() {
         let fake = FakeIssuer::start().await;
-        let echoed = "fake_secret_1";
-        fake.token_answers(vec![ResponseTemplate::new(400).set_body_json(json!({
-            "error": echoed, "access_token": echoed,
-        }))])
-        .await;
+        fake.with_discovery_response(ResponseTemplate::new(500))
+            .await;
         let scanner = Scanner::empty();
         let error = attempt(&fake, &scanner).await.err().unwrap();
-        check_learned(&scanner, echoed, "access");
-        assert_eq!(error, TokenError::Refused(Other("unknown".into())));
+        assert_eq!(error, TokenError::Transient(HttpError::Status(500)));
+        assert!(fake.token_bodies().await.is_empty());
+        assert!(scanner.redact(CODE).text == "[redacted: chatgpt sign-in code]");
+        assert!(scanner.redact(VERIFIER).text == "[redacted: chatgpt sign-in verifier]");
+    }
+
+    // (answer fields that replace the fake's grant, whether a grant comes back,
+    // revocation requests sent)
+    async fn check_bounds(cases: Vec<(Value, bool, usize)>) {
+        for (extra, granted, revocations) in cases {
+            let fake = FakeIssuer::start().await;
+            fake.token_answers(vec![fake.grant_with(
+                json!({}),
+                "fake-scope",
+                extra.clone(),
+            )])
+            .await;
+            fake.revocation_answers(vec![200]).await;
+            let scanner = Scanner::empty();
+            match attempt(&fake, &scanner).await {
+                Ok(_) => assert!(granted, "{extra}"),
+                Err(error) => {
+                    assert!(!granted, "{extra}");
+                    assert_eq!(error, TokenError::Malformed, "{extra}");
+                    check_error(&error);
+                }
+            }
+            let forms = fake.revocation_bodies().await;
+            assert_eq!(forms.len(), revocations, "{extra}");
+            for form in forms {
+                check_revocation(&form);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_the_scanner_cannot_learn_or_an_odd_lifetime_is_malformed() {
+        assert_eq!(fusor_secrets::MIN_KNOWN_LEN, 8);
+        const MONTH: u64 = 31 * 24 * 60 * 60;
+        check_bounds(vec![
+            (json!({"access_token": "1234567"}), false, 1),
+            (json!({"access_token": ""}), false, 1),
+            (json!({"access_token": "12345678"}), true, 0),
+            // A refresh token that is too short is not kept for revocation either.
+            (json!({"refresh_token": "1234567"}), false, 0),
+            (json!({"refresh_token": ""}), false, 0),
+            (json!({"refresh_token": "12345678"}), true, 0),
+            (json!({"expires_in": 0}), false, 1),
+            (json!({"expires_in": 1}), true, 0),
+            (json!({"expires_in": MONTH}), true, 0),
+            (json!({"expires_in": MONTH + 1}), false, 1),
+            (json!({"expires_in": u64::MAX}), false, 1),
+            (json!({"expires_in": -1}), false, 1),
+            (json!({"expires_in": 60.5}), false, 1),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_scope_that_is_not_short_printable_ascii_is_malformed() {
+        check_bounds(vec![
+            (json!({"scope": "openid fake.scope:a_b-c"}), true, 0),
+            (json!({"scope": "a".repeat(1024)}), true, 0),
+            (json!({"scope": "a".repeat(1025)}), false, 1),
+            (json!({"scope": "fake\u{1b}[31mscope"}), false, 1),
+            (json!({"scope": "fake\nscope"}), false, 1),
+            (json!({"scope": "fake\tscope"}), false, 1),
+            (json!({"scope": "fake\u{7f}scope"}), false, 1),
+            (json!({"scope": "fak\u{e9}-scope"}), false, 1),
+        ])
+        .await;
     }
 
     #[tokio::test]
@@ -424,6 +587,12 @@ mod tests {
         let foreign = other.client();
         let url = foreign.discover().await.unwrap().token();
         assert!(client.post_form(url, &[("code", CODE)]).await.is_err());
+        assert!(
+            client
+                .post_form_status(url, &[("code", CODE)])
+                .await
+                .is_err()
+        );
         assert!(other.token_bodies().await.is_empty());
 
         fake.token_answers(vec![
@@ -434,6 +603,24 @@ mod tests {
         .await;
         let error = attempt(&fake, &Scanner::empty()).await.err().unwrap();
         assert_eq!(error, TokenError::Transient(HttpError::TooLarge));
+
+        // The cap does not depend on the URL or on the form: only the separate
+        // status-only request skips the body.
+        let revocation = client.discover().await.unwrap().revocation();
+        let pairs = [
+            ("token", REFRESH),
+            ("token_type_hint", "refresh_token"),
+            ("client_id", CLIENT),
+        ];
+        fake.revocation_response(ResponseTemplate::new(200).set_body_bytes(vec![0; 65537]))
+            .await;
+        assert_eq!(
+            client.post_form(revocation, &pairs).await,
+            Err(HttpError::TooLarge)
+        );
+        fake.revocation_response(ResponseTemplate::new(200).set_body_bytes(vec![0; 65537]))
+            .await;
+        assert_eq!(client.post_form_status(revocation, &pairs).await, Ok(200));
     }
 
     fn malformed_answers() -> [Value; 2] {
@@ -516,15 +703,30 @@ mod tests {
     fn the_leftover_holder_cannot_be_printed_or_copied() {
         let source = include_str!("token.rs").replace("\r\n", "\n");
         let (code, _) = source.rsplit_once("#[cfg(test)]\nmod tests").unwrap();
-        let (before, _) = code.split_once("pub(crate) struct Leftover").unwrap();
-        let mut lines = before
-            .lines()
+        let lines: Vec<_> = code.lines().map(str::trim).collect();
+        let definition = lines
+            .iter()
+            .position(|line| *line == "pub(crate) struct Leftover {")
+            .unwrap();
+        // One attribute and no other, so no derive wherever it is put: what
+        // precedes the definition, its comments and `#[must_use]` is the end of
+        // another item.
+        let mut above = lines[..definition]
+            .iter()
             .rev()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        assert!(lines.next().unwrap().starts_with("#[must_use"));
-        assert!(!lines.next().unwrap().starts_with("#["));
+            .filter(|line| !line.is_empty() && !line.starts_with("//"));
+        assert_eq!(above.next(), Some(&"#[must_use]"));
+        let before = above.next().unwrap();
+        assert!(before.ends_with([';', '}']), "before Leftover: {before}");
         assert!(!code.contains("for Leftover"));
+
+        // One method, which consumes the holder: no accessor and no constructor.
+        assert_eq!(code.matches("impl Leftover").count(), 1);
+        let (_, methods) = code.split_once("\nimpl Leftover {\n").unwrap();
+        let (methods, _) = methods.split_once("\n}\n").unwrap();
+        assert_eq!(methods.matches("fn ").count(), 1, "{methods}");
+        assert!(methods.contains("pub(crate) async fn revoke(self, client: &IssuerClient) {"));
+        assert!(!methods.contains("Self {"));
 
         let (_, request) = code.split_once("async fn request(").unwrap();
         let (request, _) = request.split_once("fn ").unwrap_or((request, ""));
@@ -560,6 +762,13 @@ mod tests {
             (json!({"earliest_refresh_at": 1.5}), None),
             (json!({"earliest_refresh_at": i64::MAX}), None),
             (json!({"earliest_refresh_at": u64::MAX}), None),
+            // Eleven digits or more is milliseconds or nonsense, not a time to wait for.
+            (json!({"earliest_refresh_at": 1_700_000_000_000_i64}), None),
+            (json!({"earliest_refresh_at": 100_000_000_000_i64}), None),
+            (
+                json!({"earliest_refresh_at": 99_999_999_999_i64}),
+                Some("5138-11-16T09:46:39Z".parse().unwrap()),
+            ),
         ];
         let answers = cases
             .iter()

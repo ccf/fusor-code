@@ -211,6 +211,25 @@ impl IssuerClient {
         url: &Url,
         pairs: &[(&str, &str)],
     ) -> Result<(u16, Vec<u8>), HttpError> {
+        let response = self.send_form(url, pairs).await?;
+        Ok((response.status().as_u16(), read_body(response).await?))
+    }
+
+    // For revocation, which depends only on the status: a large or stalled
+    // body must not hide it. The body is never read.
+    pub(super) async fn post_form_status(
+        &self,
+        url: &Url,
+        pairs: &[(&str, &str)],
+    ) -> Result<u16, HttpError> {
+        Ok(self.send_form(url, pairs).await?.status().as_u16())
+    }
+
+    async fn send_form(
+        &self,
+        url: &Url,
+        pairs: &[(&str, &str)],
+    ) -> Result<reqwest::Response, HttpError> {
         if !self.issuer.owns(url) {
             return Err(HttpError::Other);
         }
@@ -228,18 +247,10 @@ impl IssuerClient {
             .send()
             .await
             .map_err(HttpError::classify)?;
-        let status = response.status();
-        if status.is_redirection() {
+        if response.status().is_redirection() {
             return Err(HttpError::Redirect);
         }
-        // Revocation depends only on the status. A large or stalled body must
-        // not hide it. The two endpoints can share a URL, so check the form too.
-        if self.endpoints.get().is_some_and(|e| e.revocation() == url)
-            && pairs.contains(&("token_type_hint", "refresh_token"))
-        {
-            return Ok((status.as_u16(), Vec::new()));
-        }
-        Ok((status.as_u16(), read_body(response).await?))
+        Ok(response)
     }
 }
 
