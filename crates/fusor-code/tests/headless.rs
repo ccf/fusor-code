@@ -669,6 +669,11 @@ fn start_sleeping_run(env: &Env) -> (std::process::Child, u32) {
     }
 }
 
+/// What a run started by `start_sleeping_run` wrote to stderr, for failure messages.
+fn sleeping_stderr(env: &Env) -> String {
+    fs::read_to_string(env.markers.path().join("stderr")).unwrap_or_default()
+}
+
 fn send(signal: &str, pid: u32) {
     let sent = std::process::Command::new("kill")
         .args([&format!("-{signal}"), &pid.to_string()])
@@ -684,7 +689,12 @@ fn signal_kills_children_and_logs_interrupted(signal: &str) {
     let (child, pid) = start_sleeping_run(&env);
     send(signal, child.id());
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "{out:?}\n{}",
+        sleeping_stderr(&env)
+    );
 
     let log = env.log();
     assert_eq!(
@@ -737,7 +747,12 @@ fn fusor_environment_is_unreadable_through_proc() {
     // End the run before asserting, so a failure leaves nothing running.
     send("TERM", child.id());
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "{out:?}\n{}",
+        sleeping_stderr(&env)
+    );
 
     let uid = std::process::Command::new("id").arg("-u").output().unwrap();
     if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
