@@ -514,7 +514,7 @@ The last command prints nothing. It is `git status`, not `git diff --stat`, beca
 ## 3a: how the reviewer checks it
 
 1. No manifest, lock, policy, agent or supervisor change, and the three existing golden files are untouched. On the committed branch: `git diff --stat f2ba4ab -- <the paths of the last verification command>` prints nothing, and `git status --short` is empty. A committed new file shows in that diff.
-2. **The key pin holds against the base commit.** In a scratch copy: `git checkout f2ba4ab -- crates/fusor-provider/src`, then `cargo test -p fusor-provider --test openai_key_pin`. It passes. Restore the source; it passes again.
+2. **The key pin holds against the base commit.** In a scratch copy: `git checkout f2ba4ab -- crates/fusor-provider/src crates/fusor-protocol/src`, then `cargo test -p fusor-provider --test openai_key_pin`. It passes. Restore the source; it passes again.
 3. `git diff f2ba4ab -- crates/fusor-provider/src/openai/request.rs` shows the `json!` literal at lines 198-206 and the key path's arms unedited. `classify_openai` has no changed line.
 4. Read `plan_requests.jsonl` by eye against "The request under plan access": no `max_output_tokens`, no cache field, a function tool named `apply_patch`, a `function_call` and a `function_call_output` in line 2.
 5. `classify_openai_plan` has the nine rows in order, and no path returns `Auth`. Swap rows 1 and 2 for a moment: `plan_errors_map_to_their_classes` fails on the 401 that carries the usage-limit code. Restore them.

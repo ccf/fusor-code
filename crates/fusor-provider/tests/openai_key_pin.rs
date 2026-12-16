@@ -69,6 +69,49 @@ fn pin_replay() -> ModelRequest {
     r
 }
 
+/// A model outside the reasoning families, on the short cache tier, with no session key
+/// and no tools.
+fn pin_plain() -> ModelRequest {
+    let mut r = pin_request();
+    r.model = "gpt-4.1".into();
+    r.tools.clear();
+    r.cache_intent = CacheIntent::Short;
+    r.session_key = None;
+    r
+}
+
+/// A replay of a raw reasoning item and the plain function call it led to.
+fn pin_function_replay() -> ModelRequest {
+    let mut r = pin_request();
+    r.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![
+            ContentBlock::Raw(json!({
+                "type":"reasoning",
+                "id":"rs_1",
+                "summary":[],
+                "encrypted_content":"opaque-reasoning"
+            })),
+            ContentBlock::ToolUse {
+                id: "call_2".into(),
+                name: "read".into(),
+                input: json!({"path":"hello.txt"}),
+                extra: Map::from_iter([("openai_item_id".into(), json!("fc_2"))]),
+            },
+        ],
+    });
+    r.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "call_2".into(),
+            content: "Hi".into(),
+            is_error: false,
+            extra: Map::new(),
+        }],
+    });
+    r
+}
+
 #[tokio::test]
 async fn api_key_request_bytes_are_unchanged() {
     let first = pin_request();
@@ -76,15 +119,16 @@ async fn api_key_request_bytes_are_unchanged() {
     let lines: Vec<_> = include_str!("fixtures/openai/key_requests.jsonl")
         .lines()
         .collect();
-    assert_eq!(lines.len(), 2);
-    assert_eq!(
-        serde_json::to_vec(&build_body(&first)).unwrap(),
-        lines[0].as_bytes()
-    );
-    assert_eq!(
-        serde_json::to_vec(&build_body(&replay)).unwrap(),
-        lines[1].as_bytes()
-    );
+    assert_eq!(lines.len(), 4);
+    for (request, line) in [&first, &replay, &pin_plain(), &pin_function_replay()]
+        .into_iter()
+        .zip(&lines)
+    {
+        assert_eq!(
+            serde_json::to_vec(&build_body(request)).unwrap(),
+            line.as_bytes()
+        );
+    }
 
     let server = MockServer::start().await;
     let body = r#"{"error":{"code":"invalid_api_key","message":"fake key refused"}}"#;

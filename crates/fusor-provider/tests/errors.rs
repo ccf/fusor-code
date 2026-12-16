@@ -601,6 +601,56 @@ fn plan_errors_map_to_their_classes() {
         );
     }
 
+    // A plan code in any code location, or in either type location, wins over an ordinary
+    // or empty code found first. With no plan code anywhere, the first string code decides.
+    let limited = RateLimited {
+        retry_after: Some(Duration::from_secs(5)),
+    };
+    for (status, body, expected, code) in [
+        (
+            Some(429),
+            json!({"error":{"type":LIMIT,"code":"rate_limit_exceeded"}}),
+            PlanLimit,
+            LIMIT,
+        ),
+        (
+            Some(429),
+            json!({"error":{"type":LIMIT,"code":""}}),
+            PlanLimit,
+            LIMIT,
+        ),
+        (
+            Some(429),
+            json!({"error":{"code":""},"response":{"error":{"code":LIMIT}}}),
+            PlanLimit,
+            LIMIT,
+        ),
+        (
+            None,
+            json!({"type":"response.failed","response":{"error":{"type":LIMIT,"message":"m"}}}),
+            PlanLimit,
+            LIMIT,
+        ),
+        (
+            Some(429),
+            json!({"error":{"code":"rate_limit_exceeded"}}),
+            limited.clone(),
+            "rate_limit_exceeded",
+        ),
+        // Under plan access a 403 with a key-table code has ended the sign-in; it is not
+        // the credits class, whose hint says to add credits.
+        (
+            Some(403),
+            json!({"error":{"code":"insufficient_quota"}}),
+            SignInEnded,
+            "insufficient_quota",
+        ),
+    ] {
+        let failure = classify_openai_plan(status, &retry, &body.to_string());
+        assert_eq!(failure.class, expected, "{status:?} {body}");
+        assert_eq!(failure.code.as_deref(), Some(code), "{status:?} {body}");
+    }
+
     // Look for a string code in all three locations before falling back to error.type.
     for body in [
         json!({"error":{"type":LIMIT}}),
@@ -635,11 +685,24 @@ fn no_plan_error_is_auth() {
 #[test]
 fn a_plan_error_keeps_only_a_clean_code() {
     let headers = HeaderMap::new();
-    let boundary = "a_09".repeat(16);
+    // A clean code is kept only when it is a plan code or one the key table names.
+    let boundary = format!("subscription_sharing_{}", "a_09".repeat(11).split_at(43).0);
+    assert_eq!(boundary.len(), 64);
+    let over = format!("{boundary}a");
+    let hex = "0123456789abcdef".repeat(4);
     for (code, expected) in [
         (LIMIT, LIMIT),
-        ("0", "0"),
+        ("chatpass_v2_new_thing", "chatpass_v2_new_thing"),
+        ("model_not_found", "model_not_found"),
+        (
+            "organization_spend_limit_exceeded",
+            "organization_spend_limit_exceeded",
+        ),
+        ("0", "unknown"),
         (boundary.as_str(), boundary.as_str()),
+        (over.as_str(), "unknown"),
+        (hex.as_str(), "unknown"),
+        ("sk_live_0123456789abcdef", "unknown"),
         ("", "unknown"),
         ("two words", "unknown"),
         ("Upper", "unknown"),
