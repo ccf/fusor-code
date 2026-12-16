@@ -35,7 +35,7 @@ fn pin_history() -> Vec<Message> {
     vec![
         Message {
             role: Role::User,
-            content: vec![text("Update hello.txt.")],
+            content: vec![text("Update hello.txt."), text("")],
         },
         Message {
             role: Role::Assistant,
@@ -62,6 +62,8 @@ fn pin_history() -> Vec<Message> {
                         ("other".into(), json!("extra")),
                     ]),
                 },
+                text(""),
+                text(" \n"),
                 ContentBlock::ToolUse {
                     id: "call_1".into(),
                     name: "read".into(),
@@ -92,6 +94,12 @@ fn pin_history() -> Vec<Message> {
                     input: json!({"path":"bye.txt"}),
                     extra: Map::new(),
                 },
+                ContentBlock::ToolUse {
+                    id: "call_4".into(),
+                    name: "apply_patch".into(),
+                    input: json!({"type":"delete_file","path":"missing.txt","diff":""}),
+                    extra: Map::from_iter([("openai_item_id".into(), json!("apc_2"))]),
+                },
             ],
         },
         Message {
@@ -102,12 +110,58 @@ fn pin_history() -> Vec<Message> {
                 result("call_3", "Invalid JSON", true),
                 result("tool:0/read+1", "Hello", false),
                 result(&long_id, "Goodbye", false),
+                ContentBlock::ToolResult {
+                    tool_use_id: "call_4".into(),
+                    content: "No such file: missing.txt".into(),
+                    is_error: true,
+                    extra: Map::from_iter([("other".into(), json!("result extra"))]),
+                },
                 text("What changed?"),
+                text("Keep it short."),
             ],
         },
         Message {
             role: Role::System,
             content: vec![text("Answer briefly.")],
+        },
+        // A reasoning item with an empty message, as an OpenAI turn can end.
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Raw(json!({
+                    "type":"reasoning","id":"rs_2","summary":[],"encrypted_content":"opaque-2"
+                })),
+                text(""),
+            ],
+        },
+        Message {
+            role: Role::User,
+            content: vec![text("Go on.")],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Thinking {
+                thinking: "Read bye.txt too.".into(),
+                signature: "fake-signature-2".into(),
+                extra: Map::from_iter([("other".into(), json!("thinking extra"))]),
+            }],
+        },
+        Message {
+            role: Role::User,
+            content: vec![text("Then read it.")],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "call_5".into(),
+                name: "read".into(),
+                input: json!({"path":"bye.txt"}),
+                extra: Map::new(),
+            }],
+        },
+        Message {
+            role: Role::User,
+            content: vec![result("call_5", "Goodbye", false)],
         },
         Message {
             role: Role::Assistant,
@@ -123,10 +177,16 @@ fn pin_history() -> Vec<Message> {
 fn pin_request(model: &str) -> ModelRequest {
     ModelRequest {
         model: model.into(),
-        system: vec![SystemBlock {
-            text: "You are Fusor.".into(),
-            cache: true,
-        }],
+        system: vec![
+            SystemBlock {
+                text: "You are Fusor.".into(),
+                cache: true,
+            },
+            SystemBlock {
+                text: "Work in the repository.".into(),
+                cache: false,
+            },
+        ],
         messages: pin_history(),
         tools: vec![
             ToolSpec {
@@ -214,7 +274,9 @@ async fn request_bytes_are_unchanged_without_a_switch() {
         (messages, &["anthropic-version", "x-api-key"][..]),
         (chat, &["authorization"][..]),
     ] {
+        assert_eq!(sent.url.query(), None);
         assert_eq!(sent.headers["content-type"], "application/json");
+        assert_eq!(sent.headers["accept"], "*/*");
         let mut names: Vec<_> = sent.headers.keys().map(|name| name.as_str()).collect();
         names.sort_unstable();
         let mut expected = vec!["accept", "content-length", "content-type", "host"];
