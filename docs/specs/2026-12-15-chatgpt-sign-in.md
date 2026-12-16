@@ -294,9 +294,9 @@ The last line of `/login status` is one of:
 |---|---|
 | A record that cannot be read | Prints the remedy of section 8. Nothing else |
 | A sign-in in progress | During the wait, prints the URL again. After the browser has returned, prints `The ChatGPT sign-in is finishing.` or brings the account question back. No second sign-in starts |
-| A prompt of section 7, or a row of this section, pending or dismissed and not stale (below) | Brings it back |
+| A prompt of section 7, or a row of this section, pending or dismissed and not stale (below) | Brings it back. A stale one is withdrawn first, and the match goes on down the table |
 | The session launched on the plan; the record is `ended`, lacks plan usage, is `signed_out` or `none`, or is gone | Signs in, for the launch account only: the chat passes the launch account as the one expected, and another account is refused. With plan usage lacking it adds `prompt=consent` |
-| The session is on the plan; the record is signed in for the launch account | `Signed in as <email>. This session is using your ChatGPT plan. /login switch changes account; /logout signs out.` No browser opens |
+| The session is on the plan; the record is signed in for the launch account | `Signed in as <email>. This session is using your ChatGPT plan. /login switch changes account; /logout signs out.` No browser opens. When the session's plan requests had stopped (a sign-in that ended, or a `/logout` here) and the sign-in was made since in another terminal, the line is instead `Signed in as <email>. ChatGPT plan requests resume.` and plan delegation reopens, as after a sign-in made here (step 6) |
 | The session launched on the plan and is on the key by choice 2; the record is signed in for the launch account | `Signed in as <email>. This session stays on your API key, as you chose at the plan limit. The next launch uses your ChatGPT plan.` No browser opens, and no row |
 | The session launched on the plan; the record is signed in for another account | The other-account row, below |
 | The session did not launch on the plan; the record is signed in with plan usage (a sign-in made since launch, or a setting or flag that keeps the key) | What a completed sign-in shows, below. No browser opens |
@@ -354,6 +354,14 @@ Nothing returns silently to the session's first model. A relaunch does not carry
 - On `r`, before the session ends, the chat re-reads the record and runs the launch checks again. If the row is stale or a check would stop the launch, nothing is relaunched, and the chat says which.
 - The relaunch carries the access and the account the row named. The launch resolves section 1 afresh and compares. If it would run OpenAI on anything else (the key, or another account), it stops before any request, with exit 2: `The ChatGPT sign-in changed during the relaunch, so Fusor did not start the session. Run fusor --resume <session> to carry on.` A launch that stops in the relaunch loop ends `fusor`, as it does today after `/clear`. The expectation covers that one launch only.
 
+**A prompt that has gone stale.** The re-sign-in prompt of section 7 names one state: the launch account's sign-in has ended. A `fusor login` in another terminal can end that state while the prompt is pending or dismissed. The chat re-reads the record for the prompt as it does for a row, and also when `/sidekick` runs. The prompt is withdrawn, and is not brought back, when the record is signed in again:
+
+- **For the launch account, with plan usage, in a session on the plan:** `Signed in as <email>. ChatGPT plan requests resume.` Plan delegation reopens. A plan-limit prompt still pending keeps it closed until that prompt is answered.
+- **For the launch account, with plan usage, in a session on the key by choice 2:** the key rule wins. The chat prints the text the table gives for that case, and nothing reopens.
+- **For another account:** the other-account row takes the prompt's place.
+
+A record signed in for the launch account without plan usage leaves the prompt as it is: its `sign in` asks for consent. The plan-limit prompt has no such rule, because nothing Fusor can read says the limit has lifted; its `I have, try again` is the test.
+
 So no key pressed on a row can put a session on the metered key. A row names only the plan, and a launch that would resolve to anything else does not start.
 
 **Cancelling.** `/login cancel` stops a sign-in only while it waits for the browser. The sign-in itself takes the cancel and answers whether the browser had already returned, so a cancel that races the callback gets the true text.
@@ -380,11 +388,27 @@ So no key pressed on a row can put a session on the metered key. A row names onl
 - **At the account question,** the end counts as `n`: nothing is stored and the tokens are revoked.
 - **While finishing, with no question to ask,** the sign-in completes, as under Cancelling.
 
-In the last two cases the chat waits up to ten seconds for the outcome before it goes on. At a quit that is before the runtime shuts down (`tui_cmd.rs` allows it five seconds more). After `/clear`, `/resume` or a relaunch it is before the next launch, so that launch reads a settled record. A revocation can outlast the wait: it retries with backoff, and each request may take 30 seconds. The summary says what is known, one of:
+In the last two cases the sign-in goes on after the session. Today `finish` in `flow.rs` runs as its own task: it can still exchange the code, fetch the signing keys and wait for the file lock, which time out at 30, 30 and 45 seconds. A wait that is shorter than that settles nothing. So the chat waits for two things and keeps them apart:
 
-- `Not signed in. Nothing was stored.` with whether the revocation succeeded;
+- **The record can no longer change.** The sign-in has written its result, or has ended without one. Clearing a pending client ID is a write and counts.
+- **Revocation finished.** It comes after the record is settled and never writes it. It retries with backoff, and each request may take 30 seconds.
+
+**At a quit** the chat waits up to ten seconds for both, before the runtime shuts down (`tui_cmd.rs` allows it five seconds more). The process then ends and nothing launches, so nothing reads a record that is about to change.
+
+**Before a launch in the same process** (`/clear`, `/resume`, the relaunch) the rule is stricter, because that launch reads the record to choose its access (section 1). It does not start while a sign-in or a sign-out of this process may still write the record. A launch that read the record too early could start on the metered key seconds before the sign-in is stored.
+
+1. The session ends, and the terminal shows one fixed line: `Waiting for the ChatGPT sign-in to finish before the next session starts…` (`sign-out` for a sign-out).
+2. Fusor waits up to two minutes for "the record can no longer change". That covers the three limits above, which add up to 105 seconds.
+3. Once it holds, Fusor waits up to ten seconds for the revocation, if there is one, and then launches whether or not it has finished. A revocation never holds a launch longer than that. It carries on in the same runtime, which outlives the launch loop in `tui_cmd.rs`.
+4. If the two minutes pass, nothing launches and no picker opens. `fusor` ends with exit 2: `Fusor could not confirm what became of the ChatGPT sign-in, so it did not start the next session. Run fusor login --status to see whether it was stored. If it was not, disconnect Fusor in ChatGPT's settings to be sure its tokens are dead. Then run fusor --resume <session> to carry on.` A launch that stops in the loop ends `fusor`, as it does today.
+
+A sign-out is held to the same rule because it revokes before it removes the record (`remove` in `flow.rs`), so a launch started at once could read the sign-in it is about to remove. Its worst case is longer than two minutes; the bound and the stop are the same, with `sign-out` in the text.
+
+The summary says what is known, one of:
+
+- `Not signed in. Nothing was stored.` with whether the revocation succeeded, or `Fusor could not confirm that the tokens were revoked. Disconnect Fusor in ChatGPT's settings to be sure they are dead.` when its ten seconds ran out;
 - `Signed in as <email>.` and the sentence step 6 gives for the next launch;
-- when the ten seconds ran out: `Fusor could not confirm what became of the ChatGPT sign-in. fusor login --status shows whether it was stored. If it was not, disconnect Fusor in ChatGPT's settings to be sure its tokens are dead.`
+- at a quit, when the ten seconds ran out before the record was settled: `Fusor could not confirm what became of the ChatGPT sign-in. fusor login --status shows whether it was stored. If it was not, disconnect Fusor in ChatGPT's settings to be sure its tokens are dead.`
 
 **Keys.** A sign-in can finish while the person is typing, so no key typed for something else may answer it.
 
@@ -405,6 +429,7 @@ In the last two cases the chat waits up to ten seconds for the outcome before it
 - With a sign-in in progress: during the wait, `A sign-in is waiting. /login cancel stops it first.`; after the browser has returned, `A sign-in is finishing. Type /logout again when it is done.`
 - In a session on the plan, it asks first, in a row under the same key rules: `Sign out of ChatGPT? This session's plan requests will stop. [s sign out / not now]`. When section 1 would then choose the key (a key is present and no setting or flag says `chatgpt`), the row adds before its keys: `A new session, /clear and /resume included, will use your metered OpenAI API key.` In any other session it signs out at once: typing the command is the choice.
 - It does what `fusor logout` does (section 2) and says `Signed out of ChatGPT.` with whether the revocation succeeded, as that command says it. Every row of this section is withdrawn.
+- The record changes only at the end of the sign-out, after the first revocation. Until then `/login` and `/logout` read nothing and answer `A sign-out is finishing. Try again when it is done.` A session that ends meanwhile follows the rule above for a launch in the same process.
 - In a session on the plan, the rule for a record changed under a running process then applies: plan delegation closes, a running plan sidekick's task pauses at its next request, and a lead on the plan pauses at its next turn. The chat says so once: `This session's ChatGPT plan requests have stopped. /login signs in again.` The re-sign-in prompt of section 7 is not raised for a sign-out made in this chat; `/login` does the same job.
 - The session is never moved to a key. When section 1 would then choose the key, the chat adds `The next launch, /clear and /resume in this chat included, uses your OpenAI API key, which is metered.` and offers no relaunch: the person starts that launch themselves.
 - Other Fusor processes on the plan pause under the same rule, as after `fusor logout`.
@@ -467,13 +492,13 @@ Each step is one pull request that builds and passes alone. Nothing a person can
 6. **Sign-in and sign-out from the chat** (section 10), and the `sign in` of prompt (a). Files: `fusor-tui/src/{commands,app,render,quit,lib}.rs` and a new `fusor-tui/src/signin.rs` for the rows; `fusor-code/src/{tui_cmd,launch}.rs`; `fusor-code/src/chatgpt/flow.rs`; README. `quit::After` gains `Relaunch` beside `Clear` and `Resume`, holding the access and the account the row named and the models the relaunch carries; `next` in `tui_cmd.rs` turns it into `Target::Id` of the session that ended. `launch.rs` gains the dry run of the launch checks, the models a relaunch passes, and the stop when a relaunch would resolve to another access or account. In `flow.rs` the wait takes a cancel and reports the callback's arrival, and a sign-in can be given the account to expect. `Controls` gains the hooks for sign-in, sign-out, status, cancel and the launch checks. No new dependency.
    - the rules: `login_in_a_chat_signs_in_while_the_lead_works_and_changes_no_access_until_a_launch`, `a_relaunch_resumes_the_same_session_under_the_plan`, `the_relaunch_is_offered_only_when_the_launch_would_start_and_would_use_the_plan`, `a_setting_or_flag_for_the_key_gets_no_relaunch_offer`, `the_lead_cannot_run_login_or_logout`
    - the relaunch: `a_relaunch_keeps_the_lead_in_use_and_a_session_only_sidekick`, `the_row_names_a_sidekick_the_relaunch_would_change`, `a_relaunch_that_would_resolve_to_another_access_or_account_does_not_start`
-   - stale rows: `a_row_is_withdrawn_when_the_record_no_longer_matches_it`, `login_after_logout_signs_in_and_brings_back_no_row`, `no_key_on_a_row_can_launch_a_session_on_the_metered_key` (a switch, `not now`, `/logout`, `/login`, then `r`)
+   - stale rows: `a_row_is_withdrawn_when_the_record_no_longer_matches_it`, `login_after_logout_signs_in_and_brings_back_no_row`, `a_sign_in_ended_prompt_is_withdrawn_when_another_terminal_signed_in_again_and_delegation_reopens`, `a_stale_sign_in_ended_prompt_reopens_nothing_after_the_key_was_chosen_at_the_plan_limit`, `a_stale_sign_in_ended_prompt_gives_way_to_the_other_account_row`, `plan_requests_stopped_by_logout_resume_when_login_finds_the_launch_account_signed_in_again`, `no_key_on_a_row_can_launch_a_session_on_the_metered_key` (a switch, `not now`, `/logout`, `/login`, then `r`)
    - what it finds: `login_while_signed_in_opens_no_browser_and_says_who`, `a_second_login_prints_the_url_again_and_starts_no_second_listener`, `login_finds_a_sign_in_made_in_another_terminal`, `login_status_names_the_access_in_use`, `a_plan_session_signs_in_again_after_a_sign_out_for_its_launch_account_only`, `a_key_session_with_an_ended_record_signs_in_again_for_its_account`
    - the forms: `login_reconsent_asks_for_consent`, `login_no_browser_prints_the_url_and_runs_no_opener`, `login_device_in_the_chat_says_it_is_not_available_and_contacts_nothing`, `an_unknown_form_lists_the_forms_and_does_nothing`, `switch_and_reconsent_start_no_second_sign_in`
    - the plan limit: `after_the_key_was_chosen_at_the_plan_limit_login_texts_say_the_key`, `a_sign_in_after_the_key_was_chosen_leaves_the_session_on_the_key_and_reopens_nothing`
    - the prompt: `a_sign_in_ended_prompt_signs_in_from_the_chat_and_reopens_delegation`, `a_declined_or_failed_sign_in_leaves_the_lead_working_alone`, `the_sign_in_url_reaches_neither_the_log_nor_the_lead`
    - the account: `the_chat_stores_a_new_account_only_after_y`, `login_switch_in_a_plan_session_stops_its_plan_requests_and_offers_the_relaunch`, `login_switch_warns_about_every_session_on_the_account`, `a_record_for_another_account_offers_the_relaunch_not_a_sign_in`
-   - ending early: `login_cancel_or_a_timeout_before_the_browser_returns_stores_nothing`, `login_cancel_after_the_browser_returns_is_refused_and_the_sign_in_completes`, `clear_or_resume_during_the_wait_cancels_the_sign_in_first`, `the_end_of_the_session_at_the_question_revokes_and_stores_nothing`, `a_revocation_not_confirmed_in_ten_seconds_is_reported_as_unconfirmed`, `a_launch_after_clear_waits_for_a_sign_in_that_is_finishing`
+   - ending early: `login_cancel_or_a_timeout_before_the_browser_returns_stores_nothing`, `login_cancel_after_the_browser_returns_is_refused_and_the_sign_in_completes`, `clear_or_resume_during_the_wait_cancels_the_sign_in_first`, `the_end_of_the_session_at_the_question_revokes_and_stores_nothing`, `a_revocation_not_confirmed_in_ten_seconds_is_reported_as_unconfirmed`, `a_launch_after_clear_waits_for_a_sign_in_that_is_finishing`, `no_launch_in_the_same_process_reads_the_record_while_a_sign_in_may_still_write_it` (`/clear`, `/resume` and the relaunch, with the exchange, the key fetch and the lock each held past ten seconds), `a_sign_in_not_settled_in_two_minutes_stops_the_next_launch_and_says_what_to_do`, `a_revocation_still_running_holds_the_next_launch_ten_seconds_and_no_longer`, `a_quit_keeps_the_ten_second_wait_and_launches_nothing`, `a_launch_after_clear_waits_for_a_sign_out_that_is_finishing`, `login_or_logout_during_a_sign_out_is_refused_until_it_is_done`
    - keys: `no_key_typed_during_the_wait_answers_a_sign_in_row`, `a_letter_pressed_too_early_is_swallowed_and_does_not_reach_the_draft`, `a_row_that_replaces_another_needs_its_own_tab`, `enter_and_esc_never_confirm_yes_relaunch_or_sign_out`, `a_sign_in_row_waits_under_an_approval_prompt`
    - sign-out: `logout_in_a_plan_session_asks_first_then_stops_plan_requests_and_never_uses_the_key`, `the_logout_question_names_the_metered_key_for_new_sessions_clear_and_resume`, `logout_with_a_sign_in_in_progress_is_refused_with_the_text_for_its_stage`, `logout_raises_no_sign_in_prompt_and_offers_no_relaunch`
 7. **The device-code sign-in. Parked:** not built until section 11's condition holds and this spec has its screens.
@@ -512,9 +537,10 @@ Those words cover nothing else.
 9. The opener is not run over SSH or without a display, and never gets the terminal, for the command as for the chat (section 1).
 10. The port-forward route over SSH is named beside the documented move-the-file route (section 1).
 11. A sign-in from the chat changes nothing until a launch; the chat offers a relaunch that resumes the same session with the lead in use (section 10).
-12. A row is withdrawn when the record no longer matches it, and a relaunch that would resolve to another access or account does not start (section 10).
+12. A row is withdrawn when the record no longer matches it, as is the re-sign-in prompt when another terminal has signed in again, and a relaunch that would resolve to another access or account does not start (section 10).
 13. Section 7's row for a record that now holds another account changed from "sign in again" to the other-account relaunch row (sections 7 and 10).
 14. The re-sign-in prompt's `sign in` is built in step 6, and steps 5 and 6 ship in one release (build order).
 15. `fusor login --device` and `/login device` exist only to explain that the sign-in is not available and what to do instead (section 11).
 16. The device-code sign-in is parked, and its build condition: discovery lists the endpoint and the grant, and OpenAI permits it for apps registered as Fusor is (section 11).
 17. Section 11's points fixed in advance: endpoints from discovery only; the verification URL from the response and only `https` on the issuer's host; the code never logged and learned by the scanner; the account question on every device sign-in; its stated limit; the screen's warning; polling by the server's interval.
+18. A launch in the same process (`/clear`, `/resume`, the relaunch) waits up to two minutes for a sign-in or sign-out of this process that may still write the record, and does not start when that cannot be confirmed; a revocation holds it ten seconds at most (section 10).
