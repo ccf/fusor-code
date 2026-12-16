@@ -513,6 +513,9 @@ pub struct Session {
     /// How many messages the last ordinary request that succeeded carried: what an overflow
     /// summarizes, known to fit. Zero after a compaction.
     last_ok: usize,
+    /// Whether this session was resumed and no request of its own has succeeded yet. Its
+    /// prefix is rebuilt and may be larger than the one the last reported prompt covered.
+    prefix_unmeasured: bool,
     /// Whether a threshold compaction failed other than with a retryable error: the session
     /// then compacts only on overflow.
     compact_failed: bool,
@@ -653,7 +656,7 @@ impl Session {
             None => LogEvent::SessionStarted { meta },
         };
         deps.store.append(&lock, &start)?;
-        let mut replay = resumed.unwrap_or_default();
+        let (resumed, mut replay) = (resumed.is_some(), resumed.unwrap_or_default());
         let unanswered = replay.unanswered();
         let system = deps
             .system
@@ -711,6 +714,7 @@ impl Session {
             compactor: deps.compactor,
             prompt_tokens: replay.prompt_tokens,
             last_ok: replay.last_ok,
+            prefix_unmeasured: resumed,
             compact_failed: false,
             overflowed: false,
             placed: replay.placed,
@@ -753,10 +757,17 @@ impl Session {
     }
 
     /// The last reported prompt covers everything before `last_ok`, including the prefix.
+    /// After a resume that prefix may have grown, so until a request of this session's own
+    /// succeeds the size is at least the estimate of the whole request.
     fn history_size(&self) -> u64 {
         let bytes = size::message_bytes(&self.history[self.last_ok..]);
+        let whole = || size::tokens(self.prefix_len + size::message_bytes(&self.history));
         if self.last_ok == 0 {
             size::tokens(self.prefix_len + bytes)
+        } else if self.prefix_unmeasured {
+            self.prompt_tokens
+                .saturating_add(size::tokens(bytes))
+                .max(whole())
         } else {
             self.prompt_tokens.saturating_add(size::tokens(bytes))
         }
@@ -1301,6 +1312,7 @@ impl Session {
             self.turns += 1;
             self.prompt_tokens = usage.prompt_tokens();
             self.last_ok = req.messages.len();
+            self.prefix_unmeasured = false;
             self.overflowed = false;
             self.trial = None;
             let request = self.request_meta(&req)?;

@@ -711,7 +711,14 @@ impl App {
                 } else {
                     format!("model: now {to}")
                 };
-                self.show_model(to);
+                // A later /model command may already have put another choice on screen.
+                if self
+                    .ctl
+                    .as_ref()
+                    .is_some_and(|ctl| ctl.model == from || ctl.model == to)
+                {
+                    self.show_model(to);
+                }
                 self.transcript.aside_note(&line);
             }
             LiveEvent::ModelSwitchDropped {

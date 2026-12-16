@@ -6,7 +6,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{FakeProvider, LiveEvent, ScriptedTurn, SpendMeter};
 use fusor_policy::PermissionMode;
 use fusor_protocol::journal::JournalEntry;
-use fusor_protocol::{ContentBlock, ErrorClass, LogEvent, Message, Role, StopReason, Usage};
+use fusor_protocol::{
+    ContentBlock, ErrorClass, LogEvent, Message, ModelRef, ProviderId, Role, StopReason, Usage,
+};
 use fusor_provider::ProviderError;
 use fusor_store::SessionId;
 use ratatui::backend::TestBackend;
@@ -206,6 +208,46 @@ async fn the_status_line_goes_back_when_a_change_is_undone() {
         "{screen}"
     );
     assert!(screen.contains("of 1000000 tokens"), "{screen}");
+    c.quit().await;
+}
+
+/// A change's event can still be in the channel when a later `/model` names another model.
+#[tokio::test]
+async fn an_older_change_does_not_replace_a_newer_choice_on_the_status_line() {
+    const NEWER: &str = "claude-haiku-5-5";
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut l = launch_with_other(&e, fake.clone());
+    let price = l.deps.prices.models[OTHER].clone();
+    l.deps.prices.models.insert(NEWER.into(), price);
+    let mut c = chat(l);
+    c.send("first");
+    c.idle().await;
+    c.send(&format!("/model {NEWER}"));
+    assert!(c.live_region().contains(NEWER), "{}", c.screen());
+    let model = |name: &str| ModelRef {
+        provider: ProviderId::Anthropic,
+        model: name.into(),
+    };
+    c.on_live(LiveEvent::ModelSwitched {
+        from: model("claude-opus-5-5"),
+        to: model(OTHER),
+        undone: false,
+    });
+    c.draw().unwrap();
+    let live = c.live_region();
+    assert!(live.contains(NEWER) && !live.contains(OTHER), "{live}");
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("model: now anthropic:{OTHER}")),
+        "{screen}"
+    );
+    c.send("/status");
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("model: anthropic:{NEWER}")),
+        "{screen}"
+    );
     c.quit().await;
 }
 
