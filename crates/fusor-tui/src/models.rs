@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
 use fusor_protocol::{CacheTier, ModelRef, ProviderId};
+use fusor_provider::Destination;
 use fusor_provider::pricing::{ModelPrice, PriceTable};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -104,10 +105,6 @@ fn models_text(count: usize) -> String {
     }
 }
 
-fn vendor(id: &str) -> &str {
-    id.split_once('/').map_or("", |(vendor, _)| vendor)
-}
-
 fn vendor_name(vendor: &str) -> &str {
     match vendor {
         "anthropic" => "Anthropic",
@@ -116,10 +113,11 @@ fn vendor_name(vendor: &str) -> &str {
     }
 }
 
-fn destination(model: &ModelRef) -> String {
-    match (model.provider, vendor(&model.model)) {
-        (OpenRouter, v) if !v.is_empty() => format!("{} through OpenRouter", vendor_name(v)),
-        _ => provider_name(model.provider).to_owned(),
+fn sent_to(destination: &Destination) -> String {
+    if destination.vendor.is_empty() {
+        provider_name(destination.provider).to_owned()
+    } else {
+        format!("{} through OpenRouter", vendor_name(&destination.vendor))
     }
 }
 
@@ -140,8 +138,6 @@ fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> V
             || lead.model == id
             || waiting.is_some_and(|w| w.provider == provider && w.model == id)
     };
-    let here =
-        |id: &str| (provider != OpenRouter || vendor(id) == vendor(&lead.model)) && shown(id);
     let mut extra = BTreeSet::new();
     for key in prices.models.keys() {
         // A colon in a bare id is part of the id: only a provider's name is a prefix.
@@ -149,7 +145,7 @@ fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> V
             .split_once(':')
             .filter(|(prefix, _)| PROVIDERS.iter().any(|p| p.as_str() == *prefix))
             .unwrap_or((Anthropic.as_str(), key));
-        if prefix == provider.as_str() && here(id) {
+        if prefix == provider.as_str() && shown(id) {
             extra.insert(id);
         }
     }
@@ -159,12 +155,14 @@ fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> V
     };
     let mut models = Vec::new();
     for &(p, id, _) in NAMES {
-        if p == provider && here(id) {
+        if p == provider && shown(id) {
             models.push(reference(id));
             extra.remove(id);
         }
     }
     models.extend(extra.into_iter().map(reference));
+    let destination = Destination::of(lead);
+    models.retain(|model| Destination::of(model) == destination);
     vec![Group { provider, models }]
 }
 
@@ -530,7 +528,7 @@ impl<'a> Facts<'a> {
             };
         }
         let info = info(price);
-        let destination = destination(model);
+        let destination = sent_to(&Destination::of(model));
         if waits {
             format!("{id} · {WAITS} · {info} · sent to {destination}")
         } else {
@@ -1029,10 +1027,9 @@ impl WarningFacts<'_> {
                 "enter change · c compact first, then change · ",
             )
         };
-        let mut sent = destination(self.target);
-        if self.target.provider != OpenRouter
-            || vendor(&self.target.model) == vendor(&self.lead.model)
-        {
+        let destination = Destination::of(self.target);
+        let mut sent = sent_to(&destination);
+        if destination == Destination::of(self.lead) {
             sent.push_str(", as now");
         }
         [

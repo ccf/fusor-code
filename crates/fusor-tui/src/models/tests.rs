@@ -1365,6 +1365,33 @@ fn routed_launch(e: &Env) -> TuiLaunch {
 }
 
 #[tokio::test]
+async fn an_alias_row_names_its_vendor() {
+    let e = env();
+    let mut l = routed_launch(&e);
+    let opus = l.cfg.model.clone();
+    let price = l.deps.prices.lookup_ref(&opus).unwrap().clone();
+    l.cfg.model = model(OpenRouter, "~anthropic/claude-opus-5.5");
+    l.deps.prices.models.insert(l.cfg.model.to_string(), price);
+    let mut c = opened(l);
+    let alias = &c.app.ctl.as_ref().unwrap().model;
+    let detail = detail_for(&c.app, alias);
+    assert!(
+        detail.ends_with("sent to Anthropic through OpenRouter, as now"),
+        "{detail}"
+    );
+    let screen = rendered(&c.app, 100, 11);
+    assert!(screen.contains(&detail));
+    assert!(has(&screen, "Opus 5.5"));
+    assert!(!has(&screen, "GPT-6 Luna"));
+    assert_eq!(
+        mock_warning(&opus, alias).rows()[6],
+        "  Sent to    Anthropic through OpenRouter, as now"
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn the_detail_forms_fit_96_columns_for_the_longest_bundled_id() {
     let longest = NAMES.iter().map(|row| row.1.len()).max().unwrap();
     assert_eq!(HAIKU_ROUTED.len(), longest);

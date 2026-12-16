@@ -3,6 +3,7 @@
 
 pub mod anthropic;
 pub mod cache;
+pub mod destination;
 pub mod errors;
 pub mod models;
 pub mod openai;
@@ -14,5 +15,6 @@ mod provider;
 mod providers;
 pub mod retry;
 
+pub use destination::Destination;
 pub use provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 pub use providers::{MissingProvider, Providers};
