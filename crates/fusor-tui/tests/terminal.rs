@@ -226,23 +226,55 @@ fn the_picker_lists_the_bundled_models_on_a_real_terminal() {
     rig.quit();
 }
 
-#[test]
-fn the_warning_is_answered_on_a_real_terminal() {
+fn before_the_warning() -> Rig {
     let answer = format!("{}\ndone", "x".repeat(69_995));
     let mut rig = Rig::start(100, false, vec![reply(&answer)]);
     rig.send("start\r");
     rig.see("done");
     rig.see("ready (");
-    rig.send("/model sonnet\r");
+    rig
+}
+
+#[test]
+fn the_warning_is_answered_on_a_real_terminal() {
+    let mut rig = before_the_warning();
+    // A doubled Enter opens the warning and answers nothing.
+    rig.send("/model sonnet\r\r");
     rig.see("Change the lead to Sonnet 5.5?");
     rig.see("1h cache write");
+    // The answers take the hint's place once no key has come for a second.
+    rig.see("keys active in a moment · esc keep Opus 5.5");
     rig.see("enter change");
-    // A different key ends the wait for a held Enter.
-    rig.send("\t\r");
+    let history = rig.screen_with_history();
+    assert!(!history.contains("from the next request"), "{history}");
+    rig.send("\r");
     rig.see("from the next request");
     rig.see("ready (");
     let history = rig.screen_with_history();
     assert!(!history.contains("Change the lead to"), "{history}");
+    rig.quit();
+}
+
+#[test]
+fn a_line_typed_on_after_a_model_change_answers_nothing_on_a_real_terminal() {
+    let mut rig = before_the_warning();
+    // One write, as from a person who types on without looking up. The `c` of "check" does
+    // not compact, the last Enter does not confirm, and the warning swallows the line as
+    // the picker does: it is neither a draft nor a message.
+    rig.send("/model sonnet\rplease check the diff\r");
+    rig.see("Change the lead to Sonnet 5.5?");
+    // Shown a second after the last key of the write was taken.
+    rig.see("enter change");
+    rig.send("\x1b");
+    rig.see("ready (");
+    let history = rig.screen_with_history();
+    assert!(!history.contains("from the next request"), "{history}");
+    assert!(!history.contains("Compacting"), "{history}");
+    assert!(!history.contains("please check"), "{history}");
+    assert!(!history.contains("Change the lead to"), "{history}");
+    let screen = rig.trimmed_screen();
+    assert!(screen.contains("Opus 5.5"), "{screen}");
+    assert!(!screen.contains("Sonnet 5.5"), "{screen}");
     rig.quit();
 }
 

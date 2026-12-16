@@ -177,10 +177,13 @@ fn model(app: &mut App, arg: &str) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
+    // No request follows, so a change would wait for nothing and its warning ask for nothing.
+    if app.quitting || app.ending {
+        app.notice = Some("not available: the session is ending".into());
+        return;
+    }
     if arg.is_empty() {
-        if app.quitting || app.ending {
-            app.notice = Some("not available: the session is ending".into());
-        } else if app.rows < PICKER_FLOOR {
+        if app.rows < PICKER_FLOOR {
             app.note_picker_floor();
         } else {
             app.picker = Some(Picker::open(ctl));
@@ -236,7 +239,7 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
 pub(crate) enum Change {
     Skipped,
     Enter(Option<rust_decimal::Decimal>),
-    Compact { always: bool },
+    Compact,
 }
 
 pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
@@ -246,7 +249,9 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
     let replaced = ctl.waiting();
     let request = SwitchRequest {
         compact_first: true,
-        compact_always: matches!(answer, Change::Compact { always: true }),
+        // Also where the conversation is too large now: it may fit by the time of the
+        // change, and the note below has said it is compacted.
+        compact_always: matches!(answer, Change::Compact),
         confirmed: !matches!(answer, Change::Skipped),
         estimate_usd: match answer {
             Change::Enter(amount) => amount,
@@ -266,7 +271,7 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
     // The model on screen is requested too, never only cancelled: the session drops the
     // request when it is on that model, and goes back to it when a change took effect
     // before its event was shown.
-    let note = if next != ctl.model && matches!(answer, Change::Compact { .. }) {
+    let note = if next != ctl.model && matches!(answer, Change::Compact) {
         format!(
             "model: {next} from the next request, after the conversation is compacted on {}.",
             ctl.model

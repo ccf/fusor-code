@@ -952,8 +952,8 @@ impl<B: Backend + Clone> Chat<B> {
             .is_some_and(|r| diff::has_diff(&r.tool));
         if diff || !prompt_fits(&self.app, area) {
             self.app.announce_prompt();
-        } else if self.app.approvals.current().is_none() && !models::warning_fits(&self.app, area) {
-            self.app.announce_warning();
+        } else if self.app.approvals.current().is_none() {
+            models::announce(&mut self.app, area);
         }
         self.flush_transcript(area.width)?;
         let app = &self.app;
@@ -1055,9 +1055,10 @@ impl<B: Backend + Clone> Chat<B> {
                     }
                 }
                 _ = self.app.files.receive(&mut self.app.editor) => dirty = true,
-                _ = withdrawn.tick(), if !self.app.approvals.is_empty() => {
+                _ = withdrawn.tick(), if !self.app.approvals.is_empty() || self.app.warning.is_some() => {
                     dirty |= self.app.withdraw();
                     dirty |= self.app.lift_guard(std::time::Instant::now());
+                    dirty |= self.app.settle(std::time::Instant::now());
                 }
                 elapsed = async {
                     let (start, timer) = pulse.as_mut().expect("guarded");
