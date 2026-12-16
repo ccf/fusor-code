@@ -1,0 +1,1 @@
+fusor: cost $0.36: lead openai:gpt-6-luna $0.26, sidekick openai:gpt-6-luna $0.10; prices as of 2099-01-01

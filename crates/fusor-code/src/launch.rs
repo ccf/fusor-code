@@ -911,6 +911,9 @@ pub(crate) fn reopen(
         );
     }
     meter.charge(summary.known_usd);
+    if summary.has_plan() {
+        meter.mark_plan();
+    }
     Ok(lead)
 }
 
@@ -1728,6 +1731,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resumed_plan_session_sets_the_meters_flag() {
+        use fusor_protocol::{Billing, ErrorClass, LogEvent, Usage};
+        use rust_decimal::Decimal;
+
+        for with_turn in [true, false] {
+            let f = Fixture::new();
+            let (store, id, _) = billed_session(&f).await;
+            let lock = store.lock_session(&id).unwrap().unwrap();
+            let mark = Some(Billing::Plan);
+            if with_turn {
+                let mut event = store.read_log(&id).unwrap().pop().unwrap().event;
+                let LogEvent::ModelTurn {
+                    cost_usd, billing, ..
+                } = &mut event
+                else {
+                    panic!("expected the lead's billed turn");
+                };
+                *cost_usd = Decimal::new(999, 2);
+                *billing = mark;
+                store.append(&lock, &event).unwrap();
+            }
+            let failed = LogEvent::ProviderError {
+                class: ErrorClass::Overloaded,
+                attempt: 1,
+                model: Some(store.meta(&id).unwrap().model),
+                usage: Some(Usage {
+                    input: 50_000,
+                    ..Usage::default()
+                }),
+                message: None,
+                billing: mark,
+            };
+            store.append(&lock, &failed).unwrap();
+            drop(lock);
+            let flags = args(&["--trust", "--no-delegate", "--max-budget-usd", "2"]);
+            let launch = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+                .await
+                .unwrap();
+            assert_eq!(launch.meter.spent(), Decimal::ONE);
+            assert!(!launch.meter.exhausted());
+            assert!(launch.meter.has_plan());
+        }
+    }
+
+    #[tokio::test]
     async fn resumed_session_counts_earlier_spend_against_the_budget() {
         check_resumed_budget(args(&["--trust", "--no-delegate", "--max-budget-usd", "1"])).await;
     }
@@ -1753,6 +1801,8 @@ mod tests {
             launch.delegation
         );
         assert_eq!(launch.meter.spent(), rust_decimal::Decimal::ONE);
+        // A key session's log has no marked record: its spend text stays a bare figure.
+        assert!(!launch.meter.has_plan());
         let fake = Arc::new(FakeProvider::default());
         launch.deps.provider = fake.clone();
         let mut session = Session::resume(launch.deps, launch.cfg).unwrap();

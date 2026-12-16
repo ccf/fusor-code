@@ -168,7 +168,7 @@ A record served by a key has `None`, and the field is not written. So a metered 
 | `spend so far:` in `/cost` and `/status`, and the status line (`status.rs:76` to `80`) | `$0.42` when the meter has seen no plan attempt. Otherwise `$0.42 metered`, and `$0.00 metered` for a session whose plan attempts all failed | The count is on the cost line, which `/cost` prints under it |
 | The task panel's row (`panel.rs:138` to `146`) | `$0.1200` | `plan` when the step spent nothing and sent a request on the plan, failed or not; `$0.1200 + plan` when it did both |
 | `Delegate status` to the lead (`supervisor.rs:3207` to `3233`) | `step_spend_usd` | Also `"on_plan": true`, only when the step sent a request on the plan |
-| The session picker (`fusor-tui/src/resume.rs:516` to `519`) | `$0.42` | `$0.42 metered` when the log has a marked record |
+| The session picker (`fusor-tui/src/resume.rs:516` to `519`) | `$0.42`. The figure is the lead's own spend: its sidekicks' is not in it, as today | `$0.42 metered` when the run has plan work anywhere: a marked record in the lead's log or in the log of any sidekick session of that lead. So the picker qualifies the figure for the same sessions whose status line and `/cost` say `metered` once resumed. A lead whose costs are too large to add shows `unknown`, as an unpriced one does |
 | The end-of-run notes (`headless.rs:1074` to `1154`) | No dollar figure today | None |
 | The model picker's estimate and the blended rate | List rates, as today | Not changed by this step. They are the two places the spec lets a plan request count at list rates |
 
@@ -847,14 +847,14 @@ Facts the later parts rely on:
 **Change.**
 
 - `Status::spend` (`status.rs:77`): `usd(spent)`, then ` metered` when the meter's `has_plan()` is true. With no meter, or no flag, the text is today's. `/cost` and `/status` print this text already (`commands.rs:388`, `425`), and the status line too (`status.rs:52`); none of them is edited.
-- `choices` (`fusor-tui/src/resume.rs:383`): `Choice` gains `metered: bool`, set from `fusor_agent::has_plan_records`. The line (516 to 518) adds ` metered` after the figure when it is set.
+- `choices` (`fusor-tui/src/resume.rs:383`): `Choice` gains `metered: bool`, set from `fusor_agent::has_plan_records` of the lead's log, or of the log of any session in the loaded list whose `parent` names this lead. The figure stays the lead's own spend. The line (516 to 518) adds ` metered` after the figure when it is set.
 - `log_spend` (`runner.rs:593` to `601`): both arms skip a marked record.
 - `reopen` (`launch.rs:849` to `881`): after `meter.charge(summary.known_usd)`, call `meter.mark_plan()` when `summary.has_plan()`.
 
 **Tests.**
 
 - `the_spend_text_says_metered_once_a_plan_turn_was_seen`, in `commands/tests.rs`: a meter charged `0.42` and marked gives `$0.42 metered`; `/cost`'s first line and `/status`'s spend line hold it; the status line holds it. A marked meter with no spend gives `$0.00 metered`, never `$0.00` alone.
-- `the_picker_marks_a_session_with_plan_turns`, in `resume/tests.rs`: a log with a metered turn at `0.25` and a marked turn at `9.99` gives a line with `$0.25 metered`.
+- `the_picker_marks_a_session_with_plan_turns`, in `resume/tests.rs`: a log with a metered turn at `0.25` and a marked turn at `9.99` gives a line with `$0.25 metered`. A lead log with no marked record and one sidekick log with a marked turn gives the same line; with a key sidekick the line is `$0.25`, as today.
 - `the_eval_sum_leaves_marked_records_out`, in `fusor-eval/tests/runner.rs`, beside the existing tests of `logged_spend`: a marked turn at `9.99`, a marked failed attempt with usage at a priced model, and a marked failed attempt at a model with no price row leave the sum a number, equal to the metered records' sum.
 - `a_resumed_plan_session_sets_the_meters_flag`, in `launch.rs`'s tests, modelled on `resumed_session_counts_earlier_spend_against_the_budget` (line 1424): after a resume of a session whose log has a metered turn and a marked turn at `9.99`, `launch.meter.has_plan()` is true and `spent` is the metered sum. A second session whose only plan record is a marked failed attempt: the flag is set too. The builder cannot run this one: it needs `git`.
 
@@ -1067,6 +1067,13 @@ The last command prints nothing.
 - A new task state or machine event. `Event::ProviderPause` is used as it is.
 - A change to what a rate limit does (`wait_out_limit`, `supervisor.rs:2064`).
 - Reading either journal entry back.
+
+## 4c: notes from 4b's review
+
+Two points 4b's review found in the eval sum (`log_spend`, `fusor-eval/src/runner.rs:584` to `611`). Neither is changed in 4b. Nothing in a release build can write a mark yet, so no figure is wrong today.
+
+- **An eval row for a plan run shows cost 0 with no plan marker.** `log_spend` leaves marked records out, as every sum does, but the row has no word for the plan work it leaves out: a run served wholly by the plan reads as a run that cost nothing. This breaks the rule for every dollar figure a person reads (central design, 1). **Decide before plan access is reachable** (step 5 at the latest): a marker on the row, or a refusal to evaluate on the plan.
+- **The eval sum prices a failed attempt that logs no model at the session's start model; `fusor stats` follows later switches.** `log_spend` sets its fallback model only from `SessionStarted`. `Summary::from_log` also follows `SessionResumed` and a lead's `ModelSwitch`. Only a log from before failed attempts logged their model can differ. Not a plan matter; recorded here because the review read the two sums side by side.
 
 ## 4c: how the reviewer checks it
 

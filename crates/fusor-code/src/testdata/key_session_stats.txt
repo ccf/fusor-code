@@ -1,0 +1,10 @@
+Session LEAD: 2 model turns, 1 sidekick sessions
+model                    input write 12h   cache read       output     cost (USD)
+openai:gpt-6-luna        10150        30           20           25           0.36
+  subtotal openai        10150        30           20           25           0.36
+total                    10150        30           20           25           0.36
+Prices as of 2099-01-01
+Cold resumes: 0
+Unexpected cache misses: 0
+Sidekick spend: 0.10
+Wasted spend: n/a (no delegation)

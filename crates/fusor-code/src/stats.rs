@@ -11,7 +11,7 @@ use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
 use fusor_protocol::{
-    AgentRole, CacheTier, LogEvent, ModelRef, ProviderId, TierFamily, Timestamp, Usage,
+    AgentRole, CacheTier, ErrorClass, LogEvent, ModelRef, ProviderId, TierFamily, Timestamp, Usage,
 };
 use fusor_provider::cache;
 use fusor_provider::pricing::{
@@ -95,11 +95,23 @@ pub struct Miss {
     pub session: Option<SessionId>,
 }
 
+/// Requests covered by the ChatGPT plan, which have no dollar figure.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlanTally {
+    pub turns: u32,
+    pub failed: u32,
+    pub usage: Usage,
+}
+
 /// What a session's log says about its usage and cost.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Summary {
-    /// Per model as requested, keyed `provider:model`.
+    /// Metered usage per model as requested, keyed `provider:model`.
     pub models: BTreeMap<String, Tally>,
+    /// Plan records are tallied separately, even for a model used both ways.
+    pub plan_usage: BTreeMap<String, PlanTally>,
+    /// The log was unreadable but the run meter saw plan work.
+    pub plan_unread: bool,
     /// The lead session's own part of `models`.
     pub lead_models: BTreeMap<String, Tally>,
     /// The sidekick sessions' part of `models`.
@@ -148,7 +160,7 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Each completed turn counts at the `cost_usd` it logged. A failed attempt that was
+    /// Each metered turn counts at the `cost_usd` it logged. A failed attempt that was
     /// billed (a `ProviderError` with usage) is priced at its requested model, falling
     /// back to the current lead model. A missing price leaves the cost unknown.
     fn from_log(id: &SessionId, records: &[LogRecord], prices: &PriceTable) -> Self {
@@ -223,19 +235,27 @@ impl Summary {
                     usage,
                     cost_usd,
                     duration_ms,
+                    billing,
                     ..
                 } => {
-                    if compacting
-                        .take()
-                        .is_some_and(|n| request.message_count == n.saturating_add(1))
-                    {
-                        s.compaction_usd = s.compaction_usd.and_then(|c| c.checked_add(*cost_usd));
-                    }
+                    let summary = compacting.take();
                     s.turns += 1;
                     let key = model_key(requested.as_ref(), model);
-                    let family = row_family(&key);
-                    let tier = s.logged_tier(id, family, request.cache_tier);
-                    s.add(id, &key, family, usage, Some(*cost_usd));
+                    let tier = if billing.is_some() {
+                        let tally = s.plan_usage.entry(key.clone()).or_default();
+                        tally.turns += 1;
+                        tally.usage.add(usage);
+                        request.cache_tier
+                    } else {
+                        if summary.is_some_and(|n| request.message_count == n.saturating_add(1)) {
+                            s.compaction_usd =
+                                s.compaction_usd.and_then(|c| c.checked_add(*cost_usd));
+                        }
+                        let family = row_family(&key);
+                        let tier = s.logged_tier(id, family, request.cache_tier);
+                        s.add(id, &key, family, usage, Some(*cost_usd));
+                        tier
+                    };
                     caller = Some(key);
                     // A duration too large to subtract leaves the start unknown, and no miss
                     // is classified for the turn.
@@ -267,16 +287,32 @@ impl Summary {
                     }
                     prev = Some((record.ts, request.prefix.sha256.clone()));
                 }
-                LogEvent::ProviderError { model, usage, .. } => {
+                LogEvent::ProviderError {
+                    class,
+                    model,
+                    usage,
+                    billing,
+                    ..
+                } => {
                     // The summary makes one attempt: its failure, billed or not, ends the
                     // compaction.
                     let summary = compacting.take().is_some();
-                    let Some(usage) = usage else { continue };
                     let model = model.as_ref().or(requested.as_ref());
+                    let key = model_key(model, model.map_or("", |m| &m.model));
+                    if billing.is_some() {
+                        let tally = s.plan_usage.entry(key).or_default();
+                        if !matches!(class, ErrorClass::PlanLimit | ErrorClass::SignInEnded) {
+                            tally.failed += 1;
+                        }
+                        if let Some(usage) = usage {
+                            tally.usage.add(usage);
+                        }
+                        continue;
+                    }
+                    let Some(usage) = usage else { continue };
                     let cost = model
                         .and_then(|m| prices.lookup_ref(m))
                         .map(|p| turn_cost(p, usage));
-                    let key = model_key(model, model.map_or("", |m| &m.model));
                     s.add(id, &key, row_family(&key), usage, cost);
                     if summary {
                         s.compaction_usd = s
@@ -370,6 +406,12 @@ impl Summary {
                     .add(&t.usage, t.cost_usd);
             }
         }
+        for (model, t) in &c.plan_usage {
+            let mine = self.plan_usage.entry(model.clone()).or_default();
+            mine.turns += t.turns;
+            mine.failed += t.failed;
+            mine.usage.add(&t.usage);
+        }
         self.total.add(&c.total.usage, c.total.cost_usd);
         self.known_usd = self.known_usd.saturating_add(c.known_usd);
         if self.cost_issue.is_none() {
@@ -392,8 +434,9 @@ impl Summary {
     }
 
     /// What is known when the log could not be read: the spend the session counted.
-    pub fn unread(spend_usd: Decimal) -> Self {
+    pub fn unread(spend_usd: Decimal, on_plan: bool) -> Self {
         Self {
+            plan_unread: on_plan,
             known_usd: spend_usd,
             total: Tally {
                 usage: Usage::default(),
@@ -401,6 +444,14 @@ impl Summary {
             },
             ..Self::default()
         }
+    }
+
+    pub fn has_plan(&self) -> bool {
+        self.plan_unread || !self.plan_usage.is_empty()
+    }
+
+    pub fn plan_turns(&self) -> u32 {
+        self.plan_usage.values().map(|t| t.turns).sum()
     }
 
     /// Old logs used Anthropic's names for every model's short and long tiers.
@@ -463,6 +514,29 @@ impl Summary {
             })
             .collect::<serde_json::Map<_, _>>()
             .into()
+    }
+
+    /// Edits belong to the model. Only report them here if it has no metered row.
+    pub fn plan_json(&self) -> Value {
+        let mut rows = json!({});
+        for (model, t) in &self.plan_usage {
+            let u = &t.usage;
+            let mut row = json!({
+                "turns": t.turns,
+                "failed_attempts": t.failed,
+                "input": u.input,
+                "cache_read": u.cache_read,
+                "output": u.output,
+                "cache_writes": u.cache_writes,
+            });
+            if !self.models.contains_key(model) {
+                let edits = self.edits.get(model).copied().unwrap_or_default();
+                row["edit_calls"] = json!(edits.calls);
+                row["edit_failures"] = json!(edits.failures);
+            }
+            rows[model] = row;
+        }
+        rows
     }
 
     /// Each provider's subtotal of `models`, by the provider named in the key.
@@ -629,10 +703,15 @@ fn wasted(
                 requested = Some(m);
                 continue;
             }
-            LogEvent::ModelTurn { cost_usd, .. } if in_takeover(&record.ts) => Some(*cost_usd),
+            LogEvent::ModelTurn {
+                cost_usd,
+                billing: None,
+                ..
+            } if in_takeover(&record.ts) => Some(*cost_usd),
             LogEvent::ProviderError {
                 model,
                 usage: Some(usage),
+                billing: None,
                 ..
             } if in_takeover(&record.ts) => model
                 .as_ref()
@@ -761,7 +840,7 @@ fn decimal_json(d: Option<Decimal>) -> Value {
 }
 
 fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
-    json!({
+    let mut stats = json!({
         "session_id": id.to_string(),
         "turns": s.turns,
         "models": s.models_json(true),
@@ -789,7 +868,16 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         // The modelled range still lacks calibration from sample runs.
         "lead_only_range_usd": null,
         "prices": prices_json(prices),
-    })
+    });
+    // An unread log has the flag and no tally: there are no rows to give.
+    if !s.plan_usage.is_empty() {
+        let mut rows = s.plan_json();
+        for model in s.plan_usage.keys() {
+            rows[model]["billing"] = json!("plan");
+        }
+        stats["plan_models"] = rows;
+    }
+    stats
 }
 
 pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> String {
@@ -803,15 +891,24 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
     let model_width = s
         .models
         .keys()
+        .chain(s.plan_usage.keys())
         .map(|m| m.chars().count())
         .chain(subtotals.keys().map(|p| "  subtotal ".len() + p.len()))
         .fold("model".len(), usize::max);
     let _ = write!(out, "{:<model_width$} {:>12}", "model", "input");
     let mut columns = Vec::new();
-    for (tier, total) in s.total.usage.cache_writes.iter() {
+    for tier in CacheTier::ALL {
+        // A plan row can be wider than the metered total, or the only user of a tier.
+        let largest = s
+            .plan_usage
+            .values()
+            .map(|t| t.usage.cache_writes.get(tier))
+            .fold(s.total.usage.cache_writes.get(tier), u64::max);
+        if largest == 0 {
+            continue;
+        }
         let heading = format!("write {}", tier.as_str());
-        // The total is at least as wide as any model count or subtotal.
-        let width = heading.len().max(total.to_string().len());
+        let width = heading.len().max(largest.to_string().len());
         let _ = write!(out, " {heading:>width$}");
         columns.push((tier, width));
     }
@@ -820,11 +917,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         " {:>12} {:>12} {:>14}",
         "cache read", "output", "cost (USD)"
     );
-    let row = |out: &mut String, name: &str, t: &Tally, supported: &[CacheTier]| {
-        let u = &t.usage;
-        let cost = t
-            .cost_usd
-            .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+    let row = |out: &mut String, name: &str, u: &Usage, supported: &[CacheTier], cost: &str| {
         let _ = write!(out, "{name:<model_width$} {:>12}", u.input);
         for &(tier, width) in &columns {
             let count = u.cache_writes.get(tier);
@@ -836,13 +929,19 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         }
         let _ = writeln!(out, " {:>12} {:>12} {cost:>14}", u.cache_read, u.output);
     };
+    let metered_row = |out: &mut String, name: &str, t: &Tally, tiers: &[CacheTier]| {
+        let cost = t
+            .cost_usd
+            .map_or_else(|| "unknown".to_owned(), |c| c.to_string());
+        row(out, name, &t.usage, tiers, &cost);
+    };
     // The rows are keyed `provider:model`, so each provider's rows are together; its
     // subtotal follows them.
     let mut provider_tiers = Vec::new();
     let mut models = s.models.iter().peekable();
     while let Some((model, t)) = models.next() {
         let tiers = row_family(model).tiers();
-        row(&mut out, model, t, tiers);
+        metered_row(&mut out, model, t, tiers);
         provider_tiers.extend_from_slice(tiers);
         let provider = model.split_once(':').map_or(model.as_str(), |(p, _)| p);
         let next = models
@@ -851,7 +950,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
         if next != Some(provider)
             && let Some(sub) = subtotals.get(provider)
         {
-            row(
+            metered_row(
                 &mut out,
                 &format!("  subtotal {provider}"),
                 sub,
@@ -860,8 +959,28 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
             provider_tiers.clear();
         }
     }
-    row(&mut out, "total", &s.total, &CacheTier::ALL);
+    for (model, t) in &s.plan_usage {
+        row(&mut out, model, &t.usage, &[CacheTier::Auto], "plan");
+    }
+    metered_row(&mut out, "total", &s.total, &CacheTier::ALL);
     let _ = writeln!(out, "Prices {}", prices_as_of(prices));
+    if !s.plan_usage.is_empty() {
+        let turns = s.plan_turns();
+        let failed: u32 = s.plan_usage.values().map(|t| t.failed).sum();
+        let _ = write!(
+            out,
+            "ChatGPT plan: {turns} turn{}",
+            if turns == 1 { "" } else { "s" }
+        );
+        if failed != 0 {
+            let _ = write!(
+                out,
+                ", {failed} failed attempt{}",
+                if failed == 1 { "" } else { "s" }
+            );
+        }
+        out.push_str(". No dollar figure. These rows are in no subtotal, not in the total, and in no spend line below.\n");
+    }
     for (session, tier) in &s.unexpected_tiers {
         let _ = writeln!(
             out,
@@ -920,8 +1039,12 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
             m.tier.as_str()
         );
     }
-    let usd = |d: Option<Decimal>| d.map_or_else(|| "unknown".to_owned(), |d| d.to_string());
-    let _ = writeln!(out, "Sidekick spend: {}", usd(s.sidekick_usd));
+    let metered = if s.has_plan() { " metered" } else { "" };
+    let usd = |d: Option<Decimal>, unit: &str| match d {
+        Some(d) => format!("{d}{unit}{metered}"),
+        None => format!("unknown{unit}"),
+    };
+    let _ = writeln!(out, "Sidekick spend: {}", usd(s.sidekick_usd, ""));
     if !s.unreadable.is_empty() {
         let ids: Vec<String> = s.unreadable.iter().map(ToString::to_string).collect();
         let _ = writeln!(
@@ -933,7 +1056,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
     match (s.wasted_usd, s.delegation_share) {
         (None, None) => out.push_str("Wasted spend: n/a (no delegation)\n"),
         (w, share) => {
-            let _ = writeln!(out, "Wasted spend: {}", usd(w));
+            let _ = writeln!(out, "Wasted spend: {}", usd(w, ""));
             if let Some(share) = share {
                 let _ = writeln!(out, "Plan steps delegated: {:.0}%", share * 100.0);
             }
@@ -945,10 +1068,10 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
     if s.compactions + s.compactions_failed > 0 {
         let _ = writeln!(
             out,
-            "Compactions: {}, {} failed, cost {} USD",
+            "Compactions: {}, {} failed, cost {}",
             s.compactions,
             s.compactions_failed,
-            usd(s.compaction_usd)
+            usd(s.compaction_usd, " USD")
         );
     }
     out
@@ -1245,6 +1368,745 @@ mod tests {
             ];
             let summary = Summary::from_log(&id, &log, &prices);
             assert_eq!(summary.models.keys().collect::<Vec<_>>(), [key]);
+        }
+    }
+
+    const LUNA: &str = "gpt-6-luna";
+
+    fn test_prices() -> PriceTable {
+        load_price_table(
+            r#"{"as_of":"2099-01-01","source":"test","models":{
+                "openai:gpt-6-luna":{"source":"test","base":{
+                    "input":"1","output":"5","cache_read":"0.1",
+                    "cache_write":{"30m":"1.25","12h":"2.5"}
+                }}
+            }}"#,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn start(
+        store: &SessionStore,
+        parent: Option<(&fusor_store::LiveLock, TaskId)>,
+    ) -> fusor_store::LiveLock {
+        let meta = SessionMeta {
+            created_at: Timestamp::now(),
+            cwd: "/repo".into(),
+            project_root: "/repo".into(),
+            model: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: LUNA.into(),
+            },
+            effort: Effort::Medium,
+            cache_intent: CacheIntent::Long,
+            cache_tier: CacheTier::H12,
+            unattended: true,
+            fusor_version: "test".into(),
+            parent: parent.map(|(lead, task)| fusor_protocol::ParentRef {
+                session: lead.id().to_string(),
+                task,
+                attempt: 1,
+            }),
+            role: if parent.is_some() {
+                AgentRole::Sidekick
+            } else {
+                AgentRole::Lead
+            },
+            approve_exec_config: false,
+        };
+        let (_, lock) = match parent {
+            Some((lead, _)) => store.create_child_session(lead, &meta),
+            None => store.create_session(&meta),
+        }
+        .unwrap();
+        store
+            .append(&lock, &LogEvent::SessionStarted { meta })
+            .unwrap();
+        lock
+    }
+
+    fn turn(cost: &str, usage: Usage) -> LogEvent {
+        use fusor_protocol::{BlobRef, Message, RequestMeta, Role, StopReason};
+
+        LogEvent::ModelTurn {
+            model: LUNA.into(),
+            request: RequestMeta {
+                effort: Effort::Medium,
+                cache_intent: CacheIntent::Long,
+                cache_tier: CacheTier::H12,
+                max_tokens: Some(4096),
+                prefix: BlobRef {
+                    sha256: "a".repeat(64),
+                    len: 42,
+                },
+                message_count: 1,
+            },
+            message: Message {
+                role: Role::Assistant,
+                content: vec![],
+            },
+            usage,
+            cost_usd: cost.parse().unwrap(),
+            stop: StopReason::EndTurn,
+            duration_ms: 5,
+            billing: None,
+        }
+    }
+
+    fn failed_attempt(usage: Usage) -> LogEvent {
+        LogEvent::ProviderError {
+            class: fusor_protocol::ErrorClass::Overloaded,
+            attempt: 1,
+            model: Some(ModelRef {
+                provider: ProviderId::OpenAi,
+                model: LUNA.into(),
+            }),
+            usage: Some(usage),
+            message: None,
+            billing: None,
+        }
+    }
+
+    fn print_result(id: &SessionId, summary: &Summary, prices: &PriceTable) -> Value {
+        crate::output::result_json(
+            crate::headless::OutputFormat::Json,
+            &fusor_agent::TurnOutcome::Completed {
+                text: "done".into(),
+            },
+            id,
+            42,
+            summary,
+            prices,
+            &crate::output::RunInfo {
+                delegation: "on",
+                profile: "test",
+                approve_exec_config: false,
+                report: None,
+                landings: &[],
+                pending: &[],
+            },
+        )
+    }
+
+    #[test]
+    fn a_key_session_prints_what_it_printed_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let lead = start(&store, None);
+        let mut usage = Usage {
+            input: 100,
+            cache_read: 20,
+            output: 15,
+            ..Usage::default()
+        };
+        usage.cache_writes.add(CacheTier::H12, 30);
+        store.append(&lead, &turn("0.25", usage)).unwrap();
+        store
+            .append(
+                &lead,
+                &failed_attempt(Usage {
+                    input: 10_000,
+                    ..Usage::default()
+                }),
+            )
+            .unwrap();
+        let child = start(&store, Some((&lead, TaskId(1))));
+        store
+            .append(
+                &child,
+                &turn(
+                    "0.10",
+                    Usage {
+                        input: 50,
+                        output: 10,
+                        ..Usage::default()
+                    },
+                ),
+            )
+            .unwrap();
+
+        let prices = test_prices();
+        let id = lead.id();
+        let s = Summary::from_session(&store, id, &prices).unwrap();
+        let normalized = |text: String| {
+            text.replace(&id.to_string(), "LEAD")
+                .replace(&child.id().to_string(), "CHILD")
+        };
+        assert_eq!(
+            normalized(stats_text(id, &s, &prices)),
+            include_str!("testdata/key_session_stats.txt")
+        );
+        assert_eq!(
+            normalized(format!("{:#}", stats_json(id, &s, &prices))),
+            include_str!("testdata/key_session_stats_json.txt")
+        );
+        assert_eq!(
+            normalized(crate::output::cost_line(&s, &prices)),
+            include_str!("testdata/key_session_cost.txt")
+        );
+        assert_eq!(
+            normalized(print_result(id, &s, &prices).to_string()),
+            include_str!("testdata/key_session_result.txt")
+        );
+    }
+
+    use fusor_protocol::{Billing, Message, Role};
+    use fusor_store::LiveLock;
+
+    const KEY: &str = "openai:gpt-6-luna";
+
+    fn session_with(write: impl FnOnce(&SessionStore, &LiveLock)) -> (SessionId, Summary) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let lead = start(&store, None);
+        write(&store, &lead);
+        let id = *lead.id();
+        (
+            id,
+            Summary::from_session(&store, &id, &test_prices()).unwrap(),
+        )
+    }
+
+    fn log_summary(events: &[LogEvent]) -> Summary {
+        session_with(|store, lead| {
+            for event in events {
+                store.append(lead, event).unwrap();
+            }
+        })
+        .1
+    }
+
+    fn tokens(n: u64) -> Usage {
+        Usage {
+            input: 100 * n,
+            cache_read: 10 * n,
+            output: n,
+            ..Usage::default()
+        }
+    }
+
+    fn plan_tokens(n: u64) -> Usage {
+        let mut u = tokens(n);
+        u.cache_writes.add(CacheTier::Auto, 2 * n);
+        u
+    }
+
+    // The deliberately nonzero cost catches every sum that ignores the mark.
+    fn plan_turn(n: u64) -> LogEvent {
+        let mut event = turn("9.99", plan_tokens(n));
+        if let LogEvent::ModelTurn {
+            billing, request, ..
+        } = &mut event
+        {
+            *billing = Some(Billing::Plan);
+            request.cache_tier = CacheTier::Auto;
+            request.max_tokens = None;
+        }
+        event
+    }
+
+    fn plan_attempt(class: ErrorClass, usage: Option<Usage>) -> LogEvent {
+        LogEvent::ProviderError {
+            class,
+            attempt: 1,
+            model: Some(ModelRef {
+                provider: ProviderId::OpenAi,
+                model: LUNA.into(),
+            }),
+            usage,
+            message: None,
+            billing: Some(Billing::Plan),
+        }
+    }
+
+    fn init(lead: &LiveLock) -> JournalEntry {
+        JournalEntry::SessionInit {
+            repo: "/repo".into(),
+            harness_repo: "/h.git".into(),
+            integration_ref: format!("refs/fusor/integration/{}", lead.id()),
+            base: GitSha::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+            branch: BranchState::Branch("refs/heads/main".into()),
+            attended: false,
+            land: LandMode::InPlace,
+            approve_exec_config: false,
+            policy_hashes: BTreeMap::new(),
+        }
+    }
+
+    fn moved(task: TaskId, from: TaskState, to: TaskState) -> JournalEntry {
+        JournalEntry::TaskMoved {
+            task,
+            from,
+            to,
+            event: "test".into(),
+            attempt: 0,
+            elapsed: None,
+        }
+    }
+
+    fn abandoned(store: &SessionStore, lead: &LiveLock, events: &[LogEvent]) {
+        use TaskState::{Abandoned, Gates, Takeover};
+        store.journal_append(lead, &init(lead)).unwrap();
+        store
+            .journal_append(lead, &moved(TaskId(1), Gates, Takeover))
+            .unwrap();
+        for event in events {
+            store.append(lead, event).unwrap();
+        }
+        store
+            .journal_append(lead, &moved(TaskId(1), Takeover, Abandoned))
+            .unwrap();
+    }
+
+    fn mixed_session() -> (SessionId, Summary) {
+        session_with(|store, lead| {
+            let first = start(store, Some((lead, TaskId(1))));
+            store.append(&first, &plan_turn(4)).unwrap();
+            let second = start(store, Some((lead, TaskId(2))));
+            store.append(&second, &turn("0.10", tokens(20))).unwrap();
+            let failure = plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(2)));
+            abandoned(store, lead, &[plan_turn(1), failure]);
+            store.append(lead, &turn("0.25", tokens(10))).unwrap();
+            let cancel = moved(TaskId(2), TaskState::Running, TaskState::Cancelled);
+            store.journal_append(lead, &cancel).unwrap();
+        })
+    }
+
+    fn compacting() -> LogEvent {
+        LogEvent::CompactionStarted {
+            reason: fusor_protocol::CompactionReason::Threshold,
+            messages: 0,
+        }
+    }
+
+    fn replaced() -> LogEvent {
+        LogEvent::HistoryReplaced {
+            messages: 0,
+            message: Message {
+                role: Role::User,
+                content: vec![],
+            },
+        }
+    }
+
+    #[test]
+    fn a_plan_turn_or_failed_plan_attempt_adds_nothing_to_any_dollar_sum() {
+        let (_, s) = mixed_session();
+        let total = Decimal::new(35, 2);
+        assert_eq!(s.total.cost_usd, Some(total));
+        assert_eq!(s.known_usd, total);
+        assert_eq!(s.sidekick_usd, Some(Decimal::new(10, 2)));
+        assert_eq!(s.models[KEY], s.total);
+        assert_eq!(s.total.usage, tokens(30));
+        assert_eq!(s.wasted_usd, Some(Decimal::new(10, 2)));
+        assert_eq!(s.turns, 4);
+        let t = &s.plan_usage[KEY];
+        assert_eq!((t.turns, t.failed, t.usage), (2, 1, plan_tokens(7)));
+
+        let summaries = log_summary(&[
+            compacting(),
+            plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(2))),
+            compacting(),
+            plan_turn(1),
+            replaced(),
+        ]);
+        assert_eq!(summaries.compaction_usd, Some(Decimal::ZERO));
+        assert_eq!(
+            (summaries.compactions, summaries.compactions_failed),
+            (1, 1)
+        );
+    }
+
+    /// A marked summary attempt, failed or completed, ends its compaction as a metered one
+    /// does: the metered turn that follows is not the summary.
+    #[test]
+    fn a_marked_summary_attempt_ends_its_compaction() {
+        let next = turn("0.25", tokens(1));
+        let failed = plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(2)));
+        let s = log_summary(&[compacting(), failed, next.clone()]);
+        assert_eq!(s.compaction_usd, Some(Decimal::ZERO));
+        let s = log_summary(&[compacting(), plan_turn(1), replaced(), next.clone()]);
+        assert_eq!(s.compaction_usd, Some(Decimal::ZERO));
+        // The same turn directly after the start is the summary, and is counted.
+        let s = log_summary(&[compacting(), next]);
+        assert_eq!(s.compaction_usd, Some(Decimal::new(25, 2)));
+    }
+
+    #[test]
+    fn a_sidekicks_failed_plan_attempt_is_in_the_leads_tally() {
+        let (_, s) = session_with(|store, lead| {
+            let child = start(store, Some((lead, TaskId(1))));
+            let failure = plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(3)));
+            for event in [failure, plan_turn(1)] {
+                store.append(&child, &event).unwrap();
+            }
+        });
+        let t = &s.plan_usage[KEY];
+        assert_eq!((t.turns, t.failed, t.usage), (1, 1, plan_tokens(4)));
+    }
+
+    #[test]
+    fn a_plan_row_widens_the_model_column() {
+        let mut event = plan_turn(1);
+        if let LogEvent::ModelTurn { model, .. } = &mut event {
+            *model = "gpt-6-luna-with-a-longer-name".into();
+        }
+        let (id, s) = session_with(|store, lead| {
+            store.append(lead, &event).unwrap();
+        });
+        let text = stats_text(&id, &s, &test_prices());
+        let table: Vec<_> = text
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with("Prices"))
+            .collect();
+        assert_eq!(table.len(), 3, "{text}");
+        assert!(table[1].starts_with("openai:gpt-6-luna-with-a-longer-name "));
+        assert!(table[1].ends_with(" plan"));
+        let width = table[0].chars().count();
+        assert!(table.iter().all(|l| l.chars().count() == width), "{text}");
+    }
+
+    #[test]
+    fn a_plan_stop_is_not_a_failed_attempt() {
+        let s = log_summary(&[
+            plan_attempt(ErrorClass::PlanLimit, Some(plan_tokens(1))),
+            plan_attempt(ErrorClass::SignInEnded, Some(plan_tokens(2))),
+            plan_attempt(ErrorClass::Overloaded, None),
+        ]);
+        assert_eq!(s.plan_usage[KEY].failed, 1);
+        assert_eq!(s.plan_usage[KEY].usage, plan_tokens(3));
+        let stop = log_summary(&[plan_attempt(ErrorClass::PlanLimit, None)]);
+        assert!(stop.has_plan());
+        assert_eq!(stop.plan_usage[KEY].failed, 0);
+        assert_eq!((stop.turns, stop.plan_turns()), (0, 0));
+    }
+
+    #[test]
+    fn an_unread_log_keeps_the_plan_flag() {
+        let spend = Decimal::new(42, 2);
+        let s = Summary::unread(spend, true);
+        assert!(s.has_plan());
+        assert!(s.plan_usage.is_empty());
+        // With no tally there is no plan row to print, and no count to state.
+        let (id, prices) = (session_with(|_, _| ()).0, test_prices());
+        assert!(!stats_text(&id, &s, &prices).contains("ChatGPT plan"));
+        assert!(stats_json(&id, &s, &prices).get("plan_models").is_none());
+        assert_eq!(
+            Summary::unread(spend, false),
+            Summary {
+                known_usd: spend,
+                total: Tally {
+                    cost_usd: Some(spend),
+                    ..Tally::default()
+                },
+                ..Summary::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_plan_only_models_edits_are_on_its_plan_entry() {
+        let mut events = vec![plan_turn(1)];
+        for (id, is_error) in [("ok", false), ("bad", true)] {
+            events.push(LogEvent::ToolCall {
+                id: id.into(),
+                name: "Edit".into(),
+                input: json!({}),
+                decision: fusor_protocol::Decision::Allow,
+            });
+            events.push(LogEvent::ToolResult {
+                id: id.into(),
+                content: "result".into(),
+                pointer: None,
+                pointer_source: None,
+                is_error,
+                duration_ms: 1,
+            });
+        }
+        let s = log_summary(&events);
+        assert!(s.models_json(true).get(KEY).is_none());
+        assert_eq!(s.plan_json()[KEY]["edit_calls"], 2);
+        assert_eq!(s.plan_json()[KEY]["edit_failures"], 1);
+
+        events.push(turn("0.25", tokens(1)));
+        let s = log_summary(&events);
+        assert_eq!(s.models_json(true)[KEY]["edit_calls"], 2);
+        assert_eq!(s.models_json(true)[KEY]["edit_failures"], 1);
+        assert!(s.plan_json()[KEY].get("edit_calls").is_none());
+        assert!(s.plan_json()[KEY].get("edit_failures").is_none());
+    }
+
+    #[test]
+    fn a_plan_model_without_a_price_row_leaves_the_total_a_number() {
+        for marked in [true, false] {
+            let mut success = plan_turn(1);
+            let mut failure = plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(2)));
+            if let LogEvent::ModelTurn { model, billing, .. } = &mut success {
+                *model = "no-such-model".into();
+                *billing = marked.then_some(Billing::Plan);
+            }
+            if let LogEvent::ProviderError {
+                model: Some(m),
+                billing,
+                ..
+            } = &mut failure
+            {
+                m.model = "no-such-model".into();
+                *billing = marked.then_some(Billing::Plan);
+            }
+            let (_, s) = session_with(|store, lead| abandoned(store, lead, &[success, failure]));
+            assert_eq!(s.total.cost_usd, marked.then_some(Decimal::ZERO));
+            assert_eq!(s.cost_issue.is_none(), marked);
+            assert_eq!(s.wasted_usd, marked.then_some(Decimal::ZERO));
+        }
+    }
+
+    #[test]
+    fn a_model_used_both_ways_is_tallied_twice() {
+        let s = log_summary(&[turn("0.25", tokens(1)), plan_turn(2)]);
+        assert_eq!(s.models[KEY].usage, tokens(1));
+        assert_eq!(s.plan_usage[KEY].usage, plan_tokens(2));
+    }
+
+    #[test]
+    fn a_marked_turn_is_not_an_unexpected_tier() {
+        let mut event = plan_turn(1);
+        if let LogEvent::ModelTurn { usage, .. } = &mut event {
+            *usage = tokens(1);
+        }
+        assert!(
+            log_summary(std::slice::from_ref(&event))
+                .unexpected_tiers
+                .is_empty()
+        );
+        if let LogEvent::ModelTurn { billing, .. } = &mut event {
+            *billing = None;
+        }
+        assert!(!log_summary(&[event]).unexpected_tiers.is_empty());
+    }
+
+    fn delegated_compaction(marked: bool) -> (SessionId, Summary) {
+        session_with(|store, lead| {
+            store.journal_append(lead, &init(lead)).unwrap();
+            store.append(lead, &turn("0.25", tokens(1))).unwrap();
+            let child = start(store, Some((lead, TaskId(1))));
+            let mut summary = plan_turn(1);
+            if !marked && let LogEvent::ModelTurn { billing, .. } = &mut summary {
+                *billing = None;
+            }
+            store.append(&child, &summary).unwrap();
+            let cancel = moved(TaskId(1), TaskState::Running, TaskState::Cancelled);
+            store.journal_append(lead, &cancel).unwrap();
+            for event in [compacting(), summary, replaced()] {
+                store.append(lead, &event).unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn no_output_shows_a_dollar_figure_for_a_plan_model() {
+        use crate::output::cost_line;
+
+        let prices = test_prices();
+        let (id, s) = mixed_session();
+        let text = stats_text(&id, &s, &prices);
+        let stats = stats_json(&id, &s, &prices);
+        let cost = cost_line(&s, &prices);
+        let result = print_result(&id, &s, &prices);
+
+        let rows: Vec<_> = text
+            .lines()
+            .skip(2)
+            .take(4)
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "openai:gpt-6-luna 3000 300 30 0.35",
+                "subtotal openai 3000 300 30 0.35",
+                "openai:gpt-6-luna 700 14 70 7 plan",
+                "total 3000 0 300 30 0.35",
+            ]
+        );
+        assert!(text.lines().nth(1).unwrap().contains("write auto"));
+        assert!(text.contains("Prices as of 2099-01-01\nChatGPT plan: 2 turns, 1 failed attempt. No dollar figure. These rows are in no subtotal, not in the total, and in no spend line below."));
+        assert!(text.lines().any(|l| l == "Sidekick spend: 0.10 metered"));
+        assert!(text.lines().any(|l| l == "Wasted spend: 0.10 metered"));
+        assert_eq!(
+            cost,
+            "fusor: cost $0.35 metered: lead openai:gpt-6-luna $0.25, sidekick openai:gpt-6-luna $0.10 · 2 turns on your ChatGPT plan (no dollar figure); prices as of 2099-01-01"
+        );
+
+        let mut tally = json!({"turns":2, "failed_attempts":1, "input":700,
+            "cache_read":70, "output":7, "cache_writes":{"auto":14}});
+        assert_eq!(result["fusor"]["plan_usage"], json!({KEY: tally}));
+        tally["billing"] = json!("plan");
+        assert_eq!(stats["plan_models"], json!({KEY: tally}));
+        assert_eq!(stats["models"][KEY]["cost_usd"], "0.35");
+        assert_eq!(stats["providers"]["openai"], stats["total"]);
+        assert_eq!(stats["total"]["input"], 3000);
+        assert_eq!(result["total_cost_usd"], 0.35);
+        assert_eq!(result["num_turns"], 4);
+        assert_eq!(result["usage"]["input_tokens"], 3000);
+        assert_eq!(result["fusor"]["cost_by_model"], json!({KEY: "0.35"}));
+        assert_eq!(result["fusor"]["model_usage"], stats["models"]);
+        assert_eq!(result["fusor"]["total_cost_usd"], "0.35");
+        assert_eq!(result["fusor"]["sidekick_usd"], "0.10");
+
+        let only = log_summary(&[plan_turn(1)]);
+        assert_eq!(
+            cost_line(&only, &prices),
+            "fusor: cost $0 metered · 1 turn on your ChatGPT plan (no dollar figure); prices as of 2099-01-01"
+        );
+        let only_text = stats_text(&id, &only, &prices);
+        assert!(only_text.contains("ChatGPT plan: 1 turn. No dollar figure."));
+        assert!(
+            only_text
+                .lines()
+                .any(|l| l == "Wasted spend: n/a (no delegation)")
+        );
+        let only_json = print_result(&id, &only, &prices);
+        assert_eq!(only_json["total_cost_usd"], 0.0);
+        assert_eq!(only_json["fusor"]["cost_by_model"], json!({}));
+        assert_eq!(only_json["fusor"]["plan_usage"][KEY]["turns"], 1);
+
+        let (zero_id, zero) = delegated_compaction(true);
+        let zero_text = stats_text(&zero_id, &zero, &prices);
+        for line in [
+            "Sidekick spend: 0 metered",
+            "Wasted spend: 0 metered",
+            "Compactions: 1, 0 failed, cost 0 USD metered",
+        ] {
+            assert!(zero_text.lines().any(|l| l == line), "{zero_text}");
+        }
+        assert!(
+            zero_text.contains("in no subtotal, not in the total, and in no spend line below.")
+        );
+        let mut unknown = Summary {
+            sidekick_usd: None,
+            wasted_usd: None,
+            compaction_usd: None,
+            delegation_share: Some(1.0),
+            ..zero.clone()
+        };
+        unknown.total.cost_usd = None;
+        let partial = cost_line(&unknown, &prices);
+        assert!(
+            partial.starts_with("fusor: cost unknown: lead openai:gpt-6-luna $0.25 metered ·"),
+            "{partial}"
+        );
+        let unknown_text = stats_text(&zero_id, &unknown, &prices);
+        for line in [
+            "Sidekick spend: unknown",
+            "Wasted spend: unknown",
+            "Compactions: 1, 0 failed, cost unknown USD",
+        ] {
+            assert!(unknown_text.lines().any(|l| l == line), "{unknown_text}");
+        }
+        let (other, unmarked) = delegated_compaction(false);
+        let control = stats_text(&other, &unmarked, &prices);
+        for line in [
+            "Sidekick spend: 9.99",
+            "Wasted spend: 9.99",
+            "Compactions: 1, 0 failed, cost 9.99 USD",
+        ] {
+            assert!(control.lines().any(|l| l == line), "{control}");
+        }
+
+        let failed = log_summary(&[plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(1)))]);
+        let failed_cost = cost_line(&failed, &prices);
+        assert_eq!(
+            failed_cost,
+            "fusor: cost $0 metered · ChatGPT plan attempts are not in this figure; prices as of 2099-01-01"
+        );
+        let spend = Decimal::new(42, 2);
+        let unread = Summary::unread(spend, true);
+        let unread_cost = cost_line(&unread, &prices);
+        assert_eq!(
+            unread_cost,
+            "fusor: cost $0.42 metered · ChatGPT plan turns are not in this figure; prices as of 2099-01-01"
+        );
+        assert_eq!(
+            print_result(&id, &unread, &prices)["fusor"].get("plan_usage"),
+            Some(&Value::Null)
+        );
+        let key_only = Summary::unread(spend, false);
+        assert_eq!(
+            cost_line(&key_only, &prices),
+            "fusor: cost $0.42; prices as of 2099-01-01"
+        );
+        assert!(
+            print_result(&id, &key_only, &prices)["fusor"]
+                .get("plan_usage")
+                .is_none()
+        );
+
+        // Every store of this test with plan work, in each of its four outputs.
+        let table_note =
+            "These rows are in no subtotal, not in the total, and in no spend line below.";
+        // A dollar figure is qualified when ` metered` follows it.
+        let qualified = |line: &str, at: usize| {
+            let rest = &line[at..];
+            let end = rest.find([' ', ',', ':', ';']).unwrap_or(rest.len());
+            rest[end..].starts_with(" metered")
+        };
+        for (id, s) in [
+            (&id, &s),
+            (&id, &only),
+            (&zero_id, &zero),
+            (&zero_id, &unknown),
+            (&id, &failed),
+            (&id, &unread),
+        ] {
+            let text = stats_text(id, s, &prices);
+            let cost = cost_line(s, &prices);
+            let stats = stats_json(id, s, &prices).to_string();
+            let result = print_result(id, s, &prices).to_string();
+            for output in [&text, &cost, &stats, &result] {
+                for word in ["free", "included", "$0.00"] {
+                    assert!(!output.contains(word), "{word}: {output}");
+                }
+            }
+            // The cost line: its total says `metered`, or with no total each role amount.
+            let total = "fusor: cost ".len();
+            assert!(cost.starts_with("fusor: cost "), "{cost}");
+            if cost[total..].starts_with('$') {
+                assert!(qualified(&cost, total), "{cost}");
+            } else {
+                assert!(
+                    cost.match_indices('$').all(|(at, _)| qualified(&cost, at)),
+                    "{cost}"
+                );
+            }
+            // `fusor stats` reads the log or fails: it never prints an unread summary.
+            if s.plan_unread {
+                continue;
+            }
+            // The stats text, by the prefix of each line that prints money: a spend line
+            // says `metered` after its figure, and a subtotal or the total sits in the
+            // table whose note names the plan rows it leaves out.
+            let mut money_lines = 0;
+            for line in text.lines() {
+                let spend = ["Sidekick spend: ", "Wasted spend: ", "Compactions: "];
+                if spend.iter().any(|p| line.starts_with(p)) {
+                    money_lines += 1;
+                    assert!(
+                        line.ends_with(" metered")
+                            || line.contains(" unknown")
+                            || line.ends_with(" n/a (no delegation)"),
+                        "{line}"
+                    );
+                }
+                if line.starts_with("total ") || line.starts_with("  subtotal ") {
+                    money_lines += 1;
+                    assert!(text.contains(table_note), "{text}");
+                }
+            }
+            // At least the total, the sidekick spend and the wasted spend.
+            assert!(money_lines >= 3, "{text}");
         }
     }
 

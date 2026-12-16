@@ -2007,6 +2007,40 @@ fn model_turn(model: &str, cost: Decimal) -> LogEvent {
 }
 
 #[test]
+fn the_eval_sum_leaves_marked_records_out() {
+    let dir = TempDir::new().unwrap();
+    let store = SessionStore::open(dir.path()).unwrap();
+    let meta = meta_of("claude-opus-5-5", None);
+    let (id, _lock) = store.create_session(&meta).unwrap();
+    let model = &meta.model.model;
+    let mark = Some(fusor_protocol::Billing::Plan);
+    let mut marked = model_turn(model, Decimal::new(999, 2));
+    if let LogEvent::ModelTurn { billing, .. } = &mut marked {
+        *billing = mark;
+    }
+    let failed = |name| LogEvent::ProviderError {
+        class: fusor_protocol::ErrorClass::Overloaded,
+        attempt: 1,
+        model: Some(meta_of(name, None).model),
+        usage: Some(Usage {
+            input: 50_000,
+            ..Usage::default()
+        }),
+        message: None,
+        billing: mark,
+    };
+    let cost = Decimal::new(25, 2);
+    let events = vec![
+        model_turn(model, cost),
+        marked,
+        failed(model),
+        failed("no-such-model"),
+    ];
+    write_events(dir.path(), &id.to_string(), &meta, events);
+    assert_eq!(logged_spend(dir.path()), Some(cost));
+}
+
+#[test]
 fn logged_spend_sums_lead_and_child_sessions() {
     let dir = TempDir::new().unwrap();
     let store = SessionStore::open(dir.path()).unwrap();

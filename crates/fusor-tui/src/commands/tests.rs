@@ -97,6 +97,18 @@ async fn requests_made(fake: &FakeProvider, n: usize) {
 }
 
 #[test]
+fn a_key_sessions_spend_text_is_unchanged() {
+    let meter = Arc::new(SpendMeter::new(None, None));
+    let status = Status {
+        meter: Some(meter.clone()),
+        ..Status::default()
+    };
+    assert_eq!(status.spend(), "$0.00");
+    meter.charge("0.25".parse().unwrap());
+    assert_eq!(status.spend(), "$0.25");
+}
+
+#[test]
 fn status_line_shows_mode_spend_and_sandbox_off() {
     let meter = Arc::new(SpendMeter::new(None, None));
     meter.charge("0.5".parse().unwrap());
@@ -1306,6 +1318,36 @@ async fn status_keeps_the_launch_profile_after_a_model_switch() {
         "{screen}"
     );
     assert!(screen.contains("profile: opus-haiku@2/max"), "{screen}");
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_spend_text_says_metered_once_a_plan_turn_was_seen() {
+    let e = env();
+    let l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let meter = l.deps.meter.clone();
+    let mut c = chat(l);
+    meter.mark_plan();
+    for amount in ["0.00", "0.42"] {
+        meter.charge(amount.parse().unwrap());
+        let spend = format!("${amount} metered");
+        assert_eq!(c.app.status.spend(), spend);
+        assert!(c.app.status_line().contains(&spend));
+        let expected = format!("spend so far: {spend}");
+        c.app.transcript.take_pending();
+        super::run(&mut c.app, "/cost");
+        let rows = texts(&c.app.transcript.take_pending());
+        assert_eq!(
+            rows.iter().find(|r| !r.is_empty()).unwrap().trim(),
+            expected
+        );
+        super::run(&mut c.app, "/status");
+        assert!(
+            texts(&c.app.transcript.take_pending())
+                .iter()
+                .any(|r| r.trim() == expected)
+        );
+    }
     c.quit().await;
 }
 

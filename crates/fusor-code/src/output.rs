@@ -319,7 +319,7 @@ pub fn result_json(
     }
     // Without the log only the session's own spend total is known.
     let known = |v: Value| if s.logged { v } else { Value::Null };
-    json!({
+    let mut value = json!({
         "type": "result",
         "subtype": subtype,
         "is_error": !matches!(o, TurnOutcome::Completed { .. }),
@@ -361,19 +361,30 @@ pub fn result_json(
             "profile": run.profile,
             "approve_exec_config": run.approve_exec_config,
         },
-    })
+    });
+    if s.has_plan() {
+        value["fusor"]["plan_usage"] = known(s.plan_json());
+    }
+    value
 }
 
 /// The run's one cost line for stderr: the total, then the lead's and the sidekicks' cost
 /// per `provider:model`, then the price table's date, labelled when it may be stale.
 pub fn cost_line(s: &Summary, prices: &PriceTable) -> String {
-    let usd = |c: Option<rust_decimal::Decimal>| {
-        c.map_or_else(|| "unknown".to_owned(), |c| format!("${c}"))
+    // When the total is unknown, qualify each known role amount instead.
+    let usd = |c: Option<rust_decimal::Decimal>, qualify: bool| {
+        let suffix = if qualify && s.has_plan() {
+            " metered"
+        } else {
+            ""
+        };
+        c.map_or_else(|| "unknown".to_owned(), |c| format!("${c}{suffix}"))
     };
     let mut parts = Vec::new();
     let mut role = |name: &str, models: &std::collections::BTreeMap<String, Tally>| {
         for (m, t) in models {
-            parts.push(format!("{name} {m} {}", usd(t.cost_usd)));
+            let amount = usd(t.cost_usd, s.total.cost_usd.is_none());
+            parts.push(format!("{name} {m} {amount}"));
         }
     };
     role("lead", &s.lead_models);
@@ -383,9 +394,21 @@ pub fn cost_line(s: &Summary, prices: &PriceTable) -> String {
     } else {
         String::new()
     };
+    let total = usd(s.total.cost_usd, true);
+    let plan_clause = if s.has_plan() {
+        match s.plan_turns() {
+            _ if s.plan_unread => " · ChatGPT plan turns are not in this figure".into(),
+            0 => " · ChatGPT plan attempts are not in this figure".into(),
+            turns => {
+                let unit = if turns == 1 { "turn" } else { "turns" };
+                format!(" · {turns} {unit} on your ChatGPT plan (no dollar figure)")
+            }
+        }
+    } else {
+        String::new()
+    };
     format!(
-        "fusor: cost {}{split}; prices {}",
-        usd(s.total.cost_usd),
+        "fusor: cost {total}{split}{plan_clause}; prices {}",
         prices_as_of(prices)
     )
 }

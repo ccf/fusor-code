@@ -1163,7 +1163,7 @@ fn summarize(summary: Result<Summary, StoreError>, run: &SpendMeter) -> Summary 
         Ok(s) => s,
         Err(e) => {
             eprintln!("fusor: reading the session log: {e}");
-            Summary::unread(run.spent())
+            Summary::unread(run.spent(), run.has_plan())
         }
     }
 }
@@ -1369,6 +1369,12 @@ mod tests {
         assert_eq!(v["num_turns"], Value::Null);
         assert_eq!(v["usage"], Value::Null);
         assert_eq!(v["fusor"]["model_usage"], Value::Null);
+        assert!(!s.has_plan());
+        meter.mark_plan();
+        let marked = summarize(Err(StoreError::Corrupt("bad line".into())), &meter);
+        assert!(marked.has_plan());
+        assert!(marked.plan_usage.is_empty());
+        assert_eq!(marked.total, s.total);
     }
 
     #[test]

@@ -266,6 +266,8 @@ pub struct Choice {
     pub last: Timestamp,
     /// The lead's own spend in USD, when every billed attempt has a price.
     pub spend: Option<Decimal>,
+    /// Label the figure when the lead's log or a sidekick's contains work covered by a plan.
+    pub metered: bool,
     /// How to resume this session when `--model` names a different provider.
     pub notice: Option<String>,
 }
@@ -380,7 +382,19 @@ pub fn choices(
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let spend = fusor_agent::billed_costs(&log, prices).sum();
+            // Costs too large to add are unknown, as in `fusor stats`.
+            let spend = fusor_agent::billed_costs(&log, prices)
+                .try_fold(Decimal::ZERO, |sum, cost| sum.checked_add(cost?));
+            // The figure is the lead's own. It is qualified when the run has plan work
+            // anywhere, a sidekick's too, as the meter of the resumed session is.
+            let lead = id.to_string();
+            let metered = fusor_agent::has_plan_records(&log)
+                || list.sessions.iter().any(|(child, m)| {
+                    m.parent.as_ref().is_some_and(|p| p.session == lead)
+                        && store
+                            .read_log(child)
+                            .is_ok_and(|log| fusor_agent::has_plan_records(&log))
+                });
             let last = log.last().map_or(meta.created_at, |r| r.ts);
             let notice = model_provider
                 .filter(|&p| p != meta.model.provider)
@@ -396,6 +410,7 @@ pub fn choices(
                 prompt,
                 last,
                 spend,
+                metered,
                 notice,
             })
         })
@@ -513,10 +528,21 @@ impl Picker {
             .min(self.choices.len().saturating_sub(Self::ROWS));
         for (i, c) in self.choices.iter().enumerate().skip(first).take(Self::ROWS) {
             let mark = if i == self.selected { "›" } else { " " };
-            let spend = c
-                .spend
-                .map_or_else(|| "unknown".into(), |s| format!("${}", s.round_dp(2)));
-            let line = format!("{mark} {} · {spend} · {}", ago(c.last, now), c.prompt);
+            let suffix = if c.metered { " metered" } else { "" };
+            let spend = c.spend.map_or_else(
+                || "unknown".into(),
+                |s| format!("${}{suffix}", s.round_dp(2)),
+            );
+            let mut line = format!("{mark} {} · ", ago(c.last, now));
+            // On a narrow terminal never cut the label off a metered amount.
+            if !c.metered
+                || c.spend.is_none()
+                || line.chars().count() + spend.len() <= usize::from(width)
+            {
+                line.push_str(&spend);
+                line.push_str(" · ");
+            }
+            line.push_str(&c.prompt);
             out.push(line.chars().take(usize::from(width)).collect());
             // A long prompt must not hide the hint. Enter moves it to the heading.
             if let Some(notice) = &c.notice
