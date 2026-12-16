@@ -84,8 +84,22 @@ impl Current {
                 return Err(RefreshError::Ended(Ended::NotSignedIn));
             }
             // The one state left, which only `end_if_holds` in store.rs sets and names:
-            // a refresh was refused, here or in another process.
-            _ => return Err(RefreshError::Ended(Ended::Refused)),
+            // a refresh was refused, here or in another process. It removes the
+            // account's client ID when the client was refused, so every later caller
+            // gets the reason that the first one got.
+            _ => {
+                let kept = record.account.as_ref().is_none_or(|account| {
+                    record
+                        .clients
+                        .get(&account.sub)
+                        .is_some_and(|id| !id.is_empty())
+                });
+                return Err(RefreshError::Ended(if kept {
+                    Ended::Refused
+                } else {
+                    Ended::ClientDropped
+                }));
+            }
         }
         if record.account.as_ref().is_none_or(|a| a.sub != sub) {
             return Err(RefreshError::Ended(Ended::OtherAccount));
@@ -1008,6 +1022,21 @@ mod tests {
             (empty_record(), Ended::NotSignedIn),
             (without_tokens(State::SignedOut), Ended::NotSignedIn),
             (without_tokens(State::Ended), Ended::Refused),
+            // An ended record says why by whether its account kept its client ID.
+            (
+                Record {
+                    clients: missing.clients.clone(),
+                    ..without_tokens(State::Ended)
+                },
+                Ended::ClientDropped,
+            ),
+            (
+                Record {
+                    clients: empty.clients.clone(),
+                    ..without_tokens(State::Ended)
+                },
+                Ended::ClientDropped,
+            ),
             (withdrawn, Ended::PlanUsageWithdrawn),
             (withdrawn_no_client, Ended::PlanUsageWithdrawn),
             (other_withdrawn, Ended::OtherAccount),
@@ -1137,6 +1166,58 @@ mod tests {
         ));
         assert!(r.fake.revocation_bodies().await.is_empty());
         assert!(r.record() == signed_in());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_refresh_that_repeats_the_sent_token_does_not_revoke_it() {
+        // The record still holds the token that was sent: revoking it would end a
+        // sign-in that the next refresh could have kept.
+        for body in [
+            json!({"access_token": ACCESS, "refresh_token": OLD_REFRESH}),
+            json!({"refresh_token": OLD_REFRESH, "expires_in": 3600}),
+        ] {
+            let r = Rig::start().await;
+            let before = r.bytes();
+            r.fake
+                .token_answers(vec![ResponseTemplate::new(200).set_body_json(body)])
+                .await;
+            r.fake.revocation_answers(vec![200]).await;
+            assert!(matches!(
+                r.run(Why::Rejected(OLD_ACCESS)).await,
+                Err(RefreshError::Transient)
+            ));
+            assert_eq!(r.fake.token_bodies().await.len(), 1);
+            assert!(r.fake.revocation_bodies().await.is_empty());
+            assert!(r.bytes() == before);
+            assert!(r.record() == signed_in());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_caller_gets_the_reason_that_the_first_one_got() {
+        for (code, reason) in [
+            ("invalid_client", Ended::ClientDropped),
+            ("invalid_grant", Ended::Refused),
+        ] {
+            let r = Rig::start().await;
+            let refused = ResponseTemplate::new(400).set_body_json(json!({"error": code}));
+            r.fake.token_answers(vec![refused]).await;
+            assert!(
+                matches!(r.run(Why::Due).await, Err(RefreshError::Ended(e)) if e == reason),
+                "{code}: first"
+            );
+            let ended = r.bytes();
+            for why in [Why::Due, Why::Rejected(OLD_ACCESS)] {
+                assert!(
+                    matches!(r.run(why).await, Err(RefreshError::Ended(e)) if e == reason),
+                    "{code}: later"
+                );
+            }
+            assert!(r.bytes() == ended);
+            assert_eq!(r.fake.requests_to(DISCOVERY).await, 1);
+            assert_eq!(r.fake.token_bodies().await.len(), 1);
+            assert!(r.fake.revocation_bodies().await.is_empty());
+        }
     }
 
     #[tokio::test]

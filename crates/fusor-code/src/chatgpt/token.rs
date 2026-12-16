@@ -192,9 +192,14 @@ async fn request(
         id_token_fits,
         scope_fits,
     ) else {
+        // A refresh answer that repeats the token it was sent leaves nothing over:
+        // the record still holds that token, and revoking it would end the sign-in.
+        let sent = pairs.iter().find(|(key, _)| *key == "refresh_token");
+        let new =
+            |token: &SecretString| sent.is_none_or(|(_, sent)| token.expose_secret() != *sent);
         return Err((
             TokenError::Malformed,
-            leftover(refresh_token.filter(learnable)),
+            leftover(refresh_token.filter(learnable).filter(new)),
         ));
     };
     Ok(Grant {
