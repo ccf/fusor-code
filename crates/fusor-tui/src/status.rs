@@ -39,10 +39,10 @@ impl Default for Status {
 
 impl Status {
     /// The facts in the order they show, each a piece the line may wrap between.
-    /// `model` and `next` are the names to show for the current and waiting models.
+    /// `next` includes the waiting model's name and when it takes effect.
     pub fn facts(&self, model: &str, next: Option<&str>) -> Vec<String> {
         let model = match next {
-            Some(next) => format!("{model} ({next} next request)"),
+            Some(next) => format!("{model} ({next})"),
             None => model.to_owned(),
         };
         let mut out: Vec<String> = [model, self.effort.clone()]

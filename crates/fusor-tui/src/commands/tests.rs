@@ -251,6 +251,41 @@ async fn the_status_line_shows_a_waiting_change_until_its_request() {
 }
 
 #[tokio::test]
+async fn the_status_line_says_next_turn_for_a_waiting_change_of_destination() {
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+
+    let e = env();
+    let fake = Arc::new(FakeProvider::default().with_id(ProviderId::OpenRouter));
+    let mut l = launch(&e, fake.clone(), None);
+    l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    l.cfg.model = ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: "anthropic/claude-opus-5.5".into(),
+    };
+    let mut c = chat(l);
+    for (id, name, when) in [
+        ("openrouter:openai/gpt-6-luna", "GPT-6 Luna", "next turn"),
+        (
+            "openrouter:anthropic/claude-haiku-5.5",
+            HAIKU,
+            "next request",
+        ),
+    ] {
+        c.send(&format!("/model {id}"));
+        let line = c.app.status_line();
+        assert!(line.contains(&format!("{OPUS} ({name} {when})")), "{line}");
+        assert!(has(
+            &c.committed(),
+            &format!("model: {id} from the {when}.")
+        ));
+        c.send("/status");
+        assert!(has(&c.committed(), &format!("next: {id}, from the {when}")));
+    }
+    assert!(fake.requests().is_empty());
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn choosing_the_model_in_use_cancels_a_waiting_change() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end("one")]));

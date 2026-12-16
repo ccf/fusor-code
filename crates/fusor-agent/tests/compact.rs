@@ -217,7 +217,23 @@ fn session_on(e: &Env, provider: Arc<dyn Provider>, mut o: Opts) -> Session {
         assert!(o.inbox.is_none());
         o.inbox = Some(point.clone());
     }
-    let deps = SessionDeps {
+    let after_first = o.after_first.take();
+    let config = cfg(o.compact_at);
+    let s = Session::new(session_deps(e, provider, o), config).unwrap();
+    if let Some(request) = after_first {
+        let switch = s.model_switch();
+        let store = e.store.clone();
+        let id = *s.id();
+        *point.0.lock().unwrap() = Some(Box::new(move || {
+            switch.request(request).unwrap();
+            assert!(switches(&events(&store, &id)).is_empty());
+        }));
+    }
+    s
+}
+
+fn session_deps(e: &Env, provider: Arc<dyn Provider>, o: Opts) -> SessionDeps {
+    SessionDeps {
         provider,
         tools: ToolRegistry::m0_default(),
         policy: Policy::new(
@@ -252,18 +268,7 @@ fn session_on(e: &Env, provider: Arc<dyn Provider>, mut o: Opts) -> Session {
         live: o.live,
         compactor: o.compactor,
         interrupt: o.interrupt,
-    };
-    let s = Session::new(deps, cfg(o.compact_at)).unwrap();
-    if let Some(request) = o.after_first {
-        let switch = s.model_switch();
-        let store = e.store.clone();
-        let id = *s.id();
-        *point.0.lock().unwrap() = Some(Box::new(move || {
-            switch.request(request).unwrap();
-            assert!(switches(&events(&store, &id)).is_empty());
-        }));
     }
-    s
 }
 
 /// On-demand instructions for the project, which load a nested `CLAUDE.md` on a read below it.
@@ -475,6 +480,197 @@ async fn a_switch_writes_one_model_switch_record_when_it_takes_effect() {
         undone: false,
     }));
     assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+}
+
+const OPUS: &str = "anthropic/claude-opus-5.5";
+const HAIKU: &str = "anthropic/claude-haiku-5.5";
+const LUNA: &str = "openai/gpt-6-luna";
+
+fn upstream(id: &str) -> ModelRef {
+    ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: id.into(),
+    }
+}
+
+fn routed_change(id: &str) -> SwitchRequest {
+    SwitchRequest::new(upstream(id), CacheIntent::Long, None)
+}
+
+fn routed_session(
+    e: &Env,
+    script: Vec<Result<ScriptedTurn, ProviderError>>,
+    inbox: Option<Arc<dyn Inbox>>,
+) -> (Session, Arc<FakeProvider>) {
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+
+    let fake = Arc::new(FakeProvider::new(script).with_id(ProviderId::OpenRouter));
+    let mut deps = session_deps(
+        e,
+        fake.clone(),
+        Opts {
+            inbox,
+            ..Opts::default()
+        },
+    );
+    let bundled = load_price_table(BUILTIN_PRICES, None).unwrap();
+    for id in [OPUS, HAIKU, LUNA] {
+        let key = upstream(id).to_string();
+        deps.prices
+            .models
+            .insert(key.clone(), bundled.models[&key].clone());
+    }
+    let mut config = cfg(None);
+    config.model = upstream(OPUS);
+    (Session::new(deps, config).unwrap(), fake)
+}
+
+/// Act at successive safe points and start a second turn after the first ends.
+#[derive(Default)]
+struct TwoTurns {
+    actions: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    sent: std::sync::atomic::AtomicBool,
+}
+
+impl TwoTurns {
+    fn then(&self, action: impl FnOnce() + Send + 'static) {
+        self.actions.lock().unwrap().push_back(Box::new(action));
+    }
+}
+
+#[async_trait]
+impl Inbox for TwoTurns {
+    async fn at_safe_point(&self) -> SafePoint {
+        if let Some(action) = self.actions.lock().unwrap().pop_front() {
+            action();
+        }
+        SafePoint::default()
+    }
+
+    async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        assert_eq!(why, Pause::EndTurn);
+        (!self.sent.swap(true, std::sync::atomic::Ordering::Relaxed))
+            .then(|| vec![LeadEvent::human("next")])
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_openrouter_upstream_waits_for_the_next_turn() {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let script = vec![read("r1", "f.txt", 100), end("one"), end("two")];
+    let (mut s, fake) = routed_session(&e, script, Some(inbox.clone()));
+    let switch = s.model_switch();
+    inbox.then(move || switch.request(routed_change(LUNA)).unwrap());
+    let switch = s.model_switch();
+    let sent = fake.clone();
+    inbox.then(move || {
+        assert_eq!(sent.requests()[1].model, OPUS);
+        assert_eq!(switch.waiting(), Some(upstream(LUNA)));
+    });
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].model, OPUS);
+    assert_eq!(reqs[1].model, OPUS);
+    assert_eq!(reqs[2].model, LUNA);
+    assert_eq!(s.model_switch().waiting(), None);
+    let log = events(&e.store, s.id());
+    let turns: Vec<_> = log
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                LogEvent::ModelTurn { .. } | LogEvent::ModelSwitch { .. }
+            )
+        })
+        .collect();
+    assert!(matches!(turns.as_slice(), [
+        LogEvent::ModelTurn { .. },
+        LogEvent::ModelTurn { .. },
+        LogEvent::ModelSwitch { from: Some(from), to, .. },
+        LogEvent::ModelTurn { .. },
+    ] if *from == upstream(OPUS) && *to == upstream(LUNA)));
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+}
+
+#[tokio::test]
+async fn a_change_inside_the_destination_still_applies_between_tool_rounds() {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let script = vec![read("r1", "f.txt", 100), end("one"), end("two")];
+    let (mut s, fake) = routed_session(&e, script, Some(inbox.clone()));
+    let switch = s.model_switch();
+    inbox.then(move || switch.request(routed_change(HAIKU)).unwrap());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].model, OPUS);
+    assert_eq!(reqs[1].model, HAIKU);
+    assert_eq!(reqs[2].model, HAIKU);
+    assert_eq!(switches(&events(&e.store, s.id())), [(OPUS, HAIKU)]);
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+}
+
+#[tokio::test]
+async fn a_waiting_change_of_destination_can_be_replaced_or_cancelled() {
+    for replace in [false, true] {
+        let e = env();
+        let inbox = Arc::new(TwoTurns::default());
+        // A second tool call gives us another safe point in the same turn.
+        let script = vec![
+            read("r1", "f.txt", 100),
+            read("r2", "f.txt", 100),
+            end("one"),
+            end("two"),
+        ];
+        let (mut s, fake) = routed_session(&e, script, Some(inbox.clone()));
+        let switch = s.model_switch();
+        inbox.then(move || switch.request(routed_change(LUNA)).unwrap());
+        let switch = s.model_switch();
+        inbox.then(move || {
+            assert_eq!(switch.waiting(), Some(upstream(LUNA)));
+            if replace {
+                switch.request(routed_change(HAIKU)).unwrap();
+            } else {
+                assert!(switch.cancel());
+            }
+        });
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("two")
+        );
+        let reqs = fake.requests();
+        let expected = if replace { HAIKU } else { OPUS };
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[1].model, OPUS);
+        assert_eq!(reqs[2].model, expected);
+        assert_eq!(reqs[3].model, expected);
+        let log = events(&e.store, s.id());
+        if replace {
+            assert_eq!(switches(&log), [(OPUS, HAIKU)]);
+        } else {
+            assert!(switches(&log).is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_of_destination_made_before_the_first_request_applies_to_it() {
+    let e = env();
+    let (mut s, fake) = routed_session(&e, vec![end("done")], None);
+    s.model_switch().request(routed_change(LUNA)).unwrap();
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    assert_eq!(fake.requests()[0].model, LUNA);
 }
 
 #[tokio::test]

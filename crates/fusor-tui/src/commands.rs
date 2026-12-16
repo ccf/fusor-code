@@ -9,6 +9,7 @@ use fusor_agent::{ModelSwitch, SwitchRequest};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::ModelRef;
 use fusor_protocol::journal::JournalEntry;
+use fusor_provider::Destination;
 use fusor_provider::models::parse_model_ref;
 use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::{ModeSwitch, Supervisor};
@@ -48,6 +49,18 @@ impl Controls {
     /// kept here could disagree with it for good. A request for the model in use is none.
     pub fn waiting(&self) -> Option<ModelRef> {
         self.switch.waiting().filter(|w| *w != self.model)
+    }
+
+    pub fn crosses(&self, model: &ModelRef) -> bool {
+        Destination::of(model) != Destination::of(&self.model)
+    }
+
+    pub fn change_time(&self, model: &ModelRef) -> &'static str {
+        if self.crosses(model) {
+            "next turn"
+        } else {
+            "next request"
+        }
     }
 }
 
@@ -268,17 +281,18 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
         app.notice = Some(format!("not switched: {e}"));
         return;
     }
+    let when = ctl.change_time(&next);
     // The model on screen is requested too, never only cancelled: the session drops the
     // request when it is on that model, and goes back to it when a change took effect
     // before its event was shown.
     let note = if next != ctl.model && matches!(answer, Change::Compact) {
         format!(
-            "model: {next} from the next request, after the conversation is compacted on {}.",
+            "model: {next} from the {when}, after the conversation is compacted on {}.",
             ctl.model
         )
     } else if next != ctl.model {
         format!(
-            "model: {next} from the next request. It may have nothing cached here, so its \
+            "model: {next} from the {when}. It may have nothing cached here, so its \
              first request may re-read the whole conversation."
         )
     } else if let Some(other) = replaced {
@@ -400,7 +414,7 @@ fn status(app: &mut App) {
         format!("model: {} · effort {}", ctl.model, s.effort),
     ];
     if let Some(next) = ctl.waiting() {
-        lines.push(format!("next: {next}, from the next request"));
+        lines.push(format!("next: {next}, from the {}", ctl.change_time(&next)));
     }
     lines.extend([
         format!("profile: {}", ctl.profile),

@@ -932,7 +932,7 @@ async fn a_long_intent_on_a_single_tier_model_is_logged_and_keeps_its_prefix_byt
 }
 
 #[tokio::test]
-async fn a_model_switch_between_openrouter_upstreams_resolves_the_tier_again() {
+async fn a_change_of_openrouter_upstream_resolves_the_tier_again() {
     use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 
     let e = env();
@@ -940,50 +940,37 @@ async fn a_model_switch_between_openrouter_upstreams_resolves_the_tier_again() {
         provider: ProviderId::OpenRouter,
         model: model.into(),
     };
-    let fake = Arc::new(
-        FakeProvider::new(vec![
-            calls(vec![tool_use("g", "Glob", json!({"pattern": "*.txt"}))]),
-            end("done"),
-        ])
-        .with_id(ProviderId::OpenRouter),
-    );
-    let mut d = deps(&e, &fake, attended(&e));
-    d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
-    // Switch between requests while the first turn's tool is being dispatched.
-    let handle = Arc::new(std::sync::OnceLock::<fusor_agent::ModelSwitch>::new());
-    let switch = handle.clone();
-    d.inbox = Some(Arc::new(ScriptInbox {
-        before: Some(Box::new(move |_| {
-            switch
-                .get()
-                .unwrap()
-                .set(upstream("openai/gpt-6-luna"), CacheIntent::Long)
-                .unwrap();
-        })),
-        ..ScriptInbox::default()
-    }));
-    let mut s = Session::new(
-        d,
-        LeadConfig {
+    for (change, key, ttl, tier) in [
+        (true, "prompt_cache_options", "12h", CacheTier::H12),
+        (false, "cache_control", "1h", CacheTier::H1),
+    ] {
+        let c = LeadConfig {
             model: upstream("anthropic/claude-opus-5.5"),
             ..cfg()
-        },
-    )
-    .unwrap();
-    assert!(handle.set(s.model_switch()).is_ok());
-    assert_eq!(s.run("go".into(), go()).await, completed("done"));
-    let requests = fake.requests();
-    let body = |i: usize| fusor_provider::openrouter::build_body(&requests[i], false);
-    assert_eq!(body(0)["cache_control"]["ttl"], "1h");
-    assert_eq!(body(1)["prompt_cache_options"]["ttl"], "12h");
-    let tiers: Vec<_> = events(&e.store, s.id())
-        .into_iter()
-        .filter_map(|ev| match ev {
-            LogEvent::ModelTurn { request, .. } => Some(request.cache_tier),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(tiers, [CacheTier::H1, CacheTier::H12]);
+        };
+        let fake = Arc::new(FakeProvider::new(vec![end("done")]).with_id(c.model.provider));
+        let mut d = deps(&e, &fake, attended(&e));
+        d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+        let mut s = Session::new(d, c).unwrap();
+        if change {
+            s.model_switch()
+                .set(upstream("openai/gpt-6-luna"), CacheIntent::Long)
+                .unwrap();
+        }
+        assert_eq!(s.run("go".into(), go()).await, completed("done"));
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        let body = fusor_provider::openrouter::build_body(&requests[0], false);
+        assert_eq!(body[key]["ttl"], ttl);
+        let tiers: Vec<_> = events(&e.store, s.id())
+            .into_iter()
+            .filter_map(|ev| match ev {
+                LogEvent::ModelTurn { request, .. } => Some(request.cache_tier),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tiers, [tier]);
+    }
 }
 
 // ---- the inbox ----

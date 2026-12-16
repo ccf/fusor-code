@@ -549,6 +549,89 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
 }
 
 #[tokio::test]
+async fn after_a_tool_round_cut_short_a_change_of_destination_waits_one_more_turn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint, SwitchRequest};
+
+    #[derive(Default)]
+    struct FollowUp {
+        before_call: tokio::sync::Notify,
+        sent: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Inbox for FollowUp {
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint::default()
+        }
+
+        async fn before_call(&self) {
+            self.before_call.notify_one();
+            std::future::pending().await
+        }
+
+        async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            assert_eq!(why, Pause::EndTurn);
+            (!self.sent.swap(true, Ordering::Relaxed)).then(|| vec![LeadEvent::human("next")])
+        }
+    }
+
+    let e = env();
+    let inbox = Arc::new(FollowUp::default());
+    let routed = |session, script| {
+        let (mut d, _) = deps(&e, vec![], session);
+        let fake = Arc::new(FakeProvider::new(script).with_id(ProviderId::OpenRouter));
+        d.provider = fake.clone();
+        d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+        d.inbox = Some(inbox.clone());
+        (d, fake)
+    };
+    let upstream = |model: &str| ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: model.into(),
+    };
+    let mut c = cfg();
+    c.model = upstream("anthropic/claude-opus-5.5");
+    let read = turn(
+        vec![tool_use("t1", "Read", json!({"file_path": "a.txt"}))],
+        StopReason::ToolUse,
+    );
+    let (d, _) = routed(None, vec![read]);
+    let mut s = Session::new(d, c.clone()).unwrap();
+    let id = *s.id();
+    // Drop the run after the assistant's call is logged but before it can be answered.
+    tokio::select! {
+        out = s.run("read a.txt".into(), CancellationToken::new()) => panic!("{out:?}"),
+        _ = inbox.before_call.notified() => {}
+    }
+    drop(s);
+
+    let created = CreatedSession::reopen(&e.store, &id).unwrap();
+    let (d, fake) = routed(Some(created), vec![end("one"), end("two")]);
+    let mut s = Session::resume(d, c).unwrap();
+    s.model_switch()
+        .request(SwitchRequest::new(
+            upstream("openai/gpt-6-luna"),
+            CacheIntent::Long,
+            None,
+        ))
+        .unwrap();
+    let out = s.run("go on".into(), CancellationToken::new()).await;
+    assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(matches!(reqs[0].messages[2].content.as_slice(),
+        [ContentBlock::ToolResult { tool_use_id, content, is_error: true, .. }]
+        if tool_use_id == "t1" && content == INTERRUPTED));
+    assert_eq!(user_text(&reqs[0].messages[3]), Some("go on"));
+    assert_eq!(reqs[0].model, "anthropic/claude-opus-5.5");
+    assert_eq!(user_text(reqs[1].messages.last().unwrap()), Some("next"));
+    assert_eq!(reqs[1].model, "openai/gpt-6-luna");
+}
+
+#[tokio::test]
 async fn stored_output_is_readable_after_resume() {
     let e = env();
     fs::write(e.root.join("a.txt"), "first\n".repeat(300) + "last\n").unwrap();

@@ -24,7 +24,9 @@ use fusor_provider::errors::{RetryAction, retry_action};
 use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceError, PriceTable, turn_cost};
 use fusor_provider::retry::{Clock, RateLimitWaits, RetryPolicy, with_retries};
-use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
+use fusor_provider::{
+    Destination, ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock,
+};
 use fusor_secrets::Scanner;
 use fusor_store::{LiveLock, SessionId, SessionStore, StoreError};
 use fusor_tools::envelope::{Nonces, page_cap, withheld_notice};
@@ -393,8 +395,9 @@ struct Undo {
     profile: Option<String>,
 }
 
-/// A handle that switches a running session's model from its next request (Ruling T11), for
-/// a UI that does not own the session while it runs. A model with no price is refused, as
+/// A handle for a UI that does not own the running session. A change within the same
+/// destination applies at the next request (Ruling T11). A change to another destination
+/// waits for the start of the next turn. A model with no price is refused, as
 /// at launch. The model must be one the session's provider serves: the session keeps its
 /// provider. The caller chooses the intent as at launch. The session resolves the tier
 /// for the new model.
@@ -806,7 +809,7 @@ impl Session {
         &self.stored
     }
 
-    /// Queue a model and cache intent for the next request, keeping the session's threshold.
+    /// Queue a model and cache intent through [`ModelSwitch`], keeping the session's threshold.
     /// A model with no price is refused and changes nothing (Ruling T11).
     pub fn set_model(
         &mut self,
@@ -816,7 +819,7 @@ impl Session {
         self.switch.set(model, cache_intent)
     }
 
-    /// A handle that switches this session's model from its next request while it runs.
+    /// A handle for changing this session's model while it runs.
     pub fn model_switch(&self) -> ModelSwitch {
         self.switch.clone()
     }
@@ -827,18 +830,25 @@ impl Session {
         Arc::new(move || guard(&cwd).clone())
     }
 
+    fn at_turn_start(&self) -> bool {
+        at_turn_start(&self.history)
+    }
+
     /// Check the flushed history before changing the model that will see it. Break off
     /// building the request if the turn is interrupted during a requested compaction.
     ///
-    /// Loops until nothing waits, so a choice that replaced another during its summary is
-    /// handled before this request and not after it. Each pass takes its request out of
-    /// the slot or finds another there.
+    /// Recheck a choice replaced during its summary before sending this request. Leave
+    /// a change to another destination waiting until the start of the next turn.
     async fn switch_before_request(&mut self, resent: bool) -> Result<ControlFlow<()>, StoreError> {
         while let Some(pending) = self.switch.pending() {
             let request = &pending.request;
             if request.model == self.cfg.model {
                 self.switch.finish(&pending);
                 continue;
+            }
+            let crosses = Destination::of(&request.model) != Destination::of(&self.cfg.model);
+            if crosses && !self.at_turn_start() {
+                break;
             }
             let compact_at = if pending.keep_threshold {
                 self.cfg.compact_at
@@ -2338,6 +2348,20 @@ fn text(s: String) -> ContentBlock {
     }
 }
 
+/// A paused reply leaves an assistant message last. A tool round leaves results,
+/// possibly followed by more text or a separate prompt after a resume.
+fn at_turn_start(history: &[Message]) -> bool {
+    if history.last().is_some_and(|m| m.role == Role::Assistant) {
+        return false;
+    }
+    !history
+        .iter()
+        .rev()
+        .take_while(|m| m.role != Role::Assistant)
+        .flat_map(|m| &m.content)
+        .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+}
+
 fn has_tool_use(m: &Message) -> bool {
     m.content
         .iter()
@@ -2374,6 +2398,43 @@ mod tests {
             role,
             content: vec![text(t.into())],
         }
+    }
+
+    #[test]
+    fn a_turn_starts_only_where_no_tool_call_is_open() {
+        let user = || msg(Role::User, "go on");
+        let reply = || msg(Role::Assistant, "one");
+        let summary = msg(Role::User, "<fusor_summary>earlier</fusor_summary>");
+        assert!(at_turn_start(&[]));
+        assert!(at_turn_start(&[user()]));
+        assert!(at_turn_start(&[summary, user()]));
+        assert!(at_turn_start(&[reply(), user()]));
+        assert!(at_turn_start(&[user(), msg(Role::System, "files")]));
+        assert!(!at_turn_start(&[user(), reply()]));
+
+        let call = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "r".into(),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "f.txt"}),
+                extra: Map::new(),
+            }],
+        };
+        let mut results = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "r".into(),
+                content: "interrupted".into(),
+                is_error: true,
+                extra: Map::new(),
+            }],
+        };
+        assert!(!at_turn_start(&[call.clone(), results.clone()]));
+        assert!(!at_turn_start(&[call.clone(), results.clone(), user()]));
+        results.content.push(text("go on".into()));
+        assert!(!at_turn_start(&[call.clone(), results.clone()]));
+        assert!(at_turn_start(&[call, results, reply(), user()]));
     }
 
     #[test]

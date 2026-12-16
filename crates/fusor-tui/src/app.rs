@@ -1010,7 +1010,9 @@ impl App {
         let mut parts = vec![self.state()];
         if let Some(ctl) = &self.ctl {
             let model = models::name(&ctl.model);
-            let next = ctl.waiting().as_ref().map(models::name);
+            let next = ctl
+                .waiting()
+                .map(|m| format!("{} {}", models::name(&m), ctl.change_time(&m)));
             parts.extend(self.status.facts(&model, next.as_deref()));
         } else {
             parts.extend(self.status.facts(&self.status.model, None));
