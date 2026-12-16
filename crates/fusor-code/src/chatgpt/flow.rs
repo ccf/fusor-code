@@ -376,14 +376,8 @@ async fn finish(
             locked(dir, store::LOCK_WAIT, move |lock| drop_client(lock, &id)).await??;
             return Err(ClientDropped);
         }
-        Err(error) => {
-            if error == TokenError::Refused(Refusal::InvalidGrant) {
-                // Only a client ID that is still pending. Best effort: the refusal is the
-                // answer either way.
-                let _ = locked(dir, store::LOCK_WAIT, move |lock| clear_pending(lock, &id)).await;
-            }
-            return Err(Exchange(error));
-        }
+        // A refused code says nothing about the client ID: a pending one is kept.
+        Err(error) => return Err(Exchange(error)),
     };
     let issued = now();
     let malformed = || Exchange(TokenError::Malformed);
@@ -924,9 +918,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_client_id_is_kept_when_the_exchange_fails() {
+        // Spec section 8: after `invalid_grant`, `pending_client` "is kept and sent next
+        // time". OpenAI's page: "If code exchange returns invalid_grant, discard that code
+        // and start a fresh authorization with the issued client ID retained for this
+        // attempt." A refused code says nothing about the client ID.
+        let refused = || TokenError::Refused(Refusal::InvalidGrant);
         let transient = TokenError::Transient(HttpError::Status(500));
         let not_a_grant = ResponseTemplate::new(200).set_body_json(json!({"access_token":ACCESS}));
         for (response, expected) in [
+            (refusal("invalid_grant"), refused()),
             (ResponseTemplate::new(500), transient),
             (not_a_grant, TokenError::Malformed),
         ] {
@@ -942,6 +942,9 @@ mod tests {
             });
             let error = r.run(REGISTER, |_| {}).await.err().unwrap();
             assert!(matches!(&error, Exchange(e) if *e == expected));
+            if matches!(expected, TokenError::Refused(_)) {
+                assert!(error.to_string().contains("Sign in again"));
+            }
             let pending = r.record();
             assert!(pending.state == State::None && pending.tokens.is_none());
             assert_eq!(pending.pending_client.as_deref(), Some(ISSUED));
@@ -953,21 +956,36 @@ mod tests {
             assert!(!r.query().contains_key("agent_name_hint"));
             assert!(r.record().pending_client.is_none());
         }
+        // A pending client sent again and refused the same way is still kept, and so is
+        // one that waits beside an account's own client ID.
+        let pending = Record {
+            pending_client: Some(ISSUED.into()),
+            ..empty_record()
+        };
+        let mut beside = signed_in();
+        beside.pending_client = Some(ISSUED.into());
+        for record in [pending, beside] {
+            let mut r = Rig::start(Some(record.clone())).await;
+            r.response = Some(refusal("invalid_grant"));
+            let error = r.run(REUSE, |_| {}).await.err().unwrap();
+            assert!(error.to_string().contains("Sign in again"));
+            assert!(matches!(error, Exchange(e) if e == refused()));
+            assert!(r.record() == record);
+        }
     }
 
     // An ID that the answer shows is not this person's to use is not sent again.
     #[tokio::test]
     async fn a_pending_client_id_that_an_answer_disproves_is_cleared() {
-        let refused = TokenError::Refused(Refusal::InvalidGrant);
         let pending = |id: &str| Record {
             pending_client: Some(id.into()),
             ..empty_record()
         };
-        // A refused code, for a new registration and for a pending client sent again.
+        // A refused client, for a new registration and for a pending client sent again.
         for prior in [None, Some(pending(ISSUED))] {
             let answer = if prior.is_none() { REGISTER } else { REUSE };
             let mut r = Rig::start(prior).await;
-            r.response = Some(refusal("invalid_grant"));
+            r.response = Some(refusal("invalid_client"));
             let dir = r.dir.path().to_owned();
             r.on_token = Box::new(move || {
                 let lock = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
@@ -977,8 +995,7 @@ mod tests {
                 );
             });
             let error = r.run(answer, |_| {}).await.err().unwrap();
-            assert!(error.to_string().contains("Sign in again"));
-            assert!(matches!(error, Exchange(e) if e == refused));
+            assert!(matches!(error, ClientDropped));
             assert!(r.record() == empty_record());
             assert!(r.run(Browser::Deny("access_denied"), |_| {}).await.is_err());
             assert_eq!(r.query()["client_id"], NEW_CLIENT);
@@ -986,17 +1003,10 @@ mod tests {
         }
         // Another process replaced the pending client during the wait: that one stays.
         let mut r = Rig::start(Some(pending(ISSUED))).await;
-        r.response = Some(refusal("invalid_grant"));
+        r.response = Some(refusal("invalid_client"));
         let replace = |dir: &Path| write(dir, &pending("fake-other-client"));
-        assert!(r.run(REUSE, replace).await.is_err());
+        assert!(matches!(r.run(REUSE, replace).await, Err(ClientDropped)));
         assert!(r.record() == pending("fake-other-client"));
-        // A refused code for an account's own client ID leaves a pending client alone.
-        let mut record = signed_in();
-        record.pending_client = Some(ISSUED.into());
-        let mut r = Rig::start(Some(record.clone())).await;
-        r.response = Some(refusal("invalid_grant"));
-        assert!(r.run(REUSE, |_| {}).await.is_err());
-        assert!(r.record() == record);
         // The pending client came back as another ID, or as one that cannot be used.
         for id in [OLD, "fake bad id"] {
             let mut r = Rig::start(Some(pending(ISSUED))).await;
