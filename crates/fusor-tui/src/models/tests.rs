@@ -538,6 +538,7 @@ async fn the_task_panel_stays_above_the_open_picker() {
         model: model.clone(),
         spent: Default::default(),
         since: std::time::SystemTime::now(),
+        on_plan: false,
         paused: None,
     };
     let mut c = chat(launch);

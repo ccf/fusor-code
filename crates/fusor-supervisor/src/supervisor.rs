@@ -29,7 +29,7 @@ use fusor_git::{
     UserRepo, diff,
 };
 use fusor_policy::{Policy, PolicyOverlay};
-use fusor_protocol::journal::{JournalEntry, LandMode};
+use fusor_protocol::journal::{JournalEntry, LandMode, PlanCause};
 use fusor_protocol::plan::{Plan, PlanEntry, StepStatus};
 use fusor_protocol::task::{
     Budget, ClaimedStatus, Flag, GitSha, PlanRef, ReviewPacket, SidekickReport, Status, StepId,
@@ -38,7 +38,7 @@ use fusor_protocol::task::{
 use fusor_protocol::{AgentRole, CacheIntent, Effort, ErrorClass, ModelRef, ParentRef};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{Clock, RetryPolicy};
-use fusor_provider::{MissingProvider, Provider, Providers};
+use fusor_provider::{Access, MissingProvider, Provider, Providers};
 use fusor_secrets::Scanner;
 use fusor_store::{JournalRecord, SessionStore};
 use fusor_tools::envelope::{Cursor, Nonces, PAGE_RESERVE, page, page_cap, untrusted};
@@ -218,6 +218,7 @@ pub(crate) enum MoveError {
 }
 
 pub(crate) struct State {
+    pub(crate) plan_access: crate::plan_access::PlanState,
     pub plan: Vec<PlanEntry>,
     pub next_step: u32,
     pub next_task: u32,
@@ -267,6 +268,8 @@ pub struct TaskRow {
     pub model: ModelRef,
     /// What the task's step has spent, every attempt included.
     pub spent: Decimal,
+    /// The step also has requests covered by the ChatGPT plan.
+    pub on_plan: bool,
     /// When the task was claimed.
     pub since: std::time::SystemTime,
     /// Why the provider paused the task's run, or the rate limit it waits out in Waiting.
@@ -285,8 +288,9 @@ pub struct Supervisor {
     pub(crate) paths: ConfigPaths,
     pub(crate) root: TasksRoot,
     pub(crate) session_dir: PathBuf,
-    providers: Providers,
-    prices: PriceTable,
+    /// Take this lock after state, never across an await.
+    pub(crate) providers: Mutex<Providers>,
+    pub(crate) prices: PriceTable,
     /// The lead's base policy, rebuilt when a policy file changes (Ruling 87).
     pub(crate) base_policy: Mutex<Policy>,
     pub(crate) reload_policy: ReloadPolicy,
@@ -594,7 +598,7 @@ impl Supervisor {
             // Every sidekick request is scanned, whoever built the provider: one that still
             // holds a known value is refused, never sent (Ruling S10). Headless has wrapped
             // them already; a second scan costs a pass over the request.
-            providers: {
+            providers: Mutex::new({
                 let scanner = deps.scanner.clone();
                 deps.providers.map(move |inner| {
                     Arc::new(fusor_agent::ScanningProvider {
@@ -602,7 +606,7 @@ impl Supervisor {
                         scanner: scanner.clone(),
                     }) as Arc<dyn Provider>
                 })
-            },
+            }),
             prices: deps.prices,
             base_policy: Mutex::new(base_policy),
             reload_policy: deps.reload_policy,
@@ -627,6 +631,7 @@ impl Supervisor {
             fusorignore: deps.fusorignore,
             integration_ref,
             state: Mutex::new(State {
+                plan_access: Default::default(),
                 plan: Vec::new(),
                 next_step: 1,
                 next_task: 1,
@@ -758,6 +763,12 @@ impl Supervisor {
             .tasks
             .get(&task)
             .and_then(|t| t.share.limit())
+    }
+
+    /// The task's share alone, before any step checkpoint tops up the parent.
+    #[cfg(feature = "test-util")]
+    pub fn task_share_spent(&self, task: TaskId) -> Decimal {
+        lock(&self.state).tasks[&task].share.spent()
     }
 
     /// Runs `hook` before each task driver goes idle, for tests.
@@ -1230,10 +1241,14 @@ impl Supervisor {
         brief: TaskBrief,
         overriding: Option<(String, String)>,
     ) -> Result<(String, bool), String> {
-        if let Some(r) = lock(&self.state).stopped.clone() {
-            return Err(Stopped(r).message());
+        {
+            let st = lock(&self.state);
+            if let Some(r) = st.stopped.clone() {
+                return Err(Stopped(r).message());
+            }
+            self.plan_refusal(&st)?;
+            Self::step_free(&st, step)?;
         }
-        Self::step_free(&lock(&self.state), step)?;
         self.admit_brief(step, &brief).await.map_err(|r| r.0)?;
         let note = self.snapshot_and_sync().await?;
         let budget = Budget {
@@ -1250,6 +1265,7 @@ impl Supervisor {
             let mut st = lock(&self.state);
             // Again under the claim's lock: another start may have claimed the step while
             // this one was admitted and synced.
+            self.plan_refusal(&st)?;
             Self::step_free(&st, step)?;
             if let Some((advice, reason)) = overriding {
                 let e = JournalEntry::RouterOverride {
@@ -1322,6 +1338,7 @@ impl Supervisor {
         tip: GitSha,
         share: Option<Decimal>,
     ) -> Result<TaskId, String> {
+        self.plan_refusal(st)?;
         let id = TaskId(st.next_task);
         let envelope = TaskEnvelope {
             task_id: id,
@@ -1402,6 +1419,7 @@ impl Supervisor {
                 claimed_at: SystemTime::now(),
                 baseline: None,
                 busy: true,
+                on_plan: false,
                 paused: None,
                 limit_waits: 0,
                 slot: None,
@@ -1923,10 +1941,19 @@ impl Supervisor {
         );
         let created = CreatedSession::child(&self.store, self.lead.lock(), meta)
             .map_err(|e| format!("creating the sidekick session: {e}"))?;
-        if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
-            t.session = Some(*created.id());
-            t.sessions.push(*created.id());
-        }
+        // Order session starts with a change of provider under the state lock.
+        let provider = {
+            let mut st = lock(&self.state);
+            let provider = lock(&self.providers)
+                .get(self.sidekick.model.provider)
+                .map_err(|e| e.to_string())?;
+            if let Some(t) = st.tasks.get_mut(&id) {
+                t.on_plan = provider.access() == Access::Plan;
+                t.session = Some(*created.id());
+                t.sessions.push(*created.id());
+            }
+            provider
+        };
         let env = sidekick_env(
             &self.parent_env,
             &dir,
@@ -1934,10 +1961,6 @@ impl Supervisor {
             self.sidekick.keep_remote,
         );
         let cap_clock = clock.clone();
-        let provider = self
-            .providers
-            .get(self.sidekick.model.provider)
-            .map_err(|e| e.to_string())?;
         let deps = SessionDeps {
             provider,
             tools: ToolRegistry::sidekick_for(&self.sidekick.model)
@@ -2018,18 +2041,38 @@ impl Supervisor {
             Event::ProviderPause => {
                 // Only a person can fix it: the task keeps its state, the runtime no longer
                 // advances it, and the lead is told.
-                if let Ok(state) = self.move_task(id, event) {
-                    if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                let mut st = lock(&self.state);
+                if let Ok(state) = self.move_locked(&mut st, id, event) {
+                    let mut note = "";
+                    if let Some(t) = st.tasks.get_mut(&id) {
                         t.paused = class.clone();
+                        t.busy = false;
+                        if t.on_plan
+                            && let Some(cause) = class.as_ref().and_then(PlanCause::of)
+                        {
+                            let closed = st.plan_access.stop(id, cause);
+                            let entry = JournalEntry::PlanAccessStopped {
+                                cause,
+                                tasks: vec![id],
+                            };
+                            if self.append(&mut st, &entry).is_err() {
+                                return Next::Done;
+                            }
+                            if closed {
+                                note = ". New tasks are refused until the person acts: Delegate start, \
+                                        and TaskReview rebrief and split. You may cancel this task \
+                                        and do the work yourself.";
+                            }
+                        }
                     }
                     let name = class.as_ref().map_or_else(String::new, class_name);
                     let text = format!(
                         "<fusor_event kind=\"task\" task=\"{id}\" state=\"{}\" \
                          status=\"paused\">\nthe sidekick's provider paused the run ({name}), an \
-                         error only a person can fix; the task keeps its state\n</fusor_event>",
+                         error only a person can fix; the task keeps its state{note}\n</fusor_event>",
                         events::state_name(state),
                     );
-                    self.deliver(id, text);
+                    self.queue(&mut st, LeadEvent::runtime(text));
                 }
                 Next::Done
             }
@@ -3219,6 +3262,9 @@ impl Supervisor {
                 "attempt": t.counters.attempt + 1,
                 "step_spend_usd": s.meter.spent().round_dp(4).to_string(),
             });
+            if s.meter.has_plan() {
+                v["on_plan"] = true.into();
+            }
             if t.live() {
                 v["elapsed_s"] = s.clock.elapsed().as_secs().into();
             }
@@ -3243,6 +3289,7 @@ impl Supervisor {
                 title: t.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
                 state: t.state,
                 model: self.sidekick.model.clone(),
+                on_plan: st.steps.get(&t.step).is_some_and(|s| s.meter.has_plan()),
                 spent: st
                     .steps
                     .get(&t.step)

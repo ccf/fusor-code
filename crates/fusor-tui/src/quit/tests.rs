@@ -31,6 +31,7 @@ fn row(id: u32, state: TaskState) -> TaskRow {
         },
         spent: rust_decimal::Decimal::ZERO,
         since: std::time::SystemTime::now(),
+        on_plan: false,
         paused: None,
     }
 }

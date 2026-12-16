@@ -12,6 +12,7 @@ use std::time::Duration;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
+use crate::ErrorClass;
 use crate::plan::PlanEntry;
 use crate::task::{
     CheckOutcome, Flag, GitSha, ParseIdError, StepId, TaskBrief, TaskEnvelope, TaskId, TaskResult,
@@ -233,6 +234,33 @@ pub enum AnswerSource {
     /// Nobody could answer: no one holds the approval channel, or the session has nobody to
     /// ask. Its `No` is not a refusal by anyone, so it never counts as a keyed denial.
     Unavailable,
+}
+
+/// Why a ChatGPT plan request stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanCause {
+    SignInEnded,
+    PlanLimit,
+}
+
+impl PlanCause {
+    pub fn of(class: &ErrorClass) -> Option<Self> {
+        match class {
+            ErrorClass::SignInEnded => Some(Self::SignInEnded),
+            ErrorClass::PlanLimit => Some(Self::PlanLimit),
+            _ => None,
+        }
+    }
+}
+
+/// The person's answer when plan access stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanAnswer {
+    NotNow,
+    TryAgain,
+    UseKey,
 }
 
 /// One journal record.
@@ -490,5 +518,17 @@ pub enum JournalEntry {
     /// setting on resume, including when the lead runs without delegation.
     ModeChanged {
         mode: String,
+    },
+    /// A task, or the lead when there are no tasks, lost plan access.
+    /// This stop applies only to the current run.
+    PlanAccessStopped {
+        cause: PlanCause,
+        #[serde(default)]
+        tasks: Vec<TaskId>,
+    },
+    /// A record of the choice. A resume never applies it.
+    PlanAccessAnswer {
+        cause: PlanCause,
+        answer: PlanAnswer,
     },
 }

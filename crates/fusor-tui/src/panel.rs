@@ -138,11 +138,15 @@ fn elapsed(task: &TaskRow, now: SystemTime) -> Duration {
 fn line(r: &Row, width: u16, now: SystemTime) -> Line<'static> {
     let t = &r.task;
     let took = r.ended.unwrap_or_else(|| elapsed(t, now));
+    let spend = match (t.on_plan, t.spent.is_zero()) {
+        (true, true) => "plan".to_owned(),
+        (true, false) => format!("${:.4} + plan", t.spent.round_dp(4)),
+        (false, _) => format!("${}", t.spent.round_dp(4)),
+    };
     let right = format!(
-        "{}  {}  ${}  {}",
+        "{}  {}  {spend}  {}",
         state_text(t.state, t.paused.as_ref()),
         t.model.model,
-        t.spent.round_dp(4),
         clock(took)
     );
     let id = t.id.to_string();

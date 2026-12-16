@@ -55,6 +55,8 @@ pub(crate) struct Task {
     /// Whether the task's driver is working on it, so its state may change or its result
     /// is not queued yet.
     pub busy: bool,
+    /// Access of the provider taken by the last sidekick session.
+    pub on_plan: bool,
     /// Why the provider paused the task's run (it keeps its state), or the rate limit it
     /// waits out in Waiting; cleared when the limit lifts.
     pub paused: Option<fusor_protocol::ErrorClass>,

@@ -426,6 +426,9 @@ impl Supervisor {
                     t.sessions.push(session);
                     t.session = Some(session);
                     if let Ok(log) = self.store.read_log(&session) {
+                        if fusor_agent::has_plan_records(&log) {
+                            t.share.mark_plan();
+                        }
                         t.share.charge(
                             fusor_agent::billed_costs(&log, &self.prices)
                                 .flatten()

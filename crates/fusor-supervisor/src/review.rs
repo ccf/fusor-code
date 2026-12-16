@@ -403,6 +403,8 @@ impl Supervisor {
         split: bool,
     ) -> Result<Reviewed, String> {
         let name = if split { "split" } else { "rebrief" };
+        self.plan_refusal(&lock(&self.state))
+            .map_err(|e| format!("TaskReview {name} refused: {e}"))?;
         for (i, b) in briefs.iter().enumerate() {
             self.admit_brief(step, b).await.map_err(|r| {
                 if split {
@@ -416,6 +418,8 @@ impl Supervisor {
         let tip = self.tip()?;
         let ids = {
             let mut st = lock(&self.state);
+            self.plan_refusal(&st)
+                .map_err(|e| format!("TaskReview {name} refused: {e}"))?;
             let ev = if split { Event::Split } else { Event::Rebrief };
             self.move_locked(&mut st, task, ev)
                 .map_err(|e| self.move_error(&st, task, name, e))?;
@@ -480,6 +484,8 @@ impl Supervisor {
     /// the tip with the step's attempt count and what is left of its budget. The old task's
     /// work is then discarded and the new task launched.
     async fn restart(self: &Arc<Self>, task: TaskId, step: StepId) -> Result<Reviewed, String> {
+        self.plan_refusal(&lock(&self.state))
+            .map_err(|e| format!("TaskReview rebrief refused: {e}"))?;
         let brief = lock(&self.state)
             .tasks
             .get(&task)
@@ -494,6 +500,8 @@ impl Supervisor {
         // longer restartable; one before it stops once the task is cancelled (Task 17).
         let new = self
             .when_not_committing(task, |st| -> Result<TaskId, String> {
+                self.plan_refusal(st)
+                    .map_err(|e| format!("TaskReview rebrief refused: {e}"))?;
                 // Still live and from before the rebuild: it may have finished meanwhile.
                 if !st.tasks.get(&task).is_some_and(|t| self.restartable(st, t)) {
                     return Err(format!(

@@ -57,6 +57,7 @@ fn row(id: u32, state: TaskState) -> TaskRow {
         model: model(SIDEKICK),
         spent: Decimal::new(123, 4),
         since: SystemTime::now() - Duration::from_secs(65),
+        on_plan: false,
         paused: None,
     }
 }
@@ -87,6 +88,27 @@ fn a_row_shows_id_title_state_model_spend_and_time() {
     // A narrow panel cuts the title, never the rest.
     let t = texts(&p, 50);
     assert!(t[0].contains('…') && t[0].contains("1m05s"), "{t:?}");
+}
+
+#[test]
+fn a_plan_task_row_shows_plan_not_dollars() {
+    let mut panel = Panel::default();
+    for (spent, on_plan, want) in [
+        (Decimal::ZERO, true, "plan"),
+        (Decimal::new(12, 2), true, "$0.1200 + plan"),
+        (Decimal::new(123, 4), false, "$0.0123"),
+    ] {
+        let mut t = row(1, TaskState::Running);
+        t.spent = spent;
+        t.on_plan = on_plan;
+        panel.update(vec![t], SystemTime::now());
+        let line = &texts(&panel, 100)[0];
+        assert!(
+            line.contains(&format!("{SIDEKICK}  {want}  1m05s")),
+            "{line}"
+        );
+        assert_eq!(line.contains('$'), !spent.is_zero());
+    }
 }
 
 #[test]
