@@ -54,7 +54,7 @@ The access and the account are fixed at each launch (a `/clear` or `/resume` in 
 
 - The destinations line (`-p`, `setup`, `/status`): `openai (sidekick gpt-6-luna, ChatGPT plan)` or `(…, API key)`.
 - The chat's status line: `Using ChatGPT plan` after the name of a model on the plan.
-- `/status` adds `Manage usage: https://chatgpt.com/settings/usage`, and the live-pairing design's blended-rate line beside its plan line.
+- `/status` adds `Manage usage: https://chatgpt.com/settings/usage`. The blended-rate line belongs to the live-pairing design, which defines the figure and builds and tests it; when that design ships the line sits beside the plan line. No step here builds it.
 - The first chat after a sign-in prints `You're using your ChatGPT plan` and the notice of section 7, and waits for Enter (`Got it`), which alone sets `notice_shown`; an unattended run prints the notice each time.
 
 **No browser.** Fusor runs the system opener and always prints the URL. Over SSH, sign in on a machine with a browser and **move** `chatgpt-auth.json` across (a copy left behind would end the remote sign-in at its next refresh or `fusor logout`), or use `fusor login --no-browser --port <n>` with an SSH port forward.
