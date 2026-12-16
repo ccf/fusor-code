@@ -990,7 +990,8 @@ fn press(c: &mut Chat<TestBackend>, code: KeyCode) {
 }
 
 fn detail_for(app: &App, model: &ModelRef) -> String {
-    Facts::new(app.ctl.as_ref().unwrap()).detail(model)
+    let ctl = app.ctl.as_ref().unwrap();
+    Facts::new(ctl, ctl.waiting()).detail(model)
 }
 
 #[tokio::test]
@@ -1166,13 +1167,9 @@ async fn numbers_run_through_open_providers_and_stop_at_nine() {
     let picker = c.app.picker.as_mut().unwrap();
     picker.cursor = Cursor::Provider(Anthropic);
     picker.folded.insert(OpenAi);
-    let lines = picker.lines(
-        &groups,
-        c.app.ctl.as_ref().unwrap(),
-        100,
-        30,
-        Default::default(),
-    );
+    let ctl = c.app.ctl.as_ref().unwrap();
+    let facts = Facts::new(ctl, ctl.waiting());
+    let lines = picker.lines(&groups, &facts, 100, 30, Default::default());
     let mut term = ratatui::Terminal::new(TestBackend::new(100, 30)).unwrap();
     term.draw(|f| crate::render::draw_lines(&lines, f.buffer_mut()))
         .unwrap();
@@ -2470,11 +2467,22 @@ async fn a_long_name_leaves_space_for_its_reason() {
 /// The picker's lines before the frame cuts them, which a look at the screen cannot tell
 /// from lines that fit.
 fn uncut(c: &Chat<TestBackend>, width: u16, height: u16) -> Vec<String> {
+    uncut_with(c, c.app.ctl.as_ref().unwrap().waiting(), width, height)
+}
+
+/// As drawn with this waiting change, read once for the whole draw.
+fn uncut_with(
+    c: &Chat<TestBackend>,
+    waiting: Option<ModelRef>,
+    width: u16,
+    height: u16,
+) -> Vec<String> {
     let ctl = c.app.ctl.as_ref().unwrap();
     let picker = c.app.picker.as_ref().unwrap();
-    let (groups, _) = picker.visible_groups(ctl);
+    let (groups, _) = picker.visible_groups(ctl, waiting.as_ref());
+    let facts = Facts::new(ctl, waiting);
     picker
-        .lines(&groups, ctl, width, height, Default::default())
+        .lines(&groups, &facts, width, height, Default::default())
         .iter()
         .map(|line| line.to_string().trim_end().to_owned())
         .collect()
@@ -3842,5 +3850,155 @@ async fn the_typed_change_to_a_superseded_model_warns_with_its_friendly_name() {
         c.app.ctl.as_ref().unwrap().waiting(),
         Some(model(Anthropic, FABLE_ID))
     );
+    c.quit().await;
+}
+
+fn cursor_model(c: &Chat<TestBackend>) -> Option<String> {
+    match &c.app.picker.as_ref().unwrap().cursor {
+        Cursor::Model(m) => Some(m.model.clone()),
+        Cursor::Provider(_) => None,
+    }
+}
+
+/// The lead is Fable 5.1, a change to Opus waits, and the picker is open on Fable 5.1.
+fn on_a_superseded_lead_with_opus_waiting(e: &Env) -> Chat<TestBackend> {
+    let mut l = picker_launch(e, Arc::default());
+    l.cfg.model = model(Anthropic, FABLE_ID);
+    let mut c = chat_sized(l, 100, 30);
+    c.send("/model claude-opus-5-5");
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().waiting(),
+        Some(model(Anthropic, OPUS_ID))
+    );
+    c.send("/model");
+    c
+}
+
+fn switch_to_opus(c: &mut Chat<TestBackend>) {
+    c.on_live(LiveEvent::ModelSwitched {
+        from: model(Anthropic, FABLE_ID),
+        to: model(Anthropic, OPUS_ID),
+        undone: false,
+    });
+    c.draw().unwrap();
+}
+
+/// Enter on the model in use changes nothing.
+fn enter_changes_nothing(c: &mut Chat<TestBackend>) {
+    c.app.pause();
+    press(c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    let ctl = c.app.ctl.as_ref().unwrap();
+    assert_eq!(ctl.model, model(Anthropic, OPUS_ID));
+    assert_eq!(ctl.waiting(), None);
+}
+
+#[tokio::test]
+async fn a_cursor_whose_superseded_row_goes_lands_on_the_model_in_use() {
+    let e = env();
+    let mut c = on_a_superseded_lead_with_opus_waiting(&e);
+    let screen = rendered(&c.app, 100, 13);
+    assert!(screen[5].starts_with("❯   2. Fable 5.1 ✓"), "{screen:?}");
+    assert!(screen[6].starts_with("    3. Opus 5.5 →"), "{screen:?}");
+    switch_to_opus(&mut c);
+    let screen = rendered(&c.app, 100, 12);
+    assert!(!has(&screen, "Fable 5.1"), "{screen:?}");
+    assert!(screen[4].starts_with("    1. Fable 5.2 "), "{screen:?}");
+    assert!(screen[5].starts_with("❯   2. Opus 5.5 ✓"), "{screen:?}");
+    press(&mut c, KeyCode::Down);
+    assert_eq!(cursor_model(&c).as_deref(), Some(SONNET_ID));
+    press(&mut c, KeyCode::Up);
+    assert_eq!(cursor_model(&c).as_deref(), Some(OPUS_ID));
+    enter_changes_nothing(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn under_an_open_filter_the_cursor_lands_on_the_model_in_use() {
+    let e = env();
+    let mut c = on_a_superseded_lead_with_opus_waiting(&e);
+    c.type_str("/5.");
+    let screen = rendered(&c.app, 100, 13);
+    assert!(screen[5].starts_with("❯   2. Fable 5.1 ✓"), "{screen:?}");
+    switch_to_opus(&mut c);
+    let screen = rendered(&c.app, 100, 12);
+    assert_eq!(screen[0], format!("Select lead{:>85}", "4 matches"));
+    assert!(screen[5].starts_with("❯   2. Opus 5.5 ✓"), "{screen:?}");
+    // Enter closes the filter, and the next one chooses the row.
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_some());
+    let screen = rendered(&c.app, 100, 12);
+    assert!(screen[5].starts_with("❯   2. Opus 5.5 ✓"), "{screen:?}");
+    enter_changes_nothing(&mut c);
+
+    // With the model in use filtered out too, the first match takes the cursor.
+    c.send("/model claude-fable-5-1");
+    c.send("/model");
+    press(&mut c, KeyCode::Char('2'));
+    assert_eq!(cursor_model(&c).as_deref(), Some(FABLE_ID));
+    c.type_str("/fable");
+    let ctl = c.app.ctl.as_ref().unwrap();
+    let sonnet = model(Anthropic, SONNET_ID);
+    let request = SwitchRequest::new(sonnet.clone(), (ctl.cache_intent)(&sonnet), None);
+    ctl.switch.request(request).unwrap();
+    c.draw().unwrap();
+    let screen = rendered(&c.app, 100, 12);
+    assert!(screen[4].starts_with("❯   1. Fable 5.2"), "{screen:?}");
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_cursor_on_a_waiting_superseded_row_that_is_replaced_lands_on_the_model_in_use() {
+    let e = env();
+    let mut c = chat_sized(picker_launch(&e, Arc::default()), 100, 30);
+    c.send("/model claude-fable-5-1");
+    c.send("/model");
+    press(&mut c, KeyCode::Char('2'));
+    assert!(rendered(&c.app, 100, 13)[5].starts_with("❯   2. Fable 5.1 →"));
+    // Another change replaces the waiting one under the open picker.
+    let ctl = c.app.ctl.as_ref().unwrap();
+    let sonnet = model(Anthropic, SONNET_ID);
+    let request = SwitchRequest::new(sonnet.clone(), (ctl.cache_intent)(&sonnet), None);
+    ctl.switch.request(request).unwrap();
+    c.draw().unwrap();
+    let screen = rendered(&c.app, 100, 12);
+    assert!(!has(&screen, "Fable 5.1"), "{screen:?}");
+    assert!(screen[5].starts_with("❯   2. Opus 5.5 ✓"), "{screen:?}");
+    assert!(screen[6].starts_with("    3. Sonnet 5.5 →"), "{screen:?}");
+    // Enter there is on the model in use: it cancels the waiting change, as it does on
+    // the row the picker opens on.
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    let ctl = c.app.ctl.as_ref().unwrap();
+    assert_eq!(ctl.model, model(Anthropic, OPUS_ID));
+    assert_eq!(ctl.waiting(), None);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn one_draw_lists_the_rows_and_marks_them_from_one_read_of_the_waiting_change() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    assert_eq!(c.app.ctl.as_ref().unwrap().waiting(), None);
+    // The row a waiting Fable 5.1 brings back carries its arrow in the same draw, though
+    // the session has no change waiting by the time the marks are written.
+    let fable = model(Anthropic, FABLE_ID);
+    let (groups, height) = {
+        let ctl = c.app.ctl.as_ref().unwrap();
+        c.app
+            .picker
+            .as_ref()
+            .unwrap()
+            .visible_groups(ctl, Some(&fable))
+    };
+    assert_eq!(height, 13);
+    assert_eq!(groups[0].models.len(), 5);
+    let lines = uncut_with(&c, Some(fable), 100, height);
+    assert!(lines[5].starts_with("    2. Fable 5.1 →"), "{lines:?}");
+    assert!(lines[6].starts_with("❯   3. Opus 5.5 ✓"), "{lines:?}");
+    close_picker(&mut c);
     c.quit().await;
 }
