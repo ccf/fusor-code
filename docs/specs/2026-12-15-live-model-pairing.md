@@ -47,16 +47,15 @@ Enter saves your pick as the default for new sessions. s: this session only.
 
   ▾ Anthropic
     1. Fable 5.2         Most capable                                            $8 in / $40 out
-    2. Fable 5.1         Earlier Fable                                          $10 in / $50 out
-    3. Opus 5.5 ✓        For long coding work                                    $4 in / $20 out
-❯   4. Sonnet 5.5        Routine work, lower price                               $2 in / $10 out
-    5. Haiku 5.5         Fast and cheap                                     $0.10 in / $0.50 out
+    2. Opus 5.5 ✓        For long coding work                                    $4 in / $20 out
+❯   3. Sonnet 5.5        Routine work, lower price                               $2 in / $10 out
+    4. Haiku 5.5         Fast and cheap                                     $0.10 in / $0.50 out
 
   ▾ OpenAI
-    6. GPT-6.3 Astra     Most capable                                                   no price
-    7. GPT-6.2 Sol       Fast, for everyday coding                                      no price
-    8. GPT-6.1 Terra     Efficient                                                      no price
-    9. GPT-6 Luna        Fast and affordable                                $0.10 in / $0.50 out
+    5. GPT-6.3 Astra     Most capable                                                   no price
+    6. GPT-6.2 Sol       Fast, for everyday coding                                      no price
+    7. GPT-6.1 Terra     Efficient                                                      no price
+    8. GPT-6 Luna        Fast and affordable                                $0.10 in / $0.50 out
 
   ▸ OpenRouter (3 models)                                                                 no key
 
@@ -69,7 +68,7 @@ claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as the lead is now
 - **Marks.** `❯` is the cursor, in the banner's blue; `✓` follows what is in use; `▸` is a row that opens or a folded provider, `▾` an open one. Each reads without colour. `❯`, `▸` and `▾` are new; `✓` is today's tool-success mark, here uncoloured. A name too long for its column is cut with `…`.
 - **The note column** of a fusion row is dim: `default` for the one new sessions start with, `via OpenRouter` to tell apart two with the same names, its slug for a person's own. Notes join with ` · `.
 - **Prices are list token rates, always**, in dollars per million tokens. A model a signed-in plan covers adds a dim `plan` after its rate, never in its place. Model rows keep `$4 in / $20 out`, with no bar.
-- **What is listed.** Every model with a price row, the person's own `~/.fusor/prices.json` included, every model a fusion names and, under the sign-in design, the plan's models.
+- **What is listed.** Every model with a price row, the person's own `~/.fusor/prices.json` included, every model a fusion names and, under the sign-in design, the plan's models. The picker lists the current model of each line: a superseded model, such as Fable 5.1 beside Fable 5.2, is not listed unless it is in use or a change to it waits, and can still be chosen by typing its id.
 - **An entry that cannot be chosen** is dimmed, with the reason at the right: `no key`, `no price`, `too large` (section 3) or `allowance used up` (section 9). On a model row the reason follows the rates; only `no price` stands in their place (a plan-covered model is still chosen, section 9). Enter and `s` on it change nothing, and the footer drops `enter save` and `s this session` there. `too large` is the exception: the entry is tagged and keeps both hints, and Enter or `s` on it opens the warning, whose only answers are `c` and Esc. A provider with no key is folded and dimmed as a whole, and does not open. Under the sign-in design plan access counts as a key here and for the filter: a signed-in provider opens, and of its models the plan's can be chosen while the others read `no key`.
 - **Keys.** Up and down move; left and right, or Enter, fold and open a provider. Esc goes back to Select fusion, and from there closes the picker. On a Lead, Sidekick or provider row the hint reads `enter open` and `s` does nothing.
 - **Numbers** run through the whole list in screen order, over rows that hold a choice; provider, Lead and Sidekick rows have none. Rows after the ninth show none; the arrows or the filter reach them. A digit moves the cursor to its entry and chooses nothing.

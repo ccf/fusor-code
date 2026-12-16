@@ -65,6 +65,13 @@ const NAMES: &[NameRow] = &[
     ),
 ];
 
+/// Models a newer one of the same line has replaced. The picker leaves them out unless
+/// one is in use or waits; they keep their names and prices, and can still be typed.
+const SUPERSEDED: &[(ProviderId, &str)] = &[
+    // By claude-fable-5-2.
+    (Anthropic, "claude-fable-5-1"),
+];
+
 fn label(model: &ModelRef) -> (&str, &'static str) {
     for &(provider, id, text) in NAMES {
         if provider == model.provider && id == model.model {
@@ -123,9 +130,18 @@ struct Group {
 
 /// Names first, including ones without a price. Sort the remaining ids after removing
 /// the provider prefix, so a bare Anthropic key and a qualified one count only once.
-fn groups(prices: &PriceTable, lead: &ModelRef) -> Vec<Group> {
+///
+/// A superseded model is listed only when it is the lead or the change that waits, so
+/// the check mark and the arrow always have a row.
+fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> Vec<Group> {
     let provider = lead.provider;
-    let here = |id: &str| provider != OpenRouter || vendor(id) == vendor(&lead.model);
+    let shown = |id: &str| {
+        !SUPERSEDED.contains(&(provider, id))
+            || lead.model == id
+            || waiting.is_some_and(|w| w.provider == provider && w.model == id)
+    };
+    let here =
+        |id: &str| (provider != OpenRouter || vendor(id) == vendor(&lead.model)) && shown(id);
     let mut extra = BTreeSet::new();
     for key in prices.models.keys() {
         // A colon in a bare id is part of the id: only a provider's name is a prefix.
@@ -152,6 +168,11 @@ fn groups(prices: &PriceTable, lead: &ModelRef) -> Vec<Group> {
     vec![Group { provider, models }]
 }
 
+/// The groups the picker lists for this session now.
+fn listed(ctl: &Controls) -> Vec<Group> {
+    groups(ctl.switch.prices(), &ctl.model, ctl.waiting().as_ref())
+}
+
 fn expanded_height(groups: &[Group]) -> u16 {
     let count = groups.iter().map(|g| 1 + g.models.len()).sum::<usize>();
     let height = count + groups.len().saturating_sub(1) + 7;
@@ -163,7 +184,7 @@ fn expanded_height(groups: &[Group]) -> u16 {
 }
 
 pub(crate) fn picker_rows(ctl: &Controls) -> u16 {
-    expanded_height(&groups(ctl.switch.prices(), &ctl.model))
+    expanded_height(&listed(ctl))
 }
 
 enum Cursor {
@@ -195,7 +216,7 @@ impl Row<'_> {
 
 impl Picker {
     pub(crate) fn open(ctl: &Controls) -> Self {
-        let groups = groups(ctl.switch.prices(), &ctl.model);
+        let groups = listed(ctl);
         let mut models = groups.iter().flat_map(|g| &g.models);
         let current = models
             .clone()
@@ -213,7 +234,7 @@ impl Picker {
 
     /// Filtering and folding leave the area at the height of the full list.
     fn visible_groups(&self, ctl: &Controls) -> (Vec<Group>, u16) {
-        let mut groups = groups(ctl.switch.prices(), &ctl.model);
+        let mut groups = listed(ctl);
         let height = expanded_height(&groups);
         if !self.filter.is_empty() {
             let text = self.filter.to_lowercase();
@@ -530,7 +551,11 @@ impl<'a> Facts<'a> {
         let mut name = 18;
         let mut with_description = 0;
         let mut price = 0;
-        for group in groups(self.ctl.switch.prices(), &self.ctl.model) {
+        for group in groups(
+            self.ctl.switch.prices(),
+            &self.ctl.model,
+            self.waiting.as_ref(),
+        ) {
             for model in &group.models {
                 let (text, description) = label(model);
                 name = name.max(text.width() + self.mark(model).width() + 2);

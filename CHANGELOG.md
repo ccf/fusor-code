@@ -20,6 +20,9 @@ Entries are written for people who use Fusor or script against it.
   and nothing typed while it is open reaches the input. A terminal with fewer than 10 rows
   gets a note instead. `/model save`, `/model sidekick` and `/model A+B` answer
   `not available in this build`. A priced model ID containing `+` still works.
+- The `/model` picker lists only the current model of each line, so Fable 5.1 no longer
+  appears beside Fable 5.2 unless it is in use or a change to it is waiting.
+  `/model claude-fable-5-1` still works.
 - The status line now shows model names such as `Opus 5.5`. If Fusor has no name for a
   model, it shows the model ID. `/status` and chat notes keep the full `provider:model` reference.
 - `/model NAME` now records the change in the session log and adjusts the compaction
