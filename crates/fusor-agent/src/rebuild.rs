@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
-    BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, RequestMeta, Role,
+    AgentRole, BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, RequestMeta, Role,
 };
 use fusor_provider::ModelRequest;
 use fusor_provider::prefix::parse_prefix;
@@ -18,8 +18,8 @@ use crate::compact::instruction;
 
 /// The lead's billed attempts in log order, as priced by `fusor stats`. A completed
 /// turn has its own logged cost. A failure with usage is priced at the model it logged,
-/// or, in a log from before that field, at the model the session started or resumed on;
-/// its cost is unknown if that model has no price.
+/// falling back to the lead's model in use at the time. Its cost is unknown if that
+/// model has no price.
 pub fn billed_costs(
     log: &[LogRecord],
     prices: &PriceTable,
@@ -37,7 +37,12 @@ pub fn billed_attempts<'a>(
     log.iter().filter_map(move |r| {
         match &r.event {
             LogEvent::SessionStarted { meta } => requested = Some(&meta.model),
-            LogEvent::SessionResumed { model, .. } => requested = Some(model),
+            LogEvent::SessionResumed { model, .. }
+            | LogEvent::ModelSwitch {
+                role: AgentRole::Lead,
+                to: model,
+                ..
+            } => requested = Some(model),
             LogEvent::ModelTurn { cost_usd, .. } => return Some((r, Some(*cost_usd))),
             LogEvent::ProviderError {
                 model,

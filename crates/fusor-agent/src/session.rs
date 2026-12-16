@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -41,11 +41,12 @@ use tokio_util::sync::CancellationToken;
 use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
 use crate::compact::{CONTINUE, Compactor, instruction};
 use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
-use crate::live::LiveEvent;
+use crate::live::{LiveEvent, SwitchDrop};
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
 use crate::rebuild::{Replay, replace_history};
 use crate::scanning::redact_framed;
+use crate::size;
 
 /// The tools whose `file_path` or `path` input brings in on-demand instruction files.
 const FILE_TOOLS: [&str; 6] = ["Read", "Write", "Edit", "Glob", "Grep", "apply_patch"];
@@ -341,6 +342,54 @@ impl From<PriceError> for SessionError {
     }
 }
 
+/// A change of the session's model, asked for by a person.
+#[derive(Clone)]
+pub struct SwitchRequest {
+    pub model: ModelRef,
+    pub cache_intent: CacheIntent,
+    /// The new model's compaction threshold, as launch computes one.
+    pub compact_at: Option<u64>,
+    /// Compact on the old model first when the history is too large for the new one.
+    pub compact_first: bool,
+    /// Written to the record as given.
+    pub fusion: Option<String>,
+    pub profile: Option<String>,
+    pub estimate_usd: Option<Decimal>,
+    pub confirmed: bool,
+}
+
+impl SwitchRequest {
+    pub fn new(model: ModelRef, cache_intent: CacheIntent, compact_at: Option<u64>) -> Self {
+        Self {
+            model,
+            cache_intent,
+            compact_at,
+            compact_first: false,
+            fusion: None,
+            profile: None,
+            estimate_usd: None,
+            confirmed: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PendingSwitch {
+    request: SwitchRequest,
+    price: ModelPrice,
+    /// Only the older `set` interface retains the current threshold.
+    keep_threshold: bool,
+}
+
+/// Where to resend the same history if the new model refuses it for size.
+struct Undo {
+    model: ModelRef,
+    price: ModelPrice,
+    cache_intent: CacheIntent,
+    compact_at: Option<u64>,
+    profile: Option<String>,
+}
+
 /// A handle that switches a running session's model from its next request (Ruling T11), for
 /// a UI that does not own the session while it runs. A model with no price is refused, as
 /// at launch. The model must be one the session's provider serves: the session keeps its
@@ -349,16 +398,46 @@ impl From<PriceError> for SessionError {
 #[derive(Clone)]
 pub struct ModelSwitch {
     prices: Arc<PriceTable>,
-    next: Arc<Mutex<Option<(ModelRef, ModelPrice, CacheIntent)>>>,
+    next: Arc<Mutex<Option<Arc<PendingSwitch>>>>,
+    size: Arc<AtomicU64>,
 }
 
 impl ModelSwitch {
-    /// Sets the model the next request uses, with its cache intent, or refuses one with no
-    /// price and changes nothing.
+    /// The most recent estimate of the session's history in prompt tokens.
+    pub fn size(&self) -> u64 {
+        self.size.load(Ordering::Relaxed)
+    }
+
+    /// Queue a change with the session's current threshold and no requested compaction.
     pub fn set(&self, model: ModelRef, cache_intent: CacheIntent) -> Result<(), PriceError> {
-        let price = self.prices.require_ref(&model)?.clone();
-        *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some((model, price, cache_intent));
+        self.queue(SwitchRequest::new(model, cache_intent, None), true)
+    }
+
+    /// Replace the waiting change. An unpriced model leaves it untouched.
+    pub fn request(&self, request: SwitchRequest) -> Result<(), PriceError> {
+        self.queue(request, false)
+    }
+
+    fn queue(&self, request: SwitchRequest, keep_threshold: bool) -> Result<(), PriceError> {
+        let price = self.prices.require_ref(&request.model)?.clone();
+        *guard(&self.next) = Some(Arc::new(PendingSwitch {
+            request,
+            price,
+            keep_threshold,
+        }));
         Ok(())
+    }
+
+    /// Cancel a change that has yet to take effect.
+    pub fn cancel(&self) -> bool {
+        guard(&self.next).take().is_some()
+    }
+
+    /// The model requested for the next change, if any.
+    pub fn waiting(&self) -> Option<ModelRef> {
+        guard(&self.next)
+            .as_ref()
+            .map(|pending| pending.request.model.clone())
     }
 
     /// The price table models are priced from.
@@ -366,8 +445,16 @@ impl ModelSwitch {
         &self.prices
     }
 
-    fn take(&self) -> Option<(ModelRef, ModelPrice, CacheIntent)> {
-        self.next.lock().unwrap_or_else(|e| e.into_inner()).take()
+    /// Keep the choice visible and cancellable through a summary. An interruption leaves
+    /// it waiting. Even a replacement naming the same model is a different request.
+    fn pending(&self) -> Option<Arc<PendingSwitch>> {
+        guard(&self.next).clone()
+    }
+
+    fn finish(&self, pending: &Arc<PendingSwitch>) -> bool {
+        guard(&self.next)
+            .take_if(|current| Arc::ptr_eq(current, pending))
+            .is_some()
     }
 }
 
@@ -380,6 +467,7 @@ pub struct Session {
     price: ModelPrice,
     /// A model switch waiting for the next request.
     switch: ModelSwitch,
+    trial: Option<Undo>,
     on_demand: Option<OnDemand>,
     fs: Arc<dyn ReadFs + Send + Sync>,
     groups: Arc<ProcessGroups>,
@@ -390,6 +478,7 @@ pub struct Session {
     ctx: ToolCtx,
     system: Vec<SystemBlock>,
     specs: Vec<ToolSpec>,
+    prefix_len: usize,
     history: Vec<Message>,
     /// The next user message's blocks, sent before the next request.
     outbox: Vec<ContentBlock>,
@@ -566,11 +655,14 @@ impl Session {
         deps.store.append(&lock, &start)?;
         let mut replay = resumed.unwrap_or_default();
         let unanswered = replay.unanswered();
+        let system = deps
+            .system
+            .unwrap_or_else(|| lead_system_prompt(&deps.instructions, cfg.delegation));
+        let specs = deps.tools.specs();
         let mut session = Self {
-            system: deps
-                .system
-                .unwrap_or_else(|| lead_system_prompt(&deps.instructions, cfg.delegation)),
-            specs: deps.tools.specs(),
+            prefix_len: size::prefix_len(&system, &specs),
+            system,
+            specs,
             provider: deps.provider,
             tools: deps.tools,
             policy: deps.policy,
@@ -579,7 +671,9 @@ impl Session {
             switch: ModelSwitch {
                 prices: Arc::new(deps.prices),
                 next: Arc::default(),
+                size: Arc::default(),
             },
+            trial: None,
             on_demand: deps.on_demand,
             // `vars()` panics on an entry that is not UTF-8; such entries are skipped, as
             // at launch.
@@ -654,7 +748,24 @@ impl Session {
                 Vec::new(),
             )?;
         }
+        session.publish_size();
         Ok(session)
+    }
+
+    /// The last reported prompt covers everything before `last_ok`, including the prefix.
+    fn history_size(&self) -> u64 {
+        let bytes = size::message_bytes(&self.history[self.last_ok..]);
+        if self.last_ok == 0 {
+            size::tokens(self.prefix_len + bytes)
+        } else {
+            self.prompt_tokens.saturating_add(size::tokens(bytes))
+        }
+    }
+
+    fn publish_size(&self) {
+        self.switch
+            .size
+            .store(self.history_size(), Ordering::Relaxed);
     }
 
     /// What on-demand instruction loading skipped or could not read since the last call;
@@ -681,16 +792,14 @@ impl Session {
         &self.stored
     }
 
-    /// Switches the model, with its cache intent, from the next request; a model with no price
-    /// is refused and changes nothing (Ruling T11).
+    /// Queue a model and cache intent for the next request, keeping the session's threshold.
+    /// A model with no price is refused and changes nothing (Ruling T11).
     pub fn set_model(
         &mut self,
         model: ModelRef,
         cache_intent: CacheIntent,
     ) -> Result<(), PriceError> {
-        self.switch.set(model, cache_intent)?;
-        self.apply_switch();
-        Ok(())
+        self.switch.set(model, cache_intent)
     }
 
     /// A handle that switches this session's model from its next request while it runs.
@@ -704,13 +813,108 @@ impl Session {
         Arc::new(move || guard(&cwd).clone())
     }
 
-    /// Takes up a waiting model switch, before a request is built.
-    fn apply_switch(&mut self) {
-        if let Some((model, price, cache_intent)) = self.switch.take() {
-            self.cfg.model = model;
-            self.price = price;
-            self.cfg.cache_intent = cache_intent;
+    /// Check the flushed history before changing the model that will see it. Break off
+    /// building the request if the turn is interrupted during a requested compaction.
+    async fn switch_before_request(&mut self) -> Result<ControlFlow<()>, StoreError> {
+        let Some(pending) = self.switch.pending() else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let request = &pending.request;
+        if request.model == self.cfg.model {
+            self.switch.finish(&pending);
+            return Ok(ControlFlow::Continue(()));
         }
+        let compact_at = if pending.keep_threshold {
+            self.cfg.compact_at
+        } else {
+            request.compact_at
+        };
+        let limit = compact_at.or(pending.price.context_window);
+        let mut size = self.history_size();
+        let mut why = SwitchDrop::TooLarge;
+        if request.compact_first && limit.is_some_and(|limit| size >= limit) {
+            match self
+                .compact(CompactionReason::Requested, self.history.len())
+                .await?
+            {
+                Compacted::Interrupted => return Ok(ControlFlow::Break(())),
+                Compacted::Rejected => why = SwitchDrop::CompactionFailed,
+                Compacted::Accepted => {
+                    size = self.history_size();
+                    why = SwitchDrop::StillTooLarge;
+                }
+            }
+        }
+        // A rejected summary reports the failure against its original choice. An
+        // accepted summary stands even if the choice was cancelled or replaced.
+        if !self.switch.finish(&pending) && why != SwitchDrop::CompactionFailed {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if let Some(limit) = limit
+            && size >= limit
+        {
+            self.show(LiveEvent::ModelSwitchDropped {
+                to: request.model.clone(),
+                kept: self.cfg.model.clone(),
+                size,
+                limit,
+                why,
+            });
+            return Ok(ControlFlow::Continue(()));
+        }
+
+        let PendingSwitch {
+            mut request, price, ..
+        } = Arc::unwrap_or_clone(pending);
+        request.compact_at = compact_at;
+        self.switch_model(request, price, size, false)?;
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Applying a change and undoing one both update the same settings and write a record.
+    fn switch_model(
+        &mut self,
+        request: SwitchRequest,
+        price: ModelPrice,
+        size: u64,
+        undone: bool,
+    ) -> Result<(), StoreError> {
+        let from = std::mem::replace(&mut self.cfg.model, request.model);
+        let old_price = std::mem::replace(&mut self.price, price);
+        // Keep the first undo target across interrupted trials until we land back on it.
+        if self
+            .trial
+            .as_ref()
+            .is_some_and(|undo| undo.model == self.cfg.model)
+        {
+            self.trial = None;
+        } else if !undone && self.trial.is_none() {
+            self.trial = Some(Undo {
+                model: from.clone(),
+                price: old_price,
+                cache_intent: self.cfg.cache_intent,
+                compact_at: self.cfg.compact_at,
+                profile: request.profile.clone(),
+            });
+        }
+        self.cfg.cache_intent = request.cache_intent;
+        self.cfg.compact_at = request.compact_at;
+        self.log(&LogEvent::ModelSwitch {
+            role: AgentRole::Lead,
+            from: Some(from.clone()),
+            to: self.cfg.model.clone(),
+            fusion: request.fusion,
+            profile: request.profile,
+            prompt_tokens: size,
+            estimate_usd: request.estimate_usd,
+            confirmed: request.confirmed,
+        })?;
+        self.show(LiveEvent::ModelSwitched {
+            from,
+            to: self.cfg.model.clone(),
+            undone,
+        });
+        Ok(())
     }
 
     /// This session's own spend so far in USD: the sum of every billed attempt's cost. Its
@@ -842,7 +1046,9 @@ impl Session {
                 }
             }
             self.flush()?;
-            self.apply_switch();
+            if self.switch_before_request().await?.is_break() {
+                continue;
+            }
             if !resent
                 && !self.compact_failed
                 && self
@@ -1030,6 +1236,20 @@ impl Session {
                     resend = true;
                     continue;
                 }
+                // The refused attempt was charged at the new price. Resend on the model
+                // that last answered, without asking the new one for a summary.
+                (Err(e), None)
+                    if e.class == ErrorClass::ContextOverflow
+                        && let Some(undo) = self.trial.take() =>
+                {
+                    let request = SwitchRequest {
+                        profile: undo.profile,
+                        ..SwitchRequest::new(undo.model, undo.cache_intent, undo.compact_at)
+                    };
+                    self.switch_model(request, undo.price, self.history_size(), true)?;
+                    resend = true;
+                    continue;
+                }
                 // A lead's overflow compacts what the last request that succeeded carried,
                 // once a step, and sends again. Sidekicks do not compact yet.
                 (Err(e), None)
@@ -1067,8 +1287,10 @@ impl Session {
             self.prompt_tokens = usage.prompt_tokens();
             self.last_ok = req.messages.len();
             self.overflowed = false;
+            self.trial = None;
             let request = self.request_meta(&req)?;
             self.history.push(message.clone());
+            self.publish_size();
             self.log(&LogEvent::ModelTurn {
                 model: req.model,
                 request,
@@ -1274,9 +1496,9 @@ impl Session {
     /// reply joins the history. The summary is accepted only if the reply is text with no
     /// tool call and its output is under half its prompt, and the compactor's blocks build.
     /// A failure keeps the history and stops threshold compaction for the session, unless
-    /// the request failed with a retryable error (a rate limit, an overload or a dropped
-    /// connection): the next safe point past the threshold then tries again. One attempt is
-    /// made per cycle: a failed request is a failed compaction. The turn's signal, which
+    /// a person requested the summary or the request failed with a retryable error (a rate
+    /// limit, an overload or a dropped connection). Each cycle makes one attempt.
+    /// A failed request is a failed compaction. The turn's signal, which
     /// the run's cancel and the person's interrupt both fire, ends it unfinished.
     async fn compact(
         &mut self,
@@ -1376,7 +1598,7 @@ impl Session {
             _ => Ok(Vec::new()),
         };
         let (Some(summary), Ok(reinjected)) = (summary, reinjected) else {
-            if !transient {
+            if !transient && reason != CompactionReason::Requested {
                 self.compact_failed = true;
             }
             self.show(LiveEvent::CompactionDone { accepted: false });
@@ -1412,6 +1634,7 @@ impl Session {
         replace_history(&mut self.history, &mut self.placed, n, message);
         self.prompt_tokens = 0;
         self.last_ok = 0;
+        self.publish_size();
         self.show(LiveEvent::CompactionDone { accepted: true });
         Ok(Compacted::Accepted)
     }
@@ -1859,6 +2082,7 @@ impl Session {
             typed: (message.role == Role::User).then(|| typed.to_vec()),
         })?;
         self.history.push(message);
+        self.publish_size();
         Ok(())
     }
 

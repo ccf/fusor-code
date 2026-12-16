@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_agent::{
-    Answer, Answered, ApprovalRequest, LiveEvent, Pause, TurnInterrupt, check_input,
+    Answer, Answered, ApprovalRequest, LiveEvent, Pause, SwitchDrop, TurnInterrupt, check_input,
 };
-use fusor_protocol::{CompactionReason, Decision};
+use fusor_protocol::{CompactionReason, Decision, ModelRef};
 use fusor_secrets::Scanner;
 use ratatui::style::Color;
 use tokio::sync::{mpsc, oneshot};
@@ -582,6 +582,19 @@ impl App {
         self.editor.paste(&text);
     }
 
+    /// Keep the status line and `/status` on the same model and window.
+    fn show_model(&mut self, model: ModelRef) {
+        if let Some(ctl) = &mut self.ctl {
+            self.status.window = ctl
+                .switch
+                .prices()
+                .lookup_ref(&model)
+                .and_then(|p| p.context_window);
+            self.status.model.clone_from(&model.model);
+            ctl.model = model;
+        }
+    }
+
     pub fn on_live(&mut self, ev: LiveEvent) {
         match ev {
             LiveEvent::TextDelta(t) => self.transcript.delta(&t),
@@ -690,11 +703,50 @@ impl App {
                     self.busy = self.steer.will_resume();
                 }
             }
+            LiveEvent::ModelSwitched { from, to, undone } => {
+                let line = if undone {
+                    format!(
+                        "model: back to {to}. {from} refused the conversation as too long for its window."
+                    )
+                } else {
+                    format!("model: now {to}")
+                };
+                self.show_model(to);
+                self.transcript.aside_note(&line);
+            }
+            LiveEvent::ModelSwitchDropped {
+                to,
+                kept,
+                size,
+                limit,
+                why,
+            } => {
+                // A later /model command may already have put another choice on screen.
+                if self.ctl.as_ref().is_some_and(|ctl| ctl.model == to) {
+                    self.show_model(kept);
+                }
+                let reason = match why {
+                    SwitchDrop::TooLarge => {
+                        format!("The conversation is about {size} tokens and its limit is {limit}.")
+                    }
+                    SwitchDrop::StillTooLarge => format!(
+                        "The conversation is about {size} tokens and its limit is {limit} even after compacting."
+                    ),
+                    SwitchDrop::CompactionFailed => {
+                        "The conversation could not be compacted first.".into()
+                    }
+                };
+                self.transcript
+                    .aside_note(&format!("model: not changed to {to}. {reason}"));
+            }
             // The summary itself is never shown: it is not the lead's answer to anyone.
             LiveEvent::CompactionStarted { reason } => self.transcript.note(match reason {
                 CompactionReason::Threshold => "Compacting the conversation…",
                 CompactionReason::Overflow => {
                     "Compacting the conversation: the last request did not fit…"
+                }
+                CompactionReason::Requested => {
+                    "Compacting the conversation before the model change…"
                 }
             }),
             LiveEvent::CompactionDone { accepted: true } => {

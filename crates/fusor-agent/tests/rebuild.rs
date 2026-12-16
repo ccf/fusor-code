@@ -13,6 +13,89 @@ use fusor_provider::anthropic::build_body;
 use fusor_provider::prefix::{parse_prefix, prefix_bytes};
 use fusor_store::{SessionId, SessionStore};
 
+#[test]
+fn a_failure_with_no_model_after_a_lead_switch_is_priced_at_the_switched_model() {
+    use fusor_agent::billed_costs;
+    use fusor_protocol::{
+        AgentRole, CacheIntent, CacheTier, Effort, ErrorClass, ModelRef, ProviderId, SessionMeta,
+        Timestamp, Usage,
+    };
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
+    use fusor_store::LogRecord;
+
+    let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    let first = ModelRef {
+        provider: ProviderId::Anthropic,
+        model: "claude-opus-5-5".into(),
+    };
+    let second = ModelRef {
+        provider: ProviderId::OpenAi,
+        model: "gpt-6-luna".into(),
+    };
+    let usage = Usage {
+        input: 10_000,
+        ..Usage::default()
+    };
+    let cost = |model| turn_cost(prices.require_ref(model).unwrap(), &usage);
+    assert_ne!(cost(&first), cost(&second));
+    let ts = Timestamp::now();
+    let record = |seq, event| LogRecord {
+        seq,
+        ts,
+        schema: 1,
+        event,
+    };
+    let meta = SessionMeta {
+        created_at: ts,
+        cwd: "/repo".into(),
+        project_root: "/repo".into(),
+        model: first.clone(),
+        effort: Effort::Medium,
+        cache_intent: CacheIntent::Long,
+        cache_tier: CacheTier::H1,
+        unattended: false,
+        fusor_version: "0.0.1".into(),
+        parent: None,
+        role: AgentRole::Lead,
+        approve_exec_config: false,
+    };
+    for (role, expected) in [
+        (AgentRole::Lead, cost(&second)),
+        (AgentRole::Sidekick, cost(&first)),
+    ] {
+        let log = [
+            record(1, LogEvent::SessionStarted { meta: meta.clone() }),
+            record(
+                2,
+                LogEvent::ModelSwitch {
+                    role,
+                    from: Some(first.clone()),
+                    to: second.clone(),
+                    fusion: None,
+                    profile: None,
+                    prompt_tokens: 10_000,
+                    estimate_usd: None,
+                    confirmed: false,
+                },
+            ),
+            record(
+                3,
+                LogEvent::ProviderError {
+                    class: ErrorClass::Dropped,
+                    attempt: 1,
+                    model: None,
+                    usage: Some(usage),
+                    message: None,
+                },
+            ),
+        ];
+        assert_eq!(
+            billed_costs(&log, &prices).collect::<Vec<_>>(),
+            [Some(expected)]
+        );
+    }
+}
+
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/old_log")
 }
