@@ -1439,8 +1439,9 @@ fn long_reply() -> String {
         .join("\n")
 }
 
-/// A 120 by 24 pane with a reply longer than it, then the picker over it.
-fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String)> {
+/// A 120 by 24 pane with a reply longer than it, then the picker over it: the rig, the pane
+/// before the picker opened and the pane with it open.
+fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String, String)> {
     let mut rig = Rig::tmux_sized(120, 24, vec![reply(&long_reply())])?;
     rig.send("start\r");
     rig.pane_shows("the reply", |pane| {
@@ -1449,19 +1450,49 @@ fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String)> {
     let before = rig.pane();
     rig.send("/model\r");
     rig.pane_shows("the picker", |pane| pane.contains("❯   2. Opus 5.5"));
-    Some((rig, before))
+    let open = rig.pane();
+    Some((rig, before, open))
 }
 
-/// The pane after the picker opened over a full screen and closed: the picker is two rows
-/// taller than the chat's own area, which keeps its top when the picker closes.
-fn closed_over(before: &str) -> String {
-    let rows = before.lines().skip(2).chain(["", ""]);
+/// The pane after the picker opened over a full screen and closed. The picker is taller than
+/// the chat's own area, so opening it moved that many rows of the reply into the history,
+/// which a program cannot pull back. The chat's area keeps its top when the picker closes,
+/// and the picker's extra rows are blank below it. Both heights are read from the panes, so
+/// a picker that lists more or fewer rows moves this with it.
+fn closed_over(before: &str, open: &str) -> String {
+    let below = |pane: &str, text: &str| {
+        let at = pane.lines().position(|row| row.contains(text));
+        let at = at.unwrap_or_else(|| panic!("{text} missing in\n{pane}"));
+        pane.lines().count() - at
+    };
+    // The chat's area starts under the reply's last line, the picker at its title.
+    let chat = below(before, "line-30.") - 1;
+    let picker = below(open, "Select lead");
+    assert!(
+        picker > chat,
+        "the picker is no taller than the chat:\n{open}"
+    );
+    let extra = picker - chat;
+    // The picker took its extra rows from the top of the pane, and no others.
+    let kept: Vec<_> = before
+        .lines()
+        .skip(extra)
+        .take_while(|row| !row.is_empty())
+        .collect();
+    assert!(
+        open.lines().take(kept.len()).eq(kept.iter().copied()),
+        "{open}"
+    );
+    let rows = before
+        .lines()
+        .skip(extra)
+        .chain(std::iter::repeat_n("", extra));
     rows.flat_map(|row| [row, "\n"]).collect()
 }
 
 #[test]
 fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
-    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+    let Some((mut rig, before, open)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
     rig.send("\x1b");
@@ -1469,7 +1500,7 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
         pane.contains("ready (") && !pane.contains("Select lead")
     });
     assert_one_copy_in_tmux(&rig, "close");
-    assert_eq!(rig.pane(), closed_over(&before));
+    assert_eq!(rig.pane(), closed_over(&before, &open));
     rig.quit();
 }
 
@@ -1491,7 +1522,7 @@ fn assert_one_copy_in_tmux(rig: &Rig, case: &str) {
 
 #[test]
 fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
-    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+    let Some((mut rig, before, open)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
     // A key after each resize: the frame that shows it was drawn at the new size.
@@ -1511,14 +1542,14 @@ fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
     });
     assert_one_copy_in_tmux(&rig, "shrink, grow, close");
     // The live area is under the end of the reply again, where closing the picker leaves
-    // it with no resize at all: the picker's two extra rows are blank below it.
-    assert_eq!(rig.pane(), closed_over(&before));
+    // it with no resize at all: the picker's extra rows are blank below it.
+    assert_eq!(rig.pane(), closed_over(&before, &open));
     rig.quit();
 }
 
 #[test]
 fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
-    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+    let Some((mut rig, before, _)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
     rig.resize_pane(120, 10);
