@@ -14,6 +14,12 @@ Entries are written for people who use Fusor or script against it.
   the new destination gets the conversation's text, tool calls and results without
   the previous destination's reasoning. `/status` shows where code goes now and
   where it will go after the change.
+- A window too small to show where a change would send the conversation cannot
+  confirm it: the warning reads `window too small to confirm`, Enter and `c` do
+  nothing, and Esc still declines. On a short terminal the warning keeps its
+  `Sent to` row on screen.
+- The model picker is at most 14 rows tall. A longer list scrolls, and its title
+  shows which rows are in view (`1-10 of 11`).
 - When you switch upstream vendors at OpenRouter, the new vendor receives the
   conversation's text, tool calls and results without the previous vendor's
   reasoning. Switch back and the first vendor gets its own reasoning again.

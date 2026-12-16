@@ -706,11 +706,10 @@ async fn after_a_tool_round_cut_short_the_persons_prompt_applies_a_change_of_des
     let (d, fake) = routed(Some(created), vec![end("one"), end("two")]);
     let mut s = Session::resume(d, c).unwrap();
     s.model_switch()
-        .request(SwitchRequest::new(
-            upstream("openai/gpt-6-luna"),
-            CacheIntent::Long,
-            None,
-        ))
+        .request(SwitchRequest {
+            confirmed: true,
+            ..SwitchRequest::new(upstream("openai/gpt-6-luna"), CacheIntent::Long, None)
+        })
         .unwrap();
     let out = s.run("go on".into(), CancellationToken::new()).await;
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
@@ -1259,7 +1258,11 @@ async fn a_resumed_session_rebuilds_each_turns_destination() {
     let mut config = cfg();
     config.model = upstream("anthropic/claude-opus-5.5");
     let luna = upstream("openai/gpt-6-luna");
-    let change = || SwitchRequest::new(luna.clone(), CacheIntent::Long, None);
+    // Another upstream is another destination: a person confirmed it.
+    let change = || SwitchRequest {
+        confirmed: true,
+        ..SwitchRequest::new(luna.clone(), CacheIntent::Long, None)
+    };
     for separate in [false, true] {
         let e = env();
         let routed = |session, script| {

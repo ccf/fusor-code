@@ -292,6 +292,73 @@ fn the_lead_moves_to_another_provider_on_a_real_terminal() {
     rig.quit();
 }
 
+/// A chat on Opus in a terminal of this size, with a second script for OpenAI.
+fn with_openai(cols: u16, rows: u16) -> Rig {
+    let home = Rig::home(false, vec![reply("from opus")]);
+    let luna = home.path().join("luna.json");
+    fs::write(
+        &luna,
+        serde_json::to_vec(&(false, vec![reply("from luna")])).unwrap(),
+    )
+    .unwrap();
+    Rig::launch(
+        open_size(cols, rows),
+        false,
+        home,
+        &[],
+        None,
+        &[("FUSOR_FAKE_PROVIDER_OPENAI", luna.to_str().unwrap())],
+    )
+}
+
+const SENT_TO_OPENAI: &str = "Sent to    OpenAI as well, from the next turn";
+const ASKED: &str = "GPT-6 Luna next turn";
+
+// On 7 rows the warning does not fit, and what is written above the area leaves the
+// screen at once. The row that names where the conversation goes stays in the area, and
+// `screen` holds only what the terminal shows: none of its scrollback.
+#[test]
+fn a_short_terminal_shows_where_the_conversation_goes_before_it_takes_the_answer() {
+    let mut rig = with_openai(80, 7);
+    rig.send("/model gpt-6-luna\r");
+    rig.see("Change the lead to GPT-6 Luna?");
+    rig.see(SENT_TO_OPENAI);
+    // The answer row appears after a full second without a key.
+    rig.see("enter change");
+    let screen = rig.screen();
+    assert!(screen.contains(SENT_TO_OPENAI), "{screen}");
+    let history = rig.screen_with_history();
+    assert!(!history.contains(ASKED), "{history}");
+    rig.send("\r");
+    rig.see(ASKED);
+    rig.quit();
+}
+
+// Two rows cannot hold the title, the `Sent to` row and the answers. Enter is not taken
+// there, however long the person waits, and is taken once the window shows the row.
+#[test]
+fn a_terminal_too_small_to_show_where_the_conversation_goes_takes_no_answer() {
+    let mut rig = with_openai(80, 2);
+    rig.send("/model gpt-6-luna\r");
+    rig.see("window too small to confirm · esc keep Opus 5.5");
+    for answer in ["\r", "c"] {
+        rig.settle(Duration::from_millis(1300));
+        rig.send(answer);
+        rig.settle(Duration::from_millis(300));
+        let history = rig.screen_with_history();
+        assert!(!history.contains(ASKED), "{history}");
+        assert!(!history.contains("Compacting"), "{history}");
+        let screen = rig.screen();
+        assert!(screen.contains("window too small to confirm"), "{screen}");
+    }
+    rig.resize(80, 7);
+    rig.see(SENT_TO_OPENAI);
+    rig.see("enter change");
+    rig.send("\r");
+    rig.see(ASKED);
+    rig.quit();
+}
+
 #[test]
 fn a_line_typed_on_after_a_model_change_answers_nothing_on_a_real_terminal() {
     let mut rig = before_the_warning();
@@ -1504,6 +1571,30 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
     rig.quit();
 }
 
+// Closing the picker over a full screen leaves blank rows under the input: as many as the
+// picker is taller than the chat's own 10 rows. The picker is capped at 14, so 4 at most,
+// however many providers and models it lists.
+#[test]
+fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
+    let Some((mut rig, _before, open)) = picker_over_a_long_reply_in_tmux() else {
+        return;
+    };
+    let rows: Vec<_> = open.lines().collect();
+    let top = rows.iter().position(|row| row.contains("Select lead"));
+    let picker = rows.len() - top.expect("the picker's title");
+    assert!(picker <= 14, "the picker takes {picker} rows:\n{open}");
+    // The bundled table lists more than fits 14 rows with its blank ones.
+    assert_eq!(picker, 14, "{open}");
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        pane.contains("ready (") && !pane.contains("Select lead")
+    });
+    let pane = rig.pane();
+    let blank = pane.lines().rev().take_while(|row| row.is_empty()).count();
+    assert!(blank <= 4, "{blank} blank rows under the chat:\n{pane}");
+    rig.quit();
+}
+
 /// Nothing of the closed picker, and one copy of everything else, in the pane and its history.
 fn assert_one_copy_in_tmux(rig: &Rig, case: &str) {
     let history = rig.pane_history();
@@ -2212,6 +2303,15 @@ impl Rig {
                 "expected {what}:\n{}",
                 self.screen()
             );
+        }
+    }
+
+    /// Lets this long pass, reading what the chat draws meanwhile.
+    fn settle(&mut self, long: Duration) {
+        let deadline = Instant::now() + long;
+        while self.read(deadline).is_ok() {}
+        if let Some(rest) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(rest);
         }
     }
 

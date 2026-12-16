@@ -22,6 +22,9 @@ use crate::commands::{self, Change, Controls, change_time};
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
+/// The picker's area is never taller than this: a longer list scrolls. Closing the picker
+/// over a full screen leaves its rows past the chat's own blank, so they are kept few.
+pub(crate) const PICKER_CAP: u16 = 14;
 const MAX_WIDTH: u16 = 96;
 
 type NameRow = (ProviderId, &'static str, (&'static str, &'static str));
@@ -190,11 +193,9 @@ fn expanded_height(groups: &[Group]) -> u16 {
         .map(|g| if g.no_key { 1 } else { 1 + g.models.len() })
         .sum::<usize>();
     let height = count + groups.len().saturating_sub(1) + 7;
-    // Leave room for the task panel and the single spare row in Chat::wanted_height.
-    let max = u16::MAX - crate::panel::MAX_ROWS as u16 - 1;
     u16::try_from(height)
-        .unwrap_or(max)
-        .clamp(PICKER_FLOOR, max)
+        .unwrap_or(PICKER_CAP)
+        .clamp(PICKER_FLOOR, PICKER_CAP)
 }
 
 /// The chat sizes its area from this before the draw, with its own read of the waiting
@@ -214,6 +215,9 @@ pub(crate) struct Picker {
     folded: HashSet<ProviderId>,
     filter: String,
     filter_open: bool,
+    /// Why the last choice made here was refused, shown on the detail line until the
+    /// next key. The chat's notice is the session's, and the picker leaves it alone.
+    pub(crate) refusal: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -246,6 +250,7 @@ impl Picker {
             folded: HashSet::new(),
             filter: String::new(),
             filter_open: false,
+            refusal: None,
         }
     }
 
@@ -348,7 +353,9 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
             return;
         }
         // A key that follows another was not pressed to accept a cost: the rest of a
-        // typed line, a held Enter, the second of a doubled answer to a prompt.
+        // typed line, a held Enter, the second of a doubled answer to a prompt. Nor was
+        // one pressed before the question was on screen with where it sends the
+        // conversation.
         if !quiet || !warning.drawn {
             return;
         }
@@ -372,7 +379,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
     let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
     };
-    app.notice = None;
+    picker.refusal = None;
     if key.code == KeyCode::Esc {
         if picker.filter_open || !picker.filter.is_empty() {
             picker.filter_open = false;
@@ -543,12 +550,14 @@ impl<'a> Facts<'a> {
         let info = info(price);
         let dest = Destination::of(model);
         let destination = sent_to(&dest);
+        // Where and when come before the window or the rates: a line too long for a
+        // narrow picker is cut in those.
         if let Some(when) = waits {
-            format!("{id} · waits for the {when} · {info} · sent to {destination}")
+            format!("{id} · waits for the {when} · sent to {destination} · {info}")
         } else if dest != Destination::of(&self.ctl.model) {
-            format!("{id} · {info} · sent to {destination}, from the next turn")
+            format!("{id} · sent to {destination}, from the next turn · {info}")
         } else {
-            format!("{id} · {info} · sent to {destination}, as now")
+            format!("{id} · sent to {destination}, as now · {info}")
         }
     }
 
@@ -906,7 +915,8 @@ impl Picker {
         if roomy {
             lines.push(Line::default());
         }
-        lines.push(Line::from(shorten(&detail, width)));
+        let detail = self.refusal.as_deref().unwrap_or(&detail);
+        lines.push(Line::from(shorten(detail, width)));
         if roomy {
             lines.push(Line::default());
         }
@@ -919,8 +929,12 @@ impl Picker {
 /// The picker stays in place behind a warning opened from its list.
 pub(crate) struct Warning {
     target: ModelRef,
-    /// Set only after the terminal successfully draws the question.
+    /// Set only after the terminal successfully draws the question and, for a target at
+    /// another destination, its `Sent to` row with it: Enter and `c` answer nothing else.
     pub(crate) drawn: bool,
+    /// Whether the last frame rendered could be answered, as [`WarningLayout::answerable`]
+    /// says. The chat clears it before each draw, so only that draw's frame sets it.
+    named: Cell<bool>,
     /// The Estimate row last written above the area, for a warning too tall for it.
     announced: Option<String>,
     /// The estimate a person can see, in the area or above it: the one Enter records,
@@ -969,9 +983,20 @@ impl Warning {
         Self {
             target,
             drawn: false,
+            named: Cell::new(false),
             announced: None,
             shown: Cell::new(None),
         }
+    }
+
+    /// Before a draw: a frame that does not render the question leaves it unanswerable.
+    pub(crate) fn before_draw(&self) {
+        self.named.set(false);
+    }
+
+    /// Whether the frame just drawn showed everything an answer confirms.
+    pub(crate) fn answerable(&self) -> bool {
+        self.named.get()
     }
 
     /// Show the full question again, including the short form's rows above the area.
@@ -1008,6 +1033,10 @@ struct WarningLayout {
     fits: bool,
     /// The Estimate row is in the area.
     live: bool,
+    /// Enter and `c` can be taken: the area shows where the conversation is sent. False
+    /// only for a target at another destination whose title, `Sent to` row and answer
+    /// row do not fit the area together.
+    answerable: bool,
 }
 
 impl WarningFacts<'_> {
@@ -1021,6 +1050,23 @@ impl WarningFacts<'_> {
             None if self.limit.is_some() => "esc keep".to_owned(),
             None => format!("esc keep {}", name(self.lead)),
         }
+    }
+
+    /// Whether the change sends the conversation somewhere it is not sent now.
+    fn crosses(&self) -> bool {
+        Destination::of(self.target) != Destination::of(self.lead)
+    }
+
+    /// The answer row of an area too small to show where the conversation would be sent:
+    /// the longest form that takes one row. Esc still declines.
+    fn too_small(&self, width: u16) -> String {
+        let forms = [
+            format!("window too small to confirm · {}", self.keep()),
+            "window too small to confirm · esc".to_owned(),
+        ];
+        let fits = |text: &String| wrap(text, width).len() == 1;
+        let form = forms.into_iter().find(fits);
+        form.unwrap_or_else(|| "too small · esc".to_owned())
     }
 
     fn rows(&self) -> [String; 10] {
@@ -1041,7 +1087,7 @@ impl WarningFacts<'_> {
         }
         let keep = self.keep();
         let destination = Destination::of(self.target);
-        let crosses = destination != Destination::of(self.lead);
+        let crosses = self.crosses();
         let (subtitle, cost, answers) = if let Some(limit) = self.limit {
             (
                 format!(
@@ -1133,9 +1179,18 @@ impl WarningFacts<'_> {
         }
         let fits = lines.len() + answers.len() <= height;
         let mut live = fits;
+        let mut answerable = true;
         if !fits {
+            // For a target at another destination the `Sent to` row is the last to go: it
+            // stays in the area under the title, ahead of the figures and the pointer.
+            let sent: Vec<_> = if self.crosses() {
+                row(6).collect()
+            } else {
+                Vec::new()
+            };
+            let named = if sent.is_empty() { 0 } else { 1 + sent.len() };
             // Keep the answers even when they wrap over several rows.
-            if answers.len() > height {
+            if named + answers.len() > height {
                 let keys = if self.limit.is_some() {
                     "c · esc"
                 } else {
@@ -1144,25 +1199,36 @@ impl WarningFacts<'_> {
                 answers = dim(keys).collect();
                 wait = "wait · esc".to_owned();
             }
-            let room = height.saturating_sub(answers.len());
-            let pointer: Vec<_> = dim("  (shown in full above)").collect();
-            let (history, estimate) = (row(3).count(), row(4).count());
-            // Under the title, the figures Enter confirms stay in the area while rows
-            // allow, so they are the session's as it is now and not as it was when the
-            // rest was written above. History goes before the pointer does.
-            let spare = room.saturating_sub(1);
-            live = estimate <= spare;
-            lines.truncate(1);
-            if live {
-                if history + estimate + pointer.len() <= spare {
-                    lines.extend(row(3));
+            answerable = sent.is_empty() || named + answers.len() <= height;
+            if answerable {
+                let room = height.saturating_sub(answers.len());
+                let pointer: Vec<_> = dim("  (shown in full above)").collect();
+                let (history, estimate) = (row(3).count(), row(4).count());
+                // Under the title, the figures Enter confirms stay in the area while rows
+                // allow, so they are the session's as it is now and not as it was when the
+                // rest was written above. History goes before the pointer does.
+                let spare = room.saturating_sub(1 + sent.len());
+                live = estimate <= spare;
+                lines.truncate(1);
+                if live {
+                    if history + estimate + pointer.len() <= spare {
+                        lines.extend(row(3));
+                    }
+                    lines.extend(row(4));
                 }
-                lines.extend(row(4));
+                lines.extend(sent);
+                lines.extend(pointer);
+                lines.truncate(room);
+            } else {
+                // Nothing here can be confirmed, and the answer row says so. What rows
+                // are left show where the conversation would be sent.
+                answers = dim(&self.too_small(width)).collect();
+                live = false;
+                lines = sent;
+                lines.truncate(height.saturating_sub(answers.len()));
             }
-            lines.extend(pointer);
-            lines.truncate(room);
         }
-        if self.waits {
+        if self.waits && answerable {
             // In place of the answers and on as many rows, so nothing moves when the keys
             // come alive. Esc never waits.
             let rows = answers.len();
@@ -1170,7 +1236,12 @@ impl WarningFacts<'_> {
             answers.resize(rows, Line::default());
         }
         lines.extend(answers.into_iter().take(height));
-        WarningLayout { lines, fits, live }
+        WarningLayout {
+            lines,
+            fits,
+            live,
+            answerable,
+        }
     }
 }
 
@@ -1243,6 +1314,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
         let mut facts = warning.facts_with(ctl, waiting);
         facts.waits = !warning.drawn || app.answers_wait(std::time::Instant::now());
         let layout = facts.layout(rect.width, height);
+        warning.named.set(layout.answerable);
         if layout.live {
             warning
                 .shown
@@ -1260,10 +1332,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
         Style::new().fg(Color::Blue)
     };
     let facts = Facts::new(ctl, waiting);
-    let mut lines = picker.lines(&groups, &facts, rect.width, rect.height, style);
-    if let Some(notice) = &app.notice {
-        lines[1] = Line::from(shorten(notice, usize::from(rect.width)));
-    }
+    let lines = picker.lines(&groups, &facts, rect.width, rect.height, style);
     if picker.filter_open {
         let col = lines[1].width().min(usize::from(rect.width - 1));
         frame.set_cursor_position((rect.x + col as u16, rect.y + 1));

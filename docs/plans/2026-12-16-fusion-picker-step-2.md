@@ -958,6 +958,31 @@ The seven commands of 2a, `cargo test -p fusor-tui --lib commands::` and `cargo 
 12. All eleven of the spec's step 2 tests exist by name: one in 2a, one in 2b, five in 2c, three in 2d, one in 2e.
 13. The integrator's run of the terminal rig is green.
 
+### Changed by the review of 2e
+
+The independent review of 2e found one major and six minors. Its fixes change what the sections above say in these places:
+
+- **The short form of the warning keeps `Sent to`.** For a target at another destination the `Sent to` row is the last row dropped: it stays in the area under the title, ahead of History, Estimate and the pointer. Where the area cannot show the title, `Sent to` and the answer row together, Enter and `c` are not taken, the answer row reads `window too small to confirm · esc keep NAME`, and Esc and Ctrl+C still decline. `Warning.drawn` means drawn with that row visible. A warning inside the destination is as it was at every size.
+- **Consent is enforced twice.** The chat asks when the person chooses (`change_model`). The session checks again when it applies (`switch_before_request`): a waiting change whose destination is not that of the model in use, and whose request is not `confirmed`, is dropped with `SwitchDrop::Unconfirmed`, and the chat says `model: not changed to REF. The model in use changed after you chose it, so it would now send this conversation somewhere you were not asked about. Choose NAME again to be asked.` `confirmed` keeps its meaning: a person answered a warning for this target with Enter or `c`. A change inside the destination applies without it, as before. The session's own undo is not a request and is not checked. The case this closes: on Opus, GPT-6 Luna is confirmed; while its first request is held, another OpenAI model is chosen, which needs no warning; OpenAI refuses, the undo goes back to Opus, and the waiting change would have crossed from Anthropic unasked.
+- **The picker is at most 14 rows** (`PICKER_CAP`). A longer list drops its blank rows and scrolls, with `a-b of n` in the title; the cursor opens on the model in use and the window scrolls to it. Closing the picker over a full screen leaves at most 4 blank rows under the input. Check 7 above now reads: the test of every provider compares all 14 rows exactly.
+- **The detail line** puts where and when before the window: `gpt-6-luna · sent to OpenAI, from the next turn · 1,050k window`, so a narrow picker cuts the window first. The two longest bundled OpenRouter ids still lose the end of `from the next turn` under 85 columns.
+- **`/help`** says `at once inside its destination, from the next turn at another`.
+- **A refusal of a pick** (`not switched: …`) is kept by the picker and shown on its detail line until the next key. The chat's notice is the session's: the picker neither clears nor shows it.
+- **On an area of one row** the warning is written above once, not at every draw.
+
+### For step 3
+
+From the review of 2e. Each is a thing step 3 must keep or decide.
+
+1. **Every new producer of a change request goes through `change_model`.** It is where a change to another destination is asked about. The session's guard drops an unconfirmed crossing, so a producer that goes round `change_model` fails closed, but it fails: the person is told to choose again.
+2. **`Sent to` and the skip rule compare against the lead only.** A change of the sidekick, or of a fusion, that adds a destination needs its own row in the warning and its own never-skipped rule.
+3. **The lead's builder does not reach the supervisor's client map.** So a change of the sidekick cannot use the client a change of the lead builds.
+4. **Every change installs the builder's client, a change inside the provider too.** When ChatGPT plan access lands, the builder must return the plan client for that provider, or a change inside the provider would move billing from the plan to the key (recorded as a requirement on part 4g of `2026-12-17-chatgpt-sign-in-step-4.md`).
+5. **The fusion warning is taller.** The rule that `Sent to` is the last row dropped, and that a window too small to show it cannot confirm, must hold for each destination row it adds.
+6. **The drain of queued session events before a key runs only for Enter, `s` and `c`.** A new answer key needs the same drain, or it compares destinations with a lead one event old.
+7. **A resume still returns to the first model** ("Out of scope", resume). Step 4 changes it.
+8. **The picker's height is capped at 14.** Select sidekick and Select fusion add rows to a list that already scrolls with three providers keyed.
+
 ---
 
 ## Out of scope for every part

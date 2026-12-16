@@ -13,8 +13,9 @@ use fusor_agent::scanning::ScanningProvider;
 use fusor_agent::{
     Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, CreatedSession,
     DELEGATION_PROMPT, DenyAll, FakeProvider, HeldProvider, Inbox, LeadConfig, LeadEvent,
-    LiveEvent, Pause, SafePoint, ScriptedTurn, Session, SessionDeps, SpendMeter, TurnInterrupt,
-    TurnOutcome, lead_system_prompt, rebuild_requests, sidekick_system, system_prompt,
+    LiveEvent, Pause, SafePoint, ScriptedTurn, Session, SessionDeps, SpendMeter, SwitchRequest,
+    TurnInterrupt, TurnOutcome, lead_system_prompt, rebuild_requests, sidekick_system,
+    system_prompt,
 };
 use fusor_config::{InstructionFile, LoadReason, Scope};
 use fusor_policy::{GrantScope, PermissionMode, Policy, PolicyOverlay};
@@ -953,8 +954,13 @@ async fn a_change_of_openrouter_upstream_resolves_the_tier_again() {
         d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
         let mut s = Session::new(d, c).unwrap();
         if change {
+            // Another upstream is another destination: a person confirmed it.
+            let model = upstream("openai/gpt-6-luna");
             s.model_switch()
-                .set(upstream("openai/gpt-6-luna"), CacheIntent::Long)
+                .request(SwitchRequest {
+                    confirmed: true,
+                    ..SwitchRequest::new(model, CacheIntent::Long, None)
+                })
                 .unwrap();
         }
         assert_eq!(s.run("go".into(), go()).await, completed("done"));

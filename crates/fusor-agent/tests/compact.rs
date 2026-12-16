@@ -495,8 +495,12 @@ fn upstream(id: &str) -> ModelRef {
     }
 }
 
+/// A change a person confirmed, as the chat's warning has them do for another upstream.
 fn routed_change(id: &str) -> SwitchRequest {
-    SwitchRequest::new(upstream(id), CacheIntent::Long, None)
+    SwitchRequest {
+        confirmed: true,
+        ..SwitchRequest::new(upstream(id), CacheIntent::Long, None)
+    }
 }
 
 fn routed_session(
@@ -621,9 +625,11 @@ fn openai_fake(reply: Result<ScriptedTurn, ProviderError>) -> Arc<FakeProvider> 
     Arc::new(FakeProvider::new(vec![reply]).with_id(ProviderId::OpenAi))
 }
 
+/// A change a person confirmed: the session drops one to another destination otherwise.
 fn to_openai(fake: Arc<FakeProvider>) -> SwitchRequest {
     SwitchRequest {
         provider: Some(fake),
+        confirmed: true,
         ..SwitchRequest::new(openai(), CacheIntent::Short, None)
     }
 }
@@ -895,6 +901,7 @@ async fn dropped_client(given: bool) {
     let request = SwitchRequest {
         provider: given.then_some(old.clone() as Arc<dyn Provider>),
         compact_always: true,
+        confirmed: true,
         ..SwitchRequest::new(openai(), CacheIntent::Short, Some(1))
     };
     inbox.then(move || switch.request(request).unwrap());
@@ -1185,6 +1192,7 @@ async fn a_change_waiting_through_an_undo(last: Result<ScriptedTurn, ProviderErr
     let switch = s.model_switch();
     let second = SwitchRequest {
         provider: Some(new),
+        confirmed: true,
         ..SwitchRequest::new(openai(), CacheIntent::Short, None)
     };
     inbox.then(move || switch.request(second).unwrap());
@@ -1243,6 +1251,165 @@ async fn a_second_refusal_after_a_waiting_change_ends_at_the_first_provider() {
     a_change_waiting_through_an_undo(invalid()).await;
 }
 
+fn confirmations(log: &[LogEvent]) -> Vec<bool> {
+    log.iter()
+        .filter_map(|event| match event {
+            LogEvent::ModelSwitch { confirmed, .. } => Some(*confirmed),
+            _ => None,
+        })
+        .collect()
+}
+
+fn drops(rx: &mut mpsc::UnboundedReceiver<LiveEvent>) -> Vec<(ModelRef, ModelRef, SwitchDrop)> {
+    live_events(rx)
+        .into_iter()
+        .filter_map(|ev| match ev {
+            LiveEvent::ModelSwitchDropped { to, kept, why, .. } => Some((to, kept, why)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Anthropic, then a confirmed change to OpenAI. While OpenAI's first request is in
+/// flight the person chooses another OpenAI model: the same destination as the model in
+/// use, so the chat asks nothing and the request is not confirmed. OpenAI refuses and is
+/// undone. The waiting change would now move the conversation from Anthropic, which
+/// nobody was asked about: it is dropped, and the resend is answered at Anthropic.
+#[tokio::test]
+async fn a_change_that_an_undo_turned_into_a_new_destination_is_dropped_unless_confirmed() {
+    for confirmed in [false, true] {
+        let e = env();
+        let inbox = Arc::new(TwoTurns::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let old = Arc::new(FakeProvider::new(vec![end("one"), end("back")]));
+        let mut deps = session_deps(
+            &e,
+            old.clone(),
+            Opts {
+                inbox: Some(inbox.clone()),
+                live: Some(tx),
+                ..Opts::default()
+            },
+        );
+        let other = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-x".into(),
+        };
+        let price = deps.prices.require_ref(&openai()).unwrap().clone();
+        deps.prices.models.insert(other.to_string(), price);
+        let mut s = Session::new(deps, cfg(Some(AT))).unwrap();
+
+        let refused = openai_fake(refusal(ErrorClass::Auth, 401));
+        let later = openai_fake(end("at gpt-x"));
+        let switch = s.model_switch();
+        let third = SwitchRequest {
+            provider: Some(later.clone()),
+            confirmed,
+            ..SwitchRequest::new(other.clone(), CacheIntent::Short, None)
+        };
+        let new = Arc::new(InFlight {
+            inner: refused.clone(),
+            action: Mutex::new(Some(Box::new(move || switch.request(third).unwrap()))),
+        });
+        let switch = s.model_switch();
+        let second = SwitchRequest {
+            provider: Some(new),
+            confirmed: true,
+            ..SwitchRequest::new(openai(), CacheIntent::Short, None)
+        };
+        inbox.then(move || switch.request(second).unwrap());
+
+        let outcome = s.run("go".into(), CancellationToken::new()).await;
+        let log = events(&e.store, s.id());
+        assert_eq!(refused.requests().len(), 1);
+        assert_eq!(s.model_switch().waiting(), None);
+        if confirmed {
+            // A person answered for it, so it applies as before.
+            assert_eq!(outcome, completed("at gpt-x"));
+            assert_eq!(
+                switches(&log),
+                [(MODEL, GPT), (GPT, MODEL), (MODEL, "gpt-x")]
+            );
+            assert_eq!(confirmations(&log), [true, false, true]);
+            assert_eq!(later.requests().len(), 1);
+            assert_eq!(old.requests().len(), 1);
+            assert_eq!(drops(&mut rx), []);
+            continue;
+        }
+        assert_eq!(outcome, completed("back"));
+        // The first change, confirmed, and the session's own undo. No third.
+        assert_eq!(switches(&log), [(MODEL, GPT), (GPT, MODEL)]);
+        assert_eq!(confirmations(&log), [true, false]);
+        assert!(later.requests().is_empty());
+        let sent = old.requests();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[1].model, MODEL);
+        assert_eq!(sent[1].messages, refused.requests()[0].messages);
+        assert_eq!(
+            drops(&mut rx),
+            [(other, model(MODEL), SwitchDrop::Unconfirmed)]
+        );
+    }
+}
+
+/// With no undo at all: a request to another destination that no person confirmed is
+/// dropped where it would apply, and one inside the destination applies as before.
+#[tokio::test]
+async fn an_unconfirmed_change_applies_only_inside_the_destination() {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (mut s, old) = session(
+        &e,
+        vec![end("one"), end("two")],
+        Opts {
+            inbox: Some(inbox.clone()),
+            live: Some(tx),
+            ..Opts::default()
+        },
+    );
+    let new = openai_fake(end("never"));
+    let switch = s.model_switch();
+    let request = SwitchRequest {
+        confirmed: false,
+        ..to_openai(new.clone())
+    };
+    inbox.then(move || switch.request(request).unwrap());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    assert!(new.requests().is_empty());
+    assert_eq!(old.requests()[1].model, MODEL);
+    assert_eq!(switches(&events(&e.store, s.id())), []);
+    assert_eq!(s.model_switch().waiting(), None);
+    assert_eq!(
+        drops(&mut rx),
+        [(openai(), model(MODEL), SwitchDrop::Unconfirmed)]
+    );
+
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let (mut s, old) = session(
+        &e,
+        vec![end("one"), end("two")],
+        Opts {
+            inbox: Some(inbox.clone()),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    inbox.then(move || switch.request(change(OTHER, None)).unwrap());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    assert_eq!(old.requests()[1].model, OTHER);
+    let log = events(&e.store, s.id());
+    assert_eq!(switches(&log), [(MODEL, OTHER)]);
+    assert_eq!(confirmations(&log), [false]);
+}
+
 #[tokio::test]
 async fn a_first_request_refused_for_size_goes_back_to_the_old_provider() {
     let e = env();
@@ -1283,6 +1450,7 @@ async fn a_change_back_to_the_first_provider_uses_the_client_it_is_given() {
     let switch = s.model_switch();
     let request = SwitchRequest {
         provider: Some(back.clone()),
+        confirmed: true,
         ..change(MODEL, None)
     };
     inbox.then(move || switch.request(request).unwrap());

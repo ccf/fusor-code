@@ -19,7 +19,8 @@ use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    Cursor, Facts, Group, NAMES, SUPERSEDED, WarningFacts, estimate, groups, name, vendor_name,
+    Cursor, Facts, Group, NAMES, PICKER_CAP, SUPERSEDED, WarningFacts, estimate, groups, name,
+    vendor_name,
 };
 use crate::app::{App, PromptInput};
 use crate::tests::{Env, chat, chat_sized, end, env, has, launch, rows};
@@ -945,7 +946,7 @@ const ROOMY: [&str; 12] = [
     "    3. Sonnet 5.5        Routine work, lower price                               $2 in / $10 out",
     "    4. Haiku 5.5         Fast and cheap                                     $0.10 in / $0.50 out",
     "",
-    "claude-opus-5-5 · 1,000k window · sent to Anthropic, as now",
+    "claude-opus-5-5 · sent to Anthropic, as now · 1,000k window",
     "",
     FOOTER,
 ];
@@ -1071,19 +1072,22 @@ async fn select_lead_lists_every_provider_with_a_priced_model() {
     let price = &l.deps.prices.models["openai:gpt-6-luna"].base;
     let rates = format!("${} in / ${} out", price.input, price.output);
     let mut c = opened(l);
-    let top = area(&mut c, 17).y;
-    let mut expected = ROOMY.to_vec();
+    // The list would take 17 rows with its blank ones. The area is capped at 14, so the
+    // blank rows go and every row still shows.
+    let top = area(&mut c, 14).y;
+    let mut expected: Vec<_> = ROOMY.into_iter().filter(|s| !s.is_empty()).collect();
     let luna = format!("    5. GPT-6 Luna        Fast and affordable{rates:>52}");
     let router = format!("  ▸ OpenRouter (3 models){:>71}", "no key");
-    expected.splice(8..8, ["", "  ▾ OpenAI", &luna, "", &router]);
+    expected.splice(7..7, ["  ▾ OpenAI", &luna, &router]);
+    expected.extend(["", ""]);
     assert_eq!(
-        c.live_region().lines().take(17).collect::<Vec<_>>(),
+        c.live_region().lines().take(14).collect::<Vec<_>>(),
         expected
     );
-    assert_eq!(super::picker_rows(c.app.ctl.as_ref().unwrap()), 17);
+    assert_eq!(super::picker_rows(c.app.ctl.as_ref().unwrap()), 14);
     for x in 0..96 {
         assert!(
-            c.term.backend().buffer()[(x, top + 12)]
+            c.term.backend().buffer()[(x, top + 9)]
                 .modifier
                 .contains(Modifier::DIM)
         );
@@ -1112,7 +1116,7 @@ async fn a_superseded_model_is_listed_only_where_it_is_in_use_or_waits() {
     assert!(!listed_ids(&l.deps.prices, &l.cfg.model, None).contains(&FABLE_ID.to_owned()));
     l.cfg.model = fable.clone();
     let mut c = opened(l);
-    area(&mut c, 21);
+    area(&mut c, 14);
     assert!(c.live_region().contains("❯   2. Fable 5.1 ✓"));
     close_picker(&mut c);
     c.quit().await;
@@ -1145,7 +1149,7 @@ async fn a_superseded_row_goes_when_the_lead_moves_to_another_provider() {
     let mut l = wide_launch(&e, &[Anthropic, OpenAi]);
     l.cfg.model = model(Anthropic, FABLE_ID);
     let mut c = opened(l);
-    area(&mut c, 18);
+    area(&mut c, 14);
     assert!(c.live_region().contains("❯   2. Fable 5.1 ✓"));
     c.on_live(LiveEvent::ModelSwitched {
         from: model(Anthropic, FABLE_ID),
@@ -1153,7 +1157,7 @@ async fn a_superseded_row_goes_when_the_lead_moves_to_another_provider() {
         undone: None,
     });
     c.draw().unwrap();
-    area(&mut c, 17);
+    area(&mut c, 14);
     assert!(!c.live_region().contains("Fable 5.1"));
     assert!(c.live_region().contains("❯   5. GPT-6 Luna ✓"));
     close_picker(&mut c);
@@ -1213,14 +1217,20 @@ async fn with_a_key_openrouter_lists_every_vendor() {
     let e = env();
     let mut c = opened(wide_launch(&e, &ALL));
     c.type_str("7");
+    // Eleven rows in an area capped at 14, which shows ten: the list scrolls.
     let screen = rendered(&c.app, 100, 20);
-    assert_eq!(screen[12], "  ▾ OpenRouter");
-    assert!(screen[13].starts_with("    6. Opus 5.5 "));
-    assert!(screen[14].starts_with("❯   7. GPT-6 Luna "));
-    assert!(screen[15].starts_with("    8. Haiku 5.5 "));
+    assert_eq!(screen[0], format!("Select lead{:>85}", "1-10 of 11"));
+    assert_eq!(screen[9], "  ▾ OpenRouter");
+    assert!(screen[10].starts_with("    6. Opus 5.5 "));
+    assert!(screen[11].starts_with("❯   7. GPT-6 Luna "));
+    assert_eq!(screen[14..], ["", "", "", "", "", ""]);
+    press(&mut c, KeyCode::Down);
+    let last = rendered(&c.app, 100, 20);
+    assert_eq!(last[0], format!("Select lead{:>85}", "2-11 of 11"));
+    assert!(last[11].starts_with("❯   8. Haiku 5.5 "));
     assert_eq!(
-        screen[17],
-        "openai/gpt-6-luna · 1,050k window · sent to OpenAI through OpenRouter, from the next turn"
+        screen[12],
+        "openai/gpt-6-luna · sent to OpenAI through OpenRouter, from the next turn · 1,050k window"
     );
     close_picker(&mut c);
     c.quit().await;
@@ -1231,9 +1241,9 @@ async fn a_row_at_another_provider_says_where_it_is_sent() {
     let e = env();
     let mut c = opened(wide_launch(&e, &ALL));
     c.type_str("5");
-    assert!(rendered(&c.app, 100, 20)[17].ends_with("sent to OpenAI, from the next turn"));
+    assert!(rendered(&c.app, 100, 20)[12].contains(" · sent to OpenAI, from the next turn · "));
     c.type_str("3");
-    assert!(rendered(&c.app, 100, 20)[17].ends_with("sent to Anthropic, as now"));
+    assert!(rendered(&c.app, 100, 20)[12].contains(" · sent to Anthropic, as now · "));
     close_picker(&mut c);
     c.quit().await;
 }
@@ -1245,22 +1255,22 @@ async fn the_list_does_not_change_when_the_lead_moves() {
     let from = model(Anthropic, OPUS_ID);
     let to = model(OpenAi, LUNA);
     let before = rendered(&c.app, 100, 20);
-    area(&mut c, 20);
-    assert!(detail_for(&c.app, &to).ends_with("OpenAI, from the next turn"));
+    area(&mut c, 14);
+    assert!(detail_for(&c.app, &to).contains("OpenAI, from the next turn"));
     c.on_live(LiveEvent::ModelSwitched {
         from: from.clone(),
         to: to.clone(),
         undone: None,
     });
     c.draw().unwrap();
-    area(&mut c, 20);
+    area(&mut c, 14);
     let after = rendered(&c.app, 100, 20);
-    assert!(after[10].contains("GPT-6 Luna ✓"));
-    for i in 3..16 {
+    assert!(after[8].contains("GPT-6 Luna ✓"));
+    for i in 2..12 {
         assert_eq!(before[i].replace(" ✓", "  "), after[i].replace(" ✓", "  "));
     }
-    assert!(detail_for(&c.app, &to).ends_with("OpenAI, as now"));
-    assert!(detail_for(&c.app, &from).ends_with("Anthropic, from the next turn"));
+    assert!(detail_for(&c.app, &to).contains("OpenAI, as now"));
+    assert!(detail_for(&c.app, &from).contains("Anthropic, from the next turn"));
     close_picker(&mut c);
     c.quit().await;
 }
@@ -1277,11 +1287,10 @@ async fn a_lead_with_no_vendor_says_sent_to_openrouter() {
     l.deps.prices.models.insert(l.cfg.model.to_string(), price);
     let mut c = opened(l);
     let screen = rendered(&c.app, 100, 16);
-    assert!(screen[11].starts_with("❯   4. plain ✓"));
-    assert_eq!(screen[12], "");
+    assert!(screen[8].starts_with("❯   4. plain ✓"));
     assert_eq!(
-        screen[13],
-        "plain · window unknown · sent to OpenRouter, as now"
+        screen[9],
+        "plain · sent to OpenRouter, as now · window unknown"
     );
     close_picker(&mut c);
     c.quit().await;
@@ -1498,7 +1507,7 @@ async fn a_limit_equal_to_the_size_is_too_large() {
     assert!(screen[6].ends_with("$2 in / $10 out"));
     assert_eq!(
         screen[9],
-        "claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as now"
+        "claude-sonnet-5-5 · sent to Anthropic, as now · 1,000k window"
     );
     close_picker(&mut c);
     c.quit().await;
@@ -1544,7 +1553,7 @@ async fn an_alias_row_names_its_vendor() {
     let alias = &c.app.ctl.as_ref().unwrap().model;
     let detail = detail_for(&c.app, alias);
     assert!(
-        detail.ends_with("sent to Anthropic through OpenRouter, as now"),
+        detail.contains(" · sent to Anthropic through OpenRouter, as now · "),
         "{detail}"
     );
     let screen = rendered(&c.app, 100, 11);
@@ -1574,7 +1583,7 @@ async fn a_waiting_row_of_another_destination_says_next_turn() {
     press(&mut c, KeyCode::Char('c'));
     assert_eq!(
         detail_for(&c.app, &luna),
-        "openai/gpt-6-luna · waits for the next turn · 1,050k window · sent to OpenAI through OpenRouter"
+        "openai/gpt-6-luna · waits for the next turn · sent to OpenAI through OpenRouter · 1,050k window"
     );
     let ctl = c.app.ctl.as_ref().unwrap();
     let mut facts = Facts::new(ctl, ctl.waiting());
@@ -1631,7 +1640,7 @@ async fn a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis() {
     let mut c = opened(routed_launch(&e));
     assert_eq!(
         rendered(&c.app, 100, 10)[8],
-        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as now"
+        "anthropic/claude-opus-5.5 · sent to Anthropic through OpenRouter, as now · 1,000k window"
     );
     close_picker(&mut c);
     // Waiting at OpenRouter: what Enter left waiting is said before the cut.
@@ -1642,18 +1651,18 @@ async fn a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis() {
     assert!(screen[7].contains("Haiku 5.5 →"));
     assert_eq!(
         detail_for(&c.app, &model(OpenRouter, HAIKU_ROUTED)),
-        "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent to Anthropic through OpenRouter"
+        "anthropic/claude-haiku-5.5 · waits for the next request · sent to Anthropic through OpenRouter · 1,000k window"
     );
     assert_eq!(
         screen[8],
-        "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent to Anthropic thr…"
+        "anthropic/claude-haiku-5.5 · waits for the next request · sent to Anthropic through OpenRouter …"
     );
     assert_eq!(screen[8].width(), 96);
     // A narrower terminal cuts at its own width.
     let narrow = rendered(&c.app, 80, 10);
     assert_eq!(
         narrow[8],
-        "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent …"
+        "anthropic/claude-haiku-5.5 · waits for the next request · sent to Anthropic thr…"
     );
     assert_eq!(narrow[8].width(), 80);
     close_picker(&mut c);
@@ -1692,7 +1701,7 @@ async fn a_waiting_change_is_marked_on_its_row() {
     assert!(screen[6].contains("Sonnet 5.5 →"));
     press(&mut c, KeyCode::Down);
     let detail =
-        "claude-sonnet-5-5 · waits for the next request · 1,000k window · sent to Anthropic";
+        "claude-sonnet-5-5 · waits for the next request · sent to Anthropic · 1,000k window";
     assert_eq!(detail_for(&c.app, &model(Anthropic, SONNET_ID)), detail);
     assert_eq!(rendered(&c.app, 100, 12)[9], detail);
     close_picker(&mut c);
@@ -1746,7 +1755,7 @@ async fn a_short_picker_drops_its_blank_rows_and_then_scrolls() {
             ROOMY[7].to_owned(),
             format!("    5. extra-a{:>82}", "$4 in / $20 out"),
             format!("❯   6. extra-b{:>82}", "$4 in / $20 out"),
-            "extra-b · 1,000k window · sent to Anthropic, as now".to_owned(),
+            "extra-b · sent to Anthropic, as now · 1,000k window".to_owned(),
             FOOTER.to_owned(),
         ]
     );
@@ -2047,10 +2056,10 @@ async fn a_bare_price_key_with_a_colon_is_listed() {
     l.deps.prices = prices;
     let mut c = opened(l);
     let screen = rendered(&c.app, 100, 16);
-    assert!(screen[11].contains("▸ OpenAI (2 models)"));
-    assert!(screen[11].ends_with("no key"));
+    assert!(screen[9].contains("▸ OpenAI (2 models)"));
+    assert!(screen[9].ends_with("no key"));
     assert_eq!(
-        screen[8],
+        screen[7],
         format!("    5. claude-x:1m{:>78}", "$4 in / $20 out")
     );
     close_picker(&mut c);
@@ -2172,7 +2181,7 @@ async fn the_filter_matches_the_name_and_the_id_in_any_case() {
     assert_eq!(one[5], "");
     assert_eq!(
         one[6],
-        "claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as now"
+        "claude-sonnet-5-5 · sent to Anthropic, as now · 1,000k window"
     );
     assert_eq!(one[8], FILTER_FOOTER);
     // Only the friendly name contains the space and the decimal point.
@@ -2462,7 +2471,7 @@ async fn the_picker_fits_10_rows_and_keeps_its_choice_keys_at_60_columns() {
             "❯   2. Opus 5.5 ✓                            $4 in / $20 out",
             "    3. Sonnet 5.5                            $2 in / $10 out",
             "    4. Haiku 5.5                        $0.10 in / $0.50 out",
-            "claude-opus-5-5 · 1,000k window · sent to Anthropic, as now",
+            "claude-opus-5-5 · sent to Anthropic, as now · 1,000k window",
             "↑↓ move · ←→ fold · enter use this session · esc close",
             "",
         ]
@@ -2500,7 +2509,7 @@ async fn a_narrow_picker_drops_the_description_then_the_price() {
             "❯   2. Opus 5.5 ✓             $4 in / $20 out",
             "    3. Sonnet 5.5             $2 in / $10 out",
             "    4. Haiku 5.5         $0.10 in / $0.50 out",
-            "claude-opus-5-5 · 1,000k window · sent to An…",
+            "claude-opus-5-5 · sent to Anthropic, as now …",
         ]
     );
     assert_eq!(
@@ -2510,7 +2519,7 @@ async fn a_narrow_picker_drops_the_description_then_the_price() {
             "❯   2. Opus 5.5 ✓",
             "    3. Sonnet 5.5",
             "    4. Haiku 5.5",
-            "claude-opus-5-5 · $4 in / $20 out · sent to…",
+            "claude-opus-5-5 · sent to Anthropic, as now…",
         ]
     );
     press(&mut c, KeyCode::Up);
@@ -2823,10 +2832,12 @@ fn the_warning_says_when_a_change_of_destination_takes_effect() {
     assert_eq!(warning_rows(&facts, 80, 8)[3], estimate);
     let narrow = warning_rows(&facts, 60, 10);
     assert_eq!(
-        narrow[3..6],
+        narrow[3..8],
         [
             "  Estimate   about $1.65 at this size; more if this turn add",
             "s to it",
+            "  Sent to    OpenAI through OpenRouter as well, from the nex",
+            "t turn",
             "  (shown in full above)",
         ]
     );
@@ -3135,7 +3146,7 @@ async fn an_enter_typed_with_the_command_does_not_confirm_a_new_destination() {
     for height in [6, 30] {
         let mut c = chat_sized(wide_launch(&e, &ALL), 80, height);
         c.send(TO_LUNA);
-        assert!(c.screen().contains("OpenAI as well, from the next turn"));
+        assert!(has(&visible(&c), SENT_TO_LUNA));
         press(&mut c, KeyCode::Enter);
         c.app.pause();
         c.type_str("xc");
@@ -4571,5 +4582,569 @@ async fn one_draw_lists_the_rows_and_marks_them_from_one_read_of_the_waiting_cha
     assert!(lines[5].starts_with("    2. Fable 5.1 →"), "{lines:?}");
     assert!(lines[6].starts_with("❯   3. Opus 5.5 ✓"), "{lines:?}");
     close_picker(&mut c);
+    c.quit().await;
+}
+
+const SENT_TO_LUNA: &str = "  Sent to    OpenAI as well, from the next turn";
+
+/// The rows a person can see: the terminal's buffer, with nothing of its scrollback.
+fn visible(c: &Chat<TestBackend>) -> Vec<String> {
+    rows(c.term.backend().buffer())
+}
+
+/// Wrapped rows joined, to look for a row that a narrow terminal breaks anywhere.
+fn joined(rows: &[String]) -> String {
+    rows.concat().replace(' ', "")
+}
+
+/// Where the short form of the warning is drawn and where nothing of it can be confirmed.
+const SHORT_SIZES: [(u16, u16); 7] = [
+    (80, 8),
+    (80, 7),
+    (80, 6),
+    (80, 5),
+    (80, 3),
+    (60, 10),
+    (40, 10),
+];
+const TOO_SMALL: &str = "window too small to confirm · esc keep Opus 5.5";
+
+#[test]
+fn the_sent_to_row_of_a_new_destination_is_the_last_row_the_short_form_drops() {
+    let lead = model(Anthropic, OPUS_ID);
+    let luna = model(OpenAi, LUNA);
+    let mut facts = mock_warning(&lead, &luna);
+    let title = "Change the lead to GPT-6 Luna?";
+    let history = WARNING[3];
+    let estimate = "  Estimate   about $1.65 at this size; more if this turn adds to it";
+    let pointer = "  (shown in full above)";
+    let answers = WARNING[9];
+    assert_eq!(
+        warning_rows(&facts, 80, 7),
+        [title, history, estimate, SENT_TO_LUNA, pointer, answers]
+    );
+    assert_eq!(
+        warning_rows(&facts, 80, 6),
+        [title, history, estimate, SENT_TO_LUNA, pointer, answers]
+    );
+    assert_eq!(
+        warning_rows(&facts, 80, 5),
+        [title, estimate, SENT_TO_LUNA, pointer, answers]
+    );
+    // The pointer goes first, then the figures, and the title before `Sent to` does.
+    assert_eq!(
+        warning_rows(&facts, 80, 4),
+        [title, estimate, SENT_TO_LUNA, answers]
+    );
+    assert_eq!(warning_rows(&facts, 80, 3), [title, SENT_TO_LUNA, answers]);
+    for (width, height) in SHORT_SIZES {
+        let layout = facts.layout(width, height);
+        let rows = warning_rows(&facts, width, height);
+        assert!(layout.answerable, "{width}x{height}");
+        assert!(
+            joined(&rows).contains(&SENT_TO_LUNA.replace(' ', "")),
+            "{width}x{height}: {rows:#?}"
+        );
+        assert!(!has(&rows, "too small"), "{width}x{height}");
+    }
+
+    // Title, `Sent to` and the answers do not fit: nothing is offered but Esc.
+    assert_eq!(warning_rows(&facts, 80, 2), [SENT_TO_LUNA, TOO_SMALL]);
+    assert_eq!(warning_rows(&facts, 80, 1), [TOO_SMALL]);
+    assert_eq!(
+        warning_rows(&facts, 40, 3),
+        [
+            "  Sent to    OpenAI as well, from the ne",
+            "xt turn",
+            "window too small to confirm · esc"
+        ]
+    );
+    assert_eq!(warning_rows(&facts, 20, 1), ["too small · esc"]);
+    facts.waiting = Some(model(Anthropic, SONNET_ID));
+    assert_eq!(
+        warning_rows(&facts, 80, 2)[1],
+        "window too small to confirm · esc keep Opus 5.5 (Sonnet 5.5 next request)"
+    );
+    facts.waiting = None;
+    for (width, height) in [(80, 2), (80, 1), (40, 3), (20, 1), (15, 3)] {
+        // The hint that the keys wait would promise keys that never come alive.
+        for waits in [false, true] {
+            facts.waits = waits;
+            let layout = facts.layout(width, height);
+            let rows = warning_rows(&facts, width, height);
+            assert!(!layout.answerable && !layout.live, "{width}x{height}");
+            assert!(has(&rows, "too small"), "{width}x{height}: {rows:?}");
+            assert!(!has(&rows, "enter") && !has(&rows, "keys active"));
+        }
+    }
+    facts.waits = false;
+    facts.limit = Some(250_000);
+    assert_eq!(
+        warning_rows(&facts, 80, 2),
+        [SENT_TO_LUNA, "window too small to confirm · esc keep"]
+    );
+}
+
+#[test]
+fn a_warning_inside_the_destination_can_be_answered_at_every_size() {
+    let lead = model(Anthropic, OPUS_ID);
+    let sonnet = model(Anthropic, SONNET_ID);
+    let facts = mock_warning(&lead, &sonnet);
+    for width in [4, 12, 20, 40, 60, 80, 96] {
+        for height in 1..=12 {
+            let layout = facts.layout(width, height);
+            let rows: Vec<_> = layout.lines.iter().map(ToString::to_string).collect();
+            assert!(layout.answerable, "{width}x{height}");
+            assert!(!has(&rows, "too small"), "{width}x{height}");
+        }
+    }
+    // As before this row was kept for another destination: it goes with the rest.
+    assert_eq!(
+        warning_rows(&facts, 80, 6),
+        [
+            WARNING[0],
+            WARNING[3],
+            WARNING[4],
+            "  (shown in full above)",
+            WARNING[9]
+        ]
+    );
+    assert_eq!(warning_rows(&facts, 80, 2), [WARNING[0], WARNING[9]]);
+}
+
+#[tokio::test]
+async fn a_new_destination_is_on_screen_when_it_is_confirmed_at_every_size() {
+    let luna = model(OpenAi, LUNA);
+    for (width, height) in SHORT_SIZES {
+        let e = env();
+        let mut c = chat_sized(wide_launch(&e, &ALL), width, height);
+        c.send(TO_LUNA);
+        let screen = visible(&c);
+        assert!(
+            joined(&screen).contains(&SENT_TO_LUNA.replace(' ', "")),
+            "{width}x{height}: {screen:#?}"
+        );
+        assert!(c.app.warning.as_ref().unwrap().drawn);
+        confirm(&mut c);
+        assert_eq!(c.app.ctl.as_ref().unwrap().waiting(), Some(luna.clone()));
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_window_too_small_to_show_a_new_destination_cannot_confirm_it() {
+    for (width, height) in [(80, 2), (80, 1), (40, 3), (12, 3)] {
+        let e = env();
+        let mut c = chat_sized(wide_launch(&e, &ALL), width, height);
+        c.send(TO_LUNA);
+        // Any number of draws, and any wait: the row that names the place is not there.
+        for code in [KeyCode::Enter, KeyCode::Char('c'), KeyCode::Char('C')] {
+            c.app.pause();
+            c.draw().unwrap();
+            assert!(!c.app.warning.as_ref().unwrap().drawn);
+            let screen = visible(&c);
+            // An area of one row draws nothing at all.
+            if height > 1 {
+                assert!(has(&screen, "too small"), "{width}x{height}: {screen:?}");
+            }
+            assert!(!has(&screen, "enter") && !has(&screen, "keys active"));
+            c.app.pause();
+            press(&mut c, code);
+            unanswered(&c);
+        }
+        if (width, height) == (80, 2) {
+            assert_eq!(visible(&c), [SENT_TO_LUNA, TOO_SMALL]);
+        }
+        // A window made large enough shows it, and then the answer is taken.
+        c.term.backend_mut().resize(80, 7);
+        c.on_event(Event::Resize(80, 7));
+        c.draw().unwrap();
+        assert!(has(&visible(&c), SENT_TO_LUNA));
+        c.on_event(key(KeyCode::Enter));
+        unanswered(&c);
+        confirm(&mut c);
+        c.quit().await;
+    }
+
+    // Esc and Ctrl+C still decline.
+    let e = env();
+    let mut c = chat_sized(wide_launch(&e, &ALL), 80, 2);
+    for decline in [key(KeyCode::Esc), ctrl('c')] {
+        c.send(TO_LUNA);
+        unanswered(&c);
+        c.on_event(decline);
+        assert!(c.app.warning.is_none());
+        assert!(c.app.ctl.as_ref().unwrap().switch.waiting().is_none());
+        c.app.pause();
+    }
+    c.quit().await;
+}
+
+fn count_in(rows: &[String], text: &str) -> usize {
+    rows.iter().filter(|row| row.trim() == text).count()
+}
+
+#[tokio::test]
+async fn on_a_one_row_terminal_the_warning_is_written_above_once() {
+    let e = env();
+    let mut c = chat_sized(wide_launch(&e, &ALL), 80, 1);
+    c.send(TO_LUNA);
+    for _ in 0..5 {
+        c.draw().unwrap();
+    }
+    let all = everything(c.term.backend());
+    assert_eq!(
+        count_in(&all, "Change the lead to GPT-6 Luna?"),
+        1,
+        "{all:#?}"
+    );
+    assert_eq!(count_in(&all, SENT_TO_LUNA.trim()), 1, "{all:#?}");
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+
+    // Inside the destination too, an area of one row takes no answer.
+    let mut c = chat_sized(
+        picker_launch(&e, Arc::new(FakeProvider::new(vec![warning_turn()]))),
+        80,
+        1,
+    );
+    c.send("first");
+    c.idle().await;
+    c.send(CHANGE);
+    for _ in 0..3 {
+        c.app.pause();
+        press(&mut c, KeyCode::Enter);
+        unanswered(&c);
+    }
+    assert_eq!(count_in(&everything(c.term.backend()), WARNING[0]), 1);
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_resize_makes_the_warning_wait_for_its_next_draw() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &ALL));
+    c.send(TO_LUNA);
+    assert!(c.app.warning.as_ref().unwrap().drawn);
+    c.app.pause();
+    // The rows a person read are not the rows on screen now.
+    c.on_event(Event::Resize(80, 30));
+    c.on_event(key(KeyCode::Enter));
+    unanswered(&c);
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('c')));
+    unanswered(&c);
+    c.draw().unwrap();
+    confirm(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_approval_prompt_over_the_warning_makes_it_wait_for_its_next_draw() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &ALL));
+    c.send(TO_LUNA);
+    c.app.pause();
+    let mut rx = ask(&mut c.app);
+    c.draw().unwrap();
+    assert!(!c.app.warning.as_ref().unwrap().drawn);
+    assert!(!has(&visible(&c), "Sent to"));
+    c.on_event(key(KeyCode::Char('y')));
+    assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
+    // However long ago the prompt was answered, the warning has not been drawn since.
+    c.app.pause();
+    c.on_event(key(KeyCode::Enter));
+    unanswered(&c);
+    c.draw().unwrap();
+    assert!(has(&visible(&c), SENT_TO_LUNA));
+    confirm(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_draw_that_fails_writes_the_warning_above_again() {
+    let e = env();
+    let answers = Arc::new(AtomicU64::new(u64::MAX));
+    let backend = Flaky {
+        inner: TestBackend::new(60, 30),
+        silent: Arc::new(AtomicBool::new(false)),
+        answers: answers.clone(),
+    };
+    let launch = wide_launch(&e, &ALL);
+    let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
+        panic!("start failed");
+    };
+    for ch in TO_LUNA.chars() {
+        c.on_event(key(KeyCode::Char(ch)));
+    }
+    c.on_event(key(KeyCode::Enter));
+    c.draw().unwrap();
+    // At 60 columns the rows wrap past the area, so the question is written above it.
+    // The short form in the area has no `Kept` row.
+    let title = "Kept       for this session only";
+    assert_eq!(count_in(&everything(&c.term.backend().inner), title), 1);
+    assert!(c.app.warning.as_ref().unwrap().drawn);
+
+    // The terminal gets shorter and does not say where its cursor is.
+    shorten(&mut c.term.backend_mut().inner, 9);
+    answers.store(0, Ordering::Relaxed);
+    assert!(c.draw().is_err());
+    assert!(!c.app.warning.as_ref().unwrap().drawn);
+    c.app.pause();
+    c.on_event(key(KeyCode::Enter));
+    assert!(c.app.warning.is_some());
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    // What the failed draw wrote above may not have arrived: it is written again.
+    answers.store(u64::MAX, Ordering::Relaxed);
+    c.draw().unwrap();
+    assert_eq!(count_in(&everything(&c.term.backend().inner), title), 2);
+    assert!(c.app.warning.as_ref().unwrap().drawn);
+    c.on_event(key(KeyCode::Esc));
+    c.cancel.cancel();
+}
+
+#[tokio::test]
+async fn a_lead_that_moves_under_an_open_warning_has_it_written_again_with_the_new_sent_to() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![warning_turn()]));
+    let mut c = chat_sized(picker_launch(&e, fake), 80, 6);
+    c.send("first");
+    c.idle().await;
+    c.send(CHANGE);
+    c.app.pause();
+    c.draw().unwrap();
+    assert_eq!(count_in(&c.committed(), WARNING[0]), 1);
+    assert_eq!(count_in(&c.committed(), WARNING[6].trim()), 1);
+    assert!(!has(&visible(&c), "Sent to"));
+
+    // The lead is now at OpenAI: the same answer would send the conversation to
+    // Anthropic as a new destination.
+    c.on_live(LiveEvent::ModelSwitched {
+        from: model(Anthropic, OPUS_ID),
+        to: model(OpenAi, LUNA),
+        undone: None,
+    });
+    let again = "  Sent to    Anthropic as well, from the next turn";
+    // The key was on its way to the question as it read before.
+    c.on_event(key(KeyCode::Enter));
+    unanswered(&c);
+    c.draw().unwrap();
+    let above = c.committed();
+    assert_eq!(count_in(&above, WARNING[0]), 2, "{above:#?}");
+    assert_eq!(count_in(&above, again.trim()), 1, "{above:#?}");
+    assert!(has(&visible(&c), again));
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_chat_says_where_the_conversation_is_sent_when_the_openrouter_vendor_changes() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &ALL));
+    let opus = model(OpenRouter, "anthropic/claude-opus-5.5");
+    let luna = model(OpenRouter, "openai/gpt-6-luna");
+    let haiku = model(OpenRouter, HAIKU_ROUTED);
+    let switched = |from: &ModelRef, to: &ModelRef, undone| LiveEvent::ModelSwitched {
+        from: from.clone(),
+        to: to.clone(),
+        undone,
+    };
+    c.on_live(switched(&opus, &luna, None));
+    c.on_live(switched(&luna, &opus, Some(ErrorClass::Invalid)));
+    // The same vendor: the conversation goes where it went.
+    c.on_live(switched(&opus, &haiku, None));
+    let notes: Vec<_> = c.app.transcript.take_pending();
+    let notes: Vec<_> = notes.iter().map(|r| r.text.trim()).collect();
+    let notes: Vec<_> = notes.into_iter().filter(|s| !s.is_empty()).collect();
+    assert_eq!(
+        notes,
+        [
+            "model: now openrouter:openai/gpt-6-luna. This conversation is now sent to OpenAI \
+             through OpenRouter.",
+            "model: back to openrouter:anthropic/claude-opus-5.5. openrouter:openai/gpt-6-luna \
+             refused the request as invalid. This conversation is sent to Anthropic through \
+             OpenRouter again.",
+            "model: now openrouter:anthropic/claude-haiku-5.5",
+        ]
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_row_at_another_openrouter_vendor_says_from_the_next_turn() {
+    let e = env();
+    let mut c = opened(routed_launch(&e));
+    assert_eq!(
+        detail_for(&c.app, &model(OpenRouter, "openai/gpt-6-luna")),
+        "openai/gpt-6-luna · sent to OpenAI through OpenRouter, from the next turn · 1,050k window"
+    );
+    assert_eq!(
+        detail_for(&c.app, &model(OpenRouter, HAIKU_ROUTED)),
+        "anthropic/claude-haiku-5.5 · sent to Anthropic through OpenRouter, as now · 1,000k window"
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_answer_row_says_its_keys_wait_until_the_warning_is_drawn() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &ALL));
+    c.send(TO_LUNA);
+    c.app.pause();
+    assert!(rendered(&c.app, 80, 10)[9].starts_with("enter change · "));
+    // No key came for a long while, but these rows have not reached the screen.
+    c.on_event(Event::Resize(80, 30));
+    c.app.pause();
+    assert_eq!(
+        rendered(&c.app, 80, 10)[9],
+        "keys active in a moment · esc keep Opus 5.5"
+    );
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_notice_from_the_session_stays_under_the_picker_and_out_of_it() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    c.on_live(LiveEvent::Refused {
+        texts: vec!["a secret".into()],
+        reason: "it holds a known secret".into(),
+        waiting: false,
+    });
+    let notice = Some("not sent: it holds a known secret");
+    assert_eq!(rendered(&c.app, 100, 12), ROOMY);
+    for code in [KeyCode::Down, KeyCode::Up, KeyCode::Left, KeyCode::Right] {
+        press(&mut c, code);
+        assert_eq!(c.app.notice.as_deref(), notice);
+        assert_eq!(rendered(&c.app, 100, 12)[1], ROOMY[1]);
+    }
+    // The filter line is the filter's.
+    c.type_str("/son");
+    assert_eq!(rendered(&c.app, 100, 12)[1], "/son");
+    assert_eq!(c.app.notice.as_deref(), notice);
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    assert_eq!(c.app.notice.as_deref(), notice);
+    assert!(
+        c.live_region()
+            .contains("not sent: it holds a known secret")
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_pick_is_the_pickers_and_goes_at_the_next_key() {
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    l.providers.build = Arc::new(|_| Err("client unavailable".into()));
+    let mut c = opened(l);
+    c.app.notice = Some("not sent: earlier".into());
+    c.type_str("/luna");
+    press(&mut c, KeyCode::Enter);
+    let before = rendered(&c.app, 100, 14);
+    assert_eq!(before[1], "Filter: luna");
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_some() && c.app.warning.is_none());
+    let refused = rendered(&c.app, 100, 14);
+    let at = refused
+        .iter()
+        .position(|row| row == "not switched: client unavailable")
+        .expect("the refusal on the detail line");
+    assert!(before[at].starts_with("gpt-6-luna · "), "{before:#?}");
+    // Nothing else moved: the kept filter is still on its line.
+    for (i, row) in refused.iter().enumerate() {
+        if i != at {
+            assert_eq!(row, &before[i]);
+        }
+    }
+    assert_eq!(c.app.notice, None);
+    press(&mut c, KeyCode::Up);
+    press(&mut c, KeyCode::Down);
+    assert_eq!(rendered(&c.app, 100, 14), before);
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    assert_eq!(c.app.notice, None);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn at_80_columns_an_openrouter_row_keeps_where_and_when() {
+    let e = env();
+    let mut c = opened(wide_launch(&e, &ALL));
+    c.type_str("7");
+    let screen = rendered(&c.app, 80, 14);
+    assert_eq!(
+        screen[12],
+        "openai/gpt-6-luna · sent to OpenAI through OpenRouter, from the next turn · 1,0…"
+    );
+    assert_eq!(screen[12].width(), 80);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_picker_is_never_taller_than_14_rows_and_scrolls_to_the_model_in_use() {
+    assert_eq!(PICKER_CAP, 14);
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    for i in 0..40 {
+        l.deps
+            .prices
+            .models
+            .insert(format!("openai:gpt-extra-{i:02}"), price.clone());
+    }
+    let lead = model(OpenRouter, HAIKU_ROUTED);
+    l.cfg.model = lead.clone();
+    l.deps.provider = (l.providers.build)(OpenRouter).unwrap();
+    let mut c = opened(l);
+    assert_eq!(super::picker_rows(c.app.ctl.as_ref().unwrap()), 14);
+    area(&mut c, 14);
+    // 3 providers and 4 + 41 + 3 models. The cursor opens on the model in use, the last.
+    let screen: Vec<_> = c.live_region().lines().map(str::to_owned).collect();
+    assert_eq!(screen[14..].concat(), "");
+    assert_eq!(screen[0], format!("Select lead{:>85}", "42-51 of 51"));
+    assert!(screen[11].starts_with("❯      Haiku 5.5 ✓"), "{screen:#?}");
+    assert!(screen[12].starts_with("anthropic/claude-haiku-5.5 · sent to Anthropic through"));
+    assert_eq!(screen[13], FOOTER);
+    close_picker(&mut c);
+    area(&mut c, 10);
+    c.quit().await;
+
+    // With every bundled provider keyed the list is one row longer than the area shows.
+    let mut c = opened(wide_launch(&e, &ALL));
+    area(&mut c, 14);
+    let screen = c.live_region();
+    assert!(screen.starts_with(&format!("Select lead{:>85}", "1-10 of 11")));
+    assert!(screen.contains("❯   2. Opus 5.5 ✓"));
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_change_dropped_because_nobody_was_asked_says_to_choose_again() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &ALL));
+    c.on_live(LiveEvent::ModelSwitchDropped {
+        to: model(OpenAi, LUNA),
+        kept: model(Anthropic, OPUS_ID),
+        size: 0,
+        limit: 0,
+        why: fusor_agent::SwitchDrop::Unconfirmed,
+    });
+    let notes = c.app.transcript.take_pending();
+    assert!(
+        notes.iter().any(|r| r.text.trim()
+            == "model: not changed to openai:gpt-6-luna. The model in use changed after you \
+                chose it, so it would now send this conversation somewhere you were not asked \
+                about. Choose GPT-6 Luna again to be asked."),
+        "{:?}",
+        notes.iter().map(|r| &r.text).collect::<Vec<_>>()
+    );
+    assert!(!c.app.status_line().contains("next"));
     c.quit().await;
 }

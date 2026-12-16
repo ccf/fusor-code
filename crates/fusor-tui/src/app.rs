@@ -898,6 +898,12 @@ impl App {
                     SwitchDrop::CompactionFailed => {
                         "The conversation could not be compacted first.".into()
                     }
+                    SwitchDrop::Unconfirmed => format!(
+                        "The model in use changed after you chose it, so it would now send \
+                         this conversation somewhere you were not asked about. Choose {} \
+                         again to be asked.",
+                        models::name(&to)
+                    ),
                 };
                 self.transcript
                     .aside_note(&format!("model: not changed to {to}. {reason}"));

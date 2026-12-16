@@ -78,7 +78,7 @@ pub const COMMANDS: [(&str, &str); 12] = [
     (
         "/model",
         "[name] choose the lead's model from a list, or switch to NAME: at once inside its \
-         provider, from the next turn at another",
+         destination, from the next turn at another",
     ),
     (
         "/permissions",
@@ -232,8 +232,21 @@ fn model(app: &mut App, arg: &str) {
     change_model(app, next);
 }
 
+/// Why a change was not asked for. An open picker shows it itself, on its detail line,
+/// and the chat's notice stays the session's; a typed command has only the notice.
+fn refuse(app: &mut App, why: impl std::fmt::Display) {
+    let text = format!("not switched: {why}");
+    match &mut app.picker {
+        Some(picker) => picker.refusal = Some(text),
+        None => app.notice = Some(text),
+    }
+}
+
 /// Apply the same session change for a typed name and a pick. A refusal leaves the
 /// picker open. Only a successful request writes a note and closes it.
+///
+/// Every producer of a change request goes through here: this is where a change to
+/// another destination is asked about, and the session drops one that was not.
 pub(crate) fn change_model(app: &mut App, next: ModelRef) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
@@ -245,8 +258,7 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
         let e = fusor_provider::MissingProvider {
             provider: next.provider,
         };
-        app.notice = Some(format!("not switched: {e}"));
-        return;
+        return refuse(app, e);
     }
     if ctl.switch.prices().lookup_ref(&next).is_none() {
         return request_change(app, next, Change::Skipped);
@@ -255,8 +267,7 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
     if crosses || (app.status.context.is_some() && ctl.switch.size() >= 20_000) {
         // Refuse before asking. Launch retains the client for the answer.
         if let Err(e) = (ctl.providers.build)(next.provider) {
-            app.notice = Some(format!("not switched: {e}"));
-            return;
+            return refuse(app, e);
         }
         app.warning = Some(Warning::new(next));
         app.wait_out_enter();
@@ -283,8 +294,7 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
             Ok(client) => Some(client),
             Err(e) => {
                 app.warning = None;
-                app.notice = Some(format!("not switched: {e}"));
-                return;
+                return refuse(app, e);
             }
         }
     };
@@ -308,13 +318,13 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
         )
     };
     if let Err(e) = ctl.switch.request(request) {
-        app.notice = Some(format!("not switched: {e}"));
-        return;
+        return refuse(app, e);
     }
     let when = ctl.change_time(&next);
     // The model on screen is requested too, never only cancelled: the session drops the
-    // request when it is on that model, and goes back to it when a change took effect
-    // before its event was shown.
+    // request when it is on that model. When a change took effect before its event was
+    // shown, the session goes back to the model on screen inside the destination, and
+    // drops a request that would cross back, which no warning was answered for.
     let destination = Destination::of(&next);
     let note = if destination != Destination::of(&ctl.model) {
         let sent = crate::models::sent_to(&destination);

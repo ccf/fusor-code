@@ -377,6 +377,8 @@ Only `y`, after its own quiet second and with the row drawn, confirms. `n`, Ente
 
 The two failures this closes: a lead at another provider whose person chose the key and then picked an OpenAI model would have gone to the plan, and stopped there with no row; and a lead with a waiting change to OpenAI would have lost the answer, because the first design dropped a key client whose id was not the lead's.
 
+**Before the choice, the builder returns the plan's client** (a requirement on 4g, from the review of the picker's 2e): the picker installs the builder's client with every change of the lead, a change inside the provider too, so on a launch with plan access the builder must return the plan client for OpenAI, or a change from one OpenAI model to another would move billing from the plan to the key with no choice made.
+
 ### 6. Unattended runs
 
 - **Nothing is asked.** `-p` has no chat, so no code raises a prompt.

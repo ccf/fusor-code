@@ -1320,6 +1320,23 @@ fn compact_and_sandbox_say_not_available() {
     assert!(rx.try_recv().is_err());
 }
 
+/// A change of OpenRouter vendor stays inside the provider and still waits for the turn.
+#[test]
+fn help_says_a_change_is_at_once_only_inside_its_destination() {
+    let (mut a, _rx) = app(Status::default());
+    type_into(&mut a, "/help");
+    key(&mut a, KeyCode::Enter);
+    let help = texts(&a.transcript.take_pending()).join(" ");
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        help.contains(
+            "switch to NAME: at once inside its destination, from the next turn at another"
+        ),
+        "{help}"
+    );
+    assert!(!help.contains("inside its provider"), "{help}");
+}
+
 #[test]
 fn slash_popup_completes_a_prefix() {
     let (mut a, _rx) = app(Status::default());

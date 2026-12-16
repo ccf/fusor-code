@@ -865,12 +865,19 @@ impl<B: Backend + Clone> Chat<B> {
     /// Writes the finished rows above the live region, then draws it, after the bell when a
     /// prompt asks for it.
     fn draw(&mut self) -> std::io::Result<()> {
+        if let Some(warning) = &self.app.warning {
+            warning.before_draw();
+        }
         let result = self.draw_frame();
         if let Some(warning) = &mut self.app.warning {
-            let area = self.term.get_frame().area();
-            if result.is_err() || area.height < 2 || area.width < 4 {
+            if result.is_err() {
+                // What the draw wrote above the area may not have reached the screen.
                 warning.reset();
-            } else if self.app.approvals.current().is_some() {
+            } else if !warning.answerable() {
+                // This frame did not hold the question, or not with where it sends the
+                // conversation: an approval prompt took its place, the area was too small
+                // to draw in, or too small for the `Sent to` row. What was written above
+                // stays written.
                 warning.drawn = false;
             } else if !warning.drawn {
                 warning.drawn = true;
