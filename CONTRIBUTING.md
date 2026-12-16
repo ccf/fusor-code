@@ -33,9 +33,11 @@ It also runs clippy with the terminal-rig feature on, the cgroup tests on Linux,
 `cargo deny check` covers advisories as well as licences, so a newly published advisory
 fails every open pull request until it is fixed or ignored in `deny.toml` with a reason.
 
-A change that touches only prose (the top-level Markdown files, `docs/`, the licence
-files) or `install.sh` skips the build and the full suite and runs only the tests that read
-prose files, on Linux. Markdown under `crates/` is compiled in and counts as code.
+A change that touches only prose (`README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`,
+`SECURITY.md`, `docs/`, the licence files) or `install.sh` skips the build and the full
+suite and runs only the tests that read prose files, on Linux. Any other file counts as
+code, including other top-level Markdown files and the Markdown under `crates/`, which is
+compiled in.
 
 The Linux job runs on GitHub's Ubuntu 24.04 runner unless the repository variable
 `CI_RUNNER_LINUX` names a self-hosted runner class. The release workflow always uses

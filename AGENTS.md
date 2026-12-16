@@ -66,7 +66,8 @@ While iterating, run the narrow form:
 The terminal tests start a real `fusor` in a pty for each test. On a slow or busy machine,
 add `-- --test-threads=2`, as the release workflow does. Tests whose names end in `_in_tmux`
 skip themselves when tmux is not installed. Tests marked `#[ignore]` call live APIs, need
-Docker, or are helpers that other tests start; CI does not run them.
+Docker, are helpers that other tests start, or are too slow for every run (a brute-force
+check in `fusor-policy`, run with `--ignored`); CI does not run them.
 
 ## Conventions the tree follows
 
