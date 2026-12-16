@@ -28,8 +28,12 @@ the repo has it; otherwise Fusor refuses and lists the candidates.
   landing held for its flags or by `--land hold`, it first prints what applying
   it approves.
 - `fusor land revert [<landing>]` reverts a landing: a superseding commit on
-  the integration branch, and the landed files restored in your tree, unless
-  any of them changed since, in which case none is restored and it exits 7. It
+  the integration branch, and the landed files restored in your tree. If,
+  before it writes, it finds any of them or your branch changed since, none is
+  restored and it exits 7. If writing the restores fails, for one because a
+  file changed while it wrote, any files already restored stay restored: it
+  prints the error, the files restored and those still as landed, and exits 7.
+  Either way the superseding commit stays on the integration branch. It
   refuses, with exit code 6, while a later landing changes the same lines. On a
   held or tree-moved landing it rejects it. With no landing named, it takes the newest unreverted landing, and
   refuses with a list when more than one session has one.

@@ -58,8 +58,8 @@ Other flags that matter for an unattended run:
 
 Exit codes: 0 done, 1 failed, 2 usage, 3 untrusted project, 4 paused, 5 turn or
 spend limit reached, 6 refused, 7 the run left something for you (a parked,
-paused or still queued task, a held or unwritten landing, failed final gates, a
-refused final landing, or a session journal it could not read), 130 interrupted.
+paused or still queued task, a held or unwritten landing, failed final gates or
+a refused final landing), 130 interrupted.
 
 With delegation, the `--output-format json` result says what the run left for
 you under `fusor.outcome`: `needs_you` is true when it exits 7, and `left`
@@ -71,8 +71,9 @@ landing records yet, each with why its run did not land it (`not_landed`).
 `left.final_gates_failed`, `left.final_refused` (the reason, or null) and
 `left.stopped` say whether the final gates failed, the final landing was
 refused or the supervisor stopped. `left.paused` lists the tasks the provider
-paused, each with its `error_class` and `fix`. A run whose turn completed keeps
-`subtype: success` and `fusor.outcome.kind: completed` even when it exits 7.
+paused or left waiting on a rate limit, each with its `error_class` and `fix`.
+A run whose turn completed keeps `subtype: success` and
+`fusor.outcome.kind: completed` even when it exits 7.
 
 `subtype` is `success`, `error_max_turns`, `error_max_budget_usd` or
 `error_during_execution`. Under `fusor`, the result also has
