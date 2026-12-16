@@ -185,7 +185,8 @@ impl App {
     }
 
     pub fn overlay_rows(&self) -> Option<u16> {
-        self.picker.as_ref().map(|_| models::PICKER_ROWS)
+        self.picker.as_ref()?;
+        self.ctl.as_ref().map(models::picker_rows)
     }
 
     pub fn close_overlay(&mut self) {

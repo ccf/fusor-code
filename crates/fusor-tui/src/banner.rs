@@ -55,7 +55,7 @@ const CORE: (usize, usize) = (2, 12);
 
 type Rgb = [f64; 3];
 /// Every letter but the U is this one blue, so the U is the only warm thing on screen.
-const BLUE: Rgb = [59., 157., 255.];
+pub(crate) const BLUE: Rgb = [59., 157., 255.];
 const AMBER: Rgb = [255., 209., 102.];
 const ORANGE: Rgb = [255., 154., 60.];
 const WARM: [(f64, Rgb); 3] = [(0.0, AMBER), (0.55, ORANGE), (1.0, [255., 93., 93.])];
@@ -81,7 +81,7 @@ pub(crate) fn spark(elapsed: Duration) -> (char, Color) {
     }
 }
 
-fn colour(rgb: Rgb) -> Color {
+pub(crate) fn colour(rgb: Rgb) -> Color {
     // Python rounds ties to even, and only rounds after all the mixes.
     let [red, green, blue] = rgb.map(|v| v.round_ties_even() as u8);
     Color::Rgb(red, green, blue)
