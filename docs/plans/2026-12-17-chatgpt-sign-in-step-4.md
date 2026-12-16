@@ -4,23 +4,24 @@
 **Earlier plans:** `docs/plans/2026-12-15-chatgpt-sign-in-step-1.md`, `-step-2.md` and `2026-12-16-chatgpt-sign-in-step-3.md`. Steps 1 to 3 are merged. Where the merged code differs from those plans, the code wins.
 **Base commit:** `80c2750` on `main`, which holds the model picker's part 2b. Every file and line reference below was read at that commit. The plan was first written at `6c4c58f` and re-read after the rebase. The picker's part 2c is in review and about to merge; where it moves a line named here, the text says so.
 **Reviewed once.** An independent review asked for changes. They are folded in below, and the rulings are under "Decided with this plan, shown to the owner".
+**The review bot's first round.** Four findings, all checked against the code and all real. They are folded in below: a go-ahead that is kept (D27), each stop with its own cause (D9, D28), a plan stop during a summary (D29), and a confirmation that takes keys only while it is drawn (D30).
 **Shape:** seven pull requests, 4a to 4g, built in that order. Each builds and passes alone. Each has its own base, files, tasks, tests, commands, out-of-scope list and reviewer list below, so each can be handed to a builder alone.
 
 | Part | What it adds | Tasks | Base | Code | Tests | Total | With the usual overrun |
 |---|---|---|---|---|---|---|---|
 | 4a | The billing mark and the nullable `max_tokens` in the log's types. A provider reports its access. The wrapper forwards it. Reading a log skips marked attempts. The meter's plan flag. | 4a.1 to 4a.5 | `main` (`80c2750` or later) | about 170 | about 405 | about 575 | about 780 |
 | 4b | Sums and displays: `fusor stats`, the cost line, the `-p` JSON, the spend text, the session picker. | 4b.1 to 4b.4 | `main` after 4a | about 300 | about 500 | about 800 | about 1,070 |
-| 4c | The supervisor: the stop, closed delegation, the reopen, the move to the key, the report, the journal entries, the task row. | 4c.1 to 4c.4 | `main` after 4b | about 300 | about 670 | about 970 | up to the 1,300 stop |
-| 4d | Unattended runs: the one stderr line, the JSON field, the hints, the key provider for a launch on the plan, `docs/headless.md`. | 4d.1 and 4d.2 | `main` after 4c | about 215 | about 325 | about 540 | about 720 |
-| 4e | The session loop: marking each request, a lead that waits in a chat, the access switch. | 4e.1 to 4e.3 | `main` after 4d | about 165 | about 565 | about 730 | about 980 |
-| 4f | The chat's row for both prompts, its keys, `not now`, `try again`, and the lead's wait. | 4f.1 to 4f.4 | `main` after 4e | about 440 | about 650 | about 1,090 | up to the 1,300 stop |
-| 4g | The key choice: the hooks, the key provider, the second confirmation, the guard, the note at a later launch. | 4g.1 to 4g.4 | `main` after 4f and after the picker's 2e | about 290 | about 635 | about 925 | about 1,230 |
+| 4c | The supervisor: the stop, closed delegation, the reopen, the move to the key, the report, the journal entries, the task row. | 4c.1 to 4c.4 | `main` after 4b | about 315 | about 715 | about 1,030 | up to the 1,300 stop |
+| 4d | Unattended runs: the one stderr line, the JSON field, the hints, the key provider for a launch on the plan, `docs/headless.md`. | 4d.1 and 4d.2 | `main` after 4c | about 240 | about 370 | about 610 | about 810 |
+| 4e | The session loop: marking each request, a lead that waits in a chat, a plan stop during a summary, the access switch. | 4e.1 to 4e.3 | `main` after 4d | about 195 | about 765 | about 960 | about 1,280 |
+| 4f | The chat's row for both prompts, its keys, `not now`, `try again`, and the lead's wait. | 4f.1 to 4f.4 | `main` after 4e | about 470 | about 745 | about 1,215 | up to the 1,300 stop |
+| 4g | The key choice: the hooks, the key provider, the second confirmation and its room on the screen, the guard, the note at a later launch. | 4g.1 to 4g.4 | `main` after 4f and after the picker's 2e | about 340 | about 780 | about 1,120 | up to the 1,300 stop |
 
-**Where the sizes come from.** Step 4 is about 5,600 changed lines by this count, tests included. That is over four times the 1,300 limit, so it is split. The review's changes added about 900 lines, most of them tests.
+**Where the sizes come from.** Step 4 is about 6,200 changed lines by this count, tests included. That is over four times the 1,300 limit, so it is split. The review's changes added about 900 lines, and the review bot's first round about 580, most of them tests.
 
 - **How tests are counted.** A test that runs a scripted session takes 30 to 50 lines in this repository. A test that starts a supervisor takes 40 to 70. A test of a pure function takes 10 to 25. The test columns use those sizes and the test lists below.
 - **The last column** adds about a third. Earlier parts of this work came in 30 to 50 per cent over.
-- **The stop.** No pull request should pass about 1,300 changed lines. A builder whose part passes 1,300 stops and reports; the builder does not trim tests to fit. Three parts are near it once the usual overrun is added: 4c, 4f and 4g. The cuts would be between Tasks 4c.3 and 4c.4, between 4f.2 and 4f.3, and between 4g.3 and 4g.4. No cut is made in advance; the lead decides when a builder reports.
+- **The stop.** No pull request should pass about 1,300 changed lines. A builder whose part passes 1,300 stops and reports; the builder does not trim tests to fit. Four parts are near it once the usual overrun is added: 4c, 4e, 4f and 4g. The cuts would be between Tasks 4c.3 and 4c.4, between 4e.2 and 4e.3, between 4f.2 and 4f.3, and between 4g.3 and 4g.4. 4f and 4g are the nearest: their estimates are over 1,100 before any overrun. No cut is made in advance; the lead decides when a builder reports.
 - **Why this order.** The parts that touch the session loop (4e) and the chat's key handling (4f, 4g) come last and are the smallest the design allows. A separate track is changing the same files. See "Merge order with the model picker's track".
 
 **The seams.** 4a changes types and readers; nothing writes a mark. 4b changes what is summed and shown; a log with no mark gives the bytes it gave before. 4c gives the supervisor its stop; only a provider that reports plan access can cause one. 4d prints what 4c reports. 4e makes the session write the mark and lets a lead wait. 4f shows the prompts. 4g adds the one answer that changes who pays, and the note a later launch writes about it.
@@ -84,6 +85,8 @@ Each was checked against the code at the base commit. Items marked **for the own
     - A lead on the plan with no task reads `the lead is paused`, with `To continue:` in place of `To use the sidekick again:`, and without `or set sidekick.model`.
     - A lead on the plan that paused while a task also stopped reads `task t3 is paused and the lead is paused`, with `To continue:` and without `or set sidekick.model`.
     - Two causes in one run: the first cause's sentence, whole, then ` Also: ChatGPT sign-in ended; task t5 is paused. For that: run fusor login.` Each cause names its own tasks and its own remedy.
+    - The lead paused for another cause than a task: the lead is named under its own cause, with that cause's remedy. `ChatGPT plan limit reached; task t3 is paused. To use the sidekick again: …; then fusor --resume <session>. Also: ChatGPT sign-in ended; the lead is paused. For that: run fusor login.` The first clause does not say the lead is carrying on, because it is not.
+    - The JSON field says which cause stopped the lead: `"lead": true`, beside that cause's `stopped`.
     - The remedy for a sign-in that ended follows corrections 4 and 5: `run fusor login`, `run fusor login --reconsent`, or for another account `start a new session to use the account ChatGPT is signed in to now`.
 14. **Choice 3 is not built.** `a_sidekick_chosen_at_the_prompt_applies_to_new_delegation_and_is_not_saved` needs the live-pairing design's Select sidekick, which is not built. The prompt names the flag and the setting instead, as section 7 says.
 15. **`/sidekick` and `/login` do not exist yet.** Section 7 says they bring a dismissed prompt back. The spec adds the names in steps 5 and 6. Step 4 builds the function that brings the prompt back and routes `/sidekick` to it only in a session that has plan hooks. No release build has them, so `/sidekick` stays an unknown command until step 5.
@@ -199,11 +202,11 @@ The session calls `mark_plan` for every attempt a plan provider served: each fai
 3. New, in the same branch, when the class is one of the two: the supervisor records the stop, under the state lock.
    - It adds `(task, cause)` to the run's list of plan stops. The list is never shortened, whatever becomes of the task.
    - It raises a counter, so the chat sees a new stop.
-   - It closes plan delegation, by keeping the cause, unless the person has already moved the session to the key.
+   - It closes plan delegation for that cause, unless the person has already moved the session to the key. Each cause closes it on its own, and each is opened on its own (D9).
    - It journals `PlanAccessStopped { cause, tasks: [task] }`.
    - The event text for the lead gains one sentence: `New tasks are refused until the person acts: Delegate start, and TaskReview rebrief and split. You may cancel this task and do the work yourself.`
 4. **What carries on.** The run does not stop. The lead is under no new rule: it goes on with its turn, on its own access, bounded by `--max-budget-usd` as today.
-5. **What is refused: every new task.** While delegation is closed and the sidekick's provider reports plan access, no task is claimed. The text is `ChatGPT plan limit reached: the person's plan allowance, or the limit they set for Fusor. The sidekick cannot run until the person acts. Do the work yourself.` (for the other cause: `ChatGPT sign-in ended. The sidekick …`).
+5. **What is refused: every new task.** While any cause keeps delegation closed and the sidekick's provider reports plan access, no task is claimed. The text names the cause that closed first and is still closed. It is `ChatGPT plan limit reached: the person's plan allowance, or the limit they set for Fusor. The sidekick cannot run until the person acts. Do the work yourself.` (for the other cause: `ChatGPT sign-in ended. The sidekick …`).
    - **Where.** Every new task passes `claim_locked` (`supervisor.rs:1317`): from `delegate_start` (line 1262), from a `TaskReview` rebrief or split (`replace`, `review.rs:440`) and from the restart of a task under a rebuilt policy (`restart`, `review.rs:513`). The check is one function, and `claim_locked` calls it first. So no path, today's or a later one, claims a task past it. A resume does not pass it: it rebuilds claims with `insert_claim` (`supervisor.rs:1344`), and delegation is open at a resume.
    - **Early, too.** A refusal inside `claim_locked` alone would come too late: `delegate_start` has by then admitted the brief and taken a snapshot, and `replace` and `restart` have by then moved the old task (`review.rs:420`, `503`). So each of the three callers also makes the check first, before `admit_brief` (`supervisor.rs:1237`; `review.rs:407`, `488`), and again under the lock that holds the claim, before any task is moved. A refused rebrief, split or restart leaves the old task as it was. Its text is today's prefix and the refusal: `TaskReview rebrief refused: ChatGPT plan limit reached: …`.
    - The lead frees the step with `Delegate cancel`, as today (`step_free`, `supervisor.rs:1499`), and does the work.
@@ -213,11 +216,41 @@ The session calls `mark_plan` for every attempt a plan provider served: each fai
 **A lead's stop.** A lead on the plan cannot carry on.
 
 - **Unattended,** nothing changes in the session: the run ends with `Paused { class }` and exits 4, or 7 when a task is also left for the person, as today (`output.rs:26` to `45`).
-- **In a chat,** the session waits instead of ending. One new arm in the session loop, before the last one (`session.rs:1323`): for a lead, in an attended session, on one of the two classes, it calls `pause` with a new reason, `Pause::PlanStopped(class)`. When the wait returns events, the same request is sent again, with what the person typed since. When it returns nothing, the run ends as today.
-- **A go-ahead cannot be lost.** The person may choose the key while the lead's own plan request is still in flight. That request then fails with the limit, after the answer. So the arm first asks whether a key client is waiting for this provider (the access switch, 5 below). If one is, it sends the request again at once, on the key, and does not wait. Without this the lead would wait for an answer already given, with no row to give it again.
+- **In a chat,** the session waits instead of ending. One new arm in the session loop, before the last one (`session.rs:1323`): on one of the two classes it calls one new function, `plan_stop`. For a lead in an attended session that function calls `pause` with a new reason, `Pause::PlanStopped(class)`. When the wait returns events, the same request is sent again, with what the person typed since. When it returns nothing, the run ends as today.
+- **A go-ahead cannot be lost.** There are two ways it could be, and each is closed.
+  - *The answer comes while the lead's plan request is in flight.* That request then fails with the limit, after the answer. So `plan_stop` first asks whether a key client is waiting for this provider (the access switch, 5 below). If one is, it sends the request again at once, on the key, and does not wait.
+  - *The answer comes after that check and before the chat's inbox is waiting.* The session runs on its own task, so the chat can handle a key between the two. A bare wake-up given then would wake nobody. So the go-ahead is a flag that is kept, and the inbox checks it after it has registered for the wake-up (D27; Task 4f.3). A go-ahead given in that gap ends the wait at once.
 - The chat's inbox answers that wait (`chat_inbox.rs:247`): it returns when an answer at the prompt says to go on, or when the person sends a message, or it ends the session on a quit.
+- **A stop during a summary is a stop too.** A long chat can meet the stop while it summarises, not while it answers. `compact` makes its own request (`session.rs:1583`) and today turns every provider error into a rejected compaction (lines 1589 to 1611, 1645 to 1651). After an overflow the loop then ends the run with the overflow's own class, a failure (line 1314), and the new arm never sees the stop. So `compact` reports the two classes as themselves, `Compacted::PlanStopped(class)`, and the overflow branch hands them to the same `plan_stop`: a lead in a chat waits and shows the prompt, and an unattended lead ends as paused with the plan's class, not as failed (D29; Task 4e.2).
 - **The session knows it is attended** from `Policy.unattended`, which it already holds (`session.rs:471`, `610`).
 - **A message typed while the lead is paused** sends the same request again, to the plan, with the message. This is on purpose: the person may have bought usage or signed in from another terminal. If the stop still holds, the lead pauses again and the row is still there.
+
+**Every place a provider error is turned into something else.** Only two statements send a request: the loop's (`session.rs:1241`) and `compact`'s (line 1583). `Provider::check` is the third call that can fail with a class. Each place between a provider's error and the new arm was read at the base commit.
+
+| Place | What it does with an error today | What a plan stop does there |
+|---|---|---|
+| The retry closure and `with_retries` (`session.rs:1151` to `1243`) | Logs each failed attempt. Retries only a backoff or a wait class. Stops early for the budget only when the class would be retried (lines 1183 to 1190) | Not retried and not hidden by the budget: the two classes are `Pause`. The error reaches the arms as it is |
+| A sidekick's rate-limit arm (1272 to 1282) | Takes a sidekick's rate limit | Its guard is the rate-limit class. A plan stop passes it |
+| The undo's arm, after a model change's trial request (1285 to 1296) | Takes a context overflow while an undo is kept | Its guard is the overflow class. A plan stop on the trial request passes it and reaches the new arm. `self.trial` is not taken, so the undo is still there after the wait: an overflow on the request sent again still goes back to the old model. The request the undo sends again is an ordinary request; a plan stop on it reaches the new arm |
+| An overflow's summary (1299 to 1322, `compact` with `Overflow`) | Any error rejects the compaction, and the run ends with the overflow's class, a failure. It also switches threshold compaction off for the session (line 1647) | **Changed.** `compact` returns `PlanStopped(class)` and does not switch compaction off. The branch clears `overflowed`, as for an interrupted summary, and calls `plan_stop`. After the go-ahead the request is sent again, overflows again, and the summary is tried again |
+| A threshold summary (1096 to 1109, `compact` with `Threshold`) | Any error rejects the compaction and the loop goes on to send the request. Compaction is switched off for the session unless the error was transient | **Changed in one way:** compaction is not switched off. Nothing else is needed: the loop goes on to the request, at the same provider, and that request meets the stop itself. The request sent again after the wait skips the threshold check (`!resent`, line 1096), and the next ordinary request summarises |
+| The summary for a compact-first model change (`switch_before_request`, 875 to 885, `compact` with `Requested`) | Any error rejects the compaction; the change is dropped and the chat notes `The conversation could not be compacted first.` (`app.rs:860`) | The same: `PlanStopped` is read there as `Rejected`. The change is dropped with today's note, the loop goes on to the request on the model the lead still has, and that request meets the stop itself. The person may ask for the change again once the stop is answered |
+| A sidekick's request | A sidekick never summarises: its `compact_at` is `None` (`supervisor.rs:1910`), the overflow branch is the lead's, and only the chat asks a session for a model change. Its error ends its session as `Paused { class }` (`stopped_by`), which `after_run` takes as `ProviderPause` (`supervisor.rs:2003`) | Nothing is swallowed in the session. In `after_run` the stop is recorded inside the branch that moved the task (`if let Ok(state)`, line 2021). The machine allows that move only for a task that is running, in lead decision, in review or taken over (`machine.rs:403`). A stop of a session whose task is in any other state by then is not recorded, on purpose: the list must not say that a task paused when it did not. The next task claimed meets the stop on its first request and is recorded |
+| `Provider::check` | Called in one place, `fusor setup` (`setup.rs:172`), on a key provider that `setup` builds itself. Nothing calls it at launch | No caller holds a plan provider in step 4. The plan's model check at launch is out of scope (the last section). Step 5 is told what it must do there ("What steps 5 and 6 need") |
+| `stream_turn` (2316 to 2345) | Returns the provider's error unchanged, and `Dropped` for a stream that ends early | Unchanged |
+
+**Every wait in this step that a notification ends.** A wait must check its condition after it has registered for the wake-up, or the wake-up must be kept. Each wait this step adds or leans on:
+
+| Wait | What ends it | Why a wake-up given just before the wait is not lost |
+|---|---|---|
+| The lead's wait at a plan stop (`ChatInbox::wait`, 4f.3): the go-ahead | `PlanGo::give`, from `try again` and from the key choice | The go-ahead is a flag as well as a wake-up. The wait enables its `notified()` future first and reads the flag second (D27) |
+| The same wait: a message | The person's input channel, or the queue of messages sent while the lead worked | A message is kept in the channel or the queue until it is taken. The queue's wake-up is `notify_one`, which keeps one permit, and the queue is read again at the top of each pass (`chat_inbox.rs:180` to `195`) |
+| The same wait: a quit, a closed terminal, a cancel | `UserInput::Quit` on the channel; the channel closing; the cancellation token | A quit is kept in the channel. A closed channel and a fired token stay so |
+| The same wait, after the supervisor refused every text the person sent | It goes round again | Each pass registers again and reads the flag again |
+| The lead learning that delegation is open again (4c: `reopen_plan_delegation`, `use_openai_key`) | `Supervisor::queue`, which pushes the event and calls `notify_waiters` (`supervisor.rs:1062` to `1066`) | The event is kept in the supervisor's list. Its wait enables `notified()` and then reads the list under the state lock (`supervisor.rs:3362` to `3381`), as today |
+| The chat learning of a task's stop | Nothing wakes it: it polls `plan_stops()` every 100 ms and compares a counter | No wake-up to lose |
+| The session taking the key client | Nothing wakes it: it reads the access switch before each request, and again in `plan_stop` | No wake-up to lose. The one gap, between that read and the wait, is the first row |
+| The key choice waiting for its row to be drawn (4g.2) | Nothing wakes it: the draw sets a flag and `y` reads it | No wake-up to lose |
 
 **What is journalled.** Two new entries in `fusor-protocol/src/journal.rs`, with closed values:
 
@@ -246,7 +279,7 @@ PlanAccessAnswer { cause: PlanCause, answer: PlanAnswer },
 
 - From a task: the chat's poll reads `Supervisor::plan_stops()` and sees its counter rise.
 - From the lead: the live event `Paused(Pause::PlanStopped(class))`.
-- **Once per cause.** A stop raises the prompt for its cause unless one is already up or was dismissed. After `I have, try again`, the next stop of that cause raises it again. After the key was chosen, no stop raises a prompt: a task that was still running on the plan and stops gets one note in the transcript. A lead cannot stop on the plan after the key was chosen (5, below); if one ever did, the chat's notice would still say it is paused and that a message tries again.
+- **Once per cause.** A stop raises the prompt for its cause unless one is already up or was dismissed. The prompt stands for every stop of its cause, and it keeps what differs between them: the tasks it names, whether the lead is among the stopped, and for a sign-in the newest cause the hook gave that is not "none". When a later stop changes the row's second sentence (a plain sign-in that turns out to be another account), the row shows the new sentence and one note says it. After `I have, try again`, the next stop of that cause raises it again. After the key was chosen, no stop raises a prompt: a task that was still running on the plan and stops gets one note in the transcript. A lead cannot stop on the plan after the key was chosen (5, below); if one ever did, the chat's notice would still say it is paused and that a message tries again.
 - **It never holds the lead.** Raising, showing and answering the prompt touch only the chat's state. The lead's turns and tool calls go on. Only a lead that is itself on the plan is stopped, and by its own request, not by the prompt.
 - When it is raised, the full wording goes once into the transcript as a note, and the bell rings if the person has been away, as for a landing (`app.rs:466` to `472`).
 
@@ -271,7 +304,7 @@ There is no `sign in` choice: step 6 builds it on this row. Plan delegation stay
 | Either prompt, out of front | Tab | Puts the row in front. Nothing else |
 | Either prompt, in front | `n`, Enter, Esc | `not now`: the row goes away and is marked dismissed. Journals `NotNow`. Nothing else changes. `/sidekick` (step 5) or `/login` (step 6) brings it back |
 | (b), in front | `b` | Shows `https://chatgpt.com/settings/usage` in the row: `Buy usage or raise the limit at https://chatgpt.com/settings/usage  [t] I have, try again [n]ot now`. Journals nothing: it is not an answer |
-| (b), after `b` | `t` | `I have, try again`: journals `TryAgain`; plan delegation reopens; a lead paused on the plan sends its request again. The row goes away. If the limit still holds, the next stop raises the prompt again |
+| (b), after `b` | `t` | `I have, try again`: journals `TryAgain`; the limit no longer closes plan delegation (a sign-in that ended still does, if one did); a lead the chat knows to be paused on the plan sends its request again. The row goes away. If the limit still holds, the next stop raises the prompt again |
 | (b), in front | `k` | Only when offered. Opens the second confirmation (5, below) and writes its full wording into the transcript |
 | Any, in front | any other key | The row leaves the front and the key goes to the draft, as for a held landing (`landings.rs:219` to `223`). It is not dismissed. The usage step and the confirmation are dropped: the row is the plain row again |
 
@@ -306,16 +339,21 @@ When it is not offered, `k` is a stray key.
 **The second confirmation.** It is in two places, so that no terminal can cut the part that names the billing.
 
 - **The transcript note,** written each time `k` opens the confirmation: `Use your OpenAI API key for the rest of this session? It is metered: OpenAI bills the key per token, and dollar budgets count it. For a lasting change set providers.openai.auth to "apiKey" in ~/.fusor/settings.json.` A note wraps and scrolls with the transcript, so it is whole at any width.
-- **The row,** short enough for one line at 40 columns: `Use your API key, metered?  [y]es [n]o` (38 characters). The live region drops what does not fit from its top (`render_bottom`, `render.rs:368` to `371`), and a longer row would lose its first lines there while its keys stayed. This row is one line, and it holds the word `metered`.
+- **The row,** short enough for one line at 40 columns: `Use your API key, metered?  [y]es [n]o` (38 characters). This row is one line, and it holds the word `metered`.
+- **A short row is not enough.** The live region drops what does not fit from its top (`render_bottom`, `render.rs:368` to `371`). The task panel is sized first and may take every row above the draft but one (`panel_capacity`, lines 70 to 78 and 201 to 206; the control rows get what is left, line 231). With the panel full and a held landing's row wrapped to two lines, a row placed above the landing's is the first one dropped, whatever its length.
+- **So room is reserved, and the keys follow the screen** (D30).
+  - While the confirmation is open, its lines are counted before the status, the draft, the panel and the other control rows are sized, and they are drawn in rows of their own, directly above the draft. Nothing can push them out but a window too small to hold them.
+  - **`y` confirms only while the confirmation's row is drawn.** The chat keeps one flag: the last frame drew every line of the row, and nothing has changed the window since. The draw sets it. Opening the confirmation, a resize and the start of the next draw clear it. A `y` pressed while it is clear is swallowed: it confirms nothing and does not reach the draft.
+  - **A confirmation that cannot be drawn is withdrawn.** When a draw finds no room for it, the confirmation is dropped, the row is the plain row out of front, and one note goes into the transcript: `The API key confirmation does not fit in this window, so it was closed. Nothing changed. Make the window larger, then press Tab and k.`
 
-Only `y`, after its own quiet second, confirms. `n`, Enter and Esc go back to `not now`. Any other key drops the confirmation and goes to the draft. So does everything that makes the row leave the front (4, above).
+Only `y`, after its own quiet second and with the row drawn, confirms. `n`, Enter and Esc go back to `not now`; they only decline, so they need neither. Any other key drops the confirmation and goes to the draft. So does everything that makes the row leave the front (4, above).
 
 **What `y` does,** in this order. A failure at any step changes nothing and writes a notice.
 
 1. Builds the key provider, by the hook that launch made. It is an `OpenAiProvider` on the key, inside the scanning wrapper with the launch's scanner.
 2. Records the choice. With a supervisor: `Supervisor::use_openai_key(cause, provider)`, which journals `PlanAccessAnswer { answer: UseKey }` first and stops if the write fails. Without one: the same entry, straight to the journal; a failed write stops here.
-3. The supervisor then replaces the OpenAI entry of its provider map (`supervisor.rs:288`, which becomes a map behind a mutex) and reopens delegation. Every sidekick session started from now on takes the key provider (`supervisor.rs:1937` to `1940`). A sidekick already running keeps the provider it started with, and its records keep their mark.
-4. The chat hands the same provider to the lead's session through a new handle, `AccessSwitch`, beside `ModelSwitch`. It does so always, whatever the lead's model is now. The session keeps it for the rest of its life. Before each request (`session.rs:1092`), a session whose provider has the key client's id and is not that client takes it. A lead paused on the plan is told to go on, and its request goes to the key.
+3. The supervisor then replaces the OpenAI entry of its provider map (`supervisor.rs:288`, which becomes a map behind a mutex) and reopens delegation, for both causes: no sidekick is on the plan from now on. Every sidekick session started from now on takes the key provider (`supervisor.rs:1937` to `1940`). A sidekick already running keeps the provider it started with, and its records keep their mark.
+4. The chat hands the same provider to the lead's session through a new handle, `AccessSwitch`, beside `ModelSwitch`. It does so always, whatever the lead's model is now. The session keeps it for the rest of its life. Before each request (`session.rs:1092`), a session whose provider has the key client's id and is not that client takes it. The go-ahead is then given, always, whether or not the chat knows of a paused lead: it is kept, so a lead that is about to wait finds it (3, above). Its request goes to the key.
 5. The chat keeps the same provider as its own answer for OpenAI: from now on the one function that gives the chat a lead's client for a provider returns it for OpenAI, and no longer asks launch's builder (the picker's part 2d adds that builder, `LeadProviders.build`; under plan access it would return the plan's client).
 6. The chat notes: `OpenAI requests now use your API key for the rest of this session. They are metered.` When a task is paused by a plan cause it adds: `Task t3 stays paused. The lead may cancel it and delegate again.` The lead's event says the same (4c).
 
@@ -352,8 +390,9 @@ The two failures this closes: a lead at another provider whose person chose the 
   - `<session>` is the session's id.
   - Several tasks: `tasks t3 and t5 are paused`.
   - The lead paused and a task stopped; two causes in one run; a task since cancelled: the forms of correction 13. With two causes each one names its own tasks and its own remedy, so no remedy is given for the wrong cause.
+  - **The lead has its own cause.** A task can stop at the limit and the lead can then stop because the sign-in ended, after a logout in another terminal. The line names the lead under the lead's cause, with that cause's remedy. No cause stands for another's stop.
 - **A budget stop.** When the run ends with the spend limit reached and the lead's provider is on the plan, one more line follows the cost line: `fusor: the dollar budget is used up; plan turns are stopped too` (1, above).
-- **The JSON result** gains `fusor.plan_access`: `{"stopped": "plan_limit", "tasks": ["t3"]}`, with every task that paused with a plan cause, cancelled or not. It is absent when there was no stop. It carries no answer. With two causes, `stopped` is the first and one more key names the second and its tasks: `"also": {"stopped": "sign_in_ended", "tasks": ["t5"]}`; `tasks` still lists every task.
+- **The JSON result** gains `fusor.plan_access`: `{"stopped": "plan_limit", "tasks": ["t3"]}`, with every task that paused with a plan cause, cancelled or not. It is absent when there was no stop. It carries no answer. With two causes, `stopped` is the first and one more key names the second and its tasks: `"also": {"stopped": "sign_in_ended", "tasks": ["t5"]}`; `tasks` still lists every task. When the lead itself stopped, the object of the lead's cause holds `"lead": true`: `{"stopped": "plan_limit", "tasks": ["t3"], "also": {"stopped": "sign_in_ended", "tasks": [], "lead": true}}`.
 - **The exit code** does not read the plan stop. A task left paused exits 7 as today (`RunReport::needs_you`, `end_run.rs:96` to `106`). A paused task the lead cancelled is terminal and leaves the report (`end_run.rs:115` to `117`), so the exit is the lead's own, and the line and the JSON field still show the stop.
 
 ### 7. The schema
@@ -423,14 +462,14 @@ A separate track (`docs/plans/2026-12-16-fusion-picker-step-2.md`, parts 2a to 2
 
 | File | What this step touches | What that track touches | Rule |
 |---|---|---|---|
-| `fusor-agent/src/session.rs` | 4a: five mechanical lines (`billing: None` in the four log literals, `Some(..)` in `request_meta`). 4e: one field and one handle; `set_provider`; the four places a cost is charged (lines 1158 to 1162, 1263, 1328 to 1329, 1594 to 1596, 1614 to 1615); `request_meta` (2171 to 2180); one new arm before line 1323; a few lines after line 1092 | 2c: the two request literals (1111 to 1120, 1564 to 1573), a line beside each push to the history, `replace_history`'s call. 2d: `SwitchRequest`, `Undo` (389 to 396), `switch_model` (line 919), and the guard of the undo's arm (1285 to 1288) | Different statements. Whichever merges second rebases. Keep both sets of lines |
+| `fusor-agent/src/session.rs` | 4a: five mechanical lines (`billing: None` in the four log literals, `Some(..)` in `request_meta`). 4e: one field and one handle; `set_provider`; the four places a cost is charged (lines 1158 to 1162, 1263, 1328 to 1329, 1594 to 1596, 1614 to 1615); `request_meta` (2171 to 2180); one new arm before line 1323 and `plan_stop`; one arm in the overflow branch (after line 1314); in `compact`, the two classes (1589 to 1611, 1645 to 1651) and `Compacted` (2298); one pattern in `switch_before_request` (line 880); a few lines after line 1092 | 2c: the two request literals (1111 to 1120, 1564 to 1573), a line beside each push to the history, `replace_history`'s call. 2d: `SwitchRequest`, `Undo` (389 to 396), `switch_model` (line 919), and the guard of the undo's arm (1285 to 1288) | Different statements. Whichever merges second rebases. Keep both sets of lines |
 | The access switch and 2d's clients | `Session::set_provider` holds the only assignment of `self.provider` | 2d assigns `self.provider` in `switch_model`, from a change's client and from the client an `Undo` kept | **A requirement, whichever merges second.** 2d's assignment goes through `set_provider`, so a client given with a change, or given back by an undo, is replaced by the key client when the person has chosen the key and the ids match. 4g's guard test fails on any other assignment. If 4e merges first, 2d's builder is told this and adds the test named in Task 4e.3 |
 | The chat's lead-provider builder | 4g: `Controls::lead_provider`, the one caller of the builder, which returns the key provider for OpenAI after the choice | 2d: `LeadProviders` and `TuiLaunch.providers`. 2e: `Controls.providers`, and two calls of the builder | **4g merges after 2e.** It routes 2e's two calls through `lead_provider`. This is the one place this step waits for that track |
 | `fusor-agent/src/rebuild.rs` | 4a: the two arms of `billed_attempts` (46 to 57); line 94; one new function | 2c: `Replay.origins`, `Turn.origins`, `replace_history` | Different hunks |
 | `fusor-tui/src/commands.rs` | 4f: two fields of `Controls` (25 to 45); one arm in `run` (132 to 166); one line at the end of `status` (before 441); one line where the picker opens (205) and one where the warning opens (248). 4g: `Controls::lead_provider` | 2e: `Controls.providers`, `change_model`, `request_change` (261 on), the help text | Adjacent lines in the struct: keep both. This step adds nothing to `cost` or `model`. In `change_model` and `request_change` 4g changes only the call of the builder |
 | `fusor-tui/src/app.rs` | 4f: one field; about eight lines before line 327; the calls of `leave_front`; one arm before line 805; one line in `status_hint` (1024 to 1043) | 2d and 2e: the notes at 822 to 866 | Different hunks |
 | `fusor-tui/src/status.rs` | 4b: `spend` (76 to 80) | Nothing still to come | None |
-| `fusor-tui/src/lib.rs` | 4f and 4g: two fields of `TuiLaunch` (84 to 118); the pattern at 547 to 565; the `Controls` literal at 688 to 703; four lines in `poll_tasks_with` (755 to 768); the line a chat's end prints (375) | 2d: `TuiLaunch.providers`. 2e: `Chat::start` | Adjacent lines: keep both |
+| `fusor-tui/src/lib.rs` | 4f and 4g: two fields of `TuiLaunch` (84 to 118); the pattern at 547 to 565; the `Controls` literal at 688 to 703; four lines in `poll_tasks_with` (755 to 768); the line a chat's end prints (375). 4g: one arm in `on_event` (799 to 822) and a few lines in `draw_inner` (899 on) | 2d: `TuiLaunch.providers`. 2e: `Chat::start` | Adjacent lines: keep both |
 | `fusor-code/src/launch.rs` | 4b: two lines in `reopen` (879). 4d: one field of `Launch` (137 to 178), its line in the literal (814 to 844), and `key_provider` | 2d: `scanned_provider`, the closure, `Launch.providers` | If 2d has merged, `key_provider` builds its client with 2d's `scanned_provider` and adds no second builder |
 | `fusor-code/src/headless.rs`, `tui_cmd.rs` | One line in `drive`'s pattern (928 to 951); the `TuiLaunch` literal (238 to 269) | 2d: one line in each | Keep both |
 | The three `TuiLaunch` literals in tests | `plan_hooks: None`, `key_before: false` | `providers` | Keep both |
@@ -454,12 +493,12 @@ A separate track (`docs/plans/2026-12-16-fusion-picker-step-2.md`, parts 2a to 2
 - **D6. The words `metered` and the plan clause appear only when there is a plan record.** Reason: a key session's output must not change by a byte.
 - **D7. A rebuilt plan request carries `max_tokens: 0`.** Reason: correction 9.
 - **D8. A session's start record keeps its tier.** `SessionMeta.cache_tier` (`event.rs:151`) is not changed for a plan lead. Reason: the mark and the `auto` tier are per request; a session can change access.
-- **D9. The first plan stop closes delegation; a later stop of the other cause does not replace the cause.** Reason: the refusal names the stop that closed it. The list of stops keeps each task's own cause, so the report and the unattended line give each cause its own tasks and remedy.
+- **D9. Each cause closes delegation on its own, and is opened on its own.** A stop closes delegation for its cause. `try again` at the limit prompt opens the limit only: a sign-in that ended still closes it. The key choice opens both. The refusal names the cause that closed first and is still closed. Reason: with one cause kept for both, buying usage would have opened delegation while the sign-in was still gone. The list of stops keeps each task's own cause, so the report and the unattended line give each cause its own tasks and remedy.
 - **D10. The supervisor journals a task's stop; the chat journals a lead's stop and every answer.** Reason: each is written by the code that knows it, and a `-p` lead's stop is already in its own log as the run's end.
 - **D11. A failed journal write refuses the move to the key.** Reason: the only change of who pays must leave a record. A mode change already follows this rule (`approvals.rs:513` to `529`).
 - **D12. A lead paused on the plan leaves the chat ready, not busy.** A message the person sends goes to the lead and the request is tried again, on the plan. A message queued before the stop does the same with no further action. Reason: the person may have fixed it in another terminal, and step 4 has no `sign in`. Esc then interrupts nothing.
 - **D13. A quit while the lead is paused on the plan ends the session as paused, exit 4.** Reason: its turn did not finish; this is what a pause class does today.
-- **D14. The row is short; the full wording is a transcript note.** This holds for both prompts and for the second confirmation. Reason: the live region is ten rows (`render.rs:19`) and drops what does not fit from its top, and the prompt can stay up for a long time. The confirmation's row fits one line at 40 columns and holds the word `metered`, so the part that names the billing cannot be cut while its keys stay.
+- **D14. The row is short; the full wording is a transcript note.** This holds for both prompts and for the second confirmation. Reason: the live region is ten rows (`render.rs:19`) and drops what does not fit from its top, and the prompt can stay up for a long time. The confirmation's row fits one line at 40 columns and holds the word `metered`. Being short does not keep it on the screen; D30 does.
 - **D15. A stray key in front goes to the draft and takes the row out of front.** Reason: this is the held landing's rule, and it makes a typed word harmless.
 - **D16. Enter, Esc and `n` need no quiet second.** Reason: they only decline, as in the picker's warning (`app.rs:213` to `219`).
 - **D17. After the key was chosen, a late plan stop raises no prompt.** Reason: new delegation already runs on the key; there is nothing left to answer. This is safe only because no OpenAI request of the lead can go to the plan after the choice, and a go-ahead cannot be lost (central design, 3 and 5).
@@ -472,6 +511,10 @@ A separate track (`docs/plans/2026-12-16-fusion-picker-step-2.md`, parts 2a to 2
 - **D24. The edit counts stay per model.** A model with a metered entry carries them there; a model with only a plan entry carries them on its plan entry. Reason: the log ties an edit to a model, not to who paid for the turn that made it.
 - **D25. A plan stop is not a failed attempt in the plan tally.** Reason: `1 failed attempt` beside a limit the person already knows about counts the stop twice.
 - **D26. The words `metered` follow a figure, never `unknown` or `n/a`.** Reason: the word qualifies a number.
+- **D27. The go-ahead to a paused lead is a kept flag, checked after the wait has registered.** `try again` gives it only when the chat has seen the lead's stop and no resume since. The key choice gives it always. The wait clears it whenever it returns. Reason: the session and the chat run on different tasks, so an answer can land after the session decided to wait and before the inbox is waiting; a bare wake-up given then wakes nobody, and after the key choice no row is left to answer again. What a kept flag can cost: one that nobody took makes one later wait return at once; the lead then sends one request and, if the stop holds, waits again. After the key choice no such wait can come (central design, 5).
+- **D28. The lead's stop keeps the lead's own cause, everywhere.** The unattended line, the JSON field and the chat's prompt each hold the lead's cause apart from the tasks' causes. Reason: a task can stop at the limit and the lead can then stop because the sign-in ended; a view with one cause and a flag for the lead would print the limit's remedy for a lead that needs `fusor login`.
+- **D29. A plan stop during a summary is reported as a plan stop.** `compact` returns it as itself and does not switch threshold compaction off for it. Only the overflow's caller acts on it; after a threshold summary or a summary for a model change, the request that follows meets the stop itself. Reason: the stop says nothing about whether a summary can be made, and a long chat on the plan must wait for the person, not close as failed.
+- **D30. The key choice's `y` counts only while its confirmation is drawn, and room is reserved for it.** A confirmation that cannot be drawn is withdrawn with a note. Reason: the answer changes who pays. A person must never be able to give it to a question the screen does not show.
 
 ## Decided with this plan, shown to the owner
 
@@ -507,6 +550,7 @@ Fourteen points went to the lead with this plan: six from the planner, eight fro
 - Add `/sidekick` to `COMMANDS`; its routing exists (4f).
 - Show the access: the status line's `Using ChatGPT plan` and `API key`, the destinations line, and `Manage usage`. `PlanPrompt::key_chosen()` says whether the person chose the key, and `AccessSwitch::on_plan()` says whether the lead's provider is on the plan now.
 - Print the launch line about dollar budgets and the notice of section 7.
+- The plan's model check at launch, if step 5 builds it on `Provider::check`: the two stop classes from it are a stop of plan access, not a refused key. Today only `fusor setup` calls `check` (`setup.rs:172`), and it reports any class as the key's failure.
 - Whole-program tests of the unattended line and exit codes, under the rig's gate. Step 4 tests them in process.
 - Remove the guard test and the dead-code allowance.
 - Nothing more is needed for a lead that changes provider in a chat: 4e and 4g already send every OpenAI request of a session to the key once the person chose it.
@@ -515,7 +559,7 @@ Fourteen points went to the lead with this plan: six from the planner, eight fro
 **Step 6.**
 
 - The row's `sign in`: a new key in the sign-in-ended state of `plan_prompt.rs`, and a new `PlanAnswer`.
-- Reopening after a sign-in: `Supervisor::reopen_plan_delegation`, unless `PlanPrompt::key_chosen()`.
+- Reopening after a sign-in: `Supervisor::reopen_plan_delegation(SignInEnded, ..)`, unless `PlanPrompt::key_chosen()`. It opens that cause only (D9), and the go-ahead goes to a paused lead as for `try again` (D27).
 - The other-account row in place of correction 4's line, and `prompt=consent` in place of correction 5's.
 - Withdrawing a stale prompt: `PlanPrompt::withdraw(cause)`.
 - `/login` brings a dismissed prompt back: `plan_prompt::bring_back`.
@@ -853,7 +897,7 @@ The last command prints nothing.
 
 # Part 4c: the supervisor
 
-**Base:** `main` after 4b merges. **Estimate:** about 970 changed lines (about 300 of code, about 670 of tests), up to the 1,300 stop. If it passes 1,300 the builder stops and reports; the cut would be between Tasks 4c.3 and 4c.4. **Needs from the integrator:** every test of `tests/plan_access.rs`, which needs `git`.
+**Base:** `main` after 4b merges. **Estimate:** about 1,030 changed lines (about 315 of code, about 715 of tests), up to the 1,300 stop. If it passes 1,300 the builder stops and reports; the cut would be between Tasks 4c.3 and 4c.4. **Needs from the integrator:** every test of `tests/plan_access.rs`, which needs `git`.
 
 ## 4c files
 
@@ -893,8 +937,9 @@ The last command prints nothing.
 /// Where plan access stands in this run. Kept in the supervisor's state.
 #[derive(Debug, Default)]
 pub(crate) struct PlanState {
-    /// The cause that closed plan delegation; `None` while it is open.
-    closed: Option<PlanCause>,
+    /// The causes that keep plan delegation closed, in the order they closed it. Empty
+    /// while it is open. Each cause is opened on its own.
+    closed: Vec<PlanCause>,
     /// Every task that paused with a plan cause, in order, each with its own cause.
     /// Never shortened.
     stops: Vec<(TaskId, PlanCause)>,
@@ -905,17 +950,18 @@ pub(crate) struct PlanState {
 }
 ```
 
-- `stop(&mut self, task, cause) -> bool`: adds to `stops`, raises `seq`, and closes with `cause` when it is open and `on_key` is false. Returns whether delegation is closed after it.
-- `refuses(&self, sidekick: Access) -> Option<PlanCause>`: the cause, when closed and the sidekick's provider is on the plan.
-- `reopen(&mut self) -> bool`: opens, and says whether it was closed. `key_chosen(&mut self) -> bool`: opens and sets `on_key`, and says whether it was closed.
+- `stop(&mut self, task, cause) -> bool`: adds to `stops`, raises `seq`, and adds `cause` to `closed` when it is not there and `on_key` is false. Returns whether delegation is closed after it.
+- `refuses(&self, sidekick: Access) -> Option<PlanCause>`: the first cause in `closed`, when there is one and the sidekick's provider is on the plan.
+- `reopen(&mut self, cause) -> bool`: takes `cause` out of `closed`, and no other. Says whether delegation is open now and was closed before the call. `key_chosen(&mut self) -> bool`: empties `closed` and sets `on_key`, and says whether it was closed.
 - `report(&self) -> Option<PlanStopReport>`: `None` with no stop; else `PlanStopReport { cause, tasks: Vec<(TaskId, PlanCause)> }`: the cause of the first stop, and every task in order, each once, with its own cause. The unattended line needs each task's cause to give each cause its own remedy (correction 13).
-- `view(&self) -> PlanStops`: `seq`, `closed`, `stops`, `on_key`, for the chat.
+- `view(&self) -> PlanStops`: `seq`, `closed` (the list), `stops`, `on_key`, for the chat.
 
 **Tests,** in `plan_access.rs`:
 
-- `the_first_stop_closes_and_a_later_cause_does_not_replace_it`: two stops with different causes: `refuses(Plan)` is the first cause; `report()` names the first cause and both tasks, each with its own cause; `seq` is 2.
+- `each_cause_closes_delegation_and_the_refusal_names_the_first`: two stops with different causes: `refuses(Plan)` is the first cause; `report()` names the first cause and both tasks, each with its own cause; `seq` is 2. A second stop of a cause already closed adds nothing to `closed`.
 - `a_metered_sidekick_is_never_refused`: closed, `refuses(Metered)` is `None`.
-- `a_reopen_opens_and_keeps_the_list`: after `reopen`, which returns true, `refuses(Plan)` is `None` and `report()` still names the task. A second `reopen` returns false. A new stop closes again and raises `seq`.
+- `a_reopen_opens_and_keeps_the_list`: one stop at the limit; after `reopen(PlanLimit)`, which returns true, `refuses(Plan)` is `None` and `report()` still names the task. A second `reopen(PlanLimit)` returns false. A new stop closes again and raises `seq`.
+- `a_reopen_of_one_cause_leaves_the_other_closed` (D9): a stop for `SignInEnded`, then one for `PlanLimit`. `reopen(PlanLimit)` returns false and `refuses(Plan)` is still `SignInEnded`. Then `reopen(SignInEnded)` returns true and `refuses(Plan)` is `None`. With the stops in the other order: after `reopen(PlanLimit)`, `refuses(Plan)` is `SignInEnded`, not `None`. **It fails first** against a state that keeps one cause: there the first `reopen` opens delegation.
 - `after_the_key_a_stop_is_listed_and_closes_nothing`: after `key_chosen`, a stop is in `report()` and `refuses(Plan)` is `None`.
 
 **Run:** `cargo test --locked -p fusor-supervisor --lib plan_access::`.
@@ -939,7 +985,7 @@ pub(crate) struct PlanState {
   - With the early calls made under the same lock that then claims, the call inside `claim_locked` never fires after a task was moved. It is the last line of defence for a caller written later.
 - In `plan_access.rs`, on `Supervisor`:
   - `pub fn plan_stops(&self) -> PlanStops`.
-  - `pub fn reopen_plan_delegation(&self, cause: PlanCause, answer: PlanAnswer) -> Result<(), String>`: journals `PlanAccessAnswer { cause, answer }` (step 4 passes `TryAgain`; step 6 passes its own); on a failed write returns the stop's message and changes nothing; else opens. **Only when delegation was closed** (`reopen` returned true) it queues one event for the lead: `<fusor_event kind="delegation" status="open">\nthe person acted: new tasks are accepted again\n</fusor_event>`. After a stop of the lead alone nothing was closed, and the lead is told nothing that is not so.
+  - `pub fn reopen_plan_delegation(&self, cause: PlanCause, answer: PlanAnswer) -> Result<(), String>`: journals `PlanAccessAnswer { cause, answer }` (step 4 passes `TryAgain`; step 6 passes its own); on a failed write returns the stop's message and changes nothing; else opens that cause, and no other. **Only when delegation is open after it and was closed before** (`reopen(cause)` returned true) it queues one event for the lead: `<fusor_event kind="delegation" status="open">\nthe person acted: new tasks are accepted again\n</fusor_event>`. After a stop of the lead alone nothing was closed, and while the other cause still closes delegation nothing is open: in both cases the lead is told nothing that is not so.
   - `pub fn use_openai_key(&self, cause: PlanCause, provider: Arc<dyn Provider>) -> Result<(), String>`: refuses a provider whose id is not OpenAI or whose access is not `Metered`, and refuses when the sidekicks' model is at OpenAI and has no price row. Then journals `UseKey`; on a failed write returns the message and changes nothing. Then wraps the provider in a `ScanningProvider` with the supervisor's scanner, as `open` does, puts it in the map with `Providers::with` (`fusor-provider/src/providers.rs:44`), calls `key_chosen`, and, only when delegation was closed, queues the event for the lead with one more sentence when a task is paused by a plan cause: `the person acted: new tasks are accepted again, on the person's API key. A paused task stays paused; cancel it and delegate again to redo its work.`
   - `pub fn record_plan_answer(&self, cause, answer) -> Result<(), String>`: journals the entry. For `NotNow`.
   - `pub fn record_lead_plan_stop(&self, cause) -> Result<(), String>`: journals `PlanAccessStopped { cause, tasks: vec![] }`.
@@ -955,6 +1001,7 @@ pub(crate) struct PlanState {
   - the attended restart of a task under a rebuilt policy, driven as `tests/approvals.rs` drives it, is refused the same way and the old task is not cancelled;
   - after `reopen_plan_delegation`, the same rebrief is accepted.
 - `after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again` (spec), the supervisor's half: `reopen_plan_delegation(PlanLimit, TryAgain)` journals `TryAgain`; the lead's next request holds the `delegation` event; a new `Delegate start` is accepted; that task stops too; `seq` is 2 and delegation is closed again. The first task is still paused.
+- `a_limit_answer_does_not_open_delegation_that_an_ended_sign_in_closed` (D9): two tasks are claimed. The first stops on `SignInEnded`, the second on `PlanLimit`. `reopen_plan_delegation(PlanLimit, TryAgain)` journals the answer and queues no `delegation` event. A `Delegate start` is still refused, and its text starts `ChatGPT sign-in ended`. `plan_stops().closed` holds `SignInEnded` only.
 - `a_reopen_of_delegation_that_was_never_closed_tells_the_lead_nothing`: with no task stopped, `reopen_plan_delegation` journals the answer and queues no event: the lead's next request holds no `delegation` event. The same for `use_openai_key`.
 - `the_key_choice_ends_with_the_session_and_is_not_replayed_on_resume_or_clear` (spec), the supervisor's half: after `use_openai_key`, the journal holds `UseKey`, and the lead's event holds `A paused task stays paused`. The run is then ended as a quit that parks (`RunEnd::Quit`), and the supervisor is resumed from the same journal with a fresh router on the plan, as `tests/resume.rs` does (line 75): its `plan_stops()` is empty, `on_key` is false, the restarted task's first request goes to the plan router and not to the key provider, and no settings file was written.
 - `a_session_running_at_the_answer_keeps_its_marking_and_a_plan_lead_moved_to_the_key_is_priced` (spec), the supervisor's half: one task is held mid-request on the plan router (`before`, `common/mod.rs:286`); `use_openai_key` is called; the held task's later requests still reach the plan router; a task started after the answer sends its requests to the key provider.
@@ -1029,7 +1076,7 @@ The last command prints nothing.
 
 # Part 4d: unattended runs
 
-**Base:** `main` after 4c merges. **Estimate:** about 540 changed lines (about 180 of code, 35 of documentation, about 325 of tests), up to 720. **Needs from the integrator:** nothing.
+**Base:** `main` after 4c merges. **Estimate:** about 610 changed lines (about 205 of code, 35 of documentation, about 370 of tests), up to 810. **Needs from the integrator:** nothing.
 
 ## 4d files
 
@@ -1074,10 +1121,12 @@ The last command prints nothing.
 - `fn hint(c, on_plan: bool, key: bool) -> String`: `plan_pause_hint` or `pause_hint`; then, for `PlanLimit` and only with a key, `, or pass --openai-auth api-key`. This is the caller's key clause step 3 left.
 - `pub enum SignInFix { Login, Reconsent, OtherAccount }`, and its words for the unattended line: `run fusor login`; `run fusor login --reconsent`; `start a new session to use the account ChatGPT is signed in to now`. The enum lives here, not in the sign-in module, so `output.rs` names nothing of that module.
 - `paused_task_lines(r, key, print: bool)` and `left_json`'s `fix` use it, with `on_plan` from `r.plan_paused`. In print mode a task whose class is one of the two plan causes gets no line (correction 12). `RunInfo` gains `openai_key: bool`.
-- `pub struct PlanStopView { cause, tasks: Vec<(TaskId, PlanCause, bool)>, lead_paused: bool, sign_in: SignInFix }`, the bool being "still paused", and `pub fn plan_stop(o: &TurnOutcome, lead_on_plan: bool, r: Option<&RunReport>, sign_in: SignInFix) -> Option<PlanStopView>`:
-  - the tasks, each with its own cause, and the first cause come from `r.plan_access`; a task is still paused when `r.paused` names it;
-  - `lead_paused` is true when the outcome is `Paused` with a plan cause and the lead's provider was on the plan; the cause is then the lead's if no task set one;
+- `pub struct PlanStopView { cause, tasks: Vec<(TaskId, PlanCause, bool)>, lead: Option<PlanCause>, sign_in: SignInFix }`, the bool being "still paused", and `pub fn plan_stop(o: &TurnOutcome, lead_on_plan: bool, r: Option<&RunReport>, sign_in: SignInFix) -> Option<PlanStopView>`:
+  - the tasks, each with its own cause, come from `r.plan_access`; a task is still paused when `r.paused` names it;
+  - **`lead` is the lead's own cause** (D28): `Some` when the outcome is `Paused` with a plan cause and the lead's provider was on the plan. It is kept whatever the tasks' causes are. A flag would not do: a task can stop at the limit and the lead can then stop because the sign-in ended, and the line must give the lead the sign-in's remedy;
+  - `cause`, the first cause, is the first task's when a task stopped, and the lead's otherwise. A lead's stop ends the run, so it is never before a task's;
   - `None` when neither.
+- **The line is built cause by cause.** There are at most two causes. A cause has a clause when a task or the lead stopped with it. Each clause names the tasks that stopped with its cause and, when `lead` is that cause, `the lead is paused`. It gives that cause's remedy and no other. `the lead is carrying on without the sidekick` is said only when `lead` is `None`. The first clause reads `To continue:` and leaves out `or set sidekick.model` when it holds the lead.
 - `pub fn plan_stop_line(v: &PlanStopView, key: bool, id: &SessionId) -> String`, the line of "The central design", part 6. Its forms, each tested:
 
   | Case | The line, after `fusor: ` |
@@ -1088,9 +1137,11 @@ The last command prints nothing.
   | The lead paused and a task stopped | `ChatGPT plan limit reached; task t3 is paused and the lead is paused. To continue: buy usage at https://chatgpt.com/settings/usage, or pass --openai-auth api-key; then fusor --resume <session>.` No `or set sidekick.model`: another sidekick would not start the lead |
   | Sign-in ended | `ChatGPT sign-in ended; task t3 is paused and the lead is carrying on without the sidekick. To use the sidekick again: run fusor login; then fusor --resume <session>.` The spec gives `fusor login` as the whole remedy for this cause. With `SignInFix::Reconsent`, `run fusor login --reconsent`. With `SignInFix::OtherAccount`: `To use the sidekick again: start a new session to use the account ChatGPT is signed in to now.`, and no `then fusor --resume` |
   | Two causes | The first cause's line, whole, for its own tasks; then ` Also: ChatGPT sign-in ended; task t5 is paused. For that: run fusor login.` The second clause names only the second cause's tasks and gives only that cause's remedy, by the same rules |
+  | The lead paused for another cause than the tasks | `ChatGPT plan limit reached; task t3 is paused. To use the sidekick again: buy usage at https://chatgpt.com/settings/usage, or pass --openai-auth api-key, or set sidekick.model; then fusor --resume <session>. Also: ChatGPT sign-in ended; the lead is paused. For that: run fusor login.` With the causes the other way round: `ChatGPT sign-in ended; task t3 is paused. To use the sidekick again: run fusor login; then fusor --resume <session>. Also: ChatGPT plan limit reached; the lead is paused. For that: buy usage at https://chatgpt.com/settings/usage, or pass --openai-auth api-key.` |
+  | The lead paused for one cause, tasks stopped for both | The lead joins the clause of its own cause: ` Also: ChatGPT sign-in ended; task t5 is paused and the lead is paused. For that: run fusor login.` |
 
 - `pub fn budget_note(o: &TurnOutcome, lead_on_plan: bool) -> Option<&'static str>`: `the dollar budget is used up; plan turns are stopped too` when the outcome is `BudgetReached` and the lead's provider is on the plan; `None` for every other pair (correction 21).
-- `result_json` adds `fusor.plan_access` when `run.plan_stop` is set, with `also` when there are two causes. `RunInfo` carries the view.
+- `result_json` adds `fusor.plan_access` when `run.plan_stop` is set, with `also` when there are two causes, the lead's cause counted. The object of the lead's cause holds `"lead": true`; no object holds `"lead": false`. `RunInfo` carries the view.
 
 **Change, `headless.rs`.**
 
@@ -1103,10 +1154,19 @@ The last command prints nothing.
 
 - `an_unattended_run_asks_nothing_says_it_once_and_exits_7_with_a_paused_task` (spec), the output's half. A completed outcome and a report with `paused: [(t3, PlanLimit)]`, `plan_paused: [t3]`, `plan_access: {PlanLimit, [t3]}`. `exit_code` is 7. `plan_stop_line` with a key is exactly the spec's sentence with the session's id; without a key it has no `--openai-auth`. `report_notes` in print mode has no line that starts `task t3 paused`. `result_json` has `fusor.plan_access` equal to `{"stopped": "plan_limit", "tasks": ["t3"]}`, and `left.paused[0].fix` ends with `, or pass --openai-auth api-key` only with a key. For `SignInEnded` the line holds no `--openai-auth` and its remedy is `run fusor login` with `SignInFix::Login`, `run fusor login --reconsent` with `Reconsent`, and with `OtherAccount` it holds neither `fusor login` nor `fusor --resume`.
 - `a_cancelled_paused_task_still_shows_in_plan_access_and_the_exit_is_the_leads` (spec), the output's half: a completed outcome and a report with nothing paused and `plan_access: {PlanLimit, [t3]}`. `exit_code` is 0. The line reads `task t3 paused (since cancelled)`. The JSON field still names `t3`.
-- `a_lead_on_the_plan_exits_4_at_a_plan_limit_with_no_task_left` (spec), the output's half: outcome `Paused { PlanLimit }`, the lead on the plan, no report: `exit_code` is 4; the line is `ChatGPT plan limit reached; the lead is paused. To continue: buy usage at https://chatgpt.com/settings/usage, or pass --openai-auth api-key; then fusor --resume <id>.`; the JSON has `{"stopped": "plan_limit", "tasks": []}`. With a report that also leaves a task paused, `exit_code` is 7.
+- `a_lead_on_the_plan_exits_4_at_a_plan_limit_with_no_task_left` (spec), the output's half: outcome `Paused { PlanLimit }`, the lead on the plan, no report: `exit_code` is 4; the line is `ChatGPT plan limit reached; the lead is paused. To continue: buy usage at https://chatgpt.com/settings/usage, or pass --openai-auth api-key; then fusor --resume <id>.`; the JSON has `{"stopped": "plan_limit", "tasks": [], "lead": true}`. With a report that also leaves a task paused, `exit_code` is 7.
 - `no_hint_under_plan_access_names_api_key_billing`: for every `ErrorClass`, `plan_pause_hint` holds none of `key`, `console`, `setup`, `api` or `openai`, in any letter case. `hint(PlanLimit, true, true)` is the only text that names the flag.
 - `several_stopped_tasks_are_named_once_each`: two tasks, one still paused: `task t3 is paused and task t5 paused (since cancelled)`.
-- `a_paused_lead_with_a_stopped_task_gets_the_leads_remedy`: outcome `Paused { PlanLimit }`, the lead on the plan, and a report with `t3` paused on `PlanLimit`: the line is the fourth row of the table, with `To continue:` and without `sidekick.model`. `exit_code` is 7.
+- `a_paused_lead_with_a_stopped_task_gets_the_leads_remedy`: outcome `Paused { PlanLimit }`, the lead on the plan, and a report with `t3` paused on `PlanLimit`: the line is the fourth row of the table, with `To continue:` and without `sidekick.model`. `exit_code` is 7. The JSON is `{"stopped": "plan_limit", "tasks": ["t3"], "lead": true}`.
+- `a_lead_and_a_task_stopped_for_different_causes_each_get_their_own_remedy` (D28): a report with `t3` paused on `PlanLimit`, outcome `Paused { SignInEnded }`, the lead on the plan, a key, `SignInFix::Login`. Then:
+  - the view's `lead` is `SignInEnded` and its `cause` is `PlanLimit`;
+  - the line is exactly the first line of the table's row for this case, with the session's id. It holds `buy usage` once, before `Also:`, and `run fusor login` once, after it. It does not hold `carrying on`;
+  - with `SignInFix::Reconsent` the second clause ends `For that: run fusor login --reconsent.`; with `OtherAccount`, `For that: start a new session to use the account ChatGPT is signed in to now.`;
+  - the JSON is `{"stopped": "plan_limit", "tasks": ["t3"], "also": {"stopped": "sign_in_ended", "tasks": [], "lead": true}}`;
+  - `exit_code` is 7;
+  - with the causes the other way round (the task on `SignInEnded`, the lead on `PlanLimit`) the line is the row's second line, and `lead` is in the `also` object for `plan_limit`;
+  - with `t3` on `PlanLimit`, `t5` on `SignInEnded` and the lead on `SignInEnded`: the second clause is ` Also: ChatGPT sign-in ended; task t5 is paused and the lead is paused. For that: run fusor login.`
+  - **It fails first** against a view with one cause and a flag: there the line gives the limit's remedy under `To continue:` and never names `fusor login`.
 - `two_causes_each_get_their_own_tasks_and_remedy`: `t3` stopped on `PlanLimit`, then `t5` on `SignInEnded`: the line is the first cause's sentence naming `t3` only, then ` Also: ChatGPT sign-in ended; task t5 is paused. For that: run fusor login.` `buy usage` appears once, before `Also:`. The JSON is `{"stopped": "plan_limit", "tasks": ["t3", "t5"], "also": {"stopped": "sign_in_ended", "tasks": ["t5"]}}`. With the causes in the other order the clauses swap.
 - `a_used_up_dollar_budget_says_plan_turns_stop_too` (correction 21): `budget_note(BudgetReached, true)` is `the dollar budget is used up; plan turns are stopped too`. It is `None` for `(BudgetReached, false)`, and for every other outcome with `true`.
 - `a_key_run_has_no_plan_line_and_no_plan_fields` (pin): a report with `paused: [(t3, CreditsExhausted)]` and no plan field: `plan_stop` is `None`; `paused_task_lines` is `task t3 paused: credits_exhausted; add credits`; the JSON has no `plan_access` key and `fix` is `add credits`; `budget_note` is `None` for a key lead whose budget was reached.
@@ -1128,8 +1188,8 @@ The last command prints nothing.
 
 - **Its first sentence says the feature is not here yet:** what follows applies to a run whose OpenAI requests use a ChatGPT sign-in, which arrives with `fusor login`; until a release has that command, no run is affected.
 - Nothing is asked and the access never changes in `-p`.
-- The stderr line, quoted once, with its other forms named: the lead paused, a task since cancelled, two causes.
-- `fusor.plan_access`, with `stopped`, `tasks` and `also`; and `fusor.plan_usage`, with its keys.
+- The stderr line, quoted once, with its other forms named: the lead paused, a task since cancelled, two causes, the lead paused for another cause than a task.
+- `fusor.plan_access`, with `stopped`, `tasks`, `lead` and `also`; and `fusor.plan_usage`, with its keys.
 - **The totals:** `total_cost_usd`, `usage`, `fusor.cost_by_model` and `fusor.model_usage` count metered requests only. A run paid wholly by the plan reports `total_cost_usd` 0.0; that zero means no metered spend, and the stderr cost line says `metered` beside it.
 - **`stream-json`:** the line for a turn paid by the plan carries `"billing": "plan"`, a `cost_usd` of `0` that is a placeholder and not a price, and `"max_tokens": null` in its `request`.
 - **Budgets:** `--max-budget-usd` does not count plan turns. A budget that metered spend has already used up still stops the run, and stderr then says `the dollar budget is used up; plan turns are stopped too`.
@@ -1177,13 +1237,13 @@ The last command prints nothing.
 
 # Part 4e: the session loop
 
-**Base:** `main` after 4d merges and after the picker's part 2c; after 2d too if 2d is open when this part is ready ("Merge order"). **Estimate:** about 730 changed lines (about 165 of code, about 565 of tests), up to 980. **Needs from the integrator:** which of the named lines of `session.rs` have moved (the merge-order section gives 2c's shifts), and whether 2d has merged.
+**Base:** `main` after 4d merges and after the picker's part 2c; after 2d too if 2d is open when this part is ready ("Merge order"). **Estimate:** about 960 changed lines (about 195 of code, about 765 of tests), up to 1,280. If it passes 1,300 the builder stops and reports; the cut would be between Tasks 4e.2 and 4e.3. **Needs from the integrator:** which of the named lines of `session.rs` have moved (the merge-order section gives 2c's shifts), and whether 2d has merged.
 
 ## 4e files
 
 | File | Change |
 |---|---|
-| `crates/fusor-agent/src/session.rs` | `billed`; the four charge sites; `request_meta`; the arm for a lead's wait; `AccessSwitch`, its field, its handle, `set_provider` and a few lines in the loop. |
+| `crates/fusor-agent/src/session.rs` | `billed`; the four charge sites; `request_meta`; the arm for a lead's wait and `plan_stop`; `Compacted::PlanStopped`, the two classes in `compact`, one arm in the overflow branch and one pattern in `switch_before_request`; `AccessSwitch`, its field, its handle, `set_provider` and a few lines in the loop. |
 | `crates/fusor-agent/src/inbox.rs` | `Pause::PlanStopped(ErrorClass)` (38 to 53). |
 | `crates/fusor-agent/src/lib.rs` | Re-export `AccessSwitch`. |
 | `crates/fusor-supervisor/src/review.rs` | One arm: the new reason ends a sidekick's wait as `EndTurn` and `Interrupted` do (line 637). A trial build found this the only exhaustive match on `Pause`. |
@@ -1227,17 +1287,12 @@ Nothing else changes. `live.rs` does not change: no live event is added or alter
 **Change.**
 
 - `Pause::PlanStopped(ErrorClass)`, with a comment: a lead on the plan stopped for `sign_in_ended` or `plan_limit`; the wait returns events to send the same request again.
-- One arm in `drive`, placed after the undo's arm and the overflow's (1285 to 1322) and before the last arm (line 1323):
+- One arm in `drive`, placed after the undo's arm and the overflow's (1285 to 1322) and before the last arm (line 1323), and one private function that holds what a plan stop does. The overflow branch calls the same function (below), so the two cannot drift.
 
   ```rust
-  // A lead in a chat waits for the person at a plan stop, then sends the request again.
-  (Err(e), None)
-      if self.cfg.role == AgentRole::Lead
-          && !self.policy.unattended
-          && matches!(e.class, ErrorClass::SignInEnded | ErrorClass::PlanLimit) =>
-  {
-      let why = Pause::PlanStopped(e.class.clone());
-      if let Some(o) = self.pause(why, stopped_by(e.class), cancel).await {
+  // A plan stop of the lead's own request.
+  (Err(e), None) if matches!(e.class, ErrorClass::SignInEnded | ErrorClass::PlanLimit) => {
+      if let Some(o) = self.plan_stop(e.class, cancel).await {
           return Ok(o);
       }
       resend = true;
@@ -1245,8 +1300,45 @@ Nothing else changes. `live.rs` does not change: no live event is added or alter
   }
   ```
 
-  `pause` (1403 to 1437) is used as it is: with no inbox it returns the stop at once; it queues the events a wait returns, which the next request carries (`flush`, line 1092).
-- **The answer that came first.** Task 4e.3 adds three lines at the top of this arm's body, before `pause` is called: when the access switch holds a key client that this session's provider is due to take (`self.access.due(&self.provider)` is `Some`), set `resend = true` and `continue`, with no wait. The next pass takes the key client after `flush` and sends the same request there. It cannot loop: once the client is taken, `due` is `None`.
+  ```rust
+  /// What a plan stop does, of the request itself or of an overflow's summary. `None`
+  /// when the same request is to be sent again; otherwise the outcome to end with.
+  /// Only a lead in a chat waits for the person.
+  async fn plan_stop(
+      &mut self,
+      class: ErrorClass,
+      cancel: &CancellationToken,
+  ) -> Option<TurnOutcome> {
+      let stop = stopped_by(class.clone());
+      if self.cfg.role != AgentRole::Lead || self.policy.unattended {
+          return Some(stop);
+      }
+      self.pause(Pause::PlanStopped(class), stop, cancel).await
+  }
+  ```
+
+  `pause` (1403 to 1437) is used as it is: with no inbox it returns the stop at once; it queues the events a wait returns, which the next request carries (`flush`, line 1092). For a sidekick and for an unattended lead the outcome is the one the last arm gives today, `Paused { class }`.
+- **The answer that came first.** Task 4e.3 adds three lines to `plan_stop`, before `pause` is called: when the access switch holds a key client that this session's provider is due to take (`self.access.due(&self.provider)` is `Some`), return `None`, with no wait. The next pass takes the key client after `flush` and sends the same request there. It cannot loop: once the client is taken, `due` is `None`.
+- **The answer that comes just after that check** is the inbox's to catch, not the session's: between the check and the inbox's wait the session runs no code that could read the handle again. Task 4f.3 makes the go-ahead a kept flag that the wait reads after it has registered (D27).
+- **A plan stop during a summary** (D29; central design, 3, the table of places). Four small changes, all in `session.rs`:
+  - `Compacted` (line 2298) gains `PlanStopped(ErrorClass)`. It can no longer be `Copy`; nothing copies it. Its uses match on it or compare it with `==` (line 1105).
+  - In `compact`, the `Err(e)` arm (1589 to 1611): for the two classes the attempt is logged as any failed attempt is (and marked, Task 4e.1). The function then returns `Compacted::PlanStopped(class)`, after the same `CompactionDone { accepted: false }` it shows for a rejection, and **without** setting `compact_failed` (line 1647). It does so for every reason and every role; the caller decides.
+  - The overflow branch (1306 to 1321) gains one arm:
+
+    ```rust
+    // The summary never ran, so the next overflow gets its own attempt.
+    Compacted::PlanStopped(class) => {
+        self.overflowed = false;
+        if let Some(o) = self.plan_stop(class, cancel).await {
+            return Ok(o);
+        }
+        resend = true;
+        continue;
+    }
+    ```
+
+    The request sent again overflows again and the summary is tried again: on the plan if the person bought usage or signed in, on the key if they chose it.
+  - In `switch_before_request` (line 880) the pattern becomes `Compacted::Rejected | Compacted::PlanStopped(_)`. The threshold check (1096 to 1109) is not edited: it compares with `Interrupted` only. In both places the loop goes on to the request, which meets the stop itself and reaches the arm above.
 - `review.rs:637`: the new reason joins `Pause::EndTurn | Pause::Interrupted`.
 - `pause` itself has one match on the reason (line 1426): an empty answer waits again only for `EndTurn` and `Interrupted`. The new reason is not added there: an empty answer to it is the go-ahead.
 - Nothing else answers the new reason. The chat's inbox passes it to the supervisor's or returns `None` (`chat_inbox.rs:251` to `256`), and the supervisor's wait hands over the events it holds, or else ends on anything but an end of turn (`supervisor.rs:3380` to `3386`). So until 4f a chat still ends on these two classes, as it does today, once the supervisor has no event left for the lead.
@@ -1259,8 +1351,18 @@ Nothing else changes. `live.rs` does not change: no live event is added or alter
 - `a_wait_that_returns_nothing_ends_the_run_as_paused`: the inbox answers `None`: the outcome is `Paused { PlanLimit }`, as without the arm.
 - `a_sidekick_on_the_plan_never_waits`: with `role: Sidekick` and an attended policy, the outcome is `Paused` at once and `wait` was not called with the new reason.
 - `a_key_lead_never_waits_on_a_pause_class` (pin): an attended key lead with a `CreditsExhausted` error ends with `Paused` and its inbox never saw the new reason. `pause_class_ends_with_paused` (line 592) passes unedited.
+- `a_plan_limit_during_an_overflow_summary_waits_and_does_not_fail_the_run` (D29). An attended plan lead with the recording inbox. Script: a turn that calls a tool, so one request has succeeded; then a `ContextOverflow` error; then, for the summary's request, a `PlanLimit` error. The inbox answers the wait with no events. Then: `ContextOverflow` again for the request sent again, a short summary, and a completed turn. Then:
+  - the inbox saw `Pause::PlanStopped(PlanLimit)` once;
+  - the outcome is `Completed`;
+  - the log holds two `compaction_started` records with reason `overflow`; the first is followed by a marked `provider_error` of class `plan_limit`, the second by the summary's turn and a `history_replaced`;
+  - the same with `SignInEnded`;
+  - the same script for an unattended plan lead, cut after the `PlanLimit`: the outcome is `Paused { PlanLimit }` and `wait` was never called.
+  - **It fails first:** before the change both outcomes are `Failed { ContextOverflow }` and the inbox never sees the reason.
+- `a_plan_stop_during_a_threshold_summary_does_not_switch_compaction_off`: an attended plan lead with a low `compact_at`. Script: a turn that calls a tool; `PlanLimit` for the threshold summary; `PlanLimit` for the request; the inbox answers with no events; a turn that calls a tool, for the request sent again; then a short summary and a completed turn. Then: the inbox saw the reason once; the log holds a second `compaction_started` with reason `threshold`, and it was accepted. **It fails first:** before the change there is no second one, because the first switched compaction off.
+- `a_plan_stop_during_a_summary_for_a_model_change_drops_the_change_and_the_lead_still_waits`: an attended plan lead. A change to another model is asked for through the session's `model_switch()` with `compact_always`. Script: `PlanLimit` for the summary; `PlanLimit` for the request; the inbox answers with no events; a completed turn. Then: the live channel carried `ModelSwitchDropped` with `SwitchDrop::CompactionFailed`; the lead's model is the old one; the inbox saw the reason once; the outcome is `Completed`.
+- `a_plan_stop_on_a_trial_request_keeps_the_undo`: an attended plan lead whose model was changed, so an undo is kept. Script: `PlanLimit` for the first request on the new model; the inbox answers with no events; `ContextOverflow` for the request sent again; a completed turn. Then: the inbox saw the reason once; after the overflow the lead is back on the old model, and the last request was sent on it.
 
-**Run:** `cargo test --locked -p fusor-agent --test lead_loop -- a_lead_on_the_plan an_attended_plan_lead a_message_sent_during a_wait_that_returns a_sidekick_on_the_plan a_key_lead_never pause_class`.
+**Run:** `cargo test --locked -p fusor-agent --test lead_loop -- a_lead_on_the_plan an_attended_plan_lead a_message_sent_during a_wait_that_returns a_sidekick_on_the_plan a_key_lead_never a_plan_limit_during a_plan_stop_ pause_class`.
 
 ### Task 4e.3: the access switch
 
@@ -1298,7 +1400,7 @@ pub struct AccessSwitch {
   Today nothing assigns `self.provider` after `open` (the session keeps its provider, `session.rs:401`). The picker's part 2d adds an assignment in `switch_model` (line 919), for a change's client and for the client an undo gives back. **That assignment must call `set_provider`.** If 2d has merged, this task changes it. If not, 2d's builder is told, and 4g's guard fails on any other assignment.
 - In `drive`, after `self.flush()?` (line 1092) and before `switch_before_request`: `if let Some(key) = self.access.due(&self.provider) { self.set_provider(key); }`. `compact` needs no change: it reads `self.provider`.
 - The key client is kept when the lead is at another provider. It is never applied to that provider. It applies later if the lead moves to the key client's provider, through `set_provider`.
-- The three lines of Task 4e.2's arm that send again without a wait when `due` is `Some`.
+- The three lines of `plan_stop` (Task 4e.2) that send again without a wait when `due` is `Some`.
 - No log event and no live event. The records that follow show it: they have no mark.
 
 **Tests,** in `lead_loop.rs`:
@@ -1306,7 +1408,7 @@ pub struct AccessSwitch {
 - `a_session_running_at_the_answer_keeps_its_marking_and_a_plan_lead_moved_to_the_key_is_priced` (spec), the session's half. A plan lead with an inbox, and a second scripted provider with the same id, not on the plan. First request: a plan turn that calls a tool. Then the test calls `to_key` with the second provider. Then: the next request reaches the second provider and not the first; its `model_turn` has no `billing` key, a number for `max_tokens`, the model's own tier, and `cost_usd` equal to `turn_cost`; the meter's `spent` equals that cost; the first turn's record is still marked; `on_plan()` was true before and is false after. With a budget below that cost, the request after it is not sent and the outcome is `BudgetReached`: the budget counts again.
 - `a_key_client_for_another_provider_is_kept_and_never_applied_to_this_one`: `to_key` with a provider whose id differs from the lead's: every later request still goes to the first provider and is marked, and `on_plan()` stays true.
 - `a_paused_plan_lead_goes_on_under_the_key`: script `PlanLimit` on the plan provider; during the wait the inbox's answer calls `to_key` and returns no events; the retried request reaches the key provider and is priced.
-- `an_answer_given_while_the_request_was_in_flight_is_not_lost`: an attended plan lead with the recording inbox. The plan provider is a small one written in the test: it reports `Plan`, holds its first request until the test releases it, as `HeldProvider` does (`fake.rs:126`), and then fails it with `PlanLimit`. While the request is held the test calls `to_key`. The request is then released. Then: the inbox's `wait` was never called with `Pause::PlanStopped`; the next request reaches the key provider, with the same messages, and is priced; the outcome is `Completed`. Without the three lines the test hangs in the wait; it runs under a timeout so that it fails instead.
+- `an_answer_given_while_the_request_was_in_flight_is_not_lost`: an attended plan lead with the recording inbox. The plan provider is a small one written in the test: it reports `Plan`, holds its first request until the test releases it, as `HeldProvider` does (`fake.rs:126`), and then fails it with `PlanLimit`. While the request is held the test calls `to_key`. The request is then released. Then: the inbox's `wait` was never called with `Pause::PlanStopped`; the next request reaches the key provider, with the same messages, and is priced; the outcome is `Completed`. Without the three lines the test hangs in the wait; it runs under a timeout so that it fails instead. This test covers an answer given during the request. An answer given after the check and before the wait is the inbox's, and its test is in Task 4f.3.
 - `a_session_with_no_switch_keeps_its_provider`: a key session in which nothing calls the handle sends every request to its own provider, and `on_plan()` is false throughout.
 - **Only when the picker's part 2d is in this part's base** (else 2d's builder writes it, named here so that it is not lost): `after_the_key_a_change_to_that_provider_takes_the_key_client_whatever_client_it_carried`. A lead on an Anthropic fake. `to_key` with an OpenAI fake that is not on the plan. Then a change to `openai:gpt-6-luna` whose `SwitchRequest.provider` is a second OpenAI fake that is on the plan. At the next turn the request reaches the key fake and not the plan fake, and its record has no mark. The same when the change was asked for before `to_key`. And an undo: a plan lead at OpenAI changes to an Anthropic model, the person's key is given with `to_key`, the first Anthropic request is refused for size, and the resend goes to the key fake, not to the plan client the `Undo` kept.
 
@@ -1324,7 +1426,7 @@ cargo build --locked --workspace --tests
 cargo build --locked --release -p fusor-code
 cargo test --locked -p fusor-agent --lib
 cargo test --locked -p fusor-agent --test rebuild
-cargo test --locked -p fusor-agent --test lead_loop -- a_plan_ a_key_ a_lead_on_the_plan an_attended_plan_lead a_message_sent_during a_wait_that_returns a_sidekick_on_the_plan a_session_ an_answer_given a_dollar_budget a_paused_plan_lead pause_class every_turn_logged failed_attempt_usage budget_
+cargo test --locked -p fusor-agent --test lead_loop -- a_plan_ a_key_ a_lead_on_the_plan an_attended_plan_lead a_message_sent_during a_wait_that_returns a_sidekick_on_the_plan a_session_ an_answer_given a_dollar_budget a_paused_plan_lead a_plan_limit_during a_plan_stop_ pause_class every_turn_logged failed_attempt_usage budget_
 git status --short -- Cargo.toml Cargo.lock crates/fusor-policy crates/fusor-store crates/fusor-provider crates/fusor-protocol crates/fusor-code crates/fusor-tui crates/fusor-agent/src/live.rs crates/fusor-agent/src/rebuild.rs
 ```
 
@@ -1339,28 +1441,31 @@ The last command prints nothing.
 - A wait for any class but the two, for a sidekick, or in an unattended session.
 - A change to `stopped_by`, to the retry driver or to what a transient error does when its retries run out (correction 10).
 - A log event or a live event for the switch.
-- Any edit inside `switch_before_request`, or to the two request literals. In `switch_model`, only the call of `set_provider`, and only if the picker's 2d has put an assignment there.
+- Any edit inside `switch_before_request` beyond the one pattern at line 880, or to the two request literals. Any edit of the threshold check.
+- Keeping a model change that waits when its summary met a plan stop. It is dropped, as for any failed summary.
+- A summary by a sidekick. In `switch_model`, only the call of `set_provider`, and only if the picker's 2d has put an assignment there.
 - Any change to the budget check.
 - Relaxing the price check in `Session::open` (correction 17).
 
 ## 4e: how the reviewer checks it
 
-1. `git diff` against this part's base, for `session.rs`: `billed`; the reads of `access`; the four charge sites; `request_meta`; one arm; the handle, its field, `set_provider` and the lines after `flush`. No other statement changed. The budget checks at the top of the loop and before each retry are not in the diff.
+1. `git diff` against this part's base, for `session.rs`: `billed`; the reads of `access`; the four charge sites; `request_meta`; one arm and `plan_stop`; `Compacted::PlanStopped`, its return from `compact`, one arm in the overflow branch and one pattern in `switch_before_request`; the handle, its field, `set_provider` and the lines after `flush`. No other statement changed. The budget checks at the top of the loop and before each retry are not in the diff.
 2. The access is read from `self.provider` at each request. `git grep -n "\.access()" crates/fusor-agent/src/session.rs` shows two reads, in `drive` and in `compact`, and no value kept in a field.
 3. Make `billed` return the priced cost for `Plan` for a moment: the session's half of `a_plan_turn_or_failed_plan_attempt_adds_nothing_to_any_dollar_sum` fails on the budget. Restore it.
-4. Remove `!self.policy.unattended` from the arm for a moment: `a_lead_on_the_plan_exits_4_at_a_plan_limit_with_no_task_left` fails. Restore it. Remove the role check: `a_sidekick_on_the_plan_never_waits` fails. Restore it.
+4. Remove the `unattended` check from `plan_stop` for a moment: `a_lead_on_the_plan_exits_4_at_a_plan_limit_with_no_task_left` fails. Restore it. Remove the role check: `a_sidekick_on_the_plan_never_waits` fails. Restore it. The arm and the overflow branch both call `plan_stop`; neither calls `pause` with the new reason itself.
 5. The key client is applied only when the ids match, and only between requests. It is never taken out of the handle. `git grep -n "self.provider = " crates/fusor-agent/src/session.rs` shows one line, inside `set_provider`.
 6. Remove the three lines that send again without a wait for a moment: `an_answer_given_while_the_request_was_in_flight_is_not_lost` fails on its timeout. Restore them.
-7. `mark_plan` is called at every site where a `Plan` attempt is logged: the retry closure, the turn's end, and both branches of `compact`. Remove the call from the retry closure for a moment: `a_session_with_only_failed_plan_attempts_still_has_the_plan_flag` fails. Restore it.
-8. `a_key_session_logs_the_same_fields_and_charges_as_before` and `a_metered_record_is_unchanged` pass unedited. So do `every_turn_logged_with_usage_and_cost` (line 1077) and `failed_attempt_usage_counts_toward_spend` (line 1140).
-9. `git grep -n "to_key(" -- crates ':!crates/fusor-agent'` prints nothing.
-10. Nothing under "4e: out of scope" appears in the diff.
+7. **A stop during a summary.** Make `compact` return `Rejected` for the two classes for a moment: `a_plan_limit_during_an_overflow_summary_waits_and_does_not_fail_the_run` fails with `Failed { ContextOverflow }`. Restore it. Let the two classes set `compact_failed` for a moment: `a_plan_stop_during_a_threshold_summary_does_not_switch_compaction_off` fails. Restore it. In the overflow branch, `overflowed` is cleared before `plan_stop` is called.
+8. `mark_plan` is called at every site where a `Plan` attempt is logged: the retry closure, the turn's end, and both branches of `compact`. Remove the call from the retry closure for a moment: `a_session_with_only_failed_plan_attempts_still_has_the_plan_flag` fails. Restore it.
+9. `a_key_session_logs_the_same_fields_and_charges_as_before` and `a_metered_record_is_unchanged` pass unedited. So do `every_turn_logged_with_usage_and_cost` (line 1077) and `failed_attempt_usage_counts_toward_spend` (line 1140).
+10. `git grep -n "to_key(" -- crates ':!crates/fusor-agent'` prints nothing.
+11. Nothing under "4e: out of scope" appears in the diff.
 
 ---
 
 # Part 4f: the row, its keys, `not now`, `try again`, and the lead's wait
 
-**Base:** `main` after 4e merges, and after the picker's part 2e if it is open ("Merge order"). **Estimate:** about 1,090 changed lines (about 440 of code, about 650 of tests), up to the 1,300 stop. If it passes 1,300 the builder stops and reports; the cut would be between Tasks 4f.2 and 4f.3. **Needs from the integrator:** which of the named lines of `app.rs`, `commands.rs` and `lib.rs` have moved; the two tests that need a supervisor.
+**Base:** `main` after 4e merges, and after the picker's part 2e if it is open ("Merge order"). **Estimate:** about 1,215 changed lines (about 470 of code, about 745 of tests), up to the 1,300 stop. If it passes 1,300 the builder stops and reports; the cut would be between Tasks 4f.2 and 4f.3. **Needs from the integrator:** which of the named lines of `app.rs`, `commands.rs` and `lib.rs` have moved; the two tests that need a supervisor.
 
 ## 4f files
 
@@ -1372,7 +1477,7 @@ The last command prints nothing.
 | `crates/fusor-tui/src/app.rs` | `App.plan_prompt`. The row's keys, before a held landing's (before line 327). The calls of `leave_front` (in `on_key`, lines 269 to 336; `prompt_shown`, 527; `on_paste`, 674). The arm for a lead's stop (before line 805). One hint in `status_hint` (1024 to 1043). |
 | `crates/fusor-tui/src/quit.rs` | One line: `leave_front` where the quit dialog opens (238). |
 | `crates/fusor-tui/src/render.rs` | The row, above a held landing's (150 to 153). |
-| `crates/fusor-tui/src/chat_inbox.rs` | The wait for a lead's stop (247 to 256); the go-ahead; two tests. |
+| `crates/fusor-tui/src/chat_inbox.rs` | `PlanGo`, the kept go-ahead. The wait for a lead's stop (247 to 256). Four tests. |
 | `crates/fusor-tui/src/commands.rs` | `Controls.plan_hooks` (25 to 45). `Controls::record`. `/sidekick` routed with hooks only (132 to 166). One line at the end of `status` (before 441). `leave_front` where the picker opens (205) and where its warning opens (248). |
 | `crates/fusor-tui/src/tests.rs`, `panel/tests.rs` | `plan_hooks: None` in the two `TuiLaunch` literals (137, 650). Two tests in `panel/tests.rs`. |
 | `crates/fusor-code/src/tui_cmd.rs` | `plan_hooks: None` in the `TuiLaunch` literal (238 to 269). 4g replaces it. |
@@ -1390,12 +1495,12 @@ The last command prints nothing.
 **The types.**
 
 - In `lib.rs`: `pub enum SignInCause { NotSignedIn, OtherAccount, Refused, ClientDropped, PlanUsageWithdrawn, Unreadable }` and `pub struct PlanHooks { pub cause: Arc<dyn Fn() -> Option<SignInCause> + Send + Sync> }`. The comment on `PlanHooks`: what the chat needs to ask about plan access, built by `fusor-code`; `None` when the session did not launch on the plan.
-- In `plan_prompt.rs`: one slot per cause, each `Never`, `Pending` or `Dismissed`, holding the tasks named, whether the lead is the one paused, and for a sign-in the cause read from the hook. An order of raising, oldest first. Where the keys are: `Out`, `Row`, `Usage` (after `b`). The supervisor's counter last read. Whether the key was chosen (always false in this part).
+- In `plan_prompt.rs`: one slot per cause, each `Never`, `Pending` or `Dismissed`, holding the tasks named, whether the lead stopped with this cause, and for a sign-in the newest cause read from the hook that is not "none". An order of raising, oldest first. Where the keys are: `Out`, `Row`, `Usage` (after `b`). The supervisor's counter last read. Whether the lead is paused on the plan now, and with which cause: set by the lead's stop, cleared when the lead resumes. Whether the key was chosen (always false in this part).
 
 **The functions.**
 
-- `on_stops(&mut self, view: &PlanStops, sign_in: Option<SignInCause>) -> Vec<Raised>`: for each stop past the counter last read. A stop raises its cause when the slot is `Never`. A `Pending` slot gains the task and raises nothing. A `Dismissed` slot raises nothing. With the key chosen, it raises nothing and returns the task for a note.
-- `on_lead_stop(&mut self, cause, sign_in) -> Option<Raised>`: the same rule, and the slot remembers that the lead is paused.
+- `on_stops(&mut self, view: &PlanStops, sign_in: Option<SignInCause>) -> Vec<Raised>`: for each stop past the counter last read. A stop raises its cause when the slot is `Never`. A `Pending` slot gains the task and raises nothing. A `Dismissed` slot raises nothing. With the key chosen, it raises nothing and returns the task for a note. **A slot stands for every stop of its cause, so it takes what a later stop changes:** when `sign_in` is not "none" and gives another line than the one the slot holds (the table in "The central design", part 4), the slot takes it. For a `Pending` slot the function returns that as a change, and the chat writes one note with the new line. A `Dismissed` slot takes it in silence and shows it when it is brought back.
+- `on_lead_stop(&mut self, cause, sign_in) -> Option<Raised>`: the same rule; the slot remembers that the lead stopped with this cause, and the state remembers that the lead is paused now. `on_lead_resumed(&mut self)` clears the second. `lead_paused(&self) -> Option<PlanCause>` reads it.
 - `note(&Raised) -> String`: the transcript's wording, as "The central design", part 4. For a paused lead, `The lead is paused.` replaces `The lead is carrying on without the sidekick.`
 - `row(&self) -> Option<String>`: the oldest pending prompt's row, for the state the keys are in.
 - `takes_key(&self, key: &KeyEvent, completing: bool) -> bool`: a prompt is pending, and either the row is in front, or the key is Tab and the editor holds no command name.
@@ -1409,7 +1514,7 @@ The last command prints nothing.
 
 **Tests,** in `plan_prompt/tests.rs`, on the state alone:
 
-- `a_stop_raises_its_prompt_once_per_cause`: a first `PlanLimit` stop raises; a second while pending raises nothing and the row's note is not written again; after `NotNow` a third raises nothing; after `answered` a fourth raises again. A `SignInEnded` stop raises its own prompt beside a pending limit prompt, and the row shows the older one.
+- `a_stop_raises_its_prompt_once_per_cause`: a first `PlanLimit` stop raises; a second while pending raises nothing and the row's note is not written again; after `NotNow` a third raises nothing; after `answered` a fourth raises again. A `SignInEnded` stop raises its own prompt beside a pending limit prompt, and the row shows the older one. A second `SignInEnded` stop whose cause from the hook is another account, while the first's was "none": nothing is raised, the row's second sentence is now the other-account line, and one change is returned. A third with "none" changes nothing.
 - `the_row_takes_no_key_until_tab`: out of front, `takes_key` is false for every letter, Enter and Esc, and true for Tab; false for Tab while `completing`.
 - `a_tab_or_a_letter_pressed_too_soon_answers_nothing`: with `quiet` false, Tab is taken and the row stays out of front; in front, `b` with `quiet` false is taken and nothing changes; with `quiet` true it opens the usage state. `b` then `t` with `quiet` false on the second gives no `Act`.
 - `enter_esc_and_n_are_not_now_at_every_step`: in `Row` and in `Usage`, each of the three gives `NotNow` with `quiet` false, and the slot is `Dismissed`.
@@ -1432,7 +1537,7 @@ The last command prints nothing.
 - `on_key`, after the popup's lines (320 to 325) and before the landing's (327): when `!ctrl` and `self.plan_prompt.takes_key(&key, completing)`, call `on_key(key, quiet)` with the `quiet` already computed at line 265; run the `Act` if there is one (Task 4f.4; in this task a stub that only marks the slot); return when the key was taken. `completing` is line 326's value, moved above.
 - **`leave_front`, on every path that does not reach those lines** (central design, 4). In `on_key`: the repeat that `closed_by` swallows (269 to 275); the second Ctrl+C after Park (280 to 283); the quit dialog (285 to 288); the two Ctrl+C branches (289 to 296); the guarded approval (297 to 310); the approval prompt (311 to 314); the picker and its warning (315 to 318); the file popup when it takes the key (320 to 322); and beside `landings.clear_focus()` at line 336, for a key the row did not take. The simplest form is one call at the top of `on_key`'s body for every path but the row's own: the builder may write it so, as long as each path above is covered and a key the row takes does not call it. Outside `on_key`: in `prompt_shown` (line 527) and `on_paste` (line 674), beside `landings.clear_focus()`; where the picker opens (`commands.rs:205`), where its warning opens (`commands.rs:248`), and where the quit dialog opens (`quit.rs:238`).
 - `status_hint`: while the row is in front, `ChatGPT plan: choose a letter · Esc: not now`.
-- `render.rs`: the lines at 150 to 153 start with the plan row, wrapped, then the landing's. Nothing else in the file changes: the lines are drawn and counted as the landing's are. So the row is not drawn while an approval prompt is up (the `else` at line 254), and by then it has left the front.
+- `render.rs`: the lines at 150 to 153 start with the plan row, wrapped, then the landing's. Nothing else in the file changes: the lines are drawn and counted as the landing's are. So the row is not drawn while an approval prompt is up (the `else` at line 254), and by then it has left the front. Drawn this way the row can be pushed out by a full task panel, as a held landing's row can today (central design, 5). Nothing this part's row can answer changes who pays, so this part leaves it so. 4g reserves room for the confirmation and ties its `y` to the screen (Task 4g.2).
 - `lib.rs`: `TuiLaunch.plan_hooks`; `Controls.plan_hooks`; in `poll_tasks_with`, after the watcher's poll, `self.app.on_plan_stops(sup.plan_stops())` when there is a supervisor.
 
 **Tests,** in `plan_prompt/tests.rs`, with the chat helpers of `crate::tests` (`env`, `launch`, `chat`, `key`, line 1287) and `App::pause` (`app.rs:967`):
@@ -1454,21 +1559,33 @@ The last command prints nothing.
 
 **Change.**
 
-- `ChatInbox` gains `plan_go: Arc<Notify>` and `pub fn plan_go(&self) -> Arc<Notify>`, beside `steering` (148 to 151).
-- `wait` (247): before the `!turn_over` return, for `Pause::PlanStopped(_)`: wait for the first of the go-ahead, which returns `Some(Vec::new())`, and `next_or_queued(cancel)` (179 to 197), whose texts go through `deliver` (201 to 216) as after an interrupt. A quit, a closed channel or `cancel` returns `None`. The supervisor's own wait is not called for this reason. When the supervisor refuses every text the person sent (`deliver` returns an empty list, line 210), the wait goes on: a refused message is no go-ahead.
-- The go-ahead is given with `notify_waiters`, so one given while no lead waits is not kept for a later stop. That is right for `try again`: if the lead's request was in flight at the answer and then stops, the prompt is raised again, because the answer cleared its slot. For the key choice nothing is raised again, so the session itself must not wait: 4e's arm sends again at once when a key client is due. No go-ahead is needed there, and none can be lost.
+- **The go-ahead is a kept flag, not only a wake-up** (D27). `chat_inbox.rs` gains `pub struct PlanGo { given: AtomicBool, wake: Notify }` and `pub fn give(&self)`, which sets the flag and then calls `notify_waiters`. `ChatInbox` gains `plan_go: Arc<PlanGo>` and `pub fn plan_go(&self) -> Arc<PlanGo>`, beside `steering` (148 to 151).
+- `wait` (247): before the `!turn_over` return, for `Pause::PlanStopped(_)`, a loop. **Each pass registers first and checks second,** in this order:
+  1. it makes the `notified()` future of `wake`, pins it and enables it (`Notified::enable`), as the supervisor's own wait does (`supervisor.rs:3362` to `3364`);
+  2. it takes the flag (`swap(false)`); if the flag was set it returns `Some(Vec::new())`;
+  3. it waits for the first of that future, which returns `Some(Vec::new())`, and `next_or_queued(cancel)` (179 to 197), whose texts go through `deliver` (201 to 216) as after an interrupt. A quit, a closed channel or `cancel` returns `None`.
+
+  The supervisor's own wait is not called for this reason. When the supervisor refuses every text the person sent (`deliver` returns an empty list, line 210), the loop goes round: a refused message is no go-ahead, and the next pass registers and checks again. The flag is cleared on every return, whatever ended the wait.
+- **Why the order.** The session decides to wait (`plan_stop`, 4e) and only then calls the inbox, and the chat handles keys on another task. An answer can land between the two. Given before step 1, it is found by step 2. Given between steps 1 and 2, step 2 finds it. Given after step 2, the enabled future is woken. No point is left where it wakes nobody.
+- **Who gives it.**
+  - `try again` gives it only when the prompt's state says the lead is paused now (`lead_paused`, Task 4f.1): the chat has handled the lead's `Paused(Pause::PlanStopped(_))` and no `Resumed` since. The session shows `Paused` before it calls the inbox (`session.rs:1416` to `1418`), so that covers a lead that is about to wait. If the chat has not yet seen the lead's stop, the answer came first as far as the person could tell: the stop then raises the prompt again, because the answer cleared its slot, and the lead waits with the row up. This is as before.
+  - The key choice (4g) gives it always. After it nothing is raised again, so a lead that stops just then must find the go-ahead waiting. A lead whose request was in flight is covered by `plan_stop`'s own check (4e) and does not wait at all.
+- **A flag nobody took.** It can stay set in two ways: the key was chosen while no lead waited, or a message and `try again` reached a waiting lead together. It makes at most one later wait return at once: the lead sends its request once more and, if the stop holds, stops again and waits. No dollars are spent. After the key choice no such wait can come (central design, 5).
 - `App::on_live`, a new arm before the catch-all for other pauses (line 805): for `Paused(Pause::PlanStopped(class))`:
   - close the open answer as other pauses do; `interrupting` is false;
   - a send-now that was waiting is sent, as at an end of turn (752 to 756); otherwise the chat is ready unless queued messages will resume the lead (757 to 761);
-  - read the hook's cause for a sign-in; `on_lead_stop`; write the note; journal the lead's stop (`Controls::record`, Task 4f.4);
+  - read the hook's cause for a sign-in; `on_lead_stop`, which also marks the lead as paused now; write the note; journal the lead's stop (`Controls::record`, Task 4f.4);
   - the notice: `the lead is paused: ChatGPT plan limit reached. Tab answers. A message tries again.` (or `ChatGPT sign-in ended`). The notice is written whether or not a prompt was raised, so a paused lead is never silent. When no row is up for the cause (it was dismissed, or the key was chosen), `Tab answers.` is left out.
+- `App::on_live`, in the arm for `LiveEvent::Resumed` (line 807): `on_lead_resumed`.
 - `Chat::start` gives the prompt the inbox's `plan_go()` before the inbox goes to the session (near line 574).
 
 **Tests.**
 
 - In `chat_inbox.rs`'s tests, beside the two there:
-  - `a_plan_stop_waits_for_the_go_ahead_a_message_or_a_quit`: the wait is pending; `notify_waiters` ends it with an empty list. A message ends it with that message. A quit ends it with `None`. A go-ahead given before the wait starts does not end it.
+  - `a_plan_stop_waits_for_the_go_ahead_a_message_or_a_quit`: the wait is pending; `give` ends it with an empty list. A message ends it with that message. A quit ends it with `None`.
   - `a_plan_stop_takes_messages_queued_while_the_lead_worked`: a queued message ends the wait at once, with that message.
+  - `a_go_ahead_given_just_before_the_wait_is_not_lost` (D27): `give` is called, and only then `wait(Pause::PlanStopped(PlanLimit))`. The wait returns `Some` of an empty list, under a timeout. A second wait is pending: the flag was taken, so one go-ahead ends one wait. **It fails first** against a wait that only awaits `notified()` after a `notify_waiters`: that one hangs until the timeout.
+  - `the_lead_does_not_hang_when_the_answer_lands_between_its_stop_and_its_wait`. This is the gap itself, with a real session. The session is built from the dependencies `launch` builds (`tests.rs:77`), with a plan provider scripted `PlanLimit` and then an answer. Its inbox is a small wrapper written in the test around a real `ChatInbox`: the wrapper's `wait`, the first time it is called with `Pause::PlanStopped`, calls `plan_go().give()` and only then calls the real `wait`. So the go-ahead lands after the session decided to wait and before the inbox is waiting. Then, under a timeout: the second request is sent, with the first's messages, and the outcome is `Completed`. No message was sent to restart the lead.
 - In `plan_prompt/tests.rs`:
   - `a_plan_lead_pauses_and_a_message_tries_again`: a lead built with `FakeProvider::on_plan()`, attended; script: a `PlanLimit` error, then an answer. After the first message: the chat is not busy; the row is up; the note says `The lead is paused.`; the notice is the text above. A second message: the lead's second request holds both messages; the answer is shown; the chat is ready.
   - `a_second_stop_of_a_paused_lead_raises_nothing_new`: the script fails twice: after the second message the note is in the transcript once and the row is the same.
@@ -1486,7 +1603,7 @@ The last command prints nothing.
 - `Controls::record(&self, e: &JournalEntry) -> Result<(), String>`: with no supervisor, `store.journal_append(&self.lock, e)`, as `switch_mode` writes (`commands.rs:351` to `354`). With one, the supervisor's matching method (4c). The methods of 4c journal their own entry, so `record` is for a lead's stop and for `NotNow`.
 - `plan_prompt::run(app, act)`:
   - `NotNow(cause)`: `record` the answer; a failed write is a notice and the row is dismissed all the same; note `ChatGPT plan: not now`.
-  - `TryAgain(cause)`: with a supervisor, `reopen_plan_delegation(cause, PlanAnswer::TryAgain)`; without, `record` the answer. A failure is a notice, and the prompt stays pending. On success: `answered(cause)`; the go-ahead is given; note `ChatGPT plan: trying again`.
+  - `TryAgain(cause)`: with a supervisor, `reopen_plan_delegation(cause, PlanAnswer::TryAgain)`; without, `record` the answer. A failure is a notice, and the prompt stays pending. On success: `answered(cause)`; when `lead_paused()` is `Some`, `plan_go.give()`; note `ChatGPT plan: trying again`. The go-ahead is read before `answered` clears anything.
 - `plan_prompt::status_lines(app) -> Vec<String>`, added at the end of `status`: nothing without hooks; else one line per cause that stopped: `not answered`, `not now`, or `trying again`.
 - `plan_prompt::bring_back(app)`: `bring_back`; with nothing to bring back, the note `No ChatGPT plan prompt is waiting. /model changes the lead's model.`
 - `commands::run`: `"/sidekick" if app.ctl.as_ref().is_some_and(|c| c.plan_hooks.is_some()) => plan_prompt::bring_back(app)`. The name is not added to `COMMANDS`.
@@ -1494,7 +1611,8 @@ The last command prints nothing.
 **Tests,** in `plan_prompt/tests.rs`:
 
 - `after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again` (spec), the chat's half, with a lead on the plan and no supervisor. Script: `PlanLimit` twice, then an answer. After the first stop: quiet Tab, quiet `b`: the row holds `https://chatgpt.com/settings/usage`. Quiet `t`: the journal holds `PlanAccessAnswer { PlanLimit, TryAgain }`; the row is gone; the lead's request is sent again with no new message. It stops again: the note is written a second time and the row is back. Quiet Tab, `b`, `t` again: the answer is shown.
-- The same name in `panel/tests.rs`, for the integrator, with a supervisor and a sidekick on the plan: `t` calls `reopen_plan_delegation`; `plan_stops().closed` is `None`; a second stopped task brings the row back.
+- The same name in `panel/tests.rs`, for the integrator, with a supervisor and a sidekick on the plan: `t` calls `reopen_plan_delegation`; `plan_stops().closed` is empty; a second stopped task brings the row back.
+- `try_again_gives_the_go_ahead_only_to_a_lead_the_chat_saw_stop`: a key lead that is working, and a `PlanStops` with one `PlanLimit` stop of a task. Quiet Tab, `b`, `t`: the inbox's flag is not set (read through a test-only `PlanGo::is_given`). With a plan lead paused at the limit, the same keys set it, and the lead's request is sent again.
 - `each_answer_and_a_leads_stop_are_journalled`: with no supervisor: a lead's stop writes `PlanAccessStopped { cause, tasks: [] }`; `not now` writes `NotNow`. No entry is written for `b`.
 - `not_now_changes_nothing_but_the_row`: after `not now`, no request is sent, the lead stays paused, and a message still tries again. That message's request goes to the plan provider again; when it stops again the notice is shown without `Tab answers.` and no second note is written.
 - `status_names_the_stop_and_the_answer`: `/status` has no plan line without hooks; with hooks, `ChatGPT plan: limit reached, not answered`, then after `not now`, `ChatGPT plan: limit reached, not now`.
@@ -1538,7 +1656,7 @@ The last command prints nothing.
 3. In `plan_prompt.rs`, the only keys that act with `quiet` false are Enter, Esc and `n`, and they only dismiss. Let `b` act without `quiet` for a moment: `a_tab_or_a_letter_pressed_too_soon_answers_nothing` fails. Restore it.
 4. Nothing in `plan_prompt.rs`, `app.rs` or `chat_inbox.rs` runs an `Act` except from `on_key`. No timer, no `Drop`, no path from a live event or a poll gives one.
 5. The prompt's code never cancels, interrupts or waits on the lead. `git grep -n "interrupt\|cancel" crates/fusor-tui/src/plan_prompt.rs` prints nothing outside comments and tests.
-6. The inbox's new wait uses `notify_waiters`, and returns `None` on a quit.
+6. In the inbox's new wait, each pass enables the `notified()` future before it reads the flag, and nothing is awaited between the two. `give` sets the flag before it calls `notify_waiters`. Every return clears the flag. A quit returns `None`. The order of the two is checked by reading: no test can land a go-ahead between them. Remove the flag's read for a moment: both tests hang until their timeout. Restore it.
 7. `/sidekick` is behind the hooks check. `COMMANDS` still has twelve entries.
 8. Read the notes and the rows by eye against section 7 and corrections 3 to 6.
 9. Nothing under "4f: out of scope" appears in the diff.
@@ -1547,16 +1665,16 @@ The last command prints nothing.
 
 # Part 4g: the key choice
 
-**Base:** `main` after 4f merges **and after the picker's part 2e** ("Merge order": this is the one part that waits for that track). **Estimate:** about 925 changed lines (about 290 of code, about 635 of tests), up to 1,230. If it passes 1,300 the builder stops and reports; the cut would be between Tasks 4g.3 and 4g.4. **Needs from the integrator:** one test with a supervisor; where 2e left `Controls.providers` and its two calls of the builder.
+**Base:** `main` after 4f merges **and after the picker's part 2e** ("Merge order": this is the one part that waits for that track). **Estimate:** about 1,120 changed lines (about 340 of code, about 780 of tests), up to the 1,300 stop. If it passes 1,300 the builder stops and reports; the cut would be between Tasks 4g.3 and 4g.4. **Needs from the integrator:** one test with a supervisor; where 2e left `Controls.providers` and its two calls of the builder.
 
 ## 4g files
 
 | File | Change |
 |---|---|
-| `crates/fusor-tui/src/lib.rs` | `PlanHooks.key`. `TuiLaunch.key_before`. `ChatEnd.key_chosen` and `Ended`'s two new fields. `TuiText.budget_note`. `Chat::start` puts the session's `access_switch()` in `Controls` and writes the note of Task 4g.4. The line a chat's end prints (375) gains the budget note. |
+| `crates/fusor-tui/src/lib.rs` | `PlanHooks.key`. `TuiLaunch.key_before`. `ChatEnd.key_chosen` and `Ended`'s two new fields. `TuiText.budget_note`. `Chat::start` puts the session's `access_switch()` in `Controls` and writes the note of Task 4g.4. The line a chat's end prints (375) gains the budget note. `on_event` (799 to 822) clears the confirmation's drawn flag on a resize. `draw_inner` (899 on) withdraws a confirmation that does not fit, and sets the flag after a frame that drew it. |
 | `crates/fusor-tui/src/commands.rs` | `Controls.access`. `Controls.openai_key`. `Controls::lead_provider`, and the two calls of the builder that 2e made go through it. |
-| `crates/fusor-tui/src/plan_prompt.rs`, `plan_prompt/tests.rs` | The offer; `k`; the confirmation, its note and its short row; the handler; the notes; the `/status` line; `moved_before`; the guard test; tests. |
-| `crates/fusor-tui/src/render.rs` | One test, in its tests module. No code. |
+| `crates/fusor-tui/src/plan_prompt.rs`, `plan_prompt/tests.rs` | The offer; `k`; the confirmation, its note, its short row, its drawn flag and its withdrawal; the handler; the notes; the `/status` line; `moved_before`; the guard test; tests. |
+| `crates/fusor-tui/src/render.rs` | The room reserved for an open confirmation in `render_cursor` (131 to 365). `confirm_fits`, beside `prompt_fits` (474). Two tests. |
 | `crates/fusor-tui/src/tests.rs`, `panel/tests.rs` | `key_before: false` in the two `TuiLaunch` literals. One test in `panel/tests.rs`. |
 | `crates/fusor-code/src/chatgpt/source.rs` | `plan_hooks`, which builds `fusor_tui::PlanHooks` from a source and a key provider. One test. The guard test's list gains one statement. |
 | `crates/fusor-code/src/tui_cmd.rs` | The `TuiLaunch` literal's `plan_hooks` comes from `plan_hooks` (238 to 269); `key_before`; `budget_note` in the `TuiText` literal (246 to 253); `chat` (line 205) and its loop (line 87) carry whether the last chat chose the key. |
@@ -1594,20 +1712,32 @@ The last command prints nothing.
 - A new state, `Confirm`, entered by a quiet `k`.
   - **Entering it writes the full confirmation into the transcript** as a note, the text of part 5, each time.
   - **Its row is the short one:** `Use your API key, metered?  [y]es [n]o`. A test holds its length at 40 characters or fewer.
-  - A quiet `y` gives `Act::UseKey(cause)`. `n`, Enter and Esc give `NotNow`. Any other key leaves the front, drops the confirmation and goes to the draft.
-- **`leave_front` drops `Confirm` as it drops `Usage`.** So everything that takes the row out of front (4f: an approval that appears, a paste, the picker, its warning, the quit dialog, any key handed elsewhere) also ends an open confirmation. A later `y` finds a plain row out of front and is typed into the draft.
+  - A quiet `y`, with the confirmation drawn (below), gives `Act::UseKey(cause)`. `n`, Enter and Esc give `NotNow`. Any other key leaves the front, drops the confirmation and goes to the draft.
+- **Room is reserved for the open confirmation** (D30; central design, 5), in `render.rs`.
+  - `render_cursor` wraps the confirmation's row at the area's width into lines of its own, apart from the landing's lines, where 4f put the plain row. With no confirmation open there are none, and every size below is today's.
+  - Their count is added to `reserved` (line 174), so the status leaves them room. It is taken from `available` (line 189) before the draft's rows (194), the panel's capacity (202) and the control rows (231) are sized. So the panel and the landing get what the confirmation leaves, not the other way round.
+  - They are drawn in rows of their own, directly above the draft and below the landing's row, the popup and the file list. `render_bottom` is not given them, so it cannot drop them.
+  - `pub fn confirm_fits(app: &App, area: Rect) -> bool`, beside `prompt_fits` (line 474): whether the draw would give every line of the confirmation a row. It is false when the area fails the draw's own size check (line 133); when an approval prompt, the picker or the quit dialog would be drawn in its place; and when fewer rows than the confirmation has lines are left above the status. The draw and this function size the rows with one shared function, so they cannot disagree.
+- **`y` counts only while the confirmation is drawn** (D30), in `plan_prompt.rs` and `lib.rs`.
+  - The prompt's state gains one flag, `confirm_drawn`. It is false when `Confirm` is entered.
+  - `draw_inner` (`lib.rs:899` on) clears it first. Then, with a confirmation open and before the transcript is flushed (line 958): when `confirm_fits` is false, it calls `plan_prompt::withdraw_confirm(app)`. After `term.draw` has returned without an error (line 961 to 963), with the confirmation still open, it sets the flag. A draw that fails leaves it clear.
+  - `on_event` (`lib.rs:799`) clears it on `Event::Resize`. The terminal sends a resize in order with the keys, so a `y` that follows a resize finds the flag clear until the next frame is drawn.
+  - `withdraw_confirm`: `leave_front`, then the transcript note of part 5: `The API key confirmation does not fit in this window, so it was closed. Nothing changed. Make the window larger, then press Tab and k.` The slot stays `Pending`. Nothing is journalled: it is not an answer.
+  - In `on_key`, in the `Confirm` state, a `y` with the flag clear is taken and does nothing: no `Act`, no change of state, nothing in the draft. `n`, Enter and Esc decline whether or not the flag is set.
+  - The chat draws only on its tick, when something changed (`lib.rs:1091` to `1095`), so two keys can arrive with no frame between them. The flag is what ties `y` to a frame, not the quiet second.
+- **`leave_front` drops `Confirm` as it drops `Usage`,** and clears the flag. So everything that takes the row out of front (4f: an approval that appears, a paste, the picker, its warning, the quit dialog, any key handed elsewhere) also ends an open confirmation. A later `y` finds a plain row out of front and is typed into the draft.
 - `run`, for `UseKey(cause)`, in this order:
   1. check `offers_key` again; if it no longer holds, a notice and nothing else;
   2. call the hook; an error is the notice `Could not use the API key: <error>. OpenAI stays on your ChatGPT plan.`;
   3. with a supervisor, `use_openai_key(cause, provider.clone())`; without, `Controls::record` of `PlanAccessAnswer { cause, UseKey }`; an error is the notice `Could not record the choice. OpenAI stays on your ChatGPT plan.`, and nothing else happens;
   4. `Controls.access.to_key(provider.clone())`, always, whatever the lead's model is now: the session keeps it and applies it to OpenAI only (4e);
   5. `Controls.openai_key = Some(provider)`, so `lead_provider` returns it for OpenAI from now on;
-  6. mark the key as chosen; every pending and dismissed prompt becomes `Never`; give the go-ahead to a paused lead;
+  6. mark the key as chosen; every pending and dismissed prompt becomes `Never`; `plan_go.give()`, always, whether or not the chat has seen the lead stop (D27; Task 4f.3);
   7. the note of part 5, with its sentence about a paused task when the supervisor's stops name one that is still paused.
 - `on_stops` and `on_lead_stop` already raise nothing once the key is chosen; a late task's stop is the note `Task t3 was still on your ChatGPT plan and has paused (ChatGPT plan limit reached). New tasks use your API key. The lead may cancel it and delegate again.`
 - `status_lines`: `ChatGPT plan: limit reached; you chose your API key for the rest of this session`.
 
-**Tests,** in `plan_prompt/tests.rs`. The lead is `FakeProvider::on_plan().with_id(ProviderId::OpenAi)` at a model with a price row in the test's table. The key provider is a second scripted provider with the same id, not on the plan; the hook counts its calls.
+**Tests,** in `plan_prompt/tests.rs`. The lead is `FakeProvider::on_plan().with_id(ProviderId::OpenAi)` at a model with a price row in the test's table. The key provider is a second scripted provider with the same id, not on the plan; the hook counts its calls. **In every test that confirms with `y`, the chat draws a frame between `k` and `y`** (its `draw`, as `render.rs:899` uses it), at a size that holds the confirmation.
 
 - `no_default_enter_esc_or_stray_key_selects_the_api_key` (spec). With the limit prompt up, each of these leaves the hook uncalled, the key provider with no request, the journal with no `UseKey` and the `/status` line without `API key`:
   - Enter, Esc and `n` with the row out of front (they go where they go today);
@@ -1617,13 +1747,29 @@ The last command prints nothing.
   - quiet Tab, quiet `k`, then Enter; then again with Esc; then with `n`; then with `x`;
   - quiet Tab, then `ky` typed as a word;
   - quiet Tab, quiet `k`, then `y` with no pause;
+  - quiet Tab, quiet `k`, `pause()`, then `y` with no frame drawn since `k`: the `y` is swallowed, the draft is empty and the confirmation is still open;
+  - quiet Tab, quiet `k`, a frame drawn in a window too small for the confirmation, `pause()`, then `y`: the `y` is in the draft, because the draw withdrew the confirmation;
+  - quiet Tab, quiet `k`, a frame drawn that shows it, then a resize event, `pause()`, then `y` before the next frame: the `y` is swallowed;
   - **the approval sequence:** quiet Tab, quiet `k`, so the confirmation is open; an approval prompt appears; `y` answers it; `pause()`; one more `y`. The approval was answered yes. The second `y` is in the draft. The row is the plain limit row, out of front. After that, a quiet Tab and a quiet `y`: `y` is a stray key, because the confirmation must be opened again with `k`;
   - **the same with a paste in place of the approval:** quiet Tab, quiet `k`, a paste of any text, `pause()`, `y`;
   - the same with the picker opened and closed, with its warning opened and closed, and with the quit dialog opened by Ctrl+D and closed by Esc, each followed by `pause()` and `y`;
   - a paste of `ky\n` at every one of those states (`on_paste`, `app.rs:673`);
   - the chat ending, by `/quit` and by a closed input stream, with the confirmation open.
 - `the_key_is_used_only_after_the_person_chooses_it_and_its_cost_is_metered` (spec). Script on the plan provider: a `PlanLimit` error. Then quiet Tab, quiet `k`: the row is the short confirmation and holds `metered`; the transcript holds the full confirmation once, with `OpenAI bills the key per token`, `dollar budgets count it` and `providers.openai.auth`. Quiet `y`: the hook was called once; the journal holds `PlanAccessAnswer { PlanLimit, UseKey }`; the lead's request goes again, to the key provider; the plan provider gets no further request; the `model_turn` record has no `billing` key and a `cost_usd` above zero; the meter's `spent` equals it; the note of part 5 is in the transcript; `/status` has the key line. With a budget below that cost, the next request is not sent: the budget counts again.
-- `the_confirmation_is_whole_on_a_narrow_and_on_a_short_terminal`, in `render.rs`'s tests, with their `draw` and `rows` helpers (the `draw` helper gains a width). The confirmation is open, a held landing's row is up as at line 807, the task panel has rows and the draft has three lines. Drawn at 40 columns and the live region's ten rows (`LIVE_HEIGHT`, line 19): one drawn row reads `Use your API key, metered?  [y]es [n]o`, whole. Drawn at 40 columns and ten rows with the row left out of the app, for contrast, nothing holds `[y]es`. The transcript holds the full confirmation note, and wrapped at 40 columns every word of it is there. A second assertion, with no drawing: the row's text is at most 40 characters and holds `metered`.
+- `the_confirmation_is_whole_on_a_narrow_and_on_a_short_terminal`, in `render.rs`'s tests, with their `draw` and `rows` helpers (the `draw` helper gains a width). **The panel is full:** the app has eight tasks, more than `panel::MAX_ROWS` (6), so the panel asks for all its rows. A held landing is up as at line 807, and at 40 columns its row wraps to two lines; the test asserts that it does. The draft has three lines. The confirmation is open.
+  - Drawn at 40 columns and ten rows (`LIVE_HEIGHT`, line 19): one drawn row reads `Use your API key, metered?  [y]es [n]o`, whole, and it is the row directly above the draft. `confirm_fits` is true.
+  - The same at 40 columns and every height from 3 to 16, the height a delegating chat's live region has (`LIVE_HEIGHT` and `MAX_ROWS`): the row is drawn whole each time.
+  - Drawn at 40 columns and ten rows with the row left out of the app, for contrast, nothing holds `[y]es`.
+  - **It fails first.** With the confirmation's lines put above the landing's and nothing reserved, as 4f draws the plain row, the frame at ten rows does not hold `[y]es`: the panel takes all but one row above the draft and the landing's last line takes that one.
+  - The transcript holds the full confirmation note, and wrapped at 40 columns every word of it is there.
+  - With no drawing: the row's text is at most 40 characters and holds `metered`.
+- `confirm_fits_says_what_the_draw_does`, in `render.rs`'s tests. For each width of 20, 30, 38, 40 and 80, each height from 1 to 16, with no task, three tasks and eight, with and without a held landing, and with a draft of one line and of three: `confirm_fits` is true exactly when the drawn frame holds every line of the wrapped confirmation, whole, in order, on rows that follow one another. The test asserts that both answers occur: at 20 columns the row wraps, and some heights cannot hold it.
+- `the_key_is_accepted_only_while_its_confirmation_is_drawn` (D30). A lead paused at the limit, the key offered.
+  - Quiet Tab, quiet `k`. No frame is drawn. `pause()`, `y`: the hook was not called, the journal has no `UseKey`, and the confirmation is still open. Then a frame is drawn in a window that holds it; `pause()`, `y`: the key is used, as in the test above.
+  - Quiet Tab, quiet `k`, then a frame drawn at 20 columns and 2 rows, where the row cannot be whole. After the draw: the row is the plain limit row, out of front; the transcript holds the withdrawal note once; the slot is still pending; the journal has no new entry. `pause()`, `y`: the `y` is in the draft and the hook was not called. In a larger window, quiet Tab, quiet `k`, a frame, `pause()`, `y`: the key is used.
+  - Quiet Tab, quiet `k`, a frame that shows the row, then `Event::Resize` through `on_event`, `pause()`, `y`: nothing. After the next frame, `pause()`, `y`: the key is used.
+  - Quiet Tab, quiet `k`, a frame that shows the row, then a second draw at the small size: the confirmation is withdrawn, though it was drawn before.
+- `a_key_confirmed_between_the_leads_stop_and_its_wait_is_not_lost` (D27), beside the test of the same gap in `chat_inbox.rs` (Task 4f.3) and built the same way: a real session on the plan provider, scripted `PlanLimit`, with the wrapper around a real `ChatInbox`. The wrapper's `wait`, the first time it is called with `Pause::PlanStopped`, does what the handler's steps 4 and 6 do, `access_switch().to_key(key)` and `plan_go().give()`, and only then calls the real `wait`. So the key is confirmed after `plan_stop` found no key client due and before the inbox is waiting. Then, under a timeout: the next request reaches the key provider, with the same messages, and is priced; the plan provider gets no further request; the outcome is `Completed`; no message was sent. **It fails first** against a go-ahead that is only a wake-up: the lead waits until the timeout.
 - `the_key_choice_needs_a_key_and_a_price_row_for_every_openai_model_in_use` (spec). The row has no `[k]`, and a quiet `k` is a stray key, in each case: hooks with no key provider; a lead at an OpenAI model with no price row; a sidekick model at OpenAI with no price row (set `Controls.sidekick`). With a lead at Anthropic and a priced OpenAI sidekick, it is offered, and after `y` the lead's access handle holds the key provider, the lead's next request still goes to its Anthropic provider, and `on_plan()` is unchanged.
 - `after_the_key_choice_no_openai_request_of_the_lead_goes_to_the_plan` (the requirement of part 5). The chat's builder is a closure that returns the plan provider for OpenAI and counts its calls, as launch's would under plan access.
   - **A lead at another provider.** A lead at Anthropic; a plan sidekick model; the person chooses the key. Then `/model` to an OpenAI model with a price row, confirmed through the warning. `lead_provider(OpenAi)` returns the key provider and the builder was not called for OpenAI after the choice. At the next turn the lead's request reaches the key provider and not the plan provider, and its record has no mark.
@@ -1724,6 +1870,7 @@ After 4g merges nothing a person can reach has changed, and a launch on an API k
 - A way back to the plan within the session.
 - Any edit of `change_model` or `request_change` beyond the call of the builder. Any edit of `models.rs`.
 - A budget note for a sidekick's budget stop: that stop goes to the lead as today.
+- Reserved room, or keys tied to the screen, for any row but the key choice's confirmation. The plain row, the usage step and a held landing's row are drawn as 4f and today's code draw them.
 
 ## 4g: how the reviewer checks it
 
@@ -1737,7 +1884,7 @@ After 4g merges nothing a person can reach has changed, and a launch on an API k
 3. In `run`, the order is: offer, build, record, lead, chat, state, note. The record comes before the lead's handle is touched. Swap the two for a moment: the second half of `a_failed_build_or_a_failed_record_changes_nothing` fails. Restore it.
 4. `y` acts only with `quiet` true. Remove that check for a moment: the `ky` case of the spec test fails. Restore it.
 5. Take the `Confirm` state out of `leave_front` for a moment: the approval sequence and the paste case of `no_default_enter_esc_or_stray_key_selects_the_api_key` fail. Restore it.
-6. Make the confirmation's row the full sentence for a moment: `the_confirmation_is_whole_on_a_narrow_and_on_a_short_terminal` fails. Restore it.
+6. Make the confirmation's row the full sentence for a moment: `the_confirmation_is_whole_on_a_narrow_and_on_a_short_terminal` fails. Restore it. **The room.** Give the confirmation's lines to `render_bottom` with the landing's for a moment, with nothing reserved: the same test fails at ten rows with eight tasks. Restore it. **The keys.** Let `y` act with `confirm_drawn` clear for a moment: `the_key_is_accepted_only_while_its_confirmation_is_drawn` fails on its first case. Restore it. Take the clearing out of the resize arm: its third case fails. Restore it. The flag is set in one place, after `term.draw` returned without an error, and `git grep -n "confirm_drawn = true" crates/fusor-tui/src` shows one line.
 7. `moved_before` is called on one line, in `Chat::start`, behind the check for hooks. Its result reaches only the note.
 8. `nothing_at_launch_builds_plan_access_yet` passes with one new statement in its list, the one of `tui_cmd.rs`. `launch.rs` is not in the diff.
 9. `cargo build --release -p fusor-code` passes. `fusor --help` prints what it printed at this part's base. A chat started with an API key has no hooks: `/sidekick` is unknown, `/status` has no plan line, Tab does what it did.
