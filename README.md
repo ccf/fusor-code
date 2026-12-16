@@ -106,8 +106,8 @@ environment, or keys saved by `fusor setup`. The keys you have decide the defaul
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
 An OpenAI key alone cannot run the lead. Name your own models with `--model` and `--sidekick-model`, as an alias or `provider:model`, or
-switch the lead in a chat with `/model`. `--level max` raises both models' effort and the
-delegation limits. More in [Keys and models](docs/setup.md).
+switch the lead to another model at the same provider in a chat with `/model`. `--level max`
+raises both models' effort and the delegation limits. More in [Keys and models](docs/setup.md).
 
 ## In a chat
 
@@ -182,7 +182,8 @@ do and do not protect against, and [SECURITY.md](SECURITY.md) to report a flaw.
 ## Status
 
 Version 0.2. Interactive chat, unattended runs, delegation and landings work on macOS on Apple
-silicon and on Linux. A session log written by 0.2 after a model change cannot be read by 0.1.
+silicon and on Linux. A session log written by 0.2 after a model change or a requested
+compaction cannot be read by 0.1.
 Only the Anthropic path has been run against a live key so far; the
 OpenAI and OpenRouter paths are covered only by tests against hand-written responses from a
 mock server. Expect breaking changes between 0.x releases; [CHANGELOG.md](CHANGELOG.md)
@@ -195,7 +196,7 @@ lists what each release changes and its known limits.
 - [Landings](docs/landings.md)
 - [Costs and cache tiers](docs/costs.md)
 - [Security notes](docs/security-notes.md)
-- [Platform support](docs/platform-support.md)
+- [Planned sandbox: platform notes](docs/platform-support.md)
 - [Contributing](CONTRIBUTING.md), which covers the checks CI runs
 - [Releasing](docs/releasing.md)
 
