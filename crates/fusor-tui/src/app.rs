@@ -85,9 +85,10 @@ pub struct App {
     /// What the slash commands act on, once the session exists.
     pub ctl: Option<Controls>,
     pub picker: Option<models::Picker>,
-    /// The key that just closed the picker, and when: its repeat within [`PAUSE`] does
-    /// nothing, so a held Esc or a doubled Ctrl+C does not also interrupt the lead or arm
-    /// the quit.
+    /// The key that just opened or closed the picker, and when: its repeat within [`PAUSE`]
+    /// does nothing. A held Esc or a doubled Ctrl+C does not also interrupt the lead or arm
+    /// the quit, and a doubled Enter neither chooses the row the picker opens on nor sends
+    /// the draft after a pick.
     closed_by: Option<(Instant, KeyCode, bool)>,
     /// Terminal rows, including the space above the live area.
     pub rows: u16,
@@ -185,14 +186,21 @@ impl App {
     }
 
     pub fn overlay_rows(&self) -> Option<u16> {
-        self.picker.as_ref().map(|_| models::PICKER_ROWS)
+        self.picker.as_ref()?;
+        self.ctl.as_ref().map(models::picker_rows)
     }
 
     pub fn close_overlay(&mut self) {
         self.picker = None;
     }
 
-    /// Esc or Ctrl+C closes the picker, and its repeat is not taken for a moment.
+    /// Enter opened the picker, and its repeat is not taken for a moment.
+    pub fn wait_out_enter(&mut self) {
+        self.closed_by = Some((Instant::now(), KeyCode::Enter, false));
+    }
+
+    /// Esc, Ctrl+C or the Enter of a pick closes the picker, and its repeat is not taken
+    /// for a moment.
     pub fn close_overlay_by(&mut self, key: KeyEvent) {
         self.close_overlay();
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);

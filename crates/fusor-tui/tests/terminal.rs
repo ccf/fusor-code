@@ -213,6 +213,20 @@ fn the_picker_opens_and_closes_on_a_real_terminal() {
 }
 
 #[test]
+fn the_picker_lists_the_bundled_models_on_a_real_terminal() {
+    let mut rig = Rig::spawn(open_size(100, 30), false, vec![], false);
+    rig.send("/model\r");
+    rig.see("▾ Anthropic");
+    rig.see("Opus 5.5 ✓");
+    rig.see("$4 in / $20 out");
+    rig.send("\x1b[B\r");
+    rig.see("from the next request");
+    let history = rig.screen_with_history();
+    assert!(!history.contains("Select lead"), "{history}");
+    rig.quit();
+}
+
+#[test]
 fn under_10_rows_the_picker_says_so_on_a_real_terminal() {
     let mut rig = Rig::spawn(open_size(80, 8), false, vec![], false);
     rig.send("/model\r");

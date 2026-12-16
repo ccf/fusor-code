@@ -7,11 +7,12 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
-- `/model` with no name now opens a picker in the chat instead of showing the lead model.
-  It lists no models yet. Esc or Ctrl+C closes it, and nothing typed while it is open
-  reaches the input. A terminal with fewer than 10 rows gets a note instead. `/model save`,
-  `/model sidekick` and a name with a `+` that is not a model in the price table answer
-  `not available in this build`.
+- `/model` with no name now lists the models at the lead's provider and their list prices.
+  At OpenRouter it lists only models from the lead's upstream vendor. Enter switches the
+  lead for this session starting with the next request. Esc or Ctrl+C closes the picker,
+  and nothing typed while it is open reaches the input. A terminal with fewer than 10 rows
+  gets a note instead. `/model save`, `/model sidekick` and `/model A+B` answer
+  `not available in this build`. A priced model ID containing `+` still works.
 - The status line now shows model names such as `Opus 5.5`. If Fusor has no name for a
   model, it shows the model ID. `/status` and chat notes keep the full `provider:model` reference.
 - `/model NAME` now records the change in the session log and adjusts the compaction

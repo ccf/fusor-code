@@ -183,7 +183,8 @@ fn model(app: &mut App, arg: &str) {
         } else if app.rows < PICKER_FLOOR {
             app.note_picker_floor();
         } else {
-            app.picker = Some(Picker::default());
+            app.picker = Some(Picker::open(ctl));
+            app.wait_out_enter();
         }
         return;
     }
@@ -202,6 +203,15 @@ fn model(app: &mut App, arg: &str) {
             app.notice = Some(format!("not switched: {e}"));
             return;
         }
+    };
+    change_model(app, next);
+}
+
+/// Apply the same session change for a typed name and a pick. A refusal leaves the
+/// picker open. Only a successful request writes a note and closes it.
+pub(crate) fn change_model(app: &mut App, next: ModelRef) {
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
     };
     if next.provider != ctl.model.provider {
         app.notice = Some(format!(
@@ -239,6 +249,7 @@ fn model(app: &mut App, arg: &str) {
         format!("model: already {next}")
     };
     app.transcript.aside_note(&note);
+    app.close_overlay();
 }
 
 fn permissions(app: &mut App, arg: &str) {
