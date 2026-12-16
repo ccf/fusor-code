@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use fusor_agent::{FakeProvider, LiveEvent, ScriptedTurn, SpendMeter};
+use fusor_agent::{FakeProvider, LiveEvent, ScriptedTurn, SpendMeter, SwitchDrop};
 use fusor_policy::PermissionMode;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
@@ -19,11 +19,12 @@ use crate::app::App;
 use crate::chat_inbox::{Steering, UserInput};
 use crate::editor::History;
 use crate::status::Status;
-use crate::tests::{Env, chat, end, env, launch, text, turn};
+use crate::tests::{Env, chat, end, env, has, launch, text, turn};
 use crate::transcript::Row;
 use crate::{Chat, TuiLaunch};
 
 const OTHER: &str = "claude-sonnet-5-5";
+const FIRST: &str = "claude-opus-5-5";
 
 /// An app with no session behind it, and the receiver of what it sends.
 fn app(status: Status) -> (App, mpsc::UnboundedReceiver<UserInput>) {
@@ -72,6 +73,7 @@ fn status_line_shows_mode_spend_and_sandbox_off() {
     meter.charge("0.5".parse().unwrap());
     let mut status = Status {
         model: "claude-opus-5-5".into(),
+        next: None,
         effort: "medium".into(),
         window: Some(1_000),
         context: Some(250),
@@ -120,39 +122,286 @@ async fn model_switch_applies_to_the_next_request() {
     c.send("first");
     c.idle().await;
     c.send(&format!("/model {OTHER}"));
+    let screen = c.screen();
     assert!(
-        c.screen()
-            .contains(&format!("switched to anthropic:{OTHER}")),
-        "{}",
-        c.screen()
+        screen.contains(&format!("model: anthropic:{OTHER} from the next request.")),
+        "{screen}"
     );
-    assert!(c.live_region().contains(OTHER), "{}", c.screen());
+    assert!(
+        screen.replace("\n  ", "").contains(
+            "It has nothing cached here, so its first request re-reads the whole conversation."
+        ),
+        "{screen}"
+    );
+    assert!(
+        c.live_region()
+            .contains(&format!("{FIRST} ({OTHER} next request)"))
+    );
     // Nothing was sent for the command.
     assert_eq!(fake.requests().len(), 1);
     c.send("second");
     c.idle().await;
-    assert_eq!(models(&fake), ["claude-opus-5-5", OTHER]);
+    assert_eq!(models(&fake), [FIRST, OTHER]);
+    let live = c.live_region();
+    assert!(
+        live.contains(OTHER) && !live.contains("next request"),
+        "{live}"
+    );
+    let log = e.store.read_log(&c.id).unwrap();
+    assert!(log.iter().any(|r| matches!(
+        &r.event,
+        LogEvent::ModelSwitch {
+            profile: Some(profile), fusion: None, estimate_usd: None, confirmed: false, ..
+        } if profile == "generic@2/standard"
+    )));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_status_line_shows_a_waiting_change_until_its_request() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut l = launch_with_other(&e, fake);
+    l.deps.prices.models.get_mut(OTHER).unwrap().context_window = Some(500_000);
+    let mut c = chat(l);
+    c.send(&format!("/model {OTHER}"));
+    let line = c.app.status_line();
+    assert!(
+        line.contains(&format!("{FIRST} ({OTHER} next request)")),
+        "{line}"
+    );
+    assert_eq!(c.app.status.window, Some(1_000_000));
+    c.send("/model");
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("model: anthropic:{FIRST}")),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("anthropic:{OTHER} waits for the next request")),
+        "{screen}"
+    );
+    c.send("hello");
+    c.idle().await;
+    let line = c.app.status_line();
+    assert!(
+        line.contains(OTHER) && !line.contains("next request"),
+        "{line}"
+    );
+    assert_eq!(c.app.status.window, Some(500_000));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn choosing_the_model_in_use_cancels_a_waiting_change() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut c = chat(launch_with_other(&e, fake.clone()));
+    c.send(&format!("/model {OTHER}"));
+    c.send(&format!("/model {FIRST}"));
+    let live = c.live_region();
+    assert!(live.contains(FIRST) && !live.contains(OTHER), "{live}");
+    assert!(!live.contains("next request"), "{live}");
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("staying on anthropic:{FIRST}")),
+        "{screen}"
+    );
+    assert!(screen.contains("is cancelled"), "{screen}");
+    assert!(c.app.ctl.as_ref().unwrap().switch.waiting().is_none());
+    c.send(&format!("/model {FIRST}"));
+    assert!(
+        c.screen()
+            .contains(&format!("model: already anthropic:{FIRST}"))
+    );
+    c.send("hello");
+    c.idle().await;
+    assert_eq!(models(&fake), [FIRST]);
+    let log = e.store.read_log(&c.id).unwrap();
+    assert!(
+        !log.iter()
+            .any(|r| matches!(r.event, LogEvent::ModelSwitch { .. }))
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn choosing_the_original_model_while_the_switch_event_is_queued() {
+    choose_original_with_queued_event(false).await;
+    choose_original_with_queued_event(true).await;
+}
+
+async fn choose_original_with_queued_event(replace: bool) {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let mut l = launch_with_other(&e, fake.clone());
+    let third = "claude-haiku-5-5";
+    let price = l.deps.prices.models[OTHER].clone();
+    l.deps.prices.models.insert(third.into(), price);
+    let mut c = chat(l);
+    c.send(&format!("/model {OTHER}"));
+    c.send("first");
+    // The session sends ModelSwitched before making the request. Leave it in the channel.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while fake.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(models(&fake), [OTHER]);
+    if replace {
+        c.send(&format!("/model {third}"));
+    }
+    c.send(&format!("/model {FIRST}"));
+    c.idle().await;
+    let live = c.live_region();
+    assert!(live.contains(FIRST) && !live.contains(OTHER), "{live}");
+    assert!(!live.contains("next request"), "{live}");
+    c.send("/status");
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("model: now anthropic:{OTHER}")),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        "{screen}"
+    );
+    c.send("second");
+    c.idle().await;
+    assert_eq!(models(&fake), [OTHER, FIRST]);
+    assert!(!c.live_region().contains("next request"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn an_older_drop_does_not_clear_a_new_request_for_the_same_model() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let l = launch_with_other(&e, fake.clone());
+    let kept = l.cfg.model.clone();
+    let mut c = chat(l);
+    c.send(&format!("/model {OTHER}"));
+    let to = c.app.ctl.as_ref().unwrap().switch.waiting().unwrap();
+    // A rejected summary can report the earlier choice after a replacement.
+    c.on_live(LiveEvent::ModelSwitchDropped {
+        to,
+        kept,
+        size: 6_000,
+        limit: 5_000,
+        why: SwitchDrop::CompactionFailed,
+    });
+    assert!(
+        c.app
+            .status_line()
+            .contains(&format!("({OTHER} next request)"))
+    );
+    c.send("first");
+    c.idle().await;
+    assert_eq!(models(&fake), [OTHER]);
+    let live = c.live_region();
+    assert!(
+        live.contains(OTHER) && !live.contains("next request"),
+        "{live}"
+    );
+    c.quit().await;
+}
+
+fn large_turn() -> Result<ScriptedTurn, ProviderError> {
+    Ok(ScriptedTurn {
+        message: Message {
+            role: Role::Assistant,
+            content: vec![text("large")],
+        },
+        usage: Usage {
+            input: 6_000,
+            output: 10,
+            ..Usage::default()
+        },
+        stop: StopReason::EndTurn,
+    })
+}
+
+#[tokio::test]
+async fn the_model_command_passes_the_new_models_threshold() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        end("one"),
+        large_turn(),
+        end("SUMMARY TEXT"),
+        end("three"),
+    ]));
+    let mut l = launch_with_other(&e, fake.clone());
+    l.compact_at = Arc::new(|m| (m.model == OTHER).then_some(5_000));
+    let mut c = chat(l);
+    c.send("first");
+    c.idle().await;
+    c.send(&format!("/model {OTHER}"));
+    c.send("second");
+    c.idle().await;
+    assert_eq!(models(&fake), [FIRST, OTHER]);
+    c.send("third");
+    c.idle().await;
+    let lines = c.committed();
+    assert!(has(&lines, "Compacting the conversation…"), "{lines:?}");
+    assert!(has(&lines, "Conversation compacted"), "{lines:?}");
+    assert!(!has(&lines, "SUMMARY TEXT"), "{lines:?}");
+    assert!(has(&lines, "three"), "{lines:?}");
+    assert_eq!(models(&fake), [FIRST, OTHER, OTHER, OTHER]);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_model_command_compacts_first_when_the_conversation_does_not_fit() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        large_turn(),
+        end("SUMMARY TEXT"),
+        end("two"),
+    ]));
+    let mut l = launch_with_other(&e, fake.clone());
+    l.compact_at = Arc::new(|m| (m.model == OTHER).then_some(5_000));
+    let mut c = chat(l);
+    c.send("first");
+    c.idle().await;
+    c.send(&format!("/model {OTHER}"));
+    c.send("second");
+    c.idle().await;
+    assert_eq!(models(&fake), [FIRST, FIRST, OTHER]);
+    let lines = c.committed();
+    assert!(
+        has(
+            &lines,
+            "Compacting the conversation before the model change…"
+        ),
+        "{lines:?}"
+    );
+    assert!(has(&lines, "Conversation compacted"), "{lines:?}");
+    assert!(!has(&lines, "SUMMARY TEXT"), "{lines:?}");
+    assert!(
+        has(&lines, &format!("model: now anthropic:{OTHER}")),
+        "{lines:?}"
+    );
+    let live = c.live_region();
+    assert!(
+        live.contains(OTHER) && !live.contains("next request"),
+        "{live}"
+    );
     c.quit().await;
 }
 
 #[tokio::test]
 async fn the_status_line_goes_back_when_a_change_is_dropped() {
     let e = env();
-    let first = ScriptedTurn {
-        message: Message {
-            role: Role::Assistant,
-            content: vec![text("one")],
-        },
-        usage: Usage {
-            input: 20_000,
-            output: 10,
-            ..Usage::default()
-        },
-        stop: StopReason::EndTurn,
-    };
-    let fake = Arc::new(FakeProvider::new(vec![Ok(first), end("two")]));
+    let fake = Arc::new(FakeProvider::new(vec![
+        large_turn(),
+        end("SUMMARY TEXT"),
+        end("two"),
+    ]));
     let mut l = launch_with_other(&e, fake.clone());
     l.deps.prices.models.get_mut(OTHER).unwrap().context_window = Some(5_000);
+    l.compact_at = Arc::new(|m| (m.model == OTHER).then_some(50));
     let mut c = chat(l);
     c.send("first");
     c.idle().await;
@@ -161,11 +410,16 @@ async fn the_status_line_goes_back_when_a_change_is_dropped() {
     c.idle().await;
     assert!(c.screen().contains("not changed to"), "{}", c.screen());
     assert!(
-        c.live_region().contains("claude-opus-5-5"),
+        c.screen().contains("even after compacting"),
         "{}",
         c.screen()
     );
-    assert_eq!(models(&fake), ["claude-opus-5-5", "claude-opus-5-5"]);
+    let live = c.live_region();
+    assert!(
+        live.contains(FIRST) && !live.contains("next request"),
+        "{live}"
+    );
+    assert_eq!(models(&fake), [FIRST, FIRST, FIRST]);
     c.send("/status");
     let screen = c.screen();
     assert!(
@@ -173,6 +427,7 @@ async fn the_status_line_goes_back_when_a_change_is_dropped() {
         "{screen}"
     );
     assert!(screen.contains("of 1000000 tokens"), "{screen}");
+    assert!(!screen.contains("next: "), "{screen}");
     c.quit().await;
 }
 
@@ -245,7 +500,11 @@ async fn an_older_change_does_not_replace_a_newer_choice_on_the_status_line() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{NEWER}")),
+        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("next: anthropic:{NEWER}, from the next request")),
         "{screen}"
     );
     c.quit().await;
@@ -664,7 +923,11 @@ async fn status_keeps_the_launch_profile_after_a_model_switch() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{OTHER}")),
+        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("next: anthropic:{OTHER}, from the next request")),
         "{screen}"
     );
     assert!(screen.contains("profile: opus-haiku@2/max"), "{screen}");

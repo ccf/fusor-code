@@ -251,6 +251,7 @@ async fn chat(
             reconcile_notes: headless::reconcile_notes,
         },
         cache_intent: launch.cache_intent,
+        compact_at: launch.compact_at,
         cache_note: launch.cache_note,
         fresh_screen: first_chat,
         version: env!("CARGO_PKG_VERSION"),

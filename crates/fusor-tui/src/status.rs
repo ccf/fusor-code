@@ -12,6 +12,8 @@ use rust_decimal::Decimal;
 pub struct Status {
     /// The lead's model, as the request names it.
     pub model: String,
+    /// A choice that has yet to take effect.
+    pub next: Option<String>,
     pub effort: String,
     /// The model's context window in tokens, when the price table knows it.
     pub window: Option<u64>,
@@ -27,6 +29,7 @@ impl Default for Status {
     fn default() -> Self {
         Self {
             model: String::new(),
+            next: None,
             effort: String::new(),
             window: None,
             context: None,
@@ -40,10 +43,13 @@ impl Default for Status {
 impl Status {
     /// The facts in the order they show, each a piece the line may wrap between.
     pub fn facts(&self) -> Vec<String> {
-        let mut out: Vec<String> = [&self.model, &self.effort]
+        let model = match &self.next {
+            Some(next) => format!("{} ({next} next request)", self.model),
+            None => self.model.clone(),
+        };
+        let mut out: Vec<String> = [model, self.effort.clone()]
             .into_iter()
             .filter(|s| !s.is_empty())
-            .cloned()
             .collect();
         out.push(self.context_use());
         out.push(self.spend());

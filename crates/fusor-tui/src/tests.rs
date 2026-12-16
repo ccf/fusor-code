@@ -145,6 +145,7 @@ pub(crate) fn launch(
         text: test_text(),
         cache_note: None,
         cache_intent: Arc::new(|_| CacheIntent::Long),
+        compact_at: Arc::new(|_| None),
         resume: None,
         update_notice: None,
         version: "test",

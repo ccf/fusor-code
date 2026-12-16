@@ -582,6 +582,18 @@ impl App {
         self.editor.paste(&text);
     }
 
+    /// An event can still be in the channel when the person replaces or cancels a choice.
+    fn finish_choice(&mut self, to: &ModelRef) -> bool {
+        if let Some(ctl) = &mut self.ctl
+            && ctl.waiting.as_ref() == Some(to)
+        {
+            ctl.waiting = None;
+            self.status.next = None;
+            return true;
+        }
+        false
+    }
+
     /// Keep the status line and `/status` on the same model and window.
     fn show_model(&mut self, model: ModelRef) {
         if let Some(ctl) = &mut self.ctl {
@@ -592,6 +604,7 @@ impl App {
                 .and_then(|p| p.context_window);
             self.status.model.clone_from(&model.model);
             ctl.model = model;
+            ctl.superseded = false;
         }
     }
 
@@ -711,13 +724,17 @@ impl App {
                 } else {
                     format!("model: now {to}")
                 };
-                // A later /model command may already have put another choice on screen.
-                if self
-                    .ctl
-                    .as_ref()
-                    .is_some_and(|ctl| ctl.model == from || ctl.model == to)
+                // Only the waiting choice can advance the display. An undo can also
+                // take back the model on screen while a different choice waits.
+                if self.finish_choice(&to)
+                    || self
+                        .ctl
+                        .as_ref()
+                        .is_some_and(|ctl| ctl.model == to || (undone && ctl.model == from))
                 {
                     self.show_model(to);
+                } else if let Some(ctl) = &mut self.ctl {
+                    ctl.superseded = true;
                 }
                 self.transcript.aside_note(&line);
             }
@@ -728,8 +745,13 @@ impl App {
                 limit,
                 why,
             } => {
-                // A later /model command may already have put another choice on screen.
-                if self.ctl.as_ref().is_some_and(|ctl| ctl.model == to) {
+                // A failed summary can still report a drop after a fresh request
+                // for the very same model has taken its place.
+                let pending = self.ctl.as_ref().and_then(|ctl| ctl.switch.waiting());
+                if pending.as_ref() != Some(&to)
+                    && (self.finish_choice(&to)
+                        || self.ctl.as_ref().is_some_and(|ctl| ctl.model == to))
+                {
                     self.show_model(kept);
                 }
                 let reason = match why {

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fusor_agent::ModelSwitch;
+use fusor_agent::{ModelSwitch, SwitchRequest};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::ModelRef;
 use fusor_protocol::journal::JournalEntry;
@@ -21,8 +21,13 @@ pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
 /// What the commands act on, set once the session exists.
 pub struct Controls {
-    /// The lead's model, from its next request.
+    /// The lead's model in use.
     pub model: ModelRef,
+    /// The latest choice, until the session reports what happened to it.
+    pub waiting: Option<ModelRef>,
+    /// An earlier choice left the session's slot before its replacement was typed.
+    /// Cancelling the replacement alone may no longer keep the model on screen.
+    pub superseded: bool,
     pub switch: ModelSwitch,
     pub tool_cwd: ToolCwd,
     /// The supervisor, which switches the mode for the lead and later tasks and journals it.
@@ -37,6 +42,7 @@ pub struct Controls {
     pub profile: String,
     pub text: TuiText,
     pub cache_intent: crate::TierChoice,
+    pub compact_at: crate::CompactAt,
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
@@ -166,10 +172,13 @@ fn model(app: &mut App, arg: &str) {
         return no_session(app);
     };
     if arg.is_empty() {
-        let line = format!(
+        let mut line = format!(
             "model: {} · /model NAME switches it from the next request",
             ctl.model
         );
+        if let Some(next) = &ctl.waiting {
+            line.push_str(&format!(" · {next} waits for the next request"));
+        }
         app.transcript.aside_note(&line);
         return;
     }
@@ -189,19 +198,45 @@ fn model(app: &mut App, arg: &str) {
         ));
         return;
     }
-    if let Err(e) = ctl.switch.set(next.clone(), (ctl.cache_intent)(&next)) {
+    if next == ctl.model {
+        let Some(other) = ctl.waiting.take() else {
+            app.transcript.aside_note(&format!("model: already {next}"));
+            return;
+        };
+        app.status.next = None;
+        if ctl.switch.cancel() && !ctl.superseded {
+            app.transcript.aside_note(&format!(
+                "model: staying on {next}; the change to {other} is cancelled"
+            ));
+            return;
+        }
+        // The session took this choice or an earlier one. Ask for the displayed
+        // model again in case the change took effect before we saw its event.
+    }
+    let previous_taken = ctl.waiting.is_some() && ctl.switch.waiting().is_none();
+    let request = SwitchRequest {
+        compact_first: true,
+        profile: Some(ctl.profile.clone()),
+        ..SwitchRequest::new(
+            next.clone(),
+            (ctl.cache_intent)(&next),
+            (ctl.compact_at)(&next),
+        )
+    };
+    if let Err(e) = ctl.switch.request(request) {
         app.notice = Some(format!("not switched: {e}"));
         return;
     }
-    app.status.window = ctl
-        .switch
-        .prices()
-        .lookup_ref(&next)
-        .and_then(|p| p.context_window);
-    app.status.model.clone_from(&next.model);
-    let line = format!("model: switched to {next}, from the next request");
-    ctl.model = next;
-    app.transcript.aside_note(&line);
+    app.transcript.aside_note(&format!(
+        "model: {next} from the next request. It has nothing cached here, so its first \
+         request re-reads the whole conversation."
+    ));
+    // A request for the model already in use is a no-op, with no event to clear it.
+    if next != ctl.model {
+        ctl.superseded |= previous_taken;
+        app.status.next = Some(next.model.clone());
+        ctl.waiting = Some(next);
+    }
 }
 
 fn permissions(app: &mut App, arg: &str) {
@@ -312,11 +347,16 @@ fn status(app: &mut App) {
     let mut lines = vec![
         format!("session: {}", ctl.lock.id()),
         format!("model: {} · effort {}", ctl.model, s.effort),
+    ];
+    if let Some(next) = &ctl.waiting {
+        lines.push(format!("next: {next}, from the next request"));
+    }
+    lines.extend([
         format!("profile: {}", ctl.profile),
         format!("{}{window}", s.context_use()),
         format!("spend so far: {}", s.spend()),
         format!("mode: {}", s.mode.name()),
-    ];
+    ]);
     if s.mode == PermissionMode::Auto {
         lines.push("auto reviewer: not available, asks come to you".into());
     }

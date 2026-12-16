@@ -94,6 +94,8 @@ pub struct TuiLaunch {
     /// The cache intent a model gets, as launch resolves it; a `/model` switch takes the new
     /// model's.
     pub cache_intent: TierChoice,
+    /// The automatic compaction threshold for a model selected with `/model`.
+    pub compact_at: CompactAt,
     /// A startup note when a named cache tier is unavailable on a chosen model.
     pub cache_note: Option<String>,
     /// The session to continue, which `deps.session` holds reopened; `None` starts one.
@@ -110,6 +112,9 @@ pub struct TuiLaunch {
 
 /// Resolves a model's cache intent from the settings, as launch does.
 pub type TierChoice = Arc<dyn Fn(&ModelRef) -> CacheIntent + Send + Sync>;
+
+/// Resolves a model's compaction threshold from its window and the launch settings.
+pub type CompactAt = Arc<dyn Fn(&ModelRef) -> Option<u64> + Send + Sync>;
 
 /// How the chat ended, for `fusor`.
 pub struct ChatEnd {
@@ -536,6 +541,7 @@ impl<B: Backend + Clone> Chat<B> {
             profile,
             text,
             cache_intent,
+            compact_at,
             cache_note,
             resume,
             update_notice,
@@ -562,6 +568,7 @@ impl<B: Backend + Clone> Chat<B> {
         )));
         let status = Status {
             model: cfg.model.model.clone(),
+            next: None,
             effort: serde_json::to_value(cfg.effort)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
@@ -667,6 +674,8 @@ impl<B: Backend + Clone> Chat<B> {
         let id = *session.id();
         app.ctl = Some(commands::Controls {
             model,
+            waiting: None,
+            superseded: false,
             switch: session.model_switch(),
             tool_cwd: session.tool_cwd(),
             sup: sup.clone(),
@@ -678,6 +687,7 @@ impl<B: Backend + Clone> Chat<B> {
             profile,
             text,
             cache_intent,
+            compact_at,
         });
         let c = cancel.clone();
         let session = tokio::spawn(async move {

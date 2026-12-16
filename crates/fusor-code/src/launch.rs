@@ -163,6 +163,8 @@ pub(crate) struct Launch {
     pub sidekick: Option<ModelRef>,
     /// The cache intent for a model selected with `/model`.
     pub cache_intent: fusor_tui::TierChoice,
+    /// The compaction threshold for a model selected with `/model`.
+    pub compact_at: fusor_tui::CompactAt,
     /// Explains a named cache tier the selected model cannot use.
     pub cache_note: Option<String>,
     /// Whether `deps.session` is an earlier session reopened, to continue it.
@@ -549,11 +551,9 @@ async fn prepare_resuming(
     // The lead compacts at 85% of its window, or of `autoCompactWindow` when smaller; with no
     // known window it never compacts at a threshold, and says so once.
     let window = prices.lookup_ref(&model).and_then(|p| p.context_window);
-    let compact_at = compact_at(
-        window,
-        settings.auto_compact_enabled(),
-        settings.auto_compact_window(),
-    );
+    let auto_compact = settings.auto_compact_enabled();
+    let auto_window = settings.auto_compact_window();
+    let compact_at = compact_at(window, auto_compact, auto_window);
     let mut cfg = LeadConfig {
         cache_intent: cache_intent(&settings, &model, print && !may_delegate),
         model,
@@ -659,7 +659,7 @@ async fn prepare_resuming(
         (Some(lead), Some(sidekick)) => Some(format!("{lead} {sidekick}")),
         (lead, sidekick) => lead.or(sidekick),
     };
-    if window.is_none() && settings.auto_compact_enabled() {
+    if window.is_none() && auto_compact {
         eprintln!(
             "fusor: compaction is off: the context window of {} is unknown; add \
              `context_window` to its entry in ~/.fusor/prices.json",
@@ -804,6 +804,7 @@ async fn prepare_resuming(
     // The scripted terminal rig never contacts any service.
     #[cfg(all(feature = "test-rig", debug_assertions))]
     let update_check = update_check && !launch.env.contains_key("FUSOR_FAKE_PROVIDER");
+    let switch_prices = prices.clone();
     Ok(Launch {
         deps,
         cfg,
@@ -825,6 +826,10 @@ async fn prepare_resuming(
             let settings = settings.clone();
             Arc::new(move |m: &ModelRef| cache_intent(&settings, m, false))
         },
+        compact_at: Arc::new(move |m| {
+            let window = switch_prices.lookup_ref(m).and_then(|p| p.context_window);
+            fusor_agent::compact_at(window, auto_compact, auto_window)
+        }),
         resumed: resume.is_some(),
         reconciled,
     })
@@ -1889,6 +1894,25 @@ mod tests {
             assert_eq!(launch.cfg.model.to_string(), "anthropic:claude-opus-5-5");
             assert_eq!(launch.deps.provider.id(), ProviderId::Anthropic);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_launch_gives_each_model_its_own_threshold() {
+        let f = Fixture::new();
+        let flags = args(&[
+            "--no-delegate",
+            "--trust",
+            "--model",
+            "anthropic:claude-opus-5-5",
+        ]);
+        let launch = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(launch.cfg.compact_at.is_some());
+        assert_eq!(
+            (launch.compact_at)(&launch.cfg.model),
+            launch.cfg.compact_at
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

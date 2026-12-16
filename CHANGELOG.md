@@ -5,6 +5,14 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Changed
+
+- `/model NAME` now records the change in the session log and adjusts the compaction
+  threshold to the new model's window. If the conversation is too long, Fusor first
+  compacts it on the model in use. If it still won't fit, Fusor keeps the current model.
+  If the new model refuses its first request as too long, Fusor switches back and retries.
+  Older versions of Fusor cannot read a session log after a model change or a requested compaction.
+
 ### Removed
 
 - Intel Macs no longer get a prebuilt binary. The release has builds for macOS on Apple
