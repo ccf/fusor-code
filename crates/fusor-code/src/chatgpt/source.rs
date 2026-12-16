@@ -143,6 +143,10 @@ impl Shared {
         known.extend(rejected.filter(|new| !known.iter().any(|old| same(old, new))));
         // The refresh of a rejected token that this caller waited behind
         // failed for now. Its answer is shared, with no second request.
+        // Accepted cost: the record can hold a usable token by then, when
+        // another process rotated it while the refresh timed out on the lock.
+        // The waiter is answered unavailable once, which costs one retry and
+        // heals at the next call.
         if !known.is_empty() && self.status().failed != seen {
             self.status().rejected = known;
             return (Err(RefreshError::Transient), None);
@@ -151,6 +155,10 @@ impl Shared {
         // Refresh compares under the record lock. Success without a refresh
         // task means that the record holds a different token. A rejected token
         // is refreshed whatever the cool-down and its earliest refresh time say.
+        // The loop stops at the first error or refresh request, so a call makes
+        // one request at most. With an issuer that repeats the rejected
+        // token, N concurrent rejections make N refreshes, one for each, and
+        // each request then pauses on its second rejection: bounded, accepted.
         let mut answer = None;
         for token in &known {
             let why = Why::Rejected(token.expose_secret());
@@ -617,6 +625,17 @@ mod tests {
         r.fake
             .token_answers(vec![ResponseTemplate::new(500), r.grant()])
             .await;
+        two_rejected(&r).await;
+        assert_eq!(r.refreshes().await, 1);
+        token(r.source.current().await, ACCESS);
+        assert_eq!(r.refreshes().await, 2);
+    }
+
+    const EARLIER: &str = "fake-earlier-access";
+
+    // Leaves the stored token and then an earlier one remembered as rejected.
+    // The caller arranges for the first replacement to fail for now.
+    async fn two_rejected(r: &Rig) {
         let old = SecretString::from(OLD_ACCESS);
         assert!(matches!(
             r.source.replace(&old).await,
@@ -625,15 +644,84 @@ mod tests {
         // A late 401 for an earlier token arrives while the record cannot be read.
         let path = store::path(r.dir.path());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let earlier = SecretString::from("fake-earlier-access");
+        let earlier = SecretString::from(EARLIER);
         assert!(matches!(
             r.source.replace(&earlier).await,
             Err(PlanStop::SignInEnded)
         ));
         assert_eq!(r.source.cause(), Some(Cause::Unreadable));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_of_the_stored_token_stops_at_it() {
+        let r = Rig::start(IN_DATE).await;
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500); 2])
+            .await;
+        two_rejected(&r).await;
         assert_eq!(r.refreshes().await, 1);
-        token(r.source.current().await, ACCESS);
+        // The earlier token is not asked about: that would hand out the stored one.
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_discovery_for_the_stored_token_stops_at_it() {
+        let r = Rig::start(IN_DATE).await;
+        // The error comes with no refresh task: no request reached the issuer.
+        r.fake
+            .with_discovery_response(ResponseTemplate::new(500))
+            .await;
+        two_rejected(&r).await;
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        let earlier = SecretString::from(EARLIER);
+        assert!(matches!(
+            r.source.replace(&earlier).await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_grant_equal_to_another_rejected_token_is_not_refreshed_again() {
+        let r = Rig::start(IN_DATE).await;
+        let equal = r
+            .fake
+            .grant_with(json!({}), PLAN_SCOPE, json!({"access_token": EARLIER}));
+        r.fake
+            .token_answers(vec![
+                ResponseTemplate::new(500),
+                equal,
+                ResponseTemplate::new(500),
+            ])
+            .await;
+        two_rejected(&r).await;
+        assert_eq!(r.refreshes().await, 1);
+        token(r.source.current().await, EARLIER);
+        assert_eq!(r.refreshes().await, 2);
+        token(r.source.current().await, EARLIER);
+        assert_eq!(r.refreshes().await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_due_refresh_is_not_shared_with_a_waiting_replace() {
+        let r = Rig::start(EXPIRED).await;
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500), r.grant()])
+            .await;
+        let old = SecretString::from(OLD_ACCESS);
+        // Both callers start before either refresh: the replacement waits
+        // behind a refresh that was due, not one of a rejected token.
+        let (first, waiter) = tokio::join!(r.source.current(), r.source.replace(&old));
+        assert!(matches!(first, Err(PlanStop::Unavailable)));
+        token(waiter, ACCESS);
         assert_eq!(r.refreshes().await, 2);
     }
 
