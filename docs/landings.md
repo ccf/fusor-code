@@ -28,9 +28,10 @@ the repo has it; otherwise Fusor refuses and lists the candidates.
   landing held for its flags or by `--land hold`, it first prints what applying
   it approves.
 - `fusor land revert [<landing>]` reverts a landing: a superseding commit on
-  the integration branch, and the landed files restored in your tree where
-  they still hold what was landed. On a held or tree-moved landing it rejects
-  it. With no landing named, it takes the newest unreverted landing, and
+  the integration branch, and the landed files restored in your tree, unless
+  any of them changed since, in which case none is restored and it exits 7. It
+  refuses, with exit code 6, while a later landing changes the same lines. On a
+  held or tree-moved landing it rejects it. With no landing named, it takes the newest unreverted landing, and
   refuses with a list when more than one session has one.
 
 `apply` and `revert` first clean up after sessions that ended mid-flight, as
@@ -39,5 +40,7 @@ running: resolve it in the running session. They act only on a landing that
 existed before that cleanup: one it has just recorded is printed as the listing
 shows it, nothing is done to it, and the command exits 7. Run the command again
 to act on it.
+
+Exit codes as for `fusor -p`: 0 done, 1 failed, 2 usage, 6 refused, 7 left for you.
 
 [Back to the README](../README.md)

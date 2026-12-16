@@ -23,6 +23,6 @@ pasting or resizing the terminal ends the animation immediately.
 
 Colour and animation require `COLORTERM=truecolor` or `COLORTERM=24bit`. Otherwise,
 or when `NO_COLOR` is nonempty, the logo is plain and still. Fusor skips it in
-terminals smaller than 45 columns or 18 rows, with `TERM=dumb`, and in print mode.
+terminals smaller than 45 columns or 21 rows, with `TERM=dumb`, and in print mode.
 
 [Back to the README](../README.md)

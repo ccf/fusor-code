@@ -38,8 +38,8 @@ cases the JSON `ttl` for `auto` is `null`.
 In `fusor stats --json`, each model, provider subtotal and total has a
 `cache_writes` object with token counts for non-zero tiers only, such as
 `{"30m":1200}`. The same object appears for each model in `fusor.model_usage`
-with `-p --output-format json`. The old keys stay for one release and will
-then be removed. `cache_write_5m` sums `5m`, `30m` and `auto` writes, and
+with `-p --output-format json`. The old keys are still present in 0.2.0 and
+will be removed in a later release. `cache_write_5m` sums `5m`, `30m` and `auto` writes, and
 `cache_write_1h` sums `1h` and `12h` writes.
 
 The `-p` JSON result keeps the same split in `usage.cache_creation`.
