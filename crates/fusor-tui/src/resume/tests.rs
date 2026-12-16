@@ -795,6 +795,102 @@ async fn the_picker_marks_a_session_with_plan_turns() {
             "{line}"
         );
     }
+
+    // A key lead whose sidekick ran on the plan: the figure is still the lead's own, and
+    // it is qualified, as the status line is once the session is resumed. With a key
+    // sidekick the line is the one a key session has always had.
+    for marked in [true, false] {
+        let e = env();
+        let id = quarter_dollar_session(&e).await;
+        let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+        let lead = l.deps.session.as_ref().unwrap();
+        let mut turn = logged_turn(&e, &id);
+        if let LogEvent::ModelTurn {
+            cost_usd, billing, ..
+        } = &mut turn
+        {
+            *cost_usd = Decimal::new(999, 2);
+            *billing = marked.then_some(fusor_protocol::Billing::Plan);
+        }
+        let mut meta = lead.meta().clone();
+        meta.role = fusor_protocol::AgentRole::Sidekick;
+        meta.parent = Some(fusor_protocol::ParentRef {
+            session: id.to_string(),
+            task: TaskId(1),
+            attempt: 1,
+        });
+        let (_, child) = e.store.create_child_session(lead.lock(), &meta).unwrap();
+        e.store.append(&child, &turn).unwrap();
+        let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+        assert_eq!(list.len(), 1);
+        assert!(!fusor_agent::has_plan_records(
+            &e.store.read_log(&id).unwrap()
+        ));
+        assert_eq!(list[0].spend, Some(Decimal::new(25, 2)));
+        let now = list[0].last;
+        assert_eq!(
+            Picker::new(list).lines(80, now)[1],
+            if marked {
+                "› just now · $0.25 metered · add a test"
+            } else {
+                "› just now · $0.25 · add a test"
+            }
+        );
+    }
+}
+
+/// The first model turn in the log of `id`.
+fn logged_turn(e: &crate::tests::Env, id: &SessionId) -> LogEvent {
+    let log = e.store.read_log(id).unwrap();
+    let turn = log
+        .into_iter()
+        .find(|r| matches!(r.event, LogEvent::ModelTurn { .. }));
+    turn.unwrap().event
+}
+
+/// Costs too large to add are unknown, as `fusor stats` has them, and never a panic.
+#[tokio::test]
+async fn the_picker_shows_unknown_for_costs_that_overflow() {
+    let e = env();
+    let id = quarter_dollar_session(&e).await;
+    let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    let mut turn = logged_turn(&e, &id);
+    if let LogEvent::ModelTurn { cost_usd, .. } = &mut turn {
+        *cost_usd = Decimal::MAX;
+    }
+    let lock = l.deps.session.as_ref().unwrap().lock();
+    for _ in 0..2 {
+        e.store.append(lock, &turn).unwrap();
+    }
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    assert_eq!(list[0].spend, None);
+    let now = list[0].last;
+    assert_eq!(
+        Picker::new(list).lines(80, now)[1],
+        "› just now · unknown · add a test"
+    );
+}
+
+/// A resumed key session's meter carries its spend and no plan flag, so the status line,
+/// `/cost` and `/status` say what they said before: no `metered`.
+#[tokio::test]
+async fn a_resumed_key_sessions_spend_text_has_no_metered() {
+    let e = env();
+    let id = quarter_dollar_session(&e).await;
+    let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    l.deps.meter.charge(Decimal::ONE);
+    let mut c = chat(l);
+    assert_eq!(c.app.status.spend(), "$1.00");
+    assert!(!c.app.status_line().contains("metered"));
+    for command in ["/cost", "/status"] {
+        c.app.transcript.take_pending();
+        crate::commands::run(&mut c.app, command);
+        let rows = c.app.transcript.take_pending();
+        let rows: Vec<&str> = rows.iter().map(|r| r.text.trim()).collect();
+        assert!(rows.contains(&"spend so far: $1.00"), "{rows:?}");
+        assert!(rows.iter().all(|r| !r.contains("metered")), "{rows:?}");
+    }
+    c.quit().await;
 }
 
 #[tokio::test]

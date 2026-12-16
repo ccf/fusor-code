@@ -1801,6 +1801,8 @@ mod tests {
             launch.delegation
         );
         assert_eq!(launch.meter.spent(), rust_decimal::Decimal::ONE);
+        // A key session's log has no marked record: its spend text stays a bare figure.
+        assert!(!launch.meter.has_plan());
         let fake = Arc::new(FakeProvider::default());
         launch.deps.provider = fake.clone();
         let mut session = Session::resume(launch.deps, launch.cfg).unwrap();

@@ -869,7 +869,8 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         "lead_only_range_usd": null,
         "prices": prices_json(prices),
     });
-    if s.has_plan() {
+    // An unread log has the flag and no tally: there are no rows to give.
+    if !s.plan_usage.is_empty() {
         let mut rows = s.plan_json();
         for model in s.plan_usage.keys() {
             rows[model]["billing"] = json!("plan");
@@ -963,7 +964,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
     }
     metered_row(&mut out, "total", &s.total, &CacheTier::ALL);
     let _ = writeln!(out, "Prices {}", prices_as_of(prices));
-    if s.has_plan() {
+    if !s.plan_usage.is_empty() {
         let turns = s.plan_turns();
         let failed: u32 = s.plan_usage.values().map(|t| t.failed).sum();
         let _ = write!(
@@ -1717,6 +1718,56 @@ mod tests {
         );
     }
 
+    /// A marked summary attempt, failed or completed, ends its compaction as a metered one
+    /// does: the metered turn that follows is not the summary.
+    #[test]
+    fn a_marked_summary_attempt_ends_its_compaction() {
+        let next = turn("0.25", tokens(1));
+        let failed = plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(2)));
+        let s = log_summary(&[compacting(), failed, next.clone()]);
+        assert_eq!(s.compaction_usd, Some(Decimal::ZERO));
+        let s = log_summary(&[compacting(), plan_turn(1), replaced(), next.clone()]);
+        assert_eq!(s.compaction_usd, Some(Decimal::ZERO));
+        // The same turn directly after the start is the summary, and is counted.
+        let s = log_summary(&[compacting(), next]);
+        assert_eq!(s.compaction_usd, Some(Decimal::new(25, 2)));
+    }
+
+    #[test]
+    fn a_sidekicks_failed_plan_attempt_is_in_the_leads_tally() {
+        let (_, s) = session_with(|store, lead| {
+            let child = start(store, Some((lead, TaskId(1))));
+            let failure = plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(3)));
+            for event in [failure, plan_turn(1)] {
+                store.append(&child, &event).unwrap();
+            }
+        });
+        let t = &s.plan_usage[KEY];
+        assert_eq!((t.turns, t.failed, t.usage), (1, 1, plan_tokens(4)));
+    }
+
+    #[test]
+    fn a_plan_row_widens_the_model_column() {
+        let mut event = plan_turn(1);
+        if let LogEvent::ModelTurn { model, .. } = &mut event {
+            *model = "gpt-6-luna-with-a-longer-name".into();
+        }
+        let (id, s) = session_with(|store, lead| {
+            store.append(lead, &event).unwrap();
+        });
+        let text = stats_text(&id, &s, &test_prices());
+        let table: Vec<_> = text
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with("Prices"))
+            .collect();
+        assert_eq!(table.len(), 3, "{text}");
+        assert!(table[1].starts_with("openai:gpt-6-luna-with-a-longer-name "));
+        assert!(table[1].ends_with(" plan"));
+        let width = table[0].chars().count();
+        assert!(table.iter().all(|l| l.chars().count() == width), "{text}");
+    }
+
     #[test]
     fn a_plan_stop_is_not_a_failed_attempt() {
         let s = log_summary(&[
@@ -1738,6 +1789,10 @@ mod tests {
         let s = Summary::unread(spend, true);
         assert!(s.has_plan());
         assert!(s.plan_usage.is_empty());
+        // With no tally there is no plan row to print, and no count to state.
+        let (id, prices) = (session_with(|_, _| ()).0, test_prices());
+        assert!(!stats_text(&id, &s, &prices).contains("ChatGPT plan"));
+        assert!(stats_json(&id, &s, &prices).get("plan_models").is_none());
         assert_eq!(
             Summary::unread(spend, false),
             Summary {
@@ -1900,9 +1955,6 @@ mod tests {
         assert_eq!(result["fusor"]["model_usage"], stats["models"]);
         assert_eq!(result["fusor"]["total_cost_usd"], "0.35");
         assert_eq!(result["fusor"]["sidekick_usd"], "0.10");
-        for output in [&text, &cost, &stats.to_string(), &result.to_string()] {
-            assert!(!output.contains("free") && !output.contains("included"));
-        }
 
         let only = log_summary(&[plan_turn(1)]);
         assert_eq!(
@@ -1921,8 +1973,8 @@ mod tests {
         assert_eq!(only_json["fusor"]["cost_by_model"], json!({}));
         assert_eq!(only_json["fusor"]["plan_usage"][KEY]["turns"], 1);
 
-        let (other, zero) = delegated_compaction(true);
-        let zero_text = stats_text(&other, &zero, &prices);
+        let (zero_id, zero) = delegated_compaction(true);
+        let zero_text = stats_text(&zero_id, &zero, &prices);
         for line in [
             "Sidekick spend: 0 metered",
             "Wasted spend: 0 metered",
@@ -1938,7 +1990,7 @@ mod tests {
             wasted_usd: None,
             compaction_usd: None,
             delegation_share: Some(1.0),
-            ..zero
+            ..zero.clone()
         };
         unknown.total.cost_usd = None;
         let partial = cost_line(&unknown, &prices);
@@ -1946,7 +1998,7 @@ mod tests {
             partial.starts_with("fusor: cost unknown: lead openai:gpt-6-luna $0.25 metered ·"),
             "{partial}"
         );
-        let unknown_text = stats_text(&other, &unknown, &prices);
+        let unknown_text = stats_text(&zero_id, &unknown, &prices);
         for line in [
             "Sidekick spend: unknown",
             "Wasted spend: unknown",
@@ -1992,21 +2044,69 @@ mod tests {
                 .is_none()
         );
 
-        for output in [
-            text,
-            cost,
-            only_text,
-            cost_line(&only, &prices),
-            zero_text,
-            stats_text(&id, &failed, &prices),
-            failed_cost,
-            unread_cost,
+        // Every store of this test with plan work, in each of its four outputs.
+        let table_note =
+            "These rows are in no subtotal, not in the total, and in no spend line below.";
+        // A dollar figure is qualified when ` metered` follows it.
+        let qualified = |line: &str, at: usize| {
+            let rest = &line[at..];
+            let end = rest.find([' ', ',', ':', ';']).unwrap_or(rest.len());
+            rest[end..].starts_with(" metered")
+        };
+        for (id, s) in [
+            (&id, &s),
+            (&id, &only),
+            (&zero_id, &zero),
+            (&zero_id, &unknown),
+            (&id, &failed),
+            (&id, &unread),
         ] {
-            for line in output.lines() {
-                if line.contains('$') || line.contains(" USD") {
-                    assert!(line.contains("metered"), "{line}");
+            let text = stats_text(id, s, &prices);
+            let cost = cost_line(s, &prices);
+            let stats = stats_json(id, s, &prices).to_string();
+            let result = print_result(id, s, &prices).to_string();
+            for output in [&text, &cost, &stats, &result] {
+                for word in ["free", "included", "$0.00"] {
+                    assert!(!output.contains(word), "{word}: {output}");
                 }
             }
+            // The cost line: its total says `metered`, or with no total each role amount.
+            let total = "fusor: cost ".len();
+            assert!(cost.starts_with("fusor: cost "), "{cost}");
+            if cost[total..].starts_with('$') {
+                assert!(qualified(&cost, total), "{cost}");
+            } else {
+                assert!(
+                    cost.match_indices('$').all(|(at, _)| qualified(&cost, at)),
+                    "{cost}"
+                );
+            }
+            // `fusor stats` reads the log or fails: it never prints an unread summary.
+            if s.plan_unread {
+                continue;
+            }
+            // The stats text, by the prefix of each line that prints money: a spend line
+            // says `metered` after its figure, and a subtotal or the total sits in the
+            // table whose note names the plan rows it leaves out.
+            let mut money_lines = 0;
+            for line in text.lines() {
+                let spend = ["Sidekick spend: ", "Wasted spend: ", "Compactions: "];
+                if spend.iter().any(|p| line.starts_with(p)) {
+                    money_lines += 1;
+                    assert!(
+                        line.ends_with(" metered")
+                            || line.contains(" unknown")
+                            || line.ends_with(" n/a (no delegation)"),
+                        "{line}"
+                    );
+                }
+                if line.starts_with("total ") || line.starts_with("  subtotal ") {
+                    money_lines += 1;
+                    assert!(text.contains(table_note), "{text}");
+                }
+            }
+            // At least the total, the sidekick spend and the wasted spend.
+            assert!(money_lines >= 3, "{text}");
         }
     }
 

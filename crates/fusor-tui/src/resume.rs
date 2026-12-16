@@ -266,7 +266,7 @@ pub struct Choice {
     pub last: Timestamp,
     /// The lead's own spend in USD, when every billed attempt has a price.
     pub spend: Option<Decimal>,
-    /// Label the figure when the log also contains work covered by a plan.
+    /// Label the figure when the lead's log or a sidekick's contains work covered by a plan.
     pub metered: bool,
     /// How to resume this session when `--model` names a different provider.
     pub notice: Option<String>,
@@ -382,7 +382,19 @@ pub fn choices(
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let spend = fusor_agent::billed_costs(&log, prices).sum();
+            // Costs too large to add are unknown, as in `fusor stats`.
+            let spend = fusor_agent::billed_costs(&log, prices)
+                .try_fold(Decimal::ZERO, |sum, cost| sum.checked_add(cost?));
+            // The figure is the lead's own. It is qualified when the run has plan work
+            // anywhere, a sidekick's too, as the meter of the resumed session is.
+            let lead = id.to_string();
+            let metered = fusor_agent::has_plan_records(&log)
+                || list.sessions.iter().any(|(child, m)| {
+                    m.parent.as_ref().is_some_and(|p| p.session == lead)
+                        && store
+                            .read_log(child)
+                            .is_ok_and(|log| fusor_agent::has_plan_records(&log))
+                });
             let last = log.last().map_or(meta.created_at, |r| r.ts);
             let notice = model_provider
                 .filter(|&p| p != meta.model.provider)
@@ -398,7 +410,7 @@ pub fn choices(
                 prompt,
                 last,
                 spend,
-                metered: fusor_agent::has_plan_records(&log),
+                metered,
                 notice,
             })
         })
