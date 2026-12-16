@@ -24,9 +24,15 @@ const SECRET_FILES: &[&str] = &[
     ".cargo/credentials",
     ".cargo/credentials.toml",
 ];
-/// Files in Fusor's directory (`~/.fusor`, or `FUSOR_HOME`) that are secret: the trust
-/// file, and the provider keys `fusor setup` stores.
-const FUSOR_SECRET_FILES: &[&str] = &["trust.json", "credentials.json", "credentials.json.bad"];
+/// Secret files in Fusor's directory (`~/.fusor`, or `FUSOR_HOME`) include the trust file,
+/// the provider keys `fusor setup` stores, and the ChatGPT sign-in's token file and its temporary.
+const FUSOR_SECRET_FILES: &[&str] = &[
+    "trust.json",
+    "credentials.json",
+    "credentials.json.bad",
+    "chatgpt-auth.json",
+    "chatgpt-auth.json.tmp",
+];
 /// Files under `/proc/<pid>/` that expose a process's environment, memory or arguments.
 const PROC_SECRETS: &[&str] = &["environ", "mem", "cmdline"];
 /// `.env.*` files that hold no secrets by convention.

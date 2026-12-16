@@ -2,10 +2,13 @@
 //! text and bytes, and redacts them, with no I/O.
 //!
 //! - **Known values** are the values of secret-named variables in Fusor's own environment
-//!   ([`fusor_config::is_secret_name`]) and named extras such as the provider key, each at
-//!   least [`MIN_KNOWN_LEN`] characters. They are matched exactly, anywhere in the text, as
+//!   ([`fusor_config::is_secret_name`]), named extras such as the provider key, and values
+//!   added with [`Scanner::learn`], each at least [`MIN_KNOWN_LEN`] characters.
+//!   They are matched exactly, anywhere in the text, as
 //!   written and, when that differs, trimmed of leading and trailing ASCII whitespace (a value
-//!   read from a file keeps its newline).
+//!   read from a file keeps its newline). After a value is learned, all clones redact its
+//!   occurrences that begin in bytes a stream has not yet returned. Bytes already returned
+//!   cannot be recalled.
 //! - **Formats** are the token shapes in `rules.rs`, each citing the public page its shape
 //!   comes from, and PEM private-key blocks.
 //!
@@ -14,8 +17,9 @@
 //! at one position a known value wins a tie with a format, and a PEM header wins over both
 //! and runs to its footer. A match also runs over any match that starts inside it and ends
 //! past it, so no tail of a secret is left, and a PEM header that starts inside a match
-//! turns it into a PEM block from the match's start. [`StreamRedactor`] gives the same result
-//! over any chunking of the same bytes. Matching is exact: an encoded, split or otherwise transformed copy is not
+//! turns it into a PEM block from the match's start. With a fixed set of secrets,
+//! [`StreamRedactor`] gives the same result over any chunking of the same bytes.
+//! Matching is exact: an encoded, split or otherwise transformed copy is not
 //! caught. The scanner prevents accidents, not deliberate exfiltration.
 
 mod rules;
@@ -23,7 +27,7 @@ mod stream;
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 pub use stream::StreamRedactor;
 
@@ -55,20 +59,29 @@ impl KnownSecrets {
             .filter(|(name, _)| fusor_config::is_secret_name(name))
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .chain(extra.iter().copied());
-        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut known = KnownSecrets::default();
         for (name, written) in named {
-            for value in [written, written.trim_ascii()] {
-                if value.chars().count() < MIN_KNOWN_LEN
-                    || entries.iter().any(|(_, v)| v == value.as_bytes())
-                {
-                    continue;
-                }
-                entries.push((name.to_owned(), value.as_bytes().to_vec()));
-            }
+            known.insert(name, written);
         }
-        // Stable, so equal lengths keep their first-seen order.
-        entries.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-        KnownSecrets { entries }
+        known
+    }
+
+    /// Keep the first name for each value and the first-seen order for equal lengths.
+    fn insert(&mut self, name: &str, written: &str) -> bool {
+        let before = self.entries.len();
+        for value in [written, written.trim_ascii()] {
+            if value.chars().count() < MIN_KNOWN_LEN
+                || self.entries.iter().any(|(_, v)| v == value.as_bytes())
+            {
+                continue;
+            }
+            let at = self
+                .entries
+                .partition_point(|(_, v)| v.len() >= value.len());
+            self.entries
+                .insert(at, (name.to_owned(), value.as_bytes().to_vec()));
+        }
+        self.entries.len() != before
     }
 
     /// Whether there are no known values.
@@ -78,7 +91,7 @@ impl KnownSecrets {
 
     /// The longest value's length, which sets the stream's look-back.
     fn longest(&self) -> usize {
-        self.entries.iter().map(|(_, v)| v.len()).max().unwrap_or(0)
+        self.entries.first().map_or(0, |(_, v)| v.len())
     }
 }
 
@@ -110,15 +123,20 @@ pub struct Redacted {
 /// values' names only.
 #[derive(Clone)]
 pub struct Scanner {
-    known: Arc<KnownSecrets>,
+    current: Arc<RwLock<Arc<Known>>>,
+}
+
+/// One snapshot keeps the start table in step with the values throughout a chunk.
+struct Known {
+    known: KnownSecrets,
     /// Bytes that can start a match, known values' first bytes included.
-    starts: Arc<[bool; 256]>,
+    starts: [bool; 256],
 }
 
 impl fmt::Debug for Scanner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scanner")
-            .field("known", &self.known)
+            .field("known", &self.snapshot().known)
             .field("rules", &rules::names())
             .finish()
     }
@@ -139,16 +157,23 @@ pub(crate) enum Found<'a> {
 
 impl Scanner {
     pub fn new(known: KnownSecrets) -> Scanner {
-        let mut starts = [false; 256];
-        for b in 0..=255u8 {
-            starts[usize::from(b)] = rules::may_start(b);
-        }
-        for (_, value) in &known.entries {
-            starts[usize::from(value[0])] = true;
-        }
         Scanner {
-            known: Arc::new(known),
-            starts: Arc::new(starts),
+            current: Arc::new(RwLock::new(Arc::new(Known::new(known)))),
+        }
+    }
+
+    fn snapshot(&self) -> Arc<Known> {
+        let current = self.current.read().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&current)
+    }
+
+    /// Add a named value for all clones and open streams, using the same trimming
+    /// and minimum length as [`KnownSecrets::from_env`]. The first name wins.
+    pub fn learn(&self, name: &str, value: &str) {
+        let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+        let mut known = current.known.clone();
+        if known.insert(name, value) {
+            *current = Arc::new(Known::new(known));
         }
     }
 
@@ -196,6 +221,19 @@ impl Scanner {
     pub fn stream_without_hits(&self) -> StreamRedactor {
         StreamRedactor::new(self, false, false)
     }
+}
+
+impl Known {
+    fn new(known: KnownSecrets) -> Self {
+        let mut starts = [false; 256];
+        for b in 0..=255u8 {
+            starts[usize::from(b)] = rules::may_start(b);
+        }
+        for (_, value) in &known.entries {
+            starts[usize::from(value[0])] = true;
+        }
+        Self { known, starts }
+    }
 
     /// The look-back a stream keeps: enough to decide any match at a position.
     pub(crate) fn hold(&self) -> usize {
@@ -229,7 +267,7 @@ impl Scanner {
 
     /// The match at `data[i..]`, if any. `left` is the input before `i` (its last
     /// `rules::LEFT_MAX` bytes are enough); the end of `data` is the end of the input.
-    /// Decides from at most [`Scanner::hold`] bytes.
+    /// Decides from at most [`Known::hold`] bytes.
     pub(crate) fn found_at(
         &self,
         data: &[u8],

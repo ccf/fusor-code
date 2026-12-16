@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use fusor_secrets::{Hit, KnownSecrets, MAX_SECRET_BYTES, Scanner};
 
@@ -262,6 +263,57 @@ fn the_look_back_covers_the_longest_known_value_whatever_its_name() {
 }
 
 #[test]
+fn a_learned_token_is_redacted_by_every_clone_and_an_open_stream() {
+    let scanner = Scanner::empty();
+    let clone = scanner.clone();
+    let shared = Arc::new(scanner.clone());
+    let value = "!fake-value-2048".repeat(128);
+    assert_eq!(value.len(), 2048);
+    assert!(value.len() > MAX_SECRET_BYTES);
+    let prefix = filler();
+    let mut streams = Vec::new();
+    for cut in [1, MAX_SECRET_BYTES - 1, MAX_SECRET_BYTES, 1024, 2047] {
+        for (mut stream, records) in [
+            (clone.stream(), true),
+            (scanner.stream_without_hits(), false),
+        ] {
+            let out = stream.push(prefix.as_bytes());
+            streams.push((cut, stream, records, out));
+        }
+    }
+
+    scanner.learn("chatgpt token", &value);
+    let marker = "[redacted: chatgpt token]";
+    let text = format!("{prefix}{value}");
+    let expected = format!("{prefix}{marker}");
+    for reader in [&clone, shared.as_ref()] {
+        let redacted = reader.redact(&text);
+        assert_eq!(redacted.text, expected);
+        assert_eq!(redacted.hits.len(), 1);
+        assert_eq!(reader.known_hits(&text), redacted.hits);
+    }
+    for (cut, mut stream, records, mut out) in streams {
+        let (left, right) = value.as_bytes().split_at(cut);
+        out.extend(stream.push(left));
+        out.extend(stream.push(right));
+        let (tail, hits) = stream.finish();
+        out.extend(tail);
+        assert_eq!(hits.len(), usize::from(records));
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches(marker).count(), 1, "split at {cut}");
+        assert!(!out.contains(&value[..16]));
+        assert_eq!(out, expected, "split at {cut}");
+    }
+    let debug = format!("{scanner:?}");
+    assert!(debug.contains("chatgpt token") && !debug.contains(&value));
+    scanner.learn("duplicate", &value);
+    scanner.learn("too short", "1234567");
+    assert_eq!(format!("{scanner:?}"), debug);
+    assert_eq!(clone.redact(&text).text, expected);
+    assert!(clone.known_hits("1234567").is_empty());
+}
+
+#[test]
 fn a_match_that_starts_inside_a_known_value_s_extension_holds_across_chunks() {
     let f = filler();
     let token_tail = "C".repeat(36);
@@ -412,4 +464,42 @@ fn a_cut_stream_leaves_no_first_part_of_a_secret() {
     );
     let out = stream_cut(&scanner, format!("{f}a known-val").as_bytes(), 0);
     assert_eq!(String::from_utf8(out).unwrap(), format!("{f}a "));
+}
+
+#[test]
+fn a_token_buffered_before_it_is_learned_is_still_redacted() {
+    let value = "!fake-value-0040-abcdefghijklmnopqrstuvwx";
+    let marker = "[redacted: chatgpt token]";
+
+    // A short prefix of the token is waiting in the open stream when it is learned.
+    let scanner = Scanner::empty();
+    let mut stream = scanner.stream();
+    let (left, right) = value.as_bytes().split_at(5);
+    let mut out = stream.push(b"head ");
+    out.extend(stream.push(left));
+    assert!(
+        !String::from_utf8_lossy(&out).contains("!fake"),
+        "the prefix is held back, not returned"
+    );
+    scanner.learn("chatgpt token", value);
+    out.extend(stream.push(right));
+    out.extend(stream.push(b" tail"));
+    let (tail, hits) = stream.finish();
+    out.extend(tail);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("head {marker} tail")
+    );
+    assert_eq!(hits.len(), 1);
+
+    // The whole token is waiting when it is learned, and only `finish` follows.
+    let scanner = Scanner::empty();
+    let mut stream = scanner.stream();
+    let mut out = stream.push(format!("head {value}").as_bytes());
+    assert!(!String::from_utf8_lossy(&out).contains("!fake"));
+    scanner.learn("chatgpt token", value);
+    let (tail, hits) = stream.finish();
+    out.extend(tail);
+    assert_eq!(String::from_utf8(out).unwrap(), format!("head {marker}"));
+    assert_eq!(hits.len(), 1);
 }

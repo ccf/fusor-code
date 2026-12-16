@@ -196,11 +196,21 @@ const PROBE_FUSOR: &str = "/fusor-probe-none";
 /// The longest home-relative secret, in components (`.config/gh/hosts.yml`).
 const SECRET_DEPTH: usize = 3;
 
-/// [`is_secret`] for an entry whose parent the walk has already checked and entered: the
-/// parent and every ancestor up to the root are not secret, so only the entry's last
-/// components can make it one. Each of its last 1 to 3 components is checked as if under
-/// home, and its name against the secret names; a `trust.json` or a `/proc` entry is also
-/// checked against the real home and Fusor directory. The cost does not grow with depth.
+/// The folded names in the policy's `FUSOR_SECRET_FILES` that
+/// `fusor_policy::is_secret_name` doesn't already match (all but `credentials.json`).
+/// That constant is private, so no test ties the lists together. When adding a name
+/// there, add it here by hand too.
+const FUSOR_SECRET_NAMES: &[&str] = &[
+    "trust.json",
+    "chatgpt-auth.json",
+    "chatgpt-auth.json.tmp",
+    "credentials.json.bad",
+];
+
+/// [`is_secret`] for an entry whose parent the walk has already checked and entered.
+/// Only the entry's last components can make it secret. Check the name and the last
+/// 1 to 3 components as if under home. For a possible Fusor secret or a `/proc` entry,
+/// also check against the real home and Fusor directory. The cost stays bounded at any depth.
 fn child_is_secret(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
     let Some(name) = p.file_name() else {
         return is_secret(p, home, fusor_dir);
@@ -209,7 +219,7 @@ fn child_is_secret(p: &Path, home: &Path, fusor_dir: &Path) -> bool {
     if fusor_policy::is_secret_name(&name) {
         return true;
     }
-    if (fusor_policy::fold(&name) == "trust.json" || p.starts_with("/proc"))
+    if (FUSOR_SECRET_NAMES.contains(&fusor_policy::fold(&name).as_str()) || p.starts_with("/proc"))
         && fusor_policy::is_secret_path(p, home, fusor_dir)
     {
         return true;
@@ -326,6 +336,9 @@ mod tests {
             "copy/.ssh/my_key",
             "copy/.aws/config",
             "fusor/trust.json",
+            "fusor/chatgpt-auth.json",
+            "fusor/chatgpt-auth.json.tmp",
+            "fusor/credentials.json.bad",
             ".git/config",
             ".GIT/HEAD",
             "ignored.rs",

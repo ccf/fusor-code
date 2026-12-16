@@ -1006,6 +1006,45 @@ async fn grep_glob_with_slash_matches_when_path_is_a_file() {
 }
 
 #[tokio::test]
+async fn a_search_of_the_fusor_directory_skips_the_token_file_and_its_temporary() {
+    let f = fixture();
+    let dir = &f.ctx.fusor_dir;
+    let secrets = [
+        "chatgpt-auth.json",
+        "chatgpt-auth.json.tmp",
+        "credentials.json.bad",
+    ];
+    for name in secrets.into_iter().chain(["notes.txt"]) {
+        fs::write(dir.join(name), "SECRET_MARKER\n").unwrap();
+    }
+    let notes = dir.join("notes.txt");
+    let grep = f
+        .call("Grep", json!({"pattern": "SECRET_MARKER", "path": dir}))
+        .await;
+    assert!(!grep.is_error, "{}", grep.content);
+    assert_eq!(grep.content.trim_end(), notes.to_string_lossy());
+
+    let glob = f.call("Glob", json!({"pattern": "*", "path": dir})).await;
+    assert!(!glob.is_error, "{}", glob.content);
+    assert!(
+        glob.content
+            .lines()
+            .any(|line| line == notes.to_string_lossy())
+    );
+    for name in secrets {
+        assert!(!glob.content.contains(name), "{}", glob.content);
+        let direct = f
+            .call(
+                "Grep",
+                json!({"pattern": "SECRET_MARKER", "path": dir.join(name)}),
+            )
+            .await;
+        assert!(direct.is_error, "{name}");
+        assert!(!direct.content.contains("SECRET_MARKER"), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn trust_file_is_skipped_when_fusor_dir_is_given_through_a_link() {
     let f = fixture();
     // The Fusor directory lives in the project, and is named through a link to it, as

@@ -145,25 +145,57 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+    write_whole_via(path, &tmp, bytes, mode)
+}
+
+/// Like `write_whole`, with a temporary name reserved by the caller.
+pub(crate) fn write_whole_via(path: &Path, tmp: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let write = || -> io::Result<()> {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
-            .open(&tmp)?;
+            .open(tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        fs::rename(tmp, path)
     };
     write().inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_temporary_is_replaced_and_gone_after_the_write() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("record");
+        let tmp = dir.path().join("record.tmp");
+        fs::write(&tmp, b"stale").unwrap();
+
+        write_whole_via(&target, &tmp, b"new", 0o600).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn a_failed_named_write_leaves_the_old_file_and_no_temporary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("record");
+        let tmp = dir.path().join("record.tmp");
+        fs::create_dir(&target).unwrap();
+
+        assert!(write_whole_via(&target, &tmp, b"new", 0o600).is_err());
+        assert!(target.is_dir());
+        assert!(!tmp.exists());
+    }
 
     #[test]
     fn store_then_load_round_trips_and_keeps_other_keys() {

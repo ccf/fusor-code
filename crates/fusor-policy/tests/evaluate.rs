@@ -338,6 +338,52 @@ fn fusor_credentials_file_is_secret() {
 }
 
 #[test]
+fn the_file_tools_cannot_read_the_token_file_or_its_temporary() {
+    let rules = ["Bash(cat *)", "Read(**)"];
+    let p = policy(allow(&rules), PermissionMode::Default, false);
+    for path in [
+        "~/.fusor/chatgpt-auth.json",
+        "/hm/u/.fusor/chatgpt-auth.json",
+        "/hm/u/.fusor/chatgpt-auth.json.tmp",
+        "/hm/u/.fusor/ChatGPT-Auth.JSON",
+    ] {
+        assert_eq!(
+            kind(&call(&p, "Read", json!({ "file_path": path }))),
+            "deny",
+            "{path}"
+        );
+    }
+    assert_eq!(
+        kind(&call(
+            &p,
+            "Write",
+            json!({ "file_path": "/hm/u/.fusor/chatgpt-auth.json", "content": "fake" })
+        )),
+        "deny"
+    );
+    assert_bash(&p, "cat ~/.fusor/chatgpt-auth.json", "deny");
+    assert_bash(&p, "cat ~/.fusor/chatgpt-auth.json.tmp", "deny");
+    assert_bash(&p, "cat ~/.fusor/chatgpt-*", "deny");
+    assert_always_denied("cat ~/.fusor/chatgpt-auth.json");
+    for path in ["/hm/u/.fusor/host-id", "/hm/u/.fusor/chatgpt-auth.lock"] {
+        assert_eq!(
+            kind(&call(&p, "Read", json!({ "file_path": path }))),
+            "allow",
+            "{path}"
+        );
+    }
+    let p = policy_with(allow(&rules), PermissionMode::Default, false, "/tmp/fh");
+    assert_eq!(
+        kind(&call(
+            &p,
+            "Read",
+            json!({ "file_path": "/tmp/fh/chatgpt-auth.json" })
+        )),
+        "deny"
+    );
+}
+
+#[test]
 fn fusor_config_dir_is_secret() {
     let p = policy(
         allow(&["Bash(cat *)", "Read(**)"]),
