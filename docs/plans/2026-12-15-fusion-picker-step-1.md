@@ -194,7 +194,7 @@ In `crates/fusor-agent/tests/compact.rs`, which has the harness (`env` line 46, 
   with `SwitchRequest::new(model, cache_intent, compact_at)`, which leaves the rest false or `None`.
 - `ModelSwitch`:
   - `request(&self, r: SwitchRequest) -> Result<(), PriceError>`: refuses a model with no price and changes nothing; otherwise replaces whatever waits.
-  - `cancel(&self) -> bool`: empties the slot; true when something waited.
+  - `cancel(&self) -> bool`: empties the slot; true when something waited. A change already taken from the slot, whose summary is running (Task 4), is marked cancelled and also counts as waiting.
   - `waiting(&self) -> Option<ModelRef>`.
   - `set` keeps its signature (decision D13). How "keep the threshold" is held in the slot is private; it is not a public field.
 - `Session::set_model` only queues (decision D13). Update its doc comment.
@@ -237,7 +237,7 @@ In `crates/fusor-agent/tests/compact.rs`, which has the harness (`env` line 46, 
 In `crates/fusor-tui/src/commands/tests.rs`, driven as the tests there are (`chat`, `send`, `idle`, `launch_with_other` at line 55). In 1a the command still uses `set`, and the chat's session has no threshold, so the limit is the second model's window. Give that model a `context_window` in the launch's price table, and build the first scripted turn by hand so that it reports a prompt several times that window: the helpers `turn` and `end` (`tests.rs:193` and `211`) always report 100.
 
 - `the_status_line_goes_back_when_a_change_is_dropped`: after a first turn, `/model` with the second name, then a message. The transcript holds `not changed to`, the status line shows the first model, `/status` shows it on the `model:` line, and the next request names it.
-- `the_status_line_goes_back_when_a_change_is_undone`: the second model has no window. The script after the change is an overflow error, then a reply. The transcript holds `back to`, the status line shows the first model, and the requests name the second model, then the first.
+- `the_status_line_goes_back_when_a_change_is_undone` is written in Task 5, where the undo arrives, not here; Task 3's run does not include it. What it asserts: the second model has no window. The script after the change is an overflow error, then a reply. The transcript holds `back to`, the status line shows the first model, and the requests name the second model, then the first.
 
 These existing tests must pass unchanged:
 
@@ -259,7 +259,8 @@ The builder's sandbox may not be able to run the first three groups; see "Step 1
 1. Run `self.compact(CompactionReason::Requested, self.history.len())`. The old model is still in `cfg`, so the summary runs there, with its cache.
 2. `Interrupted`: put the request back in the slot, unless a newer one is there, and return to the top of the loop, as the threshold path does (`session.rs:855` to `858`) (decision D7).
 3. `Rejected`: send `ModelSwitchDropped` with `CompactionFailed` and go on, on the old model.
-4. `Accepted`: take the size again. At or over the limit: send `ModelSwitchDropped` with `StillTooLarge`. Otherwise apply, as steps 5 to 7 of Task 3.
+4. `Accepted`, and the change was cancelled while the summary ran (`cancel()` marked it): do not apply it. No record is written, no drop event is sent, and the session goes on with the old model; the compaction stands.
+5. `Accepted` otherwise: take the size again. At or over the limit: send `ModelSwitchDropped` with `StillTooLarge`. Otherwise apply, as steps 5 to 7 of Task 3.
 
 `compact` already refuses when the meter is exhausted. Leave that as it is. It also marks a rejected summary in `compact_failed` (`session.rs:1379` to `1381`), which turns threshold compaction off for the rest of the session. Change that one condition: do not set `compact_failed` when the reason is `Requested` (decision D14). `Threshold` and `Overflow` keep today's behaviour.
 
@@ -268,6 +269,7 @@ The builder's sandbox may not be able to run the first three groups; see "Step 1
 - `compact_first_runs_on_the_old_model_before_the_switch` (spec): the size is over the new limit and `compact_first` is true. The provider's requests are, in order: the summary, naming the old model and ending with the compaction instruction; then the next request, naming the new model and starting from the summary. The log has `CompactionStarted { reason: Requested }`, then `HistoryReplaced`, then `ModelSwitch`, in that order, and no `Threshold` compaction.
 - `a_history_still_over_the_window_drops_the_change` (spec): as above, with a limit so small that the replaced history is still over it. No `ModelSwitch` record, the next request names the old model, and the event is `StillTooLarge`.
 - `a_rejected_requested_compaction_drops_the_change`: the summary reply is a tool call. The history is whole, the model is the old one, and the event is `CompactionFailed`. Automatic compaction is still on: the session has a threshold, a later turn reports a prompt over it, and the request after that turn is a summary's, with `CompactionStarted { reason: Threshold }` in the log. Keep the size at the change under the session's threshold and over the request's, so the threshold compaction does not run in the same pass as the drop.
+- `a_change_cancelled_while_its_summary_is_held_is_not_applied`: hold the summary, call `cancel()` (it returns true), release it. The log has `HistoryReplaced` and no `ModelSwitch`, the next request names the old model, and `waiting()` is `None`.
 - `an_interrupted_requested_compaction_leaves_the_change_waiting`: cancel the turn while the summary is held. `waiting()` still names the new model.
 
 **Verify:** `cargo test -p fusor-agent --test compact`.
@@ -294,6 +296,7 @@ The builder's sandbox may not be able to run the first three groups; see "Step 1
 
 **Tests:**
 
+- `the_status_line_goes_back_when_a_change_is_undone` (in `crates/fusor-tui/src/commands/tests.rs`): as Task 3 describes it. It is written and passes here.
 - `a_first_request_refused_for_size_goes_back_to_the_old_model` (spec): the script after the change is an overflow error, then a reply. Assert:
   - the provider's requests name the new model, then the old model, and the two carry the same messages;
   - no compaction started;
