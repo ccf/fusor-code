@@ -61,10 +61,16 @@ impl fmt::Display for ListenError {
     }
 }
 
+pub(crate) enum ClientId {
+    Absent,
+    Given(String),
+    Unusable,
+}
+
 pub(crate) enum Callback {
     Code {
         code: SecretString,
-        client_id: Option<String>,
+        client_id: ClientId,
     },
     Denied {
         error: String,
@@ -109,7 +115,11 @@ impl Listener {
         self.wait_within(state, &Limits::SPEC).await
     }
 
-    async fn wait_within(self, state: &str, limits: &Limits) -> Result<Callback, ListenError> {
+    pub(super) async fn wait_within(
+        self,
+        state: &str,
+        limits: &Limits,
+    ) -> Result<Callback, ListenError> {
         timeout(limits.wait, self.serve(state, *limits))
             .await
             .map_err(|_| ListenError::TimedOut)?
@@ -254,11 +264,15 @@ fn callback(query: &str, expected: &str) -> Option<Callback> {
         return None;
     }
     let mut ids = pairs.filter(|(k, _)| k == "client_id");
-    let client_id = ids.next().map(|(_, id)| id.into_owned()).filter(|id| {
-        ids.next().is_none()
-            && (1..=128).contains(&id.len())
-            && id.bytes().all(|b| b.is_ascii_graphic())
-    });
+    let client_id = match (ids.next(), ids.next()) {
+        (None, _) => ClientId::Absent,
+        (Some((_, id)), None)
+            if (1..=128).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_graphic()) =>
+        {
+            ClientId::Given(id.into_owned())
+        }
+        _ => ClientId::Unusable,
+    };
     Some(Callback::Code {
         code: SecretString::from(value.into_owned()),
         client_id,
@@ -288,7 +302,9 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use super::{Callback, Limits, ListenError, Listener, PORT, Port, ends_one_connection};
+    use super::{
+        Callback, ClientId, Limits, ListenError, Listener, PORT, Port, ends_one_connection,
+    };
 
     const GOOD: &str = "state=fake-state&code=fake-code-1&client_id=fake-client";
     const SHORT: Duration = Duration::from_millis(200);
@@ -366,7 +382,7 @@ mod tests {
             panic!()
         };
         assert!(code.expose_secret() == "fake-code-1");
-        assert_eq!(client_id.as_deref(), Some("fake-client"));
+        assert!(matches!(client_id, ClientId::Given(id) if id == "fake-client"));
         assert_eq!(
             TcpStream::connect(addr).await.err().unwrap().kind(),
             ErrorKind::ConnectionRefused
@@ -382,14 +398,30 @@ mod tests {
             answer(stream, "denied").await;
             assert!(matches!(task.await.unwrap(), Callback::Denied { error } if error == expected));
         }
-        for invalid in ["fake+client", "fake%7Fclient", &"x".repeat(129)] {
+        let (addr, task) = start(Limits::SPEC).await;
+        let query = "state=fake-state&code=fake-code-1";
+        answer(send(addr, &request(addr, query)).await, "200").await;
+        assert!(matches!(
+            task.await.unwrap(),
+            Callback::Code {
+                client_id: ClientId::Absent,
+                ..
+            }
+        ));
+        for invalid in [
+            "",
+            "fake-client&client_id=fake-other",
+            "fake+client",
+            "fake%7Fclient",
+            &"x".repeat(129),
+        ] {
             let (addr, task) = start(Limits::SPEC).await;
             let query = format!("state=fake-state&code=fake-code-1&client_id={invalid}");
             answer(send(addr, &request(addr, &query)).await, "200").await;
             assert!(matches!(
                 task.await.unwrap(),
                 Callback::Code {
-                    client_id: None,
+                    client_id: ClientId::Unusable,
                     ..
                 }
             ));
