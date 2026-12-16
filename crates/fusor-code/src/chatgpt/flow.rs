@@ -173,15 +173,17 @@ fn choose(record: Option<Record>, switch: bool) -> ClientChoice {
     };
     if !switch
         && let Some(Account { sub, .. }) = record.account
-        && let Some(id) = record.clients.get(&sub)
+        && let Some(id) = record.clients.get(&sub).filter(|id| !id.is_empty())
     {
         return ClientChoice::Account {
             sub,
             client_id: id.clone(),
         };
     }
+    // An empty ID, which only a hand-edited record holds, is as good as none.
     record
         .pending_client
+        .filter(|id| !id.is_empty())
         .map_or(ClientChoice::New, ClientChoice::Pending)
 }
 
@@ -417,7 +419,8 @@ async fn finish(
                     let client = record
                         .account
                         .as_ref()
-                        .and_then(|a| record.clients.get(&a.sub));
+                        .and_then(|a| record.clients.get(&a.sub))
+                        .filter(|id| !id.is_empty());
                     (tokens, client.cloned())
                 })
             } else {
@@ -482,6 +485,89 @@ async fn finish(
         });
     }
     Ok(result)
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum SignOut {
+    NoSignIn,
+    Removed { revoked: Option<bool> },
+}
+
+pub(crate) async fn sign_out(ctx: &Ctx<'_>) -> Result<SignOut, StoreError> {
+    sign_out_within(ctx, store::LOCK_WAIT).await
+}
+
+fn account_client(record: &Record) -> Option<&str> {
+    let account = record.account.as_ref()?;
+    record
+        .clients
+        .get(&account.sub)
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+async fn revoke_tokens(
+    client: &IssuerClient,
+    scanner: &Scanner,
+    tokens: &Tokens,
+    client_id: Option<&str>,
+) -> bool {
+    scanner.learn("chatgpt access token", &tokens.access_token);
+    scanner.learn("chatgpt refresh token", &tokens.refresh_token);
+    let Some(id) = client_id else {
+        return false;
+    };
+    let refresh = SecretString::from(tokens.refresh_token.as_str());
+    token::revoke(client, &refresh, id).await == token::Revoked::Yes
+}
+
+pub(super) async fn sign_out_within(
+    ctx: &Ctx<'_>,
+    lock_wait: Duration,
+) -> Result<SignOut, StoreError> {
+    let dir = ctx.fusor_dir;
+    let Some(record) = store::load(dir)?.filter(|r| r.state != State::None) else {
+        return Ok(SignOut::NoSignIn);
+    };
+    let client = Arc::clone(ctx.client);
+    let scanner = ctx.scanner.clone();
+    // As in sign-in: a caller that drops this future after the removal must not
+    // strand a token that was rotated in between. The task ends on its own.
+    tokio::spawn(remove(dir.to_owned(), client, scanner, record, lock_wait))
+        .await
+        .map_err(|_| task_failed(dir))?
+}
+
+async fn remove(
+    dir: PathBuf,
+    client: Arc<IssuerClient>,
+    scanner: Scanner,
+    record: Record,
+    lock_wait: Duration,
+) -> Result<SignOut, StoreError> {
+    let first = match &record.tokens {
+        Some(tokens) => {
+            Some(revoke_tokens(&client, &scanner, tokens, account_client(&record)).await)
+        }
+        None => None,
+    };
+
+    // A switch during revocation can change both the account and its client ID.
+    // Capture the ID for the tokens we actually remove, under the same lock.
+    let (removed, id) = locked(&dir, lock_wait, |guard| {
+        let current = guard.load()?;
+        let id = current.as_ref().and_then(account_client).map(str::to_owned);
+        guard.sign_out().map(|tokens| (tokens, id))
+    })
+    .await??;
+    let revoked = match (removed, record.tokens) {
+        // Nothing was left to remove: a refused refresh ended the sign-in in between,
+        // and the token of the first revocation was its last.
+        (None, _) => first,
+        (Some(tokens), Some(old)) if tokens.refresh_token == old.refresh_token => first,
+        (Some(tokens), _) => Some(revoke_tokens(&client, &scanner, &tokens, id.as_deref()).await),
+    };
+    Ok(SignOut::Removed { revoked })
 }
 
 #[cfg(test)]
@@ -677,7 +763,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("the abandoned sign-in did not finish");
+        panic!("the abandoned work did not finish");
     }
 
     struct Rig {
@@ -1325,6 +1411,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_empty_stored_client_id_counts_as_missing() {
+        let mut record = signed_in();
+        record.clients.insert("first".into(), String::new());
+        assert!(matches!(
+            choose(Some(record.clone()), false),
+            ClientChoice::New
+        ));
+        record.pending_client = Some(ISSUED.into());
+        assert!(matches!(
+            choose(Some(record.clone()), false),
+            ClientChoice::Pending(id) if id == ISSUED
+        ));
+        record.pending_client = Some(String::new());
+        for switch in [false, true] {
+            assert!(matches!(
+                choose(Some(record.clone()), switch),
+                ClientChoice::New
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn a_switch_stores_the_new_account_then_revokes_the_old_tokens() {
         for status in [200, 503] {
@@ -1362,7 +1470,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_switch_revokes_the_token_the_record_holds_after_the_wait() {
-        for id in [Some(OLD), Some("fake-replaced-client"), None] {
+        for id in [Some(OLD), Some("fake-replaced-client"), Some(""), None] {
             let mut record = signed_in();
             record.pending_client = Some(ISSUED.into());
             let mut r = Rig::start(Some(record.clone())).await;
@@ -1377,11 +1485,13 @@ mod tests {
             let result = r.run(REUSE, rotate).await.unwrap();
             assert_eq!(r.query()["client_id"], ISSUED);
             assert!(r.record().pending_client.is_none());
-            assert_eq!(result.old_tokens_revoked, Some(id.is_some()));
+            // An empty client ID is as good as none: nothing is sent with it.
+            let usable = id.filter(|id| !id.is_empty());
+            assert_eq!(result.old_tokens_revoked, Some(usable.is_some()));
             r.revoked(
                 "fake-rotated",
-                id.unwrap_or_default(),
-                usize::from(id.is_some()),
+                usable.unwrap_or_default(),
+                usize::from(usable.is_some()),
             )
             .await;
         }
@@ -1494,5 +1604,304 @@ mod tests {
         r.abandon(REUSE).await;
         eventually(async || r.record().clients.is_empty()).await;
         assert!(r.fake.revocation_bodies().await.is_empty());
+    }
+
+    impl Rig {
+        async fn logout(&self) -> Result<SignOut, StoreError> {
+            sign_out(&Ctx {
+                fusor_dir: self.dir.path(),
+                scanner: &self.scanner,
+                client: &Arc::new(self.fake.client()),
+            })
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_revokes_then_removes_and_says_which() {
+        use SignOut::*;
+        for status in [200, 503] {
+            let r = Rig::start(Some(signed_in())).await;
+            let dir = r.dir.path().to_owned();
+            let host = store::host_id_path(&dir);
+            host::load_or_create(&dir).unwrap();
+            let before = fs::read(&host).unwrap();
+            let scanner = r.scanner.clone();
+            let observe = move || {
+                let guard = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+                assert!(guard.load().unwrap() == Some(signed_in()));
+                for secret in ["fake-old-access", "fake-old-refresh"] {
+                    assert!(!scanner.known_hits(secret).is_empty());
+                }
+            };
+            r.fake.revocation_answer_after(observe, status).await;
+            if status == 503 {
+                r.fake.revocation_answers(vec![503; 3]).await;
+            }
+            assert_eq!(
+                r.logout().await.unwrap(),
+                Removed {
+                    revoked: Some(status == 200)
+                }
+            );
+            r.revoked("fake-old-refresh", OLD, if status == 200 { 1 } else { 4 })
+                .await;
+            assert!(r.record() == signed_out());
+            assert_eq!(fs::read(host).unwrap(), before);
+        }
+        let ended = Record {
+            state: State::Ended,
+            ..signed_out()
+        };
+        let r = Rig::start(Some(ended)).await;
+        assert_eq!(r.logout().await.unwrap(), Removed { revoked: None });
+        assert!(r.record() == signed_out());
+        assert_eq!(
+            r.fake
+                .requests_to("/.well-known/openid-configuration")
+                .await,
+            0
+        );
+        assert!(r.fake.revocation_bodies().await.is_empty());
+
+        for record in [None, Some(empty_record())] {
+            let r = Rig::start(record.clone()).await;
+            assert_eq!(r.logout().await.unwrap(), NoSignIn);
+            assert!(store::load(r.dir.path()).unwrap() == record);
+            assert_eq!(
+                r.fake
+                    .requests_to("/.well-known/openid-configuration")
+                    .await,
+                0
+            );
+        }
+        // No client ID for the account, or an empty one: there is nothing to send.
+        for id in [None, Some("")] {
+            let mut missing = signed_in();
+            missing.clients = id.into_iter().map(|v| ("first".into(), v.into())).collect();
+            let r = Rig::start(Some(missing)).await;
+            assert_eq!(
+                r.logout().await.unwrap(),
+                Removed {
+                    revoked: Some(false)
+                }
+            );
+            assert!(r.record().state == State::SignedOut && r.record().tokens.is_none());
+            assert_eq!(
+                r.fake
+                    .requests_to("/.well-known/openid-configuration")
+                    .await,
+                0
+            );
+            assert!(r.fake.revocation_bodies().await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_during_sign_out_still_reports_the_first_revocation() {
+        for status in [200, 400] {
+            let r = Rig::start(Some(signed_in())).await;
+            let dir = r.dir.path().to_owned();
+            // What a refused refresh in another process leaves: no token to remove.
+            let ended = Record {
+                state: State::Ended,
+                ..signed_out()
+            };
+            r.fake
+                .revocation_answer_after(move || write(&dir, &ended), status)
+                .await;
+            assert_eq!(
+                r.logout().await.unwrap(),
+                SignOut::Removed {
+                    revoked: Some(status == 200)
+                }
+            );
+            r.revoked("fake-old-refresh", OLD, 1).await;
+            assert!(r.record() == signed_out());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_whose_caller_gives_up_still_revokes_a_rotated_token() {
+        let r = Rig::start(Some(signed_in())).await;
+        let dir = r.dir.path().to_owned();
+        let rotate = move || {
+            let mut rotated = signed_in();
+            rotated.tokens.as_mut().unwrap().refresh_token = REFRESH.into();
+            write(&dir, &rotated);
+        };
+        r.fake.revocation_answer_after(rotate, 400).await;
+        // The rotated token's revocation: the first try arrives after the removal and
+        // is held until the caller is gone, then fails. Only a sign-out that is still
+        // running tries again.
+        let dir = r.dir.path().to_owned();
+        let (send, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let hold = move || {
+            let guard = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+            assert!(guard.load().unwrap() == Some(signed_out()));
+            drop(guard);
+            send.send(()).unwrap();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        };
+        r.fake.revocation_answer_after(hold, 503).await;
+        r.fake.revocation_answers(vec![200]).await;
+        let mut caller = Box::pin(r.logout());
+        tokio::select! {
+            seen = tokio::time::timeout(Duration::from_secs(5), arrived.recv()) => {
+                seen.unwrap().unwrap();
+            }
+            _ = &mut caller => panic!("the sign-out ended before its second revocation"),
+        }
+        drop(caller);
+        release.send(()).unwrap();
+        eventually(async || r.fake.revocation_bodies().await.len() == 3).await;
+        let forms = r.fake.revocation_bodies().await;
+        assert!(forms[0].contains(&("token".into(), "fake-old-refresh".into())));
+        for form in &forms[1..] {
+            assert!(form.contains(&("token".into(), REFRESH.into())));
+            assert!(form.contains(&("client_id".into(), OLD.into())));
+        }
+        assert!(r.record() == signed_out());
+    }
+
+    #[tokio::test]
+    async fn a_lock_timeout_during_sign_out_leaves_the_tokens_in_place() {
+        let r = Rig::start(Some(signed_in())).await;
+        let _guard = store::lock(r.dir.path()).unwrap();
+        let before = fs::read(r.file()).unwrap();
+        r.fake.revocation_answers(vec![200]).await;
+        let ctx = Ctx {
+            fusor_dir: r.dir.path(),
+            scanner: &r.scanner,
+            client: &Arc::new(r.fake.client()),
+        };
+        let result = sign_out_within(&ctx, Duration::from_millis(100)).await;
+        assert!(matches!(result, Err(StoreError::LockTimeout { .. })));
+        r.revoked("fake-old-refresh", OLD, 1).await;
+        assert!(fs::read(r.file()).unwrap() == before);
+    }
+
+    #[tokio::test]
+    async fn a_token_rotated_during_sign_out_is_revoked_too() {
+        let r = Rig::start(Some(signed_in())).await;
+        let dir = r.dir.path().to_owned();
+        r.fake
+            .revocation_answer_after(
+                move || {
+                    let mut rotated = signed_in();
+                    rotated.tokens.as_mut().unwrap().refresh_token = REFRESH.into();
+                    write(&dir, &rotated);
+                },
+                400,
+            )
+            .await;
+        let dir = r.dir.path().to_owned();
+        r.fake
+            .revocation_answer_after(
+                move || {
+                    let guard = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+                    assert!(guard.load().unwrap() == Some(signed_out()));
+                },
+                200,
+            )
+            .await;
+        assert_eq!(
+            r.logout().await.unwrap(),
+            SignOut::Removed {
+                revoked: Some(true)
+            }
+        );
+        let forms = r.fake.revocation_bodies().await;
+        assert_eq!(forms.len(), 2);
+        assert!(forms[0].contains(&("token".into(), "fake-old-refresh".into())));
+        assert!(forms[1].contains(&("token".into(), REFRESH.into())));
+        assert!(r.record() == signed_out());
+        r.learned(REFRESH);
+    }
+
+    #[tokio::test]
+    async fn a_switch_during_sign_out_revokes_the_new_tokens_with_their_own_client_id() {
+        for has_client in [true, false] {
+            let r = Rig::start(Some(signed_in())).await;
+            let dir = r.dir.path().to_owned();
+            let mut switched = signed_in();
+            switched.account = Some(Account {
+                sub: "second".into(),
+                email: None,
+            });
+            if has_client {
+                switched.clients.insert("second".into(), ISSUED.into());
+            }
+            let tokens = switched.tokens.as_mut().unwrap();
+            tokens.access_token = ACCESS.into();
+            tokens.refresh_token = REFRESH.into();
+            let next = switched.clone();
+            r.fake
+                .revocation_answer_after(move || write(&dir, &next), 200)
+                .await;
+            r.fake.revocation_answers(vec![200]).await;
+            assert_eq!(
+                r.logout().await.unwrap(),
+                SignOut::Removed {
+                    revoked: Some(has_client)
+                }
+            );
+            let forms = r.fake.revocation_bodies().await;
+            assert_eq!(forms.len(), if has_client { 2 } else { 1 });
+            for (form, (token, id)) in forms
+                .iter()
+                .zip([("fake-old-refresh", OLD), (REFRESH, ISSUED)])
+            {
+                assert_eq!(form.len(), 3);
+                assert!(form.contains(&("token".into(), token.into())));
+                assert!(form.contains(&("client_id".into(), id.into())));
+                assert!(form.contains(&("token_type_hint".into(), "refresh_token".into())));
+            }
+            r.learned(ACCESS);
+            r.learned(REFRESH);
+            switched.state = State::SignedOut;
+            switched.tokens = None;
+            assert!(r.record() == switched);
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_out_refuses_an_unreadable_record_and_revokes_nothing() {
+        let r = Rig::start(Some(signed_in())).await;
+        let valid = fs::read_to_string(r.file()).unwrap();
+        let mut missing: Value = serde_json::from_str(&valid).unwrap();
+        missing["tokens"] = Value::Null;
+        for (text, mode) in [
+            (valid, 0o644),
+            ("not JSON".into(), 0o600),
+            (missing.to_string(), 0o600),
+            (json!({"version":2}).to_string(), 0o600),
+            (
+                json!({"version":1,"issuer":"https://example.test"}).to_string(),
+                0o600,
+            ),
+        ] {
+            fs::write(r.file(), &text).unwrap();
+            fs::set_permissions(r.file(), fs::Permissions::from_mode(mode)).unwrap();
+            let expected = store::load(r.dir.path()).err().unwrap();
+            let error = r.logout().await.err().unwrap();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected)
+            );
+            assert!(fs::read_to_string(r.file()).unwrap() == text);
+            assert_eq!(
+                r.fake
+                    .requests_to("/.well-known/openid-configuration")
+                    .await,
+                0
+            );
+            assert!(r.fake.revocation_bodies().await.is_empty());
+        }
     }
 }

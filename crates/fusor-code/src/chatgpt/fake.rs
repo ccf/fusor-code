@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use fusor_protocol::Timestamp;
 use ring::{rand::SystemRandom, rsa, signature::RSA_PKCS1_SHA256};
@@ -116,6 +117,35 @@ impl FakeIssuer {
         for answer in answers {
             self.post_answer(TOKEN, answer).await;
         }
+    }
+
+    pub(crate) async fn token_answer_delayed(&self, delay: Duration, answer: ResponseTemplate) {
+        self.post_answer(TOKEN, answer.set_delay(delay)).await;
+    }
+
+    pub(crate) async fn revocation_held(
+        &self,
+        token: &str,
+        delay: Duration,
+    ) -> tokio::sync::mpsc::Receiver<()> {
+        let (arrived, receiver) = tokio::sync::mpsc::channel(1);
+        let token = token.to_owned();
+        Mock::given(method("POST"))
+            .and(path(REVOCATION))
+            .respond_with(move |request: &Request| {
+                let response = ResponseTemplate::new(200);
+                if url::form_urlencoded::parse(&request.body)
+                    .any(|(k, v)| k == "token" && v == token)
+                {
+                    let _ = arrived.try_send(());
+                    response.set_delay(delay)
+                } else {
+                    response
+                }
+            })
+            .mount(&self.server)
+            .await;
+        receiver
     }
 
     pub(crate) async fn revocation_answers(&self, statuses: Vec<u16>) {
@@ -301,7 +331,7 @@ impl TestClock {
         *self.0.lock().unwrap() += SignedDuration::seconds(seconds);
     }
 
-    pub(crate) fn reader(&self) -> impl Fn() -> Timestamp + Send + 'static + use<> {
+    pub(crate) fn reader(&self) -> impl Fn() -> Timestamp + Send + Sync + 'static + use<> {
         let clock = self.clone();
         move || *clock.0.lock().unwrap()
     }

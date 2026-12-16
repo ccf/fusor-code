@@ -159,8 +159,14 @@ async fn request(
     let refresh_token = learn("refresh_token", "chatgpt refresh token");
     let id_token = learn("id_token", "chatgpt id token");
 
+    // OpenAI's errors page shows the code as the string `error`. An object that
+    // holds it as `error.code` is a guess at what the live issuer may send instead,
+    // not something read anywhere: confirm on the first live run. Without it, a dead
+    // refresh token answered in that form would be transient for ever. Either way the
+    // code goes through the same closed set and nothing else of the answer is kept.
+    let nested = || answer.get("error")?.get("code")?.as_str();
     if (400..=499).contains(&status)
-        && let Some(code) = text("error")
+        && let Some(code) = text("error").or_else(nested)
     {
         return Err(failure(TokenError::Refused(Refusal::from_code(code))));
     }
@@ -186,9 +192,14 @@ async fn request(
         id_token_fits,
         scope_fits,
     ) else {
+        // A refresh answer that repeats the token it was sent leaves nothing over:
+        // the record still holds that token, and revoking it would end the sign-in.
+        let sent = pairs.iter().find(|(key, _)| *key == "refresh_token");
+        let new =
+            |token: &SecretString| sent.is_none_or(|(_, sent)| token.expose_secret() != *sent);
         return Err((
             TokenError::Malformed,
-            leftover(refresh_token.filter(learnable)),
+            leftover(refresh_token.filter(learnable).filter(new)),
         ));
     };
     Ok(Grant {
@@ -265,6 +276,37 @@ pub(crate) async fn exchange(
             Err(error)
         }
     }
+}
+
+// OpenAI's errors page, read 2026-12-15. Confirm on the first live run.
+// A refused client also ends the sign-in, but requires a new registration.
+pub(crate) fn ends_sign_in(reason: &Refusal) -> bool {
+    match reason {
+        Refusal::InvalidGrant
+        | Refusal::InvalidRefreshToken
+        | Refusal::TokenExpired
+        | Refusal::RefreshTokenExpired
+        | Refusal::RefreshTokenInvalidated
+        | Refusal::RefreshTokenReused
+        | Refusal::InvalidClient => true,
+        Refusal::Unknown => false,
+    }
+}
+
+// The caller holds the record lock. Only it can revoke a leftover after unlocking.
+pub(crate) async fn refresh_grant(
+    client: &IssuerClient,
+    scanner: &Scanner,
+    refresh_token: &SecretString,
+    client_id: &str,
+) -> Result<Grant, (TokenError, Leftover)> {
+    let pairs = [
+        ("grant_type", "refresh_token"),
+        ("client_id", client_id),
+        ("refresh_token", refresh_token.expose_secret()),
+        ("resource", RESOURCE),
+    ];
+    request(client, scanner, client_id, &pairs).await
 }
 
 #[derive(Debug, PartialEq)]
@@ -444,6 +486,35 @@ mod tests {
             assert_eq!(error, TokenError::Refused(expected));
         }
 
+        // The code inside an object, a form the issuer may use: the same closed set
+        // reads it, and nothing else in the object is kept.
+        for (body, expected) in [
+            (
+                json!({"error": {"code": "refresh_token_reused", "message": ACCESS}}),
+                RefreshTokenReused,
+            ),
+            (json!({"error": {"code": "invalid_client"}}), InvalidClient),
+            (json!({"error": {"code": "something_new"}}), Unknown),
+            (
+                json!({"error": {"code": "fake_secret_1", "type": "invalid_grant"}}),
+                Unknown,
+            ),
+        ] {
+            let fake = FakeIssuer::start().await;
+            fake.token_answers(vec![ResponseTemplate::new(400).set_body_json(&body)])
+                .await;
+            let error = attempt(&fake, &Scanner::empty()).await.err().unwrap();
+            check_error(&error);
+            let echoed = body["error"]["code"].as_str().unwrap();
+            let known = expected != Unknown;
+            // As for the string form: only a fixed word is shown, and only by Display.
+            assert_eq!(error.to_string().contains(echoed), known, "{body}");
+            assert!(!format!("{error:?}").contains(echoed), "{body}");
+            assert_eq!(error.is_transient(), !known, "{body}");
+            assert_eq!(ends_sign_in(&expected), known, "{body}");
+            assert_eq!(error, TokenError::Refused(expected), "{body}");
+        }
+
         // A secret echoed as the code: a piece of a token, a token too short for
         // the scanner to learn, and a secret of the request.
         let verifier = "fake_verifier_1";
@@ -572,6 +643,10 @@ mod tests {
             ResponseTemplate::new(200).set_body_string(ACCESS),
             ResponseTemplate::new(200).set_body_json(json!({"id_token": ID, "expires_in": 60})),
             ResponseTemplate::new(400).set_body_json(json!({"error": false})),
+            ResponseTemplate::new(400).set_body_json(json!({"error": {"code": 7}})),
+            ResponseTemplate::new(400).set_body_json(json!({"error": {"type": "invalid_grant"}})),
+            ResponseTemplate::new(400).set_body_json(json!({"error": ["invalid_grant"]})),
+            ResponseTemplate::new(500).set_body_json(json!({"error": {"code": "invalid_grant"}})),
             ResponseTemplate::new(302).insert_header("location", other.uri()),
         ] {
             let fake = FakeIssuer::start().await;
