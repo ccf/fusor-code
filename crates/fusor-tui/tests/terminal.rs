@@ -321,7 +321,7 @@ fn a_terminal_made_shorter_than_the_open_picker_keeps_none_of_it_after_it_closes
         .collect::<Vec<_>>()
         .join("\n");
     for (answer, last) in [("hello", "hello"), (long.as_str(), "line-30.")] {
-        for (rows, filter) in [(12, false), (10, false), (12, true), (10, true)] {
+        for (rows, filter) in [(11, false), (10, false), (11, true), (10, true)] {
             let mut rig = Rig::spawn(open_size(120, 24), false, vec![reply(answer)], false);
             rig.send("start\r");
             rig.see(last);
@@ -1411,14 +1411,14 @@ fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String)> {
     });
     let before = rig.pane();
     rig.send("/model\r");
-    rig.pane_shows("the picker", |pane| pane.contains("❯   3. Opus 5.5"));
+    rig.pane_shows("the picker", |pane| pane.contains("❯   2. Opus 5.5"));
     Some((rig, before))
 }
 
-/// The pane after the picker opened over a full screen and closed: the picker is three rows
+/// The pane after the picker opened over a full screen and closed: the picker is two rows
 /// taller than the chat's own area, which keeps its top when the picker closes.
 fn closed_over(before: &str) -> String {
-    let rows = before.lines().skip(3).chain(["", "", ""]);
+    let rows = before.lines().skip(2).chain(["", ""]);
     rows.flat_map(|row| [row, "\n"]).collect()
 }
 
@@ -1461,12 +1461,12 @@ fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
     rig.resize_pane(120, 10);
     rig.send("\x1b[B");
     rig.pane_shows("the picker at 10 rows", |pane| {
-        pane.contains("❯   4. Sonnet 5.5")
+        pane.contains("❯   3. Sonnet 5.5")
     });
     rig.resize_pane(120, 24);
     rig.send("\x1b[A");
     rig.pane_shows("the picker at 24 rows", |pane| {
-        pane.contains("❯   3. Opus 5.5")
+        pane.contains("❯   2. Opus 5.5")
     });
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
@@ -1474,7 +1474,7 @@ fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
     });
     assert_one_copy_in_tmux(&rig, "shrink, grow, close");
     // The live area is under the end of the reply again, where closing the picker leaves
-    // it with no resize at all: the picker's three extra rows are blank below it.
+    // it with no resize at all: the picker's two extra rows are blank below it.
     assert_eq!(rig.pane(), closed_over(&before));
     rig.quit();
 }
@@ -1487,7 +1487,7 @@ fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
     rig.resize_pane(120, 10);
     rig.send("\x1b[B");
     rig.pane_shows("the picker at 10 rows", |pane| {
-        pane.contains("❯   4. Sonnet 5.5")
+        pane.contains("❯   3. Sonnet 5.5")
     });
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {

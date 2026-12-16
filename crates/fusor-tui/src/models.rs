@@ -65,6 +65,13 @@ const NAMES: &[NameRow] = &[
     ),
 ];
 
+/// Models a newer one of the same line has replaced. The picker leaves them out unless
+/// one is in use or waits; they keep their names and prices, and can still be typed.
+const SUPERSEDED: &[(ProviderId, &str)] = &[
+    // By claude-fable-5-2.
+    (Anthropic, "claude-fable-5-1"),
+];
+
 fn label(model: &ModelRef) -> (&str, &'static str) {
     for &(provider, id, text) in NAMES {
         if provider == model.provider && id == model.model {
@@ -123,9 +130,18 @@ struct Group {
 
 /// Names first, including ones without a price. Sort the remaining ids after removing
 /// the provider prefix, so a bare Anthropic key and a qualified one count only once.
-fn groups(prices: &PriceTable, lead: &ModelRef) -> Vec<Group> {
+///
+/// A superseded model is listed only when it is the lead or the change that waits, so
+/// the check mark and the arrow always have a row.
+fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> Vec<Group> {
     let provider = lead.provider;
-    let here = |id: &str| provider != OpenRouter || vendor(id) == vendor(&lead.model);
+    let shown = |id: &str| {
+        !SUPERSEDED.contains(&(provider, id))
+            || lead.model == id
+            || waiting.is_some_and(|w| w.provider == provider && w.model == id)
+    };
+    let here =
+        |id: &str| (provider != OpenRouter || vendor(id) == vendor(&lead.model)) && shown(id);
     let mut extra = BTreeSet::new();
     for key in prices.models.keys() {
         // A colon in a bare id is part of the id: only a provider's name is a prefix.
@@ -152,6 +168,12 @@ fn groups(prices: &PriceTable, lead: &ModelRef) -> Vec<Group> {
     vec![Group { provider, models }]
 }
 
+/// The groups the picker lists for this session, with the waiting change read once for
+/// the draw or key that lists them.
+fn listed(ctl: &Controls, waiting: Option<&ModelRef>) -> Vec<Group> {
+    groups(ctl.switch.prices(), &ctl.model, waiting)
+}
+
 fn expanded_height(groups: &[Group]) -> u16 {
     let count = groups.iter().map(|g| 1 + g.models.len()).sum::<usize>();
     let height = count + groups.len().saturating_sub(1) + 7;
@@ -162,8 +184,11 @@ fn expanded_height(groups: &[Group]) -> u16 {
         .clamp(PICKER_FLOOR, max)
 }
 
+/// The chat sizes its area from this before the draw, with its own read of the waiting
+/// change: one that changes in between leaves the area a row off for that frame, and
+/// [`render`] fits the picker to the area it is given.
 pub(crate) fn picker_rows(ctl: &Controls) -> u16 {
-    expanded_height(&groups(ctl.switch.prices(), &ctl.model))
+    expanded_height(&listed(ctl, ctl.waiting().as_ref()))
 }
 
 enum Cursor {
@@ -195,7 +220,7 @@ impl Row<'_> {
 
 impl Picker {
     pub(crate) fn open(ctl: &Controls) -> Self {
-        let groups = groups(ctl.switch.prices(), &ctl.model);
+        let groups = listed(ctl, ctl.waiting().as_ref());
         let mut models = groups.iter().flat_map(|g| &g.models);
         let current = models
             .clone()
@@ -212,8 +237,8 @@ impl Picker {
     }
 
     /// Filtering and folding leave the area at the height of the full list.
-    fn visible_groups(&self, ctl: &Controls) -> (Vec<Group>, u16) {
-        let mut groups = groups(ctl.switch.prices(), &ctl.model);
+    fn visible_groups(&self, ctl: &Controls, waiting: Option<&ModelRef>) -> (Vec<Group>, u16) {
+        let mut groups = listed(ctl, waiting);
         let height = expanded_height(&groups);
         if !self.filter.is_empty() {
             let text = self.filter.to_lowercase();
@@ -234,9 +259,9 @@ impl Picker {
 
     /// Keep the new selection if a later edit brings the old row back.
     fn refilter(&mut self, ctl: &Controls) {
-        let (groups, _) = self.visible_groups(ctl);
+        let (groups, _) = self.visible_groups(ctl, ctl.waiting().as_ref());
         let rows = self.rows(&groups);
-        if let Some(row) = rows.get(self.position(&rows)) {
+        if let Some(row) = rows.get(self.position(&rows, &ctl.model)) {
             self.cursor = row.cursor();
         }
     }
@@ -266,14 +291,21 @@ impl Picker {
         rows
     }
 
-    fn position(&self, rows: &[Row<'_>]) -> usize {
+    /// A row can go while the picker is open: a typed change at OpenRouter takes effect,
+    /// or a superseded model stops being in use or waiting. The cursor then goes to the
+    /// model in use, where Enter changes nothing, or else to the first model.
+    fn position(&self, rows: &[Row<'_>], lead: &ModelRef) -> usize {
+        let model = |wanted: &ModelRef| {
+            rows.iter()
+                .position(|row| matches!(row, Row::Model(_, m) if *m == wanted))
+        };
         rows.iter()
             .position(|row| match (&self.cursor, row) {
                 (Cursor::Provider(p), Row::Provider(g)) => *p == g.provider,
                 (Cursor::Model(m), Row::Model(_, reference)) => m == *reference,
                 _ => false,
             })
-            // A typed change at OpenRouter can take effect while the picker is open.
+            .or_else(|| model(lead))
             .or_else(|| rows.iter().position(|row| matches!(row, Row::Model(..))))
             .unwrap_or(0)
     }
@@ -370,12 +402,12 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
         picker.filter_open = true;
         return;
     }
-    let (groups, _) = picker.visible_groups(ctl);
+    let (groups, _) = picker.visible_groups(ctl, ctl.waiting().as_ref());
     let rows = picker.rows(&groups);
     if rows.is_empty() {
         return;
     }
-    let i = picker.position(&rows);
+    let i = picker.position(&rows, &ctl.model);
     match (key.code, rows[i]) {
         (KeyCode::Up, _) if i > 0 => picker.cursor = rows[i - 1].cursor(),
         (KeyCode::Down, _) if i + 1 < rows.len() => picker.cursor = rows[i + 1].cursor(),
@@ -434,10 +466,11 @@ struct Columns {
 }
 
 impl<'a> Facts<'a> {
-    fn new(ctl: &'a Controls) -> Self {
+    /// `waiting` is the session's waiting change, read once for the draw.
+    fn new(ctl: &'a Controls, waiting: Option<ModelRef>) -> Self {
         Self {
             ctl,
-            waiting: ctl.waiting(),
+            waiting,
             size: ctl.switch.size(),
         }
     }
@@ -530,7 +563,11 @@ impl<'a> Facts<'a> {
         let mut name = 18;
         let mut with_description = 0;
         let mut price = 0;
-        for group in groups(self.ctl.switch.prices(), &self.ctl.model) {
+        for group in groups(
+            self.ctl.switch.prices(),
+            &self.ctl.model,
+            self.waiting.as_ref(),
+        ) {
             for model in &group.models {
                 let (text, description) = label(model);
                 name = name.max(text.width() + self.mark(model).width() + 2);
@@ -744,18 +781,18 @@ impl Picker {
         format!("{arrows}{fold}{jump}{filter}{enter}{esc}")
     }
 
+    /// `groups` and `facts` come from the same read of the waiting change.
     fn lines(
         &self,
         groups: &[Group],
-        ctl: &Controls,
+        facts: &Facts<'_>,
         width: u16,
         height: u16,
         style: Style,
     ) -> Vec<Line<'static>> {
         let width = usize::from(width.min(MAX_WIDTH));
         let rows = self.rows(groups);
-        let index = self.position(&rows);
-        let facts = Facts::new(ctl);
+        let index = self.position(&rows, &facts.ctl.model);
         let columns = facts.columns(width);
 
         let roomy = rows.len() + groups.len().saturating_sub(1) + 7 <= usize::from(height);
@@ -905,7 +942,11 @@ impl Warning {
     }
 
     fn facts<'a>(&'a self, ctl: &'a Controls) -> WarningFacts<'a> {
-        let facts = Facts::new(ctl);
+        self.facts_with(ctl, ctl.waiting())
+    }
+
+    fn facts_with<'a>(&'a self, ctl: &'a Controls, waiting: Option<ModelRef>) -> WarningFacts<'a> {
+        let facts = Facts::new(ctl, waiting);
         let target = &self.target;
         let tier = fusor_provider::cache::family(target.provider, &target.model)
             .resolve((ctl.cache_intent)(target));
@@ -1129,10 +1170,11 @@ pub(crate) fn close_answered(app: &mut App) {
 pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
     let ctl = app.ctl.as_ref()?;
     let area = frame.area();
-    let (groups, height) = app
-        .picker
-        .as_ref()
-        .map_or((Vec::new(), LIVE_HEIGHT), |p| p.visible_groups(ctl));
+    // Once for the whole draw, so the rows, the area's height and the marks agree.
+    let waiting = ctl.waiting();
+    let (groups, height) = app.picker.as_ref().map_or((Vec::new(), LIVE_HEIGHT), |p| {
+        p.visible_groups(ctl, waiting.as_ref())
+    });
     let height = height.min(area.height);
     let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
     panel.truncate(usize::from(area.height - height));
@@ -1144,7 +1186,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
         ..area
     };
     if let Some(warning) = &app.warning {
-        let mut facts = warning.facts(ctl);
+        let mut facts = warning.facts_with(ctl, waiting);
         facts.waits = app.answers_wait(std::time::Instant::now());
         let layout = facts.layout(rect.width, height);
         if layout.live {
@@ -1163,7 +1205,8 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
     } else {
         Style::new().fg(Color::Blue)
     };
-    let lines = picker.lines(&groups, ctl, rect.width, rect.height, style);
+    let facts = Facts::new(ctl, waiting);
+    let lines = picker.lines(&groups, &facts, rect.width, rect.height, style);
     if picker.filter_open {
         let col = lines[1].width().min(usize::from(rect.width - 1));
         frame.set_cursor_position((rect.x + col as u16, rect.y + 1));
