@@ -45,6 +45,10 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = { version = "0.30.2", features = ["scrolling-regions"] }
 unicode-width = "0.2.3"
 caseless = "0.2.2"
+# Base64url for ChatGPT sign-in and PKCE.
+base64 = "0.22.1"
+# RS256 signatures on ChatGPT ID tokens.
+ring = "0.17.14"
 # rustls with the ring provider and native roots; not aws-lc-rs or webpki-roots. 0.13 always
 # pulls rustls-platform-verifier, whose wasm32 dependency webpki-root-certs fails the licence check.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2", "stream"] }
