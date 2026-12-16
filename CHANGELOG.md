@@ -7,6 +7,13 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Once the lead has answered and the conversation reaches 20,000 tokens, `/model` asks
+  before switching. It shows the history size, the new model's cache-write rate and
+  an estimate of how much re-reading the history could cost. Press `c` to compact it
+  on the current model first. If the history is too large, switching requires compaction.
+  Enter and `c` answer only after a second with no key pressed, and the answer row says
+  `keys active in a moment` until then, so a line typed on or a held Enter confirms
+  nothing. Esc and Ctrl+C decline at once.
 - `/model` with no name now lists the models at the lead's provider and their list prices.
   At OpenRouter it lists only models from the lead's upstream vendor. Enter switches the
   lead for this session starting with the next request. Esc or Ctrl+C closes the picker,

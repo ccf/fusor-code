@@ -531,6 +531,44 @@ fn large_turn() -> Result<ScriptedTurn, ProviderError> {
 }
 
 #[tokio::test]
+async fn at_20000_tokens_only_a_priced_change_needs_confirmation() {
+    for size in [19_999, 20_000] {
+        let e = env();
+        let mut turn = large_turn().unwrap();
+        turn.usage.input = size - 21;
+        let mut c = chat(launch_with_other(
+            &e,
+            Arc::new(FakeProvider::new(vec![Ok(turn)])),
+        ));
+        c.send("first");
+        c.idle().await;
+        assert_eq!(c.app.ctl.as_ref().unwrap().switch.size(), size);
+        c.send("/model claude-unknown-9");
+        assert!(c.app.warning.is_none());
+        assert_eq!(
+            c.app.notice.as_deref(),
+            Some(
+                "not switched: no price for model `anthropic:claude-unknown-9`: add it to ~/.fusor/prices.json"
+            )
+        );
+        c.send(&format!("/model {FIRST}"));
+        assert!(c.app.warning.is_none());
+        assert!(has(
+            &c.committed(),
+            "model: already anthropic:claude-opus-5-5"
+        ));
+        c.send(&format!("/model {OTHER}"));
+        assert_eq!(c.app.warning.is_some(), size == 20_000);
+        assert_eq!(
+            c.app.ctl.as_ref().unwrap().waiting().is_some(),
+            size < 20_000
+        );
+        key(&mut c.app, KeyCode::Esc);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn the_model_command_passes_the_new_models_threshold() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![

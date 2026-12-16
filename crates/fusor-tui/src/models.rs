@@ -1,10 +1,11 @@
 //! Friendly model names and the lead model picker.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
-use fusor_protocol::{ModelRef, ProviderId};
+use fusor_protocol::{CacheTier, ModelRef, ProviderId};
 use fusor_provider::pricing::{ModelPrice, PriceTable};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -16,8 +17,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::banner;
-use crate::commands::{self, Controls};
-use crate::render::draw_lines;
+use crate::commands::{self, Change, Controls};
+use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
 const MAX_WIDTH: u16 = 96;
@@ -105,6 +106,13 @@ fn vendor_name(vendor: &str) -> &str {
         "anthropic" => "Anthropic",
         "openai" => "OpenAI",
         other => other,
+    }
+}
+
+fn destination(model: &ModelRef) -> String {
+    match (model.provider, vendor(&model.model)) {
+        (OpenRouter, v) if !v.is_empty() => format!("{} through OpenRouter", vendor_name(v)),
+        _ => provider_name(model.provider).to_owned(),
     }
 }
 
@@ -286,7 +294,37 @@ fn filter_text(c: char) -> bool {
         )
 }
 
-pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
+/// `quiet` is whether no key came within the pause before this one: only then can it
+/// answer the warning.
+pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
+    if let (Some(warning), Some(ctl)) = (&app.warning, &app.ctl) {
+        if key.code == KeyCode::Esc {
+            app.warning = None;
+            app.wait_out(key);
+            return;
+        }
+        // A key that follows another was not pressed to accept a cost: the rest of a
+        // typed line, a held Enter, the second of a doubled answer to a prompt.
+        if !quiet {
+            return;
+        }
+        let facts = warning.facts(ctl);
+        let answer = match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() && facts.limit.is_none() => {
+                let now = facts.estimate.map(|est| est.dollars);
+                Change::Enter(warning.shown.get().unwrap_or(now))
+            }
+            KeyCode::Char('c' | 'C') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                Change::Compact
+            }
+            _ => return,
+        };
+        commands::request_change(app, warning.target.clone(), answer);
+        if app.warning.is_none() {
+            app.wait_out(key);
+        }
+        return;
+    }
     let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
     };
@@ -455,14 +493,11 @@ impl<'a> Facts<'a> {
             return if waits {
                 format!("{id} · {WAITS} · {large}")
             } else {
-                format!("{id} · {large} · enter compacts first")
+                format!("{id} · {large} · compacted first")
             };
         }
         let info = info(price);
-        let destination = match (model.provider, vendor(id)) {
-            (OpenRouter, v) if !v.is_empty() => format!("{} through OpenRouter", vendor_name(v)),
-            _ => provider_name(model.provider).to_owned(),
-        };
+        let destination = destination(model);
         if waits {
             format!("{id} · {WAITS} · {info} · sent to {destination}")
         } else {
@@ -814,28 +849,319 @@ impl Picker {
     }
 }
 
-pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
-    let (Some(picker), Some(ctl)) = (&app.picker, &app.ctl) else {
-        return None;
+/// The picker stays in place behind a warning opened from its list.
+pub(crate) struct Warning {
+    target: ModelRef,
+    /// The Estimate row last written above the area, for a warning too tall for it.
+    announced: Option<String>,
+    /// The estimate a person can see, in the area or above it: the one Enter records,
+    /// though the history may have grown since it was drawn.
+    shown: Cell<Option<Option<Decimal>>>,
+}
+
+struct Estimate {
+    rate: Decimal,
+    dollars: Decimal,
+    long: bool,
+}
+
+/// The request that follows also carries the new message and any tool results, and past
+/// the threshold the long-prompt rate prices all of it. So "up to" uses that rate from a
+/// tenth under the threshold.
+fn estimate(price: &ModelPrice, tier: CacheTier, size: u64) -> Option<Estimate> {
+    let (rates, long) = match &price.long_prompt {
+        Some((threshold, rates)) if size.saturating_add(size / 10) > *threshold => (rates, true),
+        _ => (&price.base, false),
     };
+    let rate = *rates.cache_write.get(&tier)?;
+    Some(Estimate {
+        rate,
+        dollars: Decimal::from(size) * rate / Decimal::from(1_000_000),
+        long,
+    })
+}
+
+/// One draw or key, using the same size for the limit and the estimate.
+struct WarningFacts<'a> {
+    lead: &'a ModelRef,
+    target: &'a ModelRef,
+    size: u64,
+    tier: CacheTier,
+    estimate: Option<Estimate>,
+    limit: Option<u64>,
+    /// Another change that waits, which Esc leaves waiting.
+    waiting: Option<ModelRef>,
+    /// The answer keys wait for a pause, and the answer row says so.
+    waits: bool,
+}
+
+impl Warning {
+    pub(crate) fn new(target: ModelRef) -> Self {
+        Self {
+            target,
+            announced: None,
+            shown: Cell::new(None),
+        }
+    }
+
+    fn facts<'a>(&'a self, ctl: &'a Controls) -> WarningFacts<'a> {
+        let facts = Facts::new(ctl);
+        let target = &self.target;
+        let tier = fusor_provider::cache::family(target.provider, &target.model)
+            .resolve((ctl.cache_intent)(target));
+        let price = facts.price(target);
+        WarningFacts {
+            lead: &ctl.model,
+            target,
+            size: facts.size,
+            tier,
+            estimate: price.and_then(|p| estimate(p, tier, facts.size)),
+            limit: price.and_then(|p| facts.too_large(target, p)),
+            waiting: facts.waiting,
+            waits: false,
+        }
+    }
+}
+
+struct WarningLayout {
+    lines: Vec<Line<'static>>,
+    /// Every row is in the area.
+    fits: bool,
+    /// The Estimate row is in the area.
+    live: bool,
+}
+
+impl WarningFacts<'_> {
+    /// What Esc leaves in effect: the model in use, and a change that already waits.
+    fn keep(&self) -> String {
+        match &self.waiting {
+            Some(next) => format!("esc keep {} ({} next request)", name(self.lead), name(next)),
+            None if self.limit.is_some() => "esc keep".to_owned(),
+            None => format!("esc keep {}", name(self.lead)),
+        }
+    }
+
+    fn rows(&self) -> [String; 10] {
+        let target = name(self.target);
+        let size = separated(self.size);
+        let mut history = format!("{size} tokens");
+        if let Some(est) = &self.estimate {
+            let tier = match self.tier {
+                CacheTier::Auto => String::new(),
+                tier => format!("{} ", tier.as_str()),
+            };
+            let long = if est.long { ", long prompt" } else { "" };
+            let rate = est.rate.normalize();
+            let decimals = rate.scale().max(2) as usize;
+            history.push_str(&format!(
+                " at ${rate:.decimals$} per million ({tier}cache write{long})"
+            ));
+        }
+        let keep = self.keep();
+        let (subtitle, cost, answers) = if let Some(limit) = self.limit {
+            (
+                format!(
+                    "About {size} tokens here; {target} takes {}. Compact first.",
+                    separated(limit)
+                ),
+                "not shown: the conversation is compacted first".to_owned(),
+                "c compact first, then change · ",
+            )
+        } else {
+            let cost = match &self.estimate {
+                None => "cost unknown".to_owned(),
+                Some(est) => {
+                    let amount = crate::status::usd(est.dollars);
+                    let amount = if amount == "<$0.01" {
+                        "under $0.01".to_owned()
+                    } else {
+                        format!("up to about {amount}")
+                    };
+                    format!("{amount} to re-read this history, then cached reads")
+                }
+            };
+            (
+                format!(
+                    "{target} may have no cache here: its first request may re-read everything."
+                ),
+                cost,
+                "enter change · c compact first, then change · ",
+            )
+        };
+        let mut sent = destination(self.target);
+        if self.target.provider != OpenRouter
+            || vendor(&self.target.model) == vendor(&self.lead.model)
+        {
+            sent.push_str(", as now");
+        }
+        [
+            format!("Change the lead to {target}?"),
+            subtitle,
+            String::new(),
+            format!("  History    {history}"),
+            format!("  Estimate   {cost}"),
+            "  When       at the next request".into(),
+            format!("  Sent to    {sent}"),
+            "  Kept       for this session only".into(),
+            String::new(),
+            format!("{answers}{keep}"),
+        ]
+    }
+
+    fn layout(&self, width: u16, height: u16) -> WarningLayout {
+        let width = width.min(MAX_WIDTH);
+        let height = usize::from(height);
+        let rows = self.rows();
+        let row = |i: usize| {
+            wrap(&rows[i], width).into_iter().map(move |text| {
+                let line = Line::from(text);
+                match i {
+                    0 => line.bold(),
+                    1 | 9 => line.dim(),
+                    _ => line,
+                }
+            })
+        };
+        let mut lines = Vec::new();
+        for (i, text) in rows[..9].iter().enumerate() {
+            if text.is_empty() {
+                lines.push(Line::default());
+            }
+            lines.extend(row(i));
+        }
+        let dim = |text: &str| wrap(text, width).into_iter().map(|s| Line::from(s).dim());
+        let mut answers: Vec<_> = row(9).collect();
+        // Shorter than either set of answers, so it never takes more rows than they do.
+        let mut wait = format!("keys active in a moment · {}", self.keep());
+        if lines.len() + answers.len() > height {
+            lines.retain(|line| !line.spans.is_empty());
+        }
+        let fits = lines.len() + answers.len() <= height;
+        let mut live = fits;
+        if !fits {
+            // Keep the answers even when they wrap over several rows.
+            if answers.len() > height {
+                let keys = if self.limit.is_some() {
+                    "c · esc"
+                } else {
+                    "enter · c · esc"
+                };
+                answers = dim(keys).collect();
+                wait = "wait · esc".to_owned();
+            }
+            let room = height.saturating_sub(answers.len());
+            let pointer: Vec<_> = dim("  (shown in full above)").collect();
+            let (history, estimate) = (row(3).count(), row(4).count());
+            // Under the title, the figures Enter confirms stay in the area while rows
+            // allow, so they are the session's as it is now and not as it was when the
+            // rest was written above. History goes before the pointer does.
+            let spare = room.saturating_sub(1);
+            live = estimate <= spare;
+            lines.truncate(1);
+            if live {
+                if history + estimate + pointer.len() <= spare {
+                    lines.extend(row(3));
+                }
+                lines.extend(row(4));
+            }
+            lines.extend(pointer);
+            lines.truncate(room);
+        }
+        if self.waits {
+            // In place of the answers and on as many rows, so nothing moves when the keys
+            // come alive. Esc never waits.
+            let rows = answers.len();
+            answers = dim(&wait).collect();
+            answers.resize(rows, Line::default());
+        }
+        lines.extend(answers.into_iter().take(height));
+        WarningLayout { lines, fits, live }
+    }
+}
+
+/// Writes a warning too tall for its area above it, once. Where even its Estimate row
+/// has no room in the area, the figures are written again whenever that row changes: the
+/// figure a person can see when they press Enter is the one recorded.
+pub(crate) fn announce(app: &mut App, area: Rect) {
+    let height = app.overlay_rows().unwrap_or(LIVE_HEIGHT).min(area.height);
+    let (Some(warning), Some(ctl)) = (&mut app.warning, &app.ctl) else {
+        return;
+    };
+    let facts = warning.facts(ctl);
+    let layout = facts.layout(area.width, height);
+    if layout.fits {
+        return;
+    }
+    let rows = facts.rows();
+    let notes = match &warning.announced {
+        None => rows.to_vec(),
+        Some(estimate) if !layout.live && *estimate != rows[4] => {
+            vec![rows[0].clone(), rows[3].clone(), rows[4].clone()]
+        }
+        Some(_) => return,
+    };
+    warning
+        .shown
+        .set(Some(facts.estimate.map(|est| est.dollars)));
+    warning.announced = Some(rows[4].clone());
+    app.transcript
+        .block(notes.into_iter().map(crate::transcript::Row::note));
+}
+
+/// The warning's question is answered once its model is the one in use: it closes, and
+/// an Enter on its way to it chooses nothing under it.
+pub(crate) fn close_answered(app: &mut App) {
+    let (Some(warning), Some(ctl)) = (&app.warning, &app.ctl) else {
+        return;
+    };
+    if warning.target != ctl.model {
+        return;
+    }
+    let line = format!(
+        "model: {} is in use now, so the question about changing to it is closed",
+        ctl.model
+    );
+    app.warning = None;
+    app.wait_out_enter();
+    app.transcript.aside_note(&line);
+}
+
+pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
+    let ctl = app.ctl.as_ref()?;
     let area = frame.area();
-    let (groups, height) = picker.visible_groups(ctl);
+    let (groups, height) = app
+        .picker
+        .as_ref()
+        .map_or((Vec::new(), LIVE_HEIGHT), |p| p.visible_groups(ctl));
     let height = height.min(area.height);
     let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
     panel.truncate(usize::from(area.height - height));
     draw_lines(&panel, frame.buffer_mut());
+    let rect = Rect {
+        y: area.y + panel.len() as u16,
+        width: area.width.min(MAX_WIDTH),
+        height,
+        ..area
+    };
+    if let Some(warning) = &app.warning {
+        let mut facts = warning.facts(ctl);
+        facts.waits = app.answers_wait(std::time::Instant::now());
+        let layout = facts.layout(rect.width, height);
+        if layout.live {
+            warning
+                .shown
+                .set(Some(facts.estimate.map(|est| est.dollars)));
+        }
+        Paragraph::new(layout.lines).render(rect, frame.buffer_mut());
+        return None;
+    }
+    let picker = app.picker.as_ref()?;
     let style = if !app.colour_enabled {
         Style::new()
     } else if app.true_colour {
         Style::new().fg(banner::colour(banner::BLUE))
     } else {
         Style::new().fg(Color::Blue)
-    };
-    let rect = Rect {
-        y: area.y + panel.len() as u16,
-        width: area.width.min(MAX_WIDTH),
-        height,
-        ..area
     };
     let lines = picker.lines(&groups, ctl, rect.width, rect.height, style);
     if picker.filter_open {

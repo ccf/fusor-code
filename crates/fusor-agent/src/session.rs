@@ -351,6 +351,8 @@ pub struct SwitchRequest {
     pub compact_at: Option<u64>,
     /// Compact on the old model first when the history is too large for the new one.
     pub compact_first: bool,
+    /// Compact on the old model first even when the history fits the new one.
+    pub compact_always: bool,
     /// Written to the record as given.
     pub fusion: Option<String>,
     pub profile: Option<String>,
@@ -365,6 +367,7 @@ impl SwitchRequest {
             cache_intent,
             compact_at,
             compact_first: false,
+            compact_always: false,
             fusion: None,
             profile: None,
             estimate_usd: None,
@@ -845,7 +848,9 @@ impl Session {
             let limit = compact_at.or(pending.price.context_window);
             let mut size = self.history_size();
             let mut why = SwitchDrop::TooLarge;
-            if request.compact_first && limit.is_some_and(|limit| size >= limit) {
+            if request.compact_always
+                || (request.compact_first && limit.is_some_and(|limit| size >= limit))
+            {
                 // A resend continues the history as it stands, so the summary and the
                 // change wait for the next ordinary request.
                 if resent {
@@ -870,15 +875,12 @@ impl Session {
             // A rejected summary is reported against the choice it was for when another
             // took its place. A cancelled choice has nothing left to report.
             let report = ours || (rejected && self.switch.pending().is_some());
-            if report
-                && let Some(limit) = limit
-                && (rejected || size >= limit)
-            {
+            if report && (rejected || limit.is_some_and(|limit| size >= limit)) {
                 self.show(LiveEvent::ModelSwitchDropped {
                     to: request.model.clone(),
                     kept: self.cfg.model.clone(),
                     size,
-                    limit,
+                    limit: limit.unwrap_or(0),
                     why,
                 });
                 continue;

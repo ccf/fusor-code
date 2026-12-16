@@ -15,7 +15,7 @@ use fusor_supervisor::{ModeSwitch, Supervisor};
 
 use crate::TuiText;
 use crate::app::App;
-use crate::models::{PICKER_FLOOR, Picker};
+use crate::models::{PICKER_FLOOR, Picker, Warning};
 use crate::status::SANDBOX;
 
 pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
@@ -177,10 +177,13 @@ fn model(app: &mut App, arg: &str) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
+    // No request follows, so a change would wait for nothing and its warning ask for nothing.
+    if app.quitting || app.ending {
+        app.notice = Some("not available: the session is ending".into());
+        return;
+    }
     if arg.is_empty() {
-        if app.quitting || app.ending {
-            app.notice = Some("not available: the session is ending".into());
-        } else if app.rows < PICKER_FLOOR {
+        if app.rows < PICKER_FLOOR {
             app.note_picker_floor();
         } else {
             app.picker = Some(Picker::open(ctl));
@@ -221,9 +224,39 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
         ));
         return;
     }
+    if next != ctl.model
+        && ctl.switch.prices().lookup_ref(&next).is_some()
+        && app.status.context.is_some()
+        && ctl.switch.size() >= 20_000
+    {
+        app.warning = Some(Warning::new(next));
+        app.wait_out_enter();
+        return;
+    }
+    request_change(app, next, Change::Skipped);
+}
+
+pub(crate) enum Change {
+    Skipped,
+    Enter(Option<rust_decimal::Decimal>),
+    Compact,
+}
+
+pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
+    let Some(ctl) = &app.ctl else {
+        return no_session(app);
+    };
     let replaced = ctl.waiting();
     let request = SwitchRequest {
         compact_first: true,
+        // Also where the conversation is too large now: it may fit by the time of the
+        // change, and the note below has said it is compacted.
+        compact_always: matches!(answer, Change::Compact),
+        confirmed: !matches!(answer, Change::Skipped),
+        estimate_usd: match answer {
+            Change::Enter(amount) => amount,
+            _ => None,
+        },
         profile: Some(ctl.profile.clone()),
         ..SwitchRequest::new(
             next.clone(),
@@ -238,7 +271,12 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
     // The model on screen is requested too, never only cancelled: the session drops the
     // request when it is on that model, and goes back to it when a change took effect
     // before its event was shown.
-    let note = if next != ctl.model {
+    let note = if next != ctl.model && matches!(answer, Change::Compact) {
+        format!(
+            "model: {next} from the next request, after the conversation is compacted on {}.",
+            ctl.model
+        )
+    } else if next != ctl.model {
         format!(
             "model: {next} from the next request. It may have nothing cached here, so its \
              first request may re-read the whole conversation."

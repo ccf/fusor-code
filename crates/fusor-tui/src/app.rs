@@ -85,7 +85,8 @@ pub struct App {
     /// What the slash commands act on, once the session exists.
     pub ctl: Option<Controls>,
     pub picker: Option<models::Picker>,
-    /// The key that just opened or closed the picker, and when: its repeat within [`PAUSE`]
+    pub warning: Option<models::Warning>,
+    /// The key that opened or closed the picker or warning: its repeat within [`PAUSE`]
     /// does nothing. A held Esc or a doubled Ctrl+C does not also interrupt the lead or arm
     /// the quit, and a doubled Enter neither chooses the row the picker opens on nor sends
     /// the draft after a pick.
@@ -113,6 +114,10 @@ pub struct App {
     /// Set when a prompt appears while the person types: until they pause for [`PAUSE`]
     /// after this instant, their keys go to the draft and answer nothing.
     guard: Option<Instant>,
+    /// When a prompt over the warning last gave the keys back to it.
+    keys_back: Option<Instant>,
+    /// The warning's answer row was last drawn saying its keys wait.
+    settling: bool,
     /// Ring the terminal's bell at the next draw.
     pub bell: bool,
     /// Whether the session delegates: messages then go through the supervisor (Ruling T5).
@@ -163,6 +168,7 @@ impl App {
             status,
             ctl: None,
             picker: None,
+            warning: None,
             closed_by: None,
             rows: u16::MAX,
             cleared: false,
@@ -174,6 +180,8 @@ impl App {
             prompt: PromptInput::default(),
             last_key: None,
             guard: None,
+            keys_back: None,
+            settling: false,
             bell: false,
             delegating: false,
             panel: crate::panel::Panel::default(),
@@ -185,24 +193,49 @@ impl App {
         }
     }
 
+    fn overlay_open(&self) -> bool {
+        self.picker.is_some() || self.warning.is_some()
+    }
+
     pub fn overlay_rows(&self) -> Option<u16> {
-        self.picker.as_ref()?;
-        self.ctl.as_ref().map(models::picker_rows)
+        if self.picker.is_some() {
+            self.ctl.as_ref().map(models::picker_rows)
+        } else {
+            self.warning.as_ref().map(|_| crate::render::LIVE_HEIGHT)
+        }
     }
 
     pub fn close_overlay(&mut self) {
+        self.warning = None;
         self.picker = None;
     }
 
-    /// Enter opened the picker or kept its filter, and its repeat is not taken for a moment.
+    /// Whether the warning's answer keys still wait: Enter or `c` answers it only when no
+    /// key at all came within [`PAUSE`] before it, and no prompt gave the keys back within
+    /// it. Every key restarts the wait, a swallowed one too, so neither a held key nor a
+    /// line typed on confirms a cost. Esc and Ctrl+C never wait: they only decline.
+    pub fn answers_wait(&self, now: Instant) -> bool {
+        typing(self.last_key.max(self.keys_back), now)
+    }
+
+    /// Whether the warning's answer row just stopped saying its keys wait, so the screen
+    /// changes.
+    pub fn settle(&mut self, now: Instant) -> bool {
+        let waits = self.warning.is_some() && self.answers_wait(now);
+        std::mem::replace(&mut self.settling, waits) && !waits
+    }
+
+    /// A held Enter must not choose a row on the next screen.
     pub fn wait_out_enter(&mut self) {
         self.closed_by = Some((Instant::now(), KeyCode::Enter, false));
     }
 
-    /// Esc, Ctrl+C or the Enter of a pick closes the picker, and its repeat is not taken
-    /// for a moment.
     pub fn close_overlay_by(&mut self, key: KeyEvent) {
         self.close_overlay();
+        self.wait_out(key);
+    }
+
+    pub fn wait_out(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.closed_by = Some((Instant::now(), key.code, ctrl));
     }
@@ -228,6 +261,8 @@ impl App {
             return;
         }
         let now = Instant::now();
+        // Read before this key counts as one.
+        let quiet = !self.answers_wait(now);
         self.last_key = Some(now);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // Any other key ends the wait: the same key after it is meant.
@@ -251,7 +286,7 @@ impl App {
             crate::quit::on_key(self, key, ctrl);
             return;
         }
-        if ctrl && key.code == KeyCode::Char('c') && self.picker.is_some() {
+        if ctrl && key.code == KeyCode::Char('c') && self.overlay_open() {
             self.close_overlay_by(key);
             return;
         }
@@ -262,7 +297,7 @@ impl App {
         if self.guarded(now) && self.approvals.current().is_some() {
             // Restart the pause, but never type into a draft hidden by the picker.
             self.guard = Some(now);
-            if self.picker.is_some() {
+            if self.overlay_open() {
                 return;
             }
             self.files.close();
@@ -277,8 +312,8 @@ impl App {
             self.prompt_key(key, ctrl);
             return;
         }
-        if self.picker.is_some() {
-            models::on_key(self, key);
+        if self.overlay_open() {
+            models::on_key(self, key, quiet);
             return;
         }
         // The command or file popup comes before a held landing.
@@ -461,6 +496,8 @@ impl App {
         if w.on_screen {
             self.prompt = PromptInput::Choosing;
             self.guard = None;
+            // A key on its way to the prompt must not answer a warning under it.
+            self.keys_back = Some(Instant::now());
             if self.approvals.current().is_some() {
                 self.prompt_shown(Instant::now());
             }
@@ -641,10 +678,10 @@ impl App {
         if self.guarded(now) {
             self.guard = Some(now);
         }
-        if let Some(picker) = &mut self.picker
-            && !matches!(self.prompt, PromptInput::Comment(_))
-        {
-            if self.approvals.current().is_none()
+        if self.overlay_open() && !matches!(self.prompt, PromptInput::Comment(_)) {
+            if self.warning.is_none()
+                && self.approvals.current().is_none()
+                && let Some(picker) = &mut self.picker
                 && let Some(ctl) = &self.ctl
             {
                 picker.paste(ctl, text);
@@ -803,6 +840,7 @@ impl App {
                 // Events arrive in order, each with the session's model at that moment.
                 self.show_model(to);
                 self.transcript.aside_note(&line);
+                models::close_answered(self);
             }
             LiveEvent::ModelSwitchDropped {
                 to,
@@ -825,6 +863,7 @@ impl App {
                 };
                 self.transcript
                     .aside_note(&format!("model: not changed to {to}. {reason}"));
+                models::close_answered(self);
             }
             // The summary itself is never shown: it is not the lead's answer to anyone.
             LiveEvent::CompactionStarted { reason } => self.transcript.note(match reason {
@@ -926,11 +965,18 @@ impl App {
     /// As if the person had not pressed a key for [`PAUSE`].
     #[cfg(test)]
     pub(crate) fn pause(&mut self) {
-        let back = |t: Instant| t.checked_sub(PAUSE).unwrap_or(t);
+        self.age(PAUSE);
+        self.landings.pause();
+    }
+
+    /// As if `by` had passed since every key and every prompt so far.
+    #[cfg(test)]
+    pub(crate) fn age(&mut self, by: Duration) {
+        let back = |t: Instant| t.checked_sub(by).unwrap_or(t);
         self.last_key = self.last_key.map(back);
         self.guard = self.guard.map(back);
         self.closed_by = self.closed_by.map(|(t, code, ctrl)| (back(t), code, ctrl));
-        self.landings.pause();
+        self.keys_back = self.keys_back.map(back);
     }
 
     /// As if the person had been away from the keys long enough for the bell.
@@ -942,8 +988,7 @@ impl App {
 
     /// The commands the popup offers for what is typed, while no prompt is on screen.
     pub fn popup(&self) -> Vec<(&'static str, &'static str)> {
-        if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.picker.is_some()
-        {
+        if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.overlay_open() {
             return Vec::new();
         }
         commands::popup(self.editor.text())
