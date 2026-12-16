@@ -1111,7 +1111,10 @@ impl Session {
                 continue;
             }
 
-            debug_assert_eq!(self.history.len(), self.origins.len());
+            if let Err(e) = attributed(self.history.len(), self.origins.len()) {
+                tracing::error!(error = %e, "ending the session");
+                return Ok(stopped_by(e.class));
+            }
             let req = ModelRequest {
                 model: self.cfg.model.model.clone(),
                 system: self.system.clone(),
@@ -1557,6 +1560,11 @@ impl Session {
         n: usize,
     ) -> Result<Compacted, StoreError> {
         if self.meter.exhausted() {
+            return Ok(Compacted::Rejected);
+        }
+        // No summary is asked for either. The next request ends the session.
+        if let Err(e) = attributed(self.history.len(), self.origins.len()) {
+            tracing::error!(error = %e, "compaction rejected");
             return Ok(Compacted::Rejected);
         }
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
@@ -2361,6 +2369,25 @@ async fn stream_turn(
     })
 }
 
+/// Refuses to build a request unless every history message has its origin entry. One
+/// entry missing would file each later reply under its neighbour's destination, and the
+/// view would then send a provider another's opaque data, or withhold its own. The
+/// history is not sent: the error is of the class no retry follows.
+fn attributed(messages: usize, origins: usize) -> Result<(), ProviderError> {
+    if messages == origins {
+        return Ok(());
+    }
+    Err(ProviderError {
+        class: ErrorClass::Invalid,
+        status: None,
+        message: format!(
+            "internal error: {messages} history messages have {origins} origins; not sent"
+        )
+        .into(),
+        usage: None,
+    })
+}
+
 /// The outcome for an error `with_retries` gave up on. Any rate limit it returns waited
 /// past its budget, or the session may not wait (a sidekick's), so the session pauses.
 fn stopped_by(class: ErrorClass) -> TurnOutcome {
@@ -2456,6 +2483,26 @@ mod tests {
         Message {
             role,
             content: vec![text(t.into())],
+        }
+    }
+
+    #[test]
+    fn a_history_and_origins_of_different_lengths_fail_the_request() {
+        for n in [0, 1, 7] {
+            assert_eq!(attributed(n, n), Ok(()));
+        }
+        for (messages, origins) in [(3, 2), (2, 3), (1, 0), (0, 1)] {
+            let e = attributed(messages, origins).unwrap_err();
+            assert_eq!(e.class, ErrorClass::Invalid);
+            assert!(e.message.starts_with("internal error: "), "{e}");
+            // Not sent again, and the session ends: it does not pause to try later.
+            assert_eq!(retry_action(&e.class), RetryAction::Fail);
+            assert_eq!(
+                stopped_by(e.class),
+                TurnOutcome::Failed {
+                    class: ErrorClass::Invalid
+                }
+            );
         }
     }
 

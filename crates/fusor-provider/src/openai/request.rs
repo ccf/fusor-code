@@ -85,11 +85,14 @@ fn with_id(mut item: Value, extra: &Map<String, Value>) -> Value {
 /// (a reasoning item) is sent exactly as received. Anthropic thinking blocks have no
 /// Responses form and are left out. Only the key path sends native `apply_patch` calls.
 /// `patch_calls` collects those calls' ids so their results can be told apart.
+/// A patch call another destination made (`foreign`) is native only when its input can
+/// be an operation: one cut off there holds no operation, and goes as a function call.
 fn push_items(
     m: &Message,
     items: &mut Vec<Value>,
     patch_calls: &mut HashSet<String>,
     native: bool,
+    foreign: bool,
 ) {
     let role = match m.role {
         Role::User => "user",
@@ -116,7 +119,10 @@ fn push_items(
                 name,
                 input,
                 extra,
-            } if native && name == APPLY_PATCH => {
+            } if native
+                && name == APPLY_PATCH
+                && (!foreign || input.get("type").is_some_and(Value::is_string)) =>
+            {
                 patch_calls.insert(id.clone());
                 items.push(with_id(
                     json!({"type": "apply_patch_call", "call_id": id, "status": "completed",
@@ -198,8 +204,10 @@ pub(super) fn build(req: &ModelRequest, wire: Wire) -> (Value, RequestCache) {
         .join("\n\n");
     let mut input = Vec::new();
     let mut patch_calls = HashSet::new();
-    for m in crate::view::messages(req, ProviderId::OpenAi).iter() {
-        push_items(m, &mut input, &mut patch_calls, wire == Wire::Key);
+    let (messages, foreign) = crate::view::attributed(req, ProviderId::OpenAi);
+    for (i, m) in messages.iter().enumerate() {
+        let foreign = foreign.get(i).is_some_and(|f| *f);
+        push_items(m, &mut input, &mut patch_calls, wire == Wire::Key, foreign);
     }
     let tools: Vec<Value> = req
         .tools

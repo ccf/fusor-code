@@ -818,8 +818,16 @@ async fn an_overflow_compaction_that_keeps_a_tail_keeps_who_spoke_last() {
         let e = env();
         let inbox = Arc::new(TwoTurns::default());
         let hook = Arc::new(DuringCompaction(Mutex::new(None)));
+        let detail = json!({"type":"reasoning.text","text":"opus-only detail"});
         let script = vec![
-            read("r1", "f.txt", 100),
+            turn(
+                vec![
+                    ContentBlock::Raw(detail.clone()),
+                    tool_use("r1", "Read", json!({"file_path": "f.txt"})),
+                ],
+                StopReason::ToolUse,
+                usage(100, 10),
+            ),
             err(ErrorClass::ContextOverflow),
             summary("SUMMARY", 100, 10),
             end("one"),
@@ -858,6 +866,16 @@ async fn an_overflow_compaction_that_keeps_a_tail_keeps_who_spoke_last() {
         assert_eq!(sent[1..], reqs[1].messages[1..]);
         assert!(has_result(&sent[2]));
         assert_eq!(texts(&sent[2]), [event.text.as_str()]);
+        // The kept reply is still Opus's: its reasoning goes back to Opus and not to Luna.
+        let opus = Some(Destination::of(&upstream(OPUS)));
+        assert_eq!(reqs[3].origins, [None, opus, None], "{event:?}");
+        assert_eq!(sent[1].content[0], ContentBlock::Raw(detail.clone()));
+        let body = openrouter::build_body(&reqs[3], false);
+        assert_eq!(
+            body.to_string().contains("opus-only detail"),
+            resend == OPUS,
+            "{body}"
+        );
         let log = events(&e.store, s.id());
         assert_eq!(started(&log), [(CompactionReason::Overflow, 1)]);
         assert_eq!(switches(&log), [(OPUS, LUNA)]);

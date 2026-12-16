@@ -524,20 +524,184 @@ fn own_and_unattributed_messages_stay_intact_in_a_mixed_history() {
     }
 }
 
+fn results(ids: &[&str]) -> Message {
+    Message {
+        role: Role::User,
+        content: ids.iter().map(|id| result(id, "ok", false)).collect(),
+    }
+}
+
+/// The call and result ids of an Anthropic body, in order.
+fn sent_ids(body: &Value) -> Vec<String> {
+    let blocks = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["content"].as_array().unwrap());
+    blocks
+        .filter_map(|b| b.get("id").or(b.get("tool_use_id")))
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect()
+}
+
+const EMPTY: &str = "call_cbf29ce484222325";
+const EMPTY_AGAIN: &str = "call_3f2da46d410f6f4f";
+
 #[test]
-fn every_result_of_a_repeated_empty_call_id_gets_the_same_replacement() {
-    let round = |id| {
+fn each_call_of_a_repeated_refused_id_gets_its_own_replacement_in_call_order() {
+    let round = |ids: [&str; 2]| {
+        let one = result(ids[0], "one", false);
+        let two = result(ids[1], "two", true);
         [
-            assistant(json!([call(id), call(id)])),
+            assistant(json!([call(ids[0]), call(ids[1])])),
             Message {
                 role: Role::User,
-                content: vec![result(id, "one", false), result(id, "two", true)],
+                content: vec![one, two],
             },
         ]
     };
     let origins = [Some(routed("anthropic"))];
+    let sent = bodies(&round(["", ""]), &origins);
+    assert_eq!(sent, bodies(&round([EMPTY, EMPTY_AGAIN]), &origins));
+    assert_eq!(sent, bodies(&round(["", ""]), &origins), "resend");
+    assert_ne!(EMPTY, EMPTY_AGAIN);
+
+    // A second round with the same refused id goes on counting, and an earlier
+    // round's ids are the same whatever follows it.
+    let mut twice = round(["", ""]).to_vec();
+    twice.extend([assistant(json!([call("")])), results(&[""])]);
+    let origins = [Some(openai()), None, Some(openai())];
+    let ids = sent_ids(&anthropic::build_body(&request(
+        OPUS,
+        twice,
+        origins.into(),
+    )));
+    assert_eq!(ids[..4], [EMPTY, EMPTY_AGAIN, EMPTY, EMPTY_AGAIN]);
+    assert_eq!(ids[4], ids[5]);
+    assert!(![EMPTY, EMPTY_AGAIN, ""].contains(&ids[4].as_str()));
+}
+
+#[test]
+fn results_out_of_call_order_still_go_to_distinct_calls() {
+    let messages = [
+        assistant(json!([call(""), call(ODD), call("")])),
+        results(&["", "", ODD]),
+    ];
+    let body = anthropic::build_body(&request(OPUS, messages.into(), vec![Some(openai())]));
     assert_eq!(
-        bodies(&round(""), &origins),
-        bodies(&round("call_cbf29ce484222325"), &origins)
+        sent_ids(&body),
+        [EMPTY, REPLACED, EMPTY_AGAIN, EMPTY, EMPTY_AGAIN, REPLACED]
     );
+}
+
+#[test]
+fn a_valid_id_repeated_in_one_foreign_turn_is_left_as_it_is() {
+    let messages = [
+        assistant(json!([call("same_1"), call("same_1")])),
+        results(&["same_1", "same_1"]),
+    ];
+    for body in bodies(&messages, &[Some(routed("anthropic"))]) {
+        let wire = body.to_string();
+        assert_eq!(wire.matches("\"same_1\"").count(), 4, "{wire}");
+    }
+}
+
+#[test]
+fn a_replacement_never_equals_an_id_in_the_history() {
+    // The id the first empty call would get is already another call's, before or after.
+    for taken_first in [true, false] {
+        let mut calls = vec![call(""), call("")];
+        let mut answers = vec!["", ""];
+        if taken_first {
+            calls.insert(0, call(EMPTY));
+            answers.insert(0, EMPTY);
+        }
+        let mut messages = vec![assistant(json!(calls)), results(&answers)];
+        let mut origins = vec![Some(openai()), None];
+        if !taken_first {
+            messages.extend([assistant(json!([call(EMPTY)])), results(&[EMPTY])]);
+            origins.push(Some(anthropic()));
+        }
+        let body = anthropic::build_body(&request(OPUS, messages, origins));
+        let ids = sent_ids(&body);
+        let (calls, answers) = ids.split_at(if taken_first { 3 } else { 2 });
+        let mut unique = calls.to_vec();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), calls.len(), "{ids:?}");
+        if taken_first {
+            assert_eq!(calls[0], EMPTY);
+            assert_eq!(answers, calls);
+        } else {
+            assert!(!calls.contains(&EMPTY.to_owned()), "{ids:?}");
+            assert_eq!(answers[..2], *calls);
+            assert_eq!(answers[2..], [EMPTY, EMPTY]);
+        }
+    }
+}
+
+#[test]
+fn a_result_inside_a_foreign_message_loses_its_extra_fields() {
+    let messages = [
+        assistant(json!([call("read_1")])),
+        Message {
+            role: Role::User,
+            content: vec![result("read_1", "ok", false)],
+        },
+    ];
+    let foreign = [Some(routed("anthropic")), Some(routed("anthropic"))];
+    for body in bodies(&messages, &foreign) {
+        let wire = body.to_string();
+        for marker in ["result-extra", "call-extra", "fc_private"] {
+            assert!(!wire.contains(marker), "{marker} leaked in {wire}");
+        }
+        assert!(wire.contains("read_1") && wire.contains("ok"));
+    }
+    // Sent as stored to the destination that made it, and when no model made it.
+    for origins in [vec![Some(anthropic()), Some(anthropic())], vec![]] {
+        let body = anthropic::build_body(&request(OPUS, messages.to_vec(), origins));
+        assert_eq!(body["messages"][1], json!(messages[1]));
+    }
+    let own = bodies(&messages, &[Some(routed("openai")), None]);
+    assert_eq!(own[0]["messages"][1], json!(messages[1]));
+}
+
+#[test]
+fn a_foreign_patch_call_with_no_operation_is_a_plain_function_call_on_the_key_wire() {
+    let cut_off = json!({"__invalid_json__":"{\"type\":\"update_file\",\"pa"});
+    for (input, arguments) in [
+        (cut_off.clone(), "{\"type\":\"update_file\",\"pa".to_owned()),
+        (json!({"path":"a.txt"}), json!({"path":"a.txt"}).to_string()),
+        (json!({"type":7}), json!({"type":7}).to_string()),
+        (json!("delete_file"), json!("delete_file").to_string()),
+    ] {
+        let patch = assistant(
+            json!([{"type":"tool_use","name":"apply_patch","id":"toolu_01A",
+            "input":input,"openai_item_id":"apc_private"}]),
+        );
+        let answer = Message {
+            role: Role::User,
+            content: vec![result("toolu_01A", "cut off", true)],
+        };
+        let mut req = request(LUNA, vec![patch, answer], vec![Some(anthropic())]);
+        let plain = json!([
+            {"type":"function_call","call_id":"toolu_01A","name":"apply_patch","arguments":arguments},
+            {"type":"function_call_output","call_id":"toolu_01A","output":"cut off"}
+        ]);
+        assert_eq!(openai::build_body(&req)["input"], plain);
+        assert_eq!(openai::build_plan_body(&req)["input"], plain);
+        // Its own call goes back as OpenAI made it, whatever the input holds.
+        for origins in [vec![Some(openai())], vec![]] {
+            req.origins = origins;
+            assert_eq!(
+                openai::build_body(&req)["input"],
+                json!([
+                    {"type":"apply_patch_call","call_id":"toolu_01A","operation":input,
+                        "status":"completed","id":"apc_private"},
+                    {"type":"apply_patch_call_output","call_id":"toolu_01A","output":"cut off",
+                        "status":"failed"}
+                ])
+            );
+        }
+    }
 }
