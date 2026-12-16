@@ -753,7 +753,7 @@ const ROOMY: [&str; 13] = [
     "    4. Sonnet 5.5        Routine work, lower price                               $2 in / $10 out",
     "    5. Haiku 5.5         Fast and cheap                                     $0.10 in / $0.50 out",
     "",
-    "claude-opus-5-5 · 1,000k window · sent to Anthropic, as the lead is now",
+    "claude-opus-5-5 · 1,000k window · sent to Anthropic, as now",
     "",
     FOOTER,
 ];
@@ -888,14 +888,15 @@ async fn at_openrouter_the_picker_lists_only_the_leads_vendor() {
     assert!(screen[4].starts_with("❯   1. Opus 5.5 ✓"));
     assert!(screen[5].starts_with("    2. Haiku 5.5 "));
     assert!(!has(&screen, "GPT-6 Luna"));
-    let detail = "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as the lead is now";
+    let detail =
+        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as now";
     assert_eq!(
         detail_for(&c.app, &c.app.ctl.as_ref().unwrap().model),
         detail
     );
     assert_eq!(
         screen[7],
-        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as the lead i…"
+        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as now"
     );
     close_picker(&mut c);
     c.send("/model openrouter:openai/gpt-6-luna");
@@ -918,7 +919,7 @@ async fn at_openrouter_the_picker_lists_only_the_leads_vendor() {
     assert_eq!(screen[5], "");
     assert_eq!(
         screen[6],
-        "plain · window unknown · sent to OpenRouter, as the lead is now"
+        "plain · window unknown · sent to OpenRouter, as now"
     );
     close_picker(&mut c);
     c.quit().await;
@@ -1135,7 +1136,7 @@ async fn a_limit_equal_to_the_size_is_too_large() {
     assert!(screen[7].ends_with("$2 in / $10 out"));
     assert_eq!(
         screen[10],
-        "claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as the lead is now"
+        "claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as now"
     );
     close_picker(&mut c);
     c.quit().await;
@@ -1206,11 +1207,11 @@ async fn the_detail_forms_fit_96_columns_for_the_longest_bundled_id() {
 #[tokio::test]
 async fn a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis() {
     let e = env();
-    // In use at OpenRouter: 98 columns.
+    // In use at OpenRouter: it fits, so nothing is cut.
     let mut c = opened(routed_launch(&e));
     assert_eq!(
         rendered(&c.app, 100, 10)[7],
-        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as the lead i…"
+        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as now"
     );
     close_picker(&mut c);
     // Waiting at OpenRouter: what Enter left waiting is said before the cut.
@@ -1324,7 +1325,7 @@ async fn a_short_picker_drops_its_blank_rows_and_then_scrolls() {
             ROOMY[8].to_owned(),
             format!("    6. extra-a{:>82}", "$4 in / $20 out"),
             format!("❯   7. extra-b{:>82}", "$4 in / $20 out"),
-            "extra-b · 1,000k window · sent to Anthropic, as the lead is now".to_owned(),
+            "extra-b · 1,000k window · sent to Anthropic, as now".to_owned(),
             FOOTER.to_owned(),
         ]
     );
@@ -1692,7 +1693,7 @@ async fn a_change_of_vendor_under_the_open_picker_re_makes_the_list_and_the_area
     assert_eq!(live[5], "");
     assert_eq!(
         live[6],
-        "openai/gpt-6-luna · 1,050k window · sent to OpenAI through OpenRouter, as the lead is now"
+        "openai/gpt-6-luna · 1,050k window · sent to OpenAI through OpenRouter, as now"
     );
     assert_eq!(live[8], FOOTER);
     assert!(live[9..].iter().all(|row| row.is_empty()));

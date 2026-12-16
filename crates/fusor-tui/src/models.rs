@@ -356,7 +356,7 @@ impl<'a> Facts<'a> {
         if waits {
             format!("{id} · {WAITS} · {window} · sent to {destination}")
         } else {
-            format!("{id} · {window} · sent to {destination}, as the lead is now")
+            format!("{id} · {window} · sent to {destination}, as now")
         }
     }
 
