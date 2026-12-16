@@ -7,12 +7,15 @@ license.workspace = true
 repository.workspace = true
 description = "A terminal coding agent that delegates work to other models"
 readme = "../../README.md"
+# Keep the fake issuer's test key out of the published crate.
+exclude = ["src/chatgpt/testdata/"]
 
 [[bin]]
 name = "fusor"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 fusor-agent.workspace = true
 fusor-config.workspace = true
@@ -25,14 +28,17 @@ fusor-store.workspace = true
 fusor-supervisor.workspace = true
 fusor-tools.workspace = true
 fusor-tui.workspace = true
+getrandom.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rust_decimal.workspace = true
 rpassword.workspace = true
 secrecy.workspace = true
 semver = "1.0.28"
 serde_json.workspace = true
+sha2.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "net", "signal", "sync", "time"] }
 tokio-util.workspace = true
 url.workspace = true
 
