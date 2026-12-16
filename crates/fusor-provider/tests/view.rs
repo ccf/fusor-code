@@ -668,13 +668,28 @@ fn a_result_inside_a_foreign_message_loses_its_extra_fields() {
 
 #[test]
 fn a_foreign_patch_call_with_no_operation_is_a_plain_function_call_on_the_key_wire() {
-    let cut_off = json!({"__invalid_json__":"{\"type\":\"update_file\",\"pa"});
-    for (input, arguments) in [
-        (cut_off.clone(), "{\"type\":\"update_file\",\"pa".to_owned()),
-        (json!({"path":"a.txt"}), json!({"path":"a.txt"}).to_string()),
-        (json!({"type":7}), json!({"type":7}).to_string()),
-        (json!("delete_file"), json!("delete_file").to_string()),
+    for input in [
+        json!({"__invalid_json__":"{\"type\":\"update_file\",\"pa"}),
+        json!({"path":"a.txt"}),
+        json!({"type":7}),
+        json!("delete_file"),
+        // A known operation missing a field it needs.
+        json!({"type":"update_file","diff":"@@\n-a\n+b\n"}),
+        json!({"type":"create_file","path":"a.txt"}),
+        json!({"type":"delete_file"}),
+        // An operation the tool does not have.
+        json!({"type":"rename_file","path":"a.txt","diff":""}),
+        // A field of the wrong JSON type.
+        json!({"type":"update_file","path":7,"diff":"@@\n-a\n+b\n"}),
+        json!({"type":"create_file","path":"a.txt","diff":["+a"]}),
+        json!({"type":"delete_file","path":"a.txt","diff":null}),
+        // A field the tool does not take.
+        json!({"type":"delete_file","path":"a.txt","mode":"0644"}),
     ] {
+        let arguments = match input.get("__invalid_json__").and_then(Value::as_str) {
+            Some(raw) => raw.to_owned(),
+            None => input.to_string(),
+        };
         let patch = assistant(
             json!([{"type":"tool_use","name":"apply_patch","id":"toolu_01A",
             "input":input,"openai_item_id":"apc_private"}]),
@@ -703,5 +718,66 @@ fn a_foreign_patch_call_with_no_operation_is_a_plain_function_call_on_the_key_wi
                 ])
             );
         }
+    }
+}
+
+#[test]
+fn each_patch_operation_needs_a_string_path_and_its_diff() {
+    let names: Vec<&str> = openai::PATCH_OPERATIONS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, ["create_file", "update_file", "delete_file"]);
+    for (op, needs_diff) in openai::PATCH_OPERATIONS {
+        let ok = |v: Value| openai::is_patch_operation(&v);
+        assert!(ok(json!({"type": op, "path": "a.txt", "diff": ""})), "{op}");
+        assert_eq!(
+            ok(json!({"type": op, "path": "a.txt"})),
+            !needs_diff,
+            "{op}"
+        );
+        assert!(!ok(json!({"type": op, "diff": ""})), "{op} without a path");
+        assert!(
+            !ok(json!({"type": op, "path": 7, "diff": ""})),
+            "{op} with a number path"
+        );
+        assert!(
+            !ok(json!({"type": op, "path": "a.txt", "diff": 7})),
+            "{op} with a number diff"
+        );
+        assert!(
+            !ok(json!({"type": op, "path": "a.txt", "diff": "", "x": 1})),
+            "{op} with x"
+        );
+    }
+    assert!(!openai::is_patch_operation(
+        &json!({"type": "move_file", "path": "a.txt"})
+    ));
+}
+
+#[test]
+fn a_valid_foreign_patch_operation_of_each_kind_is_native_on_the_key_wire() {
+    for operation in [
+        json!({"type":"create_file","path":"a.txt","diff":"+a\n"}),
+        json!({"type":"update_file","path":"a.txt","diff":"@@\n-a\n+b\n"}),
+        json!({"type":"delete_file","path":"a.txt"}),
+        json!({"type":"delete_file","path":"a.txt","diff":""}),
+    ] {
+        let patch = assistant(
+            json!([{"type":"tool_use","name":"apply_patch","id":"toolu_01A",
+            "input":operation,"openai_item_id":"apc_private"}]),
+        );
+        let answer = Message {
+            role: Role::User,
+            content: vec![result("toolu_01A", "done", false)],
+        };
+        let req = request(LUNA, vec![patch, answer], vec![Some(anthropic())]);
+        assert_eq!(
+            openai::build_body(&req)["input"],
+            json!([
+                {"type":"apply_patch_call","call_id":"toolu_01A","operation":operation,
+                    "status":"completed"},
+                {"type":"apply_patch_call_output","call_id":"toolu_01A","output":"done",
+                    "status":"completed"}
+            ]),
+            "{operation}"
+        );
     }
 }
