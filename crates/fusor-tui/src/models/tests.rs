@@ -667,8 +667,11 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     silent.store(true, Ordering::Relaxed);
     send(&mut c, "/model");
     assert!(c.app.picker.is_some());
-    assert!(c.draw().is_err());
-    assert_eq!(screen(&c), usual);
+    // The same draw goes on in the area as it was and shows why the picker closed, so
+    // the person sees it without pressing another key.
+    c.draw().unwrap();
+    assert!(has(&screen(&c), "the picker closed"));
+    assert!(!has(&screen(&c), "Select lead"));
     assert!(c.app.picker.is_none());
     assert_eq!(c.height, 10);
     assert!(

@@ -889,12 +889,13 @@ impl<B: Backend + Clone> Chat<B> {
         if given != self.height
             && let Err(e) = self.remake(given)
         {
-            // The picker is not left open over an area that was never made for it.
-            if self.app.picker.is_some() {
-                self.app.close_overlay();
-                self.app.notice = Some(format!("the picker closed: {e}"));
+            // The picker is not left open over an area that was never made for it. The
+            // area is as it was, so this draw goes on in it and shows why the picker closed.
+            if self.app.picker.is_none() {
+                return Err(io(e));
             }
-            return Err(io(e));
+            self.app.close_overlay();
+            self.app.notice = Some(format!("the picker closed: {e}"));
         }
         let area = self.term.get_frame().area();
         // A prompt too tall for the live region, or one with a diff, is written in full above
