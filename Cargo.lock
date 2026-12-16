@@ -889,6 +889,7 @@ name = "fusor-code"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
+ "async-trait",
  "base64 0.22.1",
  "clap",
  "fusor-agent",

@@ -1,0 +1,951 @@
+//! The ChatGPT plan token source shared by a lead and its sidekick sessions.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use fusor_agent::ScanningProvider;
+use fusor_provider::Provider;
+use fusor_provider::openai::{OpenAiProvider, PlanStop, PlanTokenSource};
+use fusor_secrets::Scanner;
+use secrecy::{ExposeSecret, SecretString};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use super::flow::Ctx;
+use super::issuer::{Issuer, IssuerClient};
+use super::refresh::{Access, Ended, RefreshError, Why, refresh_with_tail, stored};
+
+pub(crate) const COOL_DOWN: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Cause {
+    NotSignedIn,
+    OtherAccount,
+    Refused,
+    ClientDropped,
+    PlanUsageWithdrawn,
+    Unreadable,
+}
+
+#[derive(Clone)]
+pub(crate) struct PlanSource(Arc<Shared>);
+
+struct Shared {
+    fusor_dir: PathBuf,
+    client: Arc<IssuerClient>,
+    scanner: Scanner,
+    launch_sub: String,
+    gate: tokio::sync::Mutex<()>,
+    tasks: Mutex<Tasks>,
+    cool_down: Duration,
+    status: Mutex<Status>,
+}
+
+#[derive(Default)]
+struct Tasks {
+    handles: Vec<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Status {
+    cool_down_until: Option<Instant>,
+    // The sole exception to keeping no token between calls. A retry or another
+    // session can ask for current immediately after a failed replacement.
+    rejected: Option<SecretString>,
+    cause: Option<Cause>,
+}
+
+impl PlanSource {
+    pub(crate) fn new(
+        fusor_dir: &Path,
+        client: Arc<IssuerClient>,
+        scanner: &Scanner,
+        launch_sub: &str,
+    ) -> Self {
+        Self::with_cool_down(fusor_dir, client, scanner, launch_sub, COOL_DOWN)
+    }
+
+    fn with_cool_down(
+        fusor_dir: &Path,
+        client: Arc<IssuerClient>,
+        scanner: &Scanner,
+        launch_sub: &str,
+        cool_down: Duration,
+    ) -> Self {
+        Self(Arc::new(Shared {
+            fusor_dir: fusor_dir.to_owned(),
+            client,
+            scanner: scanner.clone(),
+            launch_sub: launch_sub.to_owned(),
+            gate: tokio::sync::Mutex::new(()),
+            tasks: Mutex::default(),
+            cool_down,
+            status: Mutex::default(),
+        }))
+    }
+
+    pub(crate) fn cause(&self) -> Option<Cause> {
+        self.0.status().cause
+    }
+
+    async fn get(&self, rejected: Option<SecretString>) -> Result<SecretString, PlanStop> {
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut tasks = self.0.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.handles.retain(|task| !task.is_finished());
+            // The source owns the work even if the caller cancels mid-refresh.
+            let shared = Arc::clone(&self.0);
+            tasks.handles.push(tokio::spawn(async move {
+                let gate = shared.gate.lock().await;
+                let (result, tail) = shared.access(rejected).await;
+                let result = shared.answer(result);
+                drop(gate);
+                let _ = answer.send(result);
+                // A best-effort revocation can outlive the answer.
+                if let Some(task) = tail {
+                    let _ = task.await;
+                }
+            }));
+        }
+        answered.await.unwrap_or(Err(PlanStop::Unavailable))
+    }
+}
+
+impl Shared {
+    fn status(&self) -> MutexGuard<'_, Status> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // All reads of the record and changes to the status happen inside the gate.
+    async fn access(
+        &self,
+        rejected: Option<SecretString>,
+    ) -> (Result<Access, RefreshError>, Option<JoinHandle<()>>) {
+        let ctx = Ctx {
+            fusor_dir: &self.fusor_dir,
+            client: &self.client,
+            scanner: &self.scanner,
+        };
+        let previous = self.status().rejected.take();
+        let Some(token) = rejected.as_ref().or(previous.as_ref()) else {
+            return self.due(&ctx).await;
+        };
+        // Let refresh compare under the record lock if necessary. This also
+        // covers an expired token whose earliest refresh time is still ahead.
+        let why = Why::Rejected(token.expose_secret());
+        let (result, tail) = refresh_with_tail(&ctx, &self.launch_sub, why).await;
+        // On current, success without a refresh task means the record already
+        // held a different token. Apply its usual due check.
+        let (result, tail) = if rejected.is_none() && result.is_ok() && tail.is_none() {
+            self.due(&ctx).await
+        } else {
+            (result, tail)
+        };
+        match result {
+            Err(error) => {
+                self.status().rejected = rejected.or(previous);
+                (Err(error), tail)
+            }
+            // A repeated grant or a late 401 for an older token can still
+            // leave us with a known rejected value.
+            Ok(access)
+                if rejected
+                    .iter()
+                    .chain(&previous)
+                    .any(|old| access.token.expose_secret() == old.expose_secret()) =>
+            {
+                self.status().rejected = Some(access.token);
+                (Err(RefreshError::Transient), tail)
+            }
+            Ok(access) => (Ok(access), tail),
+        }
+    }
+
+    async fn due(&self, ctx: &Ctx<'_>) -> (Result<Access, RefreshError>, Option<JoinHandle<()>>) {
+        let sub = &self.launch_sub;
+        if self
+            .status()
+            .cool_down_until
+            .is_some_and(|end| Instant::now() < end)
+        {
+            match stored(ctx, sub) {
+                Err(error) => return (Err(error), None),
+                Ok(record) => {
+                    if let Some(access) = record.unexpired {
+                        return (Ok(access), None);
+                    }
+                }
+            }
+        }
+
+        let (result, tail) = refresh_with_tail(ctx, sub, Why::Due).await;
+        // An early refresh that failed can return the still-valid stored token.
+        // If the second read fails, keep the answer and check again next time.
+        let failed_for_now = match &result {
+            Ok(_) => stored(ctx, sub).is_ok_and(|record| record.due),
+            Err(RefreshError::Transient) => true,
+            Err(_) => false,
+        };
+        if failed_for_now {
+            self.status().cool_down_until = Instant::now().checked_add(self.cool_down);
+        }
+        (result, tail)
+    }
+
+    fn answer(&self, result: Result<Access, RefreshError>) -> Result<SecretString, PlanStop> {
+        let cause = match result {
+            Ok(access) => {
+                self.scanner
+                    .learn("chatgpt access token", access.token.expose_secret());
+                return Ok(access.token);
+            }
+            Err(RefreshError::Transient) => return Err(PlanStop::Unavailable),
+            Err(RefreshError::Store(_)) => Cause::Unreadable,
+            Err(RefreshError::Ended(reason)) => match reason {
+                Ended::NotSignedIn => Cause::NotSignedIn,
+                Ended::OtherAccount => Cause::OtherAccount,
+                Ended::Refused => Cause::Refused,
+                Ended::ClientDropped => Cause::ClientDropped,
+                Ended::PlanUsageWithdrawn => Cause::PlanUsageWithdrawn,
+            },
+        };
+        self.status().cause = Some(cause);
+        Err(PlanStop::SignInEnded)
+    }
+}
+
+#[async_trait]
+impl PlanTokenSource for PlanSource {
+    async fn current(&self) -> Result<SecretString, PlanStop> {
+        self.get(None).await
+    }
+
+    async fn replace(&self, rejected: &SecretString) -> Result<SecretString, PlanStop> {
+        self.get(Some(rejected.clone())).await
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum PlanBuildError {
+    BaseUrlSet,
+    Client,
+}
+
+impl fmt::Display for PlanBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::BaseUrlSet => {
+                "providers.openai.baseUrl is set, and a ChatGPT plan request goes only to \
+                 https://api.openai.com. Remove the setting."
+            }
+            Self::Client => "could not build the ChatGPT sign-in client",
+        })
+    }
+}
+
+/// Build plan access with the launch scanner and the fixed OpenAI origin.
+pub(crate) fn plan_openai(
+    fusor_dir: &Path,
+    scanner: &Arc<Scanner>,
+    launch_sub: &str,
+    base_url_set: bool,
+) -> Result<(Arc<dyn Provider>, PlanSource), PlanBuildError> {
+    if base_url_set {
+        return Err(PlanBuildError::BaseUrlSet);
+    }
+    let client = IssuerClient::new(Issuer::openai()).map_err(|_| PlanBuildError::Client)?;
+    let source = PlanSource::new(fusor_dir, Arc::new(client), scanner, launch_sub);
+    Ok(wrap(source, scanner, OpenAiProvider::plan))
+}
+
+fn wrap(
+    source: PlanSource,
+    scanner: &Arc<Scanner>,
+    make: impl FnOnce(Arc<dyn PlanTokenSource>) -> OpenAiProvider,
+) -> (Arc<dyn Provider>, PlanSource) {
+    let provider = ScanningProvider {
+        inner: Arc::new(make(Arc::new(source.clone()))),
+        scanner: Arc::clone(scanner),
+    };
+    (Arc::new(provider), source)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::future::poll_fn;
+    use std::ops::ControlFlow;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use fusor_agent::ScanningProvider;
+    use fusor_protocol::{CacheIntent, Effort, ErrorClass, ProviderId, Timestamp};
+    use fusor_provider::errors::{RetryAction, retry_action};
+    use fusor_provider::openai::{OpenAiProvider, PlanStop, PlanTokenSource};
+    use fusor_provider::retry::{FakeClock, RetryPolicy, with_retries};
+    use fusor_provider::{ModelRequest, Provider, ProviderError, Providers, StreamEvent};
+    use fusor_secrets::Scanner;
+    use secrecy::{ExposeSecret, SecretString};
+    use serde_json::json;
+    use time::SignedDuration;
+    use wiremock::ResponseTemplate;
+
+    use super::{COOL_DOWN, Cause, PlanBuildError, PlanSource, plan_openai, wrap};
+    use crate::chatgpt::fake::{FakeIssuer, FakeResponses};
+    use crate::chatgpt::flow::{PLAN_SCOPE, empty_record};
+    use crate::chatgpt::store::{self, Account, Record, State, Tokens};
+
+    const SUB: &str = "fake-subject";
+    const OLD_ACCESS: &str = "fake-old-access";
+    const OLD_REFRESH: &str = "fake-old-refresh";
+    const ACCESS: &str = "fake-access-1";
+    const REFRESH: &str = "fake-refresh-1";
+    const DISCOVERY: &str = "/.well-known/openid-configuration";
+    const IN_DATE: i64 = 3600;
+    const DUE: i64 = 240;
+    const EXPIRED: i64 = -60;
+
+    fn signed_in(seconds_left: i64) -> Record {
+        let now = Timestamp::now();
+        Record {
+            state: State::SignedIn,
+            account: Some(Account {
+                sub: SUB.into(),
+                email: None,
+            }),
+            clients: [(SUB.into(), "fake-client".into())].into(),
+            plan_usage: true,
+            tokens: Some(Tokens {
+                access_token: OLD_ACCESS.into(),
+                refresh_token: OLD_REFRESH.into(),
+                scope: PLAN_SCOPE.into(),
+                expires_at: now + SignedDuration::seconds(seconds_left),
+                earliest_refresh_at: now - SignedDuration::minutes(10),
+                refresh_issued_at: now - SignedDuration::hours(1),
+            }),
+            ..empty_record()
+        }
+    }
+
+    fn signed_out() -> Record {
+        Record {
+            state: State::SignedOut,
+            tokens: None,
+            ..signed_in(IN_DATE)
+        }
+    }
+
+    fn other_account() -> Record {
+        let mut other = signed_in(IN_DATE);
+        let sub = "fake-other-subject";
+        other.account.as_mut().unwrap().sub = sub.into();
+        other.clients.insert(sub.into(), "fake-other-client".into());
+        let tokens = other.tokens.as_mut().unwrap();
+        tokens.access_token = "fake-other-access".into();
+        tokens.refresh_token = "fake-other-refresh".into();
+        other
+    }
+
+    fn without_plan() -> Record {
+        let mut record = signed_in(IN_DATE);
+        record.plan_usage = false;
+        record.tokens.as_mut().unwrap().scope = "openid".into();
+        record
+    }
+
+    struct Rig {
+        dir: tempfile::TempDir,
+        fake: FakeIssuer,
+        scanner: Arc<Scanner>,
+        source: PlanSource,
+    }
+
+    impl Rig {
+        async fn start(seconds_left: i64) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = FakeIssuer::start().await;
+            let scanner = Arc::new(Scanner::empty());
+            let source = PlanSource::new(dir.path(), Arc::new(fake.client()), &scanner, SUB);
+            let rig = Self {
+                dir,
+                fake,
+                scanner,
+                source,
+            };
+            rig.write(&signed_in(seconds_left));
+            rig
+        }
+
+        fn with_cool_down(&self, duration: Duration) -> PlanSource {
+            PlanSource::with_cool_down(
+                self.dir.path(),
+                Arc::new(self.fake.client()),
+                &self.scanner,
+                SUB,
+                duration,
+            )
+        }
+
+        fn write(&self, record: &Record) {
+            store::lock(self.dir.path()).unwrap().write(record).unwrap();
+        }
+
+        fn record(&self) -> Record {
+            store::load(self.dir.path()).unwrap().unwrap()
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            fs::read(store::path(self.dir.path())).unwrap()
+        }
+
+        fn rotated(&self) {
+            let record = self.record();
+            assert!(record.state == State::SignedIn);
+            let tokens = record.tokens.unwrap();
+            assert!(tokens.access_token == ACCESS);
+            assert!(tokens.refresh_token == REFRESH);
+        }
+
+        fn learned(&self, value: &str) {
+            assert!(!self.scanner.known_hits(value).is_empty());
+            assert!(!self.scanner.redact(value).text.contains(value));
+        }
+
+        fn grant(&self) -> ResponseTemplate {
+            self.fake.grant(json!({}), PLAN_SCOPE)
+        }
+
+        async fn refreshes(&self) -> usize {
+            self.fake.token_bodies().await.len()
+        }
+
+        async fn no_requests(&self) {
+            assert_eq!(self.fake.requests_to(DISCOVERY).await, 0);
+            assert_eq!(self.refreshes().await, 0);
+            assert!(self.fake.revocation_bodies().await.is_empty());
+        }
+
+        fn provider(&self, responses: &FakeResponses) -> Arc<dyn Provider> {
+            wrap(self.source.clone(), &self.scanner, |source| {
+                OpenAiProvider::plan_at_loopback(responses.uri().parse().unwrap(), source)
+            })
+            .0
+        }
+    }
+
+    fn token(result: Result<SecretString, PlanStop>, expected: &str) {
+        assert!(result.unwrap().expose_secret() == expected);
+    }
+
+    #[tokio::test]
+    async fn a_token_in_date_is_handed_out_with_no_request_and_is_learned() {
+        let r = Rig::start(IN_DATE).await;
+        token(r.source.current().await, OLD_ACCESS);
+        r.no_requests().await;
+        r.learned(OLD_ACCESS);
+        r.learned(OLD_REFRESH);
+    }
+
+    #[tokio::test]
+    async fn a_due_token_is_refreshed_before_it_is_handed_out() {
+        let r = Rig::start(DUE).await;
+        r.fake.token_answers(vec![r.grant()]).await;
+        token(r.source.current().await, ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+        r.rotated();
+        r.learned(ACCESS);
+        r.learned(REFRESH);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_replaced_even_when_it_is_not_due() {
+        let r = Rig::start(IN_DATE).await;
+        r.fake.token_answers(vec![r.grant()]).await;
+        let old = SecretString::from(OLD_ACCESS);
+        // Several sessions can get a 401 for the same token.
+        let (a, b) = tokio::join!(r.source.replace(&old), r.source.replace(&old));
+        token(a, ACCESS);
+        token(b, ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+        token(r.source.replace(&old).await, ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_not_handed_out_again_after_a_failed_replace() {
+        let r = Rig::start(IN_DATE).await;
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500); 2])
+            .await;
+        let old = SecretString::from(OLD_ACCESS);
+        assert!(matches!(
+            r.source.replace(&old).await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 1);
+        assert!(matches!(
+            r.source.clone().current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 2);
+        r.fake.token_answers(vec![r.grant()]).await;
+        token(r.source.current().await, ACCESS);
+        assert_eq!(r.refreshes().await, 3);
+        token(r.source.current().await, ACCESS);
+        assert_eq!(r.refreshes().await, 3);
+    }
+
+    #[tokio::test]
+    async fn a_rejection_overrides_the_cool_down_and_the_earliest_refresh_time() {
+        let r = Rig::start(DUE).await;
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500); 4])
+            .await;
+        token(r.source.current().await, OLD_ACCESS);
+        let old = SecretString::from(OLD_ACCESS);
+        assert!(matches!(
+            r.source.replace(&old).await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 3);
+
+        let mut expired = signed_in(EXPIRED);
+        expired.tokens.as_mut().unwrap().earliest_refresh_at =
+            Timestamp::now() + SignedDuration::minutes(5);
+        r.write(&expired);
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 4);
+    }
+
+    #[tokio::test]
+    async fn a_rejection_does_not_skip_the_due_check_after_an_external_rotation() {
+        let r = Rig::start(IN_DATE).await;
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500), r.grant()])
+            .await;
+        let old = SecretString::from(OLD_ACCESS);
+        assert!(matches!(
+            r.source.replace(&old).await,
+            Err(PlanStop::Unavailable)
+        ));
+        let mut other = signed_in(DUE);
+        other.tokens.as_mut().unwrap().access_token = "fake-rotated-access".into();
+        r.write(&other);
+        token(r.source.current().await, ACCESS);
+        assert_eq!(r.refreshes().await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_grant_repeating_the_rejected_token_is_unavailable() {
+        let r = Rig::start(IN_DATE).await;
+        let repeated =
+            r.fake
+                .grant_with(json!({}), PLAN_SCOPE, json!({"access_token": OLD_ACCESS}));
+        r.fake
+            .token_answers(vec![repeated, ResponseTemplate::new(500)])
+            .await;
+        let old = SecretString::from(OLD_ACCESS);
+        assert!(matches!(
+            r.source.replace(&old).await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 2);
+
+        // Even a due refresh of another process's token can repeat the value
+        // that was rejected here.
+        let mut other = signed_in(DUE);
+        other.tokens.as_mut().unwrap().access_token = "fake-rotated-access".into();
+        r.write(&other);
+        let repeated =
+            r.fake
+                .grant_with(json!({}), PLAN_SCOPE, json!({"access_token": OLD_ACCESS}));
+        r.fake.token_answers(vec![repeated]).await;
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 3);
+    }
+
+    #[tokio::test]
+    async fn the_cause_follows_the_ended_reason_not_its_text() {
+        let r = Rig::start(IN_DATE).await;
+        let ended = Record {
+            state: State::Ended,
+            ..signed_out()
+        };
+        let mut dropped = ended.clone();
+        dropped.clients.remove(SUB);
+        for (record, cause) in [
+            (Some(signed_out()), Cause::NotSignedIn),
+            (Some(ended), Cause::Refused),
+            (Some(dropped), Cause::ClientDropped),
+            (Some(empty_record()), Cause::NotSignedIn),
+            (None, Cause::NotSignedIn),
+            (Some(other_account()), Cause::OtherAccount),
+            (Some(without_plan()), Cause::PlanUsageWithdrawn),
+        ] {
+            match record {
+                Some(record) => r.write(&record),
+                None => fs::remove_file(store::path(r.dir.path())).unwrap(),
+            }
+            assert!(matches!(
+                r.source.current().await,
+                Err(PlanStop::SignInEnded)
+            ));
+            assert_eq!(r.source.cause(), Some(cause));
+        }
+        let path = store::path(r.dir.path());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::SignInEnded)
+        ));
+        assert_eq!(r.source.cause(), Some(Cause::Unreadable));
+        r.no_requests().await;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        r.write(&signed_in(DUE));
+        let refusal = ResponseTemplate::new(400).set_body_json(json!({"error":"invalid_grant"}));
+        r.fake.token_answers(vec![refusal]).await;
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::SignInEnded)
+        ));
+        assert_eq!(r.source.cause(), Some(Cause::Refused));
+        assert!(r.record().state == State::Ended);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_fails_for_now_gives_unavailable_and_clears_nothing() {
+        for expiry in [EXPIRED, DUE] {
+            let r = Rig::start(expiry).await;
+            r.fake.token_answers(vec![ResponseTemplate::new(500)]).await;
+            let before = r.bytes();
+            let result = r.source.current().await;
+            if expiry == EXPIRED {
+                assert!(matches!(result, Err(PlanStop::Unavailable)));
+            } else {
+                token(result, OLD_ACCESS);
+            }
+            assert_eq!(r.refreshes().await, 1);
+            assert!(r.bytes() == before);
+            assert_eq!(r.source.cause(), None);
+        }
+    }
+
+    async fn eight_callers(source: &PlanSource, expected: &str) {
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let source = source.clone();
+            tasks.push(tokio::spawn(async move { source.current().await }));
+        }
+        for task in tasks {
+            token(task.await.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_in_one_process_share_one_refresh() {
+        let r = Rig::start(DUE).await;
+        r.fake
+            .token_answer_delayed(Duration::from_millis(200), r.grant())
+            .await;
+        eight_callers(&r.source, ACCESS).await;
+        assert_eq!(r.refreshes().await, 1);
+        assert_eq!(r.fake.requests_to(DISCOVERY).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_is_not_repeated_while_the_stored_token_lasts() {
+        assert_eq!(COOL_DOWN, Duration::from_secs(45));
+        let r = Rig::start(DUE).await;
+        let source = r.with_cool_down(Duration::from_millis(300));
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500); 2])
+            .await;
+        eight_callers(&source, OLD_ACCESS).await;
+        assert_eq!(r.refreshes().await, 1);
+        token(source.current().await, OLD_ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+        let old = SecretString::from(OLD_ACCESS);
+        assert!(matches!(
+            source.replace(&old).await,
+            Err(PlanStop::Unavailable)
+        ));
+        assert_eq!(r.refreshes().await, 2);
+
+        let original = r.record();
+        r.write(&signed_out());
+        assert!(matches!(source.current().await, Err(PlanStop::SignInEnded)));
+        assert_eq!(source.cause(), Some(Cause::NotSignedIn));
+        r.write(&original);
+        r.fake.token_answers(vec![r.grant()]).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        token(source.current().await, ACCESS);
+        assert_eq!(r.refreshes().await, 3);
+    }
+
+    #[tokio::test]
+    async fn the_cool_down_rechecks_the_account_and_expires_without_a_rejection() {
+        let r = Rig::start(DUE).await;
+        let source = r.with_cool_down(Duration::from_millis(300));
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500), r.grant()])
+            .await;
+        token(source.current().await, OLD_ACCESS);
+        let original = r.record();
+        r.write(&other_account());
+        assert!(matches!(source.current().await, Err(PlanStop::SignInEnded)));
+        assert_eq!(source.cause(), Some(Cause::OtherAccount));
+        r.write(&original);
+        token(source.current().await, OLD_ACCESS);
+        assert_eq!(r.refreshes().await, 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        token(source.current().await, ACCESS);
+        assert_eq!(r.refreshes().await, 2);
+    }
+
+    fn request() -> ModelRequest {
+        ModelRequest {
+            model: "gpt-6-luna".into(),
+            system: vec![],
+            messages: vec![],
+            tools: vec![],
+            max_tokens: 4096,
+            effort: Effort::High,
+            cache_intent: CacheIntent::Long,
+            session_key: None,
+        }
+    }
+
+    async fn complete(provider: &dyn Provider) -> Result<(), ProviderError> {
+        let mut stream = provider.stream(&request()).await?;
+        let mut done = false;
+        while let Some(event) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            done = matches!(event?, StreamEvent::Done { .. });
+        }
+        assert!(done);
+        Ok(())
+    }
+
+    async fn sent(responses: &FakeResponses, expected: &[&str]) {
+        let tokens = responses.bearer_tokens().await;
+        assert_eq!(tokens.len(), expected.len());
+        for (token, expected) in tokens.iter().zip(expected) {
+            assert!(token.expose_secret() == *expected);
+        }
+    }
+
+    fn paused(error: &ProviderError) {
+        assert_eq!(error.class, ErrorClass::SignInEnded);
+        assert_eq!(retry_action(&error.class), RetryAction::Pause);
+    }
+
+    #[tokio::test]
+    async fn a_401_refreshes_once_then_pauses_as_sign_in_ended() {
+        for (expiry, second_401) in [(IN_DATE, false), (IN_DATE, true), (EXPIRED, false)] {
+            let r = Rig::start(expiry).await;
+            let responses = FakeResponses::start().await;
+            let provider = r.provider(&responses);
+            if expiry == EXPIRED {
+                let mut record = r.record();
+                record.tokens.as_mut().unwrap().earliest_refresh_at =
+                    Timestamp::now() + SignedDuration::minutes(10);
+                r.write(&record);
+                token(r.source.current().await, OLD_ACCESS);
+                r.no_requests().await;
+            }
+            r.fake.token_answers(vec![r.grant()]).await;
+            let second = if second_401 {
+                ResponseTemplate::new(401)
+            } else {
+                FakeResponses::completed()
+            };
+            responses
+                .answers(vec![ResponseTemplate::new(401), second])
+                .await;
+            if second_401 {
+                let error = provider.stream(&request()).await.err().unwrap();
+                paused(&error);
+                assert_eq!(error.status, Some(401));
+            } else {
+                complete(provider.as_ref()).await.unwrap();
+            }
+            sent(&responses, &[OLD_ACCESS, ACCESS]).await;
+            let bodies = responses.bodies().await;
+            assert!(bodies[0] == bodies[1]);
+            assert_eq!(r.refreshes().await, 1);
+            r.rotated();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_changed_by_another_process_pauses_the_session() {
+        let r = Rig::start(IN_DATE).await;
+        let responses = FakeResponses::start().await;
+        responses.answers(vec![FakeResponses::completed()]).await;
+        let provider = r.provider(&responses);
+        complete(provider.as_ref()).await.unwrap();
+        let path = store::path(r.dir.path());
+        for record in [
+            Some(signed_out()),
+            Some(other_account()),
+            Some(without_plan()),
+            None,
+        ] {
+            match record {
+                Some(record) => r.write(&record),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            let before = fs::read(&path).ok();
+            let error = provider.stream(&request()).await.err().unwrap();
+            paused(&error);
+            sent(&responses, &[OLD_ACCESS]).await;
+            assert!(fs::read(&path).ok() == before);
+            assert_eq!(path.try_exists().unwrap(), before.is_some());
+        }
+        r.no_requests().await;
+    }
+
+    async fn retry_dropped(provider: &dyn Provider, retries: u32) {
+        let clock = FakeClock::new();
+        let policy = RetryPolicy {
+            max_backoff_attempts: retries,
+            ..RetryPolicy::default()
+        };
+        let mut attempts = 0;
+        let error = with_retries(
+            &policy,
+            &clock,
+            |error, attempt| {
+                attempts += 1;
+                assert_eq!(attempt, attempts);
+                assert_eq!(error.class, ErrorClass::Dropped);
+                assert_eq!(retry_action(&error.class), RetryAction::Backoff);
+                ControlFlow::Continue(())
+            },
+            || complete(provider),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.class, ErrorClass::Dropped);
+        assert_eq!(attempts, retries + 1);
+        assert_eq!(clock.sleeps().len(), retries as usize);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_keeps_failing_is_retried_as_dropped() {
+        let r = Rig::start(EXPIRED).await;
+        let responses = FakeResponses::start().await;
+        let provider = r.provider(&responses);
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500); 4])
+            .await;
+        let error = provider.stream(&request()).await.err().unwrap();
+        assert_eq!(error.class, ErrorClass::Dropped);
+        assert_eq!(r.refreshes().await, 1);
+        retry_dropped(provider.as_ref(), 2).await;
+        assert_eq!(r.refreshes().await, 4);
+        assert!(responses.bodies().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retries_after_a_failed_replace_send_only_one_responses_request() {
+        let r = Rig::start(IN_DATE).await;
+        let responses = FakeResponses::start().await;
+        let provider = r.provider(&responses);
+        responses.answers(vec![ResponseTemplate::new(401); 4]).await;
+        r.fake
+            .token_answers(vec![ResponseTemplate::new(500); 4])
+            .await;
+        let before = r.bytes();
+        retry_dropped(provider.as_ref(), 3).await;
+        assert_eq!(r.refreshes().await, 4);
+        sent(&responses, &[OLD_ACCESS]).await;
+        assert!(r.bytes() == before);
+    }
+
+    #[tokio::test]
+    async fn the_lead_and_a_sidekick_share_one_source() {
+        let r = Rig::start(DUE).await;
+        let responses = FakeResponses::start().await;
+        responses.answers(vec![FakeResponses::completed(); 2]).await;
+        r.fake
+            .token_answer_delayed(Duration::from_millis(200), r.grant())
+            .await;
+        let providers = Providers::new().with(r.provider(&responses)).map(|inner| {
+            Arc::new(ScanningProvider {
+                inner,
+                scanner: r.scanner.clone(),
+            })
+        });
+        let lead = providers.get(ProviderId::OpenAi).unwrap();
+        let sidekick = providers.get(ProviderId::OpenAi).unwrap();
+        let (a, b) = tokio::join!(complete(lead.as_ref()), complete(sidekick.as_ref()));
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(r.refreshes().await, 1);
+        sent(&responses, &[ACCESS, ACCESS]).await;
+    }
+
+    #[tokio::test]
+    async fn plan_access_is_not_built_while_a_base_url_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Arc::new(Scanner::empty());
+        let build = |set| plan_openai(dir.path(), &scanner, SUB, set);
+        let error = build(true).err().unwrap();
+        assert!(matches!(error, PlanBuildError::BaseUrlSet));
+        assert_eq!(
+            error.to_string(),
+            "providers.openai.baseUrl is set, and a ChatGPT plan request goes only to \
+             https://api.openai.com. Remove the setting."
+        );
+        let (provider, _) = build(false).unwrap();
+        assert_eq!(provider.id(), ProviderId::OpenAi);
+        assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn no_plan_error_or_stop_can_print_a_token() {
+        let r = Rig::start(DUE).await;
+        let responses = FakeResponses::start().await;
+        responses.answers(vec![FakeResponses::completed()]).await;
+        r.fake.token_answers(vec![r.grant()]).await;
+        complete(r.provider(&responses).as_ref()).await.unwrap();
+        sent(&responses, &[ACCESS]).await;
+        r.write(&signed_out());
+        let stop = r.source.current().await.unwrap_err();
+        let cause = r.source.cause().unwrap();
+        for error in [PlanBuildError::BaseUrlSet, PlanBuildError::Client] {
+            let text = format!(
+                "{stop:?} {:?} {cause:?} {error:?} {error}",
+                PlanStop::Unavailable
+            );
+            for secret in [ACCESS, REFRESH, OLD_ACCESS, OLD_REFRESH] {
+                assert!(!text.contains(secret));
+            }
+        }
+
+        let file = include_str!("source.rs");
+        let (code, _) = file.split_once("#[cfg(test)]").unwrap();
+        assert!(!code.contains("Debug for PlanSource"));
+        let (before, _) = code.split_once("pub(crate) struct PlanSource").unwrap();
+        assert!(!before.lines().last().unwrap().contains("Debug"));
+    }
+}

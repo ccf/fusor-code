@@ -144,6 +144,28 @@ impl Current {
     }
 }
 
+pub(crate) struct Stored {
+    pub(crate) unexpired: Option<Access>,
+    pub(crate) due: bool,
+}
+
+/// Read the record during a cool-down, applying the same account and timing
+/// checks as refresh without starting one.
+pub(crate) fn stored(ctx: &Ctx<'_>, launch_sub: &str) -> Result<Stored, RefreshError> {
+    stored_at(ctx, launch_sub, Timestamp::now())
+}
+
+fn stored_at(ctx: &Ctx<'_>, launch_sub: &str, now: Timestamp) -> Result<Stored, RefreshError> {
+    let current = Current::check(store::load(ctx.fusor_dir)?, launch_sub, ctx.scanner)?;
+    let due = current.usable(&Why::Due, now).is_none();
+    let tokens = current.tokens;
+    let unexpired = (tokens.expires_at > now).then(|| Access {
+        token: SecretString::from(tokens.access_token),
+        expires_at: tokens.expires_at,
+    });
+    Ok(Stored { unexpired, due })
+}
+
 /// An `Ok` carries the record's access token, which may have expired when the
 /// issuer's earliest-refresh time has not come: the caller's request then gets a
 /// 401 and takes the rejected path.
@@ -499,6 +521,49 @@ mod tests {
                 ("client_id", CLIENT),
             ],
         );
+    }
+
+    #[tokio::test]
+    async fn the_stored_token_is_read_without_a_lock_a_request_or_a_write() {
+        let r = Rig::start().await;
+        let dir = r.dir.path();
+        let read = |record: Record, now, sub| {
+            store::lock(dir).unwrap().write(&record).unwrap();
+            fs::remove_file(store::lock_path(dir)).unwrap();
+            let before = r.bytes();
+            let result = super::stored_at(&r.ctx(), sub, now);
+            assert!(r.bytes() == before);
+            assert!(!store::lock_path(dir).try_exists().unwrap());
+            r.learned(OLD_ACCESS);
+            r.learned(OLD_REFRESH);
+            result
+        };
+
+        // Expiry is at 240. Check the five-minute boundary and the issuer's
+        // earliest refresh time independently.
+        for (expiry, now, due) in [(300, 0, false), (240, -1, false), (240, 1, true)] {
+            let mut record = signed_in();
+            record.tokens.as_mut().unwrap().expires_at = at(expiry);
+            let stored = read(record, at(now), SUB).unwrap();
+            assert_eq!(stored.due, due);
+            let access = stored.unexpired.unwrap();
+            assert!(access.token.expose_secret() == OLD_ACCESS);
+            assert_eq!(access.expires_at, at(expiry));
+        }
+        let expired = read(signed_in(), at(240), SUB).unwrap();
+        assert!(expired.unexpired.is_none() && expired.due);
+        let mut out = signed_in();
+        out.state = State::SignedOut;
+        out.tokens = None;
+        assert!(matches!(
+            read(out, at(0), SUB),
+            Err(RefreshError::Ended(Ended::NotSignedIn))
+        ));
+        assert!(matches!(
+            read(signed_in(), at(0), "fake-other-sub"),
+            Err(RefreshError::Ended(Ended::OtherAccount))
+        ));
+        r.no_requests().await;
     }
 
     #[tokio::test]
