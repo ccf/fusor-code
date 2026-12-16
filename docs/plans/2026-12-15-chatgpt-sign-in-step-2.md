@@ -3,17 +3,42 @@
 **Spec:** `docs/specs/2026-12-15-chatgpt-sign-in.md`, build order step 2, with sections 2, 3, 4, 8 and 9.
 **Earlier plan:** `docs/plans/2026-12-15-chatgpt-sign-in-step-1.md`. Its decisions D1 to D13 still hold.
 **Base commit:** `b725aa2` on `main`. Every file and line reference below was read at that commit.
-**Shape:** three pull requests, 2a, 2b and 2c, in that order. Each builds and passes alone. Each has its own files, tasks, commands and reviewer list below.
+**Shape:** five pull requests, 2a to 2e, built in that order. Each builds and passes alone. Each has its own base, files, tasks, tests, commands, limits, out-of-scope list and reviewer list below, so each can be handed to a builder alone.
 
-| Part | What it adds | Base | Size, tests included |
+| Part | What it adds | Tasks | Base | Estimated size, tests included | Needs from the integrator |
+|---|---|---|---|---|---|
+| 2a | Dependencies, random values, the host identifier, the issuer and discovery, the fake issuer for tests. Nothing here listens or holds a token. | 2a.1, 2a.2, 2a.3 | `b725aa2` | about 850 lines | nothing |
+| 2b | The listener, the ID token check, the two guard tests | 2b.1, 2b.2, 2b.3 | `main` after 2a merges | about 1,050 lines | the test key file, if the builder cannot make it |
+| 2c | Writing the pending client, the token endpoint, revocation | 2c.1, 2c.2 | `main` after 2b merges | about 550 lines | nothing |
+| 2d | The authorisation URL, sign-in and switch | 2d.1, 2d.2, 2d.3 | `main` after 2c merges | about 1,100 lines | table cells 1 and 2: `SCOPES`, `HOST_ID_PARAM` |
+| 2e | Refresh and sign-out | 2e.1, 2e.2, 2e.3 | `main` after 2d merges | about 1,150 lines | table cell 3: `REFRESH_REFUSALS` |
+
+**Where the sizes come from.** The first draft of this plan had three parts and estimated 1,250, 1,150 and 800 lines. The security review found those 30 to 50 per cent low: step 1's `store.rs` alone came to 880 lines against an estimate of 700 to 800. The review's figures are the working figures here: about 1,700 to 1,900 lines for the first part, about 1,600 for the second, and about 1,100 to 1,200 for the third. No pull request should be over about 1,300 changed lines, so the first two parts are each split in two. A builder whose part passes 1,300 changed lines stops and reports; the builder does not trim tests to fit.
+
+**The seams.** 2a has no socket of its own and no token. 2b receives the callback and checks the ID token, and adds the tests that guard the whole module. 2c talks to the token endpoint. 2d joins them into a sign-in. 2e renews and removes tokens.
+
+**Where each spec test lives.** The spec names fourteen tests for step 2. Each is placed exactly once.
+
+| Spec test | Part | Task | File |
 |---|---|---|---|
-| 2a | Random values, the host identifier, the issuer and its endpoints, the listener, the ID token check, the fake issuer for tests | `b725aa2` | about 1,250 lines |
-| 2b | The token endpoint, revocation, the authorisation URL, sign-in and switch | `main` after 2a merges | about 1,150 lines |
-| 2c | Refresh and sign-out | `main` after 2b merges | about 800 lines |
+| `a_callback_with_the_wrong_state_gets_400_and_the_wait_continues` | 2b | 2b.1 | `listener.rs` |
+| `the_listener_binds_loopback_only_and_refuses_another_host_header` | 2b | 2b.1 | `listener.rs` |
+| `a_slow_or_oversized_request_is_dropped_and_a_ninth_connection_waits` | 2b | 2b.1 | `listener.rs` |
+| `an_id_token_with_a_bad_signature_nonce_or_audience_is_refused` | 2b | 2b.2 | `idtoken.rs` |
+| `a_release_build_has_no_issuer_override` | 2b | 2b.3 | `mod.rs` |
+| `the_authorisation_url_carries_no_token_and_never_reaches_a_log` | 2d | 2d.1 and 2d.2 (one test, written in two steps) | `flow.rs` |
+| `a_new_client_id_is_kept_when_the_exchange_fails` | 2d | 2d.2 | `flow.rs` |
+| `a_failed_switch_or_first_sign_in_changes_nothing` | 2d | 2d.2 | `flow.rs` |
+| `a_reauthorisation_with_another_client_id_or_account_is_rejected` | 2d | 2d.2 | `flow.rs` |
+| `a_sign_in_without_the_plan_scope_is_kept_but_disabled` | 2d | 2d.2 | `flow.rs` |
+| `a_refused_refresh_ends_the_sign_in_but_never_overwrites_a_sign_out` | 2e | 2e.2 | `refresh.rs` |
+| `an_unknown_refresh_error_clears_nothing` | 2e | 2e.2 | `refresh.rs` |
+| `two_processes_refreshing_make_one_refresh_request` | 2e | 2e.2 | `refresh.rs` |
+| `tokens_go_only_to_the_stored_issuer_and_no_redirect_is_followed` | 2e | 2e.2 and 2e.3 (one test, written in two steps) | `refresh.rs` |
 
-Step 2 as one pull request would be about 3,200 changed lines, so it is split. Two halves would each still be near 1,600 lines, so there are three parts. The seams: 2a has no code that holds a token; 2b obtains tokens; 2c renews and removes them.
+2a and 2c hold no spec test. Their own tests are listed in their tasks.
 
-> **Execution.** The builder has this plan, the spec and the repository. The builder has no network, cannot commit, cannot run a test that starts a child process, and cannot open a browser. No test in this step does either: every test talks only to servers it starts itself, in its own process, on `127.0.0.1`. If the builder's sandbox refuses even a loopback socket, the builder says so and leaves those tests to the integrator ("Verification", in each part).
+> **Execution.** The builder has this plan, the spec and the repository. The builder has no network, cannot commit, cannot run a test that starts a child process, and cannot open a browser. No test in this step does either: every test talks only to servers it starts itself, in its own process, on `127.0.0.1`. If the builder's sandbox refuses even a loopback socket, the builder says so and leaves those tests to the integrator ("verification", in each part).
 
 ## Spec corrections needed
 
@@ -24,26 +49,27 @@ Each was checked against the code at the base commit. The plan works as written 
 3. **The spec does not list the refresh refusal codes.** Section 2 says "the errors page's refusal codes and `invalid_client`". The only token-endpoint refusal the spec names is `invalid_grant` (section 8, for the code exchange). Same remedy.
 4. **The spec gives no field names for the discovery document, the token request, the token response or the revocation request.** This plan uses the standard names (table "Protocol facts"). Each is marked "to verify on the first live run".
 5. **Step 2 needs more files than the spec lists.** The spec lists `flow.rs`, `listener.rs` and `idtoken.rs`. This plan adds `random.rs`, `host.rs`, `issuer.rs`, `token.rs`, `refresh.rs`, a test-only `fake.rs` and one test key file. It changes `chatgpt/mod.rs`, `chatgpt/store.rs`, both `Cargo.toml` files and `Cargo.lock`.
-6. **"All in the lock file already" is true, and the lock file still changes.** `Cargo.lock` holds `sha2`, `getrandom`, `base64` and `ring`, but `fusor-code` depends on none of them directly today (`crates/fusor-code/Cargo.toml:15-37`). Adding them adds four lines to `fusor-code`'s entry in `Cargo.lock` and downloads nothing. Checked by trial at the base commit. The lock file holds several versions of three of them; "Dependencies" names the one to use.
+6. **"All in the lock file already" is true, and the lock file still changes.** `Cargo.lock` holds `sha2`, `getrandom`, `base64` and `ring`, but `fusor-code` depends on none of them directly today (`crates/fusor-code/Cargo.toml:15-37`). Adding them adds four lines to `fusor-code`'s entry in `Cargo.lock` and downloads nothing. Checked by trial at the base commit, twice. The lock file holds several versions of three of them; "Dependencies" names the one to use.
 7. **`Scanner::learn` takes a name.** Section 4 says `learn(value)`. The merged method is `learn(name, value)` (`crates/fusor-secrets/src/lib.rs:172`).
 8. **There is no "issuer stored with the tokens" to choose between.** Section 2 says refresh and revocation go "only to the issuer stored with the tokens". The store refuses any record whose `issuer` is not the constant (`store.rs:189-196`) and always writes the constant (`store.rs:302`). So a loaded record's issuer is always `https://auth.openai.com`. This plan sends tokens only to the one `Issuer` value the code holds, and a record with another issuer never loads.
 9. **"A failed switch changes nothing" and "`pending_client` is written at once" overlap.** Section 2 says both. This plan reads them together: a failed sign-in or switch leaves `state`, `account`, `clients`, `plan_usage`, `notice_shown` and `tokens` as they were. Only `pending_client` may be set, and a first sign-in may leave a `none` record that holds only it.
 10. **Section 9 says the mock is "passed to the library's constructors"; section 2 says a release build has nothing that changes the issuer.** Both hold with the seam in "The issuer seam" below: the constructor that takes a mock exists only in test builds. The `test-rig` gate for whole-program tests (section 9) belongs to step 5, which adds the commands.
 11. **`earliest_refresh_at` has no rule.** The spec stores it and tests it but never says how it is set. Decision D9 sets it.
 12. **The spec says `fusor login` "opens the browser".** Step 2 is a library with no command and cannot test a child process. This plan gives the URL to a callback. Step 5 writes the opener (D3).
+13. **"Reads no environment variable" is not true of the HTTP client.** The step's own code reads none. The HTTP client reads the standard proxy and certificate variables, as it does for API-key traffic today. Rule S5 and decision D22 say exactly what holds.
 
 ## Needs the integrator first
 
 1. **No crate needs fetching.** Nothing here needs the network for the build. See "Dependencies".
-2. **Three protocol values the spec lacks.** The integrator reads OpenAI's sign-in and errors pages and fills these cells before the builder starts 2b. A builder who finds a cell still empty stops and reports; the builder must not guess.
+2. **Three protocol values the spec lacks.** The three cells in the "Value" column below are **empty on purpose**. The integrator reads OpenAI's sign-in and errors pages and fills each one before the part that needs it. 2a, 2b and 2c need none of them, so 2a can start now. A builder who finds a needed cell still empty stops and reports; the builder must not guess.
 
-   | Constant in `flow.rs` or `token.rs` | Value | Needed by |
-   |---|---|---|
-   | `SCOPES`: the six scopes, one of them `chatgpt.tokens.use.direct` | _integrator supplies the other five_ | 2b, Task B3 |
-   | `HOST_ID_PARAM`: the authorisation parameter that carries the host identifier | _integrator supplies_ | 2b, Task B3 |
-   | `REFRESH_REFUSALS`: the token-endpoint error codes that end a sign-in, beside `invalid_client` | `invalid_grant`, and _any other the errors page lists_ | 2c, Task C2 |
+   | # | Constant | Value | Needed before |
+   |---|---|---|---|
+   | 1 | `SCOPES` in `flow.rs`: the six scopes. One of them is `chatgpt.tokens.use.direct`; the cell lists the other five. | **EMPTY. The integrator fills this.** | 2d, Task 2d.1 |
+   | 2 | `HOST_ID_PARAM` in `flow.rs`: the name of the authorisation parameter that carries the host identifier. | **EMPTY. The integrator fills this.** | 2d, Task 2d.1 |
+   | 3 | `REFRESH_REFUSALS` in `token.rs`: every token-endpoint error code that ends a sign-in on refresh, beside `invalid_client`. The tests of 2e assume `invalid_grant` is one of them; the cell gives the whole list. | **EMPTY. The integrator fills this.** | 2e, Task 2e.2 |
 
-3. **A throwaway RSA key for the fake issuer,** before 2a, if the builder's sandbox has no `openssl`. It signs test ID tokens only. From the repository root:
+3. **A throwaway RSA key for the fake issuer,** before 2b, if the builder's sandbox has no `openssl`. It signs test ID tokens only. From the repository root:
 
    ```sh
    mkdir -p crates/fusor-code/src/chatgpt/testdata
@@ -52,7 +78,11 @@ Each was checked against the code at the base commit. The plan works as written 
      > crates/fusor-code/src/chatgpt/testdata/fake-issuer-rsa.der
    ```
 
+   The review made a key with this exact command and confirmed that the calls in "Dependencies" load it, sign with it and verify the result.
+
    The file is binary. It is not a secret name to the commit capture: `der` is not in `SECRET_EXTENSIONS` (`crates/fusor-git/src/secret.rs:9-11`). The security scan on the pull request reads text patterns; the integrator checks that it stays green.
+
+   The file stays under `src/`, beside the test code that reads it. It is kept out of the published crate: 2a adds `exclude = ["src/chatgpt/testdata/"]` to the `[package]` table of `crates/fusor-code/Cargo.toml`. Only test code reads the file, so a build of the published crate does not need it.
 
 ## Protocol facts this step relies on
 
@@ -80,19 +110,19 @@ Every row is **to verify on the first live run**. "Standard" means the usual nam
 
 ## Goal
 
-After 2c the repository has, in a module nothing calls yet: a browser sign-in that stores tokens in the step 1 record, a switch of account, a refresh, and a sign-out with revocation. Nothing a person can reach changes. No command, flag, setting or output changes.
+After 2e the repository has, in a module nothing calls yet: a browser sign-in that stores tokens in the step 1 record, a switch of account, a refresh, and a sign-out with revocation. Nothing a person can reach changes. No command, flag, setting or output changes.
 
-## Token safety: the rules for all three parts
+## Token safety: the rules for all five parts
 
 Token safety is the point of this step. Each task below repeats what applies to it. A "secret" here is an access token, a refresh token, an ID token, an authorisation code or a PKCE verifier.
 
-- **S1. Learn first.** The function that parses a token response hands the access token, the refresh token and the ID token to `Scanner::learn` before it returns. So no caller can use a token the scanner does not know. The listener's caller learns the code as soon as the callback returns it. The verifier is learned when it is made. Tokens loaded from the record are learned before any request uses them.
+- **S1. Learn first.** The function that reads a token response hands the access token, the refresh token and the ID token to `Scanner::learn` as soon as each is found in the answer, before it checks the answer's shape and before it returns. So no caller can use a token the scanner does not know, and a token in a malformed answer is known too. The listener's caller learns the code as soon as the callback returns it. The verifier is learned when it is made. Tokens loaded from the record are learned before any request uses them.
 - **S2. No `Debug` on a holder.** A secret in memory is a `secrecy::SecretString` (already used in `crates/fusor-code/src/setup.rs:17`) or a field of the step 1 `Tokens`. A struct that holds one has no `Debug`. So a test takes an error with `.err().unwrap()`, never `unwrap_err()` (step 1, D11).
 - **S3. Errors are closed.** Every error type in the module is an enum that implements `Debug`. No variant holds a request line, a query, a URL with a query, a response body, a claim value, an `error_description`, or a `reqwest::Error`. A code from the server is kept only when it is 1 to 64 characters of `a-z`, `0-9` and `_`; anything else becomes the fixed word `unknown`.
-- **S4. No printing and no deliberate panic.** Code outside tests in `src/chatgpt/` has no `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `tracing::`, `log::`, `.unwrap()`, `.expect(`, `panic!`, `unreachable!`, `todo!`, `unimplemented!` or `assert!` family macro. Untrusted bytes are read with `get`, never by index. A guard test enforces the list (Task A6).
-- **S5. Nothing in a process argument or the environment.** This step starts no process and reads no environment variable. A guard test enforces it (Task A6).
+- **S4. No printing and no deliberate panic.** Code outside tests in `src/chatgpt/` has no `println!`, `eprintln!`, `print!`, `eprint!`, `dbg!`, `tracing::`, `log::`, `.unwrap()`, `.expect(`, `panic!`, `unreachable!`, `todo!`, `unimplemented!` or `assert!` family macro. Untrusted bytes are read with `get`, never by index. A guard test enforces the list (Task 2b.3). In 2a, before that test exists, the reviewer checks the list by hand.
+- **S5. Nothing in a process argument, and no environment variable of the step's own.** This step starts no process. It adds no environment variable, and its own code reads none; a guard test enforces both (Task 2b.3). One thing does read the environment: the HTTP client. It honours the standard proxy variables (`HTTPS_PROXY`, `ALL_PROXY`) and the standard certificate variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`), exactly as Fusor's API-key traffic does today. The guard test cannot see that. D22 says what follows from it.
 - **S6. The browser URL.** The authorisation URL holds `state`, `nonce` and the challenge, and no secret as defined above. The verifier never enters any URL. Fusor requests the authorisation URL from nowhere; only the browser does.
-- **S7. Fixtures.** Test values are plain words such as `fake-access-token`, as in `store.rs:442-443`. Test ID tokens are signed when the test runs. No token-shaped literal and no real account is committed. The one key file signs test tokens only.
+- **S7. Fixtures.** Test values are plain words such as `fake-access-token`, as in `store.rs:442-443`. Test ID tokens are signed when the test runs. No token-shaped literal and no real account is committed. The one key file signs test tokens only. Every fake secret is at least 8 characters long, the fake's authorisation code included (`fake-code-1`, not `code`): `Scanner::learn` ignores a shorter value (`MIN_KNOWN_LEN`, `crates/fusor-secrets/src/lib.rs:36`), and a test that checks redaction would then fail for the wrong reason.
 - **S8. The ID token is discarded.** It is verified, its `sub` and `email` are copied out, and it is dropped. It is never written to the record; the record has no field for it (`store.rs:279-312`).
 
 ## The issuer seam
@@ -101,10 +131,15 @@ The spec forbids any issuer override in a release build, loopback included. Test
 
 ```rust
 // crates/fusor-code/src/chatgpt/issuer.rs
-pub(crate) struct Issuer { base: Url, text: String }      // both fields private
+pub(crate) struct Issuer {                                 // every field private; no derive
+    scheme: &'static str,
+    host: String,
+    port: u16,
+    text: String,
+}
 
 impl Issuer {
-    pub(crate) fn openai() -> Self                         // built from store::ISSUER; the only one outside tests
+    pub(crate) fn openai() -> Self                         // "https", "auth.openai.com", 443, store::ISSUER
 }
 
 #[cfg(test)]
@@ -115,12 +150,14 @@ mod tests {
 }
 ```
 
-- `Issuer` has private fields, so only `issuer.rs` can build one. Outside tests it has one constructor, which takes no argument.
-- `Issuer::fake` is defined inside the file's `#[cfg(test)] mod tests`. A build without `cfg(test)` does not contain it, so a call to it does not compile. `cargo build` and `cargo build --release` never set `cfg(test)`. No feature and no `debug_assertions` gate is involved.
+- **`Issuer` holds no parsed URL.** Parsing a URL can fail, and S4 forbids `.unwrap()` and `.expect(` outside tests. So `openai()` parses nothing: it writes the scheme, the host and the port as constants, and takes the text from `store::ISSUER`. A test checks that the three parts and the text agree. `openai()` cannot fail and has no error path.
+- `Issuer` has private fields, so only `issuer.rs` can build one. Outside tests the file builds one in exactly one place, inside `openai()`, which takes no argument.
+- `Issuer::fake` is defined inside the file's `#[cfg(test)] mod tests`. A build without `cfg(test)` does not contain it, so a call to it does not compile. `cargo build` and `cargo build --release` never set `cfg(test)`. No feature and no `debug_assertions` gate is involved. `fake` may panic on other text, because it is test code.
 - `IssuerClient::new(Issuer)` is the only way to get an HTTP client for sign-in. `Endpoints` has private fields and is built only by `IssuerClient::discover`, which refuses any endpoint that `Issuer::owns` rejects. Every function that sends a secret takes `&IssuerClient` and reads URLs only from its `Endpoints`. No function takes a URL or a host as text.
-- `Issuer::owns(&Url)` is true when the URL has the issuer's scheme, host and port, and no user name or password. For `openai()` the scheme is `https`, so the spec's "`https` on the issuer's host" follows.
-- The guard test `a_release_build_has_no_issuer_override` (Task A6) reads the module's source and fails on an environment read, a feature gate, a `debug_assertions` gate or a second constructor.
-- Other modules' tests call `Issuer::fake(&server.uri())`. That works because an inherent method may be defined in any module of the crate.
+- `Issuer::owns(&Url)` compares the parts: the URL's scheme equals `scheme`, its host text equals `host`, its port (or the scheme's usual port when none is written) equals `port`, and it has no user name and no password. For `openai()` the scheme is `https`, so the spec's "`https` on the issuer's host" follows.
+- `discover` builds the discovery URL from the issuer's text and parses it there. A parse failure is `DiscoveryError::Malformed`.
+- The guard test `a_release_build_has_no_issuer_override` (Task 2b.3) reads the module's source. It fails on an environment read, a feature gate, a `debug_assertions` gate, a file or settings read in `issuer.rs`, a second place that builds an `Issuer`, or any trait implemented for `Issuer`.
+- Other modules' tests call `Issuer::fake(&server.uri())`. That works because an inherent method may be defined in any module of the crate. The review confirmed both halves: the call compiles crate-wide under test, and fails to compile in an optimised build.
 
 ## Dependencies
 
@@ -133,6 +170,8 @@ All four are already compiled into `fusor-code` through other crates (checked wi
 | `base64` | 0.22.1 | URL-safe, unpadded encoding of random values and the challenge; decoding the ID token's three parts and a key's `n` and `e`. | In the lock file through `reqwest`. New workspace entry. The lock file also has 0.23.1; pin `"0.22.1"` so the resolver keeps the one `reqwest` uses. |
 | `ring` | 0.17.14 | RS256 verification: `ring::signature::RsaPublicKeyComponents { n, e }.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, message, signature)`. In tests only: `ring::rsa::KeyPair::from_pkcs8` and `sign` with `ring::signature::RSA_PKCS1_SHA256` to sign fake ID tokens. Default features (`alloc` is needed for RSA). | In the lock file through `rustls`. New workspace entry. Its licence already passes the licence check, because the crate is already in the graph (`deny.toml`). |
 
+All four are added in 2a, in one manifest edit, so the lock file changes once. `ring` has no caller until 2b. That is allowed: no lint and no CI lane in this repository checks for an unused dependency (checked at the base commit).
+
 Not added, and why:
 
 - **No JWT crate, no browser-opener crate** (spec). **No `uuid` change:** the workspace's `uuid` has only `v7` (`Cargo.toml:81`); the version-4 form is 16 random bytes with six bits set, written by hand.
@@ -141,7 +180,7 @@ Not added, and why:
 - **No `hyper` or `httparse` as a direct dependency:** the listener reads one request line and one header by hand (D4).
 - **`reqwest`, `url`, `secrecy`, `serde_json`, `time`, `tokio`, `tempfile`, `wiremock`** are already dependencies of `fusor-code` (`crates/fusor-code/Cargo.toml:28-37`, `60-62`). `tokio` gains the features `net` and `io-util` for the listener; that changes no lock entry.
 
-**The manifest edit (Task A1)** and its check, offline:
+**The manifest edit (Task 2a.1)** and its check, offline:
 
 ```sh
 cargo metadata --offline --format-version 1 > /dev/null   # rewrites Cargo.lock from the local cache
@@ -153,7 +192,7 @@ The four inserted lines are `"base64 0.22.1"`, `"getrandom 0.3.4"`, `"ring"` and
 
 ## Decisions the spec leaves open
 
-- **D1. Three pull requests.** Reason: the size table above.
+- **D1. Five pull requests.** Reason: the size table above, and the limit of about 1,300 changed lines for one pull request.
 - **D2. File layout.** One file per concern, listed per part. Reason: each file's secrets and tests can be read alone.
 - **D3. The URL goes to a callback; the opener is step 5's.** `sign_in` takes `present: impl FnOnce(&str)` and calls it once with the URL. Reason: step 2 has no command, and an opener is a child process the builder cannot test.
 - **D4. The listener parses HTTP by hand.** Reason: it accepts one method, one path and one header; a parser crate would be a new direct dependency.
@@ -163,58 +202,60 @@ The four inserted lines are `"base64 0.22.1"`, `"getrandom 0.3.4"`, `"ring"` and
 - **D8. Discovery and the key set are fetched each time and kept in memory only.** An `IssuerClient` keeps its `Endpoints` after the first fetch. Nothing is cached on disk. Reason: the record's schema is closed (step 1, D3).
 - **D9. `earliest_refresh_at` is the time the tokens were stored plus 60 seconds.** Reason: a server that issues very short tokens cannot make Fusor refresh on every request.
 - **D10. `notice_shown` becomes false whenever a sign-in stores tokens.** A refresh keeps it. Reason: the spec shows the notice in "the first chat after a sign-in".
-- **D11. A re-authorisation does not revoke the tokens it replaces; a switch does.** Reason: the spec revokes only on a switch, and revoking a refresh token of the same client may end the new grant too. To verify on the first live run.
-- **D12. Tokens that will not be stored are revoked, best effort.** This covers a sign-in refused for another account or a bad ID token. The outcome is ignored. Reason: nothing would ever hold or revoke them otherwise.
+- **D11. A re-authorisation does not revoke the tokens it replaces; a switch does. To verify on the first live run.** Reason: the spec revokes only on a switch, and revoking a refresh token of the same client may end the new grant too. The known cost: after a re-authorisation the replaced refresh token is in no file and is still valid until the issuer expires it. The security review raised this and left it to the project lead, who ruled to keep it as planned. The first live run checks whether revoking the replaced token leaves the new grant alive; if it does, a later change revokes it.
+- **D12. Tokens that will not be stored are revoked, best effort.** After a successful exchange, every return that does not store the grant first sends the grant's refresh token to revocation, with the client ID that was used. That covers: a grant with no ID token; an ID token that fails a check; a sign-in refused for another account; a lock that cannot be taken or a record that cannot be read before the write; and a write that fails. The outcome is ignored. Reason: nothing would ever hold or revoke them otherwise.
 - **D13. `aud` must be the client ID as a string, or an array with that one entry.** Reason: the strictest reading; a second audience is not expected.
 - **D14. `exp` has 60 seconds of leeway.** Reason: clock skew on a person's machine.
 - **D15. With a pending client sent, a returned `client_id` is optional and must equal it when present.** Reason: the spec requires one only for a new registration.
 - **D16. A malformed `host-id` is an error, never rewritten.** Reason: the spec creates it once, and the programme asks that it be kept.
 - **D17. `host-id` is written with mode 0600.** Reason: it holds no secret, and nothing else needs to read it.
-- **D18. A first sign-in falls back from port 1455 only when the record already holds a client ID.** With none (no `clients` entry and no `pending_client`) a busy 1455 stops the sign-in and names the port. A given port never falls back. Reason: spec section 2, "unconfirmed".
+- **D18. A sign-in that makes a new registration never falls back from port 1455.** Fall-back is keyed on the registration, not on the record: `may_fall_back` is false whenever the client choice is `ClientChoice::New`, and true for `Pending` and `Account`. So a first sign-in, and a `--switch` with no pending client, stop on a busy 1455 and name the port, even when the record already holds other accounts' client IDs. A given port never falls back. Reason: spec section 2 marks as unconfirmed whether a first registration may use another port, and a switch is a first registration.
 - **D19. The lock is held across the refresh request, not across discovery.** Reason: the lock is what makes two processes send one refresh; discovery first keeps the hold under the 45-second wait (`store.rs:24`).
 - **D20. A displayed email is dropped when it is over 254 characters or holds a control character.** Reason: it is printed to a terminal later.
-- **D21. Blocking store calls run on a blocking task,** with `tokio::task::spawn_blocking` as `update.rs:285` does. Reason: `lock_within` sleeps (`store.rs:353-370`).
-- **D22. Proxy handling is `reqwest`'s default,** as for the update check (`update.rs:136-142`). Reason: the TLS check still names the issuer.
+- **D21. Blocking store calls run on a blocking task,** with `tokio::task::spawn_blocking`. Reason: `lock_within` sleeps (`store.rs:353-370`). The only use of `spawn_blocking` in `fusor-code` today is in a test (`update.rs:285`); it shows the call, not a production pattern.
+- **D22. Proxy and certificate handling is the HTTP client's default, the same as for Fusor's provider clients today.** Those clients are built with no proxy setting of their own (`crates/fusor-provider/src/openai/mod.rs:73`, and the update check at `update.rs:136-142`). The sign-in client does the same. It makes no call that turns the proxy off. Reason, by the project lead's ruling: a person behind a proxy who can use an API key today must be able to sign in.
+  - **What the sign-in trusts.** The client checks the server's certificate for the name `auth.openai.com` against the machine's trust roots. The workspace builds `reqwest` with native roots (`Cargo.toml:50`), and those honour `SSL_CERT_FILE` and `SSL_CERT_DIR`. The client sends its traffic through `HTTPS_PROXY` or `ALL_PROXY` when one is set.
+  - **What follows.** Whoever can set both a proxy variable and a certificate variable in Fusor's environment can put a peer of their choice behind the name `auth.openai.com`. That peer would see the authorisation code, the verifier and the refresh token. API-key traffic has the same exposure today. No test in this step can see it, because the guard tests read only this module's source.
+  - **What this step does about it.** Nothing more than the above. The sign-in is as trustworthy as the environment Fusor is started in, and the same is true of a key.
+- **D23. `host-id` appears whole or not at all.** It is written to a temporary file and then linked to its name, never written in place. Reason: with create-and-write, a second process that loses the race can read an empty file and report `Malformed`.
+- **D24. One compile-time read of the version is allowed.** The user agent is `concat!("fusor-code/", env!("CARGO_PKG_VERSION"))`, as `update.rs:18` builds its own. The guard test removes that exact text before it looks for `env!(`. Reason: the version constant in `update.rs` is private, and `env!` reads at build time, not from the running process.
 
 ---
 
-# Part 2a: the pieces that hold no token
+# Part 2a: the pieces with no network role of their own
 
-**Base:** `b725aa2`. **Branch:** one, from `main`.
+**Base:** `b725aa2`. **Branch:** one, from `main`. **Estimate:** about 850 changed lines. **Needs from the integrator:** nothing. No cell of the table is needed.
 
 ## 2a files
 
 | File | Change |
 |---|---|
 | `Cargo.toml` | Two new workspace entries after `caseless` (line 47): `base64 = "0.22.1"` and `ring = "0.17.14"`, each with a one-line comment. |
-| `crates/fusor-code/Cargo.toml` | Add `base64`, `getrandom`, `ring`, `sha2` as `.workspace = true`, in alphabetical place. `tokio` (line 35) gains `"io-util"` and `"net"`. |
+| `crates/fusor-code/Cargo.toml` | Add `base64`, `getrandom`, `ring`, `sha2` as `.workspace = true`, in alphabetical place. `tokio` (line 35) gains `"io-util"` and `"net"`. In `[package]`, add `exclude = ["src/chatgpt/testdata/"]` with a one-line comment: the directory holds a test key that must not be in the published crate. The directory itself arrives in 2b. |
 | `Cargo.lock` | Four lines, by the command in "Dependencies". |
-| `crates/fusor-code/src/chatgpt/mod.rs` | Declare `host`, `idtoken`, `issuer`, `listener`, `random`, and `#[cfg(test)] mod fake;`. A `tests` module with the two guard tests. |
+| `crates/fusor-code/src/chatgpt/mod.rs` | Declare `host`, `issuer`, `random`, and `#[cfg(test)] mod fake;`. |
 | `crates/fusor-code/src/chatgpt/random.rs` | New. Random values, base64url, the challenge, the comparison. |
 | `crates/fusor-code/src/chatgpt/host.rs` | New. The host identifier. |
 | `crates/fusor-code/src/chatgpt/issuer.rs` | New. `Issuer`, `IssuerClient`, `Endpoints`, discovery, bounded GET. |
-| `crates/fusor-code/src/chatgpt/listener.rs` | New. The loopback listener. |
-| `crates/fusor-code/src/chatgpt/idtoken.rs` | New. The key set and the ID token check. |
-| `crates/fusor-code/src/chatgpt/fake.rs` | New, test only. The fake issuer. |
-| `crates/fusor-code/src/chatgpt/testdata/fake-issuer-rsa.der` | New. The throwaway key. |
+| `crates/fusor-code/src/chatgpt/fake.rs` | New, test only. The fake issuer, with discovery only. |
 
 `crates/fusor-code/src/main.rs` does not change: `mod chatgpt;` already carries the dead-code allowance (`main.rs:5-6`). `store.rs` does not change in 2a.
 
-**House rule for every new file:** tests sit in one `#[cfg(test)] mod tests` at the end of the file, as in `store.rs:437-438`. The guard tests rely on it.
+**House rule for every new file, in every part:** tests sit in one `#[cfg(test)] mod tests` at the end of the file, as in `store.rs:437-438`. The guard tests of 2b rely on it.
 
 ## 2a tasks
 
-Each task: write the tests first and see them fail, then the code, then run the task's command. "Fails first" means the test does not compile or does not pass before the code is written.
+Each task, in every part: write the tests first and see them fail, then the code, then run the task's command. "Fails first" means the test does not compile or does not pass before the code is written.
 
-### Task A1: dependencies and the module skeleton
+### Task 2a.1: dependencies and the module skeleton
 
-**Change.** The three manifest and lock edits above. In `mod.rs`, after `pub(crate) mod store;` (line 3), the new module lines, each file starting empty but for its module comment. Create the key file if it is not there ("Needs the integrator first", item 3).
+**Change.** The three manifest and lock edits above. In `mod.rs`, after `pub(crate) mod store;` (line 3), the new module lines, each file starting empty but for its module comment.
 
 **Run:** the three commands in "Dependencies", then `cargo build --locked --offline -p fusor-code`.
 
-**Token safety.** Nothing here holds a secret. The key file signs test tokens only (S7).
+**Token safety.** Nothing here holds a secret.
 
-### Task A2: random values and the host identifier
+### Task 2a.2: random values and the host identifier
 
 **Files:** `random.rs`, `host.rs`.
 
@@ -233,7 +274,14 @@ Each task: write the tests first and see them fail, then the code, then run the 
 **Change, `host.rs`:**
 
 - `enum HostIdError { Malformed { path }, Io { path, error }, Random }` with `Debug` and `Display`. `Malformed` says the file is not a host identifier and names it.
-- `fn load_or_create(fusor_dir: &Path) -> Result<String, HostIdError>`. Read `host-id`. If it is `urn:uuid:` and a version-4 UUID in lower-case hyphenated form, with nothing else but one optional final newline, return it. If the file is missing: create the directory as `lock_within` does; make 16 random bytes; set the version and variant bits; open the file with create-new and mode 0600; write the text and a newline; sync. If create-new finds the file already there, another process won: read theirs. Anything else in the file is `Malformed` (D16).
+- `fn load_or_create(fusor_dir: &Path) -> Result<String, HostIdError>`.
+  1. Read `host-id`. If it is `urn:uuid:` and a version-4 UUID in lower-case hyphenated form, with nothing else but one optional final newline, return it. Anything else in the file is `Malformed` (D16).
+  2. If the file is missing: create the directory as `lock_within` does. Make 16 random bytes and set the version and variant bits.
+  3. Write the text and a newline to a temporary file in the same directory, named `host-id.` and 16 random hexadecimal characters and `.tmp`, opened with create-new and mode 0600. Sync it.
+  4. Link the temporary file to `host-id` with `std::fs::hard_link`. A link does not replace a file that is there. If it fails because `host-id` exists, another process won: read theirs, by step 1.
+  5. Remove the temporary file, whichever way step 4 went.
+
+  So `host-id` is never seen empty or half written (D23).
 
 **Tests,** each file's own module:
 
@@ -241,14 +289,15 @@ Each task: write the tests first and see them fail, then the code, then run the 
 - `random_values_are_43_url_safe_characters_and_differ`: two `public32` values differ, are 43 characters, and decode to 32 bytes. A `verifier` is redacted by the scanner it was given.
 - `same_compares_whole_values`: equal, different length, different last byte, both empty.
 - `decode_refuses_padding_and_the_standard_alphabet`.
-- `the_host_id_is_made_once_and_is_a_version_4_urn`: on an empty directory the value matches the form, the file has mode 0600, and a second call returns the same value. The directory is created with mode 0700 when missing.
-- `a_malformed_host_id_is_an_error_and_is_left_alone`: the file holds other text; the call is `Malformed`; the bytes are unchanged.
+- `the_host_id_is_made_once_and_is_a_version_4_urn`: on an empty directory the value matches the form, the file has mode 0600, and a second call returns the same value. The directory is created with mode 0700 when missing. No temporary file is left.
+- `a_malformed_host_id_is_an_error_and_is_left_alone`: the file holds other text; the call is `Malformed`; the bytes are unchanged. An empty file is `Malformed` too.
+- `creators_that_race_all_get_the_same_host_id`: eight threads call `load_or_create` on one empty directory at once. All eight return the same value, none returns an error, and the directory holds `host-id` and no temporary file.
 
 **Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::random chatgpt::host`.
 
 **Token safety.** The verifier is a secret: it is a `SecretString`, learned before return, and `challenge` is the only function that exposes it in 2a. `state` and `nonce` are not secrets (S6). `RandomError` holds nothing. The host identifier is not a secret (spec 4).
 
-### Task A3: the issuer, its client and discovery; the fake issuer
+### Task 2a.3: the issuer, its client and discovery; the fake issuer
 
 **Files:** `issuer.rs`, `fake.rs`.
 
@@ -256,19 +305,21 @@ Each task: write the tests first and see them fail, then the code, then run the 
 
 **Change, `issuer.rs`,** all `pub(crate)`:
 
-- `Issuer`, `Issuer::openai`, `Issuer::owns`, `Issuer::as_str` (the text exactly as in `store::ISSUER`, no final slash), as in "The issuer seam". `Issuer::fake` in the tests module; it panics unless the text is `http://127.0.0.1:` and a port.
+- `Issuer`, `Issuer::openai`, `Issuer::owns`, `Issuer::as_str` (the text exactly as in `store::ISSUER`, no final slash), as in "The issuer seam". `Issuer` has no `derive` attribute and no trait implementation. `Issuer::fake` is in the tests module; it panics unless the text is `http://127.0.0.1:` and a port.
+- **How struct values are written in this file.** The one `Issuer` value outside tests is written as `Issuer { .. }` inside `openai()`. Every other struct in the file is built by its own name (`IssuerClient { .. }`, `Endpoints { .. }`), never as `Self { .. }`. The guard test of Task 2b.3 counts both spellings, so a stray `Self {` here fails it.
+- `const USER_AGENT: &str = concat!("fusor-code/", env!("CARGO_PKG_VERSION"));` (D24).
 - `enum HttpError { Timeout, Connect, Redirect, Status(u16), TooLarge, NotJson, Other }`: `Debug`, `Display`, nothing borrowed from `reqwest` (S3). Any 3xx answer is `Redirect`.
-- `struct IssuerClient { issuer, http: reqwest::Client, endpoints: tokio::sync::OnceCell<Endpoints> }`. `IssuerClient::new(issuer) -> Result<Self, HttpError>` builds the client with `redirect(Policy::none())`, `retry(reqwest::retry::never())`, a 30-second timeout (D6), the user agent `fusor-code/<version>` and `https_only(true)` when the issuer's scheme is `https`.
+- `struct IssuerClient { issuer, http: reqwest::Client, endpoints: tokio::sync::OnceCell<Endpoints> }`. `IssuerClient::new(issuer) -> Result<Self, HttpError>` builds the client with `redirect(Policy::none())`, `retry(reqwest::retry::never())`, a 30-second timeout (D6), the user agent above and `https_only(true)` when the issuer's scheme is `https`. It sets no proxy option (D22).
 - `struct Endpoints { authorization, token, jwks, revocation: Url }`, private fields, read through four methods. No constructor but discovery.
 - `enum DiscoveryError { Http(HttpError), Malformed, WrongIssuer, ForeignEndpoint { name: &'static str } }`. `ForeignEndpoint` names the key, never the URL it held.
-- `async fn discover(&self) -> Result<&Endpoints, DiscoveryError>`: GET the discovery document once per client (D8); the document's `issuer` must equal `Issuer::as_str` exactly; each of the four URLs must parse and pass `owns`.
+- `async fn discover(&self) -> Result<&Endpoints, DiscoveryError>`: build the discovery URL from `Issuer::as_str` and parse it; a failure is `Malformed`. GET the document once per client (D8). The document's `issuer` must equal `Issuer::as_str` exactly. Each of the four URLs must parse and pass `owns`.
 - `async fn get_json(&self, url: &Url) -> Result<Value, HttpError>`, private to the module tree (`pub(super)`): refuses a URL that fails `owns`; bounded by D7.
 
-**Change, `fake.rs`** (test only): `struct FakeIssuer` holding a `wiremock::MockServer`. `FakeIssuer::start()` mounts a discovery document whose endpoints are on the server itself. Methods: `issuer() -> Issuer`, `client() -> IssuerClient`, `uri()`, `requests_to(path) -> usize`, and `with_discovery(value)` to mount a changed document. 2a adds the key set in Task A5; 2b and 2c add the token and revocation endpoints.
+**Change, `fake.rs`** (test only): `struct FakeIssuer` holding a `wiremock::MockServer`. `FakeIssuer::start()` mounts a discovery document whose endpoints are on the server itself. Methods: `issuer() -> Issuer`, `client() -> IssuerClient`, `uri()`, `requests_to(path) -> usize`, and `with_discovery(value)` to mount a changed document. 2b adds the key set; 2c, 2d and 2e add the token and revocation endpoints.
 
 **Tests,** in `issuer.rs`:
 
-- `the_real_issuer_owns_only_https_urls_on_its_own_host`: `Issuer::openai().as_str()` equals `store::ISSUER`. `owns` is true for `https://auth.openai.com/oauth/token`. It is false for `http://auth.openai.com/x`, `https://auth.openai.com:8443/x`, `https://auth.openai.com.example.test/x`, `https://example.test/x`, `https://user@auth.openai.com/x`, `https://127.0.0.1/x` and `http://127.0.0.1:1455/x`.
+- `the_real_issuer_owns_only_https_urls_on_its_own_host`: `Issuer::openai().as_str()` equals `store::ISSUER`, and the scheme, `://` and the host of `openai()` joined equal it too, with port 443. `owns` is true for `https://auth.openai.com/oauth/token` and for `https://auth.openai.com:443/oauth/token`. It is false for `http://auth.openai.com/x`, `https://auth.openai.com:8443/x`, `https://auth.openai.com.example.test/x`, `https://example.test/x`, `https://user@auth.openai.com/x`, `https://user:word@auth.openai.com/x`, `https://127.0.0.1/x` and `http://127.0.0.1:1455/x`.
 - `discovery_reads_the_four_endpoints_once`: two `discover` calls make one request.
 - `an_endpoint_off_the_issuers_host_stops_discovery`: for each of the four keys in turn, the document names a second mock server; the result is `ForeignEndpoint` with that key; the second server got no request; the error's text holds no URL.
 - `a_discovery_document_for_another_issuer_is_refused`: `issuer` is another text, or the same with a final slash.
@@ -278,7 +329,67 @@ Each task: write the tests first and see them fail, then the code, then run the 
 
 **Token safety.** No secret exists yet. This task makes the walls the later ones rely on: endpoints only on the issuer's host, no redirect, no error that holds a URL or a body.
 
-### Task A4: the listener
+## 2a verification
+
+**The builder runs,** from the repository root. Add `--offline` to each if the sandbox needs it.
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p fusor-tui -p fusor-code --features fusor-tui/test-rig,fusor-code/test-rig --all-targets -- -D warnings
+cargo build --locked --workspace --tests
+cargo build --locked --release -p fusor-code
+cargo test --locked -p fusor-code --bin fusor -- chatgpt:: credentials::
+git diff --stat -- Cargo.lock crates/fusor-policy
+```
+
+The release build proves that nothing outside tests names `Issuer::fake` or `fake.rs`. The last command shows four insertions in `Cargo.lock` and no line for `crates/fusor-policy`.
+
+**Sandbox limits: the builder cannot run these, and leaves them to the integrator:**
+
+- the commit hook (`.githooks/pre-commit`), because the builder cannot commit;
+- `cargo test --locked -p fusor-code` in full: its integration tests start the `fusor` binary;
+- `cargo deny check`: it may need the network. The graph gains no crate, so it should pass unchanged;
+- any `chatgpt::` test the sandbox could not run because it refuses a loopback socket. The builder lists them by name.
+
+## 2a: out of scope
+
+- Everything in "Out of scope for all of step 2" at the end of this plan.
+- Everything of 2b to 2e: `listener.rs`, `idtoken.rs`, the key file and the key set in the fake, the guard tests, `token.rs`, `flow.rs`, `refresh.rs`, and any change to `store.rs`.
+
+## 2a: how the reviewer checks it
+
+1. `git diff --stat b725aa2 -- crates/fusor-policy` is empty. `Cargo.lock` has four inserted lines, all in the `fusor-code` entry, and no new `[[package]]`. The manifest has the `exclude` line.
+2. `Issuer` has private fields, no `derive`, no trait implementation, and no parsed URL. Outside tests one function builds it, `openai()`, which takes no argument and cannot fail. `Endpoints` has no constructor but discovery. No function in the module takes a URL or host as text, other than `Issuer::fake` in tests.
+3. By hand, because the guard tests arrive in 2b: no code outside tests in `random.rs`, `host.rs` or `issuer.rs` uses anything on the list in S4, reads the environment apart from the one `env!("CARGO_PKG_VERSION")`, reads a file in `issuer.rs`, or starts a process.
+4. `cargo build --release -p fusor-code` passes, and `grep -rn "Issuer::fake\|mod fake" crates/fusor-code/src` shows only test modules and the one gated line in `mod.rs`.
+5. `IssuerClient::new` sets no redirect following, no retry and no proxy option. `get_json` refuses a URL that fails `owns` before it sends anything.
+6. `host-id` is written to a temporary file and linked, and the temporary file is removed on both paths.
+7. No error type holds a URL, a body or a `reqwest::Error`.
+8. `fake.rs` is used only under `cfg(test)`. Nothing outside tests calls the module, and `fusor --help` prints what it printed at the base commit.
+9. Nothing under "2a: out of scope" appears in the diff.
+
+---
+
+# Part 2b: the listener, the ID token check and the guard tests
+
+**Base:** `main` after 2a merges. **Estimate:** about 1,050 changed lines. **Needs from the integrator:** the key file of "Needs the integrator first", item 3, if the builder cannot make it. No cell of the table is needed.
+
+## 2b files
+
+| File | Change |
+|---|---|
+| `crates/fusor-code/src/chatgpt/mod.rs` | Declare `idtoken` and `listener`. A `tests` module with the two guard tests. |
+| `crates/fusor-code/src/chatgpt/listener.rs` | New. The loopback listener. |
+| `crates/fusor-code/src/chatgpt/idtoken.rs` | New. The key set and the ID token check. |
+| `crates/fusor-code/src/chatgpt/fake.rs` | The key set, and signing of fake ID tokens. |
+| `crates/fusor-code/src/chatgpt/testdata/fake-issuer-rsa.der` | New. The throwaway key. |
+
+No manifest or lock change: the `exclude` line and the four dependencies are in from 2a. `issuer.rs`, `random.rs`, `host.rs` and `store.rs` do not change, unless a guard test of Task 2b.3 finds a fault in one; the builder then reports the fault with the fix.
+
+## 2b tasks
+
+### Task 2b.1: the listener
 
 **File:** `listener.rs`.
 
@@ -303,7 +414,7 @@ Each task: write the tests first and see them fail, then the code, then run the 
 
 After a 404 or a 400 the wait goes on. When `wait` runs out: `TimedOut`. Every answer has `Connection: close`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `Content-Type: text/plain; charset=utf-8` and one of four fixed bodies. The 200 bodies are "Fusor received the sign-in. Return to your terminal." and "The sign-in was not completed. Return to your terminal." Nothing from the request is ever echoed.
 
-**Tests** (the first three are the spec's). Each binds port 0 with `Port::Given(0)` and writes raw requests over `tokio::net::TcpStream`:
+**Tests** (the first three are the spec's). Each binds port 0 with `Port::Given(0)` and writes raw requests over `tokio::net::TcpStream`. Every code a test sends is at least 8 characters (S7):
 
 - `a_callback_with_the_wrong_state_gets_400_and_the_wait_continues`: a wrong `state`, a missing one and a doubled one each get 400. A right `state` with neither `code` nor `error` gets 400. Then the right `state` with a code gets 200, and `wait` returns that code and the `client_id` sent with it. A new connection to the port is then refused. No answer body holds any query value. A second run: the right `state` with `error=access_denied` returns `Denied` with that word; with `error` set to text holding a space and a quote it returns `unknown`.
 - `the_listener_binds_loopback_only_and_refuses_another_host_header`: the bound address is `127.0.0.1`. Each of these gets 404, though it carries the right `state` and a code, and the wait goes on: `Host: localhost:<port>`, `Host: 127.0.0.1:<other port>`, `Host: 127.0.0.1` with no port, no `Host`, two `Host` headers, `POST`, the path `/auth/callback/` and the path `/`. Then a correct request ends the wait.
@@ -315,11 +426,11 @@ After a 404 or a 400 the wait goes on. When `wait` runs out: `TimedOut`. Every a
 
 **Token safety.** The request line holds the code. It is read into a buffer that is dropped when the connection ends, and no error variant can hold it (S3). `Callback` has no `Debug`. The code leaves the listener only inside a `SecretString`. The answers are fixed text, so a code cannot be reflected into a page. The `Host` check stops another site's page from delivering a callback through a name that resolves to loopback. The listener closes after the one good callback, so a `state` is used once.
 
-### Task A5: the key set and the ID token check
+### Task 2b.2: the key set and the ID token check
 
 **Files:** `idtoken.rs`, `fake.rs`.
 
-**Builds on:** `IssuerClient::discover` and `get_json` (Task A3); `random::decode` and `random::same`; `fusor_protocol::Timestamp::timestamp_millis` (`crates/fusor-protocol/src/timestamp.rs:46`).
+**Builds on:** `IssuerClient::discover` and `get_json` (Task 2a.3); `random::decode` and `random::same`; `fusor_protocol::Timestamp::timestamp_millis` (`crates/fusor-protocol/src/timestamp.rs:46`).
 
 **Change, `idtoken.rs`,** all `pub(crate)`:
 
@@ -330,7 +441,7 @@ After a 404 or a 400 the wait goes on. When `wait` runs out: `TimedOut`. Every a
 - `enum IdTokenError { Keys(HttpError), KeysMalformed, TooLarge, Malformed, Algorithm, UnknownKey, Signature, Issuer, Audience, Expired, Nonce, Subject }`: `Debug` and `Display`. Each names the check that failed and holds no claim (S3).
 - `fn verify(id_token: &SecretString, keys: &KeySet, expected: &Expected, now: Timestamp) -> Result<Claims, IdTokenError>`, in this order: size (D7); exactly three parts that decode; a header that is a JSON object with `alg` exactly `RS256` (so `none` and `HS256` are refused); a `kid` in the key set; the signature over the first two parts as sent, by the `ring` call in "Dependencies"; then the claims: `iss` equals `Issuer::as_str`; `aud` by D13; `exp` is a number later than `now` less 60 seconds (D14); `nonce` equals the expected one by `random::same`; `sub` is a string that is not empty; `email` is kept when it is a string that passes D20. No claim is read before the signature passes.
 
-**Change, `fake.rs`:** load the key with `include_bytes!("testdata/fake-issuer-rsa.der")`. `FakeIssuer::start` also mounts the key set, with `n` and `e` taken from the key pair's public half (`ring::rsa::PublicKeyComponents::<Vec<u8>>::from(key_pair.public())`), under the `kid` `fake-key`. Add `fn id_token(&self, claims: Value) -> String`, which signs with that key, and `fn id_token_with(&self, header: Value, claims: Value) -> String` for the refusals.
+**Change, `fake.rs`:** create the key file if it is not there ("Needs the integrator first", item 3). Load the key with `include_bytes!("testdata/fake-issuer-rsa.der")`. `FakeIssuer::start` also mounts the key set, with `n` and `e` taken from the key pair's public half (`ring::rsa::PublicKeyComponents::<Vec<u8>>::from(key_pair.public())`), under the `kid` `fake-key`. Add `fn id_token(&self, claims: Value) -> String`, which signs with that key, and `fn id_token_with(&self, header: Value, claims: Value) -> String` for the refusals.
 
 **Tests,** in `idtoken.rs`:
 
@@ -340,26 +451,32 @@ After a 404 or a 400 the wait goes on. When `wait` runs out: `TimedOut`. Every a
 
 **Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::idtoken`.
 
-**Token safety.** The ID token arrives as a `SecretString` and `verify` only borrows it; 2b learns it before calling (S1) and drops it after (S8). `Claims` has no `Debug`. No error holds a claim, so a hostile token cannot place text in a message. Decoding uses checked reads, so a short or odd token cannot panic (S4).
+**Token safety.** The ID token arrives as a `SecretString` and `verify` only borrows it; `token::request` (2c) learns it before 2d calls `verify` (S1), and 2d drops it after (S8). `Claims` has no `Debug`. No error holds a claim, so a hostile token cannot place text in a message. Decoding uses checked reads, so a short or odd token cannot panic (S4).
 
-### Task A6: the two guard tests
+### Task 2b.3: the two guard tests
 
 **File:** `chatgpt/mod.rs`, in a `tests` module.
 
-Both tests read every `.rs` file in `src/chatgpt/` at run time, from `concat!(env!("CARGO_MANIFEST_DIR"), "/src/chatgpt")`, and skip `fake.rs`. The "code part" of a file is the text before its last `#[cfg(test)]` line that is followed by `mod tests`. They cover files added in 2b and 2c without change.
+Both tests read every `.rs` file in `src/chatgpt/` at run time, from `concat!(env!("CARGO_MANIFEST_DIR"), "/src/chatgpt")`, and skip `fake.rs`. The "code part" of a file is the text before its last `#[cfg(test)]` line that is followed by `mod tests`. Before any search, the exact text `env!("CARGO_PKG_VERSION")` is removed from each code part (D24). The tests cover files added in 2c, 2d and 2e without change.
 
 - `a_release_build_has_no_issuer_override` (spec). Asserts:
   - no file's code part contains `env::var`, `env::vars`, `env!(`, `option_env!`, `debug_assertions` or `feature =`;
   - `#[cfg(test)]` appears in a code part only in `mod.rs`, once, on the line before `mod fake;`;
-  - the code part of `issuer.rs` has exactly one line containing `-> Self` or `-> Issuer` inside `impl Issuer`, and it is `openai`;
+  - **one place builds an `Issuer`.** In the code part of `issuer.rs`, count every `Self {` and every `Issuer {`, leaving out those that directly follow `->`, `-> &`, `struct` or `impl`. Those are a return type, the definition and the `impl` block. The count is exactly one. A pattern such as `let Issuer { .. } = ..` counts too, so the file reads fields by name instead. That one is on a line after `pub(crate) fn openai() -> Self {` and before the next line that contains `fn `;
+  - **nothing else can make one.** The code part of `issuer.rs` does not contain `for Issuer`, and the line before `pub(crate) struct Issuer` is not an attribute. So there is no `From`, `FromStr`, `Default`, `Clone` or decoding implementation;
+  - **no file or settings read in `issuer.rs`.** Its code part contains none of `fs::`, `File`, `read_to_string`, `include_str!`, `include_bytes!`, `settings` or `Settings`. Comments are searched too, so the file's comments avoid those words;
   - `Issuer::openai().as_str()` is `https://auth.openai.com` and equals `store::ISSUER`;
   - the text `http://` appears in a code part only in `listener.rs`;
   - `Issuer::fake` is absent from every code part.
+
+  The count is by struct literal, not by return type, on purpose. The first draft counted lines with `-> Self` or `-> Issuer`. The review showed that a constructor returning `Result<Self, ()>`, `Option<Self>`, or an `impl From<Url> for Issuer` passes that check. With private fields, any new way to make an `Issuer` must write a struct literal or implement a trait, and the test now counts both.
 - `the_sign_in_code_never_prints_and_has_no_deliberate_panic`. Asserts that no code part contains any entry of the list in S4, or `Command::new`, or `process::`. `store.rs` is included and passes today.
 
-**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::tests`. To see each fail first: write it before `issuer.rs` has `openai`, then add a second constructor or an `eprintln!` for a moment and watch it fail.
+**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::tests`. To see each fail first, add one of these to `issuer.rs` for a moment, watch the test fail, and remove it: `pub(crate) fn other(u: &str) -> Option<Self>` with a body that builds an `Issuer`; `impl From<&str> for Issuer`; an `eprintln!`.
 
-## 2a verification
+**Token safety.** These tests are what holds S4, S5 and the issuer seam in place for every later part.
+
+## 2b verification
 
 **The builder runs,** from the repository root. Add `--offline` to each if the sandbox needs it.
 
@@ -370,52 +487,58 @@ cargo clippy --locked -p fusor-tui -p fusor-code --features fusor-tui/test-rig,f
 cargo build --locked --workspace --tests
 cargo build --locked --release -p fusor-code
 cargo test --locked -p fusor-code --bin fusor -- chatgpt:: credentials::
-git diff --stat -- Cargo.lock crates/fusor-policy
+git diff --stat -- Cargo.toml Cargo.lock crates/fusor-code/Cargo.toml crates/fusor-policy
+cargo package --list --offline --allow-dirty -p fusor-code | grep testdata
 ```
 
-The release build proves that nothing outside tests names `Issuer::fake` or `fake.rs`. The last command shows four insertions in `Cargo.lock` and no line for `crates/fusor-policy`.
+The seventh command prints nothing. The last prints nothing either: the key file is not in the published crate.
 
-**The builder cannot run, and leaves to the integrator:**
+**Sandbox limits: the builder cannot run these, and leaves them to the integrator:**
 
-- the commit hook (`.githooks/pre-commit`), because the builder cannot commit;
-- `cargo test --locked -p fusor-code` in full: its integration tests start the `fusor` binary;
-- `cargo deny check`: it may need the network. The graph gains no crate, so it should pass unchanged;
-- any `chatgpt::` test the sandbox could not run because it refuses a loopback socket. The builder lists them by name.
+- the commit hook;
+- `cargo test --locked -p fusor-code` in full;
+- the `cargo package` line, if the sandbox refuses it;
+- any `chatgpt::` test the sandbox could not run for want of a loopback socket, listed by name. Every listener test needs one.
 
-## 2a: how the reviewer checks it
+## 2b: out of scope
 
-1. `git diff --stat b725aa2 -- crates/fusor-policy` is empty. `Cargo.lock` has four inserted lines, all in the `fusor-code` entry, and no new `[[package]]`.
-2. `Issuer` has private fields and one constructor outside tests. `Endpoints` has no constructor but discovery. No function in the module takes a URL or host as text, other than `Issuer::fake` in tests.
-3. Add `pub(crate) fn other(u: &str) -> Self` to `impl Issuer` and run `cargo test -p fusor-code --bin fusor a_release_build_has_no_issuer_override`: it fails. Remove it.
-4. `cargo build --release -p fusor-code` passes, and `grep -rn "Issuer::fake\|mod fake" crates/fusor-code/src` shows only test modules and the one gated line in `mod.rs`.
-5. The listener binds `127.0.0.1` by address, never by name. The four answer bodies are constants. No error variant in `listener.rs` holds a string from the request.
-6. `Callback` and `Claims` have no `Debug`. `verify` checks the signature before it reads a claim, and refuses any `alg` but `RS256` before it looks up a key.
-7. The five spec tests of this part exist under their names: three in `listener.rs`, one in `idtoken.rs`, one in `mod.rs`. (The other spec tests are in 2b and 2c.)
-8. `fake.rs` and the key file are used only under `cfg(test)`. The key file is binary, and no private key appears as text anywhere.
-9. Nothing outside tests calls the module, and `fusor --help` prints what it printed at the base commit.
-10. Nothing under "Out of scope" appears in the diff.
+- Everything in "Out of scope for all of step 2" at the end of this plan.
+- Everything of 2c to 2e: `token.rs`, `flow.rs`, `refresh.rs`, any change to `store.rs`, the token and revocation endpoints of the fake.
+- Any change to the manifests or the lock file.
+
+## 2b: how the reviewer checks it
+
+1. Add `pub(crate) fn other(u: &str) -> Option<Self>`, with a body that builds an `Issuer`, to `impl Issuer` and run `cargo test -p fusor-code --bin fusor a_release_build_has_no_issuer_override`: it fails. Remove it. Do the same with `impl From<&str> for Issuer`: it fails. Remove it.
+2. `cargo build --release -p fusor-code` passes, and `grep -rn "Issuer::fake\|mod fake" crates/fusor-code/src` shows only test modules and the one gated line in `mod.rs`.
+3. The listener binds `127.0.0.1` by address, never by name. The four answer bodies are constants. No error variant in `listener.rs` holds a string from the request.
+4. The listener checks `Host` exactly, checks `state` before `code` or `error`, takes one good callback and then closes.
+5. `Callback` and `Claims` have no `Debug`. `verify` checks the signature before it reads a claim, and refuses any `alg` but `RS256` before it looks up a key.
+6. The five spec tests of this part exist under their names: three in `listener.rs`, one in `idtoken.rs`, one in `mod.rs`.
+7. `fake.rs` and the key file are used only under `cfg(test)`. The key file is binary, no private key appears as text anywhere, and the key file is not in the output of `cargo package --list`.
+8. No manifest, lock or policy change. Nothing outside tests calls the module, and `fusor --help` is unchanged.
+9. Nothing under "2b: out of scope" appears in the diff.
 
 ---
 
-# Part 2b: sign-in and switch
+# Part 2c: the pending client, the token endpoint and revocation
 
-**Base:** `main` after 2a merges. Before starting, check that items 1 and 2 of the table in "Needs the integrator first" are filled.
+**Base:** `main` after 2b merges. **Estimate:** about 550 changed lines. **Needs from the integrator:** nothing. No cell of the table is needed.
 
-## 2b files
+## 2c files
 
 | File | Change |
 |---|---|
 | `crates/fusor-code/src/chatgpt/store.rs` | Add `Locked::set_pending_client`. One new test. |
+| `crates/fusor-code/src/chatgpt/issuer.rs` | Add `IssuerClient::post_form`. |
 | `crates/fusor-code/src/chatgpt/token.rs` | New. The token endpoint, its response and errors; revocation. |
-| `crates/fusor-code/src/chatgpt/flow.rs` | New. The authorisation URL, `sign_in`, the switch. |
-| `crates/fusor-code/src/chatgpt/fake.rs` | The token and revocation endpoints; a helper that plays the browser. |
-| `crates/fusor-code/src/chatgpt/mod.rs` | Declare `flow` and `token`. |
+| `crates/fusor-code/src/chatgpt/fake.rs` | The token and revocation endpoints. |
+| `crates/fusor-code/src/chatgpt/mod.rs` | Declare `token`. |
 
 No manifest or lock change.
 
-## 2b tasks
+## 2c tasks
 
-### Task B1: writing the pending client
+### Task 2c.1: writing the pending client
 
 **File:** `store.rs`.
 
@@ -429,9 +552,9 @@ No manifest or lock change.
 
 **Token safety.** The record's tokens pass through memory in a `Record`, which has no `Debug`. A client ID is not a secret.
 
-### Task B2: the token endpoint and revocation
+### Task 2c.2: the token endpoint and revocation
 
-**Files:** `token.rs`, `fake.rs`.
+**Files:** `issuer.rs`, `token.rs`, `fake.rs`.
 
 **Builds on:** `IssuerClient` and `Endpoints` (2a); `Scanner::learn` (`crates/fusor-secrets/src/lib.rs:172`); `url::form_urlencoded::Serializer` for the body.
 
@@ -442,7 +565,11 @@ No manifest or lock change.
 - `struct Grant { access_token, refresh_token: Option<SecretString>, id_token: Option<SecretString>, expires_in: u64, scope: Option<String> }` with `access_token: SecretString`. No `Debug`.
 - `enum Refusal { InvalidGrant, InvalidClient, Other(String) }`, where `Other` holds a code cleaned as S3 says.
 - `enum TokenError { Refused(Refusal), Transient(HttpError), Malformed }`: `Debug`, `Display`. `fn is_transient(&self)` is true for `Transient` and `Malformed`, and for `Refused(Other(_))`.
-- A private `request(client, scanner, pairs) -> Result<Grant, TokenError>`: POST to the discovered token endpoint. A 200 with a JSON object holding a string `access_token` and a number `expires_in` is a grant. Before anything else is done with it, the access token, the refresh token and the ID token are each handed to `scanner.learn`, under the names `chatgpt access token`, `chatgpt refresh token` and `chatgpt id token` (S1). A 4xx with a JSON object holding a string `error` is `Refused`. Anything else is `Transient` or `Malformed`. `error_description` is never read.
+- A private `request(client, scanner, pairs) -> Result<Grant, TokenError>`: POST to the discovered token endpoint. For a 200 whose body is a JSON object, in this order:
+  1. **Learn.** Each of `access_token`, `refresh_token` and `id_token` that is present as a string is handed to `scanner.learn`, under the names `chatgpt access token`, `chatgpt refresh token` and `chatgpt id token` (S1). This comes first, before any check that can return.
+  2. **Check the shape.** A string `access_token` and a number `expires_in` make a grant. Anything else is `Malformed`.
+
+  So a 200 that has an `access_token` and no `expires_in` is `Malformed`, and its token is already learned. A 4xx with a JSON object holding a string `error` is `Refused`. Anything else is `Transient` or `Malformed`. `error_description` is never read.
 - `async fn exchange(client, scanner, code: &SecretString, verifier: &SecretString, redirect_uri: &str, client_id: &str) -> Result<Grant, TokenError>`: the code-exchange row of "Protocol facts".
 - `enum Revoked { Yes, No }` and `async fn revoke(client, refresh_token: &SecretString, client_id: &str) -> Revoked`: the revocation row. A 200 is `Yes`. A 5xx or a network error is retried three times, with waits of 250 ms, 500 ms and one second. Anything else, or a fourth failure, is `No`. A private `revoke_with(.., first_wait: Duration)` lets tests wait one millisecond.
 
@@ -453,228 +580,12 @@ No manifest or lock change.
 - `an_exchange_sends_the_form_and_learns_every_token_before_returning`: the fake received exactly the five pairs and no `client_secret`. The scanner given to `exchange` now redacts the access token, the refresh token and the ID token.
 - `a_refusal_keeps_only_a_clean_code`: `invalid_grant`, `invalid_client`, `subscription_sharing_x` come back as themselves; a code with a space or 100 characters comes back as `unknown`; an `error_description` planted with `fake-access-1` never appears in the error's text.
 - `a_token_answer_that_is_not_a_grant_is_transient_and_prints_nothing`: a 500; a 200 that is not JSON but holds `fake-access-1`; a 200 with no `access_token`; a 302. For each, `is_transient()` is true and neither `Display` nor `Debug` holds any planted token.
+- `tokens_in_a_malformed_answer_are_learned_all_the_same`: a 200 with `access_token`, `refresh_token` and `id_token` and no `expires_in` is `Malformed`, and the scanner now redacts all three. A 200 with only a `refresh_token` is `Malformed`, and the scanner redacts it.
 - `revocation_retries_a_5xx_three_times_then_gives_up`: answers 503, 503, 200 give `Yes` after three requests; four 503s give `No` after four; a 400 gives `No` after one.
 
 **Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::token`.
 
-**Token safety.** This is where tokens first exist. The code and the verifier travel only in the POST body, never in a URL. The response body is parsed and dropped; no error keeps it, so a malformed body that holds a token cannot be printed. Learning happens inside `request`, so no caller can skip it. `Grant` has no `Debug`. `reqwest`'s own error, which can print a URL, is reduced to `HttpError` at once.
-
-### Task B3: the authorisation URL
-
-**File:** `flow.rs`.
-
-**Builds on:** `Endpoints::authorization` (2a); `random::public32`, `random::verifier`, `random::challenge`; `host::load_or_create`; `Listener::redirect_uri`.
-
-**Change,** all `pub(crate)` unless said:
-
-- Constants: `NEW_CLIENT = "dynamic_agent_client"`, `AGENT_NAME = "Fusor"`, `RESOURCE = "https://api.openai.com/v1"`, `PLAN_SCOPE = "chatgpt.tokens.use.direct"`, and `SCOPES` and `HOST_ID_PARAM` from the integrator's table. Each carries the comment "to verify on the first live run".
-- `enum ClientChoice { New, Pending(String), Account { sub: String, client_id: String } }`.
-- A private `struct Attempt { state: String, nonce: String, verifier: SecretString }`. No `Debug`.
-- A private `fn authorise_url(endpoints, choice, host_id, redirect_uri, attempt, reconsent: bool) -> String`: the authorisation endpoint with the parameters of "Protocol facts", added with `Url::query_pairs_mut`. `agent_name_hint` only for `New`. `prompt=consent` only when `reconsent`.
-- `fn has_plan_scope(scope: &str) -> bool`: true when a whole space-separated word equals `PLAN_SCOPE`.
-
-**Test:**
-
-- `the_authorisation_url_carries_no_token_and_never_reaches_a_log` (spec), first half. For each of the three choices the URL starts with the fake's authorisation endpoint and holds exactly the expected parameter names. `client_id` and `agent_name_hint` are right for the choice. `scope` holds every entry of `SCOPES`, and `SCOPES` has six entries and contains `PLAN_SCOPE`. `code_challenge` is the challenge of the attempt's verifier. The URL holds no `id_token_hint`, no `login_hint`, no `code_verifier`, and not the verifier's text. `prompt` is present only with `reconsent`. The second half is in Task B4.
-
-**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow`.
-
-**Token safety.** The URL is the one value in this step that is shown to a person and, in step 5, passed to an opener as an argument. So it must hold no secret: the test checks the full list of parameter names, which catches an added hint. The record is not an input to `authorise_url`, so a stored token cannot reach it by construction.
-
-### Task B4: sign-in and re-authorisation
-
-**Files:** `flow.rs`, `fake.rs`.
-
-**Builds on:** everything above; `store::load` (`store.rs:131-159`); `store::lock` (`store.rs:327-329`); `Locked::load` and `write`; `Timestamp::now` and `checked_add` (`crates/fusor-protocol/src/timestamp.rs:37`, `51`).
-
-**Change,** all `pub(crate)`:
-
-- `struct Ctx<'a> { fusor_dir: &'a Path, client: &'a IssuerClient, scanner: &'a Scanner }`.
-- `struct Options { switch: bool, reconsent: bool, port: Option<u16> }`.
-- `struct SignedIn { email: Option<String>, plan_usage: bool, old_tokens_revoked: Option<bool> }`. The last is `Some` only after a switch that replaced tokens.
-- `enum SignInError { Store(StoreError), HostId(HostIdError), Random, Listen(ListenError), Discovery(DiscoveryError), Denied { error: String }, NoClientId, OtherClient, OtherAccount, IdToken(IdTokenError), NoIdToken, Exchange(TokenError), ClientDropped }`: `Debug` and `Display`. The texts follow spec section 8: `OtherAccount` names `--switch`; `Exchange(Refused(InvalidGrant))` says "Sign in again"; `ClientDropped` says "Run `fusor login`"; `Listen(PortBusy)` names the port.
-- `async fn sign_in(ctx: &Ctx<'_>, options: &Options, present: impl FnOnce(&str)) -> Result<SignedIn, SignInError>`, and a private `sign_in_within(.., limits: &Limits, now: Timestamp)` that it calls with `Limits::SPEC` and `Timestamp::now()`.
-
-**The steps of `sign_in_within`,** in order:
-
-1. Load the record with the plain `store::load`. An unreadable record is `Store(..)` and nothing else happens (spec 8).
-2. Choose the client. Without `switch`: the record's account and its entry in `clients` give `Account`; otherwise a `pending_client` gives `Pending`; otherwise `New`. With `switch`: `Pending` when one is set, else `New`.
-3. Load or create the host identifier. Discover the endpoints. Bind the listener: `Port::Given` for a given port; else `Port::Default`, falling back only when the record holds any client ID (D18).
-4. Make the attempt: `state`, `nonce`, the verifier (learned as it is made). Build the URL. Call `present` with it, once.
-5. Wait for the callback. No lock is held during the wait. `Denied` ends the attempt with the cleaned word.
-6. Learn the code under the name `chatgpt sign-in code` (S1). Then check the returned `client_id`: `New` must have one, else `NoClientId`; `Pending` by D15, else `OtherClient`; `Account` must have none or the same, else `OtherClient`. No token request has been made yet.
-7. For `New`: take the lock, call `set_pending_client` with the returned ID, release the lock. This happens before the exchange.
-8. Exchange the code. `Refused(InvalidClient)`: take the lock and drop the client ID that was sent (the pending one, or the account's entry in `clients`), write, and return `ClientDropped`. Any other failure returns `Exchange(..)`; the pending client stays.
-9. A grant with no ID token is `NoIdToken`. Fetch the key set and verify the ID token against the issuer, the client ID used and the attempt's `nonce`. Drop the ID token (S8). On a failure here, revoke the grant's refresh token, best effort (D12), and return `IdToken(..)`.
-10. Take the lock and load again. Without `switch`: if the record now has an account that has an entry in `clients`, and its `sub` is not the verified one, release the lock, revoke the grant's refresh token (D12), and return `OtherAccount`. A grant with no refresh token is `Exchange(Malformed)`.
-11. Build the new record from the one just loaded: `state` `signed_in`; the account from the claims; `clients[sub]` set to the client ID used, the other entries kept; `pending_client` null; `plan_usage` from `has_plan_scope`; `notice_shown` false (D10); the tokens, with `expires_at` now plus `expires_in`, `refresh_issued_at` now, `earliest_refresh_at` now plus 60 seconds (D9), and `scope` as granted (empty when absent). Write it. Release the lock.
-12. With `switch`, when the old record held tokens: revoke the old refresh token with the old account's client ID and report the outcome in `old_tokens_revoked`. Without `switch`, replaced tokens are not revoked (D11).
-
-**Change, `fake.rs`:** `async fn browse(url: &str, answer: Browser)`, which reads `redirect_uri` and `state` from the URL and sends one GET to the callback, as the browser would. `enum Browser { Approve { client_id: Option<&str> }, Deny(&str), WrongState }`. The tests' `present` sends the URL through a channel to a task that calls `browse`.
-
-**Tests,** in `flow.rs`. Each uses a temporary directory, a `FakeIssuer`, a scanner made with `Scanner::empty()`, and `Options { port: Some(0), .. }`:
-
-- `a_first_sign_in_stores_the_tokens_and_learns_them_first`: the result has the fake's email and `plan_usage` true. The record is `signed_in` with the account, `clients[sub]` the returned ID, no pending client, `notice_shown` false, both tokens, and the three times as D9 and step 11 say. The file has mode 0600 and holds no ID token. The scanner redacts the access token, the refresh token, the ID token, the code and the verifier. `host-id` now exists.
-- `the_authorisation_url_carries_no_token_and_never_reaches_a_log` (spec), second half: `present` is called exactly once. A sign-in over a `signed_in` record yields a URL that holds neither stored token. For a denied sign-in and a timed-out one, the error's `Display` and `Debug` hold neither the URL, the `state`, the `nonce` nor the challenge. The guard test of Task A6 covers the absence of any print or log call.
-- `a_new_client_id_is_kept_when_the_exchange_fails` (spec): a first sign-in whose callback returns `fake-new-client` and whose exchange answers `invalid_grant`. The error is `Exchange(Refused(InvalidGrant))` and its text says "Sign in again". The record is `none` with `pending_client` `fake-new-client` and no tokens. The next attempt's URL has that `client_id` and no `agent_name_hint`. The same holds after a 500. After `invalid_client` the error is `ClientDropped` and the pending client is gone.
-- `a_failed_switch_or_first_sign_in_changes_nothing` (spec). The failures: denied; timed out (a 100 ms wait); an ID token with the wrong `nonce`; an exchange answering 500. For a first sign-in from no record: afterwards there is no record, or a `none` record that holds only a pending client. For a switch from a `signed_in` record: the record is equal to the one before but for `pending_client`, and the fake's revocation endpoint received no request for the old refresh token.
-- `a_reauthorisation_with_another_client_id_or_account_is_rejected` (spec): over a `signed_in` record, a callback that returns another `client_id` is `OtherClient` and the token endpoint got no request. An ID token for another `sub` is `OtherAccount`; its text names `--switch`; the record's bytes are unchanged; the refused grant's refresh token was sent to revocation; the scanner redacts the refused tokens. The same holds over a `signed_out` record that still names the account.
-- `an_id_token_that_fails_its_check_stores_nothing`: a bad signature gives `IdToken(Signature)`; a grant with no ID token gives `NoIdToken`; the record is unchanged in both.
-- `a_sign_in_without_the_plan_scope_is_kept_but_disabled` (spec): the grant's scope lacks the plan scope. The result is `Ok` with `plan_usage` false; the record is `signed_in` with `plan_usage` false and its tokens. A scope `chatgpt.tokens.use.directory` does not count. A grant with no `scope` gives `plan_usage` false.
-- `an_unreadable_record_stops_sign_in_before_anything_is_shown`: for each unreadable file, the error is `Store(..)`, `present` was never called, and the fake received no request.
-- `a_first_sign_in_does_not_fall_back_from_a_busy_port`: tested on the client choice, not on port 1455: a helper `port_for(options, record)` returns `Default { may_fall_back: false }` for no record and for a `none` record with no pending client, `true` once any client ID is held, and `Given` for a given port.
-
-**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow chatgpt::store`.
-
-**Token safety.** The order is the protection. The verifier is learned at creation. The code is learned before the first check that can fail. The tokens are learned inside `exchange`, before `sign_in` sees them. So every early return in steps 6 to 10 happens with the scanner already knowing every secret made so far. No error variant holds a secret, and the tests read both `Display` and `Debug` of each. Tokens that will not be stored are revoked, so a refused sign-in leaves no live token outside the record. The ID token is dropped in step 9. `Attempt`, `Grant` and `Record` have no `Debug`, so they cannot be printed by a failed assertion. The lock is not held across the browser wait.
-
-### Task B5: the switch
-
-**File:** `flow.rs`. The code is step 2's `switch` branch and step 12 of Task B4; this task adds its tests.
-
-**Tests:**
-
-- `a_switch_stores_the_new_account_then_revokes_the_old_tokens`: over a `signed_in` record for `first`, a switch where `second` signs in. The URL has `client_id=dynamic_agent_client`. The record is `signed_in` for `second`; `clients` holds both accounts' IDs. The revocation endpoint received the old refresh token with `first`'s client ID, after the record was written: the fake's revocation responder reads the record file and finds `second` already stored. `old_tokens_revoked` is `Some(true)`; with the endpoint answering 503 four times it is `Some(false)` and the new sign-in still stands.
-- `a_switch_back_to_a_known_account_replaces_its_client_id`: a switch where `first` itself returns stores the new client ID over the old one.
-- `a_switch_from_a_signed_out_record_revokes_nothing`: `old_tokens_revoked` is `None`.
-
-**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow`.
-
-**Token safety.** The old tokens are loaded from the record and are learned before the revocation request (S1). The old refresh token travels only in a POST body to the issuer's revocation endpoint.
-
-## 2b verification
-
-**The builder runs:**
-
-```sh
-cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p fusor-tui -p fusor-code --features fusor-tui/test-rig,fusor-code/test-rig --all-targets -- -D warnings
-cargo build --locked --workspace --tests
-cargo build --locked --release -p fusor-code
-cargo test --locked -p fusor-code --bin fusor -- chatgpt:: credentials::
-git diff --stat -- Cargo.toml Cargo.lock crates/fusor-code/Cargo.toml crates/fusor-policy
-```
-
-The last command prints nothing.
-
-**Left to the integrator:** the commit hook; `cargo test --locked -p fusor-code` in full; any `chatgpt::` test the sandbox could not run for want of a loopback socket, listed by name.
-
-## 2b: how the reviewer checks it
-
-1. The integrator's table is filled, and `SCOPES`, `HOST_ID_PARAM` and every protocol constant carry "to verify on the first live run".
-2. In `token.rs`, `learn` is called on all three tokens inside `request`, before the function returns and before any `?` that follows the parse. Move the three calls below the return for a moment: `an_exchange_sends_the_form_and_learns_every_token_before_returning` fails.
-3. `Grant`, `Attempt`, `Callback` and `Claims` have no `Debug`. No variant of `TokenError` or `SignInError` holds a body, a URL, a query or a `reqwest::Error`.
-4. In `sign_in_within`: the code is learned before the client-ID check; `set_pending_client` runs before `exchange`; the record is loaded again under the lock before the write; no lock is held across `wait`, `exchange`, `fetch_keys` or `revoke`.
-5. `authorise_url` does not take the record or a token as an input.
-6. A re-authorisation revokes nothing it replaces; a switch revokes only after the write (D11).
-7. The five spec tests of this part exist under their names in `flow.rs`.
-8. The two guard tests of 2a still pass and now also cover `flow.rs` and `token.rs`.
-9. No manifest, lock or policy change. Nothing outside tests calls the module.
-10. Nothing under "Out of scope" appears in the diff.
-
----
-
-# Part 2c: refresh and sign-out
-
-**Base:** `main` after 2b merges. Before starting, check that `REFRESH_REFUSALS` in the integrator's table is filled.
-
-## 2c files
-
-| File | Change |
-|---|---|
-| `crates/fusor-code/src/chatgpt/store.rs` | Add `Locked::end_if_holds`. One new test. |
-| `crates/fusor-code/src/chatgpt/token.rs` | Add `refresh_grant`. |
-| `crates/fusor-code/src/chatgpt/refresh.rs` | New. `refresh`. |
-| `crates/fusor-code/src/chatgpt/flow.rs` | Add `sign_out`. |
-| `crates/fusor-code/src/chatgpt/fake.rs` | A token answer that runs a closure first; a delayed answer. |
-| `crates/fusor-code/src/chatgpt/mod.rs` | Declare `refresh`. |
-
-No manifest or lock change.
-
-## 2c tasks
-
-### Task C1: ending a sign-in only if it still holds the refused token
-
-**File:** `store.rs`.
-
-**Change.** `Locked::end_if_holds(&self, refused_refresh_token: &str, drop_client: bool) -> Result<bool, StoreError>`: load under the lock. If the record is `signed_in` and its refresh token equals the refused one, set `state` to `ended` and `tokens` to null; when `drop_client`, also remove the account's entry from `clients`; write; return true. Otherwise write nothing and return false. `account`, `pending_client`, `plan_usage` and `notice_shown` are kept.
-
-**Test:** `a_sign_in_is_ended_only_while_it_still_holds_the_refused_token`: over a `signed_in` record, the refused token ends it and the file holds neither token. Another token returns false and the bytes are unchanged. So do a `signed_out` record, a `none` record and no record. With `drop_client` the account's client ID is gone and another account's stays.
-
-**Run:** `cargo test --locked -p fusor-code --bin fusor chatgpt::store`.
-
-**Token safety.** The refused token is compared, never formatted. The function's error is `StoreError`, which holds no content (`store.rs:79-86`).
-
-### Task C2: refresh
-
-**Files:** `token.rs`, `refresh.rs`, `fake.rs`.
-
-**Builds on:** `token::request` (2b); `store::load`, `store::lock`, `StoreError::is_transient` (`store.rs:89-91`); `Timestamp` ordering and arithmetic (`timestamp.rs:51`, `120-133`).
-
-**Change, `token.rs`:** `const REFRESH_REFUSALS` from the integrator's table. `async fn refresh_grant(client, scanner, refresh_token: &SecretString, client_id: &str) -> Result<Grant, TokenError>`: the refresh row of "Protocol facts". It sends no `scope`. `fn ends_sign_in(&Refusal) -> bool` is true for `InvalidClient` and for a code in `REFRESH_REFUSALS`.
-
-**Change, `refresh.rs`,** all `pub(crate)`:
-
-- `enum Why<'a> { Due, Rejected(&'a str) }`. `Rejected` holds the access token that just got a 401; step 3 uses it.
-- `struct Access { token: SecretString, expires_at: Timestamp }`. No `Debug`.
-- `enum Ended { NotSignedIn, OtherAccount, Refused, ClientDropped, PlanUsageWithdrawn }`.
-- `enum RefreshError { Ended(Ended), Transient, Store(StoreError) }`: `Debug` and `Display`. A lock timeout becomes `Transient`. Step 3 maps `Ended` to `sign_in_ended`; this step defines no error class.
-- `async fn refresh(ctx: &Ctx<'_>, launch_sub: &str, why: Why<'_>) -> Result<Access, RefreshError>`, and a private `refresh_at(.., now: Timestamp)`.
-
-**The steps of `refresh_at`:**
-
-1. Plain load. No record, a state other than `signed_in`, or `plan_usage` false: `Ended(NotSignedIn)`. Another account: `Ended(OtherAccount)`. An unreadable record: `Store(..)`. No request is made and nothing is written in any of these.
-2. Learn both stored tokens (S1).
-3. Decide whether a refresh is wanted. For `Due`: `expires_at` is under five minutes after `now`, and `earliest_refresh_at` is not after `now`. For `Rejected(t)`: the stored access token equals `t`. If not wanted, return the stored access token.
-4. Discover the endpoints, before the lock (D19). A failure is `Transient`.
-5. Take the lock on a blocking task (D21). Load again under the lock and repeat steps 1 to 3 on what is there now. If a refresh is no longer wanted, another process has done it: return that token and make no request.
-6. Call `refresh_grant` with the stored refresh token and the account's client ID, still holding the lock.
-7. On a grant: the new tokens are already learned. The new record keeps everything but the tokens and `plan_usage`. The refresh token is the new one, or the old one when the answer has none. The scope is the new one, or the old one when the answer has none. The three times are set as in sign-in (D9). `plan_usage` is `has_plan_scope` of that scope. Write. If `plan_usage` is now false, return `Ended(PlanUsageWithdrawn)`; the tokens stay stored. Otherwise return the new access token.
-8. On a refusal for which `ends_sign_in` is true: call `end_if_holds` with the refresh token that was sent, and `drop_client` true for `invalid_client`. Return `Ended(ClientDropped)` or `Ended(Refused)`.
-9. On anything else: write nothing and return `Transient`. This covers a timeout, a network error, a redirect, a 5xx, a body that is not a grant, and any other code, `subscription_sharing_usage_unavailable` included.
-
-**Change, `fake.rs`:** `token_answer_after(closure, ResponseTemplate)`, which runs the closure when the request arrives and then answers; `token_answer_delayed(Duration, ResponseTemplate)`.
-
-**Tests,** in `refresh.rs`. Records are planted through `Locked::write`. `now` is passed in, so no test sleeps to make a token due:
-
-- `a_token_not_yet_due_is_returned_with_no_request`: six minutes left; and under five minutes left but `earliest_refresh_at` in the future. The fake received nothing. The stored tokens are redacted by the scanner afterwards.
-- `a_refresh_rotates_the_token_and_learns_it_before_writing`: the form sent has `grant_type`, `refresh_token` and `client_id`, and no `scope`. The record holds the new pair and new times; `notice_shown` and `clients` are unchanged. The scanner redacts the new pair. An answer with no `refresh_token` keeps the old one.
-- `a_refused_refresh_ends_the_sign_in_but_never_overwrites_a_sign_out` (spec). (a) `invalid_grant`: `Ended(Refused)`; the record is `ended` with no tokens and still has its client ID. (b) `invalid_client`: `Ended(ClientDropped)`; the client ID is gone. (c) The fake's closure replaces the record file with a `signed_out` record, written as plain JSON, and then answers `invalid_grant`: the result is `Ended(Refused)` and the file's bytes are the `signed_out` ones. (d) The closure replaces it with a `signed_in` record holding another refresh token: that record is untouched.
-- `an_unknown_refresh_error_clears_nothing` (spec): a 500; a 400 with `error: "something_new"`; a 503 with `subscription_sharing_usage_unavailable`; a 200 that is not JSON; a 302; an answer delayed past the client's timeout (a client built for the test with a 200 ms timeout through a test-only constructor in `issuer.rs`'s tests module); and a lock held by another guard, with a short wait passed to a private `refresh_within`. Each is `Transient` and the file's bytes are unchanged.
-- `two_processes_refreshing_make_one_refresh_request` (spec): two tasks call `refresh_at` at once on the same directory, each with its own `IssuerClient`, as two processes would. The lock is per open file (step 1, Task 3), so the two calls exclude each other. The fake delays its answer by 200 ms. The token endpoint received exactly one request. Both calls return the same new access token. Then `Why::Rejected` with the old access token returns the new one and makes no request; `Why::Rejected` with the new one makes one.
-- `a_refresh_that_loses_the_plan_scope_disables_plan_usage`: the result is `Ended(PlanUsageWithdrawn)`; the record is `signed_in` with `plan_usage` false and the new tokens. A later `refresh` is `Ended(NotSignedIn)` with no request.
-- `a_record_not_signed_in_for_the_launch_account_makes_no_request`: `signed_out`, `ended`, `none`, no record, and `signed_in` for another `sub`. The fake received nothing; the bytes are unchanged.
-- `tokens_go_only_to_the_stored_issuer_and_no_redirect_is_followed` (spec). (a) A record whose `issuer` is another host: `refresh` is `Store(ForeignIssuer)` and no server got a request. (b) The token endpoint answers 302 to a second mock server: `Transient`; the second server got no request; the record is unchanged. (c) A discovery document whose token endpoint is on the second server: `Transient`; the second server got no request. (d) The same three for `sign_out` and the revocation endpoint, once Task C3 is in: in (b) and (c) the tokens are still removed and the result says revocation failed.
-
-**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::refresh chatgpt::token`.
-
-**Token safety.** Stored tokens are learned in step 2, before the first request, and again after the re-read in step 5. New tokens are learned inside `token::request`. The refresh token travels only in a POST body, only to a URL that passed `owns`, through a client that follows no redirect. `Access` has no `Debug`. `RefreshError` holds no token. A refused refresh cannot erase a sign-out or a newer sign-in, so it cannot strand a live token outside a `signed_in` record.
-
-### Task C3: sign-out
-
-**File:** `flow.rs`.
-
-**Builds on:** `token::revoke` (2b); `Locked::sign_out` (`store.rs:409-420`), which returns the tokens it removed so the caller can compare them with the ones it revoked.
-
-**Change.**
-
-- `enum SignOut { NoSignIn, Removed { revoked: Option<bool> } }`. `revoked` is `None` when the record held no tokens (an `ended` sign-in).
-- `async fn sign_out(ctx: &Ctx<'_>) -> Result<SignOut, StoreError>`:
-  1. Plain load. An unreadable record is returned as its error; nothing is revoked or written (spec 8). No record or a `none` record: `NoSignIn`.
-  2. If it holds tokens: learn them, then revoke the refresh token with the account's client ID. A missing client ID or a failed discovery counts as not revoked. No lock is held.
-  3. Take the lock and call `Locked::sign_out`. Either way the tokens are now removed.
-  4. If the removed refresh token is not the one revoked in step 2, a refresh ran in between: learn the removed tokens and revoke that refresh token too. `revoked` is true only when the token that was removed was revoked.
-
-**Tests:**
-
-- `sign_out_revokes_then_removes_and_says_which`: over a `signed_in` record: the revocation form holds the refresh token, the hint and the client ID; the record is `signed_out` with no tokens, with `clients` and the account kept; `host-id` is unchanged; the result is `Removed { revoked: Some(true) }`. With revocation answering 503 four times the record is the same and the result is `Some(false)`. Over an `ended` record: `Removed { revoked: None }` and no request. Over no record: `NoSignIn`.
-- `a_token_rotated_during_sign_out_is_revoked_too`: the fake's revocation closure writes a record with a new refresh token before answering. Both refresh tokens reached the revocation endpoint, and the record ends `signed_out`.
-- `sign_out_refuses_an_unreadable_record_and_revokes_nothing`: for each unreadable file, the error is returned, the bytes are unchanged, and the fake received nothing.
-
-**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow chatgpt::refresh`.
-
-**Token safety.** The tokens are learned before the revocation request. The result holds only booleans. The tokens that `Locked::sign_out` returns are compared and dropped. Removal does not wait on the network: a failed revocation still clears the file.
+**Token safety.** This is where tokens first exist. The code and the verifier travel only in the POST body, never in a URL. The response body is parsed and dropped; no error keeps it, so a malformed body that holds a token cannot be printed. Learning happens inside `request`, before the shape check, so no caller can skip it and no early return can come first. `Grant` has no `Debug`. `reqwest`'s own error, which can print a URL, is reduced to `HttpError` at once.
 
 ## 2c verification
 
@@ -692,20 +603,337 @@ git diff --stat -- Cargo.toml Cargo.lock crates/fusor-code/Cargo.toml crates/fus
 
 The last command prints nothing.
 
-**Left to the integrator:** the commit hook; `cargo test --locked -p fusor-code` in full; any `chatgpt::` test the sandbox could not run for want of a loopback socket, listed by name. After 2c merges, the first live run by the owner settles every row of "Protocol facts"; that run needs the commands of step 5.
+**Sandbox limits: left to the integrator:** the commit hook; `cargo test --locked -p fusor-code` in full; any `chatgpt::` test the sandbox could not run for want of a loopback socket, listed by name.
+
+## 2c: out of scope
+
+- Everything in "Out of scope for all of step 2" at the end of this plan.
+- Everything of 2d and 2e: `flow.rs`, `refresh.rs`, `refresh_grant`, `REFRESH_REFUSALS`, `end_if_holds`, sign-out.
+- Any change to the manifests or the lock file.
 
 ## 2c: how the reviewer checks it
 
-1. `REFRESH_REFUSALS` matches the integrator's table and is the only list that can end a sign-in, with `invalid_client`.
-2. In `refresh_at`: discovery comes before the lock; the record is loaded again under the lock; the lock is held across the one refresh request and nothing else on the network; a transient path writes nothing.
+1. In `token.rs`, `learn` is called on each of the three tokens inside `request`, before the shape check, before the function returns and before any `?` that follows the parse. Move the three calls below the shape check for a moment: `tokens_in_a_malformed_answer_are_learned_all_the_same` fails. Move them below the return: `an_exchange_sends_the_form_and_learns_every_token_before_returning` fails too. Restore them.
+2. `Grant` has no `Debug`. No variant of `TokenError` holds a body, a URL, a query or a `reqwest::Error`. `error_description` is never read.
+3. `post_form` refuses a URL that fails `owns` before it sends anything, and follows no redirect.
+4. `set_pending_client` changes only `pending_client`, and writes nothing over an unreadable record.
+5. `revoke` sends the token only in a POST body and retries only a 5xx or a network error.
+6. The two guard tests of 2b still pass and now also cover `token.rs`.
+7. No manifest, lock or policy change. Nothing outside tests calls the module. `fusor --help` is unchanged.
+8. Nothing under "2c: out of scope" appears in the diff.
+
+---
+
+# Part 2d: sign-in and switch
+
+**Base:** `main` after 2c merges. **Estimate:** about 1,100 changed lines. **Needs from the integrator:** cells 1 and 2 of the table in "Needs the integrator first" (`SCOPES` and `HOST_ID_PARAM`). Before starting, check that both are filled. If either is empty, stop and report.
+
+## 2d files
+
+| File | Change |
+|---|---|
+| `crates/fusor-code/src/chatgpt/flow.rs` | New. The authorisation URL, `sign_in`, the switch. |
+| `crates/fusor-code/src/chatgpt/fake.rs` | A helper that plays the browser; a revocation answer that runs a closure first. |
+| `crates/fusor-code/src/chatgpt/mod.rs` | Declare `flow`. |
+
+No manifest or lock change. `store.rs`, `token.rs` and `issuer.rs` do not change.
+
+## 2d tasks
+
+### Task 2d.1: the authorisation URL
+
+**File:** `flow.rs`.
+
+**Builds on:** `Endpoints::authorization` (2a); `random::public32`, `random::verifier`, `random::challenge`; `host::load_or_create`; `Listener::redirect_uri` (2b).
+
+**Change,** all `pub(crate)` unless said:
+
+- Constants: `NEW_CLIENT = "dynamic_agent_client"`, `AGENT_NAME = "Fusor"`, `RESOURCE = "https://api.openai.com/v1"`, `PLAN_SCOPE = "chatgpt.tokens.use.direct"`, and `SCOPES` and `HOST_ID_PARAM` from cells 1 and 2 of the integrator's table. Each carries the comment "to verify on the first live run".
+- `enum ClientChoice { New, Pending(String), Account { sub: String, client_id: String } }`.
+- A private `struct Attempt { state: String, nonce: String, verifier: SecretString }`. No `Debug`.
+- A private `fn authorise_url(endpoints, choice, host_id, redirect_uri, attempt, reconsent: bool) -> String`: the authorisation endpoint with the parameters of "Protocol facts", added with `Url::query_pairs_mut`. `agent_name_hint` only for `New`. `prompt=consent` only when `reconsent`.
+- `fn has_plan_scope(scope: &str) -> bool`: true when a whole space-separated word equals `PLAN_SCOPE`.
+
+**Test:**
+
+- `the_authorisation_url_carries_no_token_and_never_reaches_a_log` (spec), first half. For each of the three choices the URL starts with the fake's authorisation endpoint and holds exactly the expected parameter names. `client_id` and `agent_name_hint` are right for the choice. `scope` holds every entry of `SCOPES`, and `SCOPES` has six entries and contains `PLAN_SCOPE`. `code_challenge` is the challenge of the attempt's verifier. The URL holds no `id_token_hint`, no `login_hint`, no `code_verifier`, and not the verifier's text. `prompt` is present only with `reconsent`. The second half is added to the same test in Task 2d.2.
+
+**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow`.
+
+**Token safety.** The URL is the one value in this step that is shown to a person and, in step 5, passed to an opener as an argument. So it must hold no secret: the test checks the full list of parameter names, which catches an added hint. The record is not an input to `authorise_url`, so a stored token cannot reach it by construction. The URL is visible to other local processes once an opener has it; the checks of Task 2d.2, step 10, are written with that in mind.
+
+### Task 2d.2: sign-in and re-authorisation
+
+**Files:** `flow.rs`, `fake.rs`.
+
+**Builds on:** everything above; `store::load` (`store.rs:131-159`); `store::lock` (`store.rs:327-329`); `Locked::load` and `write`; `Timestamp::now` and `checked_add` (`crates/fusor-protocol/src/timestamp.rs:37`, `51`).
+
+**Change,** all `pub(crate)`:
+
+- `struct Ctx<'a> { fusor_dir: &'a Path, client: &'a IssuerClient, scanner: &'a Scanner }`.
+- `struct Options { switch: bool, reconsent: bool, port: Option<u16> }`.
+- `struct SignedIn { email: Option<String>, plan_usage: bool, old_tokens_revoked: Option<bool> }`. The last is `Some` only after a switch that replaced tokens.
+- `enum SignInError { Store(StoreError), HostId(HostIdError), Random, Listen(ListenError), Discovery(DiscoveryError), Denied { error: String }, NoClientId, OtherClient, OtherAccount, IdToken(IdTokenError), NoIdToken, Exchange(TokenError), ClientDropped }`: `Debug` and `Display`. The texts follow spec section 8: `OtherAccount` names `--switch`; `Exchange(Refused(InvalidGrant))` says "Sign in again"; `ClientDropped` says "Run `fusor login`"; `Listen(PortBusy)` names the port.
+- `fn port_for(options: &Options, choice: &ClientChoice) -> Port`: `Given` for a given port; else `Default { may_fall_back }`, false for `New` and true for `Pending` and `Account` (D18).
+- `async fn sign_in(ctx: &Ctx<'_>, options: &Options, present: impl FnOnce(&str)) -> Result<SignedIn, SignInError>`, and a private `sign_in_within(.., limits: &Limits, now: Timestamp)` that it calls with `Limits::SPEC` and `Timestamp::now()`.
+
+Every store call that takes the lock runs on a blocking task (D21).
+
+**The steps of `sign_in_within`,** in order:
+
+1. Load the record with the plain `store::load`. An unreadable record is `Store(..)` and nothing else happens (spec 8).
+2. Choose the client. Without `switch`: the record's account and its entry in `clients` give `Account`; otherwise a `pending_client` gives `Pending`; otherwise `New`. With `switch`: `Pending` when one is set, else `New`.
+3. Load or create the host identifier. Discover the endpoints. Bind the listener on `port_for(options, choice)`.
+4. Make the attempt: `state`, `nonce`, the verifier (learned as it is made). Build the URL. Call `present` with it, once.
+5. Wait for the callback. No lock is held during the wait. `Denied` ends the attempt with the cleaned word.
+6. Learn the code under the name `chatgpt sign-in code` (S1). Then check the returned `client_id`: `New` must have one, else `NoClientId`; `Pending` by D15, else `OtherClient`; `Account` must have none or the same, else `OtherClient`. No token request has been made yet. Call the ID that will be sent to the token endpoint "the client ID used".
+7. For `New`: take the lock, call `set_pending_client` with the returned ID, release the lock. This happens before the exchange.
+8. Exchange the code. On `Refused(InvalidClient)`: take the lock, load, and drop the client ID used **only where the record still holds that same ID**: set `pending_client` to null if it equals the ID used, and remove an entry of `clients` whose value equals the ID used. A different ID in either place was put there by another process during the wait and stays. Write only if something changed, release the lock, and return `ClientDropped`. A store failure here is returned as `Store(..)`. Any other exchange failure returns `Exchange(..)`; the pending client stays.
+
+   **From here on a grant exists.** Every return below that does not store it first revokes its refresh token, best effort, with the client ID used (D12). The steps say "revoke the grant" for that.
+9. A grant with no refresh token is `Exchange(Malformed)`; there is nothing to revoke. A grant with no ID token: revoke the grant, return `NoIdToken`. Fetch the key set and verify the ID token against the issuer, the client ID used and the attempt's `nonce`. Drop the ID token (S8). On a failure to fetch or to verify: revoke the grant, return `IdToken(..)`.
+10. Take the lock and load again. If the lock cannot be taken or the record cannot be read: revoke the grant, return `Store(..)`. Then, without `switch`, refuse the sign-in when either of these holds:
+    - the record just loaded names an account whose `sub` is not the verified one. This holds whatever its state, and whether or not that account still has an entry in `clients`;
+    - the choice in step 2 was `Account { sub, .. }` and that `sub` is not the verified one. This covers a record that was forgotten or replaced during the wait.
+
+    To refuse: release the lock, revoke the grant, and return `OtherAccount`. Nothing is written.
+
+    Then, still under the lock and before step 11, **capture what a switch will revoke**: the tokens in the record just loaded, that record's account, and that account's entry in `clients`. These are "the old tokens" and "the old client ID" of step 12. The copy of the record from step 1 is not used again after step 2.
+11. Build the new record from the one just loaded: `state` `signed_in`; the account from the claims; `clients[sub]` set to the client ID used, the other entries kept; `pending_client` set to null only when it equals the client ID used, and kept otherwise; `plan_usage` from `has_plan_scope`; `notice_shown` false (D10); the tokens, with `expires_at` now plus `expires_in`, `refresh_issued_at` now, `earliest_refresh_at` now plus 60 seconds (D9), and `scope` as granted (empty when absent). Write it. If the write fails: release the lock, revoke the grant, return `Store(..)`. Release the lock.
+12. With `switch`, when step 10 captured old tokens: learn them (S1), then revoke the old refresh token with the old client ID, and report the outcome in `old_tokens_revoked`. With no old client ID there is nothing to send: report `Some(false)`. Without `switch`, replaced tokens are not revoked (D11).
+
+**Why step 10 refuses so widely.** The authorisation URL is visible to other local processes once an opener holds it. Such a process can replay the URL in its own browser, with its own account, and deliver that code to the listener. The verified `sub` is then not the person's. For an account that already exists, the `sub` check is the only thing that stops the other account's tokens being stored. So it must not depend on a `clients` entry, which step 8 can remove.
+
+**Why step 12 uses the record of step 10.** The wait in step 5 can last five minutes with no lock held. A running session can rotate the old account's refresh token in that time. The copy from step 1 would then hold a dead token: the switch would revoke that, leave the live one, and could still say it revoked the old tokens. And on a switch back to the same account, step 11 overwrites `clients[sub]`, so the old client ID must be taken before it.
+
+**Change, `fake.rs`:** `async fn browse(url: &str, answer: Browser)`, which reads `redirect_uri` and `state` from the URL and sends one GET to the callback, as the browser would. The code it sends is `fake-code-1` or longer (S7). `enum Browser { Approve { client_id: Option<&str> }, Deny(&str), WrongState }`. The tests' `present` sends the URL through a channel to a task that calls `browse`; that task can run a closure first, so a test can change the record "during the wait". Also `revocation_answer_after(closure, status)`, which runs the closure when a revocation request arrives and then answers; Task 2d.3 and 2e use it.
+
+**Tests,** in `flow.rs`. Each uses a temporary directory, a `FakeIssuer`, a scanner made with `Scanner::empty()`, and `Options { port: Some(0), .. }`:
+
+- `a_first_sign_in_stores_the_tokens_and_learns_them_first`: the result has the fake's email and `plan_usage` true. The record is `signed_in` with the account, `clients[sub]` the returned ID, no pending client, `notice_shown` false, both tokens, and the three times as D9 and step 11 say. The file has mode 0600 and holds no ID token. The scanner redacts the access token, the refresh token, the ID token, the code and the verifier. `host-id` now exists.
+- `the_authorisation_url_carries_no_token_and_never_reaches_a_log` (spec), second half: `present` is called exactly once. A sign-in over a `signed_in` record yields a URL that holds neither stored token. For a denied sign-in and a timed-out one, the error's `Display` and `Debug` hold neither the URL, the `state`, the `nonce` nor the challenge. The guard test of Task 2b.3 covers the absence of any print or log call.
+- `a_new_client_id_is_kept_when_the_exchange_fails` (spec): a first sign-in whose callback returns `fake-new-client` and whose exchange answers `invalid_grant`. The error is `Exchange(Refused(InvalidGrant))` and its text says "Sign in again". The record is `none` with `pending_client` `fake-new-client` and no tokens. The next attempt's URL has that `client_id` and no `agent_name_hint`. The same holds after a 500. After `invalid_client` the error is `ClientDropped` and the pending client is gone.
+- `an_invalid_client_drops_only_the_id_that_was_sent`: a re-authorisation over a `signed_in` record answers `invalid_client`: the account's entry in `clients` is gone, and `state`, the tokens and `pending_client` are as before. A second run, where the closure "during the wait" writes another client ID for the account: the error is still `ClientDropped` and the other ID stays.
+- `a_failed_switch_or_first_sign_in_changes_nothing` (spec). The failures: denied; timed out (a 100 ms wait); an ID token with the wrong `nonce`; an exchange answering 500. For a first sign-in from no record: afterwards there is no record, or a `none` record that holds only a pending client. For a switch from a `signed_in` record: the record is equal to the one before but for `pending_client`, and the fake's revocation endpoint received no request for the old refresh token.
+- `a_reauthorisation_with_another_client_id_or_account_is_rejected` (spec): over a `signed_in` record, a callback that returns another `client_id` is `OtherClient` and the token endpoint got no request. An ID token for another `sub` is `OtherAccount`; its text names `--switch`; the record's bytes are unchanged; the refused grant's refresh token was sent to revocation; the scanner redacts the refused tokens. The same holds in each of these cases:
+  - over a `signed_out` record that still names the account;
+  - **the dropped-client case:** over a `signed_in` record whose account has no entry in `clients` and with no pending client, as step 8 leaves it. The sign-in runs as a new registration, another `sub` returns, and the result is `OtherAccount`. The record keeps its account and its tokens; only `pending_client` may differ;
+  - **the forgotten-record case:** over a `signed_in` record, the closure "during the wait" removes the record file. Another `sub` returns. The result is `OtherAccount`, no record holds the other account's tokens, and the grant was revoked.
+- `an_id_token_that_fails_its_check_stores_nothing`: a bad signature gives `IdToken(Signature)`; a grant with no ID token gives `NoIdToken`; the record is unchanged in both, and in both the grant's refresh token reached the revocation endpoint.
+- `a_grant_that_cannot_be_stored_is_revoked`: the closure "during the wait" replaces the record file with text that will not load. The result is `Store(..)`, the file's bytes are that text, and the grant's refresh token reached the revocation endpoint.
+- `a_pending_client_from_a_failed_switch_survives_a_reauthorisation`: a `signed_in` record for `first` that also holds a `pending_client`. A sign-in without `switch` uses `first`'s client. Afterwards `pending_client` is unchanged.
+- `a_sign_in_without_the_plan_scope_is_kept_but_disabled` (spec): the grant's scope lacks the plan scope. The result is `Ok` with `plan_usage` false; the record is `signed_in` with `plan_usage` false and its tokens. A scope `chatgpt.tokens.use.directory` does not count. A grant with no `scope` gives `plan_usage` false.
+- `an_unreadable_record_stops_sign_in_before_anything_is_shown`: for each unreadable file, the error is `Store(..)`, `present` was never called, and the fake received no request.
+- `a_new_registration_does_not_fall_back_from_a_busy_port`: tested on `port_for`, not on port 1455. It returns `Default { may_fall_back: false }` for `ClientChoice::New`, `Default { may_fall_back: true }` for `Pending` and for `Account`, and `Given` for a given port whatever the choice. And step 2's choice is `New` for no record, for a `none` record with no pending client, and for a `switch` over a record that holds other accounts' client IDs and no pending client.
+
+**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow chatgpt::store`.
+
+**Token safety.** The order is the protection. The verifier is learned at creation. The code is learned before the first check that can fail. The tokens are learned inside `exchange`, before `sign_in` sees them. So every early return in steps 6 to 11 happens with the scanner already knowing every secret made so far. No error variant holds a secret, and the tests read both `Display` and `Debug` of each. Every grant that is not stored is revoked, so a refused or failed sign-in leaves no live token outside the record. The ID token is dropped in step 9. `Attempt`, `Grant` and `Record` have no `Debug`, so they cannot be printed by a failed assertion. The lock is not held across the browser wait, and nothing read before the wait is trusted after it but the client choice.
+
+### Task 2d.3: the switch
+
+**File:** `flow.rs`. The code is step 2's `switch` branch and steps 10 and 12 of Task 2d.2; this task adds its tests.
+
+**Tests:**
+
+- `a_switch_stores_the_new_account_then_revokes_the_old_tokens`: over a `signed_in` record for `first`, a switch where `second` signs in. The URL has `client_id=dynamic_agent_client`. The record is `signed_in` for `second`; `clients` holds both accounts' IDs. The revocation endpoint received the old refresh token with `first`'s client ID, after the record was written: the closure of `revocation_answer_after` reads the record file and finds `second` already stored. `old_tokens_revoked` is `Some(true)`; with the endpoint answering 503 four times it is `Some(false)` and the new sign-in still stands.
+- `a_switch_revokes_the_token_the_record_holds_after_the_wait`: over a `signed_in` record for `first`, the closure "during the wait" writes the same record with a new refresh token, as a running session's refresh would. `second` signs in. The revocation endpoint received the new refresh token and never the one the record held when the sign-in started. `old_tokens_revoked` is `Some(true)`.
+- `a_switch_back_to_a_known_account_replaces_its_client_id`: a switch where `first` itself returns stores the new client ID over the old one. The revocation request carried the old client ID, not the new one.
+- `a_switch_from_a_signed_out_record_revokes_nothing`: `old_tokens_revoked` is `None`.
+
+**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow`.
+
+**Token safety.** The old tokens are the ones loaded under the lock in step 10, and they are learned before the revocation request (S1). The old refresh token travels only in a POST body to the issuer's revocation endpoint.
+
+## 2d verification
+
+**The builder runs:**
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p fusor-tui -p fusor-code --features fusor-tui/test-rig,fusor-code/test-rig --all-targets -- -D warnings
+cargo build --locked --workspace --tests
+cargo build --locked --release -p fusor-code
+cargo test --locked -p fusor-code --bin fusor -- chatgpt:: credentials::
+git diff --stat -- Cargo.toml Cargo.lock crates/fusor-code/Cargo.toml crates/fusor-policy
+```
+
+The last command prints nothing.
+
+**Sandbox limits: left to the integrator:** the commit hook; `cargo test --locked -p fusor-code` in full; any `chatgpt::` test the sandbox could not run for want of a loopback socket, listed by name. Every `sign_in` test needs one.
+
+## 2d: out of scope
+
+- Everything in "Out of scope for all of step 2" at the end of this plan.
+- Everything of 2e: `refresh.rs`, `refresh_grant`, `REFRESH_REFUSALS`, `end_if_holds`, `sign_out`.
+- Any change to `store.rs`, `token.rs`, `issuer.rs`, the manifests or the lock file.
+
+## 2d: how the reviewer checks it
+
+1. Cells 1 and 2 of the integrator's table are filled, `SCOPES` and `HOST_ID_PARAM` match them, and every protocol constant carries "to verify on the first live run".
+2. `Attempt`, `Grant`, `Callback` and `Claims` have no `Debug`. No variant of `SignInError` holds a body, a URL, a query or a `reqwest::Error`.
+3. In `sign_in_within`: the code is learned before the client-ID check; `set_pending_client` runs before `exchange`; the record is loaded again under the lock before the write; no lock is held across `wait`, `exchange`, `fetch_keys` or `revoke`.
+4. `authorise_url` does not take the record or a token as an input.
+5. The other-account refusal in step 10 does not read `clients`. Make it depend on a `clients` entry for a moment: the dropped-client case of `a_reauthorisation_with_another_client_id_or_account_is_rejected` fails. Restore it.
+6. Step 12 reads the tokens and the client ID captured in step 10, never the record of step 1. Point it at the step 1 record for a moment: `a_switch_revokes_the_token_the_record_holds_after_the_wait` fails. Restore it.
+7. Every return after a successful exchange either stores the grant or revokes it. Read each `return` and each `?` after the `exchange` call.
+8. On `invalid_client`, a client ID is removed only where it equals the one sent. Step 11 clears `pending_client` only when it equals the client ID used.
+9. `port_for` gives no fall-back for `ClientChoice::New`, whatever the record holds (D18).
+10. A re-authorisation revokes nothing it replaces; a switch revokes only after the write (D11).
+11. The five spec tests of this part exist under their names in `flow.rs`.
+12. The two guard tests of 2b still pass and now also cover `flow.rs`.
+13. No manifest, lock or policy change. Nothing outside tests calls the module. `fusor --help` is unchanged.
+14. Nothing under "2d: out of scope" appears in the diff.
+
+---
+
+# Part 2e: refresh and sign-out
+
+**Base:** `main` after 2d merges. **Estimate:** about 1,150 changed lines. **Needs from the integrator:** cell 3 of the table in "Needs the integrator first" (`REFRESH_REFUSALS`). Before starting, check that it is filled. If it is empty, stop and report.
+
+## 2e files
+
+| File | Change |
+|---|---|
+| `crates/fusor-code/src/chatgpt/store.rs` | Add `Locked::end_if_holds`. One new test. |
+| `crates/fusor-code/src/chatgpt/token.rs` | Add `REFRESH_REFUSALS`, `refresh_grant` and `ends_sign_in`. |
+| `crates/fusor-code/src/chatgpt/refresh.rs` | New. `refresh`. |
+| `crates/fusor-code/src/chatgpt/flow.rs` | Add `sign_out`. |
+| `crates/fusor-code/src/chatgpt/issuer.rs` | In its tests module only: `IssuerClient::with_timeout(issuer, Duration)`, a client with a short timeout for one test. No change outside tests. |
+| `crates/fusor-code/src/chatgpt/fake.rs` | A token answer that runs a closure first; a delayed token answer. |
+| `crates/fusor-code/src/chatgpt/mod.rs` | Declare `refresh`. |
+
+No manifest or lock change.
+
+## 2e tasks
+
+### Task 2e.1: ending a sign-in only if it still holds the refused token
+
+**File:** `store.rs`.
+
+**Change.** `Locked::end_if_holds(&self, refused_refresh_token: &str, drop_client: bool) -> Result<bool, StoreError>`: load under the lock. If the record is `signed_in` and its refresh token equals the refused one, set `state` to `ended` and `tokens` to null; when `drop_client`, also remove the account's entry from `clients`; write; return true. Otherwise write nothing and return false. `account`, `pending_client`, `plan_usage` and `notice_shown` are kept.
+
+**Test:** `a_sign_in_is_ended_only_while_it_still_holds_the_refused_token`: over a `signed_in` record, the refused token ends it and the file holds neither token. Another token returns false and the bytes are unchanged. So do a `signed_out` record, a `none` record and no record. With `drop_client` the account's client ID is gone and another account's stays.
+
+**Run:** `cargo test --locked -p fusor-code --bin fusor chatgpt::store`.
+
+**Token safety.** The refused token is compared, never formatted. The function's error is `StoreError`, which holds no content (`store.rs:79-86`).
+
+### Task 2e.2: refresh
+
+**Files:** `token.rs`, `refresh.rs`, `issuer.rs` (tests module only), `fake.rs`.
+
+**Builds on:** `token::request` (2c); `Ctx` and `has_plan_scope` (2d); `store::load`, `store::lock_within` and `store::LOCK_WAIT` (`store.rs:331`, `24`); `StoreError::is_transient` (`store.rs:89-91`); `Timestamp` ordering and arithmetic (`timestamp.rs:51`, `120-133`).
+
+**Change, `token.rs`:** `const REFRESH_REFUSALS` from cell 3 of the integrator's table. `async fn refresh_grant(client, scanner, refresh_token: &SecretString, client_id: &str) -> Result<Grant, TokenError>`: the refresh row of "Protocol facts". It sends no `scope`. `fn ends_sign_in(&Refusal) -> bool` is true for `InvalidClient` and for a code in `REFRESH_REFUSALS`.
+
+**Change, `refresh.rs`,** all `pub(crate)`:
+
+- `enum Why<'a> { Due, Rejected(&'a str) }`. `Rejected` holds the access token that just got a 401; step 3 uses it.
+- `struct Access { token: SecretString, expires_at: Timestamp }`. No `Debug`.
+- `enum Ended { NotSignedIn, OtherAccount, Refused, ClientDropped, PlanUsageWithdrawn }`.
+- `enum RefreshError { Ended(Ended), Transient, Store(StoreError) }`: `Debug` and `Display`. A lock timeout becomes `Transient`. Step 3 of the build order maps `Ended` to `sign_in_ended`; this step defines no error class.
+- `async fn refresh(ctx: &Ctx<'_>, launch_sub: &str, why: Why<'_>) -> Result<Access, RefreshError>`. It calls the one private function that does the work: `refresh_within(ctx, launch_sub, why, now: Timestamp, lock_wait: Duration)`, with `Timestamp::now()` and `store::LOCK_WAIT`. Tests call `refresh_within` directly, to pass a time and, in one test, a short lock wait. There is no other entry.
+
+**The steps of `refresh_within`:**
+
+1. Plain load. Then, in this order, with no request made and nothing written in any of these:
+   - an unreadable record: `Store(..)`;
+   - no record, a state other than `signed_in`, or `plan_usage` false: `Ended(NotSignedIn)`;
+   - another account than `launch_sub`: `Ended(OtherAccount)`;
+   - **no entry in `clients` for the account: `Ended(ClientDropped)`.** A sign-in can leave this (Task 2d.2, step 8). There is no client ID to send, so there is no request.
+2. Learn both stored tokens (S1).
+3. Decide whether a refresh is wanted. For `Due`: `expires_at` is under five minutes after `now`, and `earliest_refresh_at` is not after `now`. For `Rejected(t)`: the stored access token equals `t`. If not wanted, return the stored access token.
+4. Discover the endpoints, before the lock (D19). A failure is `Transient`.
+5. Take the lock with `lock_within(.., lock_wait)` on a blocking task (D21). Load again under the lock and repeat steps 1 to 3 on what is there now. If a refresh is no longer wanted, another process has done it: return that token and make no request.
+6. Call `refresh_grant` with the stored refresh token and the account's client ID, still holding the lock.
+7. On a grant: the new tokens are already learned. The new record keeps everything but the tokens and `plan_usage`. The refresh token is the new one, or the old one when the answer has none. The scope is the new one, or the old one when the answer has none. The three times are set as in sign-in (D9). `plan_usage` is `has_plan_scope` of that scope. Write. If `plan_usage` is now false, return `Ended(PlanUsageWithdrawn)`; the tokens stay stored. Otherwise return the new access token.
+8. On a refusal for which `ends_sign_in` is true: call `end_if_holds` with the refresh token that was sent, and `drop_client` true for `invalid_client`. Return `Ended(ClientDropped)` or `Ended(Refused)`.
+9. On anything else: write nothing and return `Transient`. This covers a timeout, a network error, a redirect, a 5xx, a body that is not a grant, and any other code, `subscription_sharing_usage_unavailable` included.
+
+**Change, `fake.rs`:** `token_answer_after(closure, ResponseTemplate)`, which runs the closure when the request arrives and then answers; `token_answer_delayed(Duration, ResponseTemplate)`. The revocation answer that runs a closure is already there from 2d.
+
+**Change, `issuer.rs`, tests module only:** `IssuerClient::with_timeout(issuer, Duration)`, the same client with another timeout.
+
+**Tests,** in `refresh.rs`. Records are planted through `Locked::write`. `now` is passed in, so no test sleeps to make a token due:
+
+- `a_token_not_yet_due_is_returned_with_no_request`: six minutes left; and under five minutes left but `earliest_refresh_at` in the future. The fake received nothing. The stored tokens are redacted by the scanner afterwards.
+- `a_refresh_rotates_the_token_and_learns_it_before_writing`: the form sent has `grant_type`, `refresh_token` and `client_id`, and no `scope`. The record holds the new pair and new times; `notice_shown` and `clients` are unchanged. The scanner redacts the new pair. An answer with no `refresh_token` keeps the old one.
+- `a_refused_refresh_ends_the_sign_in_but_never_overwrites_a_sign_out` (spec). (a) `invalid_grant`: `Ended(Refused)`; the record is `ended` with no tokens and still has its client ID. (b) `invalid_client`: `Ended(ClientDropped)`; the client ID is gone. (c) The fake's closure replaces the record file with a `signed_out` record, written as plain JSON, and then answers `invalid_grant`: the result is `Ended(Refused)` and the file's bytes are the `signed_out` ones. (d) The closure replaces it with a `signed_in` record holding another refresh token: that record is untouched.
+- `an_unknown_refresh_error_clears_nothing` (spec): a 500; a 400 with `error: "something_new"`; a 503 with `subscription_sharing_usage_unavailable`; a 200 that is not JSON; a 302; an answer delayed past the client's timeout (a client built with `IssuerClient::with_timeout` and 200 ms); and a lock held by another guard, with a lock wait of 100 ms passed to `refresh_within`. Each is `Transient` and the file's bytes are unchanged.
+- `two_processes_refreshing_make_one_refresh_request` (spec): two tasks call `refresh_within` at once on the same directory, each with its own `IssuerClient`, as two processes would. The lock is per open file (step 1, Task 3), so the two calls exclude each other. The fake delays its answer by 200 ms. The token endpoint received exactly one request. Both calls return the same new access token. Then `Why::Rejected` with the old access token returns the new one and makes no request; `Why::Rejected` with the new one makes one.
+- `a_refresh_that_loses_the_plan_scope_disables_plan_usage`: the result is `Ended(PlanUsageWithdrawn)`; the record is `signed_in` with `plan_usage` false and the new tokens. A later `refresh` is `Ended(NotSignedIn)` with no request.
+- `a_record_not_signed_in_for_the_launch_account_makes_no_request`: `signed_out`, `ended`, `none`, no record, and `signed_in` for another `sub`. Also a `signed_in` record for the launch account whose account has no entry in `clients`: the result is `Ended(ClientDropped)`. In every case the fake received nothing and the bytes are unchanged.
+- `tokens_go_only_to_the_stored_issuer_and_no_redirect_is_followed` (spec), parts (a) to (c). (a) A record whose `issuer` is another host: `refresh` is `Store(ForeignIssuer)` and no server got a request. (b) The token endpoint answers 302 to a second mock server: `Transient`; the second server got no request; the record is unchanged. (c) A discovery document whose token endpoint is on the second server: `Transient`; the second server got no request. Part (d) needs `sign_out` and is added to this same test in Task 2e.3. This task's run command passes without it.
+
+**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::refresh chatgpt::token`.
+
+**Token safety.** Stored tokens are learned in step 2, before the first request, and again after the re-read in step 5. New tokens are learned inside `token::request`. The refresh token travels only in a POST body, only to a URL that passed `owns`, through a client that follows no redirect. `Access` has no `Debug`. `RefreshError` holds no token. A refused refresh cannot erase a sign-out or a newer sign-in, so it cannot strand a live token outside a `signed_in` record. A record with no client ID has a defined answer and sends nothing.
+
+### Task 2e.3: sign-out
+
+**Files:** `flow.rs`, and `refresh.rs` for one test.
+
+**Builds on:** `token::revoke` (2c); `revocation_answer_after` in the fake (2d); `Locked::sign_out` (`store.rs:409-420`), which returns the tokens it removed so the caller can compare them with the ones it revoked.
+
+**Change.**
+
+- `enum SignOut { NoSignIn, Removed { revoked: Option<bool> } }`. `revoked` is `None` when the record held no tokens (an `ended` sign-in).
+- `async fn sign_out(ctx: &Ctx<'_>) -> Result<SignOut, StoreError>`:
+  1. Plain load. An unreadable record is returned as its error; nothing is revoked or written (spec 8). No record or a `none` record: `NoSignIn`.
+  2. If it holds tokens: learn them, then revoke the refresh token with the account's client ID. A missing client ID or a failed discovery counts as not revoked. No lock is held.
+  3. Take the lock and call `Locked::sign_out`. Either way the tokens are now removed.
+  4. If the removed refresh token is not the one revoked in step 2, a refresh ran in between: learn the removed tokens and revoke that refresh token too. `revoked` is true only when the token that was removed was revoked.
+
+**Tests:**
+
+- `sign_out_revokes_then_removes_and_says_which`: over a `signed_in` record: the revocation form holds the refresh token, the hint and the client ID; the record is `signed_out` with no tokens, with `clients` and the account kept; `host-id` is unchanged; the result is `Removed { revoked: Some(true) }`. With revocation answering 503 four times the record is the same and the result is `Some(false)`. Over an `ended` record: `Removed { revoked: None }` and no request. Over no record: `NoSignIn`.
+- `a_token_rotated_during_sign_out_is_revoked_too`: the closure of `revocation_answer_after` writes a record with a new refresh token before answering. Both refresh tokens reached the revocation endpoint, and the record ends `signed_out`.
+- `sign_out_refuses_an_unreadable_record_and_revokes_nothing`: for each unreadable file, the error is returned, the bytes are unchanged, and the fake received nothing.
+- `tokens_go_only_to_the_stored_issuer_and_no_redirect_is_followed` (spec), part (d), added to the test in `refresh.rs` that Task 2e.2 wrote. The same three cases for `sign_out` and the revocation endpoint: a record whose `issuer` is another host is returned as `ForeignIssuer` and no server got a request; a revocation endpoint that answers 302 to a second mock server; a discovery document whose revocation endpoint is on the second server. In the last two the second server got no request, the tokens are still removed, and the result says revocation failed.
+
+**Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow chatgpt::refresh`.
+
+**Token safety.** The tokens are learned before the revocation request. The result holds only booleans. The tokens that `Locked::sign_out` returns are compared and dropped. Removal does not wait on the network: a failed revocation still clears the file.
+
+## 2e verification
+
+**The builder runs:**
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p fusor-tui -p fusor-code --features fusor-tui/test-rig,fusor-code/test-rig --all-targets -- -D warnings
+cargo build --locked --workspace --tests
+cargo build --locked --release -p fusor-code
+cargo test --locked -p fusor-code --bin fusor -- chatgpt:: credentials::
+git diff --stat -- Cargo.toml Cargo.lock crates/fusor-code/Cargo.toml crates/fusor-policy
+```
+
+The last command prints nothing.
+
+**Sandbox limits: left to the integrator:** the commit hook; `cargo test --locked -p fusor-code` in full; any `chatgpt::` test the sandbox could not run for want of a loopback socket, listed by name. After 2e merges, the first live run by the owner settles every row of "Protocol facts" and decision D11; that run needs the commands of step 5.
+
+## 2e: out of scope
+
+- Everything in "Out of scope for all of step 2" at the end of this plan.
+- Any change to `sign_in`, the listener, the ID token check or the guard tests.
+- Any change to `issuer.rs` outside its tests module, to the manifests or to the lock file.
+
+## 2e: how the reviewer checks it
+
+1. `REFRESH_REFUSALS` matches cell 3 of the integrator's table and is the only list that can end a sign-in, with `invalid_client`.
+2. In `refresh_within`: discovery comes before the lock; the record is loaded again under the lock; the lock is held across the one refresh request and nothing else on the network; a transient path writes nothing. `refresh_within` is the only private entry, and `refresh` only calls it.
 3. Comment out the re-read in step 5: `two_processes_refreshing_make_one_refresh_request` fails with two requests. Restore it.
 4. `end_if_holds` is the only code that writes `ended`. Case (c) of `a_refused_refresh_ends_the_sign_in_but_never_overwrites_a_sign_out` leaves the `signed_out` bytes in place.
-5. `refresh` and `sign_out` take `&Ctx`, so they can reach only the issuer their `IssuerClient` was built with; neither reads a URL from the record.
-6. `Access` has no `Debug`. `RefreshError` and `SignOut` hold no token.
-7. `sign_out` removes the tokens whether or not revocation succeeded, and writes nothing over an unreadable record.
-8. The four spec tests of this part exist under their names in `refresh.rs`. With 2a and 2b, all fourteen step 2 tests of the spec now exist.
-9. The two guard tests still pass and cover `refresh.rs`. No manifest, lock or policy change. `fusor --help` is unchanged.
-10. Nothing under "Out of scope" appears in the diff.
+5. A `signed_in` record with no client ID for its account gives `Ended(ClientDropped)` with no request and no write. No path sends an empty `client_id`.
+6. `refresh` and `sign_out` take `&Ctx`, so they can reach only the issuer their `IssuerClient` was built with; neither reads a URL from the record.
+7. `Access` has no `Debug`. `RefreshError` and `SignOut` hold no token.
+8. `sign_out` removes the tokens whether or not revocation succeeded, and writes nothing over an unreadable record.
+9. The four spec tests of this part exist under their names in `refresh.rs`, and `tokens_go_only_to_the_stored_issuer_and_no_redirect_is_followed` has all four parts. With 2b and 2d, all fourteen step 2 tests of the spec now exist, as the table "Where each spec test lives" says.
+10. The two guard tests still pass and cover `refresh.rs`. `IssuerClient::with_timeout` is inside the tests module of `issuer.rs`. No manifest, lock or policy change. `fusor --help` is unchanged.
+11. Nothing under "2e: out of scope" appears in the diff.
 
 ---
 
