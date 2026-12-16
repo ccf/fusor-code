@@ -1,0 +1,875 @@
+# Fusions, build step 2: the lead at another destination
+
+**Spec:** `docs/specs/2026-12-15-live-model-pairing.md`, "Build order", step 2. Read sections 3, 5 and 6 in full before building, and "To verify on the first live run". Step 1 is merged; its plans are `docs/plans/2026-12-15-fusion-picker-step-1.md` and `docs/plans/2026-12-16-fusion-picker-step-1c.md`. Where a step 1 plan and the merged code differ, the code wins.
+
+**Base commit:** `31d355a` on `main`. Every file and line reference below was checked against that commit.
+
+**What step 2 is.** Until now the lead can change model only inside its own provider. Step 2 lets a person move the lead to any model they have a key and a price for: another provider, or another upstream vendor at OpenRouter. It adds the rule for when such a change takes effect, the view of the history that the new model is sent, the provider client built at the change, and the picker and warning that name the new destination before anything is sent there.
+
+**Step 2 is split in five parts.** An honest count is about 4,000 changed lines, tests included. Each part below is one pull request. Each builds and passes alone, on the merge commit of the part before it. Each has its own file list, tasks, tests, commands and reviewer list.
+
+| Part | What | Code | Tests | Total |
+| --- | --- | --- | --- | --- |
+| 2a | The three builders' bytes pinned; the destination function | about 90 | about 420 | about 510 |
+| 2b | When a change takes effect: the next turn for another destination | about 110 | about 400 | about 510 |
+| 2c | The view of the history; each turn's own destination | about 260 | about 780 | about 1,040 |
+| 2d | The provider built at the change; cost across providers | about 260 | about 640 | about 900 |
+| 2e | Select lead across destinations; the warning's `Sent to` and `When` | about 330 | about 770 | about 1,100 |
+
+These figures already hold the 40 per cent that the parts of step 1 ran over their first counts. 2e is the largest. If it must be cut, its seam is between Task 11 and Task 12: after Task 11 alone the picker lists every provider, and Enter on a row at another provider is still refused as today.
+
+**Between the parts.** Every part leaves a session that works and says the truth.
+
+- After 2a nothing a person can see has changed.
+- After 2b a typed change of OpenRouter upstream vendor waits for the next turn, and the status line says `next turn`. What is sent is as today.
+- After 2c that change no longer sends the old vendor's reasoning to the new one.
+- After 2d the session can change provider, but nothing can ask it to: the chat still refuses another provider.
+- After 2e everything is on.
+
+Until 2e is merged, a typed change of OpenRouter vendor under 20,000 tokens is still not asked about. That is as today (the 1c plan, "Noted, not fixed"). It is the reason not to cut a release between 2b and 2e.
+
+**The rules step 1 set, which every part keeps.**
+
+- The chat keeps no copy of the session's model-change state. The model on screen comes from the session's events, in order (`App::show_model`, `app.rs:702`). A waiting change is read from the session's handle at each use (`Controls::waiting`, `commands.rs:49`). Whether a change goes to another destination is worked out from those two at each draw and each key.
+- A cost is never confirmed by a key not pressed for it. Enter and `c` answer the warning only after a second with no key (`models.rs:306` to `310`). Step 2 changes nothing in that rule. The warning for a new destination is under it too.
+- Nothing of the picker or the warning is left in the scrollback.
+
+## Spec corrections needed
+
+1. **Stats and replay already read the record.** The spec lists `fusor-code/src/stats.rs` for step 2, and says stats "reads a lead `model_switch` as it reads a resume record". Step 1 built that: `Summary::from_log` (`stats.rs:208` to `213`), the wasted-spend walk (`stats.rs:623` to `631`) and `billed_attempts` (`rebuild.rs:40` to `45`) all move to `to`'s provider at a lead `model_switch`. A test with a hand-written record holds it (`stats.rs:976`). Step 2 changes no code in `stats.rs`. It adds the end-to-end test the spec names, in the file's test module.
+2. **No message says where it was produced.** The spec says "the request builder sends a view of the history" and "only turns produced at another destination are affected". But `Message` holds a role and its blocks (`fusor-protocol/src/message.rs:19` to `22`), `ModelRequest` holds messages only (`fusor-provider/src/provider.rs:21` to `33`), and a `ModelTurn` record holds a bare model id. Step 2 adds one field to `ModelRequest`: each message's own destination. The session fills it as replies arrive. A replay works it out from the start, resume and lead `model_switch` records. No new record and no new field in the log is needed: the record that makes replay agree is step 1's `model_switch`.
+3. **The code has no id rules.** The spec's table sends a tool-call id unchanged "when it fits the new provider's id rules". No builder checks an id today. This plan sets one rule for the three providers (decision D8).
+4. **Launch has no function that builds a provider.** The spec says a provider is "built at the switch by launch's own code path". Launch builds its providers inline (`launch.rs:525` to `536`), after a key check that is also inline (`launch.rs:481` to `487`). 2d moves both into one function that launch and the change both call.
+5. **The session has one provider and no way to take another.** `Session.provider` (`session.rs:466`) is set once from `SessionDeps`. The handle's own doc comment says "the session keeps its provider" (`session.rs:396` to `400`). 2d lets a change carry its provider.
+6. **The code has no "turn".** The session loop runs request by request (`session.rs:1024`). This plan defines the start of a turn from the history (decision D2).
+7. **A test holds the session to the old rule.** `a_model_switch_between_openrouter_upstreams_resolves_the_tier_again` (`crates/fusor-agent/tests/hooks.rs:935`) changes the OpenRouter vendor between two tool rounds and expects the second request on the new vendor. The 1a plan kept that on purpose (its correction 2). 2b changes the test: the change now waits for the next turn.
+8. **The picker's vendor rule and the cache's differ.** The chat's own `vendor` takes the text before the first `/` (`models.rs:100` to `102`). The cache code first drops a leading `~`, the mark of a latest alias (`fusor-provider/src/cache.rs:20` to `22`). So `~anthropic/claude-opus-5.5` is the vendor `~anthropic` to the chat and Anthropic's to the cache. 2a makes one function, which drops the `~`.
+9. **"A new destination" is not defined.** Section 5 says a new destination changes the `Sent to` row and is never skipped. It does not say new to what. This plan reads it as: any destination other than the one the lead is at now (decision D19).
+10. **The spec's two `Sent to` forms differ for no reason.** It gives `OpenAI as well, from the next turn` and `OpenAI through OpenRouter as well`. This plan ends both with `, from the next turn` (decision D20).
+11. **The status line has two forms now.** The spec gives only `(Sonnet 5.5 next turn)`. Step 1 shows `(NAME next request)` (`status.rs:45`). Both stay: `next request` for a change inside the destination, `next turn` for one to another destination.
+12. **Step 2's file list is short.** It also needs: `crates/fusor-provider/src/{provider,lib}.rs` and two new files, `destination.rs` and `view.rs`; `crates/fusor-agent/src/{rebuild,live}.rs`; `crates/fusor-code/src/tui_cmd.rs`; `crates/fusor-tui/src/{lib,commands,app,status}.rs`; tests and one fixture in four crates; and `CHANGELOG.md`. `crates/fusor-code/src/headless.rs` is read and not changed.
+13. **The spec's golden test already half exists.** `request_bytes_are_unchanged_for_each_provider` (`crates/fusor-provider/tests/cache.rs:174`) pins a history of one tool round with no reasoning. The spec's `request_bytes_are_unchanged_without_a_switch` is new: it pins a history that holds every kind of block.
+14. **Two guards see more than the view.** The secret scan reads every block of the history, not the view (`scanning.rs:63`). The size estimate counts every block too (`size.rs:13`). So a secret in a dropped block still stops the request, and the size errs high. Both stay as they are.
+15. **Resume still goes back to the first model.** Launch resumes on the model in `meta.json` (`launch.rs:343`), and `check_resume_provider` compares with it (`session.rs:540`). Section 7 changes both in step 4. "Out of scope" says what a resume does until then.
+
+## What is there today
+
+- **The request.** `ModelRequest` (`provider.rs:21` to `33`) has the bare model id, the system blocks, the messages, the tools and four settings. It is built in two places in the session: the ordinary request (`session.rs:1095` to `1104`) and the summary's (`session.rs:1548` to `1557`). The replay builds a third (`rebuild.rs:89` to `98`). There are 30 literals of it in the workspace, 26 of them in test files.
+- **The Anthropic builder** sends the messages as they are: `"messages": req.messages` (`anthropic/request.rs:62`). Thinking, redacted thinking, every `extra` field and every `Raw` block go out as stored.
+- **The OpenAI builder** turns each message into input items (`push_items`, `openai/request.rs:88` to `166`). Assistant text and tool calls get their item id back from `extra["openai_item_id"]` (`with_id`, lines 75 to 80; `ITEM_ID_KEY`, line 20). Every `Raw` block is sent as it is (line 162): that is how an encrypted reasoning item is replayed. Thinking and redacted thinking are left out (line 163). The plan wire uses the same function (`build`, lines 192 to 251).
+- **The OpenRouter builder** makes one chat message per turn (`push_messages`, `openrouter/request.rs:86` to `144`). A `Raw` block whose type starts with `reasoning.` goes into `reasoning_details` (lines 47 to 51 and 113). Every other `Raw` block, thinking and redacted thinking are left out (lines 114 to 116). It reads no `extra`.
+- **Where the blocks come from.** The OpenAI reader stores each item's id under `openai_item_id` and keeps an item that is neither a message nor a call as `Raw` (`openai/sse.rs:76` to `80` and `121`). The OpenRouter reader stores reasoning details as `Raw` and gives its text and calls an empty `extra` (`openrouter/sse.rs:133` to `158`). A tool call's id is the provider's own: the OpenAI reader takes `call_id` (`openai/sse.rs:106`), the OpenRouter reader the call's `id` (`openrouter/sse.rs:120`).
+- **The session's history** is `Vec<Message>` (`session.rs:485`). Three places change it: `push_history` for a user or system message (`session.rs:2087` to `2114`), the reply (`session.rs:1321`) and a compaction (`replace_history`, `rebuild.rs:370` to `380`, called at `session.rs:1663`). A resumed session takes it from the replay (`session.rs:699`).
+- **The change.** `SwitchRequest` (`session.rs:347` to `361`) names the model and its settings. `ModelSwitch` (`session.rs:402` to `462`) holds one waiting change: `request` (420) replaces it, `cancel` (435) drops it, `waiting` (440) reads it. `switch_before_request` (`session.rs:836` to `900`) runs after the next user message is flushed (`session.rs:1076` to `1077`). It loops until nothing waits. It leaves a change waiting in one case today: a compaction is needed and the request is a resend (lines 856 to 858). `switch_model` (`session.rs:903` to `946`) applies a change or an undo and writes the record. The first request after a change is a trial: refused for size, it is undone and resent on the old model (`session.rs:1269` to `1280`, `Undo` at 388 to 394).
+- **Requests go out** on `self.provider` (`session.rs:1196` and `1567`).
+- **Launch** finds the keys once (`keys_and_scanner`, `launch.rs:201` to `205`; `provider_keys`, `headless.rs:282` to `299`). It builds only the lead's and the sidekick's providers (`launch.rs:465` to `470`), refuses a missing key (`launch.rs:481` to `487`), and wraps each client in the secret scan (`launch.rs:525` to `536`; `ScanningProvider`, `scanning.rs:21` to `24`). `build_provider` (`launch.rs:940` to `964`) picks the client and its default URL. The base URL and OpenRouter's zero-retention switch are read from user settings only (`settings.rs:642` to `648` and `668` to `674`). The supervisor gets a copy of the map (`launch.rs:615`) and wraps it again (`supervisor.rs:597` to `605`). The lead gets its one provider from the map (`launch.rs:550` to `553`).
+- **The chat's hand-over.** Launch passes the chat two closures, one for a model's cache intent and one for its compaction threshold (`launch.rs:828` to `835`; `TuiLaunch`, `fusor-tui/src/lib.rs:84` to `118`). `Chat::start` puts them in `Controls` (`lib.rs:688` to `703`; `commands.rs:24` to `44`).
+- **The command.** `commands::model` (`commands.rs:176` to `211`) parses the name. `change_model` (`commands.rs:215` to `237`) refuses another provider (lines 219 to 226), opens the warning when the session has answered a request and the history is 20,000 tokens or more (lines 227 to 235), and else calls `request_change` (`commands.rs:245` to `291`), which is the only place in the chat that builds a `SwitchRequest`.
+- **The picker.** `groups` (`models.rs:126` to `153`) gives one group: the lead's provider, and at OpenRouter the lead's vendor only. The cursor and the folds are keyed by provider (`models.rs:169` to `179`). The detail line ends `sent to WHERE, as now` (`models.rs:500` to `505`). The warning's `When` row is fixed text (`models.rs:1003`); its `Sent to` row adds `, as now` unless the vendor differs (`models.rs:991` to `996`).
+- **What the chat shows of a change.** The status line (`status.rs:43` to `47`, `app.rs:1009` to `1019`), `/status` (`commands.rs:402` to `404` and `419` to `422`), the note when a change takes effect and the note when it is dropped (`app.rs:822` to `866`).
+- **Tests.** The session's switch tests are in `crates/fusor-agent/tests/compact.rs`, with their harness (`session_on`, line 214; `Opts`, line 149; the two inboxes, lines 175 and 192). Many end with `assert_eq!(rebuild_requests(..), fake.requests())` (line 478 is one): the replay must rebuild the very requests the session sent. The chat's tests build a launch in one helper (`fusor-tui/src/tests.rs:77` to `156`). The terminal rig starts the program with `--model anthropic:claude-opus-5-5` and a scripted provider named by `FUSOR_FAKE_PROVIDER` (`crates/fusor-tui/tests/terminal.rs:1880` and `1895`; `launch.rs:472` to `480`).
+
+## Decisions the spec leaves open
+
+- **D1. A destination is a provider and a vendor.** The vendor is empty except at OpenRouter. There it is the model id without a leading `~`, up to its first `/`; an id with no `/` has the empty vendor. Reason: the spec's definition, with the cache code's alias rule (correction 8).
+- **D2. A turn starts at a request whose history ends in a user or system message, with no tool result since the last assistant message.** An empty history counts as a start. Reason: the spec's reason for the rule is that the last assistant message holds tool calls; this is the test for exactly that, and a replay can make it from the log.
+- **D3. After an interrupt in the middle of a tool round, the next request is not a start.** The interrupted calls are answered with error results in the same user message as the person's new text (`session.rs:1028` to `1041`). So a change to another destination made then waits one turn more. Reason: the last assistant message still holds tool calls. The status line keeps saying `next turn` until it applies.
+- **D4. A resend never applies a change to another destination.** A resend continues a paused or refused request. Reason: it is by definition not a start.
+- **D5. Each message's destination travels beside the messages**, in a new field `ModelRequest.origins`, index for index. A user or system message has none. A list shorter than the messages means none for the rest. Reason: `Message` is the log's and the Anthropic wire's own shape (`anthropic/request.rs:62`), so it cannot take a field.
+- **D6. Of a turn produced at another destination, the view keeps text, tool calls and nothing else.** Thinking, redacted thinking and every `Raw` block are dropped. `extra` is emptied on text and tool calls. Reason: every `Raw` block is the origin's own wire item (a reasoning item, a reasoning detail, a server tool block), and `extra` holds only what the origin's wire added; the one `extra` key any builder reads is the OpenAI item id, which the spec drops.
+- **D7. A turn left with no block is left out of the view.** Reason: an assistant message with no content is refused, and the OpenRouter builder already leaves one out (`openrouter/request.rs:121` to `123`).
+- **D8. One id rule for the three providers: 1 to 64 characters, each a letter, a digit, `_` or `-`.** An id that does not fit is replaced by `call_` and 16 hex digits: the 64-bit FNV-1a hash of the old id's bytes. Reason: it is the strictest rule known for any of the three, so an id that passes is safe everywhere; the hash needs no new dependency and gives the same id for the call and its result.
+- **D9. Ids are replaced only on calls of a turn produced at another destination, and on the results that answer them.** Reason: the spec's "only turns produced at another destination are affected". A provider's own ids go back to it untouched, whatever their shape.
+- **D10. The view is one function in `fusor-provider`, called first by each of the three builders.** The plan wire of the OpenAI builder uses it too. When no message is from another destination it borrows the messages and copies nothing. Reason: one rule, and the path with no change is the old code.
+- **D11. A change carries its provider client.** `SwitchRequest` gains an optional client. The chat sets it when the new model's provider is not the provider of the model on screen. The session checks it when the change takes effect. Reason: the session cannot build a client (it knows no keys or settings), and a map inside the session would be a second copy of launch's.
+- **D12. A change with no usable client is dropped, and the chat says so.** That is: no client given and the new model is at another provider than the session's model; or a client whose own provider is not the model's. Reason: a request must never reach a provider the model does not name. It can happen only when the chat's model is one event behind the session's.
+- **D13. The keys are the ones found at launch.** A key added while the chat runs is seen at the next launch. Reason: launch reads the environment and the credentials file once; the picker reads no file.
+- **D14. A client that cannot be built refuses the change with launch's own words**: ``set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup` ``. Reason: one wording for one fault.
+- **D15. An undo goes back to the old provider's client too.** `Undo` keeps it. Reason: the resend must go where the old model is.
+- **D16. Effort, limits and the profile stay as launched.** The cache intent and the compaction threshold are the new model's, from launch's two closures, as in step 1. Reason: effort following the pair is step 3.
+- **D17. Select lead lists the three built providers in a fixed order: Anthropic, OpenAI, OpenRouter.** A provider is listed when at least one of its models has a price row. OpenRouter is one group, as in the spec's mock; the vendor is on the detail line and in the warning. Reason: a group in which nothing could be chosen with any key tells the person nothing. It also leaves the screens of step 1's tests, which use a table of Anthropic rows only, as they are.
+- **D18. A provider with no key is one dim row that never opens**: `▸ OpenRouter (3 models)` with `no key` at the right. A filter does not open it. Its detail line gives the fix. Reason: the spec, section 1.
+- **D19. "A new destination" is any destination other than the lead's now.** The warning for it is never skipped: not under 20,000 tokens, and not before the first request. Reason: the spec's wording has no exception; the chat keeps no list of where the session has been; and before the first request is exactly when a wrong choice costs nothing to stop.
+- **D20. Wording.** Status line: `Opus 5.5 (GPT-6 Luna next turn)`. Warning: `  When       at the start of the next turn` and `  Sent to    OpenAI as well, from the next turn`, or `OpenAI through OpenRouter as well, from the next turn`. Picker detail line: `sent to OpenAI, from the next turn`. Notes and `/status`: see "What the person is told".
+- **D21. A `local:` model is not listed.** Typed, it gets the refusal `provider local is not available yet`. Reason: launch refuses it the same way (`headless.rs:222` to `230`).
+- **D22. The estimate is the same arithmetic for every provider.** Size times the new model's cache-write rate for its resolved tier. Reason: the price table has that rate for OpenAI and OpenRouter rows too.
+
+## The design the parts share
+
+### The destination
+
+A new file, `crates/fusor-provider/src/destination.rs`:
+
+```rust
+/// Where a model's requests are sent: its provider and, at OpenRouter, the upstream vendor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Destination {
+    pub provider: ProviderId,
+    /// Empty except at OpenRouter.
+    pub vendor: String,
+}
+
+impl Destination {
+    pub fn of(model: &ModelRef) -> Self;
+    pub fn at(provider: ProviderId, model: &str) -> Self;
+}
+```
+
+`of` calls `at`. `at` applies decision D1. `lib.rs` exports the type as `fusor_provider::Destination`. This is the one function. The session uses it for the turn rule and for each reply's origin. The builders use it for the view. The chat uses it for the picker's detail line, the warning's rows, the status line and the notes.
+
+### When a change takes effect
+
+In `switch_before_request` (`session.rs:836`), after the check for the model in use (lines 839 to 842) and before anything else:
+
+```rust
+let crosses = Destination::of(&request.model) != Destination::of(&self.cfg.model);
+if crosses && (resent || !self.at_turn_start()) {
+    break;
+}
+```
+
+`at_turn_start` is decision D2: walk the history back from its end to the last assistant message; true when the last message is not an assistant message and none of the messages walked holds a `ToolResult` block.
+
+What follows from it:
+
+- **Inside the destination** nothing changes: the two new lines are not reached.
+- **To another destination, in the middle of a turn,** the loop stops and the change stays in the slot. `waiting()` still returns it, so the status line shows it. `request` replaces it and `cancel` drops it, as for any waiting change. Choosing the model in use cancels it (`commands.rs:284` to `285`).
+- **A request in flight is never cancelled.** The change is looked at only when the next request is built. The reply in flight joins the history and is charged at the old model's price (`session.rs:1312` to `1321`).
+- **At the start of the next turn** the loop goes on as today: the size check, a compaction on the old model if asked or needed, the record, the trial.
+
+### The view of the history
+
+`ModelRequest` gains:
+
+```rust
+/// The destination that produced each message, index for index with `messages`. `None`,
+/// or no entry, for a message no model produced. Such a message is sent as it is.
+pub origins: Vec<Option<Destination>>,
+```
+
+A new file, `crates/fusor-provider/src/view.rs`, with one function:
+
+```rust
+pub(crate) fn messages(req: &ModelRequest, provider: ProviderId) -> Cow<'_, [Message]>
+```
+
+The request's own destination is `Destination::at(provider, &req.model)`. A message is **foreign** when it has an origin and the origin is not that destination. The rule, which is the spec's table:
+
+| Part of the history | Own turn, or no origin | Foreign turn |
+| --- | --- | --- |
+| Text | as stored | the text, with `extra` emptied |
+| Tool call | as stored | name and input as stored; `extra` emptied; the id by D8 |
+| Tool result | as stored, but for its id when the call's id was replaced | the same |
+| Thinking, redacted thinking | as stored | dropped |
+| `Raw` (reasoning items, reasoning details, anything else) | as stored | dropped |
+| A turn with nothing left | | left out |
+
+- With no foreign message the function returns `Cow::Borrowed(&req.messages)`.
+- Else it walks the messages once, in order. It keeps a map from each replaced id to its new id. A tool result anywhere after is given the new id when its `tool_use_id` is in the map.
+- The log is never read or written here. The session's history is never changed. So a later request to the first destination finds its own turns own again, and they go out as stored: thinking with its signature, reasoning items, item ids.
+
+Each builder calls it once and reads the result where it read `req.messages`:
+
+- `anthropic/request.rs:62`: `"messages": view::messages(req, ProviderId::Anthropic)`.
+- `openai/request.rs:201`: the loop runs over `view::messages(req, ProviderId::OpenAi).iter()`.
+- `openrouter/request.rs:163`: the loop runs over `view::messages(req, ProviderId::OpenRouter).iter()`.
+
+What each builder does with an own turn is untouched. So the OpenAI builder still leaves out thinking, and the OpenRouter builder still leaves out a `Raw` block that is not a reasoning detail, as today.
+
+**Who fills `origins`.**
+
+- The session keeps `origins: Vec<Option<Destination>>` beside `history`, the same length at all times. `push_history` adds `None` (`session.rs:2111`). The reply adds `Some(Destination::of(&self.cfg.model))` (`session.rs:1321`). A compaction replaces the first `n` with one `None`. The ordinary request sends a copy of the whole list. The summary's request sends the first `n` and one `None` for its instruction.
+- `replace_history` (`rebuild.rs:370`) takes the origins as a third list and splices it the same way, so the session and the replay cannot differ.
+- `Replay` (`rebuild.rs:114`) gains `origins` and the lead model in use. `step` (`rebuild.rs:204`) sets the lead at `SessionStarted`, `SessionResumed` and a `ModelSwitch` with `role: Lead`. A `HistoryMessage` adds `None`. An ordinary `ModelTurn` adds the lead's destination, or `None` when the log has named no model yet. `Turn` (`rebuild.rs:104`) carries the origins of its messages, and `rebuild_requests` (`rebuild.rs:89`) puts them in the request.
+- A resumed session takes the list from the replay with the history (`session.rs:699`).
+
+Every existing test that compares `rebuild_requests` with the requests the session sent now also proves that the replay's origins are the session's.
+
+### The provider at the change
+
+`SwitchRequest` gains:
+
+```rust
+/// The client for the new model's provider, when it is not the one the session uses.
+pub provider: Option<Arc<dyn Provider>>,
+```
+
+`SwitchRequest::new` sets it `None`. The struct stays `Clone`.
+
+In `switch_before_request`, after the turn rule and before the size check:
+
+- a client is given and its `id()` is the model's provider: usable;
+- none is given and the model's provider is `self.cfg.model.provider`: usable, the session keeps its client;
+- else: the change is taken out of the slot and dropped with the new `SwitchDrop::NoProvider` (D12). No summary is asked for, no record is written, nothing changes.
+
+`switch_model` (`session.rs:903`) puts a given client in `self.provider` and keeps the old one in `Undo`, which gains a `provider` field. The undo (`session.rs:1273` to `1277`) passes it back in its `SwitchRequest`. So the trial's resend goes to the old provider.
+
+Launch builds the client. In `crates/fusor-code/src/launch.rs`:
+
+```rust
+/// One provider client as every launch builds it: the key found at launch, the base URL
+/// and the zero-retention setting from user settings, inside the secret scan. An error is
+/// the sentence to show.
+fn scanned_provider(
+    provider: ProviderId,
+    keys: &ProviderKeys,
+    settings: &MergedSettings,
+    scanner: &Arc<Scanner>,
+) -> Result<Arc<dyn Provider>, String>
+```
+
+- No key: `Err` with the text launch prints today, less its `fusor: ` prefix (`launch.rs:484`).
+- `build_provider` fails (only `Local` does, `launch.rs:962`): `Err` with its text.
+- Launch's own loop (`launch.rs:525` to `536`) calls it. So does the closure below. There is no second way to build a client.
+
+`Launch` gains one field, handed to the chat as `TuiLaunch.providers`:
+
+```rust
+/// The provider clients a change of the lead may use.
+#[derive(Clone)]
+pub struct LeadProviders {
+    /// The providers with a key at launch.
+    pub keyed: BTreeSet<ProviderId>,
+    /// The client for a provider: launch's own when launch built one, else built now, once.
+    pub build: Arc<dyn Fn(ProviderId) -> Result<Arc<dyn Provider>, String> + Send + Sync>,
+}
+```
+
+The closure owns a copy of launch's map, the keys, the settings and the scanner. It returns the map's client when there is one. Else it calls `scanned_provider` and keeps the result in its own copy. The supervisor's map was copied earlier (`launch.rs:615`) and is never touched: a sidekick session gets the client its model names from that map, as today, and the lead's change reaches no sidekick.
+
+### Cost
+
+Nothing new is stored. After a change the session prices with the new model's row (`session.rs:911`), a failed attempt is logged with the full model reference (`session.rs:1150`), and a turn's cost is logged with the turn (`session.rs:1328`). A resume sums the logged costs and prices failures at the model the switch records name (`rebuild.rs:32` to `62`). Stats keys a turn at the provider the last lead record names (correction 1). 2d proves all three with a session that really changes provider.
+
+### What the person is told, and when
+
+Where the conversation and the code in it are sent changes with this step. Six things say so, four of them before anything is sent:
+
+| When | Where | Text |
+| --- | --- | --- |
+| Before choosing | The picker's detail line | `gpt-6-luna · 1,050k window · sent to OpenAI, from the next turn` |
+| Before the change is asked for | The warning, never skipped (D19) | `  When       at the start of the next turn` and `  Sent to    OpenAI as well, from the next turn` |
+| At the answer | A note in the chat | `model: openai:gpt-6-luna from the next turn. From then this conversation, and the code in it, is sent to OpenAI. It may have nothing cached there, so its first request may re-read the whole conversation.` |
+| While it waits | The status line and `/status` | `Opus 5.5 (GPT-6 Luna next turn)`; `next: openai:gpt-6-luna, from the next turn`; `code will go to: openai (lead gpt-6-luna)` |
+| When it takes effect | A note in the chat | `model: now openai:gpt-6-luna. This conversation is now sent to OpenAI.` |
+| After | `/status` | `code goes to: openai (lead gpt-6-luna)`, as today's line with the new model |
+
+After `c`, the note at the answer is `model: openai:gpt-6-luna from the next turn, after the conversation is compacted on anthropic:claude-opus-5-5. From then it is sent to OpenAI.` After an undo across destinations the existing note gains ` Nothing more is sent to OpenAI.` The names are `sent_to` of the destination: `Anthropic`, `OpenAI`, `OpenRouter`, or `OpenAI through OpenRouter`.
+
+**A repository's settings cannot cause it.**
+
+- A `SwitchRequest` is built in one place in the chat, `request_change` (`commands.rs:245`). It is reached from the typed command and from the picker's and the warning's keys, and from nowhere else. Commands run only from the person's input line (`commands::run`, `commands.rs:116`).
+- No setting is read after launch. Step 2 adds no settings key.
+- The client is built from the key found at launch and from two settings that are honoured only from the person's own file: the base URL (`settings.rs:644`) and OpenRouter's zero-retention switch (`settings.rs:670` to `672`).
+- Nothing switches on an error, a rate limit or a price. The one change the session makes by itself is the undo, which goes back to where the conversation already was.
+
+**Permissions do not move.** The permission mode, the sandbox setting, approvals, limits and routing are untouched. `crates/fusor-policy` is frozen. Do not touch it.
+
+---
+
+## Part 2a: the builders' bytes and the destination
+
+**Base:** `31d355a` on `main`.
+
+### Files
+
+| File | Change |
+| --- | --- |
+| `crates/fusor-provider/tests/request_pin.rs` (new) | The pin test. |
+| `crates/fusor-provider/tests/fixtures/request_pin.jsonl` (new) | Six lines of bytes, captured at the base commit. |
+| `crates/fusor-provider/src/destination.rs` (new) | `Destination`. |
+| `crates/fusor-provider/src/lib.rs` | `pub mod destination;` and `pub use destination::Destination;`. |
+| `crates/fusor-provider/tests/destination.rs` (new) | Its tests. |
+| `crates/fusor-tui/src/models.rs` | The private `vendor` is replaced by `Destination`. |
+| `crates/fusor-tui/src/models/tests.rs` | One test. |
+
+Nothing else. No builder file is in this part's diff. `crates/fusor-policy` is frozen.
+
+### Task 1: pin the three builders
+
+This task comes first, and is finished before any other file is touched. It follows `crates/fusor-provider/tests/openai_key_pin.rs`.
+
+**Change.** `request_pin.rs` builds one history that holds every kind of block, and sends it to every builder.
+
+The history, as `pin_history() -> Vec<Message>`:
+
+1. A user message with one text block.
+2. An assistant message with, in this order: a `Thinking` block with a signature; a `RedactedThinking` block; a `Raw` OpenAI reasoning item (`{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"}`); a `Raw` block of type `reasoning.text`; a `Raw` block of type `reasoning.encrypted`; a `Raw` block of an unknown type; a `Text` block whose `extra` holds `openai_item_id` and one other key; a `ToolUse` for `read` whose `extra` holds `openai_item_id`; a `ToolUse` for `apply_patch` whose `extra` holds `openai_item_id`; a `ToolUse` whose input is `{"__invalid_json__": "{\"path\": "}` (`INVALID_JSON_KEY`, `anthropic/sse.rs:20`) and whose `extra` is empty; a `ToolUse` whose id is `tool:0/read+1`; a `ToolUse` whose id is 70 characters long.
+3. A user message with a `ToolResult` for each of the five calls, one of them with `is_error: true`, then a text block.
+4. A system message with one text block.
+5. An assistant message with one text block and empty `extra`.
+6. A user message with one text block.
+
+The request around it is `pin_request()` of `openai_key_pin.rs` (lines 12 to 47), with these messages: two tools, one of them `apply_patch`, the long cache intent, a session key.
+
+The six fixture lines, in this order:
+
+| Line | Builder | Model |
+| --- | --- | --- |
+| 1 | `anthropic::build_body` | `claude-opus-5-5` |
+| 2 | `openai::build_body` | `gpt-6-luna` |
+| 3 | `openai::build_plan_body` | `gpt-6-luna` |
+| 4 | `openrouter::build_body`, `zdr` false | `anthropic/claude-opus-5.5` |
+| 5 | `openrouter::build_body`, `zdr` false | `openai/gpt-6-luna` |
+| 6 | `openrouter::build_body`, `zdr` true | `~anthropic/claude-opus-5.5` |
+
+**Capturing the fixture.** Write the test file first. Add a second, ignored test that writes the six lines, each `serde_json::to_vec` of a body, to the fixture file. Run it once. Delete it. The builders are not yet touched, so the lines are the base commit's bytes.
+
+**Test:** `request_bytes_are_unchanged_without_a_switch` (spec).
+
+- For each of the six, `serde_json::to_vec` of the body equals the fixture line, byte for byte. The file has exactly six lines.
+- Then, as `openai_key_pin.rs` does from line 133: a local mock server answers 401. One request is sent through `AnthropicProvider` and one through `OpenRouterProvider` (lines 1 and 4). For each, the body that arrived equals the fixture line, and the headers are the ones the provider sets: `x-api-key`, `anthropic-version` and `content-type` for Anthropic (`anthropic/mod.rs:99` to `116`); `authorization` and `content-type` for OpenRouter (`openrouter/mod.rs:106` to `120`). The OpenAI key path is already pinned on the wire by `api_key_request_bytes_are_unchanged`.
+
+This test is not edited again in step 2, except in 2c, which adds one field to its request literal and one test beside it.
+
+**Verify:** `cargo test -p fusor-provider --test request_pin`.
+
+### Task 2: the destination
+
+**Change.**
+
+- `destination.rs` as in "The destination".
+- In `crates/fusor-tui/src/models.rs`: delete `vendor` (lines 100 to 102). Rename the private `destination` (lines 112 to 117) to `sent_to(&Destination) -> String`, with the same two forms: `VENDOR through OpenRouter` when the vendor is not empty, else the provider's name. `groups` (line 128) and the warning's `Sent to` row (lines 991 to 996) compare `Destination::of` of the two models. What they show does not change, but for one case: a `~` alias now has its vendor's name.
+
+**Tests,** in `crates/fusor-provider/tests/destination.rs`:
+
+- `the_destination_is_the_provider_and_at_openrouter_the_vendor`: `anthropic:claude-opus-5-5` and `anthropic:claude-sonnet-5-5` are one destination. `openai:gpt-6-luna` is another. `openrouter:anthropic/claude-opus-5.5` and `openrouter:anthropic/claude-haiku-5.5` are one; `openrouter:openai/gpt-6-luna` is another; neither is `anthropic:` or `openai:`. A direct model's vendor is empty, even when its id holds a `/`.
+- `a_latest_alias_has_its_vendors_destination`: `openrouter:~anthropic/claude-opus-5.5` equals `openrouter:anthropic/claude-opus-5.5`.
+- `an_openrouter_id_with_no_slash_has_the_empty_vendor`: `openrouter:plain` equals `openrouter:other`, and neither equals `openrouter:openai/gpt-6-luna`.
+
+In `crates/fusor-tui/src/models/tests.rs`:
+
+- `an_alias_row_names_its_vendor`: with the lead `openrouter:~anthropic/claude-opus-5.5` and a price row for it, the detail line ends `sent to Anthropic through OpenRouter, as now`.
+
+Existing tests: none changes. `at_openrouter_the_picker_lists_only_the_leads_vendor` (`models/tests.rs:1042`) must pass as it is.
+
+**Verify:** `cargo test -p fusor-provider --test destination`, `cargo test -p fusor-tui --lib models::`.
+
+### Verifying 2a
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p fusor-tui -p fusor-code --features fusor-tui/test-rig,fusor-code/test-rig --all-targets -- -D warnings
+cargo build --workspace --tests
+cargo test -p fusor-provider
+cargo test -p fusor-tui --lib models::
+cargo test -p fusor-tui --lib -- --skip panel:: --skip landings:: --skip quit:: --skip resume::
+```
+
+The first two are the pre-commit hook (`.githooks/pre-commit`). The third is CI's second lint job; it also compiles the terminal rig's tests. `cargo test -p fusor-provider` starts mock servers on the local machine and makes no other connection. If the sandbox refuses a local port, say so in the hand-back.
+
+**The builder's sandbox cannot run** tests that start a process or need git. The integrator runs `cargo test -p fusor-tui --lib` as a whole. The builder cannot commit; the integrator commits through the hooks.
+
+### How the reviewer checks 2a
+
+1. The diff touches only the files in the table. No file under `src/anthropic`, `src/openai` or `src/openrouter` is in it.
+2. The fixture is the base commit's bytes: check out `31d355a`, copy in `request_pin.rs` and the fixture alone, and run the test. It passes.
+3. The history holds every block kind in the list, and the test compares bytes, not parsed values.
+4. `Destination` is the only place that reads a vendor out of a model id in `fusor-provider/src/destination.rs` and `fusor-tui/src/models.rs`. `cache.rs` is not changed.
+5. Reproduce one claim: stop dropping the `~` in `Destination::at`, and see `a_latest_alias_has_its_vendors_destination` fail.
+
+---
+
+## Part 2b: when a change takes effect
+
+**Base:** 2a's merge commit.
+
+### Files
+
+| File | Change |
+| --- | --- |
+| `crates/fusor-agent/src/session.rs` | `at_turn_start`; the two lines in `switch_before_request`; doc comments. |
+| `crates/fusor-agent/tests/compact.rs` | Tests, and one inbox for them. |
+| `crates/fusor-agent/tests/resume.rs` | One test (D3). |
+| `crates/fusor-agent/tests/hooks.rs` | One test changed (correction 7). |
+| `crates/fusor-tui/src/commands.rs` | `Controls::crosses`; `next turn` in the note and in `/status`. |
+| `crates/fusor-tui/src/app.rs` | `status_parts` passes the whole text for a waiting change. |
+| `crates/fusor-tui/src/status.rs` | `facts` shows that text. |
+| `crates/fusor-tui/src/models.rs` | `next turn` on the detail line, in the warning's `When` row and in its Esc hint. |
+| `crates/fusor-tui/src/tests.rs`, `src/commands/tests.rs`, `src/models/tests.rs` | Tests. |
+| `CHANGELOG.md` | One entry. |
+
+### Task 3: the turn rule
+
+**Change,** in `session.rs`:
+
+- `fn at_turn_start(&self) -> bool`, by decision D2.
+- The two lines of "When a change takes effect", in `switch_before_request` after line 842.
+- The doc comments of `ModelSwitch` (lines 396 to 400) and `switch_before_request` (lines 830 to 835) say when a change to another destination applies.
+
+**Tests,** in `crates/fusor-agent/tests/compact.rs`. Add two price rows to a copy of `prices()` (line 78), keyed `openrouter:anthropic/claude-opus-5.5` and `openrouter:openai/gpt-6-luna`, and a helper that starts a session on the first with a `FakeProvider::with_id(ProviderId::OpenRouter)`. `session_on` (line 214) always starts on the file's first model, so the helper needs its own call to `Session::new`. Add an inbox that runs an action at the first safe point, as `AtSafePoint` does (line 175), and answers the first end of turn with one human message, as `Waits` does (line 192).
+
+- `a_change_of_openrouter_upstream_waits_for_the_next_turn` (spec): the script is a tool call, `end("one")`, `end("two")`. The change to the OpenAI upstream is asked for at the first safe point, between the two requests of turn one. The three requests name the Anthropic upstream, the Anthropic upstream, the OpenAI upstream. After the second request `waiting()` still returns the new model. The log holds `ModelTurn`, `ModelTurn`, `ModelSwitch`, `ModelTurn` in that order. `rebuild_requests` equals the requests sent.
+- `a_change_inside_the_destination_still_applies_between_tool_rounds`: the same script, a change from `anthropic/claude-opus-5.5` to `anthropic/claude-haiku-5.5` (add its price row). The second request names the new model.
+- `a_waiting_change_of_destination_can_be_replaced_or_cancelled`: as above, then before the end of turn one: `cancel()` returns true and the third request names the old model, with no record. In a second run, a `request` for a model inside the destination replaces it and applies at the very next request.
+- `a_change_of_destination_made_before_the_first_request_applies_to_it`: asked for before `run`. The first request names the new model.
+- `after_a_tool_round_cut_short_a_change_of_destination_waits_one_more_turn` (D3), in `crates/fusor-agent/tests/resume.rs`, which needs no interrupt: a session that stopped with a tool call unanswered is resumed, so its history ends with the answering message (`session.rs:731` to `757`) and then the new prompt. The session is on the OpenRouter models of the tests above, with a fake of that provider. A change to the other vendor is asked for before `run`. The first request, which carries the error result and the prompt, names the old model. The first request of the turn after names the new one.
+- `a_resend_does_not_apply_a_change_of_destination` (D4): a reply that stops with `PauseTurn`, with the change asked for before it. The resend names the old model.
+
+Existing tests that must pass unchanged, and what each proves: `a_switch_writes_one_model_switch_record_when_it_takes_effect` (`compact.rs:413`): a change inside the destination still applies between two tool rounds of one turn. `switched_model_is_used_from_the_next_request` (`lead_loop.rs:2001`): one asked for before the first request applies to it. Every test from `compact.rs:481` to `1292`: the size check, the compaction, the trial and the undo are untouched.
+
+In `crates/fusor-agent/tests/hooks.rs`: `a_model_switch_between_openrouter_upstreams_resolves_the_tier_again` (line 935) changes. The change is now asked for before `run` and not from `before_call`; the script is one `end("done")`. It asserts that the one request, built with `openrouter::build_body`, has `prompt_cache_options.ttl` `12h`, and that the logged tier is `H12`. A second session, with no change, asserts `cache_control.ttl` `1h` and `H1`. Rename it `a_change_of_openrouter_upstream_resolves_the_tier_again`. The reason: the vendor change no longer applies between tool rounds; what the test is for, the tier, is still held.
+
+**Verify:** `cargo test -p fusor-agent --test compact`. Try `cargo test -p fusor-agent --test hooks a_change_of_openrouter_upstream`: that one test starts no process.
+
+### Task 4: the chat says `next turn`
+
+**Change.**
+
+- `Controls::crosses(&self, model: &ModelRef) -> bool`: `Destination::of(model) != Destination::of(&self.model)`.
+- `Status::facts` (`status.rs:43`): `next` is now the whole text in the brackets. `App::status_parts` (`app.rs:1013`) passes `NAME next turn` when the waiting change crosses, else `NAME next request`. The one other caller passes `None` (`tests.rs:1571`).
+- `request_change` (`commands.rs:274` to `283`): both notes say `from the next turn` in place of `from the next request` when the change crosses.
+- `status` (`commands.rs:403`): `next: REF, from the next turn` when it crosses.
+- `models.rs`: the detail line's `waits for the next request` (`WAITS`, line 421) is `waits for the next turn` for a row that crosses. The warning's `When` row (line 1003) is `at the start of the next turn` when the target crosses. The Esc hint (line 938) says `next turn` when the change that waits crosses.
+- `CHANGELOG.md`, under `[Unreleased]`, `Changed`: at OpenRouter, a change to a model of another upstream vendor now takes effect at the start of the next turn, not between two tool calls of the turn in progress; the status line shows it as `(NAME next turn)`.
+
+**Tests.** In `commands/tests.rs`, with a launch on the bundled price table and the lead `openrouter:anthropic/claude-opus-5.5`:
+
+- `the_status_line_says_next_turn_for_a_waiting_change_of_destination`: after `/model openrouter:openai/gpt-6-luna` the status line holds `Opus 5.5 (GPT-6 Luna next turn)`, the note holds `from the next turn`, and `/status` holds `next: openrouter:openai/gpt-6-luna, from the next turn`. After `/model openrouter:anthropic/claude-haiku-5.5` in its place, all three say `next request`.
+
+In `models/tests.rs`:
+
+- `the_warning_says_when_a_change_of_destination_takes_effect`: the row function with an OpenRouter lead and a target of another vendor gives `  When       at the start of the next turn`; with a target of the same vendor, `  When       at the next request`.
+- `a_waiting_row_of_another_destination_says_next_turn`.
+
+Existing tests: `the_warning_fits_10_rows_and_80_columns` (`models/tests.rs:2658` to `2672`) asserts only the `Sent to` row for the other vendor; it passes unchanged. `a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis` (line 1408) waits inside the vendor; unchanged. If another test fails, stop and report it.
+
+**Verify:** `cargo test -p fusor-tui --lib commands::`, `cargo test -p fusor-tui --lib models::`.
+
+### Verifying 2b
+
+The seven commands of 2a, and:
+
+```sh
+cargo test -p fusor-agent --lib
+cargo test -p fusor-agent --test compact --test rebuild --test resume
+cargo test -p fusor-tui --lib commands::
+```
+
+**Integrator only:**
+
+- `cargo test -p fusor-agent --test hooks --test lead_loop`: they run shell commands.
+- `cargo test -p fusor-supervisor`: it builds sessions on the changed `Session`.
+- `cargo test -p fusor-tui --lib` as a whole, and `cargo test -p fusor-tui --features test-rig --test terminal`.
+- `cargo test -p fusor-code` as a whole.
+
+### How the reviewer checks 2b
+
+1. In `session.rs` the diff is one function, two lines in `switch_before_request` and comments. The two lines come after the check for the model in use and before the threshold is read.
+2. `at_turn_start` reads only the history. It holds no flag.
+3. The chat holds nothing new: `crosses` is worked out from the model on screen and the model asked for at each use.
+4. No test of a change inside the destination changed.
+5. The `hooks.rs` test still asserts both tiers.
+6. Reproduce one claim: remove the two lines and see `a_change_of_openrouter_upstream_waits_for_the_next_turn` fail on the second request's model.
+
+---
+
+## Part 2c: the view of the history
+
+**Base:** 2b's merge commit.
+
+### Files
+
+| File | Change |
+| --- | --- |
+| `crates/fusor-provider/src/provider.rs` | `ModelRequest.origins`. |
+| `crates/fusor-provider/src/view.rs` (new) | `messages`, the id rule. |
+| `crates/fusor-provider/src/lib.rs` | `mod view;`. |
+| `crates/fusor-provider/src/{anthropic,openai,openrouter}/request.rs` | Each reads the view: one line in the first, the loop's source in the other two. |
+| `crates/fusor-provider/tests/view.rs` (new) | The view's tests. |
+| `crates/fusor-provider/tests/request_pin.rs` | The field in its literal; one test. |
+| `crates/fusor-agent/src/session.rs` | `origins` beside `history`. |
+| `crates/fusor-agent/src/rebuild.rs` | `Replay.origins`, the lead in use, `Turn.origins`, `replace_history`. |
+| `crates/fusor-agent/src/size.rs` | The field in its literal. |
+| `crates/fusor-agent/tests/{compact,rebuild,resume}.rs` | Tests; the field in the literal of `resume.rs`. |
+| `crates/fusor-agent/tests/hooks.rs`, `crates/fusor-provider/tests/{anthropic,cache,errors,openai,openai_key_pin,openrouter}.rs` | The field in each `ModelRequest` literal: `origins: Vec::new()`. Nothing else. |
+| `CHANGELOG.md` | One entry. |
+
+### Task 5: the view
+
+**Change.**
+
+- `ModelRequest.origins` as in "The view of the history". Add `origins: Vec::new()` to each of the 26 literals in the test files above. The four literals in `fusor-agent/src` (two in `session.rs`, one each in `rebuild.rs` and `size.rs`) are Task 6's.
+- `view.rs`: `messages` by the table, `fits(id: &str) -> bool` and `derived(id: &str) -> String` by D8. FNV-1a over the id's bytes: start `0xcbf29ce484222325`; for each byte, xor then multiply by `0x100000001b3`, wrapping. The new id is `format!("call_{hash:016x}")`.
+- The three builders read the view, as in "The view of the history". In the OpenAI builder the set of native patch calls (`patch_calls`, `openai/request.rs:200`) is filled from the view, so a replaced id pairs its call with its result.
+
+**Tests,** in `crates/fusor-provider/tests/view.rs`. One helper builds a request for a provider and model around a list of messages and origins. Three more name the destinations: `anthropic()`, `openai()`, `routed(vendor)`. The bodies are read as JSON.
+
+- `openai_reasoning_items_are_not_sent_to_anthropic` (spec): an assistant message with origin `openai()` holds a `Raw` reasoning item, text with an item id and a call with an item id. The Anthropic body's message has two blocks, the text and the call; no block has the type `reasoning`; the string `openai_item_id` and the item ids are nowhere in the body.
+- `anthropic_thinking_is_not_sent_to_openai_or_openrouter` (spec): an assistant message with origin `anthropic()` holds thinking, redacted thinking, text and a call. Neither the OpenAI body nor the OpenRouter body holds the thinking text, the signature or the redacted data. Both hold the text and the call.
+- `openrouter_reasoning_details_are_not_sent_to_anthropic_or_openai` (spec): origin `routed("anthropic")`, two `reasoning.*` blocks, text and a call. The Anthropic body and the OpenAI body hold no block or item whose type starts with `reasoning`. The OpenAI body is the case that changes: today it sends them (`openai/request.rs:162`).
+- `another_openrouter_vendor_is_another_destination`: the same message sent to `openrouter:openai/gpt-6-luna` has no `reasoning_details`. Sent to `openrouter:anthropic/claude-haiku-5.5` it has both, unchanged and in order.
+- `openai_item_ids_are_not_sent_to_another_destination`: the OpenAI key body for a message of origin `routed("openai")` that holds text with `openai_item_id` has no `id` and no `status` on the message item, and no `id` on the call.
+- `a_tool_call_and_its_result_keep_one_id_across_providers` (spec): a foreign assistant message with three calls: ids `tool:0/read+1`, a 70-character id, and `toolu_01A`; the next user message answers all three. For each of the three builders: the first two calls and their results carry `call_` and 16 hex digits; each result's id is its call's; the two new ids differ; neither old id is in the body; `toolu_01A` is unchanged on its call and its result. Sent to its own destination, the same request holds the two old ids unchanged.
+- `a_foreign_patch_call_and_its_result_stay_paired_on_the_key_wire`: a foreign `apply_patch` call with an id that does not fit, and its result. The OpenAI key body holds an `apply_patch_call` and an `apply_patch_call_output` with the same new `call_id`.
+- `switching_back_sends_the_original_blocks_again` (spec): five messages: user, an assistant turn of origin `anthropic()` with thinking and a signature, user, an assistant turn of origin `openai()` with a reasoning item and item ids, user. The Anthropic body's first assistant message equals that message as stored, signature included, and its second has no reasoning item. The OpenAI body holds the reasoning item and both item ids as stored, and no thinking. The request and its messages are compared before and after the two builds and are equal: the view changed nothing.
+- `a_turn_left_empty_by_the_view_is_left_out` (D7): a foreign assistant message of one thinking block. The Anthropic body has one message fewer and no message with empty content.
+- `a_message_with_no_origin_is_sent_as_it_is`: the pin's history with `origins` empty, with `origins` all `None`, and with `origins` shorter than the messages: the three bodies are equal for each builder.
+- `the_view_is_what_reaches_the_wire`: a local mock server; one request through `AnthropicProvider` whose history holds a foreign reasoning item. The body that arrived has no `reasoning` block.
+
+In `request_pin.rs`:
+
+- `request_bytes_are_unchanged_within_a_destination`: each of the six pinned requests, with every assistant message's origin set to the request's own destination, gives the fixture line byte for byte.
+- `request_bytes_are_unchanged_without_a_switch` passes with no change but the new field in its literal. The fixture file is not in this part's diff.
+
+**Verify:** `cargo test -p fusor-provider`.
+
+### Task 6: each turn's own destination
+
+**Change.**
+
+- `Session` gains `origins: Vec<Option<Destination>>`. It is filled as "Who fills `origins`" says: `push_history` (`session.rs:2111`), the reply (`session.rs:1321`), the compaction (`session.rs:1663`), the resumed history (`session.rs:699`). The two requests carry it (`session.rs:1095` and `1548`). Add a `debug_assert_eq!` of the two lengths where the ordinary request is built.
+- `rebuild.rs`: `Replay.origins` and `Replay.lead: Option<ModelRef>`; the new arms in `step`; `Turn.origins`; `rebuild_requests` passes it; `replace_history` takes the origins.
+- `size.rs:26`: `origins: Vec::new()`.
+- `CHANGELOG.md`: at OpenRouter, after a change to another upstream vendor, the first vendor's reasoning is no longer sent to the second. Text, tool calls and tool results are sent as before, and a change back sends the first vendor its own reasoning again.
+
+**Tests.** In `crates/fusor-agent/tests/compact.rs`, with the OpenRouter helper of 2b:
+
+- `each_reply_is_filed_under_the_destination_that_produced_it`: turn one on the Anthropic upstream with a tool round, then a change to the OpenAI upstream, then turn two. The last request's `origins` is `None` for each user message, the Anthropic destination for the two replies of turn one, and nothing for a message not yet answered. `rebuild_requests` equals the requests sent.
+- `a_change_back_sends_the_first_destinations_turns_as_they_were`: A, then B, then A again over three turns. `openrouter::build_body` of the last request holds the first turn's `reasoning_details` as the fake replied them, and none of the second turn's.
+- `a_summary_has_no_origin_and_its_request_carries_the_origins_it_summarises`: a requested compaction after a change. The summary's request has the origins of the messages it holds and `None` last. After it the session's first origin is `None`.
+
+In `crates/fusor-agent/tests/resume.rs`:
+
+- `a_resumed_session_rebuilds_each_turns_destination`: a session with a change, ended, then resumed. The first request after the resume carries the same origins for the old messages as the last request before it did.
+
+In `crates/fusor-agent/tests/rebuild.rs`:
+
+- `a_log_with_no_start_record_gives_no_origins`: a hand-written log of a `HistoryMessage` and a `ModelTurn`. The rebuilt request's origins are all `None`.
+
+Existing tests: every `assert_eq!(rebuild_requests(..), reqs)` must pass unchanged. They now also compare origins.
+
+**Verify:** `cargo test -p fusor-agent --lib`, `cargo test -p fusor-agent --test compact --test rebuild --test resume`.
+
+### Verifying 2c
+
+The seven commands of 2a and the three of 2b. **Integrator only:** the four of 2b.
+
+### How the reviewer checks 2c
+
+1. Each builder's diff is the one call to the view. What a builder does with an own turn did not change.
+2. `view::messages` borrows when no message is foreign. The log and the session's history are never written by it.
+3. The fixture file is not in the diff, and `request_bytes_are_unchanged_without_a_switch` changed only by the one field.
+4. The view is the table: thinking, redacted thinking and every `Raw` block dropped; `extra` emptied; ids by D8, on foreign calls and their results only.
+5. The session's `origins` changes in the same four places as `history`, and nowhere else. `replace_history` is the one function that splices both.
+6. The replay sets the lead at exactly three records: start, resume, and `ModelSwitch` with `role: Lead`. A sidekick record does not move it.
+7. Every test file outside the list in the table changed only by `origins: Vec::new()`.
+8. Reproduce one claim: keep `Raw` blocks of a foreign turn, and see `openrouter_reasoning_details_are_not_sent_to_anthropic_or_openai` fail. Or apply the id rule to own turns, and see `request_bytes_are_unchanged_within_a_destination` fail on the two odd ids.
+
+---
+
+## Part 2d: the provider at the change, and cost
+
+**Base:** 2c's merge commit.
+
+### Files
+
+| File | Change |
+| --- | --- |
+| `crates/fusor-agent/src/session.rs` | `SwitchRequest.provider`; the client check; `Undo.provider`; `switch_model` swaps the client. |
+| `crates/fusor-agent/src/live.rs` | `SwitchDrop::NoProvider`. |
+| `crates/fusor-agent/tests/compact.rs` | Tests. |
+| `crates/fusor-code/src/launch.rs` | `scanned_provider`; the closure; `Launch.providers`; the rig's second provider; tests. |
+| `crates/fusor-code/src/tui_cmd.rs` | Passes `providers` to the chat. |
+| `crates/fusor-code/src/stats.rs` | One test. No other change. |
+| `crates/fusor-tui/src/lib.rs` | `LeadProviders`; `TuiLaunch.providers`. |
+| `crates/fusor-tui/src/app.rs` | The note for `NoProvider`. |
+| `crates/fusor-tui/src/tests.rs`, `src/panel/tests.rs` | The field in the two `TuiLaunch` literals. |
+
+The chat does not use the clients yet. `Chat::start` binds the new field with `providers: _`, as it binds `fresh_screen` (`lib.rs:564`). 2e moves it into `Controls`.
+
+### Task 7: the session takes a client
+
+**Change,** as in "The provider at the change":
+
+- `SwitchRequest.provider` (`session.rs:347`), `None` in `new` (line 364).
+- The client check in `switch_before_request`, after the turn rule.
+- `SwitchDrop::NoProvider` (`live.rs:13`). The drop event carries the size and `limit: 0`.
+- `Undo.provider` (`session.rs:388`); `switch_model` (line 903) swaps the client; the undo passes the old one back (lines 1273 to 1277).
+- `app.rs:853`: the new arm. The note is `model: not changed to REF. No client was built for its provider; choose it again.`
+
+**Tests,** in `crates/fusor-agent/tests/compact.rs`. Add a price row `openai:gpt-6-luna` to the test table, with rates that differ from the first model's. A helper makes a second `FakeProvider::with_id(ProviderId::OpenAi)`.
+
+- `a_cross_provider_switch_waits_for_the_next_turn` (spec): the lead on the Anthropic fake; a tool round; the change to `openai:gpt-6-luna`, with the OpenAI fake as its client, asked for between the two requests of turn one. The Anthropic fake received two requests and the OpenAI fake none until turn two; then the OpenAI fake receives the third, which names `gpt-6-luna`. The log holds `ModelTurn`, `ModelTurn`, `ModelSwitch` from `anthropic:…` to `openai:gpt-6-luna`, `ModelTurn` with the bare id `gpt-6-luna`. The reply to the second request is in the third request's messages.
+- `a_request_in_flight_is_answered_and_billed_on_the_old_model`: in the same run, the second turn's cost in the log is `turn_cost` of the first model's row, and `spend_usd()` is that cost plus the first turn's plus the third's at the OpenAI row.
+- `a_change_with_no_client_for_its_provider_is_dropped` (D12): the same change with `provider: None`. No `ModelSwitch` is written, every request goes to the Anthropic fake and names the old model, `waiting()` is `None` afterwards, and the live channel carries `ModelSwitchDropped` with `NoProvider`. No summary was asked for, though `compact_always` was set.
+- `a_client_of_another_provider_than_the_models_is_refused`: the change names `openai:gpt-6-luna` and carries the Anthropic fake. Dropped the same way; the Anthropic fake receives no request that names `gpt-6-luna`.
+- `a_first_request_refused_for_size_goes_back_to_the_old_provider` (D15): the OpenAI fake answers its first request with `ContextOverflow`. The resend goes to the Anthropic fake and names the old model. The log holds two `ModelSwitch` records, there and back. The failed attempt's `ProviderError` names `openai:gpt-6-luna`.
+- `spend_restored_on_resume_equals_live_spend_after_a_cross_provider_switch`: after the run of the first test, a resumed session's `spend_usd()` equals the ended session's.
+- `a_change_back_to_the_first_provider_uses_the_client_it_is_given`: A, then OpenAI, then A again with the Anthropic fake as the client. The last request reaches the Anthropic fake.
+
+Existing tests: every one passes unchanged. No existing request carries a client, and each stays at its session's provider.
+
+**Verify:** `cargo test -p fusor-agent --test compact --test resume`.
+
+### Task 8: launch builds the client
+
+**Change,** in `crates/fusor-code/src/launch.rs`:
+
+- `scanned_provider`, as in "The provider at the change". Launch's loop (lines 525 to 536) calls it and prints its error as today: `fusor: ` and the text, exit code `USAGE`. The earlier key check (lines 481 to 487) stays where it is and takes its text from the same place, so a launch with no key stops before the prompt is read, as today.
+- `Launch.providers: fusor_tui::LeadProviders`. `keyed` is `keys.available()` (`headless.rs:268`). `build` is the closure. It is made after delegation has taken its copy of the map (`launch.rs:615`).
+- The terminal rig (`launch.rs:472` to `480`): when `FUSOR_FAKE_PROVIDER_OPENAI` is set, the closure returns for OpenAI a scripted `FakeProvider` with the id `OpenAi`, inside the scan, and `keyed` holds OpenAI. `scripted_provider` (line 907) gains the id as a parameter. Without that variable the rig's closure refuses every provider but the lead's.
+- `tui_cmd.rs:237`: `providers: launch.providers`.
+- `fusor-tui/src/lib.rs`: `LeadProviders`, exported; `TuiLaunch.providers`. The chat tests' helper (`tests.rs:137`) and the panel's (`panel/tests.rs:650`) pass an empty `keyed` and a closure that refuses.
+
+**Tests,** in the test module of `launch.rs` (line 989), on its `Fixture`. They build a git repository, so the integrator runs them.
+
+- `a_provider_built_at_the_switch_scans_its_requests_for_secrets` (spec): the process has keys for Anthropic and OpenAI and one more variable, `DEPLOY_TOKEN`, with a long value. An interactive launch on an Anthropic model. `(launch.providers.build)(ProviderId::OpenAi)` returns a client. A request whose user text holds that value fails with `ErrorClass::Invalid` and a message that starts `the request was not sent` and names `DEPLOY_TOKEN`. User settings point `providers.openai.baseUrl` at a local mock server: it received nothing.
+- `a_provider_built_at_the_switch_uses_the_users_base_url_and_key`: the same launch; a clean request through the built client reaches the mock server at `/v1/responses` with `authorization: Bearer` and the test key.
+- `a_provider_with_no_key_is_not_built_and_says_what_to_set`: with no OpenAI key, `build` returns `Err` whose text is ``set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup` ``, and `keyed` holds Anthropic only.
+- `the_leads_own_provider_is_launchs_client_and_is_built_once`: `build` for Anthropic returns the client `launch.deps.provider` holds (`Arc::ptr_eq`). Two calls for OpenAI return the same client.
+- `a_local_provider_is_refused`: `build(ProviderId::Local)` is `Err` with `provider local is not available yet`.
+
+No test sends a request to a provider's real endpoint. That a repository's file cannot set the base URL is held by the settings code and its own test (`settings.rs:644`; `provider_base_url_getter_checks_the_source_scope`, `settings.rs:1630`); the reviewer checks that `scanned_provider` reads the URL and the zero-retention switch through those two getters and from nowhere else.
+
+Existing tests: `both_launches_parse_the_models_and_refuse_an_unbuilt_provider` (line 1836) and `print_launch_is_unchanged` (line 1962) must pass unchanged.
+
+**Verify:** `cargo build -p fusor-code --tests`; the tests are the integrator's.
+
+### Task 9: cost across providers
+
+**Change.** None outside tests.
+
+**Test,** in the test module of `crates/fusor-code/src/stats.rs` (line 965):
+
+- `a_turn_after_a_cross_provider_switch_is_keyed_at_the_new_provider` (spec). A real session, not hand-written records. A store in a temporary directory, as `unlistable_sessions_make_wasted_spend_unknown` makes one (line 1125). `SessionDeps` built by hand with a `FakeProvider`, the bundled price table and no inbox, as `crates/fusor-agent/tests/compact.rs:222` to `252` builds one. The steps: a session on `anthropic:claude-opus-5-5` runs one turn and ends; it is reopened and resumed; before `run`, a change to `openai:gpt-6-luna` is asked for with a second fake as its client; `run` sends its one request, which is a turn's start, to the second fake. Then `Summary::from_session`:
+  - `models` has exactly the keys `anthropic:claude-opus-5-5` and `openai:gpt-6-luna`;
+  - each tally's cost is `turn_cost` of its own row for the usage the fake reported;
+  - `providers()` has the two subtotals;
+  - `total.cost_usd` is their sum, and equals the sum of `fusor_agent::billed_costs` over the log;
+  - no key is `anthropic:gpt-6-luna`.
+
+`a_turn_after_a_lead_model_switch_is_keyed_at_its_provider` (line 976) stays as it is.
+
+**Verify:** `cargo test -p fusor-code --lib stats::`.
+
+### Verifying 2d
+
+The seven commands of 2a, the three of 2b, and:
+
+```sh
+cargo build -p fusor-code --tests
+cargo test -p fusor-code --lib stats::
+```
+
+**Integrator only:** the four of 2b. `cargo test -p fusor-code` holds this part's launch tests.
+
+### How the reviewer checks 2d
+
+1. A client is built in one function. Launch's loop and the closure both call it. It reads the base URL and the zero-retention switch through `settings.base_url` and `settings.openrouter_zdr` and from nowhere else. Outside tests, nothing in `fusor-code` constructs a provider client but `build_provider`.
+2. Every client the closure returns is inside `ScanningProvider`.
+3. The closure's map is its own copy. The supervisor's map is copied before the closure is made and is not written after.
+4. The session uses a given client only when its `id()` is the model's provider, and keeps its own only when the model is at the session's provider. Every other case drops the change.
+5. The check comes before the size check, so a change that cannot apply asks for no summary.
+6. `Undo` holds the old client, and the undo's request passes it back.
+7. `stats.rs` changed only in its test module.
+8. The chat still refuses another provider (`commands.rs:219`): nothing can ask for a cross-provider change yet.
+9. Reproduce one claim: let `switch_model` keep the session's client always, and see `a_cross_provider_switch_waits_for_the_next_turn` fail because the third request reaches the Anthropic fake.
+10. The integrator's run of `cargo test -p fusor-code` is green.
+
+---
+
+## Part 2e: Select lead and the warning across destinations
+
+**Base:** 2d's merge commit.
+
+### Files
+
+| File | Change |
+| --- | --- |
+| `crates/fusor-tui/src/commands.rs` | `Controls.providers`; `usable`; `change_model` and `request_change`; `/status`; the help text. |
+| `crates/fusor-tui/src/lib.rs` | `Chat::start` puts `providers` in `Controls`. |
+| `crates/fusor-tui/src/models.rs` | The groups; the `no key` row; the detail line; the warning's `Sent to` row. |
+| `crates/fusor-tui/src/app.rs` | The notes when a change takes effect and when it is undone. |
+| `crates/fusor-tui/src/models/tests.rs`, `src/commands/tests.rs` | Tests. |
+| `crates/fusor-tui/tests/terminal.rs` | One rig test. |
+| `CHANGELOG.md`, `README.md` | One entry; one line. |
+
+### Task 10: the list
+
+**Change,** in `models.rs`:
+
+- `Controls` gains `providers: LeadProviders`, and `usable(&self, p: ProviderId) -> bool`: `p` is the provider of the model on screen, or `providers.keyed` holds it.
+- `groups(prices)` no longer takes the lead (D17). For each of Anthropic, OpenAI and OpenRouter, in that order: every names-table id at that provider in the table's order, then every other priced id at it, sorted. A provider with no priced model gives no group. A names-table id with no price row is still listed, with `no price`, in a group that has a priced model.
+- A group whose provider is not usable is one row (D18). `Picker::folded` (line 231) is true for it always, a filter or not. The row is ` ▸ NAME (N models)`, dim as a whole, with `no key` right-aligned to the width. Under a filter `N` counts the models that match, and the row stays while one matches.
+- On that row Left, Right and Enter do nothing, and the footer has no enter hint. The detail line is `NAME · no key · ` and the closure's refusal: ``OpenRouter · no key · set OPENROUTER_API_KEY to an OpenRouter API key, or run `fusor setup` ``. The closure builds nothing for a provider with no key, so this makes no client.
+- `expanded_height` (line 155) counts a usable group as its row and its models, and any other group as one row.
+- The detail line of a model row (lines 500 to 505) ends `sent to WHERE, as now` when the row's destination is the lead's, else `sent to WHERE, from the next turn`. `WHERE` is `sent_to`.
+
+The roomy screen at 100 columns by 30 rows, with the bundled price table, keys for Anthropic and OpenAI, the lead on Opus 5.5, just opened. It is 18 rows:
+
+```
+Select lead
+Enter uses your pick for this session only.
+
+  ▾ Anthropic
+    1. Fable 5.2         Most capable                                            $8 in / $40 out
+    2. Fable 5.1         Earlier Fable                                          $10 in / $50 out
+❯   3. Opus 5.5 ✓        For long coding work                                    $4 in / $20 out
+    4. Sonnet 5.5        Routine work, lower price                               $2 in / $10 out
+    5. Haiku 5.5         Fast and cheap                                     $0.10 in / $0.50 out
+
+  ▾ OpenAI
+    6. GPT-6 Luna        Fast and affordable                                $0.10 in / $0.50 out
+
+  ▸ OpenRouter (3 models)                                                                 no key
+
+claude-opus-5-5 · 1,000k window · sent to Anthropic, as now
+
+↑↓ move · ←→ fold · 1-9 jump · / filter · enter use this session · esc close
+```
+
+The rates are the bundled table's; the test reads them from the table.
+
+**Tests,** in `models/tests.rs`. A helper `wide_launch(e, keyed)`: the bundled price table, the lead `anthropic:claude-opus-5-5`, and `providers` with the given keyed set and a closure that returns a `FakeProvider` with the asked id for a keyed provider and launch's refusal text for any other.
+
+- `select_lead_lists_every_provider_with_a_priced_model`: keyed Anthropic and OpenAI. The area's 18 rows equal the screen above, row for row. The OpenRouter row is dim.
+- `a_provider_with_no_priced_model_is_not_listed` (D17): on `picker_prices()` (line 941), which holds Anthropic rows only, the list is one group and the roomy screen is the 13 rows `the_picker_shows_every_row_at_30_rows_by_100_columns` already compares.
+- `a_provider_with_no_key_does_not_open_and_says_what_to_set`: Down to the OpenRouter row. The detail line is the `no key` line above. The footer is `↑↓ move · ←→ fold · 1-9 jump · / filter · esc close`. Enter, Right and Left change nothing on the screen, and nothing waits.
+- `a_filter_does_not_open_a_provider_with_no_key`: `/luna` leaves `▾ OpenAI` with its one row and `▸ OpenRouter (1 model)` with `no key`; the title's right is `1 match`.
+- `with_a_key_openrouter_lists_every_vendor`: keyed OpenRouter too. The group holds Opus 5.5, GPT-6 Luna and Haiku 5.5, numbered 7 to 9. The detail line of its GPT-6 Luna row is `openai/gpt-6-luna · 1,050k window · sent to OpenAI through OpenRouter, from the next turn`.
+- `a_row_at_another_provider_says_where_it_is_sent`: the detail line of the direct GPT-6 Luna row ends `sent to OpenAI, from the next turn`; of the Sonnet 5.5 row, `sent to Anthropic, as now`.
+- `the_list_does_not_change_when_the_lead_moves`: with the picker open, a `ModelSwitched` event to `openai:gpt-6-luna` through `c.on_live`. The rows are the same; `✓` is on GPT-6 Luna; the detail lines swap their endings.
+- `numbers_run_through_open_providers_and_stop_at_nine` (line 1138) must pass unchanged.
+
+Existing tests that change, all in `models/tests.rs`, because the list no longer depends on the lead:
+
+| Test | Line | Change |
+| --- | --- | --- |
+| `at_openrouter_the_picker_lists_only_the_leads_vendor` | 1042 | Removed. `with_a_key_openrouter_lists_every_vendor` and the 2a test `an_openrouter_id_with_no_slash_has_the_empty_vendor` take its place. Keep its second half, the lead `openrouter:plain`, as `a_lead_with_no_vendor_says_sent_to_openrouter`. |
+| `a_bare_price_key_with_a_colon_is_listed` | 1802 | `groups` takes one argument. |
+| `the_detail_forms_fit_96_columns_for_the_longest_bundled_id` | 1361 | Its launch has the bundled table and the lead at OpenRouter, so two `no key` rows now stand above the OpenRouter group. Row indexes move; the detail texts do not. |
+| `a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis` | 1393 | The same. |
+| `a_change_of_vendor_under_the_open_picker_re_makes_the_list_and_the_area` | 1839 | Removed: a change of vendor no longer changes the list or its height. `the_list_does_not_change_when_the_lead_moves` takes its place, and also asserts the area's height is the same before and after. |
+| `uncut` (helper) | 2464 | Follows `visible_groups`. |
+
+Search the file for `routed_launch`, `groups(` and `OpenRouter` for any other. Change only what the new list forces, and say which in the hand-back.
+
+**Verify:** `cargo test -p fusor-tui --lib models::`.
+
+### Task 11: the warning's rows
+
+**Change,** in `models.rs`: the `Sent to` row (lines 991 to 996) is `WHERE, as now` when the target's destination is the lead's, else `WHERE as well, from the next turn` (D20). The `When` row is 2b's.
+
+The warning for a change from Opus 5.5 to GPT-6 Luna, at 80 columns. The figures are examples:
+
+```
+Change the lead to GPT-6 Luna?
+GPT-6 Luna may have no cache here: its first request may re-read everything.
+
+  History    100,000 tokens at $0.125 per million (30m cache write)
+  Estimate   up to about $0.01 to re-read this history, then cached reads
+  When       at the start of the next turn
+  Sent to    OpenAI as well, from the next turn
+  Kept       for this session only
+
+enter change · c compact first, then change · esc keep Opus 5.5
+```
+
+**Tests:**
+
+- `the_warning_names_a_new_destination`: the row function, lead `anthropic:claude-opus-5-5`. Target `openai:gpt-6-luna`: `  Sent to    OpenAI as well, from the next turn`. Target `openrouter:openai/gpt-6-luna`: `  Sent to    OpenAI through OpenRouter as well, from the next turn`. Target `anthropic:claude-sonnet-5-5`: `  Sent to    Anthropic, as now`. Each form fits 80 columns in 10 rows.
+- `the_warning_fits_10_rows_and_80_columns` (line 2658 to 2672) changes in one place: the expected row for the other vendor is `  Sent to    OpenAI through OpenRouter as well, from the next turn`, and the assertion that no row holds `as well` is kept for the same-vendor case only. The reason: step 1 left the wording for step 2 (the 1c plan, correction 9).
+
+**Verify:** `cargo test -p fusor-tui --lib models::`.
+
+### Task 12: asking, and the change
+
+**Change.**
+
+- `Chat::start` (`lib.rs:688`) puts `providers` in `Controls`.
+- `change_model` (`commands.rs:215`) becomes, in this order:
+  1. the model on screen: `request_change`, as today (it cancels a waiting change);
+  2. no price row: `request_change`, as today (the session refuses and the notice says so);
+  3. the model is at another provider than the model on screen: call `(ctl.providers.build)(next.provider)`. On `Err(why)` the notice is `not switched: ` and `why`, and nothing else happens: nothing waits, nothing is replaced, the picker stays open;
+  4. the change crosses (`Controls::crosses`), or the session has answered a request and the size is 20,000 or more: open the warning;
+  5. else `request_change`.
+
+  The refusal of another provider (lines 219 to 226) is gone.
+- `request_change` (`commands.rs:245`): when the model is at another provider than the model on screen, it calls `build` again, which returns the client made in step 3, and sets `SwitchRequest.provider`. On `Err` it writes the same notice and asks for nothing. A change inside the provider carries no client, as today.
+- The notes of "What the person is told": the two at the answer (`commands.rs:274` to `283`), the one when a change takes effect and the one after an undo (`app.rs:822` to `844`). `/status` (`commands.rs:419`) adds `code will go to: ` and `(ctl.text.destinations)(&next, ctl.sidekick.as_ref())` after `code goes to:` when a waiting change crosses.
+- `COMMANDS` (`commands.rs:57` to `60`): `/model` is `[name] choose the lead's model from a list, or switch to NAME: at once inside its provider, from the next turn at another`.
+- `CHANGELOG.md`: `/model` can now move the lead to a model at another provider, or at another upstream vendor at OpenRouter, when a key and a price are there. The list shows every provider; one with no key is dimmed with `no key`. Such a change always asks first, whatever the size of the conversation, and names where the conversation will be sent. It takes effect at the start of the next turn. The new provider is sent the text, tool calls and tool results of the conversation, not the first provider's reasoning. `/status` shows where code goes now and where it will go.
+- `README.md:116`: the `/model` row says the lead can move to any model with a key and a price.
+
+**Tests,** in `models/tests.rs` unless said, on `wide_launch`.
+
+- `a_new_destination_is_named_before_the_answer_at_any_size` (spec): before any request, `/model openai:gpt-6-luna`. The warning is open. Its rows hold `  When       at the start of the next turn` and `  Sent to    OpenAI as well, from the next turn`. Nothing waits and the fakes received nothing. After a pause and Enter: the change waits, the note is the one in the table, and once it takes effect the record has `confirmed` true. The same after a turn that reports 100 tokens. The same for `openrouter:openai/gpt-6-luna` from the lead `openrouter:anthropic/claude-opus-5.5`.
+- `a_change_inside_the_destination_is_still_not_asked_about_under_20000_tokens`: `/model claude-sonnet-5-5` in the same chats opens no warning. `a_short_history_switches_without_asking` must pass unchanged.
+- `an_enter_typed_with_the_command_does_not_confirm_a_new_destination`: the line `/model openai:gpt-6-luna` and its Enter, then a second Enter with no pause. The warning is still open and nothing waits. (The rule is step 1's, `models.rs:306` to `310`; this holds it for the warning that is never skipped.)
+- `esc_on_a_new_destination_changes_nothing`: nothing waits, no note, and the OpenAI fake was never built into a request.
+- `enter_on_another_providers_row_asks_and_then_waits_for_the_next_turn`: in the picker, Down to GPT-6 Luna, Enter: the warning opens over the picker. Pause, Enter: both close, the status line holds `Opus 5.5 (GPT-6 Luna next turn)`. After the next message the Anthropic fake has received nothing new and the OpenAI fake has received one request that names `gpt-6-luna` and carries the conversation so far.
+- `a_client_that_cannot_be_built_refuses_the_change` (spec section 3, "the switch is refused and nothing changes"): `/model openrouter:openai/gpt-6-luna` with no OpenRouter key. The notice is ``not switched: set OPENROUTER_API_KEY to an OpenRouter API key, or run `fusor setup` ``. No warning opened, nothing waits, and a change that was already waiting still waits.
+- `a_local_model_is_refused_with_launchs_words` (D21).
+- `the_chat_says_where_the_conversation_is_sent_when_the_change_takes_effect`: the `ModelSwitched` event to `openai:gpt-6-luna` writes `model: now openai:gpt-6-luna. This conversation is now sent to OpenAI.` An event inside the provider writes `model: now …` alone, as today. An undo across providers ends ` Nothing more is sent to OpenAI.`
+- `a_change_dropped_for_want_of_a_client_says_so`: the `ModelSwitchDropped` event with `NoProvider` writes the note of Task 7 and the status line goes back.
+
+In `commands/tests.rs`:
+
+- `status_says_where_code_goes_now_and_from_the_next_turn`: with the change waiting, `/status` holds `next: openai:gpt-6-luna, from the next turn`, `code goes to: anthropic (lead claude-opus-5-5)` and `code will go to: openai (lead gpt-6-luna)`, in the form the test's `destinations` stand-in gives (`tests.rs:171`). With a change inside the provider waiting, there is no `code will go to` line.
+- `choosing_the_model_in_use_cancels_a_waiting_change_of_destination`.
+
+Existing tests that change, in `models/tests.rs`: two places send `/model openrouter:openai/gpt-6-luna` from an Anthropic-upstream lead and expect it to wait at once (line 1082, in the test Task 10 removes; and line 1847, also removed). If any other test types a change of vendor, it now meets the warning: add a pause and Enter, and say which in the hand-back.
+
+In `tests/terminal.rs`, for the integrator: `the_lead_moves_to_another_provider_on_a_real_terminal`. Start the rig through `Rig::launch` (line 1846) with the extra variable `FUSOR_FAKE_PROVIDER_OPENAI` naming a second script of one text reply, `from luna`. Send a message and wait for `ready (`. Send `/model openai:gpt-6-luna` and Enter; `see("Change the lead to GPT-6 Luna?")`; the screen holds `OpenAI as well, from the next turn`. Wait more than a second; send Enter; `see("from the next turn")`; the status line holds `next turn`. Send a second message; `see("from luna")` and `see("This conversation is now sent to OpenAI.")`. The screen with its history holds no `Change the lead to` and no `Select lead`.
+
+**Verify:** `cargo test -p fusor-tui --lib models::`, `cargo test -p fusor-tui --lib commands::`.
+
+### Verifying 2e
+
+The seven commands of 2a and `cargo test -p fusor-tui --lib commands::`. **Integrator only:** the four of 2b. The terminal rig holds this part's one new test.
+
+### How the reviewer checks 2e
+
+1. `request_change` is still the only place that builds a `SwitchRequest`, and it sets a client only for a model at another provider than the model on screen.
+2. The order in `change_model` is the five steps. A client that cannot be built stops before the warning and before the session's handle is touched.
+3. The skip rule is one expression: crosses, or answered and 20,000 or more. No path to another destination goes round the warning.
+4. The warning for a new destination is answered only after the pause, like any warning. No new key answers it.
+5. The picker holds a cursor, the folds and the filter. `no key`, `✓`, `→`, the detail line's ending and the warning's two rows are worked out at each draw.
+6. A provider with no key never opens, with or without a filter, and its detail line makes no client.
+7. The 18-row test compares every row exactly. The 13-row test of step 1 passes unchanged.
+8. Each of the six lines of "What the person is told" is asserted by a test named in this part or in 2b.
+9. Reproduce one claim: drop `crosses` from the skip rule, and see `a_new_destination_is_named_before_the_answer_at_any_size` fail before any request.
+10. All eleven of the spec's step 2 tests exist by name: one in 2a, one in 2b, five in 2c, three in 2d, one in 2e.
+11. The integrator's run of the terminal rig is green.
+
+---
+
+## Out of scope for every part
+
+Do not start any of these.
+
+- **The sidekick.** Changing it, Select sidekick, the sidekick's message in the warning, each task's own model in the panel. They are step 3. No file under `crates/fusor-supervisor` is touched in step 2.
+- **Fusions.** Select fusion, slugs, the Lead and Sidekick rows, the range bar, the spark, the usage tally, the blended rate, the fusion on the status line, `via OpenRouter`. They are step 3.
+- **Effort following the pair, and the profile lookup.** Step 3. The lead keeps its launch effort after a change; the OpenAI and OpenRouter builders clamp it to the model as they do today (`openai/request.rs:55`, `openrouter/request.rs:31`).
+- **Saving.** The `s` key, Enter saving a default, `/model save`, `/model sidekick`, `/model A+B`, `--fusion`, and the settings keys. They are step 4. The three typed forms keep answering `not available in this build`.
+- **Resume across a change.** Step 4. Until then:
+  - a resume starts on the session's first model, at its first provider, as today (`launch.rs:343`);
+  - turns the session produced at another destination are in its history, and the replay gives each its origin, so they go out through the view: text, tool calls and results, without the other destination's reasoning;
+  - `--model` with a model at the provider the session moved to is still refused, with today's message (`session.rs:311` to `318`);
+  - a change that was waiting when the session ended is gone: it is in no record;
+  - the earlier spend is restored from the logged costs, at each provider's own prices.
+- **Models signed in to a plan.** Launch at this commit builds every provider from a key (`launch.rs:481` to `487`). The sign-in design adds its own entry to the closure when it lands.
+- **Carrying reasoning across destinations by summarising it.** The spec leaves it out.
+- **New models, price rows and name rows.** Step 5.
+- **`-p`.** It has no live change. `headless.rs` is not touched.
+- **`/compact`, the setup pages, `docs/headless.md`.**
+- **Anything in `crates/fusor-policy`.**
+
+## To verify on the first live run
+
+The spec's first five items are settled by step 2's first live run. No test in this plan makes a live call. Three more follow from decisions made here:
+
+1. That each of the three providers accepts a tool-call id of the form D8 allows, when another provider made it: an Anthropic `toolu_…` id as an OpenAI `call_id`, and the reverse.
+2. That OpenAI accepts an `apply_patch_call` input item with no `id`. A foreign patch call is sent so, because its item id is dropped.
+3. That an upstream at OpenRouter other than Anthropic's and OpenAI's accepts ids under D8. No such model is in the bundled table.
+
+If one fails, the trial request does not cover it: the request is refused as invalid, not as too long, and the turn stops with the provider's message. The person can change back with `/model`.
+
+## Noted, not fixed
+
+- A person who interrupts a tool round and then asks for a model at another destination waits one turn more than the status line suggests (D3).
+- The size shown in the warning counts the blocks the view will drop, so it errs high for a new destination (correction 14).
+- `/status` and `-p`'s line name a destination by provider only: `openrouter (lead openai/gpt-6-luna)` (`headless.rs:325` to `338`). The vendor is in the model id. The warning and the notes name the vendor in words.
+- A key added while the chat runs is not seen until the next launch (D13).
