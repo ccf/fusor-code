@@ -465,3 +465,41 @@ fn a_cut_stream_leaves_no_first_part_of_a_secret() {
     let out = stream_cut(&scanner, format!("{f}a known-val").as_bytes(), 0);
     assert_eq!(String::from_utf8(out).unwrap(), format!("{f}a "));
 }
+
+#[test]
+fn a_token_buffered_before_it_is_learned_is_still_redacted() {
+    let value = "!fake-value-0040-abcdefghijklmnopqrstuvwx";
+    let marker = "[redacted: chatgpt token]";
+
+    // A short prefix of the token is waiting in the open stream when it is learned.
+    let scanner = Scanner::empty();
+    let mut stream = scanner.stream();
+    let (left, right) = value.as_bytes().split_at(5);
+    let mut out = stream.push(b"head ");
+    out.extend(stream.push(left));
+    assert!(
+        !String::from_utf8_lossy(&out).contains("!fake"),
+        "the prefix is held back, not returned"
+    );
+    scanner.learn("chatgpt token", value);
+    out.extend(stream.push(right));
+    out.extend(stream.push(b" tail"));
+    let (tail, hits) = stream.finish();
+    out.extend(tail);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("head {marker} tail")
+    );
+    assert_eq!(hits.len(), 1);
+
+    // The whole token is waiting when it is learned, and only `finish` follows.
+    let scanner = Scanner::empty();
+    let mut stream = scanner.stream();
+    let mut out = stream.push(format!("head {value}").as_bytes());
+    assert!(!String::from_utf8_lossy(&out).contains("!fake"));
+    scanner.learn("chatgpt token", value);
+    let (tail, hits) = stream.finish();
+    out.extend(tail);
+    assert_eq!(String::from_utf8(out).unwrap(), format!("head {marker}"));
+    assert_eq!(hits.len(), 1);
+}
