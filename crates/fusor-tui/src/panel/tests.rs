@@ -379,6 +379,17 @@ impl Provider for Router {
         ProviderId::Anthropic
     }
 
+    /// The lead's access. The method has no request to route by, so it answers for the
+    /// lead, the role the session is launched as; every caller passes two metered fakes.
+    fn access(&self) -> fusor_provider::Access {
+        self.lead.access()
+    }
+
+    /// The lead's check, for the same reason as its access.
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        self.lead.check().await
+    }
+
     async fn stream(
         &self,
         req: &ModelRequest,

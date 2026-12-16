@@ -528,7 +528,7 @@ fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
             effort: Effort::Medium,
             cache_intent: CacheIntent::Long,
             cache_tier: CacheTier::H1,
-            max_tokens: 64_000,
+            max_tokens: Some(64_000),
             prefix: BlobRef {
                 sha256: "a".repeat(64),
                 len: 100,
@@ -550,6 +550,7 @@ fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
         cost_usd: cost,
         stop: StopReason::ToolUse,
         duration_ms: 1_000,
+        billing: None,
     };
     let mut lines = String::new();
     let events =
@@ -1979,7 +1980,7 @@ fn model_turn(model: &str, cost: Decimal) -> LogEvent {
             effort: Effort::Medium,
             cache_intent: CacheIntent::Long,
             cache_tier: CacheTier::H1,
-            max_tokens: 64_000,
+            max_tokens: Some(64_000),
             prefix: BlobRef {
                 sha256: "a".repeat(64),
                 len: 100,
@@ -2001,6 +2002,7 @@ fn model_turn(model: &str, cost: Decimal) -> LogEvent {
         cost_usd: cost,
         stop: StopReason::ToolUse,
         duration_ms: 1_000,
+        billing: None,
     }
 }
 
@@ -2037,6 +2039,7 @@ fn logged_spend_sums_lead_and_child_sessions() {
                 ..Usage::default()
             }),
             message: None,
+            billing: None,
         };
         write_events(
             dir.path(),

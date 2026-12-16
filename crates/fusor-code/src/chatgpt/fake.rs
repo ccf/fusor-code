@@ -365,6 +365,14 @@ impl FakeResponses {
         }
     }
 
+    pub(crate) async fn models(&self, body: Value) {
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&self.server)
+            .await;
+    }
+
     pub(crate) fn completed() -> ResponseTemplate {
         ResponseTemplate::new(200).set_body_raw(
             "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",

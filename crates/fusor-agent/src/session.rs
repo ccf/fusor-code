@@ -1181,6 +1181,7 @@ impl Session {
                                 .take(PROVIDER_MESSAGE_CHARS)
                                 .collect(),
                         ),
+                        billing: None,
                     };
                     if let Err(err) = store.append(lock, &ev) {
                         halted = Some(Halt::Log(err));
@@ -1353,6 +1354,7 @@ impl Session {
                 cost_usd: cost,
                 stop: stop.clone(),
                 duration_ms,
+                billing: None,
             })?;
             self.show(LiveEvent::TurnDone {
                 usage,
@@ -1624,6 +1626,7 @@ impl Session {
                             .take(PROVIDER_MESSAGE_CHARS)
                             .collect(),
                     ),
+                    billing: None,
                 })?;
                 None
             }
@@ -1638,6 +1641,7 @@ impl Session {
                     cost_usd: cost,
                     stop: stop.clone(),
                     duration_ms: millis(self.clock.now(), started),
+                    billing: None,
                 })?;
                 self.show(LiveEvent::TurnDone {
                     usage,
@@ -2197,7 +2201,7 @@ impl Session {
             effort: req.effort,
             cache_intent: req.cache_intent,
             cache_tier: family(self.cfg.model.provider, &req.model).resolve(req.cache_intent),
-            max_tokens: req.max_tokens,
+            max_tokens: Some(req.max_tokens),
             prefix: self.store.put_blob(&self.lock, &prefix_bytes(req))?,
             message_count: u32::try_from(req.messages.len()).unwrap_or(u32::MAX),
         })

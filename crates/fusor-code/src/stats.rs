@@ -1033,7 +1033,7 @@ mod tests {
                             effort: Effort::Medium,
                             cache_intent: CacheIntent::Long,
                             cache_tier: CacheTier::H12,
-                            max_tokens: 1000,
+                            max_tokens: Some(1000),
                             prefix: BlobRef {
                                 sha256: "00ff".into(),
                                 len: 42,
@@ -1051,6 +1051,7 @@ mod tests {
                         cost_usd: Decimal::ZERO,
                         stop: StopReason::EndTurn,
                         duration_ms: 10,
+                        billing: None,
                     },
                 ),
             ];

@@ -1073,6 +1073,174 @@ async fn volatile_env_facts_are_not_in_system_prompt() {
     assert!(user.contains("hello there"), "{user}");
 }
 
+/// The keys of a JSON object, in the order they were written.
+fn keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The fields a key session's failed attempt, turn and turn request are logged with.
+const ERROR_KEYS: [&str; 6] = ["type", "class", "attempt", "model", "usage", "message"];
+const TURN_KEYS: [&str; 8] = [
+    "type",
+    "model",
+    "request",
+    "message",
+    "usage",
+    "cost_usd",
+    "stop",
+    "duration_ms",
+];
+const REQUEST_KEYS: [&str; 6] = [
+    "effort",
+    "cache_intent",
+    "cache_tier",
+    "max_tokens",
+    "prefix",
+    "message_count",
+];
+
+#[tokio::test]
+async fn a_key_sessions_compaction_records_log_the_same_fields_as_before() {
+    // The threshold the compaction tests set: a prompt this large compacts at the next safe
+    // point.
+    const AT: u64 = 1_000;
+    let read = |id: &str, prompt: u64| {
+        turn_with(
+            vec![tool_use(id, "Read", json!({"file_path": "f.txt"}))],
+            StopReason::ToolUse,
+            Usage {
+                input: prompt,
+                output: 10,
+                ..Usage::default()
+            },
+        )
+    };
+    let e = env();
+    fs::write(e.root.join("f.txt"), "content\n").unwrap();
+    // The first summary attempt fails with an overload that still used tokens, so the
+    // compaction is retried at the next safe point, where the summary is accepted.
+    let script = vec![
+        read("r1", 2 * AT),
+        err(ErrorClass::Overloaded, Some(usage(7))),
+        read("r2", 3 * AT),
+        turn_with(
+            vec![text("the summary")],
+            StopReason::EndTurn,
+            Usage {
+                input: 3 * AT,
+                output: 50,
+                ..Usage::default()
+            },
+        ),
+        end("done"),
+    ];
+    let (mut s, b) = session(
+        &e,
+        script,
+        LeadConfig {
+            compact_at: Some(AT),
+            ..cfg()
+        },
+    );
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    assert_eq!(outcome, completed("done"));
+    assert_eq!(b.fake.requests().len(), 5);
+    let ev = events(&e.store, s.id());
+    let compactions = ev
+        .iter()
+        .filter(|event| matches!(event, LogEvent::CompactionStarted { .. }))
+        .count();
+    assert_eq!(compactions, 2, "{ev:?}");
+
+    let path = e
+        .base
+        .join("fusor/sessions")
+        .join(s.id().to_string())
+        .join("log.jsonl");
+    let log = fs::read_to_string(path).unwrap();
+    let records: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].take())
+        .filter(|event| event["type"] == "model_turn" || event["type"] == "provider_error")
+        .collect();
+    let types: Vec<_> = records
+        .iter()
+        .map(|r| r["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "model_turn",
+            "provider_error",
+            "model_turn",
+            "model_turn",
+            "model_turn"
+        ]
+    );
+    for record in &records {
+        if record["type"] == "provider_error" {
+            assert_eq!(keys(record), ERROR_KEYS, "{record}");
+        } else {
+            assert_eq!(keys(record), TURN_KEYS, "{record}");
+            assert_eq!(keys(&record["request"]), REQUEST_KEYS, "{record}");
+            assert_eq!(
+                record["request"]["max_tokens"],
+                json!(LeadConfig::DEFAULT_MAX_TOKENS),
+                "{record}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_key_session_logs_the_same_fields_and_charges_as_before() {
+    let e = env();
+    let script = vec![err(ErrorClass::Overloaded, Some(usage(7))), end("ok")];
+    let (deps, fake, _) = deps_with(
+        &e,
+        script,
+        policy(&e, PermissionMode::Default, true),
+        vec![],
+        None,
+        Arc::new(FakeClock::new()),
+    );
+    let meter = deps.meter.clone();
+    let mut s = Session::new(deps, cfg()).unwrap();
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+
+    let path = e
+        .base
+        .join("fusor/sessions")
+        .join(s.id().to_string())
+        .join("log.jsonl");
+    let log = fs::read_to_string(path).unwrap();
+    let events: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].take())
+        .filter(|event| event["type"] == "model_turn" || event["type"] == "provider_error")
+        .collect();
+    let [error, turn] = events.as_slice() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(keys(error), ERROR_KEYS);
+    assert_eq!(keys(turn), TURN_KEYS);
+    assert_eq!(keys(&turn["request"]), REQUEST_KEYS);
+    assert_eq!(turn["request"]["max_tokens"], requests[1].max_tokens);
+    let cost = turn_cost(&price(), &usage(10));
+    assert_eq!(turn["cost_usd"], json!(cost));
+    let total = turn_cost(&price(), &usage(7)) + cost;
+    assert_eq!(meter.spent(), total);
+    assert_eq!(s.spend_usd(), total);
+}
+
 #[tokio::test]
 async fn every_turn_logged_with_usage_and_cost() {
     let e = env();
@@ -1120,7 +1288,7 @@ async fn every_turn_logged_with_usage_and_cost() {
         assert_eq!(request.effort, Effort::Medium);
         assert_eq!(request.cache_intent, CacheIntent::Long);
         assert_eq!(request.cache_tier, CacheTier::H1);
-        assert_eq!(request.max_tokens, 64_000);
+        assert_eq!(request.max_tokens, Some(64_000));
         assert_eq!(request.message_count as usize, reqs[i].messages.len());
     }
     assert_eq!(turns[0].4, StopReason::ToolUse);
@@ -1167,6 +1335,7 @@ async fn failed_attempt_usage_counts_toward_spend() {
         model: Some(cfg().model),
         usage: Some(usage(2_400)),
         message: Some("scripted failure".into()),
+        billing: None,
     }));
 
     // Every attempt fails: each attempt's usage is charged once, and the final error is not
@@ -1431,6 +1600,14 @@ struct LogBreaker {
 impl fusor_provider::Provider for LogBreaker {
     fn id(&self) -> ProviderId {
         ProviderId::Anthropic
+    }
+
+    fn access(&self) -> fusor_provider::Access {
+        self.inner.access()
+    }
+
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        self.inner.check().await
     }
 
     async fn stream(

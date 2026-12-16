@@ -17,6 +17,7 @@ pub struct SpendMeter {
 struct State {
     spent: Decimal,
     limit: Option<Decimal>,
+    has_plan: bool,
 }
 
 impl SpendMeter {
@@ -25,6 +26,7 @@ impl SpendMeter {
             state: Mutex::new(State {
                 spent: Decimal::ZERO,
                 limit,
+                has_plan: false,
             }),
             parent,
         }
@@ -36,6 +38,19 @@ impl SpendMeter {
         if let Some(p) = &self.parent {
             p.charge(usd);
         }
+    }
+
+    /// Record plan usage here and on every meter above, without charging anything.
+    pub fn mark_plan(&self) {
+        self.lock().has_plan = true;
+        if let Some(p) = &self.parent {
+            p.mark_plan();
+        }
+    }
+
+    /// Whether any attempt under this meter was covered by the plan.
+    pub fn has_plan(&self) -> bool {
+        self.lock().has_plan
     }
 
     /// Everything charged to this meter, through it or through a meter below it.
@@ -98,6 +113,36 @@ mod tests {
         assert!(step.exhausted());
         assert!(attempt.exhausted());
         assert_eq!(step.spent(), d("0.60"));
+    }
+
+    #[test]
+    fn the_plan_flag_goes_up_the_chain_and_never_exhausts_a_meter() {
+        let session = Arc::new(SpendMeter::new(Some(d("1.00")), None));
+        let step = Arc::new(SpendMeter::new(Some(d("5.00")), Some(session.clone())));
+        let attempt = SpendMeter::new(Some(d("0.01")), Some(step.clone()));
+        let meters = [&attempt, step.as_ref(), session.as_ref()];
+        for meter in meters {
+            assert!(!meter.has_plan());
+            assert!(!meter.exhausted());
+        }
+        for _ in 0..2 {
+            attempt.mark_plan();
+            for meter in meters {
+                assert!(meter.has_plan());
+                assert_eq!(meter.spent(), Decimal::ZERO);
+                assert!(!meter.exhausted());
+            }
+        }
+
+        let zero = SpendMeter::new(Some(Decimal::ZERO), Some(session));
+        assert!(!zero.has_plan());
+        assert!(zero.exhausted());
+        zero.mark_plan();
+        assert!(zero.has_plan());
+        assert!(zero.exhausted());
+        assert_eq!(zero.spent(), Decimal::ZERO);
+        zero.raise(d("0.01"));
+        assert!(!zero.exhausted());
     }
 
     #[test]

@@ -104,6 +104,118 @@ fn a_new_usage_line_has_no_old_fields() {
     assert_eq!(usage.prompt_tokens(), 15);
 }
 
+fn metered_records() -> [LogEvent; 2] {
+    let usage = Usage {
+        input: 100,
+        cache_writes: writes(10, 20),
+        cache_read: 30,
+        output: 40,
+        thinking: Some(5),
+    };
+    [
+        LogEvent::ModelTurn {
+            model: "gpt-6-luna".into(),
+            request: RequestMeta {
+                effort: Effort::Medium,
+                cache_intent: CacheIntent::Long,
+                cache_tier: CacheTier::H12,
+                max_tokens: Some(4096),
+                prefix: BlobRef {
+                    sha256: "00ff".into(),
+                    len: 42,
+                },
+                message_count: 1,
+            },
+            message: Message {
+                role: Role::Assistant,
+                content: vec![],
+            },
+            usage,
+            cost_usd: Decimal::new(123, 4),
+            stop: StopReason::EndTurn,
+            duration_ms: 25,
+            billing: None,
+        },
+        LogEvent::ProviderError {
+            class: ErrorClass::Overloaded,
+            attempt: 2,
+            model: Some(ModelRef {
+                provider: ProviderId::OpenAi,
+                model: "gpt-6-luna".into(),
+            }),
+            usage: Some(usage),
+            message: Some("busy".into()),
+            billing: None,
+        },
+    ]
+}
+
+#[test]
+fn a_metered_record_is_unchanged() {
+    let lines = [
+        concat!(
+            r#"{"type":"model_turn","model":"gpt-6-luna","request":{"effort":"medium","#,
+            r#""cache_intent":"long","cache_tier":"12h","max_tokens":4096,"#,
+            r#""prefix":{"sha256":"00ff","len":42},"message_count":1},"#,
+            r#""message":{"role":"assistant","content":[]},"usage":{"input":100,"#,
+            r#""cache_writes":{"5m":10,"1h":20},"cache_read":30,"output":40,"thinking":5},"#,
+            r#""cost_usd":"0.0123","stop":"end_turn","duration_ms":25}"#,
+        ),
+        concat!(
+            r#"{"type":"provider_error","class":"overloaded","attempt":2,"#,
+            r#""model":{"provider":"openai","model":"gpt-6-luna"},"usage":{"input":100,"#,
+            r#""cache_writes":{"5m":10,"1h":20},"cache_read":30,"output":40,"thinking":5},"#,
+            r#""message":"busy"}"#,
+        ),
+    ];
+    for (event, line) in metered_records().into_iter().zip(lines) {
+        assert_eq!(serde_json::to_string(&event).unwrap(), line);
+        assert_eq!(serde_json::from_str::<LogEvent>(line).unwrap(), event);
+    }
+}
+
+#[test]
+fn a_plan_record_writes_its_mark_and_a_null_limit() {
+    use fusor_protocol::Billing;
+
+    let [mut turn, mut error] = metered_records();
+    let LogEvent::ModelTurn {
+        request, billing, ..
+    } = &mut turn
+    else {
+        unreachable!()
+    };
+    request.max_tokens = None;
+    request.cache_tier = CacheTier::Auto;
+    *billing = Some(Billing::Plan);
+    let LogEvent::ProviderError { billing, .. } = &mut error else {
+        unreachable!()
+    };
+    *billing = Some(Billing::Plan);
+
+    let request = &serde_json::to_value(&turn).unwrap()["request"];
+    assert_eq!(request["cache_intent"], "long");
+    assert_eq!(request["cache_tier"], "auto");
+    assert_eq!(request.get("max_tokens"), Some(&Value::Null));
+    for event in [turn, error] {
+        let line = serde_json::to_string(&event).unwrap();
+        assert!(line.ends_with(r#","billing":"plan"}"#), "{line}");
+        assert_eq!(serde_json::from_str::<LogEvent>(&line).unwrap(), event);
+    }
+}
+
+#[test]
+fn a_record_with_no_limit_key_is_refused() {
+    let mut turn = serde_json::to_value(&metered_records()[0]).unwrap();
+    turn["request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("max_tokens");
+    assert!(serde_json::from_value::<LogEvent>(turn.clone()).is_err());
+    turn["request"]["max_tokens"] = Value::Null;
+    assert!(serde_json::from_value::<LogEvent>(turn).is_ok());
+}
+
 fn old_cache_records() -> [(Value, &'static str); 2] {
     [("session_started", "meta"), ("model_turn", "request")].map(|(tag, field)| {
         let event = include_str!("fixtures/log_events.jsonl")
@@ -477,7 +589,7 @@ fn log_events_match_golden_lines() {
                 effort: Effort::XHigh,
                 cache_intent: CacheIntent::Short,
                 cache_tier: CacheTier::M5,
-                max_tokens: 64000,
+                max_tokens: Some(64000),
                 prefix: prefix.clone(),
                 message_count: 1,
             },
@@ -508,6 +620,7 @@ fn log_events_match_golden_lines() {
             cost_usd: Decimal::new(1234, 4),
             stop: StopReason::ToolUse,
             duration_ms: 900,
+            billing: None,
         },
         LogEvent::ToolCall {
             id: "toolu_1".into(),
@@ -534,6 +647,7 @@ fn log_events_match_golden_lines() {
             model: None,
             usage: None,
             message: None,
+            billing: None,
         },
         LogEvent::ProviderError {
             class: ErrorClass::Dropped,
@@ -547,6 +661,7 @@ fn log_events_match_golden_lines() {
                 thinking: None,
             }),
             message: None,
+            billing: None,
         },
         LogEvent::ProviderError {
             class: ErrorClass::Invalid,
@@ -554,6 +669,7 @@ fn log_events_match_golden_lines() {
             model: None,
             usage: None,
             message: Some("the request was not sent: it held the value of MY_TOKEN".into()),
+            billing: None,
         },
         LogEvent::SessionEnded {
             outcome: SessionOutcome::Paused {
@@ -667,6 +783,7 @@ fn the_two_plan_classes_have_snake_case_names() {
             model: None,
             usage: None,
             message: None,
+            billing: None,
         };
         let bytes = serde_json::to_vec(&event).unwrap();
         assert_eq!(serde_json::from_slice::<LogEvent>(&bytes).unwrap(), event);
@@ -694,6 +811,7 @@ fn failed_attempt_model_and_pointer_source_round_trip() {
                 ..Usage::default()
             }),
             message: None,
+            billing: None,
         },
         LogEvent::ToolResult {
             id: "toolu_1".into(),

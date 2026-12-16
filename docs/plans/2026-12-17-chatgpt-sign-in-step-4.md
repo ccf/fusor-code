@@ -721,6 +721,14 @@ The `cargo tree` line shows `fusor-provider` with no feature after it. The last 
 - A count of plan turns in the meter.
 - `access` on `HeldProvider`, or any provider but `OpenAiProvider` answering `Plan`.
 
+## 4a: found while building it
+
+Facts the later parts rely on:
+
+- **`FakeProvider::on_plan` exists only in a debug or test build.** It, the field behind it and `FakeProvider::access` are gated by `cfg(any(test, debug_assertions))`, because an integration test links a debug build of the library without `cfg(test)`. A release-mode test run (`cargo test --release`) of a crate whose tests call `on_plan` does not compile. CI runs the tests in debug, so every later part whose tests call it keeps those tests to debug runs.
+- **Until 4b merges, the run meter restored at a resume still counts marked records.** 4a changes `billed_attempts` and the session's own resumed spend, but the stats totals, the run meter restored at a resume and the eval sum are changed in 4b, by plan. Nothing can write a mark before 4e, so no figure is wrong today. **Nothing that writes a mark may land before 4b.**
+- **For 4c:** its restored-step test (`a_restored_plan_step_keeps_its_mark`) also asserts the restored share's dollars, with a marked record whose cost is not zero. See Task 4c's tests.
+
 ## 4a: how the reviewer checks it
 
 1. No manifest, lock, store, policy or supervisor change. On the committed branch, `git diff --stat <this part's base> -- <the paths of the last verification command>` prints nothing.
@@ -1026,7 +1034,7 @@ pub(crate) struct PlanState {
 **Tests.**
 
 - `a_plan_task_row_shows_plan_not_dollars`, in `panel/tests.rs`, with its `row` helper (line 52): a row with `on_plan` and no spend holds `plan` and no `$`; with spend `0.12` it holds `$0.1200 + plan`; without `on_plan` it is the text of `a_row_shows_id_title_state_model_spend_and_time` (line 72).
-- `a_restored_plan_step_keeps_its_mark`, in `tests/plan_access.rs`: after a restart from the journal, the row of a task whose session log has a marked turn has `on_plan`. The integrator's.
+- `a_restored_plan_step_keeps_its_mark`, in `tests/plan_access.rs`: after a restart from the journal, the row of a task whose session log has a marked turn has `on_plan`. The integrator's. **Found while building 4a:** the test also asserts the restored share's dollars, and the marked turn in that log carries a cost that is not zero (`9.99`, central design, 8), so a fold that counts the marked record shows in the share.
 
 **Run:** `cargo test --locked -p fusor-tui --lib -- a_plan_task_row a_row_shows`.
 

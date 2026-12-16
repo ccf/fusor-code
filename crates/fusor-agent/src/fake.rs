@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use fusor_protocol::{ContentBlock, ErrorClass, Message, ProviderId, Role, StopReason, Usage};
+#[cfg(any(test, debug_assertions))]
+use fusor_provider::Access;
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
 use futures::stream::{self, BoxStream, StreamExt};
 use tokio::sync::Semaphore;
@@ -26,6 +28,8 @@ pub struct ScriptedTurn {
 #[derive(Debug)]
 pub struct FakeProvider {
     id: ProviderId,
+    #[cfg(any(test, debug_assertions))]
+    on_plan: bool,
     script: Mutex<VecDeque<Result<ScriptedTurn, ProviderError>>>,
     requests: Mutex<Vec<ModelRequest>>,
 }
@@ -40,6 +44,8 @@ impl FakeProvider {
     pub fn new(script: Vec<Result<ScriptedTurn, ProviderError>>) -> Self {
         Self {
             id: ProviderId::Anthropic,
+            #[cfg(any(test, debug_assertions))]
+            on_plan: false,
             script: Mutex::new(script.into()),
             requests: Mutex::new(Vec::new()),
         }
@@ -48,6 +54,14 @@ impl FakeProvider {
     /// The same provider, reporting `id`, so a test can hold two apart.
     pub fn with_id(mut self, id: ProviderId) -> Self {
         self.id = id;
+        self
+    }
+
+    /// Stand in for plan access. Integration tests link a debug build of this crate
+    /// without `cfg(test)`.
+    #[cfg(any(test, debug_assertions))]
+    pub fn on_plan(mut self) -> Self {
+        self.on_plan = true;
         self
     }
 
@@ -185,6 +199,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Provider for FakeProvider {
     fn id(&self) -> ProviderId {
         self.id
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn access(&self) -> Access {
+        if self.on_plan {
+            Access::Plan
+        } else {
+            Access::Metered
+        }
     }
 
     async fn stream(

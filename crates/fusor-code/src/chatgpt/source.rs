@@ -1067,6 +1067,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_real_plan_provider_reports_plan_access_through_the_wrapper() {
+        use fusor_provider::Access;
+
+        let r = Rig::start(IN_DATE).await;
+        let responses = FakeResponses::start().await;
+        responses
+            .models(json!({"models": [
+                {"slug": "gpt-6-luna", "visibility": "list"},
+                {"slug": "hidden", "visibility": "hide"},
+                {"slug": "gpt-6-sol", "visibility": "list"}
+            ]}))
+            .await;
+        let provider = r.provider(&responses);
+        assert_eq!(provider.access(), Access::Plan);
+        assert_eq!(
+            provider.check().await.unwrap(),
+            Some(vec!["gpt-6-luna".into(), "gpt-6-sol".into()])
+        );
+        sent(&responses, &[OLD_ACCESS]).await;
+        r.no_requests().await;
+
+        let key = ScanningProvider {
+            inner: Arc::new(OpenAiProvider::new(
+                responses.uri().parse().unwrap(),
+                "fake-key".into(),
+            )),
+            scanner: r.scanner.clone(),
+        };
+        assert_eq!(key.access(), Access::Metered);
+    }
+
+    #[tokio::test]
     async fn a_401_refreshes_once_then_pauses_as_sign_in_ended() {
         for (expiry, second_401) in [(IN_DATE, false), (IN_DATE, true), (EXPIRED, false)] {
             let r = Rig::start(expiry).await;

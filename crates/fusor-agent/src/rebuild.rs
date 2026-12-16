@@ -17,7 +17,23 @@ use rust_decimal::Decimal;
 
 use crate::compact::instruction;
 
-/// The lead's billed attempts in log order, as priced by `fusor stats`. A completed
+/// Whether the log contains a turn or failed attempt covered by the plan.
+pub fn has_plan_records(log: &[LogRecord]) -> bool {
+    log.iter().any(|r| {
+        matches!(
+            r.event,
+            LogEvent::ModelTurn {
+                billing: Some(_),
+                ..
+            } | LogEvent::ProviderError {
+                billing: Some(_),
+                ..
+            }
+        )
+    })
+}
+
+/// The lead's metered attempts in log order, excluding plan records. A completed
 /// turn has its own logged cost. A failure with usage is priced at the model it logged,
 /// falling back to the lead's model in use at the time. Its cost is unknown if that
 /// model has no price.
@@ -44,10 +60,15 @@ pub fn billed_attempts<'a>(
                 to: model,
                 ..
             } => requested = Some(model),
-            LogEvent::ModelTurn { cost_usd, .. } => return Some((r, Some(*cost_usd))),
+            LogEvent::ModelTurn {
+                cost_usd,
+                billing: None,
+                ..
+            } => return Some((r, Some(*cost_usd))),
             LogEvent::ProviderError {
                 model,
                 usage: Some(usage),
+                billing: None,
                 ..
             } => {
                 let price = model
@@ -93,7 +114,8 @@ pub fn rebuild_requests(
             messages: turn.messages,
             origins: turn.origins,
             tools,
-            max_tokens: turn.request.max_tokens,
+            // A plan request sends no limit, so there is no number to recover.
+            max_tokens: turn.request.max_tokens.unwrap_or(0),
             effort: turn.request.effort,
             cache_intent: turn.request.cache_intent,
             session_key: Some(id.to_string()),

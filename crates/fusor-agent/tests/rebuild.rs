@@ -86,6 +86,7 @@ fn a_failure_with_no_model_after_a_lead_switch_is_priced_at_the_switched_model()
                     model: None,
                     usage: Some(usage),
                     message: None,
+                    billing: None,
                 },
             ),
         ];
@@ -93,6 +94,150 @@ fn a_failure_with_no_model_after_a_lead_switch_is_priced_at_the_switched_model()
             billed_costs(&log, &prices).collect::<Vec<_>>(),
             [Some(expected)]
         );
+    }
+}
+
+mod billing {
+    use fusor_agent::billed_costs;
+    use fusor_protocol::{
+        BlobRef, CacheIntent, CacheTier, Effort, ErrorClass, LogEvent, Message, ModelRef,
+        ProviderId, RequestMeta, Role, StopReason, Timestamp, Usage,
+    };
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
+    use fusor_store::LogRecord;
+    use rust_decimal::Decimal;
+
+    fn model(name: &str) -> ModelRef {
+        ModelRef {
+            provider: ProviderId::OpenAi,
+            model: name.into(),
+        }
+    }
+
+    fn turn(cost_usd: Decimal) -> LogEvent {
+        LogEvent::ModelTurn {
+            model: "gpt-6-luna".into(),
+            request: RequestMeta {
+                effort: Effort::Medium,
+                cache_intent: CacheIntent::Long,
+                cache_tier: CacheTier::H12,
+                max_tokens: Some(4096),
+                prefix: BlobRef {
+                    sha256: "00ff".into(),
+                    len: 42,
+                },
+                message_count: 1,
+            },
+            message: Message {
+                role: Role::Assistant,
+                content: vec![],
+            },
+            usage: Usage::default(),
+            cost_usd,
+            stop: StopReason::EndTurn,
+            duration_ms: 1,
+            billing: None,
+        }
+    }
+
+    fn failure(model: ModelRef, usage: Option<Usage>) -> LogEvent {
+        LogEvent::ProviderError {
+            class: ErrorClass::Overloaded,
+            attempt: 1,
+            model: Some(model),
+            usage,
+            message: None,
+            billing: None,
+        }
+    }
+
+    fn log(events: impl IntoIterator<Item = LogEvent>) -> Vec<LogRecord> {
+        events
+            .into_iter()
+            .enumerate()
+            .map(|(seq, event)| LogRecord {
+                seq: seq as u64,
+                ts: Timestamp::now(),
+                schema: 2,
+                event,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_key_logs_billed_costs_are_unchanged() {
+        let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+        let priced = model("gpt-6-luna");
+        let usage = Usage {
+            input: 10_000,
+            ..Usage::default()
+        };
+        let cost = turn_cost(prices.require_ref(&priced).unwrap(), &usage);
+        let log = log([
+            turn(Decimal::new(50, 2)),
+            failure(priced.clone(), Some(usage)),
+            failure(model("no-such-model"), Some(usage)),
+            failure(priced, None),
+        ]);
+        assert_eq!(
+            billed_costs(&log, &prices).collect::<Vec<_>>(),
+            [Some(Decimal::new(50, 2)), Some(cost), None]
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_prices_no_plan_attempt() {
+        use fusor_agent::has_plan_records;
+        use fusor_protocol::Billing;
+
+        let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+        let priced = model("gpt-6-luna");
+        let usage = Usage {
+            input: 10_000,
+            ..Usage::default()
+        };
+        let cost = turn_cost(prices.require_ref(&priced).unwrap(), &usage);
+        assert!(cost > Decimal::ZERO);
+        let metered = Decimal::new(50, 2);
+        // A nonzero cost catches a reader that ignores the mark.
+        let marked = Decimal::new(999, 2);
+        let mut records = log([
+            turn(metered),
+            turn(marked),
+            failure(priced.clone(), Some(usage)),
+            failure(model("no-such-model"), Some(usage)),
+            failure(priced, Some(usage)),
+        ]);
+        let unmarked = records.clone();
+        for record in &mut records[1..4] {
+            match &mut record.event {
+                LogEvent::ModelTurn { billing, .. } | LogEvent::ProviderError { billing, .. } => {
+                    *billing = Some(Billing::Plan);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let costs = billed_costs(&records, &prices).collect::<Vec<_>>();
+        assert_eq!(costs, [Some(metered), Some(cost)]);
+        let total: Decimal = costs.into_iter().flatten().sum();
+        assert_eq!(total, metered + cost);
+        let all = billed_costs(&unmarked, &prices).collect::<Vec<_>>();
+        assert_eq!(
+            all,
+            [Some(metered), Some(marked), Some(cost), None, Some(cost)]
+        );
+        assert_eq!(
+            all.into_iter().flatten().sum::<Decimal>(),
+            total + marked + cost
+        );
+        assert!(has_plan_records(&records));
+        assert!(has_plan_records(&records[1..2]));
+        assert!(has_plan_records(&records[2..3]));
+        assert!(!has_plan_records(&unmarked));
+        if let LogEvent::ProviderError { usage, .. } = &mut records[2].event {
+            *usage = None;
+        }
+        assert!(has_plan_records(&records[2..3]));
     }
 }
 
@@ -220,7 +365,7 @@ mod origins {
                     effort: Effort::Medium,
                     cache_intent: CacheIntent::Long,
                     cache_tier: CacheTier::H1,
-                    max_tokens: 1000,
+                    max_tokens: Some(1000),
                     prefix: prefix.clone(),
                     message_count: (2 * i + 1) as u32,
                 },
@@ -237,6 +382,7 @@ mod origins {
                 cost_usd: Default::default(),
                 stop: StopReason::EndTurn,
                 duration_ms: 0,
+                billing: None,
             });
         }
         rebuild_requests(&store, &id).unwrap()

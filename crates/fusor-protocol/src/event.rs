@@ -100,6 +100,13 @@ impl LoggedCache {
     }
 }
 
+/// How a request was paid for when it was not metered. Key requests omit the mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    Plan,
+}
+
 /// The settings of one model request.
 ///
 /// `prefix` is the blob of the request's `tools` and `system` JSON exactly as sent, and
@@ -109,7 +116,8 @@ pub struct RequestMeta {
     pub effort: Effort,
     pub cache_intent: CacheIntent,
     pub cache_tier: CacheTier,
-    pub max_tokens: u32,
+    /// The limit sent, or `null` when the request sent no limit.
+    pub max_tokens: Option<u32>,
     pub prefix: BlobRef,
     pub message_count: u32,
 }
@@ -121,7 +129,9 @@ impl<'de> Deserialize<'de> for RequestMeta {
             effort: Effort,
             #[serde(flatten)]
             cache: LoggedCache,
-            max_tokens: u32,
+            // Require the key even when its value is null.
+            #[serde(deserialize_with = "Option::deserialize")]
+            max_tokens: Option<u32>,
             prefix: BlobRef,
             message_count: u32,
         }
@@ -274,6 +284,8 @@ pub enum LogEvent {
         cost_usd: Decimal,
         stop: StopReason,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        billing: Option<Billing>,
     },
     ToolCall {
         id: String,
@@ -305,6 +317,8 @@ pub enum LogEvent {
         usage: Option<Usage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        billing: Option<Billing>,
     },
     SessionEnded {
         outcome: SessionOutcome,

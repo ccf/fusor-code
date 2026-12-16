@@ -32,7 +32,7 @@ use url::Url;
 use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
 use crate::errors::classify_openai;
 use crate::provider::{
-    ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids, wire_bytes,
+    Access, ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids, wire_bytes,
 };
 
 use plan::PlanAccess;
@@ -162,6 +162,13 @@ impl OpenAiProvider {
 impl Provider for OpenAiProvider {
     fn id(&self) -> ProviderId {
         ProviderId::OpenAi
+    }
+
+    fn access(&self) -> Access {
+        match &self.auth {
+            Auth::Key { .. } => Access::Metered,
+            Auth::Plan(_) => Access::Plan,
+        }
     }
 
     async fn stream(

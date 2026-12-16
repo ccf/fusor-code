@@ -712,6 +712,14 @@ impl Provider for DropsOnce {
         ProviderId::Anthropic
     }
 
+    fn access(&self) -> fusor_provider::Access {
+        self.then.access()
+    }
+
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        self.then.check().await
+    }
+
     async fn stream(
         &self,
         req: &fusor_provider::ModelRequest,
