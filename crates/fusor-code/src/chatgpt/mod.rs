@@ -20,6 +20,7 @@ pub(crate) mod idtoken;
 pub(crate) mod issuer;
 pub(crate) mod listener;
 pub(crate) mod random;
+pub(crate) mod token;
 
 #[cfg(test)]
 mod fake;
@@ -164,6 +165,28 @@ mod tests {
         let actual = Issuer::openai();
         assert_eq!(actual.as_str(), "https://auth.openai.com");
         assert_eq!(actual.as_str(), store::ISSUER);
+    }
+
+    #[test]
+    fn only_a_refusal_that_still_holds_ends_a_sign_in() {
+        let parts = code_parts();
+        // Every way to name the state: a glob import or an alias would hide one.
+        for (file, code) in &parts {
+            forbid(
+                file,
+                code,
+                &["State::*", "State::{", "State as", "= State;"],
+            );
+            let uses = usize::from(file == "store.rs") * 3;
+            assert_eq!(code.matches("State::Ended").count(), uses, "{file}");
+        }
+        let store = &parts["store.rs"];
+        // Reading and writing the record, and the one place that sets the state.
+        assert_eq!(store.matches("\"ended\" => State::Ended,").count(), 1);
+        assert_eq!(store.matches("State::Ended => \"ended\",").count(), 1);
+        let (_, body) = store.split_once("fn end_if_holds(").unwrap();
+        let (body, _) = body.split_once("fn ").unwrap_or((body, ""));
+        assert_eq!(body.matches("record.state = State::Ended;").count(), 1);
     }
 
     #[test]

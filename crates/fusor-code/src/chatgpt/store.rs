@@ -396,6 +396,47 @@ impl Locked {
             .map_err(|error| StoreError::Io { path, error })
     }
 
+    /// Keep a newly issued client ID even if the subsequent exchange fails.
+    pub(crate) fn set_pending_client(&self, client_id: &str) -> Result<(), StoreError> {
+        let mut record = self.load()?.unwrap_or(Record {
+            state: State::None,
+            account: None,
+            clients: BTreeMap::new(),
+            pending_client: None,
+            plan_usage: false,
+            notice_shown: false,
+            tokens: None,
+        });
+        record.pending_client = Some(client_id.to_owned());
+        self.write(&record)
+    }
+
+    /// A refusal must not overwrite a sign-out or a newer token pair.
+    pub(crate) fn end_if_holds(
+        &self,
+        refused_refresh_token: &str,
+        drop_client: bool,
+    ) -> Result<bool, StoreError> {
+        let Some(mut record) = self.load()? else {
+            return Ok(false);
+        };
+        if record.state != State::SignedIn
+            || record
+                .tokens
+                .as_ref()
+                .is_none_or(|tokens| tokens.refresh_token != refused_refresh_token)
+        {
+            return Ok(false);
+        }
+        record.state = State::Ended;
+        record.tokens = None;
+        if drop_client && let Some(account) = &record.account {
+            record.clients.remove(&account.sub);
+        }
+        self.write(&record)?;
+        Ok(true)
+    }
+
     /// Discard even an unreadable record under the lock already held, keeping the
     /// host ID and the lock file. Try both files before reporting the first failure.
     pub(crate) fn forget(self) -> Result<bool, StoreError> {
@@ -680,6 +721,79 @@ mod tests {
         drop(held);
         assert!(lock_within(home, wait).is_ok());
         assert!(!StoreError::Damaged { path: path(home) }.is_transient());
+    }
+
+    #[test]
+    fn a_pending_client_is_written_without_touching_the_sign_in() {
+        let dir = TempDir::new().unwrap();
+        let file = path(dir.path());
+        let locked = lock(dir.path()).unwrap();
+        let client = "fake-new-client";
+        let mut expected = empty_record();
+        expected.pending_client = Some(client.into());
+        locked.set_pending_client(client).unwrap();
+        assert!(locked.load().unwrap() == Some(expected));
+
+        let mut record = signed_in();
+        record.pending_client = Some("fake-old-client".into());
+        locked.write(&record).unwrap();
+        locked.set_pending_client(client).unwrap();
+        record.pending_client = Some(client.into());
+        assert!(locked.load().unwrap() == Some(record));
+
+        for (text, permissions, _) in unreadable() {
+            plant(&file, &text, permissions);
+            let expected = locked.load().err().unwrap();
+            let error = locked.set_pending_client(client).err().unwrap();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(fs::read(&file).unwrap(), text.as_bytes());
+            assert_eq!(mode(&file), permissions);
+        }
+    }
+
+    #[test]
+    fn a_sign_in_is_ended_only_while_it_still_holds_the_refused_token() {
+        let dir = TempDir::new().unwrap();
+        let file = path(dir.path());
+        let locked = lock(dir.path()).unwrap();
+        assert!(!locked.end_if_holds(REFRESH, true).unwrap());
+        assert!(!file.exists());
+
+        let mut record = signed_in();
+        record.clients.insert("second".into(), "fake-second".into());
+        record.pending_client = Some("fake-pending".into());
+        let mut signed_out = record.clone();
+        signed_out.state = State::SignedOut;
+        signed_out.tokens = None;
+        for (before, refused) in [
+            (empty_record(), REFRESH),
+            (signed_out, REFRESH),
+            (record.clone(), "fake-other-refresh"),
+        ] {
+            locked.write(&before).unwrap();
+            let bytes = fs::read(&file).unwrap();
+            assert!(!locked.end_if_holds(refused, true).unwrap());
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+
+        for drop_client in [false, true] {
+            locked.write(&record).unwrap();
+            assert!(locked.end_if_holds(REFRESH, drop_client).unwrap());
+            let mut expected = record.clone();
+            expected.state = State::Ended;
+            expected.tokens = None;
+            if drop_client {
+                expected.clients.remove("first");
+            }
+            assert!(locked.load().unwrap() == Some(expected));
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(!text.contains(ACCESS) && !text.contains(REFRESH));
+            assert!(!locked.end_if_holds(REFRESH, true).unwrap());
+            assert_eq!(fs::read(&file).unwrap(), text.as_bytes());
+        }
     }
 
     #[test]

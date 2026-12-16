@@ -6,7 +6,7 @@ use std::time::Duration;
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde_json::Value;
 use tokio::sync::OnceCell;
-use url::Url;
+use url::{Url, form_urlencoded};
 
 use super::store;
 
@@ -189,7 +189,7 @@ impl IssuerClient {
         if !self.issuer.owns(url) {
             return Err(HttpError::Other);
         }
-        let mut response = self
+        let response = self
             .http
             .get(url.clone())
             .send()
@@ -202,15 +202,67 @@ impl IssuerClient {
         if status != StatusCode::OK {
             return Err(HttpError::Status(status.as_u16()));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(HttpError::classify)? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
-                return Err(HttpError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_body(response).await?;
         serde_json::from_slice(&bytes).map_err(|_| HttpError::NotJson)
     }
+
+    pub(super) async fn post_form(
+        &self,
+        url: &Url,
+        pairs: &[(&str, &str)],
+    ) -> Result<(u16, Vec<u8>), HttpError> {
+        let response = self.send_form(url, pairs).await?;
+        Ok((response.status().as_u16(), read_body(response).await?))
+    }
+
+    // For revocation, which depends only on the status: a large or stalled
+    // body must not hide it. The body is never read.
+    pub(super) async fn post_form_status(
+        &self,
+        url: &Url,
+        pairs: &[(&str, &str)],
+    ) -> Result<u16, HttpError> {
+        Ok(self.send_form(url, pairs).await?.status().as_u16())
+    }
+
+    async fn send_form(
+        &self,
+        url: &Url,
+        pairs: &[(&str, &str)],
+    ) -> Result<reqwest::Response, HttpError> {
+        if !self.issuer.owns(url) {
+            return Err(HttpError::Other);
+        }
+        let body = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        let response = self
+            .http
+            .post(url.clone())
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(HttpError::classify)?;
+        if response.status().is_redirection() {
+            return Err(HttpError::Redirect);
+        }
+        Ok(response)
+    }
+}
+
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, HttpError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(HttpError::classify)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
+            return Err(HttpError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
