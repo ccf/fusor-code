@@ -14,6 +14,7 @@ mod editor;
 mod highlight;
 mod landings;
 mod markdown;
+mod models;
 mod panel;
 mod quit;
 mod render;

@@ -22,6 +22,7 @@ use crate::chat_inbox::{Steering, UserInput};
 use crate::commands::{self, Controls};
 use crate::complete::Files;
 use crate::editor::{Editor, History};
+use crate::models;
 use crate::status::{Status, pack};
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
@@ -882,8 +883,13 @@ impl App {
     /// What the chat is doing, then the session's facts.
     fn status_parts(&self) -> Vec<String> {
         let mut parts = vec![self.state()];
-        let next = self.ctl.as_ref().and_then(Controls::waiting);
-        parts.extend(self.status.facts(next.as_ref().map(|m| m.model.as_str())));
+        if let Some(ctl) = &self.ctl {
+            let model = models::name(&ctl.model);
+            let next = ctl.waiting().as_ref().map(models::name);
+            parts.extend(self.status.facts(&model, next.as_deref()));
+        } else {
+            parts.extend(self.status.facts(&self.status.model, None));
+        }
         parts
     }
 
