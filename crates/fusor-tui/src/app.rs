@@ -10,6 +10,7 @@ use fusor_agent::{
     Answer, Answered, ApprovalRequest, LiveEvent, Pause, SwitchDrop, TurnInterrupt, check_input,
 };
 use fusor_protocol::{CompactionReason, Decision, ErrorClass, ModelRef};
+use fusor_provider::Destination;
 use fusor_secrets::Scanner;
 use ratatui::style::Color;
 use tokio::sync::{mpsc, oneshot};
@@ -216,6 +217,12 @@ impl App {
     /// line typed on confirms a cost. Esc and Ctrl+C never wait: they only decline.
     pub fn answers_wait(&self, now: Instant) -> bool {
         typing(self.last_key.max(self.keys_back), now)
+    }
+
+    /// Keys queued behind a slow draw must not answer a newly visible question.
+    pub fn warning_visible(&mut self) {
+        self.keys_back = Some(Instant::now());
+        self.settling = true;
     }
 
     /// Whether the warning's answer row just stopped saying its keys wait, so the screen
@@ -820,7 +827,9 @@ impl App {
                 }
             }
             LiveEvent::ModelSwitched { from, to, undone } => {
-                let line = if let Some(class) = undone {
+                let destination = Destination::of(&to);
+                let crosses = destination != Destination::of(&from);
+                let mut line = if let Some(class) = &undone {
                     // What to fix, from the class alone: none of the provider's text.
                     let why = match class {
                         ErrorClass::Invalid => "refused the request as invalid",
@@ -852,6 +861,17 @@ impl App {
                 } else {
                     format!("model: now {to}")
                 };
+                if crosses {
+                    let sent = models::sent_to(&destination);
+                    if undone.is_some() {
+                        line.push_str(&format!(" This conversation is sent to {sent} again."));
+                    } else {
+                        line.push_str(&format!(". This conversation is now sent to {sent}."));
+                    }
+                    if let Some(warning) = &mut self.warning {
+                        warning.reset();
+                    }
+                }
                 // Events arrive in order, each with the session's model at that moment.
                 self.show_model(to);
                 self.transcript.aside_note(&line);
@@ -878,6 +898,12 @@ impl App {
                     SwitchDrop::CompactionFailed => {
                         "The conversation could not be compacted first.".into()
                     }
+                    SwitchDrop::Unconfirmed => format!(
+                        "The model in use changed after you chose it, so it would now send \
+                         this conversation somewhere you were not asked about. Choose {} \
+                         again to be asked.",
+                        models::name(&to)
+                    ),
                 };
                 self.transcript
                     .aside_note(&format!("model: not changed to {to}. {reason}"));

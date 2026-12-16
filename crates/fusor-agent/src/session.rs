@@ -368,6 +368,10 @@ pub struct SwitchRequest {
     pub fusion: Option<String>,
     pub profile: Option<String>,
     pub estimate_usd: Option<Decimal>,
+    /// A person answered the chat's warning for this change, with Enter or `c`. Written
+    /// to the record as given. A change to another destination than the model in use
+    /// when it would apply is dropped without it (`SwitchDrop::Unconfirmed`); one inside
+    /// the destination applies either way.
     pub confirmed: bool,
 }
 
@@ -410,8 +414,9 @@ struct Undo {
 /// A handle for a UI that does not own the running session. A change within the same
 /// destination applies at the next request (Ruling T11). A change to another destination
 /// waits for the start of the next turn. A model with no price is refused, as
-/// at launch. A change of provider must carry its client. The caller chooses the intent
-/// as at launch. The session resolves the tier for the new model.
+/// at launch. A change of provider must carry its client, and a change to another
+/// destination must be `confirmed`, or the session drops it. The caller chooses the
+/// intent as at launch. The session resolves the tier for the new model.
 #[derive(Clone)]
 pub struct ModelSwitch {
     prices: Arc<PriceTable>,
@@ -426,6 +431,7 @@ impl ModelSwitch {
     }
 
     /// Queue a change with the session's current threshold and no requested compaction.
+    /// It is not confirmed, so it changes the model only inside the destination.
     pub fn set(&self, model: ModelRef, cache_intent: CacheIntent) -> Result<(), PriceError> {
         self.queue(SwitchRequest::new(model, cache_intent, None), true)
     }
@@ -830,7 +836,9 @@ impl Session {
     }
 
     /// Queue a model and cache intent through [`ModelSwitch`], keeping the session's threshold.
-    /// A model with no price is refused and changes nothing (Ruling T11).
+    /// A model with no price is refused and changes nothing (Ruling T11). A model at
+    /// another destination is dropped when it would apply: only a confirmed request moves
+    /// the conversation.
     pub fn set_model(
         &mut self,
         model: ModelRef,
@@ -867,6 +875,23 @@ impl Session {
                 continue;
             }
             let crosses = Destination::of(&request.model) != Destination::of(&self.cfg.model);
+            // Consent to a new destination is the person's answer to the chat's warning,
+            // which the request carries as `confirmed`. The chat asks by comparing with
+            // the model it shows. The model in use here may be another by now: an undo
+            // went back while a change chosen inside the refused destination waited.
+            // Such a change is dropped, never applied, and the person chooses again.
+            if crosses && !request.confirmed {
+                if self.switch.finish(&pending) {
+                    self.show(LiveEvent::ModelSwitchDropped {
+                        to: request.model.clone(),
+                        kept: self.cfg.model.clone(),
+                        size: self.history_size(),
+                        limit: 0,
+                        why: SwitchDrop::Unconfirmed,
+                    });
+                }
+                continue;
+            }
             if crosses && !self.at_turn_start() {
                 break;
             }

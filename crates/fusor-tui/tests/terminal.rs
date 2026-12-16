@@ -256,6 +256,110 @@ fn the_warning_is_answered_on_a_real_terminal() {
 }
 
 #[test]
+fn the_lead_moves_to_another_provider_on_a_real_terminal() {
+    let home = Rig::home(false, vec![reply("from opus")]);
+    let luna = home.path().join("luna.json");
+    fs::write(
+        &luna,
+        serde_json::to_vec(&(false, vec![reply("from luna")])).unwrap(),
+    )
+    .unwrap();
+    let mut rig = Rig::launch(
+        open(100),
+        false,
+        home,
+        &[],
+        None,
+        &[("FUSOR_FAKE_PROVIDER_OPENAI", luna.to_str().unwrap())],
+    );
+    rig.send("start\r");
+    rig.see("from opus");
+    rig.see("ready (");
+    rig.send("/model openai:gpt-6-luna\r");
+    rig.see("Change the lead to GPT-6 Luna?");
+    rig.see("OpenAI as well, from the next turn");
+    // The answer row appears after a full second without a key.
+    rig.see("enter change");
+    rig.send("\r");
+    rig.see("Opus 5.5 (GPT-6 Luna next turn)");
+    rig.see("from the next turn");
+    rig.send("continue\r");
+    rig.see("from luna");
+    rig.see("This conversation is now sent to OpenAI.");
+    let history = rig.screen_with_history();
+    assert!(!history.contains("Change the lead to"), "{history}");
+    assert!(!history.contains("Select lead"), "{history}");
+    rig.quit();
+}
+
+/// A chat on Opus in a terminal of this size, with a second script for OpenAI.
+fn with_openai(cols: u16, rows: u16) -> Rig {
+    let home = Rig::home(false, vec![reply("from opus")]);
+    let luna = home.path().join("luna.json");
+    fs::write(
+        &luna,
+        serde_json::to_vec(&(false, vec![reply("from luna")])).unwrap(),
+    )
+    .unwrap();
+    Rig::launch(
+        open_size(cols, rows),
+        false,
+        home,
+        &[],
+        None,
+        &[("FUSOR_FAKE_PROVIDER_OPENAI", luna.to_str().unwrap())],
+    )
+}
+
+const SENT_TO_OPENAI: &str = "Sent to    OpenAI as well, from the next turn";
+const ASKED: &str = "GPT-6 Luna next turn";
+
+// On 7 rows the warning does not fit, and what is written above the area leaves the
+// screen at once. The row that names where the conversation goes stays in the area, and
+// `screen` holds only what the terminal shows: none of its scrollback.
+#[test]
+fn a_short_terminal_shows_where_the_conversation_goes_before_it_takes_the_answer() {
+    let mut rig = with_openai(80, 7);
+    rig.send("/model gpt-6-luna\r");
+    rig.see("Change the lead to GPT-6 Luna?");
+    rig.see(SENT_TO_OPENAI);
+    // The answer row appears after a full second without a key.
+    rig.see("enter change");
+    let screen = rig.screen();
+    assert!(screen.contains(SENT_TO_OPENAI), "{screen}");
+    let history = rig.screen_with_history();
+    assert!(!history.contains(ASKED), "{history}");
+    rig.send("\r");
+    rig.see(ASKED);
+    rig.quit();
+}
+
+// Two rows cannot hold the title, the `Sent to` row and the answers. Enter is not taken
+// there, however long the person waits, and is taken once the window shows the row.
+#[test]
+fn a_terminal_too_small_to_show_where_the_conversation_goes_takes_no_answer() {
+    let mut rig = with_openai(80, 2);
+    rig.send("/model gpt-6-luna\r");
+    rig.see("window too small to confirm · esc keep Opus 5.5");
+    for answer in ["\r", "c"] {
+        rig.settle(Duration::from_millis(1300));
+        rig.send(answer);
+        rig.settle(Duration::from_millis(300));
+        let history = rig.screen_with_history();
+        assert!(!history.contains(ASKED), "{history}");
+        assert!(!history.contains("Compacting"), "{history}");
+        let screen = rig.screen();
+        assert!(screen.contains("window too small to confirm"), "{screen}");
+    }
+    rig.resize(80, 7);
+    rig.see(SENT_TO_OPENAI);
+    rig.see("enter change");
+    rig.send("\r");
+    rig.see(ASKED);
+    rig.quit();
+}
+
+#[test]
 fn a_line_typed_on_after_a_model_change_answers_nothing_on_a_real_terminal() {
     let mut rig = before_the_warning();
     // One write, as from a person who types on without looking up. The `c` of "check" does
@@ -1402,8 +1506,9 @@ fn long_reply() -> String {
         .join("\n")
 }
 
-/// A 120 by 24 pane with a reply longer than it, then the picker over it.
-fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String)> {
+/// A 120 by 24 pane with a reply longer than it, then the picker over it: the rig, the pane
+/// before the picker opened and the pane with it open.
+fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String, String)> {
     let mut rig = Rig::tmux_sized(120, 24, vec![reply(&long_reply())])?;
     rig.send("start\r");
     rig.pane_shows("the reply", |pane| {
@@ -1412,19 +1517,49 @@ fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String)> {
     let before = rig.pane();
     rig.send("/model\r");
     rig.pane_shows("the picker", |pane| pane.contains("❯   2. Opus 5.5"));
-    Some((rig, before))
+    let open = rig.pane();
+    Some((rig, before, open))
 }
 
-/// The pane after the picker opened over a full screen and closed: the picker is two rows
-/// taller than the chat's own area, which keeps its top when the picker closes.
-fn closed_over(before: &str) -> String {
-    let rows = before.lines().skip(2).chain(["", ""]);
+/// The pane after the picker opened over a full screen and closed. The picker is taller than
+/// the chat's own area, so opening it moved that many rows of the reply into the history,
+/// which a program cannot pull back. The chat's area keeps its top when the picker closes,
+/// and the picker's extra rows are blank below it. Both heights are read from the panes, so
+/// a picker that lists more or fewer rows moves this with it.
+fn closed_over(before: &str, open: &str) -> String {
+    let below = |pane: &str, text: &str| {
+        let at = pane.lines().position(|row| row.contains(text));
+        let at = at.unwrap_or_else(|| panic!("{text} missing in\n{pane}"));
+        pane.lines().count() - at
+    };
+    // The chat's area starts under the reply's last line, the picker at its title.
+    let chat = below(before, "line-30.") - 1;
+    let picker = below(open, "Select lead");
+    assert!(
+        picker > chat,
+        "the picker is no taller than the chat:\n{open}"
+    );
+    let extra = picker - chat;
+    // The picker took its extra rows from the top of the pane, and no others.
+    let kept: Vec<_> = before
+        .lines()
+        .skip(extra)
+        .take_while(|row| !row.is_empty())
+        .collect();
+    assert!(
+        open.lines().take(kept.len()).eq(kept.iter().copied()),
+        "{open}"
+    );
+    let rows = before
+        .lines()
+        .skip(extra)
+        .chain(std::iter::repeat_n("", extra));
     rows.flat_map(|row| [row, "\n"]).collect()
 }
 
 #[test]
 fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
-    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+    let Some((mut rig, before, open)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
     rig.send("\x1b");
@@ -1432,7 +1567,31 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
         pane.contains("ready (") && !pane.contains("Select lead")
     });
     assert_one_copy_in_tmux(&rig, "close");
-    assert_eq!(rig.pane(), closed_over(&before));
+    assert_eq!(rig.pane(), closed_over(&before, &open));
+    rig.quit();
+}
+
+// Closing the picker over a full screen leaves blank rows under the input: as many as the
+// picker is taller than the chat's own 10 rows. The picker is capped at 14, so 4 at most,
+// however many providers and models it lists.
+#[test]
+fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
+    let Some((mut rig, _before, open)) = picker_over_a_long_reply_in_tmux() else {
+        return;
+    };
+    let rows: Vec<_> = open.lines().collect();
+    let top = rows.iter().position(|row| row.contains("Select lead"));
+    let picker = rows.len() - top.expect("the picker's title");
+    assert!(picker <= 14, "the picker takes {picker} rows:\n{open}");
+    // The bundled table lists more than fits 14 rows with its blank ones.
+    assert_eq!(picker, 14, "{open}");
+    rig.send("\x1b");
+    rig.pane_shows("the chat", |pane| {
+        pane.contains("ready (") && !pane.contains("Select lead")
+    });
+    let pane = rig.pane();
+    let blank = pane.lines().rev().take_while(|row| row.is_empty()).count();
+    assert!(blank <= 4, "{blank} blank rows under the chat:\n{pane}");
     rig.quit();
 }
 
@@ -1454,7 +1613,7 @@ fn assert_one_copy_in_tmux(rig: &Rig, case: &str) {
 
 #[test]
 fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
-    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+    let Some((mut rig, before, open)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
     // A key after each resize: the frame that shows it was drawn at the new size.
@@ -1474,14 +1633,14 @@ fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
     });
     assert_one_copy_in_tmux(&rig, "shrink, grow, close");
     // The live area is under the end of the reply again, where closing the picker leaves
-    // it with no resize at all: the picker's two extra rows are blank below it.
-    assert_eq!(rig.pane(), closed_over(&before));
+    // it with no resize at all: the picker's extra rows are blank below it.
+    assert_eq!(rig.pane(), closed_over(&before, &open));
     rig.quit();
 }
 
 #[test]
 fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
-    let Some((mut rig, before)) = picker_over_a_long_reply_in_tmux() else {
+    let Some((mut rig, before, _)) = picker_over_a_long_reply_in_tmux() else {
         return;
     };
     rig.resize_pane(120, 10);
@@ -2144,6 +2303,15 @@ impl Rig {
                 "expected {what}:\n{}",
                 self.screen()
             );
+        }
+    }
+
+    /// Lets this long pass, reading what the chat draws meanwhile.
+    fn settle(&mut self, long: Duration) {
+        let deadline = Instant::now() + long;
+        while self.read(deadline).is_ok() {}
+        if let Some(rest) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(rest);
         }
     }
 

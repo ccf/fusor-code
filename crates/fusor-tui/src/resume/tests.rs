@@ -4,7 +4,7 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{CreatedSession, FakeProvider, Session};
 use fusor_protocol::task::TaskId;
-use fusor_protocol::{ContentBlock, Decision, ErrorClass, Role, StopReason, Usage};
+use fusor_protocol::{AgentRole, ContentBlock, Decision, ErrorClass, Role, StopReason, Usage};
 use fusor_secrets::KnownSecrets;
 use fusor_supervisor::reconcile::SessionReconciled;
 use serde_json::{Map, json};
@@ -247,6 +247,122 @@ async fn resume_shows_the_whole_of_a_short_session() {
     assert!(!has(&lines, "<environment>"));
     assert!(!has(&lines, "earlier lines"));
     c.quit().await;
+}
+
+fn switch(role: AgentRole, to: &str) -> LogEvent {
+    LogEvent::ModelSwitch {
+        role,
+        from: None,
+        to: fusor_provider::models::parse_model_ref(to, &|_| None).unwrap(),
+        fusion: None,
+        profile: None,
+        prompt_tokens: 100,
+        estimate_usd: None,
+        confirmed: true,
+    }
+}
+
+const LUNA: &str = "openai:gpt-6-luna";
+const MOVED: &str = "this session was last on openai:gpt-6-luna. It resumes on \
+    anthropic:claude-opus-5-5, so this conversation is now sent to Anthropic. \
+    The first request there may re-read the whole conversation.";
+
+fn start() -> fusor_protocol::SessionMeta {
+    let e = env();
+    launch(&e, Arc::new(FakeProvider::default()), None)
+        .cfg
+        .meta(
+            &e.root,
+            &e.root,
+            false,
+            Timestamp::now(),
+            AgentRole::Lead,
+            None,
+        )
+}
+
+fn records(events: Vec<LogEvent>) -> Vec<LogRecord> {
+    events
+        .into_iter()
+        .enumerate()
+        .map(|(i, event)| LogRecord {
+            seq: i as u64 + 1,
+            ts: Timestamp::now(),
+            schema: fusor_store::SCHEMA_VERSION,
+            event,
+        })
+        .collect()
+}
+
+#[test]
+fn a_resume_on_another_destination_than_the_last_says_so() {
+    let mut meta = start();
+    let moved = |meta: &fusor_protocol::SessionMeta, to| {
+        let log = records(vec![
+            LogEvent::SessionStarted { meta: meta.clone() },
+            switch(AgentRole::Lead, to),
+        ]);
+        moved_note(&log, &meta.model).unwrap()
+    };
+    assert_eq!(moved(&meta, LUNA), MOVED);
+    meta.model.provider = ProviderId::OpenRouter;
+    meta.model.model = "anthropic/claude-opus-5.5".into();
+    assert!(
+        moved(&meta, "openrouter:openai/gpt-6-luna")
+            .contains("sent to Anthropic through OpenRouter.")
+    );
+}
+
+#[test]
+fn a_resume_where_the_session_left_off_says_nothing() {
+    let meta = start();
+    assert_eq!(moved_note(&[], &meta.model), None);
+    let away = switch(AgentRole::Lead, LUNA);
+    for mut events in [
+        vec![],
+        vec![switch(AgentRole::Lead, "anthropic:claude-sonnet-5-5")],
+        vec![
+            away.clone(),
+            switch(AgentRole::Lead, &meta.model.to_string()),
+        ],
+        vec![
+            away,
+            LogEvent::SessionResumed {
+                model: meta.model.clone(),
+                fusor_version: "test".into(),
+            },
+        ],
+        vec![switch(AgentRole::Sidekick, LUNA)],
+    ] {
+        events.insert(0, LogEvent::SessionStarted { meta: meta.clone() });
+        assert_eq!(moved_note(&records(events), &meta.model), None);
+    }
+}
+
+#[tokio::test]
+async fn resume_says_when_the_conversation_goes_back_to_another_destination() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    for moved in [false, true, false] {
+        if moved {
+            let lock = e.store.lock_session(&id).unwrap().unwrap();
+            e.store
+                .append(&lock, &switch(AgentRole::Lead, LUNA))
+                .unwrap();
+        }
+        let mut c = crate::tests::chat_sized(resumed(&e, &id, Arc::default(), None), 240, 30);
+        c.draw().unwrap();
+        let screen = c.committed().join("\n");
+        assert_eq!(
+            screen.matches(MOVED).count(),
+            usize::from(moved),
+            "{screen}"
+        );
+        if moved {
+            assert!(screen.find("resumed session").unwrap() < screen.find(MOVED).unwrap());
+        }
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

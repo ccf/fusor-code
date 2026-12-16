@@ -22,6 +22,9 @@ use crate::commands::{self, Change, Controls, change_time};
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
+/// The picker's area is never taller than this: a longer list scrolls. Closing the picker
+/// over a full screen leaves its rows past the chat's own blank, so they are kept few.
+pub(crate) const PICKER_CAP: u16 = 14;
 const MAX_WIDTH: u16 = 96;
 
 type NameRow = (ProviderId, &'static str, (&'static str, &'static str));
@@ -113,7 +116,7 @@ fn vendor_name(vendor: &str) -> &str {
     }
 }
 
-fn sent_to(destination: &Destination) -> String {
+pub(crate) fn sent_to(destination: &Destination) -> String {
     if destination.vendor.is_empty() {
         provider_name(destination.provider).to_owned()
     } else {
@@ -123,6 +126,7 @@ fn sent_to(destination: &Destination) -> String {
 
 struct Group {
     provider: ProviderId,
+    no_key: bool,
     models: Vec<ModelRef>,
 }
 
@@ -132,54 +136,66 @@ struct Group {
 /// A superseded model is listed only when it is the lead or the change that waits, so
 /// the check mark and the arrow always have a row.
 fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> Vec<Group> {
-    let provider = lead.provider;
-    let shown = |id: &str| {
-        !SUPERSEDED.contains(&(provider, id))
-            || lead.model == id
-            || waiting.is_some_and(|w| w.provider == provider && w.model == id)
-    };
-    let mut extra = BTreeSet::new();
+    let mut priced = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
     for key in prices.models.keys() {
         // A colon in a bare id is part of the id: only a provider's name is a prefix.
         let (prefix, id) = key
             .split_once(':')
             .filter(|(prefix, _)| PROVIDERS.iter().any(|p| p.as_str() == *prefix))
             .unwrap_or((Anthropic.as_str(), key));
-        if prefix == provider.as_str() && shown(id) {
-            extra.insert(id);
-        }
+        priced.entry(prefix).or_default().insert(id);
     }
-    let reference = |id: &str| ModelRef {
-        provider,
-        model: id.to_owned(),
-    };
-    let mut models = Vec::new();
-    for &(p, id, _) in NAMES {
-        if p == provider && shown(id) {
-            models.push(reference(id));
-            extra.remove(id);
+    let mut groups = Vec::new();
+    for provider in [Anthropic, OpenAi, OpenRouter] {
+        let Some(mut extra) = priced.remove(provider.as_str()) else {
+            continue;
+        };
+        let mut models = Vec::new();
+        for &(p, id, _) in NAMES {
+            if p == provider {
+                models.push(id);
+                extra.remove(id);
+            }
         }
+        models.extend(extra);
+        let models = models
+            .into_iter()
+            .map(|id| ModelRef {
+                provider,
+                model: id.to_owned(),
+            })
+            .filter(|m| {
+                !SUPERSEDED.contains(&(provider, &m.model)) || m == lead || Some(m) == waiting
+            })
+            .collect();
+        groups.push(Group {
+            provider,
+            models,
+            no_key: false,
+        });
     }
-    models.extend(extra.into_iter().map(reference));
-    let destination = Destination::of(lead);
-    models.retain(|model| Destination::of(model) == destination);
-    vec![Group { provider, models }]
+    groups
 }
 
 /// The groups the picker lists for this session, with the waiting change read once for
 /// the draw or key that lists them.
 fn listed(ctl: &Controls, waiting: Option<&ModelRef>) -> Vec<Group> {
-    groups(ctl.switch.prices(), &ctl.model, waiting)
+    let mut groups = groups(ctl.switch.prices(), &ctl.model, waiting);
+    for group in &mut groups {
+        group.no_key = !ctl.usable(group.provider);
+    }
+    groups
 }
 
 fn expanded_height(groups: &[Group]) -> u16 {
-    let count = groups.iter().map(|g| 1 + g.models.len()).sum::<usize>();
+    let count = groups
+        .iter()
+        .map(|g| if g.no_key { 1 } else { 1 + g.models.len() })
+        .sum::<usize>();
     let height = count + groups.len().saturating_sub(1) + 7;
-    // Leave room for the task panel and the single spare row in Chat::wanted_height.
-    let max = u16::MAX - crate::panel::MAX_ROWS as u16 - 1;
     u16::try_from(height)
-        .unwrap_or(max)
-        .clamp(PICKER_FLOOR, max)
+        .unwrap_or(PICKER_CAP)
+        .clamp(PICKER_FLOOR, PICKER_CAP)
 }
 
 /// The chat sizes its area from this before the draw, with its own read of the waiting
@@ -199,6 +215,9 @@ pub(crate) struct Picker {
     folded: HashSet<ProviderId>,
     filter: String,
     filter_open: bool,
+    /// Why the last choice made here was refused, shown on the detail line until the
+    /// next key. The chat's notice is the session's, and the picker leaves it alone.
+    pub(crate) refusal: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +250,7 @@ impl Picker {
             folded: HashSet::new(),
             filter: String::new(),
             filter_open: false,
+            refusal: None,
         }
     }
 
@@ -251,8 +271,8 @@ impl Picker {
         (groups, height)
     }
 
-    fn folded(&self, provider: ProviderId) -> bool {
-        self.filter.is_empty() && self.folded.contains(&provider)
+    fn folded(&self, group: &Group) -> bool {
+        group.no_key || (self.filter.is_empty() && self.folded.contains(&group.provider))
     }
 
     /// Keep the new selection if a later edit brings the old row back.
@@ -279,7 +299,7 @@ impl Picker {
         let mut number = 0;
         for group in groups {
             rows.push(Row::Provider(group));
-            if !self.folded(group.provider) {
+            if !self.folded(group) {
                 for model in &group.models {
                     number += 1;
                     rows.push(Row::Model(number, model));
@@ -289,8 +309,7 @@ impl Picker {
         rows
     }
 
-    /// A row can go while the picker is open: a typed change at OpenRouter takes effect,
-    /// or a superseded model stops being in use or waiting. The cursor then goes to the
+    /// A superseded row can go when it stops being in use or waiting. The cursor goes to the
     /// model in use, where Enter changes nothing, or else to the first model.
     fn position(&self, rows: &[Row<'_>], lead: &ModelRef) -> usize {
         let model = |wanted: &ModelRef| {
@@ -334,8 +353,10 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
             return;
         }
         // A key that follows another was not pressed to accept a cost: the rest of a
-        // typed line, a held Enter, the second of a doubled answer to a prompt.
-        if !quiet {
+        // typed line, a held Enter, the second of a doubled answer to a prompt. Nor was
+        // one pressed before the question was on screen with where it sends the
+        // conversation.
+        if !quiet || !warning.drawn {
             return;
         }
         let facts = warning.facts(ctl);
@@ -358,6 +379,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
     let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
     };
+    picker.refusal = None;
     if key.code == KeyCode::Esc {
         if picker.filter_open || !picker.filter.is_empty() {
             picker.filter_open = false;
@@ -423,7 +445,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
             picker.cursor = Cursor::Provider(model.provider);
         }
         (KeyCode::Left | KeyCode::Right | KeyCode::Enter, Row::Provider(group))
-            if picker.filter.is_empty() =>
+            if !group.no_key && picker.filter.is_empty() =>
         {
             let provider = group.provider;
             if key.code == KeyCode::Left
@@ -526,11 +548,16 @@ impl<'a> Facts<'a> {
             };
         }
         let info = info(price);
-        let destination = sent_to(&Destination::of(model));
+        let dest = Destination::of(model);
+        let destination = sent_to(&dest);
+        // Where and when come before the window or the rates: a line too long for a
+        // narrow picker is cut in those.
         if let Some(when) = waits {
-            format!("{id} · waits for the {when} · {info} · sent to {destination}")
+            format!("{id} · waits for the {when} · sent to {destination} · {info}")
+        } else if dest != Destination::of(&self.ctl.model) {
+            format!("{id} · sent to {destination}, from the next turn · {info}")
         } else {
-            format!("{id} · {info} · sent to {destination}, as now")
+            format!("{id} · sent to {destination}, as now · {info}")
         }
     }
 
@@ -797,7 +824,11 @@ impl Picker {
         let last = (first + capacity).min(rows.len());
         let mut title = Line::from(Span::raw("Select lead").bold());
         if self.filter_open || !self.filter.is_empty() {
-            let n = groups.iter().map(|g| g.models.len()).sum::<usize>();
+            let n = groups
+                .iter()
+                .filter(|g| !g.no_key)
+                .map(|g| g.models.len())
+                .sum::<usize>();
             let count = if n == 1 {
                 "1 match".to_owned()
             } else {
@@ -827,12 +858,17 @@ impl Picker {
                         lines.push(Line::default());
                     }
                     let name = provider_name(group.provider);
-                    let text = if self.folded(group.provider) {
+                    let text = if self.folded(group) {
                         format!(" ▸ {name} ({})", models_text(group.models.len()))
                     } else {
                         format!(" ▾ {name}")
                     };
-                    lines.push(Line::from(vec![cursor, Span::raw(text)]));
+                    let mut line = Line::from(vec![cursor, Span::raw(text)]);
+                    if group.no_key {
+                        right(&mut line, Span::raw("no key"), width);
+                        line = line.dim();
+                    }
+                    lines.push(line);
                 }
                 Row::Model(n, model) => {
                     lines.push(facts.model_line(cursor, *n, model, &columns, width))
@@ -841,11 +877,18 @@ impl Picker {
         }
         let (detail, hint) = match rows.get(index) {
             None => (String::new(), ""),
+            Some(Row::Provider(group)) if group.no_key => {
+                let name = provider_name(group.provider);
+                let reason = (facts.ctl.providers.build)(group.provider)
+                    .err()
+                    .unwrap_or_default();
+                (format!("{name} · no key · {reason}"), "")
+            }
             Some(Row::Provider(group)) => {
                 let name = provider_name(group.provider);
                 let hint = if !self.filter.is_empty() {
                     ""
-                } else if self.folded(group.provider) {
+                } else if self.folded(group) {
                     "enter open · "
                 } else {
                     "enter fold · "
@@ -872,7 +915,8 @@ impl Picker {
         if roomy {
             lines.push(Line::default());
         }
-        lines.push(Line::from(shorten(&detail, width)));
+        let detail = self.refusal.as_deref().unwrap_or(&detail);
+        lines.push(Line::from(shorten(detail, width)));
         if roomy {
             lines.push(Line::default());
         }
@@ -885,6 +929,12 @@ impl Picker {
 /// The picker stays in place behind a warning opened from its list.
 pub(crate) struct Warning {
     target: ModelRef,
+    /// Set only after the terminal successfully draws the question and, for a target at
+    /// another destination, its `Sent to` row with it: Enter and `c` answer nothing else.
+    pub(crate) drawn: bool,
+    /// Whether the last frame rendered could be answered, as [`WarningLayout::answerable`]
+    /// says. The chat clears it before each draw, so only that draw's frame sets it.
+    named: Cell<bool>,
     /// The Estimate row last written above the area, for a warning too tall for it.
     announced: Option<String>,
     /// The estimate a person can see, in the area or above it: the one Enter records,
@@ -932,9 +982,26 @@ impl Warning {
     pub(crate) fn new(target: ModelRef) -> Self {
         Self {
             target,
+            drawn: false,
+            named: Cell::new(false),
             announced: None,
             shown: Cell::new(None),
         }
+    }
+
+    /// Before a draw: a frame that does not render the question leaves it unanswerable.
+    pub(crate) fn before_draw(&self) {
+        self.named.set(false);
+    }
+
+    /// Whether the frame just drawn showed everything an answer confirms.
+    pub(crate) fn answerable(&self) -> bool {
+        self.named.get()
+    }
+
+    /// Show the full question again, including the short form's rows above the area.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.target.clone());
     }
 
     fn facts<'a>(&'a self, ctl: &'a Controls) -> WarningFacts<'a> {
@@ -966,6 +1033,10 @@ struct WarningLayout {
     fits: bool,
     /// The Estimate row is in the area.
     live: bool,
+    /// Enter and `c` can be taken: the area shows where the conversation is sent. False
+    /// only for a target at another destination whose title, `Sent to` row and answer
+    /// row do not fit the area together.
+    answerable: bool,
 }
 
 impl WarningFacts<'_> {
@@ -979,6 +1050,23 @@ impl WarningFacts<'_> {
             None if self.limit.is_some() => "esc keep".to_owned(),
             None => format!("esc keep {}", name(self.lead)),
         }
+    }
+
+    /// Whether the change sends the conversation somewhere it is not sent now.
+    fn crosses(&self) -> bool {
+        Destination::of(self.target) != Destination::of(self.lead)
+    }
+
+    /// The answer row of an area too small to show where the conversation would be sent:
+    /// the longest form that takes one row. Esc still declines.
+    fn too_small(&self, width: u16) -> String {
+        let forms = [
+            format!("window too small to confirm · {}", self.keep()),
+            "window too small to confirm · esc".to_owned(),
+        ];
+        let fits = |text: &String| wrap(text, width).len() == 1;
+        let form = forms.into_iter().find(fits);
+        form.unwrap_or_else(|| "too small · esc".to_owned())
     }
 
     fn rows(&self) -> [String; 10] {
@@ -999,7 +1087,7 @@ impl WarningFacts<'_> {
         }
         let keep = self.keep();
         let destination = Destination::of(self.target);
-        let crosses = destination != Destination::of(self.lead);
+        let crosses = self.crosses();
         let (subtitle, cost, answers) = if let Some(limit) = self.limit {
             (
                 format!(
@@ -1041,6 +1129,7 @@ impl WarningFacts<'_> {
         let mut sent = sent_to(&destination);
         let time = change_time(self.lead, self.target);
         let when = if crosses {
+            sent.push_str(" as well, from the next turn");
             format!("at the start of the {time}")
         } else {
             sent.push_str(", as now");
@@ -1090,9 +1179,18 @@ impl WarningFacts<'_> {
         }
         let fits = lines.len() + answers.len() <= height;
         let mut live = fits;
+        let mut answerable = true;
         if !fits {
+            // For a target at another destination the `Sent to` row is the last to go: it
+            // stays in the area under the title, ahead of the figures and the pointer.
+            let sent: Vec<_> = if self.crosses() {
+                row(6).collect()
+            } else {
+                Vec::new()
+            };
+            let named = if sent.is_empty() { 0 } else { 1 + sent.len() };
             // Keep the answers even when they wrap over several rows.
-            if answers.len() > height {
+            if named + answers.len() > height {
                 let keys = if self.limit.is_some() {
                     "c · esc"
                 } else {
@@ -1101,25 +1199,36 @@ impl WarningFacts<'_> {
                 answers = dim(keys).collect();
                 wait = "wait · esc".to_owned();
             }
-            let room = height.saturating_sub(answers.len());
-            let pointer: Vec<_> = dim("  (shown in full above)").collect();
-            let (history, estimate) = (row(3).count(), row(4).count());
-            // Under the title, the figures Enter confirms stay in the area while rows
-            // allow, so they are the session's as it is now and not as it was when the
-            // rest was written above. History goes before the pointer does.
-            let spare = room.saturating_sub(1);
-            live = estimate <= spare;
-            lines.truncate(1);
-            if live {
-                if history + estimate + pointer.len() <= spare {
-                    lines.extend(row(3));
+            answerable = sent.is_empty() || named + answers.len() <= height;
+            if answerable {
+                let room = height.saturating_sub(answers.len());
+                let pointer: Vec<_> = dim("  (shown in full above)").collect();
+                let (history, estimate) = (row(3).count(), row(4).count());
+                // Under the title, the figures Enter confirms stay in the area while rows
+                // allow, so they are the session's as it is now and not as it was when the
+                // rest was written above. History goes before the pointer does.
+                let spare = room.saturating_sub(1 + sent.len());
+                live = estimate <= spare;
+                lines.truncate(1);
+                if live {
+                    if history + estimate + pointer.len() <= spare {
+                        lines.extend(row(3));
+                    }
+                    lines.extend(row(4));
                 }
-                lines.extend(row(4));
+                lines.extend(sent);
+                lines.extend(pointer);
+                lines.truncate(room);
+            } else {
+                // Nothing here can be confirmed, and the answer row says so. What rows
+                // are left show where the conversation would be sent.
+                answers = dim(&self.too_small(width)).collect();
+                live = false;
+                lines = sent;
+                lines.truncate(height.saturating_sub(answers.len()));
             }
-            lines.extend(pointer);
-            lines.truncate(room);
         }
-        if self.waits {
+        if self.waits && answerable {
             // In place of the answers and on as many rows, so nothing moves when the keys
             // come alive. Esc never waits.
             let rows = answers.len();
@@ -1127,7 +1236,12 @@ impl WarningFacts<'_> {
             answers.resize(rows, Line::default());
         }
         lines.extend(answers.into_iter().take(height));
-        WarningLayout { lines, fits, live }
+        WarningLayout {
+            lines,
+            fits,
+            live,
+            answerable,
+        }
     }
 }
 
@@ -1198,8 +1312,9 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
     };
     if let Some(warning) = &app.warning {
         let mut facts = warning.facts_with(ctl, waiting);
-        facts.waits = app.answers_wait(std::time::Instant::now());
+        facts.waits = !warning.drawn || app.answers_wait(std::time::Instant::now());
         let layout = facts.layout(rect.width, height);
+        warning.named.set(layout.answerable);
         if layout.live {
             warning
                 .shown

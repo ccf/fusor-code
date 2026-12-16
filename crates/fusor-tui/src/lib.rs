@@ -561,7 +561,7 @@ impl<B: Backend + Clone> Chat<B> {
         let TuiLaunch {
             mut deps,
             cfg,
-            providers: _,
+            providers,
             requests,
             sup,
             cancel,
@@ -679,6 +679,9 @@ impl<B: Backend + Clone> Chat<B> {
                 "resumed session {} · the lead has its full history",
                 id.tag()
             ));
+            if let Some(note) = resume::moved_note(&log, &model) {
+                app.transcript.note(&scanner.redact(&note).text);
+            }
             if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
                 app.transcript.note(&note);
             }
@@ -703,6 +706,7 @@ impl<B: Backend + Clone> Chat<B> {
         app.ctl = Some(commands::Controls {
             model,
             switch: session.model_switch(),
+            providers,
             tool_cwd: session.tool_cwd(),
             sup: sup.clone(),
             policy,
@@ -815,6 +819,18 @@ impl<B: Backend + Clone> Chat<B> {
         self.finish_banner();
         match ev {
             Event::Key(k) => {
+                // A switch or undo may already be in the channel when a person
+                // chooses again. Compare destinations after those events.
+                if (self.app.picker.is_some()
+                    || self.app.warning.is_some()
+                    || self.app.editor.text().trim_start().starts_with("/model"))
+                    && matches!(
+                        k.code,
+                        event::KeyCode::Enter | event::KeyCode::Char('s' | 'c' | 'C')
+                    )
+                {
+                    self.drain_before_prompt(Self::on_live);
+                }
                 self.app.on_key(k);
                 // A second Ctrl+C while the run ends after Park: the tasks are cancelled
                 // instead, and the merge queue the end waits on empties (Ruling T13).
@@ -831,6 +847,11 @@ impl<B: Backend + Clone> Chat<B> {
                 }
             }
             Event::Paste(text) => self.app.on_paste(&text),
+            Event::Resize(..) => {
+                if let Some(warning) = &mut self.app.warning {
+                    warning.drawn = false;
+                }
+            }
             _ => {}
         }
     }
@@ -844,6 +865,29 @@ impl<B: Backend + Clone> Chat<B> {
     /// Writes the finished rows above the live region, then draws it, after the bell when a
     /// prompt asks for it.
     fn draw(&mut self) -> std::io::Result<()> {
+        if let Some(warning) = &self.app.warning {
+            warning.before_draw();
+        }
+        let result = self.draw_frame();
+        if let Some(warning) = &mut self.app.warning {
+            if result.is_err() {
+                // What the draw wrote above the area may not have reached the screen.
+                warning.reset();
+            } else if !warning.answerable() {
+                // This frame did not hold the question, or not with where it sends the
+                // conversation: an approval prompt took its place, the area was too small
+                // to draw in, or too small for the `Sent to` row. What was written above
+                // stays written.
+                warning.drawn = false;
+            } else if !warning.drawn {
+                warning.drawn = true;
+                self.app.warning_visible();
+            }
+        }
+        result
+    }
+
+    fn draw_frame(&mut self) -> std::io::Result<()> {
         if self.sync && std::mem::take(&mut self.app.bell) {
             let mut out = std::io::stdout();
             out.write_all(b"\x07")?;

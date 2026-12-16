@@ -106,14 +106,14 @@ environment, or keys saved by `fusor setup`. The keys you have decide the defaul
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
 An OpenAI key alone cannot run the lead. Name your own models with `--model` and `--sidekick-model`, as an alias or `provider:model`, or
-switch the lead to another model at the same provider in a chat with `/model`. `--level max`
+switch the lead during a chat with `/model`. `--level max`
 raises both models' effort and the delegation limits. More in [Keys and models](docs/setup.md).
 
 ## In a chat
 
 | Command | What it does |
 |---|---|
-| `/model` | open the lead model picker, or switch the lead with `/model NAME`; a long conversation asks first and shows what the switch could cost |
+| `/model` | choose any lead model with a key and a price, or type `/model NAME`. Fusor asks first for a new destination or a long conversation |
 | `/permissions` | show or switch the permission mode: `default`, `acceptEdits` or `plan` |
 | `/status` | model, context, spend, mode and where your code is sent |
 | `/cost` | what the session has spent so far, per model |

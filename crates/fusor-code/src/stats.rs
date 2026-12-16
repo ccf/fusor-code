@@ -1235,6 +1235,7 @@ mod tests {
         s.model_switch()
             .request(SwitchRequest {
                 provider: Some(new.clone()),
+                confirmed: true,
                 ..SwitchRequest::new(luna.clone(), CacheIntent::Short, None)
             })
             .unwrap();

@@ -15,6 +15,9 @@ pub enum SwitchDrop {
     TooLarge,
     StillTooLarge,
     CompactionFailed,
+    /// It would have sent the conversation to another destination than the model in use
+    /// does, and no person had answered a warning for it.
+    Unconfirmed,
 }
 
 /// One thing a session did, sent on `SessionDeps.live` as it happens. The channel is
