@@ -52,6 +52,7 @@ BSD-3-Clause, ISC, Unicode-3.0 or Zlib. `deny.toml` rejects anything else.
 - Write the failing test first, then the code that makes it pass.
 - Fusor supports macOS and Linux only. Do not add Windows code paths.
 - Build from public documentation only.
+- Coding agents, and the people running them, also read [AGENTS.md](AGENTS.md).
 
 ## Licence
 
