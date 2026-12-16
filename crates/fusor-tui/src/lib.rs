@@ -52,7 +52,9 @@ pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
 pub use crate::quit::PendingWork;
-use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
+#[cfg(test)]
+use crate::render::render;
+use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, row_lines};
 pub use crate::resume::Resumed;
 use crate::status::Status;
 
@@ -499,6 +501,8 @@ fn scroll_lines<B: Backend>(
 struct Chat<B: Backend> {
     app: App,
     term: Terminal<B>,
+    /// The height passed to ratatui, which it keeps across resizes.
+    height: u16,
     banner: Option<banner::Opening>,
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
@@ -699,6 +703,7 @@ impl<B: Backend + Clone> Chat<B> {
         });
         let cannot_draw = |e: B::Error| (1, format!("cannot draw on the terminal: {e}"));
         let size = backend.size().map_err(cannot_draw)?;
+        app.set_rows(size.height);
         let height = live_height(size.height, delegating);
         let banner = if let Some(mut opening) = banner
             && size.width >= banner::MIN_WIDTH
@@ -716,6 +721,7 @@ impl<B: Backend + Clone> Chat<B> {
         Ok(Self {
             app,
             term,
+            height,
             banner,
             recent: Vec::new(),
             last_size: size,
@@ -836,6 +842,33 @@ impl<B: Backend + Clone> Chat<B> {
         self.replay_at.is_some_and(|at| Instant::now() >= at)
     }
 
+    fn wanted_height(&self, rows: u16) -> u16 {
+        let Some(mut height) = self.app.overlay_rows() else {
+            return live_height(rows, self.app.delegating);
+        };
+        if self.app.delegating {
+            height += panel::MAX_ROWS as u16;
+        }
+        let height = height.min(rows);
+        height + u16::from(rows == height + 1)
+    }
+
+    fn remake(&mut self, given: u16) -> Result<(), B::Error> {
+        let top = self.term.get_frame().area().as_position();
+        self.term.set_cursor_position(top)?;
+        // Making the new terminal asks where the cursor is, which can fail. Nothing is
+        // cleared before it exists, so a failure leaves the old area as it was drawn.
+        let mut term = inline_terminal(self.term.backend().clone(), given)?;
+        // It starts with blank buffers, even when the old area was taller. Making it may
+        // have scrolled the old area up, and its own top went up with it.
+        let top = term.get_frame().area().as_position();
+        term.set_cursor_position(top)?;
+        term.backend_mut().clear_region(ClearType::AfterCursor)?;
+        self.term = term;
+        self.height = given;
+        Ok(())
+    }
+
     fn draw_inner(&mut self) -> std::io::Result<()> {
         let io = |e: B::Error| std::io::Error::other(e.to_string());
         let size = self.term.size().map_err(io)?;
@@ -844,19 +877,25 @@ impl<B: Backend + Clone> Chat<B> {
             self.finish_banner();
             // insert_before needs the new viewport before draw's automatic resize.
             self.term.autoresize().map_err(io)?;
-            // Ratatui keeps the requested inline height across resizes. Reopen at
-            // the cleared viewport's origin when the spare row comes or goes.
-            let height = live_height(size.height, self.app.delegating);
-            if height != live_height(old.height, self.app.delegating) {
-                let top = self.term.get_frame().area().as_position();
-                self.term.set_cursor_position(top).map_err(io)?;
-                self.term = inline_terminal(self.term.backend().clone(), height).map_err(io)?;
-            }
             self.last_size = size;
+            self.app.set_rows(size.height);
             // Changing only the height can postpone a replay, but never starts one.
             if (old.width != size.width && !self.recent.is_empty()) || self.replay_at.is_some() {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
             }
+        }
+        // Asking for more rows than fit scrolls blank lines into the history.
+        let given = self.wanted_height(size.height).min(size.height);
+        if given != self.height
+            && let Err(e) = self.remake(given)
+        {
+            // The picker is not left open over an area that was never made for it. The
+            // area is as it was, so this draw goes on in it and shows why the picker closed.
+            if self.app.picker.is_none() {
+                return Err(io(e));
+            }
+            self.app.close_overlay();
+            self.app.notice = Some(format!("the picker closed: {e}"));
         }
         let area = self.term.get_frame().area();
         // A prompt too tall for the live region, or one with a diff, is written in full above
@@ -871,7 +910,17 @@ impl<B: Backend + Clone> Chat<B> {
         }
         self.flush_transcript(area.width)?;
         let app = &self.app;
-        self.term.draw(|f| render(app, f)).map_err(io)?;
+        let mut placed = false;
+        self.term
+            .draw(|f| placed = render::render_cursor(app, f))
+            .map_err(io)?;
+        if !placed {
+            // A frame that places no cursor leaves the terminal's where the last write
+            // ended, which after rows were written above is outside the area. A resize
+            // places the area from that row, so park the hidden cursor inside it.
+            let top = self.term.get_frame().area().as_position();
+            self.term.set_cursor_position(top).map_err(io)?;
+        }
         Ok(())
     }
 
@@ -1013,6 +1062,7 @@ impl<B: Backend + Clone> Chat<B> {
     ) -> Option<JoinHandle<RunReport>> {
         // Nothing typed from here on reaches anyone (it stays in the editor).
         self.app.ending = true;
+        self.app.close_overlay();
         let sup = self.sup.clone()?;
         let why = match joined {
             _ if self.cancel.is_cancelled() => RunEnd::Interrupted,

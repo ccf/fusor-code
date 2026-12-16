@@ -174,9 +174,13 @@ pub(crate) fn test_text() -> TuiText {
 }
 
 pub(crate) fn chat(launch: TuiLaunch) -> Chat<TestBackend> {
+    chat_sized(launch, 80, 30)
+}
+
+pub(crate) fn chat_sized(launch: TuiLaunch, cols: u16, rows: u16) -> Chat<TestBackend> {
     match Chat::start(
         launch,
-        TestBackend::new(80, 30),
+        TestBackend::new(cols, rows),
         false,
         watch::channel(None).1,
     ) {

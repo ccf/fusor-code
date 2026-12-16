@@ -229,14 +229,14 @@ async fn the_status_line_shows_a_waiting_change_until_its_request() {
         "{line}"
     );
     assert_eq!(c.app.status.window, Some(1_000_000));
-    c.send("/model");
+    c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{FIRST}")),
+        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
         "{screen}"
     );
     assert!(
-        screen.contains(&format!("anthropic:{OTHER} waits for the next request")),
+        screen.contains(&format!("next: anthropic:{OTHER}, from the next request")),
         "{screen}"
     );
     c.send("hello");
@@ -767,6 +767,57 @@ async fn model_switch_takes_the_new_models_cache_tier() {
 }
 
 #[tokio::test]
+async fn forms_of_later_steps_answer_not_available_in_this_build() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut c = chat(launch_with_other(&e, fake.clone()));
+    c.draw().unwrap();
+    let before = c.committed();
+    for command in [
+        "/model save",
+        "/model sidekick",
+        "/model sidekick haiku",
+        "/model opus+luna",
+    ] {
+        c.send(command);
+        assert_eq!(
+            c.app.notice.as_deref(),
+            Some("not available in this build"),
+            "{command}"
+        );
+        assert_eq!(c.committed(), before, "{command}");
+        assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    }
+    c.send(&format!("/model {OTHER}"));
+    c.send("hello");
+    c.idle().await;
+    assert_eq!(models(&fake), [OTHER]);
+    c.quit().await;
+}
+
+/// A person's own price-table entry can hold a plus. It is a model, not a pair of them.
+#[tokio::test]
+async fn a_priced_model_id_holding_a_plus_is_switched_to() {
+    const PLUS: &str = "claude-own+fast";
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut l = launch_with_other(&e, fake.clone());
+    let price = l.deps.prices.models[OTHER].clone();
+    l.deps.prices.models.insert(PLUS.into(), price);
+    let mut c = chat(l);
+    c.send("/model anthropic:claude-none+fast");
+    assert_eq!(c.app.notice.as_deref(), Some("not available in this build"));
+    c.send(&format!("/model anthropic:{PLUS}"));
+    assert_eq!(c.app.notice, None);
+    let waiting = c.app.ctl.as_ref().unwrap().switch.waiting();
+    assert_eq!(waiting, Some(anthropic(PLUS)));
+    c.send("hello");
+    c.idle().await;
+    assert_eq!(models(&fake), [PLUS]);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn unpriced_model_is_refused() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end("one")]));
@@ -787,12 +838,11 @@ async fn unpriced_model_is_refused() {
         notice.contains("not switched") && notice.contains("provider"),
         "{notice}"
     );
-    // `/model` alone says which model it is.
-    c.send("/model");
+    c.send("/status");
+    let screen = c.screen();
     assert!(
-        c.screen().contains("model: anthropic:claude-opus-5-5"),
-        "{}",
-        c.screen()
+        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        "{screen}"
     );
     c.send("hi");
     c.idle().await;

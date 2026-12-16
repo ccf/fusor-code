@@ -113,7 +113,7 @@ delegation limits. More in [Keys and models](docs/setup.md).
 
 | Command | What it does |
 |---|---|
-| `/model` | show or switch the lead model |
+| `/model` | open the lead model picker, or switch the lead with `/model NAME` |
 | `/permissions` | show or switch the permission mode: `default`, `acceptEdits` or `plan` |
 | `/status` | model, context, spend, mode and where your code is sent |
 | `/cost` | what the session has spent so far, per model |
