@@ -124,7 +124,7 @@ Each task: write the tests first and see them fail, then the code, then run the 
 2. Not a JSON object: `Damaged`.
 3. `version` is missing or not a positive integer: `Damaged`. Greater than 1: `Newer`.
 4. `issuer` is not exactly `ISSUER`: `ForeignIssuer`. Missing or not a string: `Damaged`.
-5. A missing key is `Damaged`. Every key of the spec's example (section 3) must be present: the eight top-level keys, both keys of `account` when it is an object, and all six keys of `tokens` when it is an object. Nothing is defaulted. Only `account`, `account.email`, `pending_client` and `tokens` may be null.
+5. A missing key is `Damaged`. Every key of the spec's example (section 3) must be present: the nine top-level keys (`version`, `issuer`, `state`, `account`, `clients`, `pending_client`, `plan_usage`, `notice_shown`, `tokens`), both keys of `account` when it is an object, and all six keys of `tokens` when it is an object. Nothing is defaulted. Only `account`, `account.email`, `pending_client` and `tokens` may be null.
 6. Any other fault is `Damaged`: an unknown key (D3), a wrong type, a value in `clients` that is not a string, an unknown `state`, a time that does not parse, `signed_in` without `tokens` or without `account`, or any other state with `tokens` not null.
 
 **Messages.** Each names the file's real path and ends with its remedy from spec section 8:
@@ -237,7 +237,7 @@ The unreadable fixtures are planted with a plain file write, because `Locked::wr
   - Read of `/hm/u/.fusor/host-id` and `/hm/u/.fusor/chatgpt-auth.lock` is `allow`: they hold no secret;
   - with Fusor's directory at `/tmp/fh` (`policy_with`), Read of `/tmp/fh/chatgpt-auth.json` is `deny`.
 
-**Run:** `cargo test` takes one name before `--` and any number after it, so several names go after `--`. `cargo test --locked -p fusor-policy --test evaluate -- the_file_tools_cannot_read fusor_credentials_file_is_secret`, then `cargo test --locked -p fusor-policy --lib`. Then `git diff --stat -- crates/fusor-policy` must show only these two files.
+**Run:** `cargo test` takes one name before `--` and any number after it, so several names go after `--`. `cargo test --locked -p fusor-policy --test evaluate -- the_file_tools_cannot_read fusor_credentials_file_is_secret`, then `cargo test --locked -p fusor-policy --lib -- --skip bash_reads_accepted_inputs_the_same_way`. The skipped test starts a shell, which the builder's sandbox cannot do; the integrator runs the whole of that crate's tests. Then `git diff --stat -- crates/fusor-policy` must show only these two files.
 
 ### Task 7: The search walk skips the token files and the set-aside key file
 
@@ -274,7 +274,7 @@ cargo build --locked --workspace --tests
 cargo test --locked -p fusor-secrets
 cargo test --locked -p fusor-code --bin fusor -- credentials:: chatgpt::
 cargo test --locked -p fusor-git --lib secret
-cargo test --locked -p fusor-policy --lib
+cargo test --locked -p fusor-policy --lib -- --skip bash_reads_accepted_inputs_the_same_way
 cargo test --locked -p fusor-policy --test evaluate -- the_file_tools_cannot_read fusor_credentials_file_is_secret
 cargo test --locked -p fusor-policy --test worker toolchain_secrets_cover_spike_17_names
 cargo test --locked -p fusor-tools --lib walk
