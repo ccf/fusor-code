@@ -6,7 +6,7 @@ use std::time::Duration;
 use reqwest::{Client, StatusCode, redirect::Policy};
 use serde_json::Value;
 use tokio::sync::OnceCell;
-use url::Url;
+use url::{Url, form_urlencoded};
 
 use super::store;
 
@@ -189,7 +189,7 @@ impl IssuerClient {
         if !self.issuer.owns(url) {
             return Err(HttpError::Other);
         }
-        let mut response = self
+        let response = self
             .http
             .get(url.clone())
             .send()
@@ -202,15 +202,56 @@ impl IssuerClient {
         if status != StatusCode::OK {
             return Err(HttpError::Status(status.as_u16()));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(HttpError::classify)? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
-                return Err(HttpError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_body(response).await?;
         serde_json::from_slice(&bytes).map_err(|_| HttpError::NotJson)
     }
+
+    pub(super) async fn post_form(
+        &self,
+        url: &Url,
+        pairs: &[(&str, &str)],
+    ) -> Result<(u16, Vec<u8>), HttpError> {
+        if !self.issuer.owns(url) {
+            return Err(HttpError::Other);
+        }
+        let body = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish();
+        let response = self
+            .http
+            .post(url.clone())
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/x-www-form-urlencoded",
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(HttpError::classify)?;
+        let status = response.status();
+        if status.is_redirection() {
+            return Err(HttpError::Redirect);
+        }
+        // Revocation depends only on the status. A large or stalled body must
+        // not hide it. The two endpoints can share a URL, so check the form too.
+        if self.endpoints.get().is_some_and(|e| e.revocation() == url)
+            && pairs.contains(&("token_type_hint", "refresh_token"))
+        {
+            return Ok((status.as_u16(), Vec::new()));
+        }
+        Ok((status.as_u16(), read_body(response).await?))
+    }
+}
+
+async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, HttpError> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(HttpError::classify)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_BODY {
+            return Err(HttpError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

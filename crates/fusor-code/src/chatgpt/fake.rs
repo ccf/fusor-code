@@ -1,5 +1,7 @@
 //! A loopback issuer for ChatGPT sign-in tests.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use ring::{rand::SystemRandom, rsa, signature::RSA_PKCS1_SHA256};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
@@ -8,9 +10,13 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use super::issuer::{Issuer, IssuerClient};
 use super::random;
 
+const TOKEN: &str = "/api/accounts/oauth/token";
+const REVOCATION: &str = "/oauth/revoke";
+
 pub(crate) struct FakeIssuer {
     server: MockServer,
     key: rsa::KeyPair,
+    next_grant: AtomicUsize,
 }
 
 impl FakeIssuer {
@@ -18,6 +24,7 @@ impl FakeIssuer {
         let fake = Self {
             server: MockServer::start().await,
             key: rsa::KeyPair::from_pkcs8(include_bytes!("testdata/fake-issuer-rsa.der")).unwrap(),
+            next_grant: AtomicUsize::new(1),
         };
         let response = ResponseTemplate::new(200).set_body_json(fake.discovery());
         discovery_mock(response)
@@ -66,6 +73,82 @@ impl FakeIssuer {
         format!("{message}.{}", random::encode(&signature))
     }
 
+    pub(crate) fn grant(&self, claims: Value, scope: &str) -> ResponseTemplate {
+        self.grant_with(claims, scope, json!({}))
+    }
+
+    pub(crate) fn grant_with(&self, claims: Value, scope: &str, extra: Value) -> ResponseTemplate {
+        let n = self.next_grant.fetch_add(1, Ordering::Relaxed);
+        let mut grant = json!({
+            "access_token": format!("fake-access-{n}"),
+            "refresh_token": format!("fake-refresh-{n}"),
+            "id_token": self.id_token(claims),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "scope": scope,
+        });
+        let Value::Object(fields) = extra else {
+            panic!("extra grant fields must be an object");
+        };
+        grant.as_object_mut().unwrap().extend(fields);
+        ResponseTemplate::new(200).set_body_json(grant)
+    }
+
+    async fn post_answer(&self, endpoint: &str, answer: ResponseTemplate) {
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .mount(&self.server)
+            .await;
+    }
+
+    pub(crate) async fn token_answers(&self, answers: Vec<ResponseTemplate>) {
+        for answer in answers {
+            self.post_answer(TOKEN, answer).await;
+        }
+    }
+
+    pub(crate) async fn revocation_answers(&self, statuses: Vec<u16>) {
+        for status in statuses {
+            self.revocation_response(ResponseTemplate::new(status))
+                .await;
+        }
+    }
+
+    pub(crate) async fn revocation_response(&self, answer: ResponseTemplate) {
+        self.post_answer(REVOCATION, answer).await;
+    }
+
+    async fn bodies(&self, endpoint: &str) -> Vec<Vec<(String, String)>> {
+        self.server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == endpoint)
+            .map(|request| {
+                assert_eq!(request.method, "POST");
+                assert!(request.url.query().is_none());
+                assert_eq!(
+                    request.headers["content-type"],
+                    "application/x-www-form-urlencoded"
+                );
+                url::form_urlencoded::parse(&request.body)
+                    .into_owned()
+                    .collect()
+            })
+            .collect()
+    }
+
+    pub(crate) async fn token_bodies(&self) -> Vec<Vec<(String, String)>> {
+        self.bodies(TOKEN).await
+    }
+
+    pub(crate) async fn revocation_bodies(&self) -> Vec<Vec<(String, String)>> {
+        self.bodies(REVOCATION).await
+    }
+
     pub(crate) fn issuer(&self) -> Issuer {
         Issuer::fake(&self.uri())
     }
@@ -93,9 +176,9 @@ impl FakeIssuer {
         json!({
             "issuer": uri,
             "authorization_endpoint": format!("{uri}/api/accounts/authorize"),
-            "token_endpoint": format!("{uri}/api/accounts/oauth/token"),
+            "token_endpoint": format!("{uri}{TOKEN}"),
             "jwks_uri": format!("{uri}/.well-known/jwks.json"),
-            "revocation_endpoint": format!("{uri}/oauth/revoke"),
+            "revocation_endpoint": format!("{uri}{REVOCATION}"),
         })
     }
 

@@ -20,6 +20,7 @@ pub(crate) mod idtoken;
 pub(crate) mod issuer;
 pub(crate) mod listener;
 pub(crate) mod random;
+pub(crate) mod token;
 
 #[cfg(test)]
 mod fake;
