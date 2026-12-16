@@ -1,0 +1,62 @@
+{
+  "session_id": "LEAD",
+  "turns": 2,
+  "models": {
+    "openai:gpt-6-luna": {
+      "input": 10150,
+      "cache_write_5m": 0,
+      "cache_write_1h": 30,
+      "cache_read": 20,
+      "output": 25,
+      "cost_usd": "0.36",
+      "cache_writes": {
+        "12h": 30
+      },
+      "edit_calls": 0,
+      "edit_failures": 0
+    }
+  },
+  "providers": {
+    "openai": {
+      "input": 10150,
+      "cache_write_5m": 0,
+      "cache_write_1h": 30,
+      "cache_read": 20,
+      "output": 25,
+      "cost_usd": "0.36",
+      "cache_writes": {
+        "12h": 30
+      }
+    }
+  },
+  "total": {
+    "input": 10150,
+    "cache_write_5m": 0,
+    "cache_write_1h": 30,
+    "cache_read": 20,
+    "output": 25,
+    "cost_usd": "0.36",
+    "cache_writes": {
+      "12h": 30
+    }
+  },
+  "cold_resumes": {
+    "count": 0,
+    "turns": []
+  },
+  "unexpected_misses": [],
+  "child_sessions": 1,
+  "unreadable_sessions": [],
+  "sidekick_usd": "0.10",
+  "wasted_spend_usd": null,
+  "delegation_share": null,
+  "router_overrides": null,
+  "compactions": 0,
+  "compactions_failed": 0,
+  "compaction_usd": "0",
+  "lead_only_range_usd": null,
+  "prices": {
+    "as_of": "2099-01-01",
+    "stale": false
+  }
+}

@@ -76,7 +76,11 @@ impl Status {
     /// The session's spend so far, in dollars and cents.
     pub fn spend(&self) -> String {
         let spent = self.meter.as_ref().map_or(Decimal::ZERO, |m| m.spent());
-        usd(spent)
+        let mut text = usd(spent);
+        if self.meter.as_ref().is_some_and(|m| m.has_plan()) {
+            text.push_str(" metered");
+        }
+        text
     }
 }
 

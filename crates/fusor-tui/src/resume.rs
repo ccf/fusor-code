@@ -266,6 +266,8 @@ pub struct Choice {
     pub last: Timestamp,
     /// The lead's own spend in USD, when every billed attempt has a price.
     pub spend: Option<Decimal>,
+    /// Label the figure when the log also contains work covered by a plan.
+    pub metered: bool,
     /// How to resume this session when `--model` names a different provider.
     pub notice: Option<String>,
 }
@@ -396,6 +398,7 @@ pub fn choices(
                 prompt,
                 last,
                 spend,
+                metered: fusor_agent::has_plan_records(&log),
                 notice,
             })
         })
@@ -513,10 +516,21 @@ impl Picker {
             .min(self.choices.len().saturating_sub(Self::ROWS));
         for (i, c) in self.choices.iter().enumerate().skip(first).take(Self::ROWS) {
             let mark = if i == self.selected { "›" } else { " " };
-            let spend = c
-                .spend
-                .map_or_else(|| "unknown".into(), |s| format!("${}", s.round_dp(2)));
-            let line = format!("{mark} {} · {spend} · {}", ago(c.last, now), c.prompt);
+            let suffix = if c.metered { " metered" } else { "" };
+            let spend = c.spend.map_or_else(
+                || "unknown".into(),
+                |s| format!("${}{suffix}", s.round_dp(2)),
+            );
+            let mut line = format!("{mark} {} · ", ago(c.last, now));
+            // On a narrow terminal never cut the label off a metered amount.
+            if !c.metered
+                || c.spend.is_none()
+                || line.chars().count() + spend.len() <= usize::from(width)
+            {
+                line.push_str(&spend);
+                line.push_str(" · ");
+            }
+            line.push_str(&c.prompt);
             out.push(line.chars().take(usize::from(width)).collect());
             // A long prompt must not hide the hint. Enter moves it to the heading.
             if let Some(notice) = &c.notice

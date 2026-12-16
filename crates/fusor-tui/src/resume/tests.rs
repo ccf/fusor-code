@@ -366,6 +366,32 @@ fn golden_picker_age_truncates_before_each_boundary() {
     }
 }
 
+async fn quarter_dollar_session(e: &crate::tests::Env) -> SessionId {
+    let mut answer = end("done").unwrap();
+    answer.usage = Usage {
+        input: 50_000,
+        ..Usage::default()
+    };
+    let fake = Arc::new(FakeProvider::new(vec![Ok(answer)]));
+    let mut c = chat(launch(e, fake, None));
+    c.send("add a test");
+    c.idle().await;
+    c.quit().await.id
+}
+
+#[tokio::test]
+async fn a_key_sessions_spend_text_is_unchanged() {
+    let e = env();
+    let id = quarter_dollar_session(&e).await;
+    let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let now = list[0].last;
+    assert_eq!(
+        Picker::new(list).lines(80, now)[1],
+        "› just now · $0.25 · add a test"
+    );
+}
+
 #[test]
 fn picker_lists_newest_first_and_chooses_with_enter() {
     let now = Timestamp::now();
@@ -376,6 +402,7 @@ fn picker_lists_newest_first_and_chooses_with_enter() {
         prompt: prompt.into(),
         last: now - time::SignedDuration::minutes(mins),
         spend: Some("0.4213".parse().unwrap()),
+        metered: false,
         notice: None,
     };
     let (a, b) = (
@@ -716,6 +743,58 @@ async fn continue_reports_an_unreadable_newer_session() {
     );
     let newest = one_exchange(&e, "three").await;
     assert_eq!(latest(&e.store, &e.root).unwrap(), Some(newest));
+}
+
+#[tokio::test]
+async fn the_picker_marks_a_session_with_plan_turns() {
+    let e = env();
+    let id = quarter_dollar_session(&e).await;
+    let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+    let lock = l.deps.session.as_ref().unwrap().lock();
+    let mut log = e.store.read_log(&id).unwrap();
+    let mark = Some(fusor_protocol::Billing::Plan);
+    let event = log
+        .iter_mut()
+        .find_map(|r| {
+            if let LogEvent::ModelTurn {
+                cost_usd, billing, ..
+            } = &mut r.event
+            {
+                *cost_usd = Decimal::new(999, 2);
+                *billing = mark;
+                return Some(&r.event);
+            }
+            None
+        })
+        .unwrap();
+    e.store.append(lock, event).unwrap();
+    let failed = LogEvent::ProviderError {
+        class: ErrorClass::Overloaded,
+        attempt: 1,
+        model: Some(l.cfg.model.clone()),
+        usage: Some(Usage {
+            input: 50_000,
+            ..Usage::default()
+        }),
+        message: None,
+        billing: mark,
+    };
+    e.store.append(lock, &failed).unwrap();
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let now = list[0].last;
+    assert_eq!(list[0].spend, Some(Decimal::new(25, 2)));
+    let picker = Picker::new(list);
+    assert_eq!(
+        picker.lines(80, now)[1],
+        "› just now · $0.25 metered · add a test"
+    );
+    for width in 1..40 {
+        let line = &picker.lines(width, now)[1];
+        assert!(
+            !line.contains('$') || line.contains("$0.25 metered"),
+            "{line}"
+        );
+    }
 }
 
 #[tokio::test]

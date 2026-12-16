@@ -560,7 +560,7 @@ pub fn run_agent(
 
 /// What the run in `fusor_home` spent, summed as `fusor stats` sums it (Ruling 35): the
 /// latest lead session and each of its sidekick sessions, each log on its own, with every
-/// completed turn at the `cost_usd` it logged and each billed failed attempt priced at its
+/// metered turn at the `cost_usd` it logged and each billed failed attempt priced at its
 /// own model (the session model for older logs). `None` when there is no readable lead, a log
 /// cannot be read, a session made after the lead cannot be read (it may be one of its
 /// sidekicks), an attempt has no price, or the sum overflows.
@@ -590,10 +590,15 @@ fn log_spend(
     for r in records {
         match &r.event {
             LogEvent::SessionStarted { meta } => requested = Some(&meta.model),
-            LogEvent::ModelTurn { cost_usd, .. } => total = total.checked_add(*cost_usd)?,
+            LogEvent::ModelTurn {
+                cost_usd,
+                billing: None,
+                ..
+            } => total = total.checked_add(*cost_usd)?,
             LogEvent::ProviderError {
                 model,
                 usage: Some(usage),
+                billing: None,
                 ..
             } => {
                 let cost = turn_cost(prices.lookup_ref(model.as_ref().or(requested)?)?, usage);
