@@ -331,7 +331,7 @@ impl TestClock {
         *self.0.lock().unwrap() += SignedDuration::seconds(seconds);
     }
 
-    pub(crate) fn reader(&self) -> impl Fn() -> Timestamp + Send + 'static + use<> {
+    pub(crate) fn reader(&self) -> impl Fn() -> Timestamp + Send + Sync + 'static + use<> {
         let clock = self.clone();
         move || *clock.0.lock().unwrap()
     }

@@ -6,7 +6,8 @@ use fusor_protocol::Timestamp;
 use fusor_secrets::Scanner;
 use secrecy::{ExposeSecret, SecretString};
 use time::SignedDuration;
-use tokio::task::spawn_blocking;
+use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, spawn_blocking};
 
 use super::flow::{Ctx, has_plan_scope};
 use super::store::{self, Record, State, StoreError, Tokens};
@@ -73,12 +74,24 @@ struct Current {
 }
 
 impl Current {
+    // The reason follows the record, so a process that waited for the lock reports
+    // what the one that held it did.
     fn check(loaded: Option<Record>, sub: &str, scanner: &Scanner) -> Result<Self, RefreshError> {
-        let mut record = loaded
-            .filter(|r| r.state == State::SignedIn && r.plan_usage)
-            .ok_or(RefreshError::Ended(Ended::NotSignedIn))?;
+        let mut record = loaded.ok_or(RefreshError::Ended(Ended::NotSignedIn))?;
+        match record.state {
+            State::SignedIn => {}
+            State::None | State::SignedOut => {
+                return Err(RefreshError::Ended(Ended::NotSignedIn));
+            }
+            // The one state left, which only `end_if_holds` in store.rs sets and names:
+            // a refresh was refused, here or in another process.
+            _ => return Err(RefreshError::Ended(Ended::Refused)),
+        }
         if record.account.as_ref().is_none_or(|a| a.sub != sub) {
             return Err(RefreshError::Ended(Ended::OtherAccount));
+        }
+        if !record.plan_usage {
+            return Err(RefreshError::Ended(Ended::PlanUsageWithdrawn));
         }
         let client_id = record
             .clients
@@ -117,11 +130,26 @@ impl Current {
     }
 }
 
+/// An `Ok` carries the record's access token, which may have expired when the
+/// issuer's earliest-refresh time has not come: the caller's request then gets a
+/// 401 and takes the rejected path.
 pub(crate) async fn refresh(
     ctx: &Ctx<'_>,
     launch_sub: &str,
     why: Why<'_>,
 ) -> Result<Access, RefreshError> {
+    refresh_with_tail(ctx, launch_sub, why).await.0
+}
+
+/// [`refresh`], and the task that it started, if it started one. The task may still
+/// be revoking a token that could not be stored, for up to about two minutes.
+/// `refresh` leaves it to end on its own; a caller that must not exit before it has
+/// ended waits for it here.
+pub(crate) async fn refresh_with_tail(
+    ctx: &Ctx<'_>,
+    launch_sub: &str,
+    why: Why<'_>,
+) -> (Result<Access, RefreshError>, Option<JoinHandle<()>>) {
     refresh_within(ctx, launch_sub, why, Timestamp::now, store::LOCK_WAIT).await
 }
 
@@ -129,12 +157,40 @@ async fn refresh_within(
     ctx: &Ctx<'_>,
     launch_sub: &str,
     why: Why<'_>,
-    now: impl Fn() -> Timestamp + Send + 'static,
+    now: impl Fn() -> Timestamp + Send + Sync + 'static,
     lock_wait: Duration,
+) -> (Result<Access, RefreshError>, Option<JoinHandle<()>>) {
+    let now = Arc::new(now);
+    let mut tail = None;
+    let result = match attempt(ctx, launch_sub, &why, &now, lock_wait, &mut tail).await {
+        // A refresh made ahead of expiry that fails for now has not spent the stored
+        // token: while it lasts it is still the answer. A token that got a 401 is not.
+        Err(Transient) if matches!(why, Why::Due) => store::load(ctx.fusor_dir)
+            .ok()
+            .and_then(|loaded| Current::check(loaded, launch_sub, ctx.scanner).ok())
+            // Read after every wait: discovery, the lock and the request are behind.
+            .filter(|current| current.tokens.expires_at > now())
+            .map(|current| Access {
+                token: SecretString::from(current.tokens.access_token),
+                expires_at: current.tokens.expires_at,
+            })
+            .ok_or(Transient),
+        result => result,
+    };
+    (result, tail)
+}
+
+async fn attempt<Now: Fn() -> Timestamp + Send + Sync + 'static>(
+    ctx: &Ctx<'_>,
+    launch_sub: &str,
+    why: &Why<'_>,
+    now: &Arc<Now>,
+    lock_wait: Duration,
+    tail: &mut Option<JoinHandle<()>>,
 ) -> Result<Access, RefreshError> {
     let dir = ctx.fusor_dir;
     let check = |loaded| Current::check(loaded, launch_sub, ctx.scanner);
-    if let Some(access) = check(store::load(dir)?)?.usable(&why, now()) {
+    if let Some(access) = check(store::load(dir)?)?.usable(why, now()) {
         return Ok(access);
     }
 
@@ -149,14 +205,17 @@ async fn refresh_within(
     .await
     .map_err(|_| Transient)??;
     let current = check(loaded)?;
-    if let Some(access) = current.usable(&why, now()) {
+    if let Some(access) = current.usable(why, now()) {
         return Ok(access);
     }
 
-    // From the request on, dropping the caller cannot strand a rotated token.
+    // From the request on, dropping the caller cannot strand a rotated token. The
+    // caller has its answer before a revocation starts: that can take two minutes.
     let client = Arc::clone(ctx.client);
     let scanner = ctx.scanner.clone();
-    tokio::spawn(async move {
+    let now = Arc::clone(now);
+    let (answer, answered) = oneshot::channel();
+    *tail = Some(tokio::spawn(async move {
         let Current {
             record,
             tokens,
@@ -170,14 +229,16 @@ async fn refresh_within(
                 let saved = spawn_blocking(move || save(&guard, record, tokens, grant, issued))
                     .await
                     .unwrap_or(Err(Transient));
-                // The blocking task has released the lock, even on a failed write.
-                if saved.is_err()
-                    && let Some(new) = rotated
-                    && new.expose_secret() != sent.expose_secret()
-                {
+                // The blocking task has released the lock, even on a failed write. A
+                // new token that was not stored is revoked; the one sent is still held.
+                let unstored = rotated
+                    .filter(|new| saved.is_err() && new.expose_secret() != sent.expose_secret());
+                let _ = answer.send(saved.and_then(|access| {
+                    access.ok_or(RefreshError::Ended(Ended::PlanUsageWithdrawn))
+                }));
+                if let Some(new) = unstored {
                     token::revoke(&client, &new, &client_id).await;
                 }
-                saved?.ok_or(RefreshError::Ended(Ended::PlanUsageWithdrawn))
             }
             Err((error, leftover)) => {
                 let result = match error {
@@ -199,13 +260,12 @@ async fn refresh_within(
                         Transient
                     }
                 };
+                let _ = answer.send(Err(result));
                 leftover.revoke(&client).await;
-                Err(result)
             }
         }
-    })
-    .await
-    .map_err(|_| Transient)?
+    }));
+    answered.await.map_err(|_| Transient)?
 }
 
 // Ok(None) means the rotation was saved but the new scope excludes plan usage.
@@ -345,8 +405,36 @@ mod tests {
             assert!(!self.scanner.redact(secret).text.contains(secret));
         }
 
+        // The answer, once whatever the refresh left running has ended.
         async fn run(&self, why: Why<'_>) -> Result<Access, RefreshError> {
+            let (result, tail) = self.run_tail(why).await;
+            if let Some(tail) = tail {
+                tail.await.unwrap();
+            }
+            result
+        }
+
+        async fn run_tail(
+            &self,
+            why: Why<'_>,
+        ) -> (
+            Result<Access, RefreshError>,
+            Option<tokio::task::JoinHandle<()>>,
+        ) {
             refresh_within(&self.ctx(), SUB, why, self.clock.reader(), WAIT).await
+        }
+
+        // What another process wrote while this refresh waited for the lock.
+        async fn changed_during_the_lock_wait(
+            &self,
+            record: &Record,
+        ) -> Result<Access, RefreshError> {
+            let guard = store::lock(self.dir.path()).unwrap();
+            let task = self.spawn_refresh();
+            self.wait_for_discovery().await;
+            guard.write(record).unwrap();
+            drop(guard);
+            task.await.unwrap()
         }
 
         fn spawn_refresh(&self) -> tokio::task::JoinHandle<Result<Access, RefreshError>> {
@@ -360,7 +448,7 @@ mod tests {
                     client: &client,
                     scanner: &scanner,
                 };
-                refresh_within(&ctx, SUB, Why::Due, now, WAIT).await
+                refresh_within(&ctx, SUB, Why::Due, now, WAIT).await.0
             })
         }
 
@@ -540,18 +628,27 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_refresh_ends_the_sign_in_but_never_overwrites_a_sign_out() {
-        let refusal = |code: &str| ResponseTemplate::new(400).set_body_json(json!({"error":code}));
-        for code in [
-            "invalid_grant",
-            "invalid_refresh_token",
-            "token_expired",
-            "refresh_token_expired",
-            "refresh_token_invalidated",
-            "refresh_token_reused",
-            "invalid_client",
+        let answer = |body: Value| ResponseTemplate::new(400).set_body_json(body);
+        let refusal = |code: &str| answer(json!({"error":code}));
+        // The last two carry the code inside an object, a form the issuer may use.
+        for (code, nested) in [
+            ("invalid_grant", false),
+            ("invalid_refresh_token", false),
+            ("token_expired", false),
+            ("refresh_token_expired", false),
+            ("refresh_token_invalidated", false),
+            ("refresh_token_reused", false),
+            ("invalid_client", false),
+            ("refresh_token_reused", true),
+            ("invalid_client", true),
         ] {
             let r = Rig::start().await;
-            r.fake.token_answers(vec![refusal(code)]).await;
+            let body = if nested {
+                json!({"error":{"code":code, "message":"fake message"}})
+            } else {
+                json!({"error":code})
+            };
+            r.fake.token_answers(vec![answer(body)]).await;
             let mut expected = signed_in();
             expected.state = State::Ended;
             expected.tokens = None;
@@ -600,6 +697,7 @@ mod tests {
             ResponseTemplate::new(500),
             ResponseTemplate::new(500).set_body_json(json!({"error":"invalid_grant"})),
             ResponseTemplate::new(400).set_body_json(json!({"error":"something_new"})),
+            ResponseTemplate::new(400).set_body_json(json!({"error":{"code":"something_new"}})),
             ResponseTemplate::new(503)
                 .set_body_json(json!({"error":"subscription_sharing_usage_unavailable"})),
             ResponseTemplate::new(200).set_body_string("not JSON"),
@@ -609,7 +707,7 @@ mod tests {
             let before = r.bytes();
             r.fake.token_answers(vec![response]).await;
             assert!(matches!(
-                r.run(Why::Due).await,
+                r.run(Why::Rejected(OLD_ACCESS)).await,
                 Err(RefreshError::Transient)
             ));
             assert!(r.bytes() == before);
@@ -626,7 +724,7 @@ mod tests {
             .token_answer_delayed(Duration::from_secs(1), r.fake.grant(json!({}), PLAN_SCOPE))
             .await;
         assert!(matches!(
-            r.run(Why::Due).await,
+            r.run(Why::Rejected(OLD_ACCESS)).await,
             Err(RefreshError::Transient)
         ));
         assert!(r.bytes() == before);
@@ -635,15 +733,15 @@ mod tests {
         let r = Rig::start().await;
         let before = r.bytes();
         let _guard = store::lock(r.dir.path()).unwrap();
-        let result = refresh_within(
+        let (result, tail) = refresh_within(
             &r.ctx(),
             SUB,
-            Why::Due,
+            Why::Rejected(OLD_ACCESS),
             r.clock.reader(),
             Duration::from_millis(100),
         )
         .await;
-        assert!(matches!(result, Err(RefreshError::Transient)));
+        assert!(matches!(result, Err(RefreshError::Transient)) && tail.is_none());
         assert!(r.bytes() == before);
         assert_eq!(r.fake.requests_to(DISCOVERY).await, 1);
         assert!(r.fake.token_bodies().await.is_empty());
@@ -661,19 +759,164 @@ mod tests {
                 r.fake.grant(json!({}), PLAN_SCOPE),
             )
             .await;
-        let mut arrived = r
-            .fake
-            .revocation_held(REFRESH, Duration::from_secs(1))
-            .await;
-        let task = r.spawn_refresh();
+        // The fake holds the revocation until the test has the refresh's answer.
+        let (send, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Mutex::new(wait);
+        let hold = move || {
+            send.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(WAIT).unwrap();
+        };
+        r.fake.revocation_answer_after(hold, 200).await;
+        let (result, tail) = timeout(
+            Duration::from_secs(2),
+            r.run_tail(Why::Rejected(OLD_ACCESS)),
+        )
+        .await
+        .expect("the refresh waited for the revocation");
+        assert!(matches!(result, Err(RefreshError::Transient)));
+        let tail = tail.unwrap();
         timeout(WAIT, arrived.recv()).await.unwrap().unwrap();
+        assert!(!tail.is_finished());
         assert!(store::lock_within(r.dir.path(), SHORT).is_ok());
-        assert!(!task.is_finished());
-        assert!(matches!(task.await.unwrap(), Err(RefreshError::Transient)));
+        release.send(()).unwrap();
+        timeout(WAIT, tail).await.unwrap().unwrap();
         assert!(r.bytes() == before);
         let forms = r.fake.revocation_bodies().await;
         assert_eq!(forms.len(), 1);
         check_revocation(&forms[0], REFRESH);
+
+        // An answer that repeats the token that was sent: the record still holds it,
+        // so a failed write must not revoke it.
+        let r = Rig::start().await;
+        let before = r.bytes();
+        let tmp = store::tmp_path(r.dir.path());
+        let same = json!({"refresh_token": OLD_REFRESH});
+        r.fake
+            .token_answer_after(
+                move || fs::create_dir(&tmp).unwrap(),
+                r.fake.grant_with(json!({}), PLAN_SCOPE, same),
+            )
+            .await;
+        let (result, tail) = r.run_tail(Why::Rejected(OLD_ACCESS)).await;
+        assert!(matches!(result, Err(RefreshError::Transient)));
+        tail.unwrap().await.unwrap();
+        assert!(r.bytes() == before);
+        assert_eq!(r.fake.token_bodies().await.len(), 1);
+        assert!(r.fake.revocation_bodies().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_due_refresh_that_fails_for_now_returns_the_token_while_it_lasts() {
+        let stored = |result: Result<Access, RefreshError>| {
+            let access = result.expect("the stored token was not returned");
+            assert!(access.token.expose_secret() == OLD_ACCESS);
+            assert_eq!(access.expires_at, at(240));
+        };
+        // The stored token expires 240 seconds after the start.
+        for (moved, valid) in [(0, true), (239, true), (240, false), (241, false)] {
+            let r = Rig::start().await;
+            let before = r.bytes();
+            r.clock.advance(moved);
+            r.fake.token_answers(vec![ResponseTemplate::new(503)]).await;
+            let result = r.run(Why::Due).await;
+            if valid {
+                stored(result);
+            } else {
+                assert!(matches!(result, Err(RefreshError::Transient)), "{moved}");
+            }
+            assert!(r.bytes() == before);
+            assert_eq!(r.fake.token_bodies().await.len(), 1);
+            assert!(r.fake.revocation_bodies().await.is_empty());
+        }
+
+        // The time is read once the refresh has failed, not before the request.
+        let r = Rig::start().await;
+        let clock = r.clock.clone();
+        r.fake
+            .token_answer_after(move || clock.advance(240), ResponseTemplate::new(503))
+            .await;
+        assert!(matches!(
+            r.run(Why::Due).await,
+            Err(RefreshError::Transient)
+        ));
+
+        // A request that got a 401 is never handed the same token back.
+        let r = Rig::start().await;
+        r.fake.token_answers(vec![ResponseTemplate::new(503)]).await;
+        assert!(matches!(
+            r.run(Why::Rejected(OLD_ACCESS)).await,
+            Err(RefreshError::Transient)
+        ));
+
+        // A timeout.
+        let mut r = Rig::start().await;
+        r.client = Arc::new(IssuerClient::with_timeout(
+            r.fake.issuer(),
+            Duration::from_millis(200),
+        ));
+        r.fake
+            .token_answer_delayed(Duration::from_secs(1), r.fake.grant(json!({}), PLAN_SCOPE))
+            .await;
+        stored(r.run(Why::Due).await);
+        assert!(r.record() == signed_in());
+
+        // Discovery that fails, and a lock wait that ran out.
+        let r = Rig::start().await;
+        r.fake
+            .with_discovery_response(ResponseTemplate::new(500))
+            .await;
+        stored(r.run(Why::Due).await);
+        let r = Rig::start().await;
+        let _guard = store::lock(r.dir.path()).unwrap();
+        let wait = Duration::from_millis(100);
+        stored(
+            refresh_within(&r.ctx(), SUB, Why::Due, r.clock.reader(), wait)
+                .await
+                .0,
+        );
+        assert!(r.fake.token_bodies().await.is_empty());
+
+        // A refusal that ends the sign-in is not transient: no token comes back.
+        let r = Rig::start().await;
+        let refused = ResponseTemplate::new(400).set_body_json(json!({"error":"invalid_grant"}));
+        r.fake.token_answers(vec![refused]).await;
+        assert!(matches!(
+            r.run(Why::Due).await,
+            Err(RefreshError::Ended(Ended::Refused))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_that_waited_for_the_lock_reports_what_the_record_now_says() {
+        let mut signed_out = signed_in();
+        signed_out.state = State::SignedOut;
+        signed_out.tokens = None;
+        // What `end_if_holds` leaves when another process's refresh is refused.
+        let mut ended = signed_out.clone();
+        ended.state = State::Ended;
+        let mut switched = signed_in();
+        switched.account.as_mut().unwrap().sub = "other".into();
+        let mut withdrawn = signed_in();
+        withdrawn.plan_usage = false;
+        withdrawn.tokens.as_mut().unwrap().scope = "openid profile".into();
+        for (record, reason) in [
+            (signed_out, Ended::NotSignedIn),
+            (switched, Ended::OtherAccount),
+            (ended, Ended::Refused),
+            (withdrawn, Ended::PlanUsageWithdrawn),
+        ] {
+            let r = Rig::start().await;
+            let result = r.changed_during_the_lock_wait(&record).await;
+            assert!(
+                matches!(&result, Err(RefreshError::Ended(e)) if *e == reason),
+                "{reason:?}"
+            );
+            assert!(r.record() == record);
+            assert_eq!(r.fake.requests_to(DISCOVERY).await, 1);
+            assert!(r.fake.token_bodies().await.is_empty());
+            assert!(r.fake.revocation_bodies().await.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -691,7 +934,7 @@ mod tests {
             ..r.ctx()
         };
         let first = r.spawn_refresh();
-        let second = refresh_within(&other, SUB, Why::Due, r.clock.reader(), WAIT).await;
+        let (second, _) = refresh_within(&other, SUB, Why::Due, r.clock.reader(), WAIT).await;
         for result in [first.await.unwrap(), second] {
             assert!(result.unwrap().token.expose_secret() == ACCESS);
         }
@@ -727,7 +970,7 @@ mod tests {
         );
         assert!(matches!(
             refresh(&r.ctx(), SUB, Why::Rejected(ACCESS)).await,
-            Err(RefreshError::Ended(Ended::NotSignedIn))
+            Err(RefreshError::Ended(Ended::PlanUsageWithdrawn))
         ));
         assert_eq!(r.fake.token_bodies().await.len(), 1);
         assert!(r.fake.revocation_bodies().await.is_empty());
@@ -754,10 +997,20 @@ mod tests {
         empty.clients.insert(SUB.into(), String::new());
         let mut other = signed_in();
         other.account.as_mut().unwrap().sub = "other".into();
+        let mut withdrawn = signed_in();
+        withdrawn.plan_usage = false;
+        // The withdrawal is the launch account's only: another account comes first.
+        let mut other_withdrawn = other.clone();
+        other_withdrawn.plan_usage = false;
+        let mut withdrawn_no_client = withdrawn.clone();
+        withdrawn_no_client.clients.remove(SUB);
         for (record, reason) in [
             (empty_record(), Ended::NotSignedIn),
             (without_tokens(State::SignedOut), Ended::NotSignedIn),
-            (without_tokens(State::Ended), Ended::NotSignedIn),
+            (without_tokens(State::Ended), Ended::Refused),
+            (withdrawn, Ended::PlanUsageWithdrawn),
+            (withdrawn_no_client, Ended::PlanUsageWithdrawn),
+            (other_withdrawn, Ended::OtherAccount),
             (other, Ended::OtherAccount),
             (missing, Ended::ClientDropped),
             (empty, Ended::ClientDropped),
@@ -803,7 +1056,7 @@ mod tests {
                 r.fake.with_discovery(doc).await;
             }
             assert!(matches!(
-                r.run(Why::Due).await,
+                r.run(Why::Rejected(OLD_ACCESS)).await,
                 Err(RefreshError::Transient)
             ));
             assert!(r.bytes() == before);
@@ -851,7 +1104,10 @@ mod tests {
             ..r.ctx()
         };
         let mut arrived = r.fake.revocation_held(LEFT, Duration::from_secs(2)).await;
-        let task = r.spawn_refresh();
+        // The refresh has its answer while the leftover's revocation is still held.
+        let (result, tail) = r.run_tail(Why::Rejected(OLD_ACCESS)).await;
+        let error = result.err().unwrap();
+        let tail = tail.unwrap();
         timeout(WAIT, arrived.recv()).await.unwrap().unwrap();
         assert_eq!(
             sign_out_within(&ctx, SHORT).await.unwrap(),
@@ -859,11 +1115,11 @@ mod tests {
                 revoked: Some(true)
             }
         );
-        assert!(!task.is_finished());
+        assert!(!tail.is_finished());
         let record = r.record();
         assert!(record.state == State::SignedOut && record.tokens.is_none());
         let after = r.bytes();
-        let error = task.await.unwrap().err().unwrap();
+        timeout(WAIT, tail).await.unwrap().unwrap();
         assert!(matches!(error, RefreshError::Transient));
         assert!(!format!("{error} {error:?}").contains(LEFT));
         assert!(r.bytes() == after);
@@ -876,7 +1132,7 @@ mod tests {
         let answer = ResponseTemplate::new(200).set_body_json(json!({"access_token": ACCESS}));
         r.fake.token_answers(vec![answer]).await;
         assert!(matches!(
-            r.run(Why::Due).await,
+            r.run(Why::Rejected(OLD_ACCESS)).await,
             Err(RefreshError::Transient)
         ));
         assert!(r.fake.revocation_bodies().await.is_empty());
