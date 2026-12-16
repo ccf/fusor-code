@@ -2,13 +2,19 @@
 //! The run keeps the stops even after a task is cancelled or delegation reopens.
 
 use std::collections::BTreeSet;
+#[cfg(feature = "test-util")]
 use std::sync::Arc;
 
-use fusor_agent::{LeadEvent, ScanningProvider};
+use fusor_agent::LeadEvent;
+#[cfg(feature = "test-util")]
+use fusor_agent::ScanningProvider;
+#[cfg(feature = "test-util")]
 use fusor_protocol::ProviderId;
 use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
 use fusor_protocol::task::TaskId;
-use fusor_provider::{Access, Provider};
+use fusor_provider::Access;
+#[cfg(feature = "test-util")]
+use fusor_provider::Provider;
 
 use crate::supervisor::{State, Supervisor, lock};
 
@@ -62,6 +68,7 @@ impl PlanState {
         was_closed && self.closed.is_empty()
     }
 
+    #[cfg(any(test, feature = "test-util"))]
     fn key_chosen(&mut self) -> bool {
         self.on_key = true;
         let was_closed = !self.closed.is_empty();
@@ -129,12 +136,16 @@ impl Supervisor {
     }
 
     /// Answer just this cause. An open delegation accepts new tasks, leaving
-    /// the paused ones to the lead.
+    /// the paused ones to the lead. A dismissal is `record_plan_answer`'s and
+    /// the key choice is `use_openai_key`'s: neither reopens here.
     pub fn reopen_plan_delegation(
         &self,
         cause: PlanCause,
         answer: PlanAnswer,
     ) -> Result<(), String> {
+        if matches!(answer, PlanAnswer::NotNow | PlanAnswer::UseKey) {
+            return Err("this answer does not reopen plan delegation".into());
+        }
         let mut st = lock(&self.state);
         self.append(&mut st, &JournalEntry::PlanAccessAnswer { cause, answer })
             .map_err(|s| s.message())?;
@@ -146,6 +157,10 @@ impl Supervisor {
 
     /// Only a confirmed, journalled choice changes the provider of future
     /// OpenAI sessions. Running sessions retain their original client.
+    ///
+    /// Behind `test-util` until the chat's confirmed caller and its guard exist
+    /// (sign-in step 4g): no production build can move OpenAI to the key.
+    #[cfg(feature = "test-util")]
     pub fn use_openai_key(
         &self,
         cause: PlanCause,
@@ -157,6 +172,12 @@ impl Supervisor {
         let model = &self.sidekick.model;
         if model.provider == ProviderId::OpenAi && self.prices.lookup_ref(model).is_none() {
             return Err(format!("no price for the sidekick model {model}"));
+        }
+        // There must be a plan to leave. No entry is a plan lead whose sidekicks
+        // are elsewhere.
+        let current = lock(&self.providers).get(ProviderId::OpenAi);
+        if current.is_ok_and(|p| p.access() == Access::Metered) {
+            return Err("OpenAI requests already use an API key".into());
         }
         let mut st = lock(&self.state);
         self.append(

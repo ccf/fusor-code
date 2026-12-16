@@ -59,3 +59,5 @@
 {"type":"router_override","step":"s2","advice":"the brief names src/auth/login.rs, which this level's routing rules keep on the lead (`**/auth/**`)","reason":"a mechanical rename"}
 {"type":"mode_changed","mode":"acceptEdits"}
 {"type":"blob_labelled","blob":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","len":123},"source":"transcript"}
+{"type":"plan_access_stopped","cause":"plan_limit","tasks":["t3"]}
+{"type":"plan_access_answer","cause":"sign_in_ended","answer":"try_again"}

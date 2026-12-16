@@ -116,6 +116,40 @@ async fn a_key_pause_closes_nothing_and_its_event_text_is_unchanged() {
     );
 }
 
+// The stop is recorded only for a task on the plan, whatever the class says.
+#[tokio::test]
+async fn a_metered_sidekick_failing_with_the_plan_limit_class_records_nothing() {
+    let h = H::new(Opts::default()).await;
+    drop(h.lead_session());
+    h.router.sidekick("t1", vec![pause(ErrorClass::PlanLimit)]);
+    start(&h).await;
+    let events = h.next_events().await.unwrap();
+    assert_eq!(
+        events[0].text,
+        "<fusor_event kind=\"task\" task=\"t1\" state=\"running\" status=\"paused\">\nthe sidekick's provider paused the run (plan_limit), an error only a person can fix; the task keeps its state\n</fusor_event>"
+    );
+    assert!(!h.sup.task_rows()[0].on_plan);
+    assert_eq!(h.sup.plan_stops(), Default::default());
+    assert_eq!(
+        h.sup.run_report(),
+        RunReport {
+            paused: vec![(TaskId(1), ErrorClass::PlanLimit)],
+            ..RunReport::default()
+        }
+    );
+    assert!(
+        !h.journal()
+            .iter()
+            .any(|e| matches!(e, J::PlanAccessStopped { .. }))
+    );
+    h.router.sidekick("t2", vec![pause(ErrorClass::PlanLimit)]);
+    start(&h).await;
+    h.next_events().await.unwrap();
+    assert_eq!(h.router.sidekick_requests("t2").len(), 1);
+    assert_eq!(h.sup.plan_stops(), Default::default());
+    h.sup.end_run(RunEnd::Limit).await;
+}
+
 async fn reopen(h: H, mut opts: Opts) -> H {
     let id = *h.lead.id();
     let H {
@@ -547,6 +581,49 @@ async fn use_openai_key_refuses_what_is_not_a_metered_openai_provider() {
     let before = h.journal();
     assert!(h.sup.use_openai_key(PlanLimit, key()).is_err());
     assert_eq!(h.journal(), before);
+}
+
+#[tokio::test]
+async fn use_openai_key_refuses_a_run_whose_openai_is_already_metered() {
+    let metered: Arc<dyn fusor_provider::Provider> =
+        Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi));
+    let mut opts = options(&Router::new(vec![]));
+    opts.providers = vec![metered];
+    let h = H::new(opts).await;
+    let before = h.journal();
+    let provider = key();
+    let refused = h.sup.use_openai_key(PlanLimit, provider.clone());
+    assert_eq!(
+        refused.unwrap_err(),
+        "OpenAI requests already use an API key"
+    );
+    assert_eq!(h.journal(), before);
+    assert_eq!(Arc::strong_count(&provider), 1);
+    assert!(!h.sup.plan_stops().on_key);
+}
+
+// A plan lead whose sidekicks are elsewhere: the supervisor's map has no OpenAI entry.
+#[tokio::test]
+async fn use_openai_key_accepts_a_run_with_no_openai_entry() {
+    let h = H::new(Opts::default()).await;
+    let provider = key();
+    h.sup.use_openai_key(PlanLimit, provider.clone()).unwrap();
+    assert_answer(&h, UseKey);
+    assert!(h.sup.plan_stops().on_key);
+    assert_eq!(Arc::strong_count(&provider), 2);
+}
+
+#[tokio::test]
+async fn reopen_plan_delegation_refuses_the_answers_other_methods_own() {
+    let (h, _) = stopped().await;
+    let before = h.journal();
+    let stops = h.sup.plan_stops();
+    for answer in [NotNow, UseKey] {
+        assert!(h.sup.reopen_plan_delegation(PlanLimit, answer).is_err());
+        assert_eq!(h.journal(), before);
+        assert_eq!(h.sup.plan_stops(), stops);
+    }
+    lead_after_answer(&h, false).await;
 }
 
 #[tokio::test]

@@ -1031,7 +1031,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::PlanAccessAnswer { .. } => "plan_access_answer",
         }
     }
-    const ALL: [&str; 38] = [
+    const ALL: [&str; 40] = [
         "session_init",
         "human_message",
         "plan",
@@ -1070,6 +1070,8 @@ fn journal_fixture_round_trips_every_variant() {
         "final_refused",
         "router_override",
         "mode_changed",
+        "plan_access_stopped",
+        "plan_access_answer",
     ];
     let mut seen = std::collections::BTreeSet::new();
     for line in include_str!("fixtures/journal.jsonl").lines() {
