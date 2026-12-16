@@ -9,9 +9,9 @@
 |---|---|---|---|---|---|
 | 2a | Dependencies, random values, the host identifier, the issuer and discovery, the fake issuer for tests. Nothing here listens or holds a token. | 2a.1, 2a.2, 2a.3 | `b725aa2` | about 850 lines | nothing |
 | 2b | The listener, the ID token check, the two guard tests | 2b.1, 2b.2, 2b.3 | `main` after 2a merges | about 1,050 lines | the test key file, if the builder cannot make it |
-| 2c | Writing the pending client, the token endpoint, revocation | 2c.1, 2c.2 | `main` after 2b merges | about 550 lines | nothing |
-| 2d | The authorisation URL, sign-in and switch | 2d.1, 2d.2, 2d.3 | `main` after 2c merges | about 1,100 lines | nothing; cells 1 and 2 (`SCOPES`, `HOST_ID_PARAM`) are filled |
-| 2e | Refresh and sign-out | 2e.1, 2e.2, 2e.3 | `main` after 2d merges | about 1,150 lines | nothing; cell 3 (`REFRESH_REFUSALS`) is filled |
+| 2c | Writing the pending client, the token endpoint, revocation | 2c.1, 2c.2 | `main` after 2b merges | about 600 lines | nothing |
+| 2d | The authorisation URL, sign-in and switch | 2d.1, 2d.2, 2d.3 | `main` after 2c merges | about 1,200 lines | nothing; cells 1 and 2 (`SCOPES`, `HOST_ID_PARAM`) are filled |
+| 2e | Refresh and sign-out | 2e.1, 2e.2, 2e.3 | `main` after 2d merges | about 1,250 lines | nothing; cell 3 (`REFRESH_REFUSALS`) is filled |
 
 **Where the sizes come from.** The first draft of this plan had three parts and estimated 1,250, 1,150 and 800 lines. The security review found those 30 to 50 per cent low: step 1's `store.rs` alone came to 880 lines against an estimate of 700 to 800. The review's figures are the working figures here: about 1,700 to 1,900 lines for the first part, about 1,600 for the second, and about 1,100 to 1,200 for the third. No pull request should be over about 1,300 changed lines, so the first two parts are each split in two. A builder whose part passes 1,300 changed lines stops and reports; the builder does not trim tests to fit.
 
@@ -236,11 +236,13 @@ The four inserted lines are `"base64 0.22.1"`, `"getrandom 0.3.4"`, `"ring"` and
 - **D8. Discovery and the key set are fetched each time and kept in memory only.** An `IssuerClient` keeps its `Endpoints` after the first fetch. Nothing is cached on disk. Reason: the record's schema is closed (step 1, D3).
 - **D9. `earliest_refresh_at` comes from the token response; the time the tokens were stored plus 60 seconds is the fall-back.** The token response carries `earliest_refresh_at`, from OpenAI's pages, read 2026-12-15 (the programme's pages). `token::request` reads it into the grant (Task 2c.2). Sign-in and refresh store the grant's value as given. When the field is absent, or cannot be read as a time, they store the time of storing plus 60 seconds.
   - **The field's form is to verify on the first live run.** The notes do not give it. Two forms are read: a JSON number, as whole seconds since the start of 1970, and text, as an RFC 3339 time. Anything else counts as absent. So does a time the record cannot hold.
+  - **Every time is read from a clock after the waits, never before them.** Sign-in and refresh take a clock, a function that returns the time, and not a time. `expires_at` and `refresh_issued_at` count from the moment the grant arrives. The fall-back counts from the moment of storing, read under the lock just before the write. A time read before the browser wait, discovery, a lock wait or a request is never used after it (Task 2d.2, "The clock"; Task 2e.2, steps 3, 5 and 7).
   - **A late value cannot lock a session out.** It only delays the refresh that runs before expiry. A refresh after a 401 does not look at this field (Task 2e.2, step 3).
   - Reason: the issuer knows when it will accept a refresh. The fall-back keeps a server that issues very short tokens from making Fusor refresh on every request.
 - **D10. `notice_shown` becomes false whenever a sign-in stores tokens.** A refresh keeps it. Reason: the spec shows the notice in "the first chat after a sign-in".
 - **D11. A re-authorisation does not revoke the tokens it replaces; a switch does. To verify on the first live run.** Reason: the spec revokes only on a switch, and revoking a refresh token of the same client may end the new grant too. The known cost: after a re-authorisation the replaced refresh token is in no file and is still valid until the issuer expires it. A refresh token lasts 30 days, from OpenAI's pages, read 2026-12-15 (the programme's pages). The security review raised this and left it to the project lead, who ruled to keep it as planned. The first live run checks whether revoking the replaced token leaves the new grant alive; if it does, a later change revokes it.
 - **D12. Tokens that will not be stored are revoked, best effort.** After a successful exchange, every return that does not store the grant first sends the grant's refresh token to revocation, with the client ID that was used. That covers: a grant with no ID token; an ID token that fails a check; a sign-in refused for another account; a lock that cannot be taken or a record that cannot be read before the write; and a write that fails. The outcome is ignored. Reason: nothing would ever hold or revoke them otherwise.
+  - **A token answer that is not a grant is covered too.** A 200 can hold a usable refresh token and still lack a field a grant needs. No caller ever sees that token, so `token::request` revokes it itself, best effort, before it returns `Malformed` (Task 2c.2). This holds for the code exchange and for a refresh alike.
 - **D13. `aud` must be the client ID as a string, or an array with that one entry.** The audience equals the issued client ID, from OpenAI's pages, read 2026-12-15 (the programme's pages). Reason: the strictest reading; a second audience is not expected.
 - **D14. `exp` has 60 seconds of leeway.** Reason: clock skew on a person's machine.
 - **D15. With a pending client sent, a returned `client_id` is optional and must equal it when present.** Reason: the spec requires one only for a new registration.
@@ -563,7 +565,7 @@ The seventh command prints nothing. The last prints nothing either: the key file
 
 # Part 2c: the pending client, the token endpoint and revocation
 
-**Base:** `main` after 2b merges. **Estimate:** about 550 changed lines. **Needs from the integrator:** nothing.
+**Base:** `main` after 2b merges. **Estimate:** about 600 changed lines. **Needs from the integrator:** nothing.
 
 ## 2c files
 
@@ -607,12 +609,14 @@ No manifest or lock change.
 - `struct Grant { access_token, refresh_token: Option<SecretString>, id_token: Option<SecretString>, expires_in: u64, scope: Option<String>, earliest_refresh_at: Option<Timestamp> }` with `access_token: SecretString`. No `Debug`.
 - `enum Refusal { InvalidGrant, InvalidClient, Other(String) }`, where `Other` holds a code cleaned as S3 says.
 - `enum TokenError { Refused(Refusal), Transient(HttpError), Malformed }`: `Debug`, `Display`. `fn is_transient(&self)` is true for `Transient` and `Malformed`, and for `Refused(Other(_))`.
-- A private `request(client, scanner, pairs) -> Result<Grant, TokenError>`: POST to the discovered token endpoint. For a 200 whose body is a JSON object, in this order:
+- A private `request(client, scanner, client_id, pairs) -> Result<Grant, TokenError>`: POST to the discovered token endpoint. `client_id` is the one in `pairs`; it is passed by name too, for step 2. For a 200 whose body is a JSON object, in this order:
   1. **Learn.** Each of `access_token`, `refresh_token` and `id_token` that is present as a string is handed to `scanner.learn`, under the names `chatgpt access token`, `chatgpt refresh token` and `chatgpt id token` (S1). This comes first, before any check that can return.
-  2. **Check the shape.** A string `access_token` and a number `expires_in` make a grant. Anything else is `Malformed`.
+  2. **Check the shape.** A string `access_token` and a number `expires_in` make a grant. Anything else is `Malformed`. **Before `Malformed` is returned, a leftover refresh token is revoked:** if the answer held a string `refresh_token`, `request` calls `revoke` (below) with it and `client_id`, ignores the outcome, and only then returns `Malformed` (D12). An answer with no `refresh_token` sends nothing.
   3. **Read `earliest_refresh_at`,** by D9: a number or an RFC 3339 text gives `Some`; an absent field, any other form, or a time out of range gives `None`. It never makes the answer `Malformed`. `token_type` is not read.
 
-  So a 200 that has an `access_token` and no `expires_in` is `Malformed`, and its token is already learned. A 4xx with a JSON object holding a string `error` is `Refused`. Anything else is `Transient` or `Malformed`; that includes a refusal code under a status that is not 4xx, because the pages document no status for these codes (to verify on the first live run). `error_description` is never read.
+  So a 200 that has an `access_token` and no `expires_in` is `Malformed`, and its token is already learned. If it also has a `refresh_token`, that token has been sent to revocation.
+
+  **Why `request` revokes, and does not hand the token back.** The issuer may honour that refresh token, and after `Malformed` nothing holds it. There were two ways to keep it revocable. One returns the leftover token to the caller, beside the error. Then every caller must remember to use it, and a value that holds a token travels next to an error that is printed. The other is the one chosen: `request` revokes it where it is read, as it learns tokens where they are read. No caller can skip it, `TokenError` stays closed (S3), and no token leaves the function on a failure. `exchange` and `refresh_grant` both go through `request`, so both are covered. A 4xx with a JSON object holding a string `error` is `Refused`. Anything else is `Transient` or `Malformed`; that includes a refusal code under a status that is not 4xx, because the pages document no status for these codes (to verify on the first live run). `error_description` is never read.
 - `async fn exchange(client, scanner, code: &SecretString, verifier: &SecretString, redirect_uri: &str, client_id: &str) -> Result<Grant, TokenError>`: the code-exchange row of "Protocol facts". It sends exactly six pairs: `grant_type=authorization_code`, `client_id`, `code`, `code_verifier`, `redirect_uri` and `resource` (from OpenAI's pages, read 2026-12-15, the programme's pages). `redirect_uri` is the string the listener gave, unchanged. It sends no `client_secret` and no `scope`.
 - `enum Revoked { Yes, No }` and `async fn revoke(client, refresh_token: &SecretString, client_id: &str) -> Revoked`: the revocation row. It sends exactly three pairs: `token`, `token_type_hint=refresh_token` and `client_id`. A 200 is `Yes`, whatever its body: an empty 200 is success, also for a token that was already invalid (from OpenAI's pages, read 2026-12-15, the programme's pages). So `Yes` means the token is no longer usable, not that this request ended it. A 5xx or a network error is retried three times, with waits of 250 ms, 500 ms and one second, as the same pages ask. Anything else, or a fourth failure, is `No`. A private `revoke_with(.., first_wait: Duration)` lets tests wait one millisecond.
 
@@ -624,12 +628,13 @@ No manifest or lock change.
 - `a_refusal_keeps_only_a_clean_code`: `invalid_grant`, `invalid_client`, `subscription_sharing_x` come back as themselves; a code with a space or 100 characters comes back as `unknown`; an `error_description` planted with `fake-access-1` never appears in the error's text.
 - `a_token_answer_that_is_not_a_grant_is_transient_and_prints_nothing`: a 500; a 200 that is not JSON but holds `fake-access-1`; a 200 with no `access_token`; a 302. For each, `is_transient()` is true and neither `Display` nor `Debug` holds any planted token.
 - `tokens_in_a_malformed_answer_are_learned_all_the_same`: a 200 with `access_token`, `refresh_token` and `id_token` and no `expires_in` is `Malformed`, and the scanner now redacts all three. A 200 with only a `refresh_token` is `Malformed`, and the scanner redacts it.
+- `a_refresh_token_in_a_malformed_answer_is_revoked`: the same two answers, through `exchange`. In each, the fake's revocation endpoint received exactly one request, and its form holds that answer's refresh token, `token_type_hint=refresh_token` and the client ID given to `exchange`. The result is `Malformed`, and neither its `Display` nor its `Debug` holds the token. With revocation answering 400 the result is still `Malformed`, after one revocation request. A 200 with an `access_token`, no `expires_in` and no `refresh_token` is `Malformed` and the revocation endpoint received nothing. A good grant is returned and the revocation endpoint received nothing.
 - `the_earliest_refresh_time_is_read_in_either_form_or_left_out`: a grant with `earliest_refresh_at` as a number of seconds gives that time. As RFC 3339 text it gives the same time. With no such field, with `true`, with text that is no time, and with a number too large for a time, the grant is still returned and the field is `None`.
 - `revocation_retries_a_5xx_three_times_then_gives_up`: the form received holds exactly `token`, `token_type_hint=refresh_token` and `client_id`. Answers 503, 503, 200 give `Yes` after three requests; four 503s give `No` after four; a 400 gives `No` after one. A 200 with an empty body gives `Yes` after one, and so does a 200 with a body. A fake that is shut down gives `No` after four attempts.
 
 **Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::token`.
 
-**Token safety.** This is where tokens first exist. The code and the verifier travel only in the POST body, never in a URL. The response body is parsed and dropped; no error keeps it, so a malformed body that holds a token cannot be printed. Learning happens inside `request`, before the shape check, so no caller can skip it and no early return can come first. `Grant` has no `Debug`. `reqwest`'s own error, which can print a URL, is reduced to `HttpError` at once.
+**Token safety.** This is where tokens first exist. The code and the verifier travel only in the POST body, never in a URL. The response body is parsed and dropped; no error keeps it, so a malformed body that holds a token cannot be printed. Learning happens inside `request`, before the shape check, so no caller can skip it and no early return can come first. A refresh token in an answer that is not a grant is revoked inside `request` too, so it is never live and held by nothing. `Grant` has no `Debug`. `reqwest`'s own error, which can print a URL, is reduced to `HttpError` at once.
 
 ## 2c verification
 
@@ -658,26 +663,27 @@ The last command prints nothing.
 ## 2c: how the reviewer checks it
 
 1. In `token.rs`, `learn` is called on each of the three tokens inside `request`, before the shape check, before the function returns and before any `?` that follows the parse. Move the three calls below the shape check for a moment: `tokens_in_a_malformed_answer_are_learned_all_the_same` fails. Move them below the return: `an_exchange_sends_the_form_and_learns_every_token_before_returning` fails too. Restore them.
-2. `Grant` has no `Debug`. No variant of `TokenError` holds a body, a URL, a query or a `reqwest::Error`. `error_description` is never read.
-3. `post_form` refuses a URL that fails `owns` before it sends anything, and follows no redirect.
-4. `set_pending_client` changes only `pending_client`, and writes nothing over an unreadable record.
-5. `revoke` sends the token only in a POST body and retries only a 5xx or a network error. `exchange` sends `resource` and no `client_secret`. A grant is never refused for its `earliest_refresh_at`.
-6. The two guard tests of 2b still pass and now also cover `token.rs`.
-7. No manifest, lock or policy change. Nothing outside tests calls the module. `fusor --help` is unchanged.
-8. Nothing under "2c: out of scope" appears in the diff.
+2. `Grant` has no `Debug`. No variant of `TokenError` holds a body, a URL, a query, a token or a `reqwest::Error`. `error_description` is never read.
+3. Every `Malformed` return in `request` that follows the parse of a 200 comes after the leftover refresh token, when there is one, was sent to `revoke`. Remove that call for a moment: `a_refresh_token_in_a_malformed_answer_is_revoked` fails. Restore it.
+4. `post_form` refuses a URL that fails `owns` before it sends anything, and follows no redirect.
+5. `set_pending_client` changes only `pending_client`, and writes nothing over an unreadable record.
+6. `revoke` sends the token only in a POST body and retries only a 5xx or a network error. `exchange` sends `resource` and no `client_secret`. A grant is never refused for its `earliest_refresh_at`.
+7. The two guard tests of 2b still pass and now also cover `token.rs`.
+8. No manifest, lock or policy change. Nothing outside tests calls the module. `fusor --help` is unchanged.
+9. Nothing under "2c: out of scope" appears in the diff.
 
 ---
 
 # Part 2d: sign-in and switch
 
-**Base:** `main` after 2c merges. **Estimate:** about 1,100 changed lines. **Needs from the integrator:** nothing. Cells 1 and 2 of the table in "Needs the integrator first" (`SCOPES` and `HOST_ID_PARAM`) are filled.
+**Base:** `main` after 2c merges. **Estimate:** about 1,200 changed lines. **Needs from the integrator:** nothing. Cells 1 and 2 of the table in "Needs the integrator first" (`SCOPES` and `HOST_ID_PARAM`) are filled.
 
 ## 2d files
 
 | File | Change |
 |---|---|
 | `crates/fusor-code/src/chatgpt/flow.rs` | New. The authorisation URL, `sign_in`, the switch. |
-| `crates/fusor-code/src/chatgpt/fake.rs` | A helper that plays the browser; a revocation answer that runs a closure first. |
+| `crates/fusor-code/src/chatgpt/fake.rs` | A helper that plays the browser; a revocation answer, a token answer and a key-set answer that each run a closure first; a clock the tests set. |
 | `crates/fusor-code/src/chatgpt/mod.rs` | Declare `flow`. |
 
 No manifest or lock change. `store.rs`, `token.rs` and `issuer.rs` do not change.
@@ -725,9 +731,17 @@ No manifest or lock change. `store.rs`, `token.rs` and `issuer.rs` do not change
 - `struct SignedIn { email: Option<String>, plan_usage: bool, old_tokens_revoked: Option<bool> }`. The last is `Some` only after a switch that replaced tokens.
 - `enum SignInError { Store(StoreError), HostId(HostIdError), Random, Listen(ListenError), Discovery(DiscoveryError), Denied { error: String }, NoClientId, OtherClient, OtherAccount, IdToken(IdTokenError), NoIdToken, Exchange(TokenError), ClientDropped }`: `Debug` and `Display`. The texts follow spec section 8: `OtherAccount` names `--switch`; `Exchange(Refused(InvalidGrant))` says "Sign in again"; `ClientDropped` says "Run `fusor login`"; `Listen(PortBusy)` names the port.
 - `fn port_for(options: &Options, choice: &ClientChoice) -> Port`: `Given` for a given port; else `Default { may_fall_back }`, false for `New` and true for `Pending` and `Account` (D18).
-- `async fn sign_in(ctx: &Ctx<'_>, options: &Options, present: impl FnOnce(&str)) -> Result<SignedIn, SignInError>`, and a private `sign_in_within(.., limits: &Limits, now: Timestamp)` that it calls with `Limits::SPEC` and `Timestamp::now()`.
+- `async fn sign_in(ctx: &Ctx<'_>, options: &Options, present: impl FnOnce(&str)) -> Result<SignedIn, SignInError>`, and a private `sign_in_within(.., limits: &Limits, now: impl Fn() -> Timestamp)` that it calls with `Limits::SPEC` and the function `Timestamp::now`. The last argument is a clock, not a time: see "The clock" below.
 
 Every store call that takes the lock runs on a blocking task (D21).
+
+**The clock.** The browser wait of step 5 can last five minutes, and the requests and the lock wait after it can add more than a minute. So `sign_in_within` holds no time across a wait. It reads the clock three times, each at the point of use:
+
+- **the grant time,** in step 8, as soon as `exchange` returns a grant. It sets `expires_at` and `refresh_issued_at`: an access token's life counts from its issue.
+- **the check time,** in step 9, after the key set is fetched and just before `verify`. It is the `now` that `verify` takes.
+- **the storing time,** in step 11, under the lock, just before the record is built. It sets the fall-back `earliest_refresh_at` (D9).
+
+The clock is not read before step 8. `idtoken::verify` keeps its `now: Timestamp`: it waits on nothing, so a time is right there.
 
 **The steps of `sign_in_within`,** in order:
 
@@ -738,10 +752,10 @@ Every store call that takes the lock runs on a blocking task (D21).
 5. Wait for the callback. No lock is held during the wait. `Denied` ends the attempt with the cleaned word.
 6. Learn the code under the name `chatgpt sign-in code` (S1). Then check the returned `client_id`: `New` must have one, else `NoClientId`. A returned ID equal to `NEW_CLIENT` counts as none, so it is `NoClientId` too: `dynamic_agent_client` is never saved (the sign-in page); `Pending` by D15, else `OtherClient`; `Account` must have none or the same, else `OtherClient`. No token request has been made yet. Call the ID that will be sent to the token endpoint "the client ID used".
 7. For `New`: take the lock, call `set_pending_client` with the returned ID, release the lock. This happens before the exchange.
-8. Exchange the code, with the client ID used and the listener's `redirect_uri`, the same string that went into the URL. On `Refused(InvalidClient)`: take the lock, load, and drop the client ID used **only where the record still holds that same ID**: set `pending_client` to null if it equals the ID used, and remove an entry of `clients` whose value equals the ID used. A different ID in either place was put there by another process during the wait and stays. Write only if something changed, release the lock, and return `ClientDropped`. A store failure here is returned as `Store(..)`. Any other exchange failure returns `Exchange(..)`; the pending client stays.
+8. Exchange the code, with the client ID used and the listener's `redirect_uri`, the same string that went into the URL. On `Refused(InvalidClient)`: take the lock, load, and drop the client ID used **only where the record still holds that same ID**: set `pending_client` to null if it equals the ID used, and remove an entry of `clients` whose value equals the ID used. A different ID in either place was put there by another process during the wait and stays. Write only if something changed, release the lock, and return `ClientDropped`. A store failure here is returned as `Store(..)`. Any other exchange failure returns `Exchange(..)`; the pending client stays. For `Exchange(Malformed)`, a refresh token in the answer was already revoked inside `token::request` (Task 2c.2). On a grant, read the clock: this is the grant time.
 
    **From here on a grant exists.** Every return below that does not store it first revokes its refresh token, best effort, with the client ID used (D12). The steps say "revoke the grant" for that.
-9. A grant with no refresh token is `Exchange(Malformed)`; there is nothing to revoke. A grant with no ID token: revoke the grant, return `NoIdToken`. Fetch the key set and verify the ID token against the issuer, the client ID used and the attempt's `nonce`. Drop the ID token (S8). On a failure to fetch or to verify: revoke the grant, return `IdToken(..)`.
+9. A grant with no refresh token is `Exchange(Malformed)`; there is nothing to revoke. A grant with no ID token: revoke the grant, return `NoIdToken`. Fetch the key set, then read the clock for the check time, and verify the ID token against the issuer, the client ID used and the attempt's `nonce`. Drop the ID token (S8). On a failure to fetch or to verify: revoke the grant, return `IdToken(..)`.
 10. Take the lock and load again. If the lock cannot be taken or the record cannot be read: revoke the grant, return `Store(..)`. Then, without `switch`, refuse the sign-in when either of these holds:
     - the record just loaded names an account whose `sub` is not the verified one. This holds whatever its state, and whether or not that account still has an entry in `clients`;
     - the choice in step 2 was `Account { sub, .. }` and that `sub` is not the verified one. This covers a record that was forgotten or replaced during the wait.
@@ -749,18 +763,19 @@ Every store call that takes the lock runs on a blocking task (D21).
     To refuse: release the lock, revoke the grant, and return `OtherAccount`. Nothing is written.
 
     Then, still under the lock and before step 11, **capture what a switch will revoke**: the tokens in the record just loaded, that record's account, and that account's entry in `clients`. These are "the old tokens" and "the old client ID" of step 12. The copy of the record from step 1 is not used again after step 2.
-11. Build the new record from the one just loaded: `state` `signed_in`; the account from the claims; `clients[sub]` set to the client ID used, the other entries kept; `pending_client` set to null only when it equals the client ID used, and kept otherwise; `plan_usage` from `has_plan_scope`; `notice_shown` false (D10); the tokens, with `expires_at` now plus `expires_in`, `refresh_issued_at` now, `earliest_refresh_at` the grant's when it has one and now plus 60 seconds otherwise (D9), and `scope` as granted (empty when absent). Write it. If the write fails: release the lock, revoke the grant, return `Store(..)`. Release the lock.
+11. Read the clock: this is the storing time. Build the new record from the one just loaded: `state` `signed_in`; the account from the claims; `clients[sub]` set to the client ID used, the other entries kept; `pending_client` set to null only when it equals the client ID used, and kept otherwise; `plan_usage` from `has_plan_scope`; `notice_shown` false (D10); the tokens, with `expires_at` the grant time plus `expires_in`, `refresh_issued_at` the grant time, `earliest_refresh_at` the grant's when it has one and the storing time plus 60 seconds otherwise (D9), and `scope` as granted (empty when absent). Write it. If the write fails: release the lock, revoke the grant, return `Store(..)`. Release the lock.
 12. With `switch`, when step 10 captured old tokens: learn them (S1), then revoke the old refresh token with the old client ID, and report the outcome in `old_tokens_revoked`. With no old client ID there is nothing to send: report `Some(false)`. Without `switch`, replaced tokens are not revoked (D11).
 
 **Why step 10 refuses so widely.** The authorisation URL is visible to other local processes once an opener holds it. Such a process can replay the URL in its own browser, with its own account, and deliver that code to the listener. The verified `sub` is then not the person's. For an account that already exists, the `sub` check is the only thing that stops the other account's tokens being stored. So it must not depend on a `clients` entry, which step 8 can remove.
 
 **Why step 12 uses the record of step 10.** The wait in step 5 can last five minutes with no lock held. A running session can rotate the old account's refresh token in that time. The copy from step 1 would then hold a dead token: the switch would revoke that, leave the live one, and could still say it revoked the old tokens. And on a switch back to the same account, step 11 overwrites `clients[sub]`, so the old client ID must be taken before it.
 
-**Change, `fake.rs`:** `async fn browse(url: &str, answer: Browser)`, which reads `redirect_uri` and `state` from the URL and sends one GET to the callback, as the browser would. The code it sends is `fake-code-1` or longer (S7). `enum Browser { Approve { client_id: Option<&str> }, Deny(&str), WrongState }`. The tests' `present` sends the URL through a channel to a task that calls `browse`; that task can run a closure first, so a test can change the record "during the wait". Also `revocation_answer_after(closure, status)`, which runs the closure when a revocation request arrives and then answers; Task 2d.3 and 2e use it.
+**Change, `fake.rs`:** `async fn browse(url: &str, answer: Browser)`, which reads `redirect_uri` and `state` from the URL and sends one GET to the callback, as the browser would. The code it sends is `fake-code-1` or longer (S7). `enum Browser { Approve { client_id: Option<&str> }, Deny(&str), WrongState }`. The tests' `present` sends the URL through a channel to a task that calls `browse`; that task can run a closure first, so a test can change the record "during the wait". Also `revocation_answer_after(closure, status)`, which runs the closure when a revocation request arrives and then answers; Task 2d.3 and 2e use it. `token_answer_after(closure, ResponseTemplate)` and `key_set_answer_after(closure)` do the same for the token endpoint and the key set. And `struct TestClock`: a time behind a shared mutex, with `at(text)`, `advance(seconds)` and `reader() -> impl Fn() -> Timestamp`. It moves only when a test moves it, so no test sleeps and every stored time can be compared exactly.
 
-**Tests,** in `flow.rs`. Each uses a temporary directory, a `FakeIssuer`, a scanner made with `Scanner::empty()`, and `Options { port: Some(0), .. }`:
+**Tests,** in `flow.rs`. Each uses a temporary directory, a `FakeIssuer`, a scanner made with `Scanner::empty()`, `Options { port: Some(0), .. }`, and a `TestClock` whose reader is passed to `sign_in_within`. Below, "the clock's time" is the time that clock shows; it stands still unless the test says it moves:
 
-- `a_first_sign_in_stores_the_tokens_and_learns_them_first`: the result has the fake's email and `plan_usage` true. The record is `signed_in` with the account, `clients[sub]` the returned ID, no pending client, `notice_shown` false, both tokens, and the three times as D9 and step 11 say: with no `earliest_refresh_at` in the grant, the stored one is `now` plus 60 seconds. A second run, where the grant carries `earliest_refresh_at` ten minutes after `now`: the stored one is that time. The exchange form the fake received holds the same `redirect_uri` as the URL given to `present`. The file has mode 0600 and holds no ID token. The scanner redacts the access token, the refresh token, the ID token, the code and the verifier. `host-id` now exists.
+- `a_first_sign_in_stores_the_tokens_and_learns_them_first`: the result has the fake's email and `plan_usage` true. The record is `signed_in` with the account, `clients[sub]` the returned ID, no pending client, `notice_shown` false, both tokens, and the three times as D9 and step 11 say: with no `earliest_refresh_at` in the grant, the stored one is the clock's time plus 60 seconds. A second run, where the grant carries `earliest_refresh_at` ten minutes after the clock's time: the stored one is that time. The exchange form the fake received holds the same `redirect_uri` as the URL given to `present`. The file has mode 0600 and holds no ID token. The scanner redacts the access token, the refresh token, the ID token, the code and the verifier. `host-id` now exists.
+- `the_token_times_are_read_after_the_waits_not_before_them`: the clock starts at a time T. The closure "during the wait" moves it on three minutes, as a person who takes that long to approve would. The closure of `token_answer_after` moves it on 10 seconds. The closure of `key_set_answer_after` moves it on 20 seconds. The grant has `expires_in` 3600 and no `earliest_refresh_at`. The record then holds `refresh_issued_at` T plus 3 minutes 10 seconds, `expires_at` one hour after that, and `earliest_refresh_at` T plus 4 minutes 30 seconds: the storing time, T plus 3 minutes 30 seconds, plus 60. None of the three is counted from T. A second run with the same three moves, where the ID token's `exp` is T plus 2 minutes: the result is `IdToken(Expired)`, because the check time is T plus 3 minutes 30 seconds and the leeway is 60 seconds; the record is unchanged and the grant was revoked. With a time taken before the wait that token would pass.
 - `the_authorisation_url_carries_no_token_and_never_reaches_a_log` (spec), second half: `present` is called exactly once. A sign-in over a `signed_in` record yields a URL that holds neither stored token. For a denied sign-in and a timed-out one, the error's `Display` and `Debug` hold neither the URL, the `state`, the `nonce` nor the challenge. The guard test of Task 2b.3 covers the absence of any print or log call.
 - `a_new_client_id_is_kept_when_the_exchange_fails` (spec): a first sign-in whose callback returns `fake-new-client` and whose exchange answers `invalid_grant`. The error is `Exchange(Refused(InvalidGrant))` and its text says "Sign in again". The record is `none` with `pending_client` `fake-new-client` and no tokens. The next attempt's URL has that `client_id` and no `agent_name_hint`. The same holds after a 500. After `invalid_client` the error is `ClientDropped` and the pending client is gone. A callback that returns `dynamic_agent_client` as the client ID is `NoClientId`: there is no record afterwards, and the token endpoint got no request.
 - `an_invalid_client_drops_only_the_id_that_was_sent`: a re-authorisation over a `signed_in` record answers `invalid_client`: the account's entry in `clients` is gone, and `state`, the tokens and `pending_client` are as before. A second run, where the closure "during the wait" writes another client ID for the account: the error is still `ClientDropped` and the other ID stays.
@@ -824,34 +839,35 @@ The last command prints nothing.
 1. `SCOPES` and `HOST_ID_PARAM` match cells 1 and 2 of the integrator's table, letter for letter and in order, and every protocol constant carries the comment that names its source. `authorise_url` sends `agent_name_hint` only for `New`, never a hint, and never builds a redirect URI of its own. The text `dynamic_agent_client` is never written to the record.
 2. `Attempt`, `Grant`, `Callback` and `Claims` have no `Debug`. No variant of `SignInError` holds a body, a URL, a query or a `reqwest::Error`.
 3. In `sign_in_within`: the code is learned before the client-ID check; `set_pending_client` runs before `exchange`; the record is loaded again under the lock before the write; no lock is held across `wait`, `exchange`, `fetch_keys` or `revoke`.
-4. `authorise_url` does not take the record or a token as an input.
-5. The other-account refusal in step 10 does not read `clients`. Make it depend on a `clients` entry for a moment: the dropped-client case of `a_reauthorisation_with_another_client_id_or_account_is_rejected` fails. Restore it.
-6. Step 12 reads the tokens and the client ID captured in step 10, never the record of step 1. Point it at the step 1 record for a moment: `a_switch_revokes_the_token_the_record_holds_after_the_wait` fails. Restore it.
-7. Every return after a successful exchange either stores the grant or revokes it. Read each `return` and each `?` after the `exchange` call.
-8. On `invalid_client`, a client ID is removed only where it equals the one sent. Step 11 clears `pending_client` only when it equals the client ID used.
-9. `port_for` gives no fall-back for `ClientChoice::New`, whatever the record holds (D18).
-10. A re-authorisation revokes nothing it replaces; a switch revokes only after the write (D11).
-11. The five spec tests of this part exist under their names in `flow.rs`.
-12. The two guard tests of 2b still pass and now also cover `flow.rs`.
-13. No manifest, lock or policy change. Nothing outside tests calls the module. `fusor --help` is unchanged.
-14. Nothing under "2d: out of scope" appears in the diff.
+4. `sign_in_within` takes a clock and holds no `Timestamp` across an `await` or a lock wait. It reads the clock after `exchange` returns, after `fetch_keys` returns, and under the lock before the write, and nowhere before the browser wait. Read the clock once at the top for a moment and use that value throughout: `the_token_times_are_read_after_the_waits_not_before_them` fails. Restore it.
+5. `authorise_url` does not take the record or a token as an input.
+6. The other-account refusal in step 10 does not read `clients`. Make it depend on a `clients` entry for a moment: the dropped-client case of `a_reauthorisation_with_another_client_id_or_account_is_rejected` fails. Restore it.
+7. Step 12 reads the tokens and the client ID captured in step 10, never the record of step 1. Point it at the step 1 record for a moment: `a_switch_revokes_the_token_the_record_holds_after_the_wait` fails. Restore it.
+8. Every return after a successful exchange either stores the grant or revokes it. Read each `return` and each `?` after the `exchange` call.
+9. On `invalid_client`, a client ID is removed only where it equals the one sent. Step 11 clears `pending_client` only when it equals the client ID used.
+10. `port_for` gives no fall-back for `ClientChoice::New`, whatever the record holds (D18).
+11. A re-authorisation revokes nothing it replaces; a switch revokes only after the write (D11).
+12. The five spec tests of this part exist under their names in `flow.rs`.
+13. The two guard tests of 2b still pass and now also cover `flow.rs`.
+14. No manifest, lock or policy change. Nothing outside tests calls the module. `fusor --help` is unchanged.
+15. Nothing under "2d: out of scope" appears in the diff.
 
 ---
 
 # Part 2e: refresh and sign-out
 
-**Base:** `main` after 2d merges. **Estimate:** about 1,150 changed lines. **Needs from the integrator:** nothing. Cell 3 of the table in "Needs the integrator first" (`REFRESH_REFUSALS`) is filled.
+**Base:** `main` after 2d merges. **Estimate:** about 1,250 changed lines. **Needs from the integrator:** nothing. Cell 3 of the table in "Needs the integrator first" (`REFRESH_REFUSALS`) is filled.
 
 ## 2e files
 
 | File | Change |
 |---|---|
-| `crates/fusor-code/src/chatgpt/store.rs` | Add `Locked::end_if_holds`. One new test. |
+| `crates/fusor-code/src/chatgpt/store.rs` | Add `Locked::end_if_holds`. One new test. `Locked::sign_out` does not change (Task 2e.3 says why). |
 | `crates/fusor-code/src/chatgpt/token.rs` | Add `REFRESH_REFUSALS`, `refresh_grant` and `ends_sign_in`. |
 | `crates/fusor-code/src/chatgpt/refresh.rs` | New. `refresh`. |
 | `crates/fusor-code/src/chatgpt/flow.rs` | Add `sign_out`. |
 | `crates/fusor-code/src/chatgpt/issuer.rs` | In its tests module only: `IssuerClient::with_timeout(issuer, Duration)`, a client with a short timeout for one test. No change outside tests. |
-| `crates/fusor-code/src/chatgpt/fake.rs` | A token answer that runs a closure first; a delayed token answer. |
+| `crates/fusor-code/src/chatgpt/fake.rs` | A delayed token answer. |
 | `crates/fusor-code/src/chatgpt/mod.rs` | Declare `refresh`. |
 
 No manifest or lock change.
@@ -884,7 +900,7 @@ No manifest or lock change.
 - `struct Access { token: SecretString, expires_at: Timestamp }`. No `Debug`.
 - `enum Ended { NotSignedIn, OtherAccount, Refused, ClientDropped, PlanUsageWithdrawn }`.
 - `enum RefreshError { Ended(Ended), Transient, Store(StoreError) }`: `Debug` and `Display`. A lock timeout becomes `Transient`. Step 3 of the build order maps `Ended` to `sign_in_ended`; this step defines no error class.
-- `async fn refresh(ctx: &Ctx<'_>, launch_sub: &str, why: Why<'_>) -> Result<Access, RefreshError>`. It calls the one private function that does the work: `refresh_within(ctx, launch_sub, why, now: Timestamp, lock_wait: Duration)`, with `Timestamp::now()` and `store::LOCK_WAIT`. Tests call `refresh_within` directly, to pass a time and, in one test, a short lock wait. There is no other entry.
+- `async fn refresh(ctx: &Ctx<'_>, launch_sub: &str, why: Why<'_>) -> Result<Access, RefreshError>`. It calls the one private function that does the work: `refresh_within(ctx, launch_sub, why, now: impl Fn() -> Timestamp, lock_wait: Duration)`, with the function `Timestamp::now` and `store::LOCK_WAIT`. `now` is a clock, not a time: discovery can take 30 seconds, the lock wait 45 and the request 30, so each step that needs the time reads it then (steps 3, 5 and 7). Tests call `refresh_within` directly, to pass a clock they set and, in one test, a short lock wait. There is no other entry.
 
 **The steps of `refresh_within`:**
 
@@ -894,22 +910,24 @@ No manifest or lock change.
    - another account than `launch_sub`: `Ended(OtherAccount)`;
    - **no entry in `clients` for the account: `Ended(ClientDropped)`.** A sign-in can leave this (Task 2d.2, step 8). There is no client ID to send, so there is no request.
 2. Learn both stored tokens (S1).
-3. Decide whether a refresh is wanted. For `Due`: `expires_at` is under five minutes after `now`, and `earliest_refresh_at` is not after `now`. For `Rejected(t)`: the stored access token equals `t`. If not wanted, return the stored access token.
+3. Read the clock, and decide whether a refresh is wanted. For `Due`: `expires_at` is under five minutes after that time, and `earliest_refresh_at` is not after it. For `Rejected(t)`: the stored access token equals `t`. If not wanted, return the stored access token.
 4. Discover the endpoints, before the lock (D19). A failure is `Transient`.
-5. Take the lock with `lock_within(.., lock_wait)` on a blocking task (D21). Load again under the lock and repeat steps 1 to 3 on what is there now. If a refresh is no longer wanted, another process has done it: return that token and make no request.
+5. Take the lock with `lock_within(.., lock_wait)` on a blocking task (D21). Load again under the lock and repeat steps 1 to 3 on what is there now, with a new reading of the clock: the time of step 3 is not used again. If a refresh is no longer wanted, another process has done it: return that token and make no request.
 6. Call `refresh_grant` with the stored refresh token and the account's client ID, still holding the lock.
-7. On a grant: the new tokens are already learned. The new record keeps everything but the tokens and `plan_usage`. The refresh token is the new one, or the old one when the answer has none. The scope is the new one, or the old one when the answer has none. The three times are set as in sign-in: `earliest_refresh_at` is the new grant's when it has one, and now plus 60 seconds otherwise (D9). `plan_usage` is `has_plan_scope` of that scope. Write. If `plan_usage` is now false, return `Ended(PlanUsageWithdrawn)`; the tokens stay stored. Otherwise return the new access token.
+7. On a grant: read the clock again. The lock is still held, so this one reading is both the time the grant arrived and the time of storing. The new tokens are already learned. The new record keeps everything but the tokens and `plan_usage`. The refresh token is the new one, or the old one when the answer has none. The scope is the new one, or the old one when the answer has none. The three times are set from that reading: `expires_at` is it plus `expires_in`, `refresh_issued_at` is it, and `earliest_refresh_at` is the new grant's when it has one, and it plus 60 seconds otherwise (D9). `plan_usage` is `has_plan_scope` of that scope. Write. If `plan_usage` is now false, return `Ended(PlanUsageWithdrawn)`; the tokens stay stored. Otherwise return the new access token.
 8. On a refusal for which `ends_sign_in` is true: call `end_if_holds` with the refresh token that was sent, and `drop_client` true for `invalid_client`. Return `Ended(ClientDropped)` or `Ended(Refused)`. For the six codes this is what the errors page asks: the tokens are removed and the saved client ID is kept for the next sign-in. For `invalid_client` it is the spec's rule, kept as "Needs the integrator first" explains.
-9. On anything else: write nothing and return `Transient`. This covers a timeout, a network error, a redirect, a 5xx, a body that is not a grant, and any other code, `subscription_sharing_usage_unavailable` included.
+9. On anything else: write nothing and return `Transient`. This covers a timeout, a network error, a redirect, a 5xx, a body that is not a grant, and any other code, `subscription_sharing_usage_unavailable` included. When a 200 that is not a grant held a new refresh token, `token::request` has already sent that token to revocation (Task 2c.2, D12); the record is still not written.
 
-**Change, `fake.rs`:** `token_answer_after(closure, ResponseTemplate)`, which runs the closure when the request arrives and then answers; `token_answer_delayed(Duration, ResponseTemplate)`. The revocation answer that runs a closure is already there from 2d.
+**Change, `fake.rs`:** `token_answer_delayed(Duration, ResponseTemplate)`. The token and revocation answers that run a closure first, and `TestClock`, are already there from 2d.
 
 **Change, `issuer.rs`, tests module only:** `IssuerClient::with_timeout(issuer, Duration)`, the same client with another timeout.
 
-**Tests,** in `refresh.rs`. Records are planted through `Locked::write`. `now` is passed in, so no test sleeps to make a token due:
+**Tests,** in `refresh.rs`. Records are planted through `Locked::write`. The clock is a `TestClock` (2d) whose reader is passed in, so no test sleeps to make a token due. Below, `now` is the time that clock shows; it stands still unless the test says it moves:
 
 - `a_token_not_yet_due_is_returned_with_no_request`: six minutes left; and under five minutes left but `earliest_refresh_at` in the future. With that same record, `Why::Rejected` with the stored access token does make a request: a 401 does not wait for `earliest_refresh_at`. The fake received nothing. The stored tokens are redacted by the scanner afterwards.
 - `a_refresh_rotates_the_token_and_learns_it_before_writing`: the form sent has exactly `grant_type`, `refresh_token`, `client_id` and `resource`, and no `scope` and no `client_secret`. The record holds the new pair and new times: with no `earliest_refresh_at` in the answer the stored one is `now` plus 60 seconds, and with one in the answer it is that time; `notice_shown` and `clients` are unchanged. The scanner redacts the new pair. An answer with no `refresh_token` keeps the old one.
+- `the_refresh_times_are_read_when_the_grant_arrives`: the clock starts at a time T. Another guard holds the lock; the test moves the clock on 20 seconds and then drops that guard. The closure of `token_answer_after` moves the clock on 10 seconds more. The answer has `expires_in` 3600 and no `earliest_refresh_at`. The record then holds `refresh_issued_at` T plus 30 seconds, `expires_at` one hour after that, and `earliest_refresh_at` T plus 90 seconds. None is counted from T.
+- `the_second_look_under_the_lock_uses_a_fresh_time`: the stored token is due at T. Another guard holds the lock. While `refresh_within` waits for it, the test writes a record with another token pair, with four minutes left and `earliest_refresh_at` T plus 15 seconds, moves the clock on 20 seconds, and drops the guard. The token endpoint received one request, carrying the refresh token of that second record: at T plus 20 seconds a refresh is allowed. With the time of step 3 reused, it would have looked too early and no request would have been made.
 - `a_refused_refresh_ends_the_sign_in_but_never_overwrites_a_sign_out` (spec). (a) `invalid_grant`: `Ended(Refused)`; the record is `ended` with no tokens and still has its client ID. The same holds for each of the other five codes of `REFRESH_REFUSALS`, written out in the test: `invalid_refresh_token`, `token_expired`, `refresh_token_expired`, `refresh_token_invalidated`, `refresh_token_reused`. (b) `invalid_client`: `Ended(ClientDropped)`; the client ID is gone. (c) The fake's closure replaces the record file with a `signed_out` record, written as plain JSON, and then answers `invalid_grant`: the result is `Ended(Refused)` and the file's bytes are the `signed_out` ones. (d) The closure replaces it with a `signed_in` record holding another refresh token: that record is untouched.
 - `an_unknown_refresh_error_clears_nothing` (spec): a 500; a 500 whose body holds `error: "invalid_grant"`; a 400 with `error: "something_new"`; a 503 with `subscription_sharing_usage_unavailable`; a 200 that is not JSON; a 302; an answer delayed past the client's timeout (a client built with `IssuerClient::with_timeout` and 200 ms); and a lock held by another guard, with a lock wait of 100 ms passed to `refresh_within`. Each is `Transient` and the file's bytes are unchanged.
 - `two_processes_refreshing_make_one_refresh_request` (spec): two tasks call `refresh_within` at once on the same directory, each with its own `IssuerClient`, as two processes would. The lock is per open file (step 1, Task 3), so the two calls exclude each other. The fake delays its answer by 200 ms. The token endpoint received exactly one request. Both calls return the same new access token. Then `Why::Rejected` with the old access token returns the new one and makes no request; `Why::Rejected` with the new one makes one.
@@ -925,7 +943,7 @@ No manifest or lock change.
 
 **Files:** `flow.rs`, and `refresh.rs` for one test.
 
-**Builds on:** `token::revoke` (2c); `revocation_answer_after` in the fake (2d); `Locked::sign_out` (`store.rs:409-420`), which returns the tokens it removed so the caller can compare them with the ones it revoked.
+**Builds on:** `token::revoke` (2c); `revocation_answer_after` in the fake (2d); `Locked::load` (`store.rs:375-378`); `Locked::sign_out` (`store.rs:409-420`), which returns the tokens it removed so the caller can compare them with the ones it revoked. It returns the tokens only, not the client ID they were issued to; step 3 below gets that from a load under the same lock.
 
 **Change.**
 
@@ -933,19 +951,22 @@ No manifest or lock change.
 - `async fn sign_out(ctx: &Ctx<'_>) -> Result<SignOut, StoreError>`:
   1. Plain load. An unreadable record is returned as its error; nothing is revoked or written (spec 8). No record or a `none` record: `NoSignIn`.
   2. If it holds tokens: learn them, then revoke the refresh token with the account's client ID. A missing client ID or a failed discovery counts as not revoked. No lock is held.
-  3. Take the lock and call `Locked::sign_out`. Either way the tokens are now removed.
-  4. If the removed refresh token is not the one revoked in step 2, a refresh ran in between: learn the removed tokens and revoke that refresh token too. `revoked` is true only when the token that was removed was revoked.
+  3. Take the lock. Under that one lock, on one blocking task (D21): first call `Locked::load`, and capture from it the account's `sub` and that account's entry in `clients`; then call `Locked::sign_out`. Nothing can change the record between the two calls, so the captured client ID is the one the removed tokens were issued to. Release the lock. Either way the tokens are now removed.
+  4. If the removed refresh token is not the one revoked in step 2, a refresh or a switch ran in between: learn the removed tokens and revoke that refresh token too, **with the client ID captured in step 3, never the one of step 1.** After a switch the two differ, and the issuer would not revoke the new account's token for the old account's client. With no client ID captured in step 3 there is nothing to send, and it counts as not revoked. `revoked` is true only when the token that was removed was revoked.
+
+  **`Locked::sign_out` is not changed.** It is merged code from step 1, and its tests compare what it returns with the record's tokens (`store.rs:697`, `715-725`). It could have been made to return the client ID as well. The load under the same lock gives the same guarantee, changes no merged code, and keeps step 1's tests as they are. So `store.rs` gains only `end_if_holds` in this part.
 
 **Tests:**
 
 - `sign_out_revokes_then_removes_and_says_which`: over a `signed_in` record: the revocation form holds the refresh token, the hint and the client ID; the record is `signed_out` with no tokens, with `clients` and the account kept; `host-id` is unchanged; the result is `Removed { revoked: Some(true) }`. With revocation answering 503 four times the record is the same and the result is `Some(false)`. Over an `ended` record: `Removed { revoked: None }` and no request. Over no record: `NoSignIn`.
 - `a_token_rotated_during_sign_out_is_revoked_too`: the closure of `revocation_answer_after` writes a record with a new refresh token before answering. Both refresh tokens reached the revocation endpoint, and the record ends `signed_out`.
+- `a_switch_during_sign_out_revokes_the_new_tokens_with_their_own_client_id`: over a `signed_in` record for `first`, with `first`'s client ID. The closure of `revocation_answer_after` writes what a switch would: a `signed_in` record for `second`, with another token pair, and `clients` holding both accounts' IDs. The revocation endpoint received two requests. The first holds `first`'s refresh token and `first`'s client ID. The second holds `second`'s refresh token and `second`'s client ID, and no request pairs `second`'s token with `first`'s client ID. The record ends `signed_out` with no tokens, and the result is `Removed { revoked: Some(true) }`. A second run, where the record the closure writes has no entry in `clients` for `second`: the revocation endpoint received only the first request, the record ends `signed_out` with no tokens, and the result is `Removed { revoked: Some(false) }`.
 - `sign_out_refuses_an_unreadable_record_and_revokes_nothing`: for each unreadable file, the error is returned, the bytes are unchanged, and the fake received nothing.
 - `tokens_go_only_to_the_stored_issuer_and_no_redirect_is_followed` (spec), part (d), added to the test in `refresh.rs` that Task 2e.2 wrote. The same three cases for `sign_out` and the revocation endpoint: a record whose `issuer` is another host is returned as `ForeignIssuer` and no server got a request; a revocation endpoint that answers 302 to a second mock server; a discovery document whose revocation endpoint is on the second server. In the last two the second server got no request, the tokens are still removed, and the result says revocation failed.
 
 **Run:** `cargo test --locked -p fusor-code --bin fusor -- chatgpt::flow chatgpt::refresh`.
 
-**Token safety.** The tokens are learned before the revocation request. The result holds only booleans. The tokens that `Locked::sign_out` returns are compared and dropped. Removal does not wait on the network: a failed revocation still clears the file.
+**Token safety.** The tokens are learned before the revocation request. The result holds only booleans. The tokens that `Locked::sign_out` returns are compared and dropped. A token removed after a switch is revoked with the client ID read under the same lock as the removal, so it is not left live for want of the right ID. Removal does not wait on the network: a failed revocation still clears the file.
 
 ## 2e verification
 
@@ -974,13 +995,13 @@ The last command prints nothing.
 ## 2e: how the reviewer checks it
 
 1. `REFRESH_REFUSALS` holds the six codes of cell 3 of the integrator's table, letter for letter, and is the only list that can end a sign-in, with `invalid_client`. `refresh_grant` sends `resource` and no `scope`.
-2. In `refresh_within`: discovery comes before the lock; the record is loaded again under the lock; the lock is held across the one refresh request and nothing else on the network; a transient path writes nothing. `refresh_within` is the only private entry, and `refresh` only calls it.
+2. In `refresh_within`: discovery comes before the lock; the record is loaded again under the lock; the lock is held across the one refresh request and nothing else on the network; a transient path writes nothing. `refresh_within` is the only private entry, and `refresh` only calls it. It takes a clock and reads it in steps 3, 5 and 7; no `Timestamp` read before discovery, the lock wait or the request is used after it. Read the clock once at the top for a moment: `the_refresh_times_are_read_when_the_grant_arrives` and `the_second_look_under_the_lock_uses_a_fresh_time` fail. Restore it.
 3. Comment out the re-read in step 5: `two_processes_refreshing_make_one_refresh_request` fails with two requests. Restore it.
 4. `end_if_holds` is the only code that writes `ended`. Case (c) of `a_refused_refresh_ends_the_sign_in_but_never_overwrites_a_sign_out` leaves the `signed_out` bytes in place.
 5. A `signed_in` record with no client ID for its account gives `Ended(ClientDropped)` with no request and no write. No path sends an empty `client_id`.
 6. `refresh` and `sign_out` take `&Ctx`, so they can reach only the issuer their `IssuerClient` was built with; neither reads a URL from the record.
 7. `Access` has no `Debug`. `RefreshError` and `SignOut` hold no token.
-8. `sign_out` removes the tokens whether or not revocation succeeded, and writes nothing over an unreadable record.
+8. `sign_out` removes the tokens whether or not revocation succeeded, and writes nothing over an unreadable record. Its second revocation uses the client ID loaded under the same lock as `Locked::sign_out`, in one blocking task with no release between the two calls. Point it at the client ID of step 1 for a moment: `a_switch_during_sign_out_revokes_the_new_tokens_with_their_own_client_id` fails. Restore it. `Locked::sign_out` and its step 1 tests are unchanged.
 9. The four spec tests of this part exist under their names in `refresh.rs`, and `tokens_go_only_to_the_stored_issuer_and_no_redirect_is_followed` has all four parts. With 2b and 2d, all fourteen step 2 tests of the spec now exist, as the table "Where each spec test lives" says.
 10. The two guard tests still pass and cover `refresh.rs`. `IssuerClient::with_timeout` is inside the tests module of `issuer.rs`. No manifest, lock or policy change. `fusor --help` is unchanged.
 11. Nothing under "2e: out of scope" appears in the diff.
