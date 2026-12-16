@@ -187,12 +187,16 @@ fn model(app: &mut App, arg: &str) {
         }
         return;
     }
-    if matches!(arg.split_whitespace().next(), Some("save" | "sidekick")) || arg.contains('+') {
+    let env = |var: &str| std::env::var(var).ok();
+    let parsed = parse_model_ref(arg, &env);
+    // A plus joins two models in a later form, unless it is in the id of a priced model.
+    let priced = |m: &ModelRef| ctl.switch.prices().lookup_ref(m).is_some();
+    let pair = arg.contains('+') && !parsed.as_ref().is_ok_and(priced);
+    if matches!(arg.split_whitespace().next(), Some("save" | "sidekick")) || pair {
         app.notice = Some("not available in this build".into());
         return;
     }
-    let env = |var: &str| std::env::var(var).ok();
-    let next = match parse_model_ref(arg, &env) {
+    let next = match parsed {
         Ok(m) => m,
         Err(e) => {
             app.notice = Some(format!("not switched: {e}"));

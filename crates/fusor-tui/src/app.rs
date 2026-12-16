@@ -85,6 +85,10 @@ pub struct App {
     /// What the slash commands act on, once the session exists.
     pub ctl: Option<Controls>,
     pub picker: Option<models::Picker>,
+    /// The key that just closed the picker, and when: its repeat within [`PAUSE`] does
+    /// nothing, so a held Esc or a doubled Ctrl+C does not also interrupt the lead or arm
+    /// the quit.
+    closed_by: Option<(Instant, KeyCode, bool)>,
     /// Terminal rows, including the space above the live area.
     pub rows: u16,
     /// `/clear` ended the session: `fusor` starts a new one (Ruling T12).
@@ -158,6 +162,7 @@ impl App {
             status,
             ctl: None,
             picker: None,
+            closed_by: None,
             rows: u16::MAX,
             cleared: false,
             quit_dialog: None,
@@ -187,6 +192,13 @@ impl App {
         self.picker = None;
     }
 
+    /// Esc or Ctrl+C closes the picker, and its repeat is not taken for a moment.
+    pub fn close_overlay_by(&mut self, key: KeyEvent) {
+        self.close_overlay();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        self.closed_by = Some((Instant::now(), key.code, ctrl));
+    }
+
     pub fn set_rows(&mut self, rows: u16) {
         self.rows = rows;
         if self.picker.is_some() && rows < models::PICKER_FLOOR {
@@ -210,6 +222,14 @@ impl App {
         let now = Instant::now();
         self.last_key = Some(now);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Any other key ends the wait: the same key after it is meant.
+        if let Some((at, code, c)) = self.closed_by.take()
+            && (code, c) == (key.code, ctrl)
+            && typing(Some(at), now)
+        {
+            self.closed_by = Some((at, code, c));
+            return;
+        }
         let chord = std::mem::take(&mut self.chord);
         let armed = std::mem::take(&mut self.quit_armed);
         // After Park, a second Ctrl+C cancels the tasks instead, and stops the lead's turn so
@@ -224,7 +244,7 @@ impl App {
             return;
         }
         if ctrl && key.code == KeyCode::Char('c') && self.picker.is_some() {
-            self.close_overlay();
+            self.close_overlay_by(key);
             return;
         }
         if self.busy && ctrl && key.code == KeyCode::Char('c') {
@@ -894,6 +914,7 @@ impl App {
         let back = |t: Instant| t.checked_sub(PAUSE).unwrap_or(t);
         self.last_key = self.last_key.map(back);
         self.guard = self.guard.map(back);
+        self.closed_by = self.closed_by.map(|(t, code, ctrl)| (back(t), code, ctrl));
         self.landings.pause();
     }
 

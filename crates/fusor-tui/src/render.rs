@@ -121,14 +121,21 @@ fn chat_lines(app: &App, width: u16) -> Vec<Line<'static>> {
 }
 
 /// Draws the live region into `frame`'s whole area.
+#[cfg(test)]
 pub fn render(app: &App, frame: &mut Frame) {
+    render_cursor(app, frame);
+}
+
+/// Draws the live region, and returns whether the frame places the cursor: in the editor,
+/// or in a prompt's comment.
+pub fn render_cursor(app: &App, frame: &mut Frame) -> bool {
     let area = frame.area();
     if area.height < 2 || area.width < 4 {
-        return;
+        return false;
     }
     if app.approvals.current().is_none() && app.overlay_rows().is_some() {
         crate::models::render(app, frame);
-        return;
+        return false;
     }
     let draft = app.editor.display();
     let text_lines: Vec<&str> = draft.text().split('\n').collect();
@@ -208,7 +215,7 @@ pub fn render(app: &App, frame: &mut Frame) {
             },
             frame.buffer_mut(),
         );
-        render_prompt(
+        return render_prompt(
             app,
             frame,
             Rect {
@@ -218,7 +225,6 @@ pub fn render(app: &App, frame: &mut Frame) {
             },
             body,
         );
-        return;
     }
 
     // Keep the visible controls directly above the draft, inside the same frame.
@@ -329,6 +335,7 @@ pub fn render(app: &App, frame: &mut Frame) {
     // and that line scrolled sideways to keep the cursor in view.
     let (at_line, at_col) = draft.line_col();
     let first = (at_line + 1).saturating_sub(editor_rows);
+    let mut placed = false;
     for (row, i) in (first..first + editor_rows).enumerate() {
         let text: Vec<char> = text_lines[i].chars().collect();
         let col = if i == at_line { at_col } else { 0 };
@@ -352,8 +359,10 @@ pub fn render(app: &App, frame: &mut Frame) {
         if i == at_line {
             let x = editor.x + u16::try_from(2 + before).unwrap_or(editor.width - 1);
             frame.set_cursor_position(Position::new(x.min(editor.right() - 1), y));
+            placed = true;
         }
     }
+    placed
 }
 
 /// Bottom-align the last rows that fit and return the first occupied row.
@@ -470,7 +479,7 @@ pub fn prompt_fits(app: &App, area: Rect) -> bool {
 /// The prompt on screen in `area`, bottom-aligned, its answer line last. One too tall for it
 /// shows its heading, the command's first line where there is room, and a pointer to the
 /// full prompt written above.
-fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) {
+fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> bool {
     let PromptBody {
         mut lines,
         heading_rows,
@@ -565,6 +574,7 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) {
         let x = area.x + u16::try_from(x).unwrap_or(area.width - 1);
         frame.set_cursor_position(Position::new(x.min(area.right() - 1), area.bottom() - 1));
     }
+    cursor.is_some()
 }
 
 /// `rows` as the terminal lines they take at `width`, each wrapped to fit.

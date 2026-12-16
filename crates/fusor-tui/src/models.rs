@@ -18,7 +18,7 @@ pub(crate) struct Picker {}
 
 pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
     if key.code == KeyCode::Esc {
-        app.close_overlay();
+        app.close_overlay_by(key);
     }
 }
 

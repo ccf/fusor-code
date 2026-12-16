@@ -52,7 +52,9 @@ pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
 use crate::panel::Watcher;
 pub use crate::quit::PendingWork;
-use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, render, row_lines};
+#[cfg(test)]
+use crate::render::render;
+use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, row_lines};
 pub use crate::resume::Resumed;
 use crate::status::Status;
 
@@ -854,11 +856,15 @@ impl<B: Backend + Clone> Chat<B> {
     fn remake(&mut self, given: u16) -> Result<(), B::Error> {
         let top = self.term.get_frame().area().as_position();
         self.term.set_cursor_position(top)?;
-        // The new terminal starts with blank buffers, even when the old area was taller.
-        self.term
-            .backend_mut()
-            .clear_region(ClearType::AfterCursor)?;
-        self.term = inline_terminal(self.term.backend().clone(), given)?;
+        // Making the new terminal asks where the cursor is, which can fail. Nothing is
+        // cleared before it exists, so a failure leaves the old area as it was drawn.
+        let mut term = inline_terminal(self.term.backend().clone(), given)?;
+        // It starts with blank buffers, even when the old area was taller. Making it may
+        // have scrolled the old area up, and its own top went up with it.
+        let top = term.get_frame().area().as_position();
+        term.set_cursor_position(top)?;
+        term.backend_mut().clear_region(ClearType::AfterCursor)?;
+        self.term = term;
         self.height = given;
         Ok(())
     }
@@ -880,8 +886,15 @@ impl<B: Backend + Clone> Chat<B> {
         }
         // Asking for more rows than fit scrolls blank lines into the history.
         let given = self.wanted_height(size.height).min(size.height);
-        if given != self.height {
-            self.remake(given).map_err(io)?;
+        if given != self.height
+            && let Err(e) = self.remake(given)
+        {
+            // The picker is not left open over an area that was never made for it.
+            if self.app.picker.is_some() {
+                self.app.close_overlay();
+                self.app.notice = Some(format!("the picker closed: {e}"));
+            }
+            return Err(io(e));
         }
         let area = self.term.get_frame().area();
         // A prompt too tall for the live region, or one with a diff, is written in full above
@@ -896,7 +909,17 @@ impl<B: Backend + Clone> Chat<B> {
         }
         self.flush_transcript(area.width)?;
         let app = &self.app;
-        self.term.draw(|f| render(app, f)).map_err(io)?;
+        let mut placed = false;
+        self.term
+            .draw(|f| placed = render::render_cursor(app, f))
+            .map_err(io)?;
+        if !placed {
+            // A frame that places no cursor leaves the terminal's where the last write
+            // ended, which after rows were written above is outside the area. A resize
+            // places the area from that row, so park the hidden cursor inside it.
+            let top = self.term.get_frame().area().as_position();
+            self.term.set_cursor_position(top).map_err(io)?;
+        }
         Ok(())
     }
 

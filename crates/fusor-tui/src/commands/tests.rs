@@ -795,6 +795,28 @@ async fn forms_of_later_steps_answer_not_available_in_this_build() {
     c.quit().await;
 }
 
+/// A person's own price-table entry can hold a plus. It is a model, not a pair of them.
+#[tokio::test]
+async fn a_priced_model_id_holding_a_plus_is_switched_to() {
+    const PLUS: &str = "claude-own+fast";
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut l = launch_with_other(&e, fake.clone());
+    let price = l.deps.prices.models[OTHER].clone();
+    l.deps.prices.models.insert(PLUS.into(), price);
+    let mut c = chat(l);
+    c.send("/model anthropic:claude-none+fast");
+    assert_eq!(c.app.notice.as_deref(), Some("not available in this build"));
+    c.send(&format!("/model anthropic:{PLUS}"));
+    assert_eq!(c.app.notice, None);
+    let waiting = c.app.ctl.as_ref().unwrap().switch.waiting();
+    assert_eq!(waiting, Some(anthropic(PLUS)));
+    c.send("hello");
+    c.idle().await;
+    assert_eq!(models(&fake), [PLUS]);
+    c.quit().await;
+}
+
 #[tokio::test]
 async fn unpriced_model_is_refused() {
     let e = env();

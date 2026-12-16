@@ -1,12 +1,15 @@
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{Answer, Answered, ApprovalRequest, Asker, FakeProvider, HeldProvider};
 use fusor_protocol::{ModelRef, ProviderId};
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
-use ratatui::backend::TestBackend;
-use ratatui::layout::Rect;
+use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
+use ratatui::buffer::Cell;
+use ratatui::layout::{Position, Rect, Size};
 use tokio::sync::oneshot;
 
 use super::{NAMES, name};
@@ -140,12 +143,16 @@ async fn close_while_working(e: &Env, close: Event) {
     let mut c = working(e).await;
     c.send("/model");
     assert!(c.live_region().contains("Select lead"));
-    c.on_event(close.clone());
-    c.draw().unwrap();
-    assert!(c.app.picker.is_none());
-    assert!(!c.live_region().contains("Select lead"));
-    assert!(c.app.busy && !c.app.interrupting && !c.app.quitting);
-    assert_eq!(c.app.notice, None);
+    // A held Esc or a doubled Ctrl+C: the repeat lands just after the picker closed.
+    for _ in 0..2 {
+        c.on_event(close.clone());
+        c.draw().unwrap();
+        assert!(c.app.picker.is_none());
+        assert!(!c.live_region().contains("Select lead"));
+        assert!(c.app.busy && !c.app.interrupting && !c.app.quitting);
+        assert_eq!(c.app.notice, None);
+    }
+    c.app.pause();
     c.on_event(close);
     assert!(c.app.interrupting);
     c.idle().await;
@@ -168,11 +175,41 @@ async fn ctrl_c_under_the_picker_only_closes_it_whether_the_lead_is_idle_or_work
     assert!(c.live_region().contains("ready ("));
     assert!(!c.app.quitting && !c.app.interrupting);
     assert_eq!(c.app.notice, None);
+    // The second of a habitual pair does not arm the quit.
+    c.on_event(ctrl('c'));
+    assert_eq!(c.app.notice, None);
+    c.app.pause();
     c.on_event(ctrl('c'));
     assert_eq!(c.app.notice.as_deref(), Some("press Ctrl+C again to quit"));
     assert!(!c.app.quitting);
     c.quit().await;
     close_while_working(&e, ctrl('c')).await;
+}
+
+#[tokio::test]
+async fn another_key_after_the_picker_closes_ends_the_wait_for_a_repeat() {
+    let e = env();
+    let mut c = working(&e).await;
+    c.send("/model");
+    c.on_event(key(KeyCode::Esc));
+    c.type_str("x");
+    c.on_event(key(KeyCode::Esc));
+    assert!(c.app.interrupting);
+    c.on_event(ctrl('u'));
+    c.idle().await;
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_picker_closes_when_the_run_ends() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    c.send("/model");
+    assert!(c.app.picker.is_some());
+    assert!(c.end_run(&Ok(None)).is_none());
+    assert!(c.app.picker.is_none());
+    c.app.ending = false;
+    c.quit().await;
 }
 
 #[tokio::test]
@@ -430,7 +467,9 @@ async fn a_resize_under_an_open_picker_re_creates_its_rows_and_closes_it_under_1
     c.send("/model");
     resize(&mut c, 20);
     assert!(c.app.picker.is_some());
-    assert!(area(&mut c, 12).bottom() <= 20);
+    assert_eq!(area(&mut c, 12).y, 0);
+    assert!(!has(&c.committed(), "Select lead"));
+    assert_eq!(c.live_region().matches("Select lead").count(), 1);
     resize(&mut c, 9);
     assert!(c.app.picker.is_none());
     assert!(c.live_region().contains("ready ("));
@@ -515,4 +554,155 @@ async fn a_closed_picker_leaves_nothing_in_the_scrollback() {
         assert!(!has(&committed, text) && !live.contains(text), "{text}");
     }
     c.quit().await;
+}
+
+/// A terminal that can stop answering where its cursor is, as a real one's query times out.
+#[derive(Clone)]
+struct Flaky {
+    inner: TestBackend,
+    silent: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct NoAnswer;
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the terminal did not say where its cursor is")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+fn sure<T>(r: Result<T, std::convert::Infallible>) -> Result<T, NoAnswer> {
+    r.map_err(|e| match e {})
+}
+
+impl Backend for Flaky {
+    type Error = NoAnswer;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), NoAnswer>
+    where
+        I: Iterator<Item = (u16, u16, &'a Cell)>,
+    {
+        sure(self.inner.draw(content))
+    }
+
+    fn append_lines(&mut self, n: u16) -> Result<(), NoAnswer> {
+        sure(self.inner.append_lines(n))
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), NoAnswer> {
+        sure(self.inner.hide_cursor())
+    }
+
+    fn show_cursor(&mut self) -> Result<(), NoAnswer> {
+        sure(self.inner.show_cursor())
+    }
+
+    fn get_cursor_position(&mut self) -> Result<Position, NoAnswer> {
+        if self.silent.load(Ordering::Relaxed) {
+            return Err(NoAnswer);
+        }
+        sure(self.inner.get_cursor_position())
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), NoAnswer> {
+        sure(self.inner.set_cursor_position(position))
+    }
+
+    fn clear(&mut self) -> Result<(), NoAnswer> {
+        sure(self.inner.clear())
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), NoAnswer> {
+        sure(self.inner.clear_region(clear_type))
+    }
+
+    fn size(&self) -> Result<Size, NoAnswer> {
+        sure(self.inner.size())
+    }
+
+    fn window_size(&mut self) -> Result<WindowSize, NoAnswer> {
+        sure(self.inner.window_size())
+    }
+
+    fn flush(&mut self) -> Result<(), NoAnswer> {
+        sure(self.inner.flush())
+    }
+
+    fn scroll_region_up(&mut self, region: Range<u16>, n: u16) -> Result<(), NoAnswer> {
+        sure(self.inner.scroll_region_up(region, n))
+    }
+
+    fn scroll_region_down(&mut self, region: Range<u16>, n: u16) -> Result<(), NoAnswer> {
+        sure(self.inner.scroll_region_down(region, n))
+    }
+}
+
+#[tokio::test]
+async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
+    let e = env();
+    let silent = Arc::new(AtomicBool::new(false));
+    let backend = Flaky {
+        inner: TestBackend::new(80, 30),
+        silent: silent.clone(),
+    };
+    let launch = launch(&e, Arc::new(FakeProvider::default()), None);
+    let Ok(mut c) = Chat::start(launch, backend, false, tokio::sync::watch::channel(None).1) else {
+        panic!("start failed");
+    };
+    let screen = |c: &Chat<Flaky>| rows(c.term.backend().inner.buffer());
+    let send = |c: &mut Chat<Flaky>, s: &str| {
+        for ch in s.chars() {
+            c.on_event(key(KeyCode::Char(ch)));
+        }
+        c.on_event(key(KeyCode::Enter));
+    };
+    c.draw().unwrap();
+    let usual = screen(&c);
+    assert!(has(&usual, "ready ("));
+
+    // Opening: nothing is cleared, and no picker is left open over an area never made.
+    silent.store(true, Ordering::Relaxed);
+    send(&mut c, "/model");
+    assert!(c.app.picker.is_some());
+    assert!(c.draw().is_err());
+    assert_eq!(screen(&c), usual);
+    assert!(c.app.picker.is_none());
+    assert_eq!(c.height, 10);
+    assert!(
+        c.app
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("the picker closed")
+    );
+    c.draw().unwrap();
+    assert!(has(&screen(&c), "ready ("));
+
+    // Closing: the picker's rows stay on screen until the usual area exists.
+    silent.store(false, Ordering::Relaxed);
+    send(&mut c, "/model");
+    c.draw().unwrap();
+    let open = screen(&c);
+    assert!(has(&open, "Select lead"));
+    c.on_event(key(KeyCode::Esc));
+    silent.store(true, Ordering::Relaxed);
+    assert!(c.draw().is_err());
+    assert_eq!(screen(&c), open);
+    assert_eq!(c.height, 12);
+    silent.store(false, Ordering::Relaxed);
+    c.draw().unwrap();
+    assert_eq!(c.height, 10);
+    let after = screen(&c);
+    assert!(has(&after, "ready (") && !has(&after, "Select lead"));
+
+    send(&mut c, "/quit");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        c.run_loop(futures::stream::pending()),
+    )
+    .await
+    .expect("the session ends after /quit");
 }
