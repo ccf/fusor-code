@@ -16,6 +16,8 @@ Entries are written for people who use Fusor or script against it.
   applies as soon as you write again. The status line shows the waiting change as
   `(NAME next turn)`, and the warning's estimate for such a change reads
   `about $X at this size; more if this turn adds to it`.
+- At OpenRouter, when a new upstream vendor refuses the first request after a switch,
+  Fusor goes back to the previous vendor and sends the request again.
 
 ## [0.2.0] - 2026-12-16
 

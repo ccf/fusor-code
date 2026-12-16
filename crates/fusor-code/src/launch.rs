@@ -5,7 +5,7 @@
 //! answers approvals through the receiver it keeps.
 
 use std::io::{IsTerminal, Read};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fusor_agent::{
     Answered, ApprovalRequest, Approver, ChannelApprover, CreatedSession, DenyAll, LeadConfig,
@@ -137,6 +137,7 @@ pub(crate) type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answ
 pub(crate) struct Launch {
     pub deps: SessionDeps,
     pub cfg: LeadConfig,
+    pub providers: fusor_tui::LeadProviders,
     /// The ChatGPT token source when OpenAI runs on plan access. Step 5 sets it.
     pub plan: Option<PlanSource>,
     /// The `-p` prompt; `None` in the interactive session.
@@ -473,18 +474,17 @@ async fn prepare_resuming(
     }
     let mut providers = Providers::new();
     #[cfg(all(feature = "test-rig", debug_assertions))]
-    if !print && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER") {
+    let scripted = if !print && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER") {
         // The terminal rig runs without keys and never constructs a network client.
         used.clear();
-        providers = providers.with(Arc::new(ScanningProvider {
-            inner: scripted_provider(path),
-            scanner: scanner.clone(),
-        }));
-    }
+        providers = providers.with(scripted_provider(path, model.provider, &scanner));
+        true
+    } else {
+        false
+    };
     for p in &used {
-        if keys.get(*p).is_none() {
-            let (var, what) = key_var(*p);
-            eprintln!("fusor: set {var} to {what}, or run `fusor setup`");
+        if let Err(e) = provider_key(*p, &keys) {
+            eprintln!("fusor: {e}");
             return Err(exit::USAGE);
         }
     }
@@ -526,16 +526,11 @@ async fn prepare_resuming(
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
     for p in &used {
-        let key = SecretString::from(keys.get(*p).unwrap_or_default().to_owned());
-        let base_url = settings.base_url(p.as_str());
-        let inner = build_provider(*p, base_url, key, settings.openrouter_zdr()).map_err(|e| {
+        let client = scanned_provider(*p, &keys, &settings, &scanner).map_err(|e| {
             eprintln!("fusor: {e}");
             exit::USAGE
         })?;
-        providers = providers.with(Arc::new(ScanningProvider {
-            inner,
-            scanner: scanner.clone(),
-        }));
+        providers = providers.with(client);
     }
     let lead_note = cache_note(&settings, &model);
     if print {
@@ -758,7 +753,7 @@ async fn prepare_resuming(
         nonces: None,
         on_demand_fs: None,
         task_mark: None,
-        scanner: Some(scanner),
+        scanner: Some(scanner.clone()),
         live: None,
         // A `--no-delegate` session re-injects nothing beyond the summary itself.
         compactor: None,
@@ -811,9 +806,48 @@ async fn prepare_resuming(
     #[cfg(all(feature = "test-rig", debug_assertions))]
     let update_check = update_check && !launch.env.contains_key("FUSOR_FAKE_PROVIDER");
     let switch_prices = prices.clone();
+    // Delegation has its own copy. Only the lead's map can gain clients from here on.
+    let keyed = keys.available();
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    let keyed = if scripted {
+        let mut ids = std::collections::BTreeSet::from([cfg.model.provider]);
+        if cfg.model.provider != ProviderId::OpenAi
+            && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER_OPENAI")
+        {
+            providers = providers.with(scripted_provider(path, ProviderId::OpenAi, &scanner));
+            ids.insert(ProviderId::OpenAi);
+        }
+        ids
+    } else {
+        keyed
+    };
+    let clients = Mutex::new(providers);
+    let providers = fusor_tui::LeadProviders {
+        keyed,
+        build: {
+            let settings = settings.clone();
+            Arc::new(move |id| {
+                let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(client) = clients.get(id) {
+                    return Ok(client);
+                }
+                #[cfg(all(feature = "test-rig", debug_assertions))]
+                if scripted {
+                    if id == ProviderId::Local {
+                        return Err(MissingProvider { provider: id }.to_string());
+                    }
+                    return Err(missing_key(id));
+                }
+                let client = scanned_provider(id, &keys, &settings, &scanner)?;
+                *clients = std::mem::take(&mut *clients).with(client.clone());
+                Ok(client)
+            })
+        },
+    };
     Ok(Launch {
         deps,
         cfg,
+        providers,
         plan: None,
         prompt,
         prices,
@@ -908,7 +942,7 @@ fn resumable(
 
 /// The terminal rig writes [hold, blocks], one assistant content block per request.
 #[cfg(all(feature = "test-rig", debug_assertions))]
-fn scripted_provider(path: &str) -> Arc<dyn Provider> {
+fn scripted_provider(path: &str, id: ProviderId, scanner: &Arc<Scanner>) -> Arc<dyn Provider> {
     use fusor_agent::{FakeProvider, HeldProvider, ScriptedTurn};
     use fusor_protocol::{ContentBlock, Message, Role, StopReason};
 
@@ -932,11 +966,49 @@ fn scripted_provider(path: &str) -> Arc<dyn Provider> {
             })
         })
         .collect();
-    if hold {
+    let inner: Arc<dyn Provider> = if hold && id == ProviderId::Anthropic {
         Arc::new(HeldProvider::new(turns))
     } else {
-        Arc::new(FakeProvider::new(turns))
+        Arc::new(FakeProvider::new(turns).with_id(id))
+    };
+    Arc::new(ScanningProvider {
+        inner,
+        scanner: scanner.clone(),
+    })
+}
+
+fn missing_key(provider: ProviderId) -> String {
+    let (var, what) = key_var(provider);
+    format!("set {var} to {what}, or run `fusor setup`")
+}
+
+/// Check before reading a print prompt, and again when building the client.
+fn provider_key(provider: ProviderId, keys: &ProviderKeys) -> Result<&str, String> {
+    if provider == ProviderId::Local {
+        return Err(MissingProvider { provider }.to_string());
     }
+    keys.get(provider).ok_or_else(|| missing_key(provider))
+}
+
+/// Launch and a later change use the same keys, user settings and secret scanner.
+fn scanned_provider(
+    provider: ProviderId,
+    keys: &ProviderKeys,
+    settings: &MergedSettings,
+    scanner: &Arc<Scanner>,
+) -> Result<Arc<dyn Provider>, String> {
+    let key = SecretString::from(provider_key(provider, keys)?.to_owned());
+    let inner = build_provider(
+        provider,
+        settings.base_url(provider.as_str()),
+        key,
+        settings.openrouter_zdr(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Arc::new(ScanningProvider {
+        inner,
+        scanner: scanner.clone(),
+    }))
 }
 
 /// The client for `provider` at `base_url`, or at the provider's own endpoint when no
@@ -999,8 +1071,11 @@ mod tests {
     use clap::Parser;
     use fusor_agent::{FakeProvider, ScriptedTurn, Session};
     use fusor_config::{ConfigPaths, StdFs};
-    use fusor_protocol::ProviderId;
+    use fusor_protocol::{CacheIntent, ContentBlock, ErrorClass, Message, ProviderId, Role};
+    use fusor_provider::ModelRequest;
+    use serde_json::json;
     use tempfile::TempDir;
+    use wiremock::MockServer;
 
     use super::*;
 
@@ -1073,6 +1148,236 @@ mod tests {
             let fs = StdFs::new(&env);
             let paths = ConfigPaths::from_env(&env, &self.repo_path(), &fs);
             Process { env, fs, paths }
+        }
+    }
+
+    const DEPLOY: &str = "fake-deployment-value-for-the-switch-scan";
+    const SWITCH_KEY: &str = "fake-switch-api-key-only-for-tests";
+
+    /// Only Anthropic is needed at launch, even when another key is available.
+    async fn switch_launch(
+        f: &Fixture,
+        key: Option<ProviderId>,
+        providers: serde_json::Value,
+    ) -> Launch {
+        let mut process = f.process();
+        process.env.insert("DEPLOY_TOKEN".into(), DEPLOY.into());
+        if let Some(id) = key {
+            process.env.insert(key_var(id).0.into(), SWITCH_KEY.into());
+        }
+        let dir = &process.paths.fusor_dir;
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            json!({"providers":providers}).to_string(),
+        )
+        .unwrap();
+        let flags = args(&[
+            "--trust",
+            "--no-delegate",
+            "--model",
+            "anthropic:claude-opus-5-5",
+        ]);
+        let launch = prepare_in(process, &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(launch.deps.provider.id(), ProviderId::Anthropic);
+        assert!(launch.sidekick.is_none());
+        launch
+    }
+
+    fn switch_request(model: &str, text: &str) -> ModelRequest {
+        ModelRequest {
+            model: model.into(),
+            messages: vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: text.into(),
+                    extra: Default::default(),
+                }],
+            }],
+            origins: vec![None],
+            system: vec![],
+            tools: vec![],
+            max_tokens: 100,
+            effort: Effort::Medium,
+            cache_intent: CacheIntent::Short,
+            session_key: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_built_at_the_switch_scans_its_requests_for_secrets() {
+        let f = Fixture::new();
+        let server = MockServer::start().await;
+        let launch = switch_launch(
+            &f,
+            Some(ProviderId::OpenAi),
+            json!({"openai":{"baseUrl":server.uri()}}),
+        )
+        .await;
+        let client = (launch.providers.build)(ProviderId::OpenAi).unwrap();
+        let req = switch_request("gpt-6-luna", &format!("deploy with {DEPLOY}"));
+        let error = client.stream(&req).await.err().unwrap();
+        assert_eq!(error.class, ErrorClass::Invalid);
+        assert_eq!(error.status, None);
+        assert!(error.message.starts_with("the request was not sent"));
+        assert!(error.message.contains("DEPLOY_TOKEN"));
+        assert!(!error.message.contains(DEPLOY));
+        // The sign-in teaches the launch's scanner its tokens after launch. A client built
+        // earlier must refuse them too: it holds that scanner, not one made from the same
+        // launch-time values.
+        const LATER: &str = "fake-token-learned-after-the-launch";
+        launch
+            .deps
+            .scanner
+            .as_ref()
+            .unwrap()
+            .learn("LATER_TOKEN", LATER);
+        let req = switch_request("gpt-6-luna", &format!("sign in with {LATER}"));
+        let error = client.stream(&req).await.err().unwrap();
+        assert_eq!(error.class, ErrorClass::Invalid);
+        assert_eq!(error.status, None);
+        assert!(error.message.starts_with("the request was not sent"));
+        assert!(error.message.contains("LATER_TOKEN"));
+        assert!(!error.message.contains(LATER));
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_provider_built_at_the_switch_uses_the_users_base_url_and_key() {
+        let f = Fixture::new();
+        let server = MockServer::start().await;
+        let launch = switch_launch(
+            &f,
+            Some(ProviderId::OpenAi),
+            json!({"openai":{"baseUrl":server.uri()}}),
+        )
+        .await;
+        let client = (launch.providers.build)(ProviderId::OpenAi).unwrap();
+        assert_eq!(client.id(), ProviderId::OpenAi);
+        let req = switch_request("gpt-6-luna", "hello");
+        assert_eq!(client.stream(&req).await.err().unwrap().status, Some(404));
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].url.path(), "/v1/responses");
+        assert_eq!(
+            received[0].headers["authorization"],
+            format!("Bearer {SWITCH_KEY}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_built_at_the_switch_keeps_zero_retention() {
+        for enabled in [true, false] {
+            let f = Fixture::new();
+            let server = MockServer::start().await;
+            let mut settings = json!({"openrouter":{"baseUrl":server.uri()}});
+            if enabled {
+                settings["openrouter"]["zdr"] = json!(true);
+            }
+            let launch = switch_launch(&f, Some(ProviderId::OpenRouter), settings).await;
+            let client = (launch.providers.build)(ProviderId::OpenRouter).unwrap();
+            assert_eq!(client.id(), ProviderId::OpenRouter);
+            let req = switch_request("openai/gpt-6-luna", "hello");
+            assert_eq!(client.stream(&req).await.err().unwrap().status, Some(404));
+            let received = server.received_requests().await.unwrap();
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].url.path(), "/v1/chat/completions");
+            let body: serde_json::Value = received[0].body_json().unwrap();
+            assert_eq!(body["provider"]["zdr"], enabled);
+            assert_eq!(body["provider"]["data_collection"], "deny");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_no_key_is_not_built_and_says_what_to_set() {
+        let f = Fixture::new();
+        let launch = switch_launch(&f, None, json!({})).await;
+        assert_eq!(launch.providers.keyed, [ProviderId::Anthropic].into());
+        assert_eq!(
+            (launch.providers.build)(ProviderId::OpenAi).err().unwrap(),
+            "set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_leads_own_provider_is_launchs_client_and_is_built_once() {
+        let f = Fixture::new();
+        let launch = switch_launch(&f, Some(ProviderId::OpenAi), json!({})).await;
+        let build = launch.providers.build;
+        assert_eq!(
+            launch.providers.keyed,
+            [ProviderId::Anthropic, ProviderId::OpenAi].into()
+        );
+        assert!(Arc::ptr_eq(
+            &build(ProviderId::Anthropic).unwrap(),
+            &launch.deps.provider
+        ));
+        assert!(Arc::ptr_eq(
+            &build(ProviderId::OpenAi).unwrap(),
+            &build(ProviderId::OpenAi).unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_local_provider_is_refused() {
+        let f = Fixture::new();
+        let launch = switch_launch(&f, None, json!({})).await;
+        assert_eq!(
+            (launch.providers.build)(ProviderId::Local).err().unwrap(),
+            "provider local is not available yet"
+        );
+    }
+
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    #[tokio::test]
+    async fn the_rig_only_offers_scanned_scripted_providers() {
+        for second in [false, true] {
+            let f = Fixture::new();
+            let path = f.repo_path().join("script.json");
+            fs::write(&path, "[false, []]").unwrap();
+            let mut process = f.process();
+            process.env.insert("DEPLOY_TOKEN".into(), DEPLOY.into());
+            process
+                .env
+                .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let path = path.display().to_string();
+            process
+                .env
+                .insert("FUSOR_FAKE_PROVIDER".into(), path.clone());
+            if second {
+                process
+                    .env
+                    .insert("FUSOR_FAKE_PROVIDER_OPENAI".into(), path);
+            }
+            let flags = args(&[
+                "--trust",
+                "--no-delegate",
+                "--model",
+                "anthropic:claude-opus-5-5",
+            ]);
+            let launch = prepare_in(process, &flags, LaunchMode::Interactive)
+                .await
+                .unwrap();
+            assert_eq!(launch.providers.keyed.contains(&ProviderId::OpenAi), second);
+            let build = launch.providers.build;
+            assert!(Arc::ptr_eq(
+                &build(ProviderId::Anthropic).unwrap(),
+                &launch.deps.provider
+            ));
+            if second {
+                let client = build(ProviderId::OpenAi).unwrap();
+                assert_eq!(client.id(), ProviderId::OpenAi);
+                let error = client
+                    .stream(&switch_request("gpt-6-luna", DEPLOY))
+                    .await
+                    .err()
+                    .unwrap();
+                assert!(error.message.contains("DEPLOY_TOKEN"));
+            } else {
+                assert!(build(ProviderId::OpenAi).is_err());
+            }
         }
     }
 

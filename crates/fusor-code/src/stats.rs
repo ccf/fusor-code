@@ -972,6 +972,194 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn a_turn_after_a_cross_provider_switch_is_keyed_at_the_new_provider() {
+        cross_provider_rows(None).await;
+    }
+
+    #[tokio::test]
+    async fn a_billed_refusal_that_was_undone_is_keyed_at_the_new_provider() {
+        let refused = Usage {
+            input: 71,
+            output: 8,
+            ..Usage::default()
+        };
+        cross_provider_rows(Some(refused)).await;
+    }
+
+    /// One turn at Anthropic and one after a change to OpenAI. With `refused`, OpenAI
+    /// refuses that request, billed for `refused`, and it is sent again at Anthropic.
+    async fn cross_provider_rows(refused: Option<Usage>) {
+        use std::sync::Arc;
+
+        use fusor_agent::{
+            CreatedSession, DenyAll, FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps,
+            SpendMeter, SwitchRequest, TurnOutcome,
+        };
+        use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
+        use fusor_protocol::{ContentBlock, ErrorClass, Message, Role, StopReason};
+        use fusor_provider::ProviderError;
+        use fusor_provider::retry::FakeClock;
+        use fusor_tools::{ProcessGroups, ToolRegistry};
+        use tokio_util::sync::CancellationToken;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let store = Arc::new(SessionStore::open(&root.join("fusor")).unwrap());
+        let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+        let opus = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        };
+        let luna = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        let cfg = LeadConfig {
+            model: opus.clone(),
+            effort: Effort::Medium,
+            max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
+            cache_intent: CacheIntent::Long,
+            max_turns: None,
+            budget_usd: None,
+            retry: Default::default(),
+            cap_chars: 30_000,
+            final_tool: None,
+            role: AgentRole::Lead,
+            delegation: false,
+            compact_at: None,
+        };
+        let reply = |usage| {
+            Ok(ScriptedTurn {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::Text {
+                        text: "done".into(),
+                        extra: Default::default(),
+                    }],
+                },
+                usage,
+                stop: StopReason::EndTurn,
+            })
+        };
+        let first = Usage {
+            input: 500,
+            output: 21,
+            ..Usage::default()
+        };
+        let second = Usage {
+            input: 900,
+            output: 37,
+            ..Usage::default()
+        };
+        let old = Arc::new(FakeProvider::new(vec![reply(first), reply(second)]));
+        let answer = match refused {
+            Some(usage) => Err(ProviderError {
+                class: ErrorClass::Invalid,
+                status: Some(400),
+                message: "refused".into(),
+                usage: Some(usage),
+            }),
+            None => reply(second),
+        };
+        let new = Arc::new(FakeProvider::new(vec![answer]).with_id(ProviderId::OpenAi));
+        let deps = |session| SessionDeps {
+            provider: old.clone(),
+            tools: ToolRegistry::m0_default(),
+            policy: Policy::new(
+                PermissionMode::Default,
+                true,
+                &root,
+                &root.join("home"),
+                &root.join("fusor"),
+            ),
+            store: store.clone(),
+            prices: prices.clone(),
+            instructions: vec![],
+            on_demand: None,
+            groups: Arc::new(ProcessGroups::new()),
+            clock: Arc::new(FakeClock::new()),
+            cwd: root.clone(),
+            project_root: root.clone(),
+            session,
+            approver: Arc::new(DenyAll),
+            overlay: Arc::new(PolicyOverlay::new()),
+            inbox: None,
+            meter: Arc::new(SpendMeter::new(None, None)),
+            task: None,
+            parent_env: None,
+            timeout_cap: None,
+            system: None,
+            stored: None,
+            nonces: None,
+            on_demand_fs: None,
+            task_mark: None,
+            scanner: None,
+            live: None,
+            compactor: None,
+            interrupt: None,
+        };
+        let done = TurnOutcome::Completed {
+            text: "done".into(),
+        };
+        let id = {
+            let mut s = Session::new(deps(None), cfg.clone()).unwrap();
+            assert_eq!(s.run("one".into(), CancellationToken::new()).await, done);
+            *s.id()
+        };
+        let reopened = CreatedSession::reopen(&store, &id).unwrap();
+        let mut s = Session::resume(deps(Some(reopened)), cfg.clone()).unwrap();
+        s.model_switch()
+            .request(SwitchRequest {
+                provider: Some(new.clone()),
+                ..SwitchRequest::new(luna.clone(), CacheIntent::Short, None)
+            })
+            .unwrap();
+        assert_eq!(s.run("two".into(), CancellationToken::new()).await, done);
+
+        let spend = s.spend_usd();
+        drop(s);
+
+        let summary = Summary::from_session(&store, &id, &prices).unwrap();
+        let mut anthropic = Tally::default();
+        let mut openai = Tally::default();
+        let cost = |m, u| Some(turn_cost(prices.require_ref(m).unwrap(), u));
+        anthropic.add(&first, cost(&opus, &first));
+        // The refused request is billed at the provider that refused it, and the same
+        // request answered at the old one is billed there.
+        let at_new = refused.unwrap_or(second);
+        openai.add(&at_new, cost(&luna, &at_new));
+        if refused.is_some() {
+            anthropic.add(&second, cost(&opus, &second));
+        }
+        let total = anthropic.cost_usd.unwrap() + openai.cost_usd.unwrap();
+        assert_eq!(
+            summary.models,
+            BTreeMap::from([
+                ("anthropic:claude-opus-5-5".into(), anthropic.clone()),
+                ("openai:gpt-6-luna".into(), openai.clone()),
+            ])
+        );
+        assert!(!summary.models.contains_key("anthropic:gpt-6-luna"));
+        assert_eq!(
+            summary.providers(),
+            BTreeMap::from([("anthropic".into(), anthropic), ("openai".into(), openai),])
+        );
+        assert_eq!(summary.total.cost_usd, Some(total));
+        assert_eq!(spend, total);
+        let log = store.read_log(&id).unwrap();
+        assert_eq!(
+            fusor_agent::billed_costs(&log, &prices).sum::<Option<Decimal>>(),
+            Some(total)
+        );
+        let reopened = CreatedSession::reopen(&store, &id).unwrap();
+        let resumed = Session::resume(deps(Some(reopened)), cfg).unwrap();
+        assert_eq!(resumed.spend_usd(), total);
+        assert_eq!(old.requests().len(), 1 + usize::from(refused.is_some()));
+        assert_eq!(new.requests().len(), 1);
+        assert_eq!(new.requests()[0].model, luna.model);
+    }
+
     #[test]
     fn a_turn_after_a_lead_model_switch_is_keyed_at_its_provider() {
         use fusor_protocol::{BlobRef, Message, RequestMeta, Role, StopReason};

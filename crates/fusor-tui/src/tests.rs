@@ -137,6 +137,7 @@ pub(crate) fn launch(
     TuiLaunch {
         deps,
         cfg,
+        providers: no_providers(),
         requests: Some(requests),
         sup: None,
         cancel: CancellationToken::new(),
@@ -152,6 +153,23 @@ pub(crate) fn launch(
         version: "test",
         banner: None,
         fresh_screen: false,
+    }
+}
+
+pub(crate) fn no_providers() -> LeadProviders {
+    LeadProviders {
+        keyed: BTreeSet::new(),
+        build: Arc::new(|id| {
+            let (var, name) = match id {
+                ProviderId::Anthropic => ("ANTHROPIC_API_KEY", "Anthropic"),
+                ProviderId::OpenAi => ("OPENAI_API_KEY", "OpenAI"),
+                ProviderId::OpenRouter => ("OPENROUTER_API_KEY", "OpenRouter"),
+                ProviderId::Local => return Err("provider local is not available yet".into()),
+            };
+            Err(format!(
+                "set {var} to an {name} API key, or run `fusor setup`"
+            ))
+        }),
     }
 }
 

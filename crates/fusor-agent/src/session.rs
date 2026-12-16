@@ -348,6 +348,15 @@ impl From<PriceError> for SessionError {
 #[derive(Clone)]
 pub struct SwitchRequest {
     pub model: ModelRef,
+    /// The client for the new model's provider, when it is not the one the session uses.
+    ///
+    /// The only source of a client is the builder launch hands the chat
+    /// (`LeadProviders::build`), which is the function launch builds its own client with:
+    /// it wraps the client in the launch's secret scanner and gives it the user's base URL,
+    /// zero-retention setting and key. The session installs any client whose id is the
+    /// model's provider, for a change inside the provider too, and cannot tell a scanned
+    /// client from a bare one. One built anywhere else would send requests unscanned.
+    pub provider: Option<Arc<dyn Provider>>,
     pub cache_intent: CacheIntent,
     /// The new model's compaction threshold, as launch computes one.
     pub compact_at: Option<u64>,
@@ -366,6 +375,7 @@ impl SwitchRequest {
     pub fn new(model: ModelRef, cache_intent: CacheIntent, compact_at: Option<u64>) -> Self {
         Self {
             model,
+            provider: None,
             cache_intent,
             compact_at,
             compact_first: false,
@@ -386,9 +396,11 @@ struct PendingSwitch {
     keep_threshold: bool,
 }
 
-/// Where to resend the same history if the new model refuses it for size.
+/// Where to resend the same history after an overflow, or after an HTTP refusal at a new
+/// destination that the session does not retry.
 struct Undo {
     model: ModelRef,
+    provider: Arc<dyn Provider>,
     price: ModelPrice,
     cache_intent: CacheIntent,
     compact_at: Option<u64>,
@@ -398,9 +410,8 @@ struct Undo {
 /// A handle for a UI that does not own the running session. A change within the same
 /// destination applies at the next request (Ruling T11). A change to another destination
 /// waits for the start of the next turn. A model with no price is refused, as
-/// at launch. The model must be one the session's provider serves: the session keeps its
-/// provider. The caller chooses the intent as at launch. The session resolves the tier
-/// for the new model.
+/// at launch. A change of provider must carry its client. The caller chooses the intent
+/// as at launch. The session resolves the tier for the new model.
 #[derive(Clone)]
 pub struct ModelSwitch {
     prices: Arc<PriceTable>,
@@ -859,6 +870,23 @@ impl Session {
             if crosses && !self.at_turn_start() {
                 break;
             }
+            // A choice made while the UI was one event behind may lack the right client.
+            let provider = request
+                .provider
+                .as_ref()
+                .map_or(self.cfg.model.provider, |p| p.id());
+            if provider != request.model.provider {
+                if self.switch.finish(&pending) {
+                    self.show(LiveEvent::ModelSwitchDropped {
+                        to: request.model.clone(),
+                        kept: self.cfg.model.clone(),
+                        size: self.history_size(),
+                        limit: 0,
+                        why: SwitchDrop::NoProvider,
+                    });
+                }
+                continue;
+            }
             let compact_at = if pending.keep_threshold {
                 self.cfg.compact_at
             } else {
@@ -913,9 +941,17 @@ impl Session {
                 mut request, price, ..
             } = Arc::unwrap_or_clone(pending);
             request.compact_at = compact_at;
-            self.switch_model(request, price, size, false)?;
+            self.switch_model(request, price, size, None)?;
         }
         Ok(ControlFlow::Continue(()))
+    }
+
+    /// Install the client for a change or an undo, retaining the previous one for the trial.
+    fn switch_provider(&mut self, provider: Option<Arc<dyn Provider>>) -> Arc<dyn Provider> {
+        match provider {
+            Some(client) => std::mem::replace(&mut self.provider, client),
+            None => self.provider.clone(),
+        }
     }
 
     /// Applying a change and undoing one both update the same settings and write a record.
@@ -924,9 +960,10 @@ impl Session {
         request: SwitchRequest,
         price: ModelPrice,
         size: u64,
-        undone: bool,
+        undone: Option<ErrorClass>,
     ) -> Result<(), StoreError> {
         let from = std::mem::replace(&mut self.cfg.model, request.model);
+        let old_provider = self.switch_provider(request.provider);
         let old_price = std::mem::replace(&mut self.price, price);
         // Keep the first undo target across interrupted trials until we land back on it.
         if self
@@ -935,9 +972,10 @@ impl Session {
             .is_some_and(|undo| undo.model == self.cfg.model)
         {
             self.trial = None;
-        } else if !undone && self.trial.is_none() {
+        } else if undone.is_none() && self.trial.is_none() {
             self.trial = Some(Undo {
                 model: from.clone(),
+                provider: old_provider,
                 price: old_price,
                 cache_intent: self.cfg.cache_intent,
                 compact_at: self.cfg.compact_at,
@@ -1292,14 +1330,18 @@ impl Session {
                 // The refused attempt was charged at the new price. Resend on the model
                 // that last answered, without asking the new one for a summary.
                 (Err(e), None)
-                    if e.class == ErrorClass::ContextOverflow
-                        && let Some(undo) = self.trial.take() =>
+                    if let Some(undo) = self.trial.take_if(|undo| {
+                        let crossed =
+                            Destination::of(&undo.model) != Destination::of(&self.cfg.model);
+                        e.class == ErrorClass::ContextOverflow || (crossed && strands(&e))
+                    }) =>
                 {
                     let request = SwitchRequest {
+                        provider: Some(undo.provider),
                         profile: undo.profile,
                         ..SwitchRequest::new(undo.model, undo.cache_intent, undo.compact_at)
                     };
-                    self.switch_model(request, undo.price, self.history_size(), true)?;
+                    self.switch_model(request, undo.price, self.history_size(), Some(e.class))?;
                     resend = true;
                     continue;
                 }
@@ -2390,6 +2432,18 @@ fn attributed(messages: usize, origins: usize) -> Result<(), ProviderError> {
         .into(),
         usage: None,
     })
+}
+
+/// Whether the new destination refused a request in a way that would leave the person
+/// there, unable to go on (decision D23): an HTTP error of a class the session does not
+/// retry. A refusal the program makes itself has no status (the secret scan, the spend
+/// meter) or a 2xx one (an answer that is not an event stream), and is not the provider's.
+fn strands(e: &ProviderError) -> bool {
+    e.status.is_some_and(|status| status >= 400)
+        && matches!(
+            retry_action(&e.class),
+            RetryAction::Pause | RetryAction::Fail
+        )
 }
 
 /// The outcome for an error `with_retries` gave up on. Any rate limit it returns waited

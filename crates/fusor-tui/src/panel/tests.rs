@@ -661,6 +661,7 @@ pub(crate) async fn delegating_at(
     let l = TuiLaunch {
         deps,
         cfg: lead_cfg(true),
+        providers: crate::tests::no_providers(),
         requests: Some(requests),
         sup: Some(sup.clone()),
         cancel,

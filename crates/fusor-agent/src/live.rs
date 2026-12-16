@@ -11,6 +11,7 @@ use crate::inbox::Pause;
 /// Why a requested model change did not take effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchDrop {
+    NoProvider,
     TooLarge,
     StillTooLarge,
     CompactionFailed,
@@ -73,9 +74,10 @@ pub enum LiveEvent {
     ModelSwitched {
         from: ModelRef,
         to: ModelRef,
-        undone: bool,
+        /// The refusal that sent the lead back, or `None` for a requested change.
+        undone: Option<ErrorClass>,
     },
-    /// The conversation did not fit or compaction failed. The lead stays on `kept`.
+    /// The change could not be applied. The lead stays on `kept`.
     ModelSwitchDropped {
         to: ModelRef,
         kept: ModelRef,

@@ -1755,7 +1755,7 @@ async fn the_picker_follows_a_change_that_takes_effect_while_it_is_open() {
     c.on_live(LiveEvent::ModelSwitched {
         from: model(Anthropic, OPUS_ID),
         to: model(Anthropic, SONNET_ID),
-        undone: false,
+        undone: None,
     });
     c.draw().unwrap();
     let after = rendered(&c.app, 100, 12);
@@ -1926,7 +1926,7 @@ async fn a_change_of_vendor_under_the_open_picker_re_makes_the_list_and_the_area
     c.on_live(LiveEvent::ModelSwitched {
         from: model(OpenRouter, "anthropic/claude-opus-5.5"),
         to: luna,
-        undone: false,
+        undone: None,
     });
     c.draw().unwrap();
     // The switch's note went above the area, which gave back the rows it no longer needs.
@@ -3651,7 +3651,7 @@ async fn the_warning_closes_when_its_model_comes_into_use() {
         c.on_live(LiveEvent::ModelSwitched {
             from: model(Anthropic, OPUS_ID),
             to: model(Anthropic, SONNET_ID),
-            undone: false,
+            undone: None,
         });
         c.draw().unwrap();
         assert!(c.app.warning.is_none());
@@ -3977,7 +3977,7 @@ fn switch_to_opus(c: &mut Chat<TestBackend>) {
     c.on_live(LiveEvent::ModelSwitched {
         from: model(Anthropic, FABLE_ID),
         to: model(Anthropic, OPUS_ID),
-        undone: false,
+        undone: None,
     });
     c.draw().unwrap();
 }
