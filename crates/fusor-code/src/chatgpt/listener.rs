@@ -133,12 +133,24 @@ impl Listener {
                     }
                 }
                 accepted = self.socket.accept(), if tasks.len() < limits.connections => {
-                    let (stream, _) = accepted.map_err(|e| ListenError::Io(e.kind()))?;
-                    tasks.spawn(connection(stream, self.addr.to_string(), state.to_owned(), limits));
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let host = self.addr.to_string();
+                            tasks.spawn(connection(stream, host, state.to_owned(), limits));
+                        }
+                        Err(e) if ends_one_connection(e.kind()) => {}
+                        Err(e) => return Err(ListenError::Io(e.kind())),
+                    }
                 }
             }
         }
     }
+}
+
+// These accept errors are about the connection that failed, not the listener.
+fn ends_one_connection(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::*;
+    matches!(kind, ConnectionAborted | ConnectionReset | Interrupted)
 }
 
 async fn read_head(stream: &mut TcpStream, cap: usize) -> Option<Vec<u8>> {
@@ -276,7 +288,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    use super::{Callback, Limits, ListenError, Listener, PORT, Port};
+    use super::{Callback, Limits, ListenError, Listener, PORT, Port, ends_one_connection};
 
     const GOOD: &str = "state=fake-state&code=fake-code-1&client_id=fake-client";
     const SHORT: Duration = Duration::from_millis(200);
@@ -451,6 +463,17 @@ mod tests {
         drop(idle.pop());
         answer(ninth, "200").await;
         assert!(matches!(task.await.unwrap(), Callback::Code { .. }));
+    }
+
+    #[test]
+    fn an_accept_error_for_one_connection_does_not_end_the_wait() {
+        use ErrorKind::*;
+        for kind in [ConnectionAborted, ConnectionReset, Interrupted] {
+            assert!(ends_one_connection(kind), "{kind}");
+        }
+        for kind in [PermissionDenied, InvalidInput, OutOfMemory, Other] {
+            assert!(!ends_one_connection(kind), "{kind}");
+        }
     }
 
     #[tokio::test]

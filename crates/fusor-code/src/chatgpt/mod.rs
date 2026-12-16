@@ -1,5 +1,18 @@
 //! ChatGPT sign-in for the OpenAI provider.
 
+// A request or a token must not be able to panic or print. The guard test below pins this.
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::print_stdout,
+        clippy::print_stderr
+    )
+)]
+
 pub(crate) mod store;
 
 pub(crate) mod host;
@@ -18,13 +31,22 @@ mod tests {
 
     use super::{issuer::Issuer, store};
 
+    const LINTS: &str = "#![cfg_attr(not(test),deny(clippy::indexing_slicing,\
+        clippy::arithmetic_side_effects,clippy::unwrap_used,clippy::expect_used,\
+        clippy::print_stdout,clippy::print_stderr))]";
+
     // Production code precedes the final tests module. Include new files automatically.
+    // The walk is flat, so the only directory allowed is the one holding test data.
     fn code_parts() -> BTreeMap<String, String> {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/chatgpt");
         let mut parts = BTreeMap::new();
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
+            if !entry.file_type().unwrap().is_file() {
+                assert_eq!(name, "testdata", "src/chatgpt has a subdirectory");
+                continue;
+            }
             if name == "fake.rs" || !name.ends_with(".rs") {
                 continue;
             }
@@ -53,8 +75,7 @@ mod tests {
                 file,
                 code,
                 &[
-                    "env::var",
-                    "env::vars",
+                    "env::",
                     "env!(",
                     "option_env!",
                     "debug_assertions",
@@ -86,6 +107,14 @@ mod tests {
                 "include_bytes!",
                 "settings",
                 "Settings",
+                // No second way to make or change one: a setter, a swap or an alias.
+                "mut self",
+                ".scheme = ",
+                ".host = ",
+                ".port = ",
+                ".text = ",
+                "mem::",
+                "= Issuer",
             ],
         );
         let lines: Vec<_> = issuer.lines().map(str::trim).collect();
@@ -93,7 +122,13 @@ mod tests {
             .iter()
             .position(|line| *line == "pub(crate) struct Issuer {")
             .unwrap();
-        assert!(!lines[definition - 1].starts_with("#["));
+        // No attribute, so no derive: what precedes the definition and its comments
+        // is the end of another item.
+        let before = lines[..definition]
+            .iter()
+            .rfind(|line| !line.is_empty() && !line.starts_with("//"))
+            .unwrap();
+        assert!(before.ends_with([';', '}']), "before Issuer: {before}");
         let openai = lines
             .iter()
             .position(|line| *line == "pub(crate) fn openai() -> Self {")
@@ -133,11 +168,25 @@ mod tests {
 
     #[test]
     fn the_sign_in_code_never_prints_and_has_no_deliberate_panic() {
-        for (file, code) in code_parts() {
+        let parts = code_parts();
+        let compact: String = parts["mod.rs"].split_whitespace().collect();
+        assert!(compact.contains(LINTS), "the lint attribute is missing");
+        for (file, code) in parts {
+            // The lints cover what a text search cannot: indexing and arithmetic.
+            let code = code
+                .replace("clippy::print_stdout", "")
+                .replace("clippy::print_stderr", "");
             forbid(
                 &file,
                 &code,
                 &[
+                    "allow(",
+                    "stderr",
+                    "stdout",
+                    "unwrap(",
+                    ".unwrap_err()",
+                    ".expect_err(",
+                    "expect(",
                     "println!",
                     "eprintln!",
                     "print!",
@@ -145,8 +194,6 @@ mod tests {
                     "dbg!",
                     "tracing::",
                     "log::",
-                    ".unwrap()",
-                    ".expect(",
                     "panic!",
                     "unreachable!",
                     "todo!",

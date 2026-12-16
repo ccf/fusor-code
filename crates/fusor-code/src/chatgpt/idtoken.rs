@@ -12,6 +12,29 @@ use super::issuer::{DiscoveryError, HttpError, Issuer, IssuerClient};
 use super::random;
 
 const MAX_TOKEN: usize = 16 * 1024;
+const MAX_SUBJECT: usize = 255;
+const MAX_EMAIL: usize = 254;
+
+// ring refuses a key component with a leading zero byte, which some issuers publish.
+fn without_leading_zeros(bytes: Vec<u8>) -> Vec<u8> {
+    bytes.into_iter().skip_while(|byte| *byte == 0).collect()
+}
+
+/// False for text that would not appear as written: control characters, and the
+/// bidirectional and zero-width format characters that reorder or hide text.
+fn displays_plainly(text: &str) -> bool {
+    !text.contains(|c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{feff}'
+            )
+    })
+}
 
 pub(crate) struct KeySet {
     keys: HashMap<String, RsaPublicKeyComponents<Vec<u8>>>,
@@ -31,8 +54,8 @@ impl KeySet {
                     return None;
                 }
                 let kid = key.get("kid")?.as_str()?;
-                let n = random::decode(key.get("n")?.as_str()?)?;
-                let e = random::decode(key.get("e")?.as_str()?)?;
+                let n = without_leading_zeros(random::decode(key.get("n")?.as_str()?)?);
+                let e = without_leading_zeros(random::decode(key.get("e")?.as_str()?)?);
                 Some((kid.to_owned(), RsaPublicKeyComponents { n, e }))
             })
             .collect();
@@ -145,15 +168,19 @@ pub(crate) fn verify(
         return Err(Audience);
     }
     let exp = claims.get("exp").and_then(Value::as_f64).ok_or(Expired)?;
-    if exp <= (now.timestamp_millis() - 60_000) as f64 / 1000.0 {
+    if exp <= now.timestamp_millis().saturating_sub(60_000) as f64 / 1000.0 {
         return Err(Expired);
     }
     let nonce = text("nonce").ok_or(Nonce)?;
     if !random::same(nonce.as_bytes(), expected.nonce.as_bytes()) {
         return Err(Nonce);
     }
-    let sub = text("sub").filter(|s| !s.is_empty()).ok_or(Subject)?;
-    let email = text("email").filter(|s| s.chars().count() <= 254 && !s.contains(char::is_control));
+    // The subject becomes a record key and is shown to the person.
+    let sub = text("sub")
+        .filter(|s| (1..=MAX_SUBJECT).contains(&s.len()) && displays_plainly(s))
+        .ok_or(Subject)?;
+    // The email is unconfirmed and for display only, so a doubtful one is dropped.
+    let email = text("email").filter(|s| s.chars().count() <= MAX_EMAIL && displays_plainly(s));
     Ok(Claims {
         sub: sub.to_owned(),
         email: email.map(str::to_owned),
@@ -310,8 +337,48 @@ mod tests {
             claims["email"] = value;
             assert_eq!(email(claims.clone()), None);
         }
+        for hidden in ["\u{202e}", "\u{2066}", "\u{200b}", "\u{200d}", "\u{feff}"] {
+            claims["email"] = json!(format!("fake{hidden}@example.test"));
+            assert_eq!(email(claims.clone()), None, "{}", hidden.escape_unicode());
+        }
         claims["email"] = json!("é".repeat(254));
         assert_eq!(email(claims), Some("é".repeat(254)));
+    }
+
+    #[tokio::test]
+    async fn a_subject_that_is_too_long_or_would_not_display_plainly_is_refused() {
+        let fake = FakeIssuer::start().await;
+        let client = fake.client();
+        let keys = fetch_keys(&client).await.unwrap();
+        let expected = expected(client.issuer());
+        let mut claims = claims(&fake);
+        let mut subject = |value: String| {
+            claims["sub"] = json!(value);
+            let token = SecretString::from(fake.id_token(claims.clone()));
+            verify(&token, &keys, &expected, now()).map(|claims| claims.sub)
+        };
+        for refused in [
+            String::new(),
+            "fake\nsubject".into(),
+            "fake\u{1b}[2Jsubject".into(),
+            "fake\u{7f}subject".into(),
+            "fake\u{202e}subject".into(),
+            "fake\u{2067}subject".into(),
+            "fake\u{200b}subject".into(),
+            "\u{feff}fake-subject".into(),
+            "x".repeat(256),
+            "é".repeat(128),
+        ] {
+            let error = subject(refused.clone()).err().unwrap();
+            assert_eq!(error, IdTokenError::Subject, "{}", refused.escape_debug());
+        }
+        for kept in [
+            "x".repeat(255),
+            "é".repeat(127),
+            "auth0|fake subject".into(),
+        ] {
+            assert_eq!(subject(kept.clone()).unwrap(), kept);
+        }
     }
 
     #[tokio::test]
@@ -346,7 +413,16 @@ mod tests {
         let fetched = fetch_keys(&client).await.unwrap();
         assert_eq!(fake.requests_to("/.well-known/jwks.json").await, 1);
         let token = SecretString::from(fake.id_token(claims(&fake)));
-        for keys in [parsed, bare, fetched] {
+        // Some issuers publish the modulus with a leading zero byte.
+        let mut padded = fake.key_set();
+        for (name, zeros) in [("n", 1), ("e", 2)] {
+            let mut bytes = vec![0; zeros];
+            bytes.extend(random::decode(padded["keys"][0][name].as_str().unwrap()).unwrap());
+            padded["keys"][0][name] = json!(random::encode(&bytes));
+        }
+        assert_ne!(padded, fake.key_set());
+        let padded = KeySet::parse(&padded).unwrap();
+        for keys in [parsed, bare, fetched, padded] {
             verify(&token, &keys, &expected(client.issuer()), now()).unwrap();
         }
         let other = MockServer::start().await;
