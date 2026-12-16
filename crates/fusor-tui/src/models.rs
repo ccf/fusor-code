@@ -233,9 +233,11 @@ impl Picker {
         }
     }
 
+    /// A copied id often comes with a space or a newline around it.
     pub(crate) fn paste(&mut self, ctl: &Controls, text: &str) {
         if self.filter_open {
-            self.filter.extend(text.chars().filter(|c| !c.is_control()));
+            let text: String = text.chars().filter(|&c| filter_text(c)).collect();
+            self.filter.push_str(text.trim());
             self.refilter(ctl);
         }
     }
@@ -269,6 +271,21 @@ impl Picker {
     }
 }
 
+/// Not control characters, nor the zero-width and bidirectional format characters, which
+/// would give "No match" for a filter that looks right.
+fn filter_text(c: char) -> bool {
+    !c.is_control()
+        && !matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
     let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
@@ -286,7 +303,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
     if picker.filter_open
         && let KeyCode::Char(c) = key.code
     {
-        if (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) && !c.is_control() {
+        if (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) && filter_text(c) {
             picker.filter.push(c);
             picker.refilter(ctl);
         }
@@ -469,19 +486,21 @@ impl<'a> Facts<'a> {
         text
     }
 
-    /// Measure the whole list, including rows outside the scrolling window. The
+    /// Measure the whole list, including rows outside the scrolling window and rows the
+    /// filter hides, so the columns stay where they are while a filter is typed. The
     /// name column already includes its gap before the next column.
-    fn columns(&self, rows: &[Row<'_>], width: usize) -> Columns {
+    fn columns(&self, width: usize) -> Columns {
         let mut name = 18;
         let mut with_description = 0;
         let mut price = 0;
-        for row in rows {
-            let Row::Model(_, model) = row else { continue };
-            let (text, description) = label(model);
-            name = name.max(text.width() + self.mark(model).width() + 2);
-            let suffix = self.price_text(model, true).width();
-            with_description = with_description.max(description.width() + 2 + suffix);
-            price = price.max(suffix);
+        for group in groups(self.ctl.switch.prices(), &self.ctl.model) {
+            for model in &group.models {
+                let (text, description) = label(model);
+                name = name.max(text.width() + self.mark(model).width() + 2);
+                let suffix = self.price_text(model, true).width();
+                with_description = with_description.max(description.width() + 2 + suffix);
+                price = price.max(suffix);
+            }
         }
         let name = name.min(32);
         let room = width.saturating_sub(7 + name);
@@ -579,6 +598,42 @@ fn shorten(text: &str, width: usize) -> String {
     out
 }
 
+/// `shorten` for a line of spans, which keep their styles.
+fn fit(line: Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width {
+        return line;
+    }
+    let mut room = width.saturating_sub(1);
+    let mut spans = Vec::new();
+    let mut last = "";
+    for span in &line.spans {
+        let mut text = String::new();
+        for grapheme in span.styled_graphemes(Style::new()) {
+            let w = grapheme.symbol.width();
+            if w > room {
+                // A name already cut to nothing is not marked twice.
+                if last != "…" {
+                    text.push('…');
+                }
+                spans.push(Span::styled(text, span.style));
+                return Line { spans, ..line };
+            }
+            text.push_str(grapheme.symbol);
+            last = grapheme.symbol;
+            room -= w;
+        }
+        spans.push(Span::styled(text, span.style));
+    }
+    Line { spans, ..line }
+}
+
+/// The title's count keeps a space before it, or is left out.
+fn counted(title: &mut Line<'static>, count: String, width: usize) {
+    if title.width() + 1 + count.width() <= width {
+        right(title, Span::raw(count).dim(), width);
+    }
+}
+
 fn right(line: &mut Line<'static>, suffix: Span<'static>, width: usize) {
     let gap = width.saturating_sub(line.width() + suffix.width());
     line.push_span(" ".repeat(gap));
@@ -603,15 +658,16 @@ impl Picker {
         } else if !self.filter.is_empty() {
             shorten(&format!("Filter: {}", self.filter), width)
         } else if width < 80 {
-            "enter: this session".to_owned()
+            shorten("enter: this session", width)
         } else {
             "Enter uses your pick for this session only.".to_owned()
         }
     }
 
-    fn footer(&self, hint: &str, no_match: bool, width: usize) -> String {
+    fn footer(&self, hint: &str, width: usize) -> String {
         let (enter, esc) = if self.filter_open {
-            (if no_match { "" } else { "enter keep · " }, "esc clear")
+            // Enter keeps the filter with no match too.
+            ("enter keep · ", "esc clear")
         } else if self.filter.is_empty() {
             (hint, "esc close")
         } else {
@@ -663,7 +719,7 @@ impl Picker {
         let rows = self.rows(groups);
         let index = self.position(&rows);
         let facts = Facts::new(ctl);
-        let columns = facts.columns(&rows, width);
+        let columns = facts.columns(width);
 
         let roomy = rows.len() + groups.len().saturating_sub(1) + 7 <= usize::from(height);
         let capacity = usize::from(height.saturating_sub(4));
@@ -677,10 +733,10 @@ impl Picker {
             } else {
                 format!("{n} matches")
             };
-            right(&mut title, Span::raw(count).dim(), width);
+            counted(&mut title, count, width);
         } else if rows.len() > capacity {
             let count = format!("{}-{last} of {}", first + 1, rows.len());
-            right(&mut title, Span::raw(count).dim(), width);
+            counted(&mut title, count, width);
         }
         let mut lines = vec![title, Line::from(self.subtitle(width)).dim()];
         if roomy {
@@ -746,19 +802,19 @@ impl Picker {
         if roomy {
             lines.push(Line::default());
         }
-        // Never cut silently: a line that does not fit ends in `…`.
         lines.push(Line::from(shorten(&detail, width)));
         if roomy {
             lines.push(Line::default());
         }
-        lines.push(Line::from(self.footer(hint, rows.is_empty(), width)).dim());
-        lines
+        lines.push(Line::from(self.footer(hint, width)).dim());
+        // Never cut silently: a line that does not fit ends in `…`.
+        lines.into_iter().map(|line| fit(line, width)).collect()
     }
 }
 
-pub(crate) fn render(app: &App, frame: &mut Frame) -> bool {
+pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
     let (Some(picker), Some(ctl)) = (&app.picker, &app.ctl) else {
-        return false;
+        return None;
     };
     let area = frame.area();
     let (groups, height) = picker.visible_groups(ctl);
@@ -785,7 +841,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> bool {
         frame.set_cursor_position((rect.x + col as u16, rect.y + 1));
     }
     Paragraph::new(lines).render(rect, frame.buffer_mut());
-    picker.filter_open
+    picker.filter_open.then_some(rect.y + 1)
 }
 
 #[cfg(test)]

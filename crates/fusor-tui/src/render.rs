@@ -126,12 +126,12 @@ pub fn render(app: &App, frame: &mut Frame) {
     render_cursor(app, frame);
 }
 
-/// Draws the live region, and returns whether the frame places the cursor: in the editor,
-/// in a prompt's comment or in the picker's filter.
-pub fn render_cursor(app: &App, frame: &mut Frame) -> bool {
+/// Draws the live region, and returns the row where the frame places the cursor: in the
+/// editor, in a prompt's comment or in the picker's filter.
+pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let area = frame.area();
     if area.height < 2 || area.width < 4 {
-        return false;
+        return None;
     }
     if app.approvals.current().is_none() && app.overlay_rows().is_some() {
         return crate::models::render(app, frame);
@@ -334,7 +334,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> bool {
     // and that line scrolled sideways to keep the cursor in view.
     let (at_line, at_col) = draft.line_col();
     let first = (at_line + 1).saturating_sub(editor_rows);
-    let mut placed = false;
+    let mut placed = None;
     for (row, i) in (first..first + editor_rows).enumerate() {
         let text: Vec<char> = text_lines[i].chars().collect();
         let col = if i == at_line { at_col } else { 0 };
@@ -358,7 +358,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> bool {
         if i == at_line {
             let x = editor.x + u16::try_from(2 + before).unwrap_or(editor.width - 1);
             frame.set_cursor_position(Position::new(x.min(editor.right() - 1), y));
-            placed = true;
+            placed = Some(y);
         }
     }
     placed
@@ -478,7 +478,7 @@ pub fn prompt_fits(app: &App, area: Rect) -> bool {
 /// The prompt on screen in `area`, bottom-aligned, its answer line last. One too tall for it
 /// shows its heading, the command's first line where there is room, and a pointer to the
 /// full prompt written above.
-fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> bool {
+fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> Option<u16> {
     let PromptBody {
         mut lines,
         heading_rows,
@@ -573,7 +573,7 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
         let x = area.x + u16::try_from(x).unwrap_or(area.width - 1);
         frame.set_cursor_position(Position::new(x.min(area.right() - 1), area.bottom() - 1));
     }
-    cursor.is_some()
+    cursor.map(|_| area.bottom() - 1)
 }
 
 /// `rows` as the terminal lines they take at `width`, each wrapped to fit.

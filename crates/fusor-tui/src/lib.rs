@@ -41,6 +41,7 @@ use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::layout::Position;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -507,6 +508,8 @@ struct Chat<B: Backend> {
     /// Finished rows kept unwrapped so a resize can replay the tail at the new width.
     recent: Vec<transcript::Row>,
     last_size: ratatui::layout::Size,
+    /// The terminal's cursor as the last draw left it, in rows below the area's top.
+    cursor_row: u16,
     /// A width change needs one replay once the window has stopped moving.
     replay_at: Option<Instant>,
     /// The supervisor's tasks and journal, when the session delegates.
@@ -725,6 +728,7 @@ impl<B: Backend + Clone> Chat<B> {
             banner,
             recent: Vec::new(),
             last_size: size,
+            cursor_row: 0,
             replay_at: None,
             watcher,
             landings: sup.clone().map(landings::Driver::new),
@@ -853,8 +857,7 @@ impl<B: Backend + Clone> Chat<B> {
         height + u16::from(rows == height + 1)
     }
 
-    fn remake(&mut self, given: u16) -> Result<(), B::Error> {
-        let top = self.term.get_frame().area().as_position();
+    fn remake(&mut self, given: u16, top: Position) -> Result<(), B::Error> {
         self.term.set_cursor_position(top)?;
         // Making the new terminal asks where the cursor is, which can fail. Nothing is
         // cleared before it exists, so a failure leaves the old area as it was drawn.
@@ -875,10 +878,21 @@ impl<B: Backend + Clone> Chat<B> {
         let old = self.last_size;
         if old != size {
             self.finish_banner();
-            // insert_before needs the new viewport before draw's automatic resize.
-            self.term.autoresize().map_err(io)?;
-            self.last_size = size;
             self.app.set_rows(size.height);
+            if size.height < self.height && old.width == size.width {
+                // ratatui's resize scrolls by the old height, which puts the top rows of an
+                // area that no longer fits into the scrollback. Make the shorter area from
+                // the old one's top instead, so only the rows above it scroll. The terminal
+                // may have moved its rows, so the top is counted from where the cursor is.
+                let at = self.term.get_cursor_position().map_err(io)?;
+                let top = Position::new(0, at.y.saturating_sub(self.cursor_row));
+                let given = self.wanted_height(size.height).min(size.height);
+                self.remake(given, top).map_err(io)?;
+            } else {
+                // insert_before needs the new viewport before draw's automatic resize.
+                self.term.autoresize().map_err(io)?;
+            }
+            self.last_size = size;
             // Changing only the height can postpone a replay, but never starts one.
             if (old.width != size.width && !self.recent.is_empty()) || self.replay_at.is_some() {
                 self.replay_at = Some(Instant::now() + Duration::from_millis(100));
@@ -886,8 +900,9 @@ impl<B: Backend + Clone> Chat<B> {
         }
         // Asking for more rows than fit scrolls blank lines into the history.
         let given = self.wanted_height(size.height).min(size.height);
+        let top = self.term.get_frame().area().as_position();
         if given != self.height
-            && let Err(e) = self.remake(given)
+            && let Err(e) = self.remake(given, top)
         {
             // The picker is not left open over an area that was never made for it. The
             // area is as it was, so this draw goes on in it and shows why the picker closed.
@@ -910,17 +925,18 @@ impl<B: Backend + Clone> Chat<B> {
         }
         self.flush_transcript(area.width)?;
         let app = &self.app;
-        let mut placed = false;
+        let mut placed = None;
         self.term
             .draw(|f| placed = render::render_cursor(app, f))
             .map_err(io)?;
-        if !placed {
+        let top = self.term.get_frame().area().as_position();
+        if placed.is_none() {
             // A frame that places no cursor leaves the terminal's where the last write
             // ended, which after rows were written above is outside the area. A resize
             // places the area from that row, so park the hidden cursor inside it.
-            let top = self.term.get_frame().area().as_position();
             self.term.set_cursor_position(top).map_err(io)?;
         }
+        self.cursor_row = placed.map_or(0, |row| row.saturating_sub(top.y));
         Ok(())
     }
 

@@ -1722,14 +1722,23 @@ const FILTER_FOOTER: &str = "type to filter · ↑↓ move · enter keep · esc 
 async fn typing_s_or_a_digit_in_the_filter_chooses_nothing() {
     let e = env();
     let mut c = opened(picker_launch(&e, Arc::default()));
-    c.type_str("/s5");
+    let on_opus = |c: &Chat<TestBackend>| {
+        let picker = c.app.picker.as_ref().unwrap();
+        matches!(&picker.cursor, Cursor::Model(m) if m.model == OPUS_ID)
+    };
+    // Every row has a 5 in it, so all five are listed and 5 would jump to the last.
+    c.type_str("/5");
+    let screen = rendered(&c.app, 100, 13);
+    assert_eq!(screen[0], format!("Select lead{:>85}", "5 matches"));
+    assert_eq!(screen[6], ROOMY[6]);
+    assert!(on_opus(&c));
+    c.type_str("s");
     c.on_event(Event::Key(KeyEvent::new(
         KeyCode::Char('S'),
         KeyModifiers::SHIFT,
     )));
-    assert_eq!(rendered(&c.app, 100, 13)[1], "/s5S");
-    let picker = c.app.picker.as_ref().unwrap();
-    assert!(matches!(&picker.cursor, Cursor::Model(m) if m.model == OPUS_ID));
+    assert_eq!(rendered(&c.app, 100, 13)[1], "/5sS");
+    assert!(on_opus(&c));
     assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
     assert!(c.app.editor.is_empty());
     press(&mut c, KeyCode::Esc);
@@ -1772,15 +1781,7 @@ async fn the_filter_matches_the_name_and_the_id_in_any_case() {
     assert_eq!(none[0], format!("Select lead{:>85}", "0 matches"));
     assert_eq!(
         none[1..8],
-        [
-            "/zzz",
-            "",
-            "No match",
-            "",
-            "",
-            "",
-            "type to filter · ↑↓ move · esc clear"
-        ]
+        ["/zzz", "", "No match", "", "", "", FILTER_FOOTER]
     );
     let y = area(&mut c, 13).y + 3;
     assert!(
@@ -1790,6 +1791,7 @@ async fn the_filter_matches_the_name_and_the_id_in_any_case() {
     );
     press(&mut c, KeyCode::Enter);
     let kept = rendered(&c.app, 100, 13);
+    assert_eq!(kept[0], none[0]);
     assert_eq!(kept[1], "Filter: zzz");
     assert_eq!(kept[7], "↑↓ move · 1-9 jump · / filter · esc clear filter");
     for key in [
@@ -1814,6 +1816,7 @@ async fn enter_keeps_the_filter_and_digits_work_again() {
     c.send("/5-5");
     assert!(c.app.picker.is_some());
     let screen = rendered(&c.app, 100, 13);
+    assert_eq!(screen[0], format!("Select lead{:>85}", "3 matches"));
     assert_eq!(screen[1], "Filter: 5-5");
     assert_eq!(
         screen[10],
@@ -1919,10 +1922,10 @@ async fn the_filter_line_shows_the_cursor() {
         Position::new(4, top + 1)
     );
     let mut term = ratatui::Terminal::new(TestBackend::new(100, 13)).unwrap();
-    term.draw(|f| assert!(crate::render::render_cursor(&c.app, f)))
+    term.draw(|f| assert!(crate::render::render_cursor(&c.app, f).is_some()))
         .unwrap();
     press(&mut c, KeyCode::Enter);
-    term.draw(|f| assert!(!crate::render::render_cursor(&c.app, f)))
+    term.draw(|f| assert!(crate::render::render_cursor(&c.app, f).is_none()))
         .unwrap();
     assert_eq!(c.term.backend().cursor_position(), Position::new(0, top));
     press(&mut c, KeyCode::Esc);
@@ -1940,6 +1943,8 @@ async fn only_printable_text_reaches_the_open_filter() {
         c.on_event(key(code));
     }
     c.on_event(ctrl('d'));
+    // The screen hides control characters, so the text itself is looked at.
+    assert_eq!(c.app.picker.as_ref().unwrap().filter, "/S5é");
     assert_eq!(rendered(&c.app, 100, 13)[1], "//S5é");
     press(&mut c, KeyCode::Backspace);
     let mut rx = ask(&mut c.app);
@@ -1950,6 +1955,53 @@ async fn only_printable_text_reaches_the_open_filter() {
     assert_eq!(rendered(&c.app, 100, 13)[1], "//S5");
     assert!(c.app.editor.is_empty());
     assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_filter_does_not_match_the_description() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    assert!(ROOMY[8].contains("Fast and cheap"));
+    c.type_str("/fast");
+    let screen = rendered(&c.app, 100, 13);
+    assert_eq!(screen[0], format!("Select lead{:>85}", "0 matches"));
+    assert_eq!(screen[3], "No match");
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_paste_loses_its_padding_and_invisible_characters_are_never_filter_text() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let filter = |c: &Chat<TestBackend>| c.app.picker.as_ref().unwrap().filter.clone();
+    let one = format!("Select lead{:>85}", "1 match");
+    c.type_str("/");
+    c.on_event(Event::Paste(" claude-sonnet-5-5 \n".into()));
+    assert_eq!(filter(&c), SONNET_ID);
+    assert_eq!(rendered(&c.app, 100, 13)[0], one);
+    press(&mut c, KeyCode::Esc);
+    // Zero-width and bidirectional format characters, typed or pasted.
+    let hidden = "\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{202a}\u{202e}\u{2060}\u{2066}\u{2069}\u{feff}\u{61c}\u{ad}";
+    c.type_str("/son");
+    c.type_str(hidden);
+    c.type_str("net");
+    assert_eq!(filter(&c), "sonnet");
+    assert_eq!(rendered(&c.app, 100, 13)[0], one);
+    press(&mut c, KeyCode::Esc);
+    c.type_str("/");
+    c.on_event(Event::Paste(format!("\u{feff} son{hidden}net\u{200b} ")));
+    assert_eq!(filter(&c), "sonnet");
+    // A space typed inside the filter stays: the name has one.
+    c.type_str(" 5.5");
+    assert_eq!(filter(&c), "sonnet 5.5");
+    assert_eq!(rendered(&c.app, 100, 13)[0], one);
+    c.on_event(Event::Paste(" x y ".into()));
+    assert_eq!(filter(&c), "sonnet 5.5x y");
     press(&mut c, KeyCode::Esc);
     close_picker(&mut c);
     c.quit().await;
@@ -2166,4 +2218,110 @@ async fn a_long_name_leaves_space_for_its_reason() {
     );
     close_picker(&mut c);
     c.quit().await;
+}
+
+/// The picker's lines before the frame cuts them, which a look at the screen cannot tell
+/// from lines that fit.
+fn uncut(c: &Chat<TestBackend>, width: u16, height: u16) -> Vec<String> {
+    let ctl = c.app.ctl.as_ref().unwrap();
+    let picker = c.app.picker.as_ref().unwrap();
+    let (groups, _) = picker.visible_groups(ctl);
+    picker
+        .lines(&groups, ctl, width, height, Default::default())
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn under_20_columns_whatever_is_cut_ends_in_an_ellipsis() {
+    let e = env();
+    let (mut c, _) = large(&e, Arc::new(|m| (m.model == SONNET_ID).then_some(5_000))).await;
+    c.send("/model");
+    let check = |c: &Chat<TestBackend>, what: &str| {
+        for width in 4..=24 {
+            for line in uncut(c, width, 13) {
+                assert!(
+                    line.width() <= usize::from(width),
+                    "{what} {width}: {line:?}"
+                );
+            }
+        }
+    };
+    check(&c, "open");
+    assert_eq!(uncut(&c, 19, 13)[1], "enter: this session");
+    assert_eq!(uncut(&c, 18, 13)[1], "enter: this sessi…");
+    assert_eq!(uncut(&c, 10, 13)[0], "Select le…");
+    assert_eq!(
+        uncut(&c, 9, 13)[3..9],
+        [
+            "  ▾ Anth…",
+            "    1. F…",
+            "    2. F…",
+            "❯   3. …",
+            "    4. …",
+            "    5. H…",
+        ]
+    );
+    assert_eq!(uncut(&c, 8, 13)[4], "    1. …");
+    assert_eq!(uncut(&c, 7, 13)[4], "    1.…");
+    press(&mut c, KeyCode::Left);
+    check(&c, "folded");
+    assert_eq!(uncut(&c, 19, 13)[3], "❯ ▸ Anthropic (5 m…");
+    press(&mut c, KeyCode::Right);
+    c.type_str("/5-5");
+    check(&c, "filter open");
+    // The count keeps a space before it, or goes.
+    assert_eq!(uncut(&c, 21, 13)[0], "Select lead 3 matches");
+    assert_eq!(uncut(&c, 20, 13)[0], "Select lead");
+    press(&mut c, KeyCode::Enter);
+    check(&c, "filter kept");
+    assert_eq!(uncut(&c, 20, 13)[0], "Select lead");
+    assert_eq!(uncut(&c, 10, 13)[1], "Filter: 5…");
+    c.type_str("/zzz");
+    check(&c, "no match");
+    press(&mut c, KeyCode::Esc);
+    // The scrolling count too.
+    assert_eq!(uncut(&c, 19, 8)[0], "Select lead");
+    assert_eq!(uncut(&c, 20, 8)[0], "Select lead 1-4 of 6");
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_columns_do_not_change_while_a_filter_is_typed() {
+    let e = env();
+    let mut c = without_fable(&e);
+    let all = rendered(&c.app, 66, 10);
+    c.type_str("/haiku");
+    // Haiku's description would fit beside its price were it measured alone.
+    assert_eq!(
+        rendered(&c.app, 66, 10)[4],
+        all[7].replace("    5.", "❯   1.")
+    );
+    press(&mut c, KeyCode::Backspace);
+    press(&mut c, KeyCode::Backspace);
+    c.type_str("x");
+    press(&mut c, KeyCode::Backspace);
+    let hai = rendered(&c.app, 66, 10);
+    assert_eq!(hai[4], all[7].replace("    5.", "❯   1."));
+    // The name column is as wide as the longest name in the full list.
+    press(&mut c, KeyCode::Esc);
+    let mut c2 = {
+        let mut l = picker_launch(&e, Arc::default());
+        let price = l.deps.prices.models[OPUS_ID].clone();
+        l.deps.prices.models.insert("x".repeat(24), price);
+        opened(l)
+    };
+    let wide = rendered(&c2.app, 100, 14);
+    c2.type_str("/haiku");
+    assert_eq!(
+        rendered(&c2.app, 100, 14)[4],
+        wide[8].replace("    5.", "❯   1.")
+    );
+    press(&mut c2, KeyCode::Esc);
+    close_picker(&mut c2);
+    close_picker(&mut c);
+    c.quit().await;
+    c2.quit().await;
 }

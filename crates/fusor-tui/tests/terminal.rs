@@ -260,6 +260,49 @@ fn a_resize_under_the_picker_keeps_the_rows_that_arrived_while_it_was_open() {
     }
 }
 
+// An inline resize scrolls the top of an area that no longer fits into the scrollback. A
+// long reply puts the picker at the bottom of the screen, where the terminal moves its rows.
+#[test]
+fn a_terminal_made_shorter_than_the_open_picker_keeps_none_of_it_after_it_closes() {
+    let long = (1..=30)
+        .map(|i| format!("line-{i}."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (answer, last) in [("hello", "hello"), (long.as_str(), "line-30.")] {
+        for (rows, filter) in [(12, false), (10, false), (12, true), (10, true)] {
+            let mut rig = Rig::spawn(open_size(120, 24), false, vec![reply(answer)], false);
+            rig.send("start\r");
+            rig.see(last);
+            rig.see("ready (");
+            rig.send("/model\r");
+            rig.see("Select lead");
+            if filter {
+                rig.send("/son");
+                rig.see("1 match");
+            }
+            rig.resize(120, rows);
+            rig.see("Select lead");
+            if filter {
+                // Two Escs sent together would be read as one key.
+                rig.send("\x1b");
+                rig.wait_for("the filter cleared", |r| !r.screen().contains("1 match"));
+            }
+            rig.send("\x1b");
+            rig.see("ready (");
+            let history = rig.screen_with_history();
+            let case = format!("{rows} rows, filter {filter}");
+            for text in ["Select lead", "/son", "Anthropic", "esc close"] {
+                assert!(!history.contains(text), "{case}: {text}\n{history}");
+            }
+            for line in answer.lines().chain(["› start"]) {
+                assert_eq!(history.matches(line).count(), 1, "{case}:\n{history}");
+            }
+            assert_eq!(history.matches('─').count(), 240, "{case}:\n{history}");
+            rig.quit();
+        }
+    }
+}
+
 // An approval prompt's frame places no cursor either. Without delegation the only rows that
 // arrive above a prompt already on screen are a width change's replay.
 #[test]
