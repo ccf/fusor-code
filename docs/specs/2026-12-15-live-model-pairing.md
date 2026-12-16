@@ -74,7 +74,7 @@ claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as the lead is now
 - **Keys.** Up and down move; left and right, or Enter, fold and open a provider. Esc goes back to Select fusion, and from there closes the picker. On a Lead, Sidekick or provider row the hint reads `enter open` and `s` does nothing.
 - **Numbers** run through the whole list in screen order, over rows that hold a choice; provider, Lead and Sidekick rows have none. Rows after the ninth show none; the arrows or the filter reach them. A digit moves the cursor to its entry and chooses nothing.
 - **The filter.** `/` turns the subtitle into a filter line. While it is open, every printable key, `s` and digits included, is filter text; only up, down, Enter, Backspace and Esc act. Enter closes the line and keeps the filtered list, where Enter, `s` and digits work as usual. Esc clears the filter; a second Esc goes back. It matches the friendly name, the id and the slug, case ignored. A provider row stays while one of its models matches, and a folded provider with a key opens. The title's right counts the rows left, in place of the scrolling count; with none, the list reads `No match`.
-- **Enter chooses and saves** the choice as the default for new sessions; **`s` chooses for this session only** (section 7). On a fusion either sets both models; on a model, that one. Enter on the entry in use saves it as the default and changes nothing else. A warning (section 5) replaces the picker; Esc on it returns to the picker on the same row, or closes it after a typed form. After Enter or `s`, with no warning or once it is answered, the picker closes and the chat line reports the change.
+- **Enter chooses and saves** the choice as the default for new sessions; **`s` chooses for this session only** (section 7). On a fusion either sets both models; on a model, that one. Enter on the entry in use saves it as the default and changes nothing else. A warning (section 5) replaces the picker; Esc on it returns to the picker on the same row, or closes it after a typed form. After Enter or `s`, with no warning or once it is answered, the picker closes and the chat line reports the change. `s` is a plain letter, and `S` is the same key; Ctrl-S is not used, as terminals and multiplexers can take it for flow control. Nothing typed reaches the prompt, and letters typed without `/` do nothing except `s`, which applies the highlighted entry for this session: announced in the chat, reversible, and behind the warning above its threshold.
 - A session with no supervisor (outside a git repository) has no sidekick to set: its fusions and its Sidekick row are dimmed, and the detail line says so.
 
 **The range bar** is a fusion row's price; a line under 8 cells sends the note to the detail line first.
@@ -83,7 +83,7 @@ claude-sonnet-5-5 · 1,000k window · sent to Anthropic, as the lead is now
 - **Colour.** The line fades from the banner's blue (`BLUE`) at the lead's end to its warm amber (`AMBER`) at the sidekick's, stepping cell by cell; the spark on it keeps `SPARK`, the brightest thing on the row. Only the fusion in use draws the full gradient; the others draw it dimmed, mixed toward black as the banner dims its lighter glyphs. Nothing animates; the spark moves only as usage changes. Colour follows the banner's rule, `true_colour()` (`COLORTERM` is `truecolor` or `24bit`, `NO_COLOR` unset or empty); otherwise the line is plain dim, the spark plain, and the position carries the meaning.
 - **The spark** sits at the sidekick's share of the pair's tokens, from all on the lead at the left end to all on the sidekick at the right: of n cells, cell round(share × (n − 1)) from 0, clamped to cells 1 to n − 2 unless the share is exactly none or all.
 - **The figure**, `69% ✦ $0.95`, is that share and the **blended rate as used**: the list-price cost of all the pair's tokens over those tokens, per million. Tokens are input, every cache-write tier, cached reads and output; `thinking` is not added, because `output` already counts it. Each request is priced by `turn_cost`, so each kind counts at its own rate; failed attempts that report usage count. It has two decimals, or two significant figures under $0.10 (`$0.043`). It is a rate, not a bill: plan-covered requests count at list rates, not their logged 0; dollar sums still follow the sign-in design.
-- **Position and number agree:** the blended rate is the token-weighted mean of the two models' effective rates (list cost over tokens), so the share is its exact place between them. The bookends are list rates, and the figure is usually below both, because cached reads are cheap. The two effective rates can also be in the opposite order to the list rates, so a spark nearer the cheaper-listed end can go with a higher figure (open question 6).
+- **Position and number agree:** the blended rate is the token-weighted mean of the two models' effective rates (list cost over tokens), so the share is its exact place between them. The bookends are list rates, and the figure is usually below both, because cached reads are cheap. The two effective rates can also be in the opposite order to the list rates, so a spark nearer the cheaper-listed end can go with a higher figure; the printed share shows why.
 - **Usage** is this session's: the spark of the fusion in use moves as requests finish. Another fusion has one when this session ran on it. With none there is no spark and no figure.
 - **A reason tag** takes the figure's place. A model with no price row has `no price` as its bookend, and no line is drawn.
 
@@ -126,7 +126,7 @@ A listed fusion is a slug, a lead and a sidekick, nothing else. The bundled list
 | `sol+luna` | `openai:gpt-6.2-sol` | `openai:gpt-6-luna` | Luna yes; Sol no |
 | `opus+luna@openrouter` | `openrouter:anthropic/claude-opus-5.5` | `openrouter:openai/gpt-6-luna` | Yes |
 
-`astra+terra` and `sol+luna` wait for step 5. Their three new ids are likely, not confirmed (open question 1). None is in the provider code. Each needs an effort row to go above `high`.
+`astra+terra` and `sol+luna` wait for step 5, which adds their three ids. None is in the provider code. Each needs an effort row to go above `high`.
 
 A bundled fusion whose model has no price row stays listed, dimmed; a row in the person's own price file makes it selectable. The launch default is unchanged: `default_pairing` still chooses by the keys present.
 
@@ -251,7 +251,7 @@ New tasks go to Haiku 5.5. 2 tasks in progress finish on GPT-6 Luna.
 ### 6. Safety and scope
 
 - **Only models with a key and a price**, by the check launch makes, or, under the sign-in design, a plan-covered model, which needs neither. The picker makes no network call.
-- **A repository cannot set `fusions`, `lead.model` or `sidekick.model`.** `fusions` is a user-only key. A trusted repository's settings file can set the other two today; they become user-only, because a repository that chooses the model chooses where the code is sent. A repository file that sets one gets the existing refusal. More remains: the any-scope `model` key is the lead's fallback and accepts `provider:model`, and a repository can set `profile.level` (open question 2).
+- **A repository cannot set `fusions`, `lead.model` or `sidekick.model`.** `fusions` is a user-only key. A trusted repository's settings file can set the other two today; they become user-only, because a repository that chooses the model chooses where the code is sent. A repository file that sets one gets the existing refusal. The any-scope `model` key, the lead's fallback, is refused from a repository when it names a provider (`provider:model`); the changelog notes both changes. A repository can still set `profile.level`.
 - **Where the code is sent** is recomputed at every change, in `/status` and in the warning (section 5).
 - **Permissions do not move.** The permission mode, the sandbox, approvals, limits and routing rules such as `keep_on_lead` are untouched, as is the policy crate.
 - **Nothing switches on its own**, on an error, a rate limit or a price. Every change comes from a person's choice in the session, or from a flag or setting at launch, a resume included.
@@ -281,7 +281,7 @@ The sign-in design prompts when a plan's allowance is used up, and one answer is
 - **Enter applies to this session only here.** It is a way round a stopped plan, not a new default. The subtitle says so, the hint reads `enter use this session`, and `s` is not offered. `/model save` still works afterwards.
 - Opened this way, the picker is Select sidekick only: Esc returns to the allowance prompt, and Select fusion and Select lead cannot be reached.
 
-**Plan usage is not shown; token rates are.** The sign-in programme's pages that were read (2026-12-15) document no usage figure, and the vendor's own client reads its figures from a ChatGPT surface (`backend-api`) the programme tells apps not to call. The "Rate limits" pages were not read; the sign-in builder reads them first (open question 5).
+**Plan usage is not shown; token rates are.** The sign-in programme's pages that were read (2026-12-15) document no usage figure, and the vendor's own client reads its figures from a ChatGPT surface (`backend-api`) the programme tells apps not to call. The picker ships without plan usage.
 
 **The sign-in design must say:**
 
@@ -328,15 +328,15 @@ Each step is one pull request. No new dependencies.
 4. **Settings, saving and resume.**
    Files: `fusor-config/src/settings.rs`, `fusor-code/src/{headless,launch,main,setup}.rs`, `fusor-agent/src/session.rs`, `fusor-supervisor/src/resume.rs`, `README.md`, `docs/setup.md`, `docs/headless.md`.
    Tests: `a_repository_file_cannot_set_fusions_or_either_model`, `a_slug_with_a_space_or_equal_to_a_model_name_is_a_settings_error`, `a_slug_named_save_or_sidekick_is_a_settings_error`, `setup_says_fusion`, `enter_writes_the_choice_to_user_settings_only`, `s_and_the_typed_forms_write_no_settings`, `the_allowance_picker_still_saves_nothing`, `resume_restores_the_newest_of_the_switch_and_resume_records`, `resume_stops_when_the_restored_lead_lost_its_key_or_price`, `resume_chooses_the_sidekick_again_when_it_is_gone_and_says_so`, `fusion_flag_is_refused_with_a_model_flag`, `print_mode_never_changes_model`.
-5. **Added models.** GPT-6.3 Astra, GPT-6.2 Sol and GPT-6.1 Terra, once their ids are confirmed: a price row, an effort row and a name row each.
+5. **Added models.** GPT-6.3 Astra, GPT-6.2 Sol and GPT-6.1 Terra: a price row, an effort row and a name row each.
    Files: `fusor-provider/prices.json`, `fusor-provider/src/{models,pairing}.rs`, `fusor-provider/src/openai/request.rs`, and a profile file for each pair that gets tuning.
    Tests: `every_bundled_fusion_has_a_price_row_for_both_models`, `the_new_aliases_resolve`.
 
-## Open questions for the owner
+## Decided by the owner, 2026-12-15
 
-1. **Are these the right ids?** `gpt-6.3-astra`, `gpt-6.1-terra` and `gpt-6.2-sol` are read off the display names in OpenAI's picker, not off its model pages. Recommended: confirm each there when step 5 adds its rows.
-2. **Which model keys should a repository lose?** 0.1.0 is released with what section 6 lists. Recommended: make `lead.model` and `sidekick.model` user-only and refuse a repository's `model` when it names a provider, with a changelog note. Leave `profile.level` settable.
-3. **Is 20,000 tokens the right threshold for skipping the confirmation?** Recommended: yes for now, as one constant; at today's highest bundled rate it is under a dollar.
-4. **Should Enter save?** It does here (sections 7 and 9). Recommended: yes. Other terminal coding agents' pickers do the same.
-5. **Plan usage in the picker.** Not shown (section 9). Recommended: ship without it; if verification item 6 finds usage headers, ask OpenAI before showing them, and then only on a plan-covered entry's detail line (wording to follow what the headers report), never in place of the rates.
-6. **Which bookends should the range bar have?** They are list rates, so the figure is usually below them (section 1). Recommended: keep list bookends and print the share; the alternative is as-used bookends with list rates on the detail line.
+1. The OpenAI ids are `gpt-6.3-astra`, `gpt-6.2-sol` and `gpt-6.1-terra`; their price rows are step 5's work.
+2. `lead.model` and `sidekick.model` are user-only; a repository's provider-naming `model` is refused, with a changelog note.
+3. The confirmation is skipped under 20,000 tokens.
+4. Enter saves the default, `s` applies for this session, and Enter from the allowance prompt is session-only.
+5. The picker ships without plan usage.
+6. Bookends are list rates, the spark sits at the sidekick's token share, and the share is printed with the blended rate.
