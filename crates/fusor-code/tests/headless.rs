@@ -111,6 +111,9 @@ fn print_mode_output_is_unchanged() {
     let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(out.stdout, b"**hello**\n- from `a.txt`\n");
+    // A run on an API key has no sign-in to wait for at its exit, and says nothing of one.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("ChatGPT"), "{stderr}");
     assert_eq!(events(&env.log(), "tool_call")[0]["name"], "Read");
 }
 

@@ -21,7 +21,7 @@ use super::refresh::{Access, Ended, RefreshError, Why, refresh_with_tail, stored
 
 pub(crate) const COOL_DOWN: Duration = Duration::from_secs(45);
 // One issuer request (30 seconds) plus five seconds for the write.
-const DRAIN_WAIT: Duration = Duration::from_secs(35);
+pub(crate) const DRAIN_WAIT: Duration = Duration::from_secs(35);
 const DRAIN_NOTICE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,6 +44,12 @@ struct Shared {
     launch_sub: String,
     gate: tokio::sync::Mutex<()>,
     tasks: Mutex<Tasks>,
+    // The handles a drain took. They stay here while it waits for them, so a
+    // drain that is dropped or gives up leaves them to the next, and a drain
+    // that starts meanwhile waits behind the first.
+    draining: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
+    // How long a drain waits, and how long before it says that it is waiting.
+    drain: (Duration, Duration),
     cool_down: Duration,
     status: Mutex<Status>,
 }
@@ -90,6 +96,8 @@ impl PlanSource {
             launch_sub: launch_sub.to_owned(),
             gate: tokio::sync::Mutex::new(()),
             tasks: Mutex::default(),
+            draining: tokio::sync::Mutex::default(),
+            drain: (DRAIN_WAIT, DRAIN_NOTICE),
             cool_down,
             status: Mutex::default(),
         }))
@@ -134,36 +142,31 @@ impl PlanSource {
 
     /// Close the source and wait for all its work, including revocations.
     async fn drain(&self, limit: Duration) -> bool {
-        let mut pending = Vec::new();
         let join = async {
-            loop {
-                {
-                    let mut tasks = self.0.tasks();
-                    tasks.closed = true;
-                    std::mem::swap(&mut pending, &mut tasks.handles);
-                }
-                if pending.is_empty() {
-                    return;
-                }
-                // Leave each handle in the list until its wait completes.
-                while let Some(task) = pending.last_mut() {
-                    let _ = task.await;
-                    pending.pop();
-                }
+            let mut pending = self.0.draining.lock().await;
+            {
+                // No handle is added once the source is closed.
+                let mut tasks = self.0.tasks();
+                tasks.closed = true;
+                pending.append(&mut tasks.handles);
+            }
+            // Leave each handle in the list until its wait completes.
+            while let Some(task) = pending.last_mut() {
+                let _ = task.await;
+                pending.pop();
             }
         };
-        if timeout(limit, join).await.is_err() {
-            self.0.tasks().handles.extend(pending);
-            return false;
-        }
-        true
+        timeout(limit, join).await.is_ok()
     }
 }
 
 pub(crate) async fn drain_plan(plan: Option<PlanSource>, on_wait: impl FnOnce()) -> bool {
     match plan {
         None => true,
-        Some(plan) => drain_noting(plan, DRAIN_WAIT, DRAIN_NOTICE, on_wait).await,
+        Some(plan) => {
+            let (limit, notice) = plan.0.drain;
+            drain_noting(plan, limit, notice, on_wait).await
+        }
     }
 }
 
@@ -408,6 +411,7 @@ mod tests {
     };
     use crate::chatgpt::fake::{FakeIssuer, FakeResponses};
     use crate::chatgpt::flow::{PLAN_SCOPE, empty_record};
+    use crate::chatgpt::issuer::{Issuer, IssuerClient};
     use crate::chatgpt::store::{self, Account, Record, State, Tokens};
 
     const SUB: &str = "fake-subject";
@@ -545,6 +549,20 @@ mod tests {
                 OpenAiProvider::plan_at_loopback(responses.uri().parse().unwrap(), source)
             })
             .0
+        }
+    }
+
+    impl PlanSource {
+        /// For the tests of the exit lines in `headless.rs`: a source with work
+        /// that never finishes, whose drain says it waits and then gives up.
+        pub(crate) fn stuck(fusor_dir: &std::path::Path) -> Self {
+            let client = IssuerClient::new(Issuer::openai()).unwrap();
+            let mut source = Self::new(fusor_dir, Arc::new(client), &Scanner::empty(), SUB);
+            let shared = Arc::get_mut(&mut source.0).unwrap();
+            shared.drain = (Duration::from_millis(200), Duration::from_millis(20));
+            let never = tokio::spawn(std::future::pending());
+            source.0.tasks.lock().unwrap().handles.push(never);
+            source
         }
     }
 
@@ -1259,6 +1277,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_access_is_built_on_the_launch_scanner() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Arc::new(Scanner::empty());
+        let (_, source) = plan_openai(dir.path(), &scanner, SUB, false).unwrap();
+        store::lock(dir.path())
+            .unwrap()
+            .write(&signed_in(IN_DATE))
+            .unwrap();
+        // In date, so nothing is sent to the real issuer.
+        token(source.current().await, OLD_ACCESS);
+        for stored in [OLD_ACCESS, OLD_REFRESH] {
+            assert!(!scanner.known_hits(stored).is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn no_plan_error_or_stop_can_print_a_token() {
         let r = Rig::start(DUE).await;
         let responses = FakeResponses::start().await;
@@ -1377,6 +1411,42 @@ mod tests {
         assert!(r.bytes() == before);
     }
 
+    #[tokio::test]
+    async fn a_second_drain_waits_behind_the_first_for_the_same_refresh() {
+        let r = Rig::start(DUE).await;
+        let caller = refresh_in_flight(&r, &r.source, r.grant()).await;
+        let source = r.source.clone();
+        let first = tokio::spawn(async move { source.drain(WAIT).await });
+        // The first drain has taken the handle and is waiting for it.
+        timeout(WAIT, async {
+            while !r.source.0.tasks.lock().unwrap().handles.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(r.source.drain(WAIT).await);
+        r.rotated();
+        assert!(first.await.unwrap());
+        token(caller.await.unwrap(), ACCESS);
+    }
+
+    #[tokio::test]
+    async fn a_drain_after_a_dropped_one_still_waits_for_the_refresh() {
+        let r = Rig::start(DUE).await;
+        let caller = refresh_in_flight(&r, &r.source, r.grant()).await;
+        let mut first = Box::pin(r.source.drain(WAIT));
+        assert!(
+            timeout(Duration::from_millis(20), &mut first)
+                .await
+                .is_err()
+        );
+        drop(first);
+        assert!(r.source.drain(WAIT).await);
+        r.rotated();
+        token(caller.await.unwrap(), ACCESS);
+    }
+
     async fn fail_rotation_write(r: &Rig) {
         // Obstruct the temporary file after the locked read has cleaned it up.
         let tmp = store::tmp_path(r.dir.path());
@@ -1397,6 +1467,8 @@ mod tests {
             r.source.current().await,
             Err(PlanStop::Unavailable)
         ));
+        // Refused before any task is started, not by a task that finds it closed.
+        assert!(r.source.0.tasks.lock().unwrap().handles.is_empty());
         r.no_requests().await;
 
         let r = Rig::start(EXPIRED).await;
@@ -1450,27 +1522,30 @@ mod tests {
         assert_eq!(DRAIN_WAIT, Duration::from_secs(35));
         assert_eq!(DRAIN_NOTICE, Duration::from_secs(1));
         let r = Rig::start(IN_DATE).await;
+        assert_eq!(r.source.0.drain, (DRAIN_WAIT, DRAIN_NOTICE));
         for _ in 0..20 {
             token(r.source.current().await, OLD_ACCESS);
         }
-        let start = Instant::now();
-        assert!(drain_plan(Some(r.source.clone()), || panic!("idle source waited")).await);
-        assert!(start.elapsed() < SHORT);
+        // Neither an idle source nor a launch without plan access may wait:
+        // each drain must finish on its very first poll.
+        for plan in [Some(r.source.clone()), None] {
+            let mut drain = std::pin::pin!(drain_plan(plan, || panic!("an idle drain waited")));
+            assert_eq!(
+                drain.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(true)
+            );
+        }
         assert!(r.source.0.tasks.lock().unwrap().handles.is_empty());
         r.no_requests().await;
-
-        // A launch without plan access must finish on the very first poll.
-        let mut none = std::pin::pin!(drain_plan(None, || panic!("no source waited")));
-        assert_eq!(
-            none.as_mut().poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(true)
-        );
     }
 
     #[tokio::test]
     async fn a_drain_that_has_to_wait_says_so_once() {
-        let notice = Duration::from_millis(50);
-        for (limit, expected) in [(WAIT, true), (SHORT, false)] {
+        let cases = [
+            (WAIT, Duration::from_millis(50), true),
+            (Duration::from_millis(500), Duration::from_millis(20), false),
+        ];
+        for (limit, notice, expected) in cases {
             let r = Rig::start(EXPIRED).await;
             let mut arrived = r
                 .fake
@@ -1493,9 +1568,21 @@ mod tests {
     // Step 5 removes this guard when launch can select plan access.
     #[test]
     fn nothing_at_launch_builds_plan_access_yet() {
+        // Every line outside this module that names it or reads the launch
+        // field. A new one must be added here deliberately.
+        const MENTIONS: [(&str, &str); 4] = [
+            ("headless.rs", "let plan = launch.plan.clone();"),
+            (
+                "headless.rs",
+                "use crate::chatgpt::source::{DRAIN_WAIT, PlanSource, drain_plan};",
+            ),
+            ("launch.rs", "use crate::chatgpt::source::PlanSource;"),
+            ("tui_cmd.rs", "let plan = launch.plan.clone();"),
+        ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut dirs = vec![src.clone()];
         let mut files = std::collections::BTreeMap::new();
+        let mut mentions = Vec::new();
         while let Some(dir) = dirs.pop() {
             for entry in fs::read_dir(dir).unwrap() {
                 let entry = entry.unwrap();
@@ -1505,11 +1592,33 @@ mod tests {
                         dirs.push(path);
                     }
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    let code = fs::read_to_string(&path).unwrap();
-                    for name in ["plan_openai", "OpenAiProvider::plan", "PlanSource::new"] {
-                        assert!(!code.contains(name), "{} contains {name}", path.display());
+                    // A comment is not code: it can neither build nor satisfy.
+                    let code: Vec<String> = fs::read_to_string(&path)
+                        .unwrap()
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.starts_with("//"))
+                        .map(str::to_owned)
+                        .collect();
+                    let file = path
+                        .strip_prefix(&src)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    for line in &code {
+                        for name in ["plan_openai", "OpenAiProvider::plan", "PlanSource::new"] {
+                            assert!(!line.contains(name), "{file} contains {name}");
+                        }
+                        // The field itself, not a longer name such as `.plan_ref`.
+                        let field = line.split(".plan").skip(1).any(|rest| {
+                            !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                        });
+                        if line.contains("chatgpt::") || field {
+                            mentions.push((file.clone(), line.clone()));
+                        }
                     }
-                    files.insert(path, code);
+                    files.insert(file, code);
                 }
             }
         }
@@ -1520,10 +1629,19 @@ mod tests {
             "setup.rs",
             "main.rs",
         ] {
-            assert!(files.contains_key(&src.join(file)), "missed {file}");
+            assert!(files.contains_key(file), "missed {file}");
         }
-        let launch = &files[&src.join("launch.rs")];
-        assert_eq!(launch.matches("plan: None").count(), 1);
-        assert!(!launch.contains("plan: Some"));
+        mentions.sort();
+        let mentions: Vec<(&str, &str)> = mentions
+            .iter()
+            .map(|(file, line)| (file.as_str(), line.as_str()))
+            .collect();
+        assert_eq!(mentions, MENTIONS);
+        // The one literal names the field and gives it nothing.
+        let launch = &files["launch.rs"];
+        let count = |text: &str| launch.iter().filter(|line| line.contains(text)).count();
+        assert_eq!(count("plan: None"), 1);
+        assert_eq!(count("plan: Some"), 0);
+        assert!(!launch.iter().any(|line| line == "plan,"));
     }
 }

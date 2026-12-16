@@ -45,7 +45,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::chatgpt::source::{PlanSource, drain_plan};
+use crate::chatgpt::source::{DRAIN_WAIT, PlanSource, drain_plan};
 use crate::config_cmd::report_text;
 use crate::credentials::{self, Keys};
 use crate::launch::{self, Launch, LaunchMode};
@@ -485,8 +485,8 @@ pub fn run(args: RunArgs) -> u8 {
     };
     let code = rt.block_on(async {
         match launch::prepare(&args, LaunchMode::Print).await {
-            Ok(mut launch) => {
-                let plan = launch.plan.take();
+            Ok(launch) => {
+                let plan = launch.plan.clone();
                 let code = drive(launch, args.output_format).await;
                 finish_plan(plan).await;
                 code
@@ -498,13 +498,25 @@ pub fn run(args: RunArgs) -> u8 {
     code
 }
 
+const PLAN_GAVE_UP: &str = "fusor: a ChatGPT sign-in refresh did not finish in time; \
+                            if the sign-in has ended, run fusor login";
+
+/// Lets a ChatGPT sign-in refresh in flight finish before the program exits. Prints
+/// nothing unless it has to wait.
 pub(crate) async fn finish_plan(plan: Option<PlanSource>) {
-    const WAITING: &str = "fusor: waiting up to 35 seconds for a ChatGPT sign-in refresh to finish; \
-                           a second interrupt now may end the sign-in";
-    const GAVE_UP: &str = "fusor: a ChatGPT sign-in refresh did not finish in time; \
-                           if the sign-in has ended, run fusor login";
-    if !drain_plan(plan, || eprintln!("{WAITING}")).await {
-        eprintln!("{GAVE_UP}");
+    finish_plan_with(plan, |line| eprintln!("{line}")).await;
+}
+
+async fn finish_plan_with(plan: Option<PlanSource>, mut say: impl FnMut(&str)) {
+    // The session's signal handler is still listening: its second signal exits at
+    // once (`on_signals`), whether or not the first one came during the run.
+    let waiting = format!(
+        "fusor: waiting up to {} seconds for a ChatGPT sign-in refresh to finish; \
+         pressing Ctrl+C until fusor exits (twice at most) stops the wait and may end the sign-in",
+        DRAIN_WAIT.as_secs()
+    );
+    if !drain_plan(plan, || say(&waiting)).await {
+        say(PLAN_GAVE_UP);
     }
 }
 
@@ -1277,6 +1289,39 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn an_exit_without_plan_access_prints_nothing_and_does_not_wait() {
+        use std::task::{Context, Poll, Waker};
+
+        let mut lines = Vec::new();
+        let polled = {
+            let finish = finish_plan_with(None, |line| lines.push(line.to_owned()));
+            std::pin::pin!(finish).poll(&mut Context::from_waker(Waker::noop()))
+        };
+        assert_eq!(polled, Poll::Ready(()));
+        assert_eq!(lines, [""; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_gives_up_says_it_waits_and_then_that_it_gave_up_once_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = Vec::new();
+        finish_plan_with(Some(PlanSource::stuck(dir.path())), |line| {
+            lines.push(line.to_owned())
+        })
+        .await;
+        assert_eq!(
+            lines,
+            [
+                "fusor: waiting up to 35 seconds for a ChatGPT sign-in refresh to finish; \
+                 pressing Ctrl+C until fusor exits (twice at most) stops the wait and may end \
+                 the sign-in",
+                PLAN_GAVE_UP,
+            ]
+        );
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
 
     #[tokio::test]
     async fn first_signal_cancels_and_a_second_forces_exit() {
