@@ -620,6 +620,7 @@ The seven commands of 2a and the three of 2b. **Integrator only:** the four of 2
 | `crates/fusor-agent/src/live.rs` | `SwitchDrop::NoProvider`; `ModelSwitched.undone` holds the refusal's class. |
 | `crates/fusor-agent/tests/compact.rs` | Tests. |
 | `crates/fusor-code/src/launch.rs` | `scanned_provider`; the closure; `Launch.providers`; the rig's second provider; tests. |
+| `crates/fusor-code/src/headless.rs` | One line: `providers: _` in `drive`'s pattern, which lists every field of `Launch` (`headless.rs:900` to `922`). No behaviour changes. |
 | `crates/fusor-code/src/tui_cmd.rs` | Passes `providers` to the chat. |
 | `crates/fusor-code/src/stats.rs` | One test. No other change. |
 | `crates/fusor-tui/src/lib.rs` | `LeadProviders`; `TuiLaunch.providers`. |
@@ -670,7 +671,7 @@ Existing tests: no assertion changes. No existing request carries a client, and 
 **Change,** in `crates/fusor-code/src/launch.rs`:
 
 - `scanned_provider`, as in "The provider at the change". It refuses `Local` before it looks for a key: `key_var` has no variable for it (`headless.rs:246`), so the key sentence would be wrong there. Launch's loop (lines 525 to 536) calls it and prints its error as today: `fusor: ` and the text, exit code `USAGE`. The earlier key check (lines 481 to 487) stays where it is and takes its text from the same place, so a launch with no key stops before the prompt is read, as today.
-- `Launch.providers: fusor_tui::LeadProviders`. `keyed` is `keys.available()` (`headless.rs:268`). `build` is the closure. It is made after delegation has taken its copy of the map (`launch.rs:615`).
+- `Launch.providers: fusor_tui::LeadProviders`. `drive` in `headless.rs` names every field of `Launch` with no `..`, so it gains `providers: _`. `keyed` is `keys.available()` (`headless.rs:268`). `build` is the closure. It is made after delegation has taken its copy of the map (`launch.rs:615`).
 - The terminal rig (`launch.rs:472` to `480`): when `FUSOR_FAKE_PROVIDER_OPENAI` is set, the closure returns for OpenAI a scripted `FakeProvider` with the id `OpenAi`, inside the scan, and `keyed` holds OpenAI. `scripted_provider` (line 907) gains the id as a parameter. Without that variable the rig's closure refuses every provider but the lead's.
 - `tui_cmd.rs:237`: `providers: launch.providers`.
 - `fusor-tui/src/lib.rs`: `LeadProviders`, exported; `TuiLaunch.providers`. The chat tests' helper (`tests.rs:137`) and the panel's (`panel/tests.rs:650`) pass an empty `keyed` and a closure that refuses with launch's sentence for the provider asked for, written out in the helper.
@@ -956,7 +957,7 @@ Do not start any of these.
 - **Models signed in to a plan.** Launch at this commit builds every provider from a key (`launch.rs:481` to `487`). The sign-in design adds its own entry to the closure when it lands.
 - **Carrying reasoning across destinations by summarising it.** The spec leaves it out.
 - **New models, price rows and name rows.** Step 5.
-- **`-p`.** It has no live change. `headless.rs` is not touched.
+- **`-p`.** It has no live change. `headless.rs` gains only the one ignored field in `drive`'s pattern (part 2d), without which the crate does not build.
 - **`/compact`, the setup pages, `docs/headless.md`.**
 - **Anything in `crates/fusor-policy`.**
 
