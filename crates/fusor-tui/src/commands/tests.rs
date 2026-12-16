@@ -25,6 +25,9 @@ use crate::{Chat, TuiLaunch};
 
 const OTHER: &str = "claude-sonnet-5-5";
 const FIRST: &str = "claude-opus-5-5";
+const OPUS: &str = "Opus 5.5";
+const SONNET: &str = "Sonnet 5.5";
+const HAIKU: &str = "Haiku 5.5";
 
 /// An app with no session behind it, and the receiver of what it sends.
 fn app(status: Status) -> (App, mpsc::UnboundedReceiver<UserInput>) {
@@ -140,6 +143,35 @@ fn status_line_shows_mode_spend_and_sandbox_off() {
 }
 
 #[tokio::test]
+async fn the_status_line_shows_the_models_name_and_status_keeps_the_reference() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::new(vec![])), None));
+    let line = c.app.status_line();
+    assert!(line.contains(OPUS) && !line.contains(FIRST), "{line}");
+    c.send("/status");
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        "{screen}"
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_status_line_shows_the_id_of_a_model_with_no_name() {
+    const UNKNOWN: &str = "claude-unknown-9";
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::new(vec![])), None);
+    l.cfg.model = anthropic(UNKNOWN);
+    let price = l.deps.prices.models.remove(FIRST).unwrap();
+    l.deps.prices.models.insert(UNKNOWN.into(), price);
+    let c = chat(l);
+    let line = c.app.status_line();
+    assert!(line.contains(UNKNOWN), "{line}");
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn model_switch_applies_to_the_next_request() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
@@ -161,7 +193,7 @@ async fn model_switch_applies_to_the_next_request() {
     );
     assert!(
         c.live_region()
-            .contains(&format!("{FIRST} ({OTHER} next request)"))
+            .contains(&format!("{OPUS} ({SONNET} next request)"))
     );
     // Nothing was sent for the command.
     assert_eq!(fake.requests().len(), 1);
@@ -170,7 +202,7 @@ async fn model_switch_applies_to_the_next_request() {
     assert_eq!(models(&fake), [FIRST, OTHER]);
     let live = c.live_region();
     assert!(
-        live.contains(OTHER) && !live.contains("next request"),
+        live.contains(SONNET) && !live.contains("next request"),
         "{live}"
     );
     let log = e.store.read_log(&c.id).unwrap();
@@ -193,7 +225,7 @@ async fn the_status_line_shows_a_waiting_change_until_its_request() {
     c.send(&format!("/model {OTHER}"));
     let line = c.app.status_line();
     assert!(
-        line.contains(&format!("{FIRST} ({OTHER} next request)")),
+        line.contains(&format!("{OPUS} ({SONNET} next request)")),
         "{line}"
     );
     assert_eq!(c.app.status.window, Some(1_000_000));
@@ -211,7 +243,7 @@ async fn the_status_line_shows_a_waiting_change_until_its_request() {
     c.idle().await;
     let line = c.app.status_line();
     assert!(
-        line.contains(OTHER) && !line.contains("next request"),
+        line.contains(SONNET) && !line.contains("next request"),
         "{line}"
     );
     assert_eq!(c.app.status.window, Some(500_000));
@@ -226,7 +258,7 @@ async fn choosing_the_model_in_use_cancels_a_waiting_change() {
     c.send(&format!("/model {OTHER}"));
     c.send(&format!("/model {FIRST}"));
     let live = c.live_region();
-    assert!(live.contains(FIRST) && !live.contains(OTHER), "{live}");
+    assert!(live.contains(OPUS) && !live.contains(SONNET), "{live}");
     assert!(!live.contains("next request"), "{live}");
     let screen = c.screen();
     assert!(
@@ -284,7 +316,7 @@ async fn choose_original_with_queued_event(replace: bool) {
     // The event says the session is on OTHER, and the request to go back still waits.
     let live = c.live_region();
     assert!(
-        live.contains(&format!("{OTHER} ({FIRST} next request)")),
+        live.contains(&format!("{SONNET} ({OPUS} next request)")),
         "{live}"
     );
     c.send("/status");
@@ -306,7 +338,7 @@ async fn choose_original_with_queued_event(replace: bool) {
     assert_eq!(models(&fake), [OTHER, FIRST]);
     let live = c.live_region();
     assert!(
-        live.contains(FIRST) && !live.contains("next request"),
+        live.contains(OPUS) && !live.contains("next request"),
         "{live}"
     );
     c.quit().await;
@@ -336,7 +368,7 @@ async fn a_dropped_no_op_does_not_leave_a_change_waiting_on_the_status_line() {
     );
     let line = c.app.status_line();
     assert!(
-        line.contains(OTHER) && !line.contains("next request"),
+        line.contains(SONNET) && !line.contains("next request"),
         "{line}"
     );
     for text in ["second", "third"] {
@@ -344,7 +376,7 @@ async fn a_dropped_no_op_does_not_leave_a_change_waiting_on_the_status_line() {
         c.idle().await;
         let line = c.app.status_line();
         assert!(
-            line.contains(OTHER) && !line.contains("next request"),
+            line.contains(SONNET) && !line.contains("next request"),
             "{line}"
         );
     }
@@ -371,14 +403,14 @@ async fn a_choice_made_before_an_undo_is_shown_waits_on_the_status_line() {
     c.on_live(switched(OTHER, FIRST, true));
     let line = c.app.status_line();
     assert!(
-        line.contains(&format!("{FIRST} ({OTHER} next request)")),
+        line.contains(&format!("{OPUS} ({SONNET} next request)")),
         "{line}"
     );
     assert!(taken(&c));
     c.on_live(switched(FIRST, OTHER, false));
     let line = c.app.status_line();
     assert!(
-        line.contains(OTHER) && !line.contains(FIRST) && !line.contains("next request"),
+        line.contains(SONNET) && !line.contains(OPUS) && !line.contains("next request"),
         "{line}"
     );
     c.quit().await;
@@ -404,7 +436,7 @@ async fn choices_made_before_a_change_is_shown_end_on_the_last_one() {
     c.idle().await;
     let line = c.app.status_line();
     assert!(
-        line.contains(&format!("{OTHER} ({FIRST} next request)")),
+        line.contains(&format!("{SONNET} ({OPUS} next request)")),
         "{line}"
     );
     c.send("second");
@@ -412,7 +444,7 @@ async fn choices_made_before_a_change_is_shown_end_on_the_last_one() {
     assert_eq!(models(&fake), [OTHER, FIRST]);
     let line = c.app.status_line();
     assert!(
-        line.contains(FIRST) && !line.contains(OTHER) && !line.contains("next request"),
+        line.contains(OPUS) && !line.contains(SONNET) && !line.contains("next request"),
         "{line}"
     );
     c.quit().await;
@@ -438,7 +470,7 @@ async fn a_drop_read_after_its_replacement_was_taken_does_not_hide_the_change() 
     c.on_live(switched(FIRST, OTHER, false));
     let line = c.app.status_line();
     assert!(
-        line.contains(OTHER) && !line.contains(FIRST) && !line.contains("next request"),
+        line.contains(SONNET) && !line.contains(OPUS) && !line.contains("next request"),
         "{line}"
     );
     c.send("/status");
@@ -470,14 +502,14 @@ async fn an_older_drop_does_not_clear_a_new_request_for_the_same_model() {
     assert!(
         c.app
             .status_line()
-            .contains(&format!("({OTHER} next request)"))
+            .contains(&format!("({SONNET} next request)"))
     );
     c.send("first");
     c.idle().await;
     assert_eq!(models(&fake), [OTHER]);
     let live = c.live_region();
     assert!(
-        live.contains(OTHER) && !live.contains("next request"),
+        live.contains(SONNET) && !live.contains("next request"),
         "{live}"
     );
     c.quit().await;
@@ -560,7 +592,7 @@ async fn the_model_command_compacts_first_when_the_conversation_does_not_fit() {
     );
     let live = c.live_region();
     assert!(
-        live.contains(OTHER) && !live.contains("next request"),
+        live.contains(SONNET) && !live.contains("next request"),
         "{live}"
     );
     c.quit().await;
@@ -591,7 +623,7 @@ async fn the_status_line_goes_back_when_a_change_is_dropped() {
     );
     let live = c.live_region();
     assert!(
-        live.contains(FIRST) && !live.contains("next request"),
+        live.contains(OPUS) && !live.contains("next request"),
         "{live}"
     );
     assert_eq!(models(&fake), [FIRST, FIRST, FIRST]);
@@ -625,11 +657,7 @@ async fn the_status_line_goes_back_when_a_change_is_undone() {
     c.send("second");
     c.idle().await;
     assert!(c.screen().contains("back to"), "{}", c.screen());
-    assert!(
-        c.live_region().contains("claude-opus-5-5"),
-        "{}",
-        c.screen()
-    );
+    assert!(c.live_region().contains(OPUS), "{}", c.screen());
     assert_eq!(models(&fake), ["claude-opus-5-5", OTHER, "claude-opus-5-5"]);
     c.send("/status");
     let screen = c.screen();
@@ -676,13 +704,13 @@ async fn an_older_change_does_not_replace_a_newer_choice_on_the_status_line() {
     c.send("first");
     c.idle().await;
     c.send(&format!("/model {NEWER}"));
-    assert!(c.live_region().contains(NEWER), "{}", c.screen());
+    assert!(c.live_region().contains(HAIKU), "{}", c.screen());
     c.on_live(switched(FIRST, OTHER, false));
     c.draw().unwrap();
     // The session is on OTHER, whatever was chosen since. The newer choice still waits.
     let live = c.live_region();
     assert!(
-        live.contains(&format!("{OTHER} ({NEWER} next request)")),
+        live.contains(&format!("{SONNET} ({HAIKU} next request)")),
         "{live}"
     );
     let screen = c.screen();
