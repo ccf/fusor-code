@@ -27,6 +27,7 @@ pub mod limits;
 pub mod machine;
 pub mod manifest;
 pub mod packet;
+mod plan_access;
 pub mod profile;
 pub mod protected;
 pub mod queue;
@@ -43,6 +44,7 @@ pub use admit::{QUOTES_A_NONCE, Refusal};
 pub use approvals::{ModeSwitch, mode_is_stricter};
 pub use end_run::{RunEnd, RunReport};
 pub use limits::Limits;
+pub use plan_access::{PlanStopReport, PlanStops};
 pub use supervisor::{
     IdleHook, PREPARING_COPY, ReloadPolicy, SidekickConfig, Supervisor, SupervisorDeps,
     SupervisorError, TaskRow, result_cap,

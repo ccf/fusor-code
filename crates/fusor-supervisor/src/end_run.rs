@@ -87,6 +87,10 @@ pub struct RunReport {
     /// Tasks the provider paused (spend cap, credits, key, retired model), or left Waiting
     /// on a rate limit as the run ended, each with its error class.
     pub paused: Vec<(TaskId, ErrorClass)>,
+    /// Plan stops in this run, even for tasks the lead later cancelled.
+    pub plan_access: Option<crate::PlanStopReport>,
+    /// Tasks in `paused` whose last sidekick session used the plan.
+    pub plan_paused: Vec<TaskId>,
 }
 
 impl RunReport {
@@ -723,10 +727,16 @@ impl Supervisor {
             final_gates_failed: st.end.gates_failed,
             stopped: st.stopped.is_some(),
             final_refused: st.end.refused.clone(),
+            plan_access: st.plan_access.report(),
             ..RunReport::default()
         };
         for t in st.tasks.values() {
             r.record_task(t.id, t.state, t.paused.as_ref(), false);
+        }
+        for &(id, _) in &r.paused {
+            if st.tasks[&id].on_plan {
+                r.plan_paused.push(id);
+            }
         }
         drop(st);
         r.record_landings(&self.landings.list());

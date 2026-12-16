@@ -242,6 +242,20 @@ pub mod sup {
     }
 
     impl Router {
+        /// A separate OpenAI router for the sidekicks. Its access comes from
+        /// the same scripted provider used in the session tests.
+        #[cfg(debug_assertions)]
+        pub fn on_plan() -> Arc<Router> {
+            Arc::new(Router {
+                lead: Arc::new(
+                    FakeProvider::default()
+                        .with_id(ProviderId::OpenAi)
+                        .on_plan(),
+                ),
+                ..Router::default()
+            })
+        }
+
         pub fn new(lead: Vec<Result<ScriptedTurn, ProviderError>>) -> Arc<Router> {
             Arc::new(Router {
                 lead: Arc::new(FakeProvider::new(lead)),
@@ -319,7 +333,11 @@ pub mod sup {
     #[async_trait]
     impl Provider for Router {
         fn id(&self) -> ProviderId {
-            ProviderId::Anthropic
+            self.lead.id()
+        }
+
+        fn access(&self) -> fusor_provider::Access {
+            self.lead.access()
         }
 
         async fn stream(

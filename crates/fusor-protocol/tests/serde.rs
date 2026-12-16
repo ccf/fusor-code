@@ -937,6 +937,53 @@ fn object_without_string_type_is_an_error() {
 }
 
 #[test]
+fn the_plan_access_entries_have_stable_names() {
+    use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
+
+    let cause = PlanCause::PlanLimit;
+    let stop = JournalEntry::PlanAccessStopped {
+        cause,
+        tasks: vec![TaskId(3)],
+    };
+    let line = r#"{"type":"plan_access_stopped","cause":"plan_limit","tasks":["t3"]}"#;
+    assert_eq!(serde_json::to_string(&stop).unwrap(), line);
+    assert_eq!(serde_json::from_str::<JournalEntry>(line).unwrap(), stop);
+    assert_eq!(
+        serde_json::from_str::<JournalEntry>(
+            r#"{"type":"plan_access_stopped","cause":"sign_in_ended"}"#
+        )
+        .unwrap(),
+        JournalEntry::PlanAccessStopped {
+            cause: PlanCause::SignInEnded,
+            tasks: vec![]
+        }
+    );
+    for (answer, name) in [
+        (PlanAnswer::NotNow, "not_now"),
+        (PlanAnswer::TryAgain, "try_again"),
+        (PlanAnswer::UseKey, "use_key"),
+    ] {
+        let entry = JournalEntry::PlanAccessAnswer { cause, answer };
+        let line =
+            format!(r#"{{"type":"plan_access_answer","cause":"plan_limit","answer":"{name}"}}"#);
+        assert_eq!(serde_json::to_string(&entry).unwrap(), line);
+        assert_eq!(serde_json::from_str::<JournalEntry>(&line).unwrap(), entry);
+    }
+    assert_eq!(PlanCause::of(&ErrorClass::PlanLimit), Some(cause));
+    assert_eq!(
+        PlanCause::of(&ErrorClass::SignInEnded),
+        Some(PlanCause::SignInEnded)
+    );
+    for class in [
+        ErrorClass::RateLimited { retry_after: None },
+        ErrorClass::CreditsExhausted,
+        ErrorClass::Auth,
+    ] {
+        assert_eq!(PlanCause::of(&class), None);
+    }
+}
+
+#[test]
 fn journal_fixture_round_trips_every_variant() {
     use fusor_protocol::journal::JournalEntry;
     // Exhaustive, so a new variant fails to compile until the fixture covers it.
@@ -980,9 +1027,11 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::FinalRefused { .. } => "final_refused",
             JournalEntry::RouterOverride { .. } => "router_override",
             JournalEntry::ModeChanged { .. } => "mode_changed",
+            JournalEntry::PlanAccessStopped { .. } => "plan_access_stopped",
+            JournalEntry::PlanAccessAnswer { .. } => "plan_access_answer",
         }
     }
-    const ALL: [&str; 38] = [
+    const ALL: [&str; 40] = [
         "session_init",
         "human_message",
         "plan",
@@ -1021,6 +1070,8 @@ fn journal_fixture_round_trips_every_variant() {
         "final_refused",
         "router_override",
         "mode_changed",
+        "plan_access_stopped",
+        "plan_access_answer",
     ];
     let mut seen = std::collections::BTreeSet::new();
     for line in include_str!("fixtures/journal.jsonl").lines() {

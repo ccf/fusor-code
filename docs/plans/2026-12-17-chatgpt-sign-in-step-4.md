@@ -986,7 +986,7 @@ pub(crate) struct PlanState {
 
 - `Supervisor.providers` becomes `Mutex<Providers>`. `open` builds it as today (597 to 605). The one reader (1937 to 1940) locks it, takes the entry and releases the lock before anything is awaited. **Lock order:** the map's lock may be taken while the state lock is held, never the other way round, and it is never held across an await.
 - Where a sidekick session takes its provider (1937 to 1940), `Task.on_plan` is set from that provider's `access()`.
-- `after_run`, in the `ProviderPause` branch, when `PlanCause::of(class)` is a cause: under the state lock, `plan_access.stop(id, cause)`, then `append` of `PlanAccessStopped { cause, tasks: vec![id] }`. When the stop left delegation closed, the event text gains the sentence of the central design, part 3, before its closing tag. For every other class the text is today's, character for character.
+- `after_run`, in the `ProviderPause` branch, when `PlanCause::of(class)` is a cause **and the task was on the plan** (`Task.on_plan`): under the state lock, `plan_access.stop(id, cause)`, then `append` of `PlanAccessStopped { cause, tasks: vec![id] }`. When the stop left delegation closed, the event text gains the sentence of the central design, part 3, before its closing tag. For every other class, and for a metered task whatever its class, nothing is recorded and the text is today's, character for character (`a_metered_sidekick_failing_with_the_plan_limit_class_records_nothing`).
 - **The refusal, at the point every new task passes.** One function on `Supervisor`, `plan_refusal(&self, st: &State) -> Result<(), String>`: it reads the access of the sidekicks' provider from the map and returns the refusal text of the central design when `st.plan_access.refuses(..)` is a cause. It is called:
   - **in `claim_locked`, first,** before the claim is journalled (line 1339). Every new task passes here, so none can be claimed while delegation is closed, from any caller.
   - **in `delegate_start`,** after the `stopped` check (1233 to 1235) and before `step_free`, so nothing is admitted or snapshotted; and again under the claim's lock, beside the second `step_free` (line 1253), before the `RouterOverride` entry is written.
@@ -1077,11 +1077,23 @@ Two points 4b's review found in the eval sum (`log_spend`, `fusor-eval/src/runne
 - **An eval row for a plan run shows cost 0 with no plan marker.** `log_spend` leaves marked records out, as every sum does, but the row has no word for the plan work it leaves out: a run served wholly by the plan reads as a run that cost nothing. This breaks the rule for every dollar figure a person reads (central design, 1). **Decide before plan access is reachable** (step 5 at the latest): a marker on the row, or a refusal to evaluate on the plan.
 - **The eval sum prices a failed attempt that logs no model at the session's start model; `fusor stats` follows later switches.** `log_spend` sets its fallback model only from `SessionStarted`. `Summary::from_log` also follows `SessionResumed` and a lead's `ModelSwitch`. Only a log from before failed attempts logged their model can differ. Not a plan matter; recorded here because the review read the two sums side by side.
 
+## 4c: found in its review
+
+Facts the later parts rely on, from the independent review of 4c and its fix round:
+
+- **The pause branch of `after_run` was restructured, and is equivalent.** It now takes the state lock once and, under it, moves the task, clears `busy` and queues the event. It is not literally "today's statements": the review compared journals, events, status and reports of 218 supervisor tests between the parent and 4c and found nothing attributable to it.
+- **The stop is recorded only for a task on the plan.** The gate on `Task.on_plan` is what keeps a metered run unchanged whatever the classifier says. `a_metered_sidekick_failing_with_the_plan_limit_class_records_nothing` pins it: nothing recorded, nothing closed, today's event text.
+- **The released 0.2.0 reads the new journal entries as a corrupt journal.** Its reader does not know `plan_access_stopped` or `plan_access_answer` and fails the whole journal on either. So the schema bump must land with step 5 before anything can write them in a release build. Until then nothing in a release build can cause a plan stop, and the answers have no caller.
+- **`use_openai_key` is behind the crate's `test-util` feature until 4g.** Neither `fusor-tui` nor `fusor-code` enables that feature in a normal build, so a call from either fails to compile, in debug and in release. `PlanState::key_chosen` and the imports only it uses carry the same gate. 4g removes the gate (see Task 4g.3).
+- **`use_openai_key` requires a plan to leave.** It refuses, before it journals, when the map's OpenAI entry already answers `Metered` (`OpenAI requests already use an API key`). An absent entry passes: a plan lead whose sidekicks are elsewhere.
+- **`reopen_plan_delegation` refuses `NotNow` and `UseKey`.** Those answers belong to `record_plan_answer` and `use_openai_key`. It returns an error and journals nothing.
+- **The journal fixture covers both entries.** `tests/fixtures/journal.jsonl` has one line for each, and the list of names in `journal_fixture_round_trips_every_variant` holds both.
+
 ## 4c: how the reviewer checks it
 
 1. The last verification command prints nothing against this part's base.
 2. `git grep -n "use_openai_key\|reopen_plan_delegation" -- crates ':!crates/fusor-supervisor'` prints nothing.
-3. In `after_run`, the stop is recorded and journalled under one hold of the state lock, and only when `PlanCause::of` gives a cause. For any other class the branch runs today's statements.
+3. In `after_run`, the stop is recorded and journalled under one hold of the state lock, and only when `PlanCause::of` gives a cause and the task was on the plan. For any other class, and for a metered task, the branch does what it did before (see "4c: found in its review" for the restructured lock).
 4. The refusal is the first statement of `claim_locked`. In `delegate_start` it also comes before `step_free`, `admit_brief` and `snapshot_and_sync`; in `replace` and `restart`, before `admit_brief` and, under the lock, before `move_locked`. `git grep -n "claim_locked(" crates/fusor-supervisor/src` shows three callers and the definition, as at this part's base. Remove the early call from `replace` for a moment: `a_rebrief_a_split_and_a_restart_are_refused_while_delegation_is_closed` fails because the old task was moved. Restore it. `claim_locked` is private to the crate, so no test calls it alone. To see that its own call holds: remove both calls from `delegate_start` for a moment. `Delegate start` is still refused with the same text, and `delegation_to_a_plan_sidekick_is_refused_after_a_plan_pause_and_the_lead_may_do_the_work` fails only on the `Snapshot` entry. Restore them.
 5. In `use_openai_key`, the journal write comes before the map is changed. Swap them for a moment and make the store refuse the write (as `tests/supervisor.rs` does for its journal-failure test): the map must be unchanged. Restore it.
 6. The provider map's lock is never held across an await, and the state lock is never taken while it is held.
@@ -1625,6 +1637,8 @@ The last command prints nothing.
 - `plan_prompt::bring_back(app)`: `bring_back`; with nothing to bring back, the note `No ChatGPT plan prompt is waiting. /model changes the lead's model.`
 - `commands::run`: `"/sidekick" if app.ctl.as_ref().is_some_and(|c| c.plan_hooks.is_some()) => plan_prompt::bring_back(app)`. The name is not added to `COMMANDS`.
 
+**Found in 4c's review: a lead-only journal must stay a lead-only journal.** `has_supervisor_records` (`crates/fusor-supervisor/src/reconcile.rs`, about 47 to 51) counts every journal entry except a mode change. This task is the first to write plan entries from a chat with no supervisor. So a lead-only journal that holds a `PlanAccessAnswer`, or a `PlanAccessStopped` with no tasks, would be taken for a delegated session, and the next resume would fail with `the journal has no session start`. This part must exclude those two shapes there (any `PlanAccessAnswer`; a `PlanAccessStopped` whose `tasks` is empty), with a test in `tests/reconcile.rs`: a journal holding only those and mode changes has no supervisor records, and a `PlanAccessStopped` that names a task still counts.
+
 **Tests,** in `plan_prompt/tests.rs`:
 
 - `after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again` (spec), the chat's half, with a lead on the plan and no supervisor. Script: `PlanLimit` twice, then an answer. After the first stop: quiet Tab, quiet `b`: the row holds `https://chatgpt.com/settings/usage`. Quiet `t`: the journal holds `PlanAccessAnswer { PlanLimit, TryAgain }`; the row is gone; the lead's request is sent again with no new message. It stops again: the note is written a second time and the row is back. Quiet Tab, `b`, `t` again: the answer is shown.
@@ -1820,6 +1834,12 @@ The last command prints nothing.
   - **the chat's builder:** in `fusor-tui/src`, the call of the builder (`providers.build)(`) appears on exactly one line, inside `fn lead_provider` in `commands.rs`; `openai_key = Some(` appears on exactly one line, in the function that handles `Act::UseKey`; `openai_key = None` appears nowhere, and `openai_key: None` once, in the `Controls` literal of `Chat::start`.
 
   *The walk is not empty:* it found `session.rs`, `plan_access.rs`, `plan_prompt.rs`, `commands.rs`, `launch.rs` and `tui_cmd.rs`.
+
+**From 4c's review, for this task:**
+
+- **This part removes the gate on `use_openai_key`.** 4c put the method, `PlanState::key_chosen` and the imports only they use behind `fusor-supervisor`'s `test-util` feature, so that no production build could call it before its confirmed caller and this guard exist. The pull request that adds the one call in `plan_prompt.rs` and this source-walk test removes every such `cfg` from `plan_access.rs`, in the same commit. Until then a call from `fusor-tui` or `fusor-code` does not compile.
+- **The walk of the supervisor's map must count statements, not lines.** The two readers that 4c's review named (`plan_refusal` in `plan_access.rs`, and the session start in `supervisor.rs`) have `lock(&self.providers)` on one line and `.get(` on the next. A walk that looks for both on one line would miss them. The fix round added a third reader, inside `use_openai_key` itself (the check that there is a plan to leave), with both on one line; so `fn use_openai_key` holds two locking statements, one that reads and the one that writes.
+- **The handler must expect a refusal when OpenAI is already metered.** `use_openai_key` now returns an error, and journals nothing, when the map's OpenAI entry answers `Metered`. The handler treats it as any other failure of the call.
 
 **Run:** `cargo test --locked -p fusor-tui --lib plan_prompt::`.
 

@@ -1031,6 +1031,7 @@ mod tests {
             model: launch.cfg.model.clone(),
             spent: Default::default(),
             since: std::time::SystemTime::now(),
+            on_plan: false,
             paused: None,
         };
         let mut c = chat(launch);
