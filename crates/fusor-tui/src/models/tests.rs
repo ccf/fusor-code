@@ -1392,6 +1392,38 @@ async fn an_alias_row_names_its_vendor() {
 }
 
 #[tokio::test]
+async fn a_waiting_row_of_another_destination_says_next_turn() {
+    let e = env();
+    let mut l = routed_launch(&e);
+    l.deps.provider = Arc::new(FakeProvider::new(vec![warning_turn()]).with_id(OpenRouter));
+    let mut c = answered(l).await;
+    let luna = model(OpenRouter, "openai/gpt-6-luna");
+    c.send(&format!("/model {luna}"));
+    press(&mut c, KeyCode::Char('c'));
+    assert!(c.app.warning.is_some());
+    assert_eq!(c.app.ctl.as_ref().unwrap().waiting(), None);
+    c.app.pause();
+    press(&mut c, KeyCode::Char('c'));
+    // The picker still lists only the current vendor, so check the row directly.
+    assert_eq!(
+        detail_for(&c.app, &luna),
+        "openai/gpt-6-luna · waits for the next turn · 1,050k window · sent to OpenAI through OpenRouter"
+    );
+    let ctl = c.app.ctl.as_ref().unwrap();
+    let mut facts = Facts::new(ctl, ctl.waiting());
+    facts.size = 1_100_000;
+    assert_eq!(
+        facts.detail(&luna),
+        "openai/gpt-6-luna · waits for the next turn · too large (1,100,000 of 1,050,000 tokens)"
+    );
+    assert!(has(
+        &c.committed(),
+        "model: openrouter:openai/gpt-6-luna from the next turn, after"
+    ));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn the_detail_forms_fit_96_columns_for_the_longest_bundled_id() {
     let longest = NAMES.iter().map(|row| row.1.len()).max().unwrap();
     assert_eq!(HAIKU_ROUTED.len(), longest);
@@ -2664,6 +2696,46 @@ fn the_estimate_uses_the_long_prompt_rate_past_its_threshold() {
         warning_rows(&facts, 80, 10)[3],
         "  History    101 tokens at $7.00 per million (1h cache write, long prompt)"
     );
+}
+
+#[test]
+fn the_warning_says_when_a_change_of_destination_takes_effect() {
+    let lead = model(OpenRouter, "anthropic/claude-opus-5.5");
+    let luna = model(OpenRouter, "openai/gpt-6-luna");
+    let haiku = model(OpenRouter, HAIKU_ROUTED);
+    // Esc keeps the earlier choice, whose timing can differ from the proposed one.
+    let mut facts = mock_warning(&lead, &luna);
+    facts.waiting = Some(haiku.clone());
+    let rows = warning_rows(&facts, 96, 10);
+    assert_eq!(rows[5], "  When       at the start of the next turn");
+    assert!(rows[9].ends_with("esc keep Opus 5.5 (Haiku 5.5 next request)"));
+    // The rest of the turn is sent first, so the figure is no ceiling and does not say so.
+    let estimate = "  Estimate   about $1.65 at this size; more if this turn adds to it";
+    assert_eq!(rows[4], estimate);
+    // The short form keeps the row, and the narrow one wraps it as it does the others.
+    facts.waiting = None;
+    assert_eq!(warning_rows(&facts, 80, 8)[3], estimate);
+    let narrow = warning_rows(&facts, 60, 10);
+    assert_eq!(
+        narrow[3..6],
+        [
+            "  Estimate   about $1.65 at this size; more if this turn add",
+            "s to it",
+            "  (shown in full above)",
+        ]
+    );
+    facts.estimate.as_mut().unwrap().dollars = Decimal::new(4, 3);
+    assert_eq!(
+        warning_rows(&facts, 96, 10)[4],
+        "  Estimate   under $0.01 at this size; more if this turn adds to it"
+    );
+
+    let mut facts = mock_warning(&lead, &haiku);
+    facts.waiting = Some(luna);
+    let rows = warning_rows(&facts, 96, 10);
+    assert_eq!(rows[5], "  When       at the next request");
+    assert!(rows[9].ends_with("esc keep Opus 5.5 (GPT-6 Luna next turn)"));
+    assert_eq!(rows[4], WARNING[4]);
 }
 
 #[test]

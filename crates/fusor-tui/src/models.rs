@@ -18,7 +18,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::banner;
-use crate::commands::{self, Change, Controls};
+use crate::commands::{self, Change, Controls, change_time};
 use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
@@ -448,8 +448,6 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
     }
 }
 
-const WAITS: &str = "waits for the next request";
-
 /// Read a consistent set of marks and history size for just this draw.
 struct Facts<'a> {
     ctl: &'a Controls,
@@ -513,7 +511,7 @@ impl<'a> Facts<'a> {
         };
         // What Enter does, or what already waits, comes straight after the id: the line is
         // cut from the right when it does not fit.
-        let waits = Some(model) == self.waiting.as_ref();
+        let waits = (Some(model) == self.waiting.as_ref()).then(|| self.ctl.change_time(model));
         if let Some(limit) = self.too_large(model, price) {
             let large = format!(
                 "too large ({} of {} tokens)",
@@ -521,16 +519,16 @@ impl<'a> Facts<'a> {
                 separated(limit)
             );
             // A waiting change was asked for with its compaction, so Enter adds nothing.
-            return if waits {
-                format!("{id} · {WAITS} · {large}")
+            return if let Some(when) = waits {
+                format!("{id} · waits for the {when} · {large}")
             } else {
                 format!("{id} · {large} · compacted first")
             };
         }
         let info = info(price);
         let destination = sent_to(&Destination::of(model));
-        if waits {
-            format!("{id} · {WAITS} · {info} · sent to {destination}")
+        if let Some(when) = waits {
+            format!("{id} · waits for the {when} · {info} · sent to {destination}")
         } else {
             format!("{id} · {info} · sent to {destination}, as now")
         }
@@ -974,7 +972,10 @@ impl WarningFacts<'_> {
     /// What Esc leaves in effect: the model in use, and a change that already waits.
     fn keep(&self) -> String {
         match &self.waiting {
-            Some(next) => format!("esc keep {} ({} next request)", name(self.lead), name(next)),
+            Some(next) => {
+                let when = change_time(self.lead, next);
+                format!("esc keep {} ({} {when})", name(self.lead), name(next))
+            }
             None if self.limit.is_some() => "esc keep".to_owned(),
             None => format!("esc keep {}", name(self.lead)),
         }
@@ -997,6 +998,8 @@ impl WarningFacts<'_> {
             ));
         }
         let keep = self.keep();
+        let destination = Destination::of(self.target);
+        let crosses = destination != Destination::of(self.lead);
         let (subtitle, cost, answers) = if let Some(limit) = self.limit {
             (
                 format!(
@@ -1011,12 +1014,20 @@ impl WarningFacts<'_> {
                 None => "cost unknown".to_owned(),
                 Some(est) => {
                     let amount = crate::status::usd(est.dollars);
-                    let amount = if amount == "<$0.01" {
-                        "under $0.01".to_owned()
-                    } else {
-                        format!("up to about {amount}")
+                    let small = amount == "<$0.01";
+                    let amount = |about: &str| match small {
+                        true => "under $0.01".to_owned(),
+                        false => format!("{about} {amount}"),
                     };
-                    format!("{amount} to re-read this history, then cached reads")
+                    // A change to another destination waits while the turn goes on and
+                    // the history grows, so its figure is no ceiling.
+                    if crosses {
+                        let amount = amount("about");
+                        format!("{amount} at this size; more if this turn adds to it")
+                    } else {
+                        let amount = amount("up to about");
+                        format!("{amount} to re-read this history, then cached reads")
+                    }
                 }
             };
             (
@@ -1027,18 +1038,21 @@ impl WarningFacts<'_> {
                 "enter change · c compact first, then change · ",
             )
         };
-        let destination = Destination::of(self.target);
         let mut sent = sent_to(&destination);
-        if destination == Destination::of(self.lead) {
+        let time = change_time(self.lead, self.target);
+        let when = if crosses {
+            format!("at the start of the {time}")
+        } else {
             sent.push_str(", as now");
-        }
+            format!("at the {time}")
+        };
         [
             format!("Change the lead to {target}?"),
             subtitle,
             String::new(),
             format!("  History    {history}"),
             format!("  Estimate   {cost}"),
-            "  When       at the next request".into(),
+            format!("  When       {when}"),
             format!("  Sent to    {sent}"),
             "  Kept       for this session only".into(),
             String::new(),
