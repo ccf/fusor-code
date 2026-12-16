@@ -258,6 +258,8 @@ mod tests {
         }
         for url in [
             "http://auth.openai.com/x",
+            // The right host and port under the wrong scheme: only the scheme check refuses it.
+            "http://auth.openai.com:443/x",
             "https://auth.openai.com:8443/x",
             "https://auth.openai.com.example.test/x",
             "https://example.test/x",

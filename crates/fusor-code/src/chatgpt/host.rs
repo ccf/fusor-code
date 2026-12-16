@@ -48,6 +48,12 @@ fn valid(id: &str) -> bool {
 fn read(path: &Path) -> Result<String, HostIdError> {
     // The 47th byte is enough to reject any trailing content.
     let mut bytes = Vec::new();
+    // Only a regular file is read: a link is not followed and a pipe is not opened.
+    if !fs::symlink_metadata(path).map_err(io_at(path))?.is_file() {
+        return Err(HostIdError::Malformed {
+            path: path.to_owned(),
+        });
+    }
     File::open(path)
         .and_then(|file| file.take(47).read_to_end(&mut bytes))
         .map_err(io_at(path))?;
@@ -106,7 +112,8 @@ pub(crate) fn load_or_create(fusor_dir: &Path) -> Result<String, HostIdError> {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read(&path),
             Err(error) => Err(io_at(&path)(error)),
         });
-    fs::remove_file(&tmp).map_err(io_at(&tmp))?;
+    // The outcome is already decided. A temporary that will not go holds only the ID.
+    let _ = fs::remove_file(&tmp);
     result
 }
 
@@ -221,5 +228,30 @@ mod tests {
             );
         });
         assert_eq!(files(home), ["host-id"]);
+    }
+
+    #[test]
+    fn a_link_at_the_host_id_path_is_never_followed_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = store::host_id_path(dir.path());
+
+        // A link to nothing: before, this was a confusing "no such file" for ever.
+        std::os::unix::fs::symlink(dir.path().join("gone"), &path).unwrap();
+        assert!(matches!(
+            load_or_create(dir.path()),
+            Err(HostIdError::Malformed { .. })
+        ));
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+
+        // A link to a file that holds a well-formed ID is still not the host's ID.
+        fs::remove_file(&path).unwrap();
+        let other = dir.path().join("other");
+        fs::write(&other, "urn:uuid:e893bddb-fad7-466d-b296-1dfa7a03299c\n").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(matches!(
+            load_or_create(dir.path()),
+            Err(HostIdError::Malformed { .. })
+        ));
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
     }
 }
