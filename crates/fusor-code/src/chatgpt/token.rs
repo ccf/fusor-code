@@ -267,6 +267,37 @@ pub(crate) async fn exchange(
     }
 }
 
+// OpenAI's errors page, read 2026-12-15. Confirm on the first live run.
+// A refused client also ends the sign-in, but requires a new registration.
+pub(crate) fn ends_sign_in(reason: &Refusal) -> bool {
+    match reason {
+        Refusal::InvalidGrant
+        | Refusal::InvalidRefreshToken
+        | Refusal::TokenExpired
+        | Refusal::RefreshTokenExpired
+        | Refusal::RefreshTokenInvalidated
+        | Refusal::RefreshTokenReused
+        | Refusal::InvalidClient => true,
+        Refusal::Unknown => false,
+    }
+}
+
+// The caller holds the record lock. Only it can revoke a leftover after unlocking.
+pub(crate) async fn refresh_grant(
+    client: &IssuerClient,
+    scanner: &Scanner,
+    refresh_token: &SecretString,
+    client_id: &str,
+) -> Result<Grant, (TokenError, Leftover)> {
+    let pairs = [
+        ("grant_type", "refresh_token"),
+        ("client_id", client_id),
+        ("refresh_token", refresh_token.expose_secret()),
+        ("resource", RESOURCE),
+    ];
+    request(client, scanner, client_id, &pairs).await
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) enum Revoked {
     Yes,

@@ -274,6 +274,24 @@ mod tests {
     use super::{DiscoveryError, HttpError, Issuer};
     use crate::chatgpt::{fake::FakeIssuer, store};
 
+    impl super::IssuerClient {
+        pub(crate) fn with_timeout(issuer: Issuer, timeout: std::time::Duration) -> Self {
+            let http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(timeout)
+                .user_agent(super::USER_AGENT)
+                .https_only(issuer.scheme == "https")
+                .build()
+                .unwrap();
+            Self {
+                issuer,
+                http,
+                endpoints: Default::default(),
+            }
+        }
+    }
+
     impl Issuer {
         pub(crate) fn fake(uri: &str) -> Self {
             let port: u16 = uri
