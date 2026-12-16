@@ -1676,7 +1676,10 @@ impl Session {
             messages: count(n),
             message: message.clone(),
         })?;
-        // A summary of the whole history is now its last user message.
+        // A summary of the whole history is now its last user message, and the program
+        // wrote it; with a tail kept, the last user message is still the tail's. This keeps
+        // the flag true to its meaning. After a summary of the whole history it cannot be
+        // observed: that history holds no tool result, so it is a start whoever spoke.
         self.spoke &= n < self.history.len();
         replace_history(&mut self.history, &mut self.placed, n, message);
         self.prompt_tokens = 0;
@@ -2363,8 +2366,9 @@ fn text(s: String) -> ContentBlock {
 /// user message carries text a person typed; the history cannot tell that text from the
 /// program's own.
 ///
-/// A turn starts when the person speaks: every tool call of the last assistant message
-/// has its result, and the last message, system notes aside, is a user message with the
+/// A turn starts when the person speaks: every tool call of the last assistant message,
+/// and of the assistant messages that run up to it with no other between them, has its
+/// result, and the last message, system notes aside, is a user message with the
 /// person's text. So it does after a tool round cut short by an interrupt or a resume,
 /// and not between tool rounds, where the last message holds only results and the
 /// program's text. A user message with no result since the last assistant message is a
@@ -2384,11 +2388,16 @@ fn at_turn_start(history: &[Message], spoke: bool) -> bool {
             .flat_map(|m| &m.content)
             .any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id))
     };
-    let open = history[..after].last().is_some_and(|m| {
-        m.content
-            .iter()
-            .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if !answered(id)))
-    });
+    // The replies that end at the last one, with no other message between them: a paused
+    // reply and the replies that continue it. A call in any of them is open until answered.
+    let run = history[..after]
+        .iter()
+        .rposition(|m| m.role != Role::Assistant)
+        .map_or(0, |i| i + 1);
+    let open = history[run..after]
+        .iter()
+        .flat_map(|m| &m.content)
+        .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if !answered(id)));
     let results = tail
         .iter()
         .flat_map(|m| &m.content)
@@ -2537,6 +2546,25 @@ mod tests {
             said
         ));
         assert!(!at_turn_start(&[call(&["r"]), user()], said));
+        // Nor when a reply follows the one that made the call, as after a paused reply:
+        // the call is open until its result comes, wherever it then comes.
+        assert!(!at_turn_start(
+            &[user(), call(&["r"]), reply(), user()],
+            said
+        ));
+        assert!(!at_turn_start(
+            &[user(), call(&["r"]), reply(), user()],
+            quiet
+        ));
+        assert!(at_turn_start(
+            &[
+                user(),
+                call(&["r"]),
+                reply(),
+                with(results(&["r"]), "go on")
+            ],
+            said
+        ));
         assert!(at_turn_start(
             &[call(&["r", "s"]), results(&["r", "s"]), user()],
             said

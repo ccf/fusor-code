@@ -749,6 +749,125 @@ async fn between_tool_rounds_only_the_persons_message_starts_a_turn() {
     }
 }
 
+/// A tool round that loads an instruction file puts a system message after the user
+/// message that carries its results and what the person typed. The person still spoke.
+#[tokio::test]
+async fn a_loaded_instruction_file_does_not_hide_that_the_person_spoke() {
+    let e = env();
+    fs::create_dir_all(e.root.join("sub")).unwrap();
+    fs::write(e.root.join("sub/CLAUDE.md"), "Nested rule: use tabs.\n").unwrap();
+    fs::write(e.root.join("sub/f.txt"), "content\n").unwrap();
+    let inbox = Arc::new(TwoTurns::default());
+    let script = vec![read("r1", "sub/f.txt", 100), end("one"), end("two")];
+    let (mut s, fake) = routed_with(
+        &e,
+        script,
+        Opts {
+            inbox: Some(inbox.clone()),
+            on_demand: Some(on_demand(&e)),
+            ..Opts::default()
+        },
+    );
+    let switch = s.model_switch();
+    inbox.then(move || switch.request(routed_change(LUNA)).unwrap());
+    inbox.bring(vec![LeadEvent::human("and the tests")]);
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    // [.., assistant(call), user(results and typed), system(files)]
+    let sent = &reqs[1].messages;
+    let [.., call, carried, files] = sent.as_slice() else {
+        panic!("too few messages: {sent:?}");
+    };
+    assert_eq!(call.role, Role::Assistant);
+    assert_eq!(carried.role, Role::User);
+    assert!(has_result(carried));
+    assert_eq!(texts(carried), ["and the tests"]);
+    assert_eq!(files.role, Role::System);
+    assert!(texts(files)[0].contains("Nested rule: use tabs."));
+    assert_eq!(reqs[1].model, LUNA);
+    assert_eq!(reqs[2].model, LUNA);
+    assert_eq!(switches(&events(&e.store, s.id())), [(OPUS, LUNA)]);
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+}
+
+/// Runs an action once, when a compaction asks for the state to re-inject: after its
+/// summary, before the history is replaced.
+struct DuringCompaction(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl Compactor for DuringCompaction {
+    fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
+        if let Some(action) = self.0.lock().unwrap().take() {
+            action();
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// An overflow compaction keeps the messages the refused request added. Who wrote the
+/// last user message of that tail is still known when the request is sent again.
+#[tokio::test]
+async fn an_overflow_compaction_that_keeps_a_tail_keeps_who_spoke_last() {
+    for (event, resend) in [
+        (LeadEvent::human("and the tests"), LUNA),
+        (LeadEvent::runtime("<event>task 1 is done</event>"), OPUS),
+    ] {
+        let e = env();
+        let inbox = Arc::new(TwoTurns::default());
+        let hook = Arc::new(DuringCompaction(Mutex::new(None)));
+        let script = vec![
+            read("r1", "f.txt", 100),
+            err(ErrorClass::ContextOverflow),
+            summary("SUMMARY", 100, 10),
+            end("one"),
+            end("two"),
+        ];
+        let (mut s, fake) = routed_with(
+            &e,
+            script,
+            Opts {
+                inbox: Some(inbox.clone()),
+                compactor: Some(hook.clone()),
+                ..Opts::default()
+            },
+        );
+        inbox.bring(vec![event.clone()]);
+        // Asked for during the summary, so the refused request was the old vendor's.
+        let switch = s.model_switch();
+        *hook.0.lock().unwrap() = Some(Box::new(move || {
+            switch.request(routed_change(LUNA)).unwrap();
+        }));
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("two")
+        );
+        let reqs = fake.requests();
+        let models: Vec<_> = reqs.iter().map(|r| r.model.as_str()).collect();
+        assert_eq!(models, [OPUS, OPUS, OPUS, resend, LUNA], "{event:?}");
+        assert_eq!(reqs[2].messages.last(), Some(&instruction()));
+        // The resend: the summary of the first request's one message, then the tail.
+        let sent = &reqs[3].messages;
+        assert_eq!(sent.len(), 3);
+        assert_eq!(
+            texts(&sent[0])[0],
+            "<fusor_summary>\nSUMMARY\n</fusor_summary>"
+        );
+        assert_eq!(sent[1..], reqs[1].messages[1..]);
+        assert!(has_result(&sent[2]));
+        assert_eq!(texts(&sent[2]), [event.text.as_str()]);
+        let log = events(&e.store, s.id());
+        assert_eq!(started(&log), [(CompactionReason::Overflow, 1)]);
+        assert_eq!(switches(&log), [(OPUS, LUNA)]);
+        assert_eq!(
+            rebuild_requests(&e.store, s.id()).unwrap(),
+            [&reqs[0], &reqs[2], &reqs[3], &reqs[4]].map(Clone::clone)
+        );
+    }
+}
+
 /// A paused reply is resent with the reply last: no turn starts there, though no tool
 /// result follows it.
 #[tokio::test]
