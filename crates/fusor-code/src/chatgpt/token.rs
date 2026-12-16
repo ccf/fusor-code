@@ -170,6 +170,7 @@ async fn request(
     // The scanner learns nothing shorter than this, so no caller may hold it.
     let learnable = |token: &SecretString| token.expose_secret().chars().count() >= MIN_KNOWN_LEN;
     let refresh_token_fits = refresh_token.as_ref().is_none_or(learnable);
+    let id_token_fits = id_token.as_ref().is_none_or(learnable);
     let scope = text("scope");
     let scope_fits = scope.is_none_or(|scope| {
         scope.len() <= MAX_SCOPE && scope.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
@@ -178,10 +179,11 @@ async fn request(
         .get("expires_in")
         .and_then(Value::as_u64)
         .filter(|seconds| (1..=MAX_EXPIRES_IN).contains(seconds));
-    let (Some(access_token), Some(expires_in), true, true) = (
+    let (Some(access_token), Some(expires_in), true, true, true) = (
         access_token.filter(learnable),
         expires_in,
         refresh_token_fits,
+        id_token_fits,
         scope_fits,
     ) else {
         return Err((
@@ -530,6 +532,10 @@ mod tests {
             (json!({"refresh_token": "1234567"}), false, 0),
             (json!({"refresh_token": ""}), false, 0),
             (json!({"refresh_token": "12345678"}), true, 0),
+            // An ID token the scanner cannot learn: the good refresh token is revoked.
+            (json!({"id_token": "1234567"}), false, 1),
+            (json!({"id_token": ""}), false, 1),
+            (json!({"id_token": "12345678"}), true, 0),
             (json!({"expires_in": 0}), false, 1),
             (json!({"expires_in": 1}), true, 0),
             (json!({"expires_in": MONTH}), true, 0),
