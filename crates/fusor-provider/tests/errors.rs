@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use fusor_protocol::{CacheIntent, ContentBlock, Effort, ErrorClass, Message, Role, Usage};
 use fusor_provider::anthropic::AnthropicProvider;
-use fusor_provider::errors::{RetryAction, classify_anthropic, retry_action};
+use fusor_provider::errors::{
+    RetryAction, classify_anthropic, classify_openai, classify_openai_plan, retry_action,
+};
 use fusor_provider::retry::{Clock, FakeClock, RetryPolicy, with_retries};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
 use futures::StreamExt;
@@ -307,6 +309,18 @@ async fn pause_classes_are_never_retried() {
 }
 
 #[tokio::test]
+async fn the_two_plan_classes_pause_and_are_never_retried() {
+    for class in [ErrorClass::SignInEnded, ErrorClass::PlanLimit] {
+        assert_eq!(retry_action(&class), RetryAction::Pause);
+        let clock = FakeClock::new();
+        let (out, calls, _) = run_script(&clock, vec![Err(err(class.clone())), Ok(1)]).await;
+        assert_eq!(out.unwrap_err().class, class);
+        assert_eq!(calls, 1);
+        assert!(clock.sleeps().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn fail_classes_are_never_retried() {
     for class in [ErrorClass::ContextOverflow, ErrorClass::Invalid] {
         let clock = FakeClock::new();
@@ -504,6 +518,165 @@ fn fake_clock_utc_advances_with_sleep() {
     let t0 = clock.utc_now();
     futures::executor::block_on(clock.sleep(Duration::from_secs(90)));
     assert_eq!((clock.utc_now() - t0).whole_seconds(), 90);
+}
+
+// --- OpenAI error tables ---
+
+const LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
+
+const PLAN_ERRORS: &[(u16, &str, ErrorClass)] = {
+    use ErrorClass::{Invalid, Overloaded, PlanLimit, SignInEnded};
+    &[
+        (429, LIMIT, PlanLimit),
+        (503, "subscription_sharing_usage_unavailable", Overloaded),
+        (503, "subscription_sharing_user_unavailable", Overloaded),
+        (403, "subscription_sharing_user_not_eligible", Invalid),
+        (400, "subscription_sharing_unsupported_capability", Invalid),
+        (403, "subscription_sharing_route_not_supported", Invalid),
+        (401, "subscription_sharing_invalid_user", SignInEnded),
+        (403, "chatpass_v2_scope_not_authorized", SignInEnded),
+        (
+            403,
+            "chatpass_v2_invalid_authorization_context",
+            SignInEnded,
+        ),
+        (400, "chatpass_v2_new_thing", SignInEnded),
+        (400, "subscription_sharing_new_thing", Invalid),
+        (400, "invalid_api_key", SignInEnded),
+        (400, "context_length_exceeded", ErrorClass::ContextOverflow),
+    ]
+};
+
+#[test]
+fn plan_errors_map_to_their_classes() {
+    use ErrorClass::{Invalid, Overloaded, PlanLimit, RateLimited, SignInEnded};
+    let headers = HeaderMap::new();
+    for (status, code, expected) in PLAN_ERRORS {
+        for (status, body) in [
+            (Some(*status), json!({"error": {"code": code}})),
+            (
+                None,
+                json!({"type":"response.failed","response":{"error":{"code":code}}}),
+            ),
+            (None, json!({"type":"error","code":code})),
+        ] {
+            let failure = classify_openai_plan(status, &headers, &body.to_string());
+            assert_eq!(failure.class, *expected, "{status:?} {body}");
+            assert_eq!(failure.code.as_deref(), Some(*code));
+        }
+    }
+
+    let mut retry = HeaderMap::new();
+    retry.insert("retry-after", HeaderValue::from_static("5"));
+    let limit = json!({"error": {"code": LIMIT}}).to_string();
+    assert_eq!(
+        classify_openai_plan(Some(429), &retry, &limit).class,
+        PlanLimit
+    );
+    assert_eq!(
+        classify_openai_plan(Some(401), &retry, &limit).class,
+        SignInEnded
+    );
+
+    let detail = r#"{"detail":"x"}"#;
+    let unknown = r#"{"code":"subscription_sharing_new_thing"}"#;
+    for (status, body, expected) in [
+        (401, detail, SignInEnded),
+        (403, detail, SignInEnded),
+        (503, detail, Overloaded),
+        (403, "", SignInEnded),
+        (429, "", RateLimited { retry_after: None }),
+        (503, unknown, Overloaded),
+        (403, unknown, Invalid),
+        (
+            400,
+            r#"{"code":"subscription_sharing_invalid_user"}"#,
+            SignInEnded,
+        ),
+    ] {
+        assert_eq!(
+            classify_openai_plan(Some(status), &headers, body).class,
+            expected,
+            "{status} {body}"
+        );
+    }
+
+    // Look for a string code in all three locations before falling back to error.type.
+    for body in [
+        json!({"error":{"type":LIMIT}}),
+        json!({"error":{"code":null,"type":"chatpass_v2_other"},"response":{"error":{"code":LIMIT}}}),
+        json!({"error":{"type":"chatpass_v2_other"},"code":LIMIT}),
+    ] {
+        let failure = classify_openai_plan(Some(403), &headers, &body.to_string());
+        assert_eq!(failure.class, PlanLimit);
+        assert_eq!(failure.code.as_deref(), Some(LIMIT));
+    }
+}
+
+#[test]
+fn no_plan_error_is_auth() {
+    let headers = HeaderMap::new();
+    let mut bodies: Vec<_> = PLAN_ERRORS
+        .iter()
+        .map(|(_, code, _)| json!({"error":{"code":code}}).to_string())
+        .collect();
+    bodies.extend([String::new(), json!({"detail":"x"}).to_string()]);
+    for status in (400..=599).map(Some).chain([None]) {
+        for body in &bodies {
+            assert_ne!(
+                classify_openai_plan(status, &headers, body).class,
+                ErrorClass::Auth,
+                "{status:?} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_plan_error_keeps_only_a_clean_code() {
+    let headers = HeaderMap::new();
+    let boundary = "a_09".repeat(16);
+    for (code, expected) in [
+        (LIMIT, LIMIT),
+        ("0", "0"),
+        (boundary.as_str(), boundary.as_str()),
+        ("", "unknown"),
+        ("two words", "unknown"),
+        ("Upper", "unknown"),
+        ("fake-plan-token-1", "unknown"),
+        (&"a".repeat(65), "unknown"),
+        (&"a".repeat(100), "unknown"),
+        ("subscription_sharing_bad code", "unknown"),
+    ] {
+        let body = json!({"error":{"code":code,"message":"fake-plan-token-1"},"detail":"fake-plan-token-1"});
+        let failure = classify_openai_plan(Some(403), &headers, &body.to_string());
+        assert_eq!(failure.code.as_deref(), Some(expected));
+        assert!(!format!("{failure:?}").contains("fake-plan-token-1"));
+        if expected == "unknown" {
+            assert_eq!(failure.class, ErrorClass::SignInEnded);
+        }
+    }
+    let body =
+        r#"{"error":{"type":"other","message":"fake-plan-token-1"},"detail":"fake-plan-token-1"}"#;
+    let failure = classify_openai_plan(Some(503), &headers, body);
+    assert_eq!(failure.code, None);
+    assert!(!format!("{failure:?}").contains("fake-plan-token-1"));
+}
+
+#[test]
+fn the_key_table_is_unchanged() {
+    let headers = HeaderMap::new();
+    let body = json!({"error": {"code": LIMIT}}).to_string();
+    for status in [401, 403] {
+        assert_eq!(
+            classify_openai(Some(status), &headers, &body),
+            ErrorClass::Auth
+        );
+    }
+    assert_eq!(
+        classify_openai(Some(429), &headers, &body),
+        ErrorClass::RateLimited { retry_after: None }
+    );
 }
 
 // --- Through the Anthropic client ---

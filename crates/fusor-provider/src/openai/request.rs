@@ -9,6 +9,12 @@ use crate::anthropic::INVALID_JSON_KEY;
 use crate::cache::RequestCache;
 use crate::provider::ModelRequest;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Wire {
+    Key,
+    Plan,
+}
+
 /// The `extra` key under which a text or tool-call block keeps the id of the output item
 /// it came from, so the item is replayed with its id beside the reasoning that led to it.
 pub const ITEM_ID_KEY: &str = "openai_item_id";
@@ -77,9 +83,14 @@ fn with_id(mut item: Value, extra: &Map<String, Value>) -> Value {
 /// message as `developer`); tool results become `function_call_output` items. Assistant
 /// text becomes an output message, each tool call a `function_call`, and a `Raw` block
 /// (a reasoning item) is sent exactly as received. Anthropic thinking blocks have no
-/// Responses form and are left out. An `apply_patch` call and its result take their native
-/// forms; `patch_calls` collects those calls' ids so their results can be told apart.
-fn push_items(m: &Message, items: &mut Vec<Value>, patch_calls: &mut HashSet<String>) {
+/// Responses form and are left out. Only the key path sends native `apply_patch` calls.
+/// `patch_calls` collects those calls' ids so their results can be told apart.
+fn push_items(
+    m: &Message,
+    items: &mut Vec<Value>,
+    patch_calls: &mut HashSet<String>,
+    native: bool,
+) {
     let role = match m.role {
         Role::User => "user",
         Role::Assistant => "assistant",
@@ -105,7 +116,7 @@ fn push_items(m: &Message, items: &mut Vec<Value>, patch_calls: &mut HashSet<Str
                 name,
                 input,
                 extra,
-            } if name == APPLY_PATCH => {
+            } if native && name == APPLY_PATCH => {
                 patch_calls.insert(id.clone());
                 items.push(with_id(
                     json!({"type": "apply_patch_call", "call_id": id, "status": "completed",
@@ -118,7 +129,7 @@ fn push_items(m: &Message, items: &mut Vec<Value>, patch_calls: &mut HashSet<Str
                 content,
                 is_error,
                 ..
-            } if patch_calls.contains(tool_use_id) => items.push(json!({
+            } if native && patch_calls.contains(tool_use_id) => items.push(json!({
                 "type": "apply_patch_call_output",
                 "call_id": tool_use_id,
                 "status": if *is_error { "failed" } else { "completed" },
@@ -163,11 +174,22 @@ fn push_items(m: &Message, items: &mut Vec<Value>, patch_calls: &mut HashSet<Str
 /// `session_key`, when set, is sent as `prompt_cache_key`. The long cache tier asks for the
 /// 12-hour lifetime (`prompt_cache_options`); the short tier is the API's 30-minute default.
 pub fn build_body(req: &ModelRequest) -> Value {
-    build(req).0
+    build(req, Wire::Key).0
 }
 
-pub(super) fn build(req: &ModelRequest) -> (Value, RequestCache) {
-    let cache = RequestCache::new(ProviderId::OpenAi, &req.model, req.cache_intent);
+/// The plan body uses function tools only and lets OpenAI set the output and cache limits.
+pub fn build_plan_body(req: &ModelRequest) -> Value {
+    build(req, Wire::Plan).0
+}
+
+fn add_reasoning(req: &ModelRequest, body: &mut Value) {
+    if reasons(&req.model) {
+        body["reasoning"] = json!({"effort": effort_for(&req.model, req.effort)});
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
+}
+
+pub(super) fn build(req: &ModelRequest, wire: Wire) -> (Value, RequestCache) {
     let instructions = req
         .system
         .iter()
@@ -177,13 +199,13 @@ pub(super) fn build(req: &ModelRequest) -> (Value, RequestCache) {
     let mut input = Vec::new();
     let mut patch_calls = HashSet::new();
     for m in &req.messages {
-        push_items(m, &mut input, &mut patch_calls);
+        push_items(m, &mut input, &mut patch_calls, wire == Wire::Key);
     }
     let tools: Vec<Value> = req
         .tools
         .iter()
         .map(|t| {
-            if t.name == APPLY_PATCH {
+            if wire == Wire::Key && t.name == APPLY_PATCH {
                 return json!({"type": "apply_patch"});
             }
             json!({
@@ -195,6 +217,20 @@ pub(super) fn build(req: &ModelRequest) -> (Value, RequestCache) {
             })
         })
         .collect();
+    if wire == Wire::Plan {
+        let mut body = json!({
+            "model": req.model,
+            "instructions": instructions,
+            "input": input,
+            "tools": tools,
+            "store": false,
+            "stream": true,
+        });
+        add_reasoning(req, &mut body);
+        return (body, RequestCache::provider_decided());
+    }
+
+    let cache = RequestCache::new(ProviderId::OpenAi, &req.model, req.cache_intent);
     let mut body = json!({
         "model": req.model,
         "instructions": instructions,
@@ -204,10 +240,7 @@ pub(super) fn build(req: &ModelRequest) -> (Value, RequestCache) {
         "store": false,
         "stream": true,
     });
-    if reasons(&req.model) {
-        body["reasoning"] = json!({"effort": effort_for(&req.model, req.effort)});
-        body["include"] = json!(["reasoning.encrypted_content"]);
-    }
+    add_reasoning(req, &mut body);
     if let Some(key) = &req.session_key {
         body["prompt_cache_key"] = json!(key);
     }

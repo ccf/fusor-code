@@ -81,6 +81,10 @@ pub fn pause_hint(c: &ErrorClass) -> &'static str {
         ErrorClass::SpendCap => "raise the spend limit in the provider's console",
         ErrorClass::CreditsExhausted => "add credits",
         ErrorClass::Auth => "check the key with fusor setup",
+        ErrorClass::SignInEnded => "run fusor login",
+        ErrorClass::PlanLimit => {
+            "buy usage at https://chatgpt.com/settings/usage, or set sidekick.model"
+        }
         ErrorClass::RetiredModel => "pick another model with --model or fusor setup",
         ErrorClass::RateLimited { .. } => "run again once the provider's rate limit resets",
         ErrorClass::Overloaded | ErrorClass::Dropped => "run again later",
@@ -384,4 +388,53 @@ pub fn cost_line(s: &Summary, prices: &PriceTable) -> String {
         usd(s.total.cost_usd),
         prices_as_of(prices)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fusor_protocol::task::TaskId;
+
+    #[test]
+    fn each_new_class_has_a_hint_and_a_panel_text_and_the_static_hint_names_no_key() {
+        for (class, name, expected) in [
+            (ErrorClass::SignInEnded, "sign_in_ended", "run fusor login"),
+            (
+                ErrorClass::PlanLimit,
+                "plan_limit",
+                "buy usage at https://chatgpt.com/settings/usage, or set sidekick.model",
+            ),
+        ] {
+            assert_eq!(class_name(&class), name);
+            let hint = pause_hint(&class);
+            assert_eq!(hint, expected);
+            for word in ["key", "api", "openai", "--openai-auth", "setup"] {
+                assert!(
+                    !hint.to_ascii_lowercase().contains(word),
+                    "{word} in {hint}"
+                );
+            }
+
+            let report = RunReport {
+                paused: vec![(TaskId(3), class)],
+                ..RunReport::default()
+            };
+            let run = RunInfo {
+                delegation: "on",
+                profile: "test",
+                approve_exec_config: false,
+                report: Some(&report),
+                landings: &[],
+                pending: &[],
+            };
+            assert_eq!(
+                paused_task_lines(&report),
+                [format!("task t3 paused: {name}; {expected}")]
+            );
+            assert_eq!(
+                left_json(&report, "test", &run)["paused"],
+                json!([{"task": "t3", "error_class": name, "fix": expected}])
+            );
+        }
+    }
 }

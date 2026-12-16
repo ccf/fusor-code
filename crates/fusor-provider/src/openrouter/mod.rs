@@ -174,10 +174,23 @@ impl Provider for OpenRouterProvider {
         let mut headers = self.headers()?;
         headers.remove(CONTENT_TYPE);
         let key = join(&self.base_url, &["v1", "key"])?;
-        list_ids(&self.client, key, headers.clone(), classify_openrouter).await?;
+        list_ids(
+            &self.client,
+            key,
+            headers.clone(),
+            classify_openrouter,
+            crate::provider::data_ids,
+        )
+        .await?;
         let models = join(&self.base_url, &["v1", "models"])?;
-        list_ids(&self.client, models, headers, classify_openrouter)
-            .await
-            .map(Some)
+        list_ids(
+            &self.client,
+            models,
+            headers,
+            classify_openrouter,
+            crate::provider::data_ids,
+        )
+        .await
+        .map(Some)
     }
 }

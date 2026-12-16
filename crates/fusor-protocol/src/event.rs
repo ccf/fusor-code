@@ -39,6 +39,8 @@ pub enum ErrorClass {
     RetiredModel,
     ContextOverflow,
     Invalid,
+    SignInEnded,
+    PlanLimit,
 }
 
 /// Who may answer an Ask (Ruling S1).

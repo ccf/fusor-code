@@ -9,7 +9,7 @@ use fusor_protocol::{
     StopReason, ToolSpec, Usage,
 };
 use fusor_provider::errors::classify_openai;
-use fusor_provider::openai::{OpenAiProvider, build_body, effort_for};
+use fusor_provider::openai::{OpenAiProvider, build_body, build_plan_body, effort_for};
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table, turn_cost};
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 use futures::StreamExt;
@@ -656,4 +656,172 @@ async fn apply_patch_call_round_trips_as_tool_use() {
     );
     let body = build_body(&req(vec![first_user(), message, result(true)]));
     assert_eq!(body["input"][3]["status"], "failed");
+}
+
+// The same two requests as openai_key_pin.rs, which runs against the key-only source.
+fn pin_request() -> ModelRequest {
+    ModelRequest {
+        model: "gpt-6-luna".into(),
+        system: vec![SystemBlock {
+            text: "You are Fusor.".into(),
+            cache: true,
+        }],
+        messages: vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "Update hello.txt.".into(),
+                extra: Map::new(),
+            }],
+        }],
+        tools: vec![
+            ToolSpec {
+                name: "read".into(),
+                description: "Read a file.".into(),
+                input_schema: json!({"type":"object","properties":{"path":{"type":"string"}}}),
+            },
+            ToolSpec {
+                name: "apply_patch".into(),
+                description: "Patch a file.".into(),
+                input_schema: json!({
+                    "type":"object",
+                    "properties":{"type":{"type":"string"},"path":{"type":"string"},"diff":{"type":"string"}},
+                    "required":["type","path","diff"]
+                }),
+            },
+        ],
+        max_tokens: 4096,
+        effort: Effort::High,
+        cache_intent: CacheIntent::Long,
+        session_key: Some("pin-session".into()),
+    }
+}
+
+fn pin_replay() -> ModelRequest {
+    let mut r = pin_request();
+    r.messages.push(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::ToolUse {
+            id: "call_1".into(),
+            name: "apply_patch".into(),
+            input: json!({"type":"update_file","path":"hello.txt","diff":"@@\n-Hi\n+Hello\n"}),
+            extra: Map::from_iter([("openai_item_id".into(), json!("apc_1"))]),
+        }],
+    });
+    r.messages.push(Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: "call_1".into(),
+            content: "Updated hello.txt".into(),
+            is_error: false,
+            extra: Map::new(),
+        }],
+    });
+    r
+}
+
+/// Start from the key request, keeping the insertion order of every field left in place.
+fn expected_plan_body(r: &ModelRequest) -> Value {
+    let key = build_body(r);
+    let mut expected = json!({});
+    for (name, value) in key.as_object().unwrap() {
+        match name.as_str() {
+            "max_output_tokens" | "prompt_cache_key" | "prompt_cache_options" => continue,
+            _ => expected[name] = value.clone(),
+        }
+    }
+    let patch = &r.tools[1];
+    expected["tools"][1] = json!({
+        "type": "function",
+        "name": "apply_patch",
+        "description": patch.description,
+        "parameters": patch.input_schema,
+        "strict": false,
+    });
+    for item in expected["input"].as_array_mut().unwrap() {
+        *item = match item["type"].as_str().unwrap() {
+            "apply_patch_call" => json!({
+                "type": "function_call",
+                "call_id": item["call_id"],
+                "name": "apply_patch",
+                "arguments": item["operation"].to_string(),
+                "id": item["id"],
+            }),
+            "apply_patch_call_output" => json!({
+                "type": "function_call_output",
+                "call_id": item["call_id"],
+                "output": item["output"],
+            }),
+            _ => continue,
+        };
+    }
+    expected
+}
+
+#[test]
+fn a_plan_body_differs_from_the_key_body_only_as_listed() {
+    for r in [pin_request(), pin_replay()] {
+        let body = build_plan_body(&r);
+        let expected = expected_plan_body(&r);
+        assert_eq!(body, expected);
+        assert_eq!(
+            serde_json::to_vec(&body).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+
+        for key in [
+            "max_output_tokens",
+            "prompt_cache_key",
+            "prompt_cache_options",
+            "previous_response_id",
+        ] {
+            assert!(body.get(key).is_none(), "{key}");
+        }
+        assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["reasoning"]["effort"], "high");
+        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        for tool in body["tools"].as_array().unwrap() {
+            assert_ne!(tool["type"], "apply_patch");
+        }
+        let patch = &body["tools"][1];
+        assert_eq!(patch["type"], "function");
+        assert_eq!(patch["name"], "apply_patch");
+        assert_eq!(patch["description"], r.tools[1].description);
+        assert_eq!(patch["parameters"], r.tools[1].input_schema);
+        for item in body["input"].as_array().unwrap() {
+            assert_ne!(item["type"], "apply_patch_call");
+            assert_ne!(item["type"], "apply_patch_call_output");
+        }
+    }
+
+    let replay = pin_replay();
+    let ContentBlock::ToolUse { input, .. } = &replay.messages[1].content[0] else {
+        panic!("expected the saved patch call");
+    };
+    let body = build_plan_body(&replay);
+    let arguments = body["input"][1]["arguments"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(arguments).unwrap(), *input);
+}
+
+#[test]
+fn plan_request_bytes_match_the_golden_file() {
+    let golden = fixture("plan_requests.jsonl");
+    let lines: Vec<_> = golden.lines().collect();
+    assert_eq!(lines.len(), 2);
+    for (r, line) in [pin_request(), pin_replay()].iter().zip(lines) {
+        assert_eq!(
+            serde_json::to_vec(&build_plan_body(r)).unwrap(),
+            line.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn a_model_outside_the_reasoning_families_gets_no_reasoning_under_plan_either() {
+    let mut r = pin_request();
+    r.model = "gpt-4.1".into();
+    let body = build_plan_body(&r);
+    assert!(body.get("reasoning").is_none());
+    assert!(body.get("include").is_none());
+    assert_eq!(body["store"], false);
 }

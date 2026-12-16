@@ -32,7 +32,7 @@ use crate::provider::{
     ModelRequest, Provider, ProviderError, StreamEvent, join, list_ids, wire_bytes,
 };
 
-pub use request::{APPLY_PATCH, ITEM_ID_KEY, build_body, effort_for};
+pub use request::{APPLY_PATCH, ITEM_ID_KEY, build_body, build_plan_body, effort_for};
 
 fn provider_error(class: ErrorClass, status: Option<u16>, message: String) -> ProviderError {
     ProviderError {
@@ -125,7 +125,7 @@ impl Provider for OpenAiProvider {
         &self,
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
-        let (body, cache) = request::build(req);
+        let (body, cache) = request::build(req, request::Wire::Key);
         let resp = self
             .client
             .post(self.endpoint()?)
@@ -168,8 +168,14 @@ impl Provider for OpenAiProvider {
         let url = join(&self.base_url, &["v1", "models"])?;
         let mut headers = self.headers()?;
         headers.remove(CONTENT_TYPE);
-        list_ids(&self.client, url, headers, classify_openai)
-            .await
-            .map(Some)
+        list_ids(
+            &self.client,
+            url,
+            headers,
+            classify_openai,
+            crate::provider::model_ids,
+        )
+        .await
+        .map(Some)
     }
 }

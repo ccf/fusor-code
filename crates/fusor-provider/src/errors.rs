@@ -29,7 +29,9 @@ pub fn retry_action(c: &ErrorClass) -> RetryAction {
         ErrorClass::SpendCap
         | ErrorClass::CreditsExhausted
         | ErrorClass::Auth
-        | ErrorClass::RetiredModel => RetryAction::Pause,
+        | ErrorClass::RetiredModel
+        | ErrorClass::SignInEnded
+        | ErrorClass::PlanLimit => RetryAction::Pause,
         ErrorClass::ContextOverflow | ErrorClass::Invalid => RetryAction::Fail,
     }
 }
@@ -201,6 +203,71 @@ fn openai_code(body: &str) -> (Option<String>, Option<String>) {
         }
     }
     (text(&v["code"]), None)
+}
+
+/// A plan failure retains only the class and a cleaned code, never the response text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanFailure {
+    pub class: ErrorClass,
+    pub code: Option<String>,
+}
+
+// OpenAI's pages for the sign-in programme, read 2026-12-15; confirm on the first live run.
+const USAGE_LIMIT_EXCEEDED: &str = "subscription_sharing_usage_limit_exceeded";
+const USAGE_UNAVAILABLE: &str = "subscription_sharing_usage_unavailable";
+const USER_UNAVAILABLE: &str = "subscription_sharing_user_unavailable";
+const USER_NOT_ELIGIBLE: &str = "subscription_sharing_user_not_eligible";
+const UNSUPPORTED_CAPABILITY: &str = "subscription_sharing_unsupported_capability";
+const ROUTE_NOT_SUPPORTED: &str = "subscription_sharing_route_not_supported";
+const INVALID_USER: &str = "subscription_sharing_invalid_user";
+const SCOPE_NOT_AUTHORIZED: &str = "chatpass_v2_scope_not_authorized";
+const INVALID_AUTHORIZATION_CONTEXT: &str = "chatpass_v2_invalid_authorization_context";
+
+/// Read the first string code, even if an earlier envelope has no code.
+fn plan_code(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let code = v["error"]["code"]
+        .as_str()
+        .or_else(|| v["response"]["error"]["code"].as_str())
+        .or_else(|| v["code"].as_str())
+        .or_else(|| {
+            v["error"]["type"]
+                .as_str()
+                .filter(|t| t.starts_with("subscription_sharing_") || t.starts_with("chatpass_v2_"))
+        })?;
+    let clean = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    Some(if clean { code } else { "unknown" }.to_owned())
+}
+
+/// Classify a plan response or a mid-stream failure (`status` is `None`).
+/// A 401 takes precedence over every code. No plan failure should suggest fixing a key.
+pub fn classify_openai_plan(status: Option<u16>, headers: &HeaderMap, body: &str) -> PlanFailure {
+    let code = plan_code(body);
+    let class = match code.as_deref() {
+        _ if status == Some(401) => ErrorClass::SignInEnded,
+        Some(USAGE_LIMIT_EXCEEDED) => ErrorClass::PlanLimit,
+        Some(USAGE_UNAVAILABLE | USER_UNAVAILABLE) => ErrorClass::Overloaded,
+        Some(USER_NOT_ELIGIBLE | UNSUPPORTED_CAPABILITY | ROUTE_NOT_SUPPORTED) => {
+            ErrorClass::Invalid
+        }
+        Some(INVALID_USER | SCOPE_NOT_AUTHORIZED | INVALID_AUTHORIZATION_CONTEXT) => {
+            ErrorClass::SignInEnded
+        }
+        Some(c) if c.starts_with("chatpass_v2_") => ErrorClass::SignInEnded,
+        Some(c) if c.starts_with("subscription_sharing_") => match status {
+            Some(500..=599) => ErrorClass::Overloaded,
+            _ => ErrorClass::Invalid,
+        },
+        _ if status == Some(403) => ErrorClass::SignInEnded,
+        _ => match classify_openai(status, headers, body) {
+            ErrorClass::Auth => ErrorClass::SignInEnded,
+            other => other,
+        },
+    };
+    PlanFailure { class, code }
 }
 
 /// How long a 429 asks to wait: `retry-after` in seconds when sent, else the longer of

@@ -652,6 +652,27 @@ fn a_requested_compaction_serializes_as_requested() {
     );
 }
 
+#[test]
+fn the_two_plan_classes_have_snake_case_names() {
+    for (class, name) in [
+        (ErrorClass::SignInEnded, "sign_in_ended"),
+        (ErrorClass::PlanLimit, "plan_limit"),
+    ] {
+        let value = serde_json::to_value(&class).unwrap();
+        assert_eq!(value, name);
+        assert_eq!(serde_json::from_value::<ErrorClass>(value).unwrap(), class);
+        let event = LogEvent::ProviderError {
+            class,
+            attempt: 1,
+            model: None,
+            usage: None,
+            message: None,
+        };
+        let bytes = serde_json::to_vec(&event).unwrap();
+        assert_eq!(serde_json::from_slice::<LogEvent>(&bytes).unwrap(), event);
+    }
+}
+
 /// The two optional fields the resume fixes and the failed-attempt fix added: written when
 /// set, read back as written, and absent from the golden lines (older logs) as `None`.
 #[test]

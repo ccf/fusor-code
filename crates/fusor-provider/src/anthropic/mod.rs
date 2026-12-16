@@ -170,8 +170,14 @@ impl Provider for AnthropicProvider {
         url.query_pairs_mut().append_pair("limit", "1000");
         let mut headers = self.headers()?;
         headers.remove(CONTENT_TYPE);
-        list_ids(&self.client, url, headers, classify_anthropic)
-            .await
-            .map(Some)
+        list_ids(
+            &self.client,
+            url,
+            headers,
+            classify_anthropic,
+            crate::provider::data_ids,
+        )
+        .await
+        .map(Some)
     }
 }
