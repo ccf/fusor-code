@@ -256,6 +256,43 @@ fn the_warning_is_answered_on_a_real_terminal() {
 }
 
 #[test]
+fn the_lead_moves_to_another_provider_on_a_real_terminal() {
+    let home = Rig::home(false, vec![reply("from opus")]);
+    let luna = home.path().join("luna.json");
+    fs::write(
+        &luna,
+        serde_json::to_vec(&(false, vec![reply("from luna")])).unwrap(),
+    )
+    .unwrap();
+    let mut rig = Rig::launch(
+        open(100),
+        false,
+        home,
+        &[],
+        None,
+        &[("FUSOR_FAKE_PROVIDER_OPENAI", luna.to_str().unwrap())],
+    );
+    rig.send("start\r");
+    rig.see("from opus");
+    rig.see("ready (");
+    rig.send("/model openai:gpt-6-luna\r");
+    rig.see("Change the lead to GPT-6 Luna?");
+    rig.see("OpenAI as well, from the next turn");
+    // The answer row appears after a full second without a key.
+    rig.see("enter change");
+    rig.send("\r");
+    rig.see("Opus 5.5 (GPT-6 Luna next turn)");
+    rig.see("from the next turn");
+    rig.send("continue\r");
+    rig.see("from luna");
+    rig.see("This conversation is now sent to OpenAI.");
+    let history = rig.screen_with_history();
+    assert!(!history.contains("Change the lead to"), "{history}");
+    assert!(!history.contains("Select lead"), "{history}");
+    rig.quit();
+}
+
+#[test]
 fn a_line_typed_on_after_a_model_change_answers_nothing_on_a_real_terminal() {
     let mut rig = before_the_warning();
     // One write, as from a person who types on without looking up. The `c` of "check" does

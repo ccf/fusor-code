@@ -8,7 +8,7 @@ use fusor_agent::{
     Answer, Answered, ApprovalRequest, Asker, FakeProvider, HeldProvider, LiveEvent, SwitchRequest,
 };
 use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};
-use fusor_protocol::{CacheTier, CompactionReason, LogEvent, ModelRef, ProviderId};
+use fusor_protocol::{CacheTier, CompactionReason, ErrorClass, LogEvent, ModelRef, ProviderId};
 use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table};
 use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::buffer::Cell;
@@ -468,10 +468,10 @@ async fn a_single_spare_row_above_goes_to_the_picker() {
     let e = env();
     // Four models and their provider take 12 rows, leaving one spare.
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
-    l.cfg.model = model(ProviderId::Local, "one");
+    l.cfg.model = model(OpenAi, LUNA);
     let price = l.deps.prices.models[OPUS_ID].clone();
-    l.deps.prices.models = ["one", "two", "three", "four"]
-        .map(|id| (format!("local:{id}"), price.clone()))
+    l.deps.prices.models = [LUNA, "two", "three", "four"]
+        .map(|id| (format!("openai:{id}"), price.clone()))
         .into();
     let mut c = chat_sized(l, 80, 13);
     c.draw().unwrap();
@@ -962,6 +962,7 @@ fn picker_prices() -> PriceTable {
 
 fn picker_launch(e: &Env, fake: Arc<FakeProvider>) -> TuiLaunch {
     let mut l = launch(e, fake, None);
+    l.providers.add_fake(l.deps.provider.clone());
     l.deps.prices = picker_prices();
     l
 }
@@ -1050,58 +1051,224 @@ async fn a_model_row_shows_its_list_token_rates() {
     c.quit().await;
 }
 
-#[tokio::test]
-async fn at_openrouter_the_picker_lists_only_the_leads_vendor() {
-    let e = env();
-    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+const LUNA: &str = "gpt-6-luna";
+const ALL: [ProviderId; 3] = [Anthropic, OpenAi, OpenRouter];
+
+fn wide_launch(e: &Env, keyed: &[ProviderId]) -> TuiLaunch {
+    let mut l = launch(e, Arc::new(FakeProvider::default()), None);
     l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
-    l.cfg.model = model(OpenRouter, "anthropic/claude-opus-5.5");
-    let prices = &l.deps.prices;
-    let listed = groups(prices, &l.cfg.model, None);
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].provider, OpenRouter);
-    assert_eq!(
-        listed[0].models,
-        [
-            l.cfg.model.clone(),
-            model(OpenRouter, "anthropic/claude-haiku-5.5")
-        ]
-    );
-    let luna = model(OpenRouter, "openai/gpt-6-luna");
-    assert_eq!(
-        groups(prices, &luna, None)[0].models,
-        std::slice::from_ref(&luna)
-    );
-    let direct = groups(prices, &model(Anthropic, OPUS_ID), None);
-    assert_eq!(direct.len(), 1);
-    assert_eq!(direct[0].models.len(), 4);
-    assert!(direct[0].models.iter().all(|m| m.provider == Anthropic));
-    assert_eq!(vendor_name("mistralai"), "mistralai");
+    for &id in keyed {
+        l.providers
+            .add_fake(Arc::new(FakeProvider::default().with_id(id)));
+    }
+    l
+}
+
+#[tokio::test]
+async fn select_lead_lists_every_provider_with_a_priced_model() {
+    let e = env();
+    let l = wide_launch(&e, &[Anthropic, OpenAi]);
+    let price = &l.deps.prices.models["openai:gpt-6-luna"].base;
+    let rates = format!("${} in / ${} out", price.input, price.output);
     let mut c = opened(l);
-    let screen = rendered(&c.app, 100, 10);
-    assert_eq!(screen[3], "  ▾ OpenRouter");
-    assert!(screen[4].starts_with("❯   1. Opus 5.5 ✓"));
-    assert!(screen[5].starts_with("    2. Haiku 5.5 "));
-    assert!(!has(&screen, "GPT-6 Luna"));
-    let detail =
-        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as now";
+    let top = area(&mut c, 17).y;
+    let mut expected = ROOMY.to_vec();
+    let luna = format!("    5. GPT-6 Luna        Fast and affordable{rates:>52}");
+    let router = format!("  ▸ OpenRouter (3 models){:>71}", "no key");
+    expected.splice(8..8, ["", "  ▾ OpenAI", &luna, "", &router]);
     assert_eq!(
-        detail_for(&c.app, &c.app.ctl.as_ref().unwrap().model),
-        detail
+        c.live_region().lines().take(17).collect::<Vec<_>>(),
+        expected
     );
-    assert_eq!(
-        screen[7],
-        "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as now"
-    );
+    assert_eq!(super::picker_rows(c.app.ctl.as_ref().unwrap()), 17);
+    for x in 0..96 {
+        assert!(
+            c.term.backend().buffer()[(x, top + 12)]
+                .modifier
+                .contains(Modifier::DIM)
+        );
+    }
     close_picker(&mut c);
-    c.send("/model openrouter:openai/gpt-6-luna");
-    assert_eq!(c.app.ctl.as_ref().unwrap().waiting(), Some(luna));
-    c.send("/model");
-    assert_eq!(rendered(&c.app, 100, 10), screen);
+    c.quit().await;
+}
+
+#[test]
+fn a_provider_with_no_priced_model_is_not_listed() {
+    let mut prices = picker_prices();
+    prices
+        .models
+        .insert("local:anything".into(), prices.models[OPUS_ID].clone());
+    let listed = groups(&prices, &model(Anthropic, OPUS_ID), None);
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].provider, Anthropic);
+    assert_eq!(listed[0].models.len(), 4);
+}
+
+#[tokio::test]
+async fn a_superseded_model_is_listed_only_where_it_is_in_use_or_waits() {
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    let fable = model(Anthropic, FABLE_ID);
+    assert!(!listed_ids(&l.deps.prices, &l.cfg.model, None).contains(&FABLE_ID.to_owned()));
+    l.cfg.model = fable.clone();
+    let mut c = opened(l);
+    area(&mut c, 21);
+    assert!(c.live_region().contains("❯   2. Fable 5.1 ✓"));
     close_picker(&mut c);
     c.quit().await;
 
-    // An OpenRouter id without a slash shares the empty vendor only with other such ids.
+    let mut l = wide_launch(&e, &ALL);
+    l.cfg.model = model(OpenAi, LUNA);
+    let mut c = opened(l);
+    let ctl = c.app.ctl.as_ref().unwrap();
+    ctl.switch
+        .set(fable.clone(), (ctl.cache_intent)(&fable))
+        .unwrap();
+    c.draw().unwrap();
+    assert!(c.live_region().contains("    2. Fable 5.1 →"));
+    close_picker(&mut c);
+    c.quit().await;
+
+    let mut prices = picker_prices();
+    let lead = model(OpenAi, FABLE_ID);
+    prices
+        .models
+        .insert(lead.to_string(), prices.models[FABLE_ID].clone());
+    let listed = groups(&prices, &lead, None);
+    assert!(!listed[0].models.iter().any(|m| m.model == FABLE_ID));
+    assert!(listed[1].models.contains(&lead));
+}
+
+#[tokio::test]
+async fn a_superseded_row_goes_when_the_lead_moves_to_another_provider() {
+    let e = env();
+    let mut l = wide_launch(&e, &[Anthropic, OpenAi]);
+    l.cfg.model = model(Anthropic, FABLE_ID);
+    let mut c = opened(l);
+    area(&mut c, 18);
+    assert!(c.live_region().contains("❯   2. Fable 5.1 ✓"));
+    c.on_live(LiveEvent::ModelSwitched {
+        from: model(Anthropic, FABLE_ID),
+        to: model(OpenAi, LUNA),
+        undone: None,
+    });
+    c.draw().unwrap();
+    area(&mut c, 17);
+    assert!(!c.live_region().contains("Fable 5.1"));
+    assert!(c.live_region().contains("❯   5. GPT-6 Luna ✓"));
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_provider_with_no_key_counts_only_the_models_it_lists() {
+    let e = env();
+    let mut l = wide_launch(&e, &[OpenAi]);
+    l.cfg.model = model(OpenAi, LUNA);
+    let mut c = opened(l);
+    let screen = rendered(&c.app, 100, 13);
+    assert!(screen[3].starts_with("  ▸ Anthropic (4 models)"));
+    assert!(screen[3].ends_with("no key"));
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_provider_with_no_key_does_not_open_and_says_what_to_set() {
+    let e = env();
+    let mut c = opened(wide_launch(&e, &[Anthropic, OpenAi]));
+    c.type_str("5");
+    press(&mut c, KeyCode::Down);
+    let screen = c.live_region();
+    assert!(screen.contains("❯ ▸ OpenRouter (3 models)"));
+    assert!(screen.contains("OpenRouter · no key · set OPENROUTER_API_KEY to an OpenRouter API key, or run `fusor setup`"));
+    assert!(screen.contains("↑↓ move · ←→ fold · 1-9 jump · / filter · esc close"));
+    for key in [KeyCode::Enter, KeyCode::Right, KeyCode::Left] {
+        press(&mut c, key);
+        assert_eq!(c.live_region(), screen);
+        assert!(c.app.ctl.as_ref().unwrap().waiting().is_none());
+    }
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_filter_does_not_open_a_provider_with_no_key() {
+    let e = env();
+    let mut c = opened(wide_launch(&e, &[Anthropic, OpenAi]));
+    c.type_str("/luna");
+    let screen = rendered(&c.app, 100, 17);
+    assert!(screen[0].ends_with("1 match"));
+    assert_eq!(screen[3], "  ▾ OpenAI");
+    assert!(screen[4].contains("1. GPT-6 Luna"));
+    assert!(screen[6].contains("▸ OpenRouter (1 model)"));
+    assert!(screen[6].ends_with("no key"));
+    press(&mut c, KeyCode::Esc);
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn with_a_key_openrouter_lists_every_vendor() {
+    let e = env();
+    let mut c = opened(wide_launch(&e, &ALL));
+    c.type_str("7");
+    let screen = rendered(&c.app, 100, 20);
+    assert_eq!(screen[12], "  ▾ OpenRouter");
+    assert!(screen[13].starts_with("    6. Opus 5.5 "));
+    assert!(screen[14].starts_with("❯   7. GPT-6 Luna "));
+    assert!(screen[15].starts_with("    8. Haiku 5.5 "));
+    assert_eq!(
+        screen[17],
+        "openai/gpt-6-luna · 1,050k window · sent to OpenAI through OpenRouter, from the next turn"
+    );
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_row_at_another_provider_says_where_it_is_sent() {
+    let e = env();
+    let mut c = opened(wide_launch(&e, &ALL));
+    c.type_str("5");
+    assert!(rendered(&c.app, 100, 20)[17].ends_with("sent to OpenAI, from the next turn"));
+    c.type_str("3");
+    assert!(rendered(&c.app, 100, 20)[17].ends_with("sent to Anthropic, as now"));
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_list_does_not_change_when_the_lead_moves() {
+    let e = env();
+    let mut c = opened(wide_launch(&e, &ALL));
+    let from = model(Anthropic, OPUS_ID);
+    let to = model(OpenAi, LUNA);
+    let before = rendered(&c.app, 100, 20);
+    area(&mut c, 20);
+    assert!(detail_for(&c.app, &to).ends_with("OpenAI, from the next turn"));
+    c.on_live(LiveEvent::ModelSwitched {
+        from: from.clone(),
+        to: to.clone(),
+        undone: None,
+    });
+    c.draw().unwrap();
+    area(&mut c, 20);
+    let after = rendered(&c.app, 100, 20);
+    assert!(after[10].contains("GPT-6 Luna ✓"));
+    for i in 3..16 {
+        assert_eq!(before[i].replace(" ✓", "  "), after[i].replace(" ✓", "  "));
+    }
+    assert!(detail_for(&c.app, &to).ends_with("OpenAI, as now"));
+    assert!(detail_for(&c.app, &from).ends_with("Anthropic, from the next turn"));
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_lead_with_no_vendor_says_sent_to_openrouter() {
+    let e = env();
+    assert_eq!(vendor_name("mistralai"), "mistralai");
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
     l.cfg.model = model(OpenRouter, "plain");
     l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
@@ -1109,11 +1276,11 @@ async fn at_openrouter_the_picker_lists_only_the_leads_vendor() {
     price.context_window = None;
     l.deps.prices.models.insert(l.cfg.model.to_string(), price);
     let mut c = opened(l);
-    let screen = rendered(&c.app, 100, 10);
-    assert!(screen[4].starts_with("❯   1. plain ✓"));
-    assert_eq!(screen[5], "");
+    let screen = rendered(&c.app, 100, 16);
+    assert!(screen[11].starts_with("❯   4. plain ✓"));
+    assert_eq!(screen[12], "");
     assert_eq!(
-        screen[6],
+        screen[13],
         "plain · window unknown · sent to OpenRouter, as now"
     );
     close_picker(&mut c);
@@ -1155,6 +1322,7 @@ async fn numbers_run_through_open_providers_and_stop_at_nine() {
     let mut c = opened(picker_launch(&e, Arc::default()));
     let group = |provider, count| Group {
         provider,
+        no_key: false,
         models: (1..=count)
             .map(|i| model(provider, &format!("{provider}-{i}")))
             .collect(),
@@ -1358,8 +1526,8 @@ const HAIKU_ROUTED: &str = "anthropic/claude-haiku-5.5";
 
 /// The bundled table with the lead at OpenRouter, where the ids are the longest bundled.
 fn routed_launch(e: &Env) -> TuiLaunch {
-    let mut l = launch(e, Arc::new(FakeProvider::default()), None);
-    l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    let mut l = wide_launch(e, &[OpenRouter]);
+    l.deps.provider = (l.providers.build)(OpenRouter).unwrap();
     l.cfg.model = model(OpenRouter, "anthropic/claude-opus-5.5");
     l
 }
@@ -1382,7 +1550,7 @@ async fn an_alias_row_names_its_vendor() {
     let screen = rendered(&c.app, 100, 11);
     assert!(screen.contains(&detail));
     assert!(has(&screen, "Opus 5.5"));
-    assert!(!has(&screen, "GPT-6 Luna"));
+    assert!(has(&screen, "GPT-6 Luna"));
     assert_eq!(
         mock_warning(&opus, alias).rows()[6],
         "  Sent to    Anthropic through OpenRouter, as now"
@@ -1404,7 +1572,6 @@ async fn a_waiting_row_of_another_destination_says_next_turn() {
     assert_eq!(c.app.ctl.as_ref().unwrap().waiting(), None);
     c.app.pause();
     press(&mut c, KeyCode::Char('c'));
-    // The picker still lists only the current vendor, so check the row directly.
     assert_eq!(
         detail_for(&c.app, &luna),
         "openai/gpt-6-luna · waits for the next turn · 1,050k window · sent to OpenAI through OpenRouter"
@@ -1463,32 +1630,32 @@ async fn a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis() {
     // In use at OpenRouter: it fits, so nothing is cut.
     let mut c = opened(routed_launch(&e));
     assert_eq!(
-        rendered(&c.app, 100, 10)[7],
+        rendered(&c.app, 100, 10)[8],
         "anthropic/claude-opus-5.5 · 1,000k window · sent to Anthropic through OpenRouter, as now"
     );
     close_picker(&mut c);
     // Waiting at OpenRouter: what Enter left waiting is said before the cut.
     c.send(&format!("/model openrouter:{HAIKU_ROUTED}"));
     c.send("/model");
-    press(&mut c, KeyCode::Down);
+    c.type_str("3");
     let screen = rendered(&c.app, 100, 10);
-    assert!(screen[5].contains("Haiku 5.5 →"));
+    assert!(screen[7].contains("Haiku 5.5 →"));
     assert_eq!(
         detail_for(&c.app, &model(OpenRouter, HAIKU_ROUTED)),
         "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent to Anthropic through OpenRouter"
     );
     assert_eq!(
-        screen[7],
+        screen[8],
         "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent to Anthropic thr…"
     );
-    assert_eq!(screen[7].width(), 96);
+    assert_eq!(screen[8].width(), 96);
     // A narrower terminal cuts at its own width.
     let narrow = rendered(&c.app, 80, 10);
     assert_eq!(
-        narrow[7],
+        narrow[8],
         "anthropic/claude-haiku-5.5 · waits for the next request · 1,000k window · sent …"
     );
-    assert_eq!(narrow[7].width(), 80);
+    assert_eq!(narrow[8].width(), 80);
     close_picker(&mut c);
     c.quit().await;
 
@@ -1879,7 +2046,9 @@ async fn a_bare_price_key_with_a_colon_is_listed() {
     let mut l = picker_launch(&e, Arc::default());
     l.deps.prices = prices;
     let mut c = opened(l);
-    let screen = rendered(&c.app, 100, 14);
+    let screen = rendered(&c.app, 100, 16);
+    assert!(screen[11].contains("▸ OpenAI (2 models)"));
+    assert!(screen[11].ends_with("no key"));
     assert_eq!(
         screen[8],
         format!("    5. claude-x:1m{:>78}", "$4 in / $20 out")
@@ -1892,78 +2061,15 @@ async fn a_bare_price_key_with_a_colon_is_listed() {
 async fn a_provider_with_one_model_says_1_model() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
-    l.cfg.model = model(ProviderId::Local, "one");
+    l.cfg.model = model(OpenAi, LUNA);
     let price = l.deps.prices.models[OPUS_ID].clone();
-    l.deps.prices.models = [("local:one".to_owned(), price)].into();
+    l.deps.prices.models = [(l.cfg.model.to_string(), price)].into();
     let mut c = opened(l);
     press(&mut c, KeyCode::Left);
     let screen = rendered(&c.app, 100, 10);
-    assert_eq!(screen[3], "❯ ▸ Local (1 model)");
-    assert_eq!(screen[5], "Local · 1 model");
+    assert_eq!(screen[3], "❯ ▸ OpenAI (1 model)");
+    assert_eq!(screen[5], "OpenAI · 1 model");
     close_picker(&mut c);
-    c.quit().await;
-}
-
-#[tokio::test]
-async fn a_change_of_vendor_under_the_open_picker_re_makes_the_list_and_the_area() {
-    let e = env();
-    let mut l = routed_launch(&e);
-    let price = l.deps.prices.models[OPUS_ID].clone();
-    for id in ["a", "b", "c"] {
-        let key = format!("openrouter:anthropic/extra-{id}");
-        l.deps.prices.models.insert(key, price.clone());
-    }
-    let luna = model(OpenRouter, "openai/gpt-6-luna");
-    let mut c = chat_sized(l, 100, 30);
-    c.send("/model openrouter:openai/gpt-6-luna");
-    let before = c.committed();
-    c.send("/model");
-    let tall = area(&mut c, 13);
-    for _ in 0..4 {
-        press(&mut c, KeyCode::Down);
-    }
-    assert!(c.live_region().contains("❯   5. anthropic/extra-c"));
-    c.on_live(LiveEvent::ModelSwitched {
-        from: model(OpenRouter, "anthropic/claude-opus-5.5"),
-        to: luna,
-        undone: None,
-    });
-    c.draw().unwrap();
-    // The switch's note went above the area, which gave back the rows it no longer needs.
-    let short = area(&mut c, 10);
-    assert!(short.bottom() <= tall.bottom());
-    let live = c.live_region();
-    let live = live.lines().collect::<Vec<_>>();
-    assert_eq!(
-        live[..4],
-        [
-            "Select lead",
-            "Enter uses your pick for this session only.",
-            "",
-            "  ▾ OpenRouter",
-        ]
-    );
-    assert!(live[4].starts_with("❯   1. GPT-6 Luna ✓ "));
-    assert_eq!(live[5], "");
-    assert_eq!(
-        live[6],
-        "openai/gpt-6-luna · 1,050k window · sent to OpenAI through OpenRouter, as now"
-    );
-    assert_eq!(live[8], FOOTER);
-    assert!(live[9..].iter().all(|row| row.is_empty()));
-    assert!(!live.iter().any(|row| row.contains("anthropic/")));
-    assert_eq!(c.live_region().matches("Select lead").count(), 1);
-    let mut after = c.committed();
-    after.retain(|row| !before.contains(row));
-    assert!(!has(&after, "Select lead") && !has(&after, "anthropic/extra"));
-    // The cursor is on a row the keys can use.
-    c.app.pause();
-    press(&mut c, KeyCode::Enter);
-    assert!(c.app.picker.is_none());
-    assert!(has(
-        &c.committed(),
-        "model: already openrouter:openai/gpt-6-luna"
-    ));
     c.quit().await;
 }
 
@@ -2739,6 +2845,24 @@ fn the_warning_says_when_a_change_of_destination_takes_effect() {
 }
 
 #[test]
+fn the_warning_names_a_new_destination() {
+    let lead = model(Anthropic, OPUS_ID);
+    for (target, sent) in [
+        (model(OpenAi, LUNA), "OpenAI as well, from the next turn"),
+        (
+            model(OpenRouter, "openai/gpt-6-luna"),
+            "OpenAI through OpenRouter as well, from the next turn",
+        ),
+        (model(Anthropic, SONNET_ID), "Anthropic, as now"),
+    ] {
+        let rows = warning_rows(&mock_warning(&lead, &target), 80, 10);
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[6], format!("  Sent to    {sent}"));
+        assert!(rows.iter().all(|row| row.width() <= 80));
+    }
+}
+
+#[test]
 fn the_warning_fits_10_rows_and_80_columns() {
     let lead = model(Anthropic, OPUS_ID);
     let target = model(Anthropic, SONNET_ID);
@@ -2780,13 +2904,15 @@ fn the_warning_fits_10_rows_and_80_columns() {
         ),
         (
             "openai/gpt-6-luna",
-            "  Sent to    OpenAI through OpenRouter",
+            "  Sent to    OpenAI through OpenRouter as well, from the next turn",
         ),
     ] {
         let other = model(OpenRouter, id);
         let screen = warning_rows(&mock_warning(&routed, &other), 80, 10);
         assert_eq!(screen[6], sent);
-        assert!(!has(&screen, "as well"));
+        if id == HAIKU_ROUTED {
+            assert!(!has(&screen, "as well"));
+        }
     }
 }
 
@@ -2914,6 +3040,349 @@ fn check_record(e: &Env, c: &Chat<TestBackend>, asked: bool, dollars: Option<Dec
     assert_eq!(changes, [(SONNET_ID, asked, dollars)]);
 }
 
+const TO_LUNA: &str = "/model openai:gpt-6-luna";
+
+fn confirm(c: &mut Chat<TestBackend>) {
+    assert!(c.app.warning.is_some());
+    c.app.pause();
+    press(c, KeyCode::Enter);
+    assert!(c.app.warning.is_none());
+}
+
+#[tokio::test]
+async fn a_new_destination_is_named_before_the_answer_at_any_size() {
+    for routed in [false, true] {
+        for first in [false, true] {
+            let e = env();
+            let mut l = wide_launch(&e, &ALL);
+            let (target, sent) = if routed {
+                l.cfg.model = model(OpenRouter, "anthropic/claude-opus-5.5");
+                (
+                    model(OpenRouter, "openai/gpt-6-luna"),
+                    "OpenAI through OpenRouter",
+                )
+            } else {
+                (model(OpenAi, LUNA), "OpenAI")
+            };
+            let old =
+                Arc::new(FakeProvider::new(vec![end("first reply")]).with_id(l.cfg.model.provider));
+            let new =
+                Arc::new(FakeProvider::new(vec![end("second reply")]).with_id(target.provider));
+            l.deps.provider = old.clone();
+            l.providers.add_fake(new.clone());
+            // A typed name depends on the builder even when the display set disagrees.
+            l.providers.keyed.clear();
+            let mut c = if first { answered(l).await } else { chat(l) };
+            assert_eq!(c.app.status.context, first.then_some(100));
+            c.send(&format!("/model {target}"));
+            let screen = c.live_region();
+            assert!(
+                screen.contains("  When       at the start of the next turn"),
+                "{screen}"
+            );
+            assert!(screen.contains(&format!("  Sent to    {sent} as well, from the next turn")));
+            assert!(c.app.ctl.as_ref().unwrap().waiting().is_none());
+            assert_eq!(old.requests().len(), usize::from(first));
+            assert!(new.requests().is_empty());
+            c.app.pause();
+            c.on_event(key(KeyCode::Enter));
+            assert!(c.app.warning.is_none());
+            assert_eq!(
+                c.app.ctl.as_ref().unwrap().waiting().as_ref(),
+                Some(&target)
+            );
+            let note = format!(
+                "model: {target} from the next turn. From then this conversation, and the code in it, is sent to {sent}. It may have nothing cached there, so its first request may re-read the whole conversation."
+            );
+            assert!(
+                c.app
+                    .transcript
+                    .take_pending()
+                    .iter()
+                    .any(|r| r.text.trim() == note)
+            );
+            c.send("go");
+            c.idle().await;
+            assert_eq!(new.requests()[0].model, target.model);
+            assert!(e.store.read_log(&c.id).unwrap().iter().any(|r| matches!(&r.event, LogEvent::ModelSwitch { to, confirmed: true, .. } if *to == target)));
+            c.quit().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_inside_the_destination_is_still_not_asked_about_under_20000_tokens() {
+    for first in [false, true] {
+        let e = env();
+        let mut l = wide_launch(&e, &ALL);
+        let client = Arc::new(FakeProvider::new(vec![end("new")]));
+        l.providers.add_fake(client.clone());
+        l.deps.provider = Arc::new(FakeProvider::new(vec![end("first")]));
+        let mut c = if first { answered(l).await } else { chat(l) };
+        c.send(CHANGE);
+        assert!(c.app.warning.is_none());
+        c.send("go");
+        c.idle().await;
+        assert_eq!(client.requests()[0].model, SONNET_ID);
+        check_record(&e, &c, false, None);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn an_enter_typed_with_the_command_does_not_confirm_a_new_destination() {
+    let e = env();
+    for height in [6, 30] {
+        let mut c = chat_sized(wide_launch(&e, &ALL), 80, height);
+        c.send(TO_LUNA);
+        assert!(c.screen().contains("OpenAI as well, from the next turn"));
+        press(&mut c, KeyCode::Enter);
+        c.app.pause();
+        c.type_str("xc");
+        press(&mut c, KeyCode::Enter);
+        unanswered(&c);
+        confirm(&mut c);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_destination_needs_a_draw_even_after_a_quiet_second() {
+    let e = env();
+    let mut c = opened(wide_launch(&e, &ALL));
+    c.type_str("5");
+    assert!(c.app.warning.is_none());
+    c.on_event(key(KeyCode::Enter));
+    for code in [KeyCode::Enter, KeyCode::Char('c')] {
+        c.app.pause();
+        c.on_event(key(code));
+        unanswered(&c);
+    }
+    c.app.pause(); // A slow first draw must not admit keys already on their way.
+    c.draw().unwrap();
+    c.on_event(key(KeyCode::Enter));
+    unanswered(&c);
+    c.app.pause();
+    c.on_event(key(KeyCode::Char('c')));
+    assert!(c.app.transcript.take_pending().iter().any(|row| row.text.trim() ==
+        "model: openai:gpt-6-luna from the next turn, after the conversation is compacted on anthropic:claude-opus-5-5. From then it is sent to OpenAI."));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn esc_on_a_new_destination_changes_nothing() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &ALL));
+    for decline in [key(KeyCode::Esc), ctrl('c')] {
+        c.send(TO_LUNA);
+        unanswered(&c);
+        c.on_event(decline);
+        assert!(c.app.warning.is_none());
+        assert!(c.app.ctl.as_ref().unwrap().switch.waiting().is_none());
+        assert!(c.app.transcript.take_pending().is_empty());
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn enter_on_another_providers_row_asks_and_then_waits_for_the_next_turn() {
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    let old = Arc::new(FakeProvider::new(vec![end("first reply")]));
+    let new = Arc::new(FakeProvider::new(vec![end("luna")]).with_id(OpenAi));
+    l.deps.provider = old.clone();
+    l.providers.add_fake(new.clone());
+    let mut c = answered(l).await;
+    c.send("/model");
+    for _ in 0..4 {
+        press(&mut c, KeyCode::Down);
+    }
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_some() && c.live_region().contains("Change the lead to GPT-6 Luna?"));
+    confirm(&mut c);
+    assert!(c.app.picker.is_none());
+    assert!(
+        c.app
+            .status_line()
+            .contains("Opus 5.5 (GPT-6 Luna next turn)")
+    );
+    c.send("second");
+    c.idle().await;
+    assert_eq!(old.requests().len(), 1);
+    let requests = new.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].model, LUNA);
+    assert!(
+        requests[0]
+            .messages
+            .iter()
+            .any(|m| m.content == [crate::tests::text("first reply")])
+    );
+    c.send("/model claude-opus-5-5");
+    assert!(
+        c.live_region()
+            .contains("Anthropic as well, from the next turn")
+    );
+    unanswered(&c);
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_change_back_before_the_switch_event_is_shown_still_asks() {
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    let new = Arc::new(FakeProvider::new(vec![end("luna")]).with_id(OpenAi));
+    l.providers.add_fake(new.clone());
+    let mut c = chat(l);
+    c.send(TO_LUNA);
+    confirm(&mut c);
+    c.send("go");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while new.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    c.send("/model claude-opus-5-5");
+    assert!(
+        c.live_region()
+            .contains("Anthropic as well, from the next turn")
+    );
+    unanswered(&c);
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_client_that_cannot_be_built_refuses_the_change() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &[Anthropic]));
+    for waiting in [None, Some(model(Anthropic, SONNET_ID))] {
+        if waiting.is_some() {
+            c.send(CHANGE);
+        }
+        c.send("/model openrouter:openai/gpt-6-luna");
+        assert_eq!(
+            c.app.notice.as_deref(),
+            Some(
+                "not switched: set OPENROUTER_API_KEY to an OpenRouter API key, or run `fusor setup`"
+            )
+        );
+        assert!(c.app.warning.is_none());
+        assert_eq!(c.app.ctl.as_ref().unwrap().waiting(), waiting);
+    }
+    c.quit().await;
+
+    for after_warning in [false, true] {
+        let mut l = wide_launch(&e, &ALL);
+        let build = l.providers.build;
+        let once = AtomicBool::new(after_warning);
+        l.providers.build = Arc::new(move |id| {
+            if once.swap(false, Ordering::Relaxed) {
+                build(id)
+            } else {
+                Err("client unavailable".into())
+            }
+        });
+        let mut c = opened(l);
+        c.type_str("5");
+        press(&mut c, KeyCode::Enter);
+        if after_warning {
+            confirm(&mut c);
+        }
+        assert!(c.app.picker.is_some() && c.app.warning.is_none());
+        assert!(c.live_region().contains("not switched: client unavailable"));
+        assert!(c.app.ctl.as_ref().unwrap().waiting().is_none());
+        close_picker(&mut c);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_local_model_is_refused_with_launchs_words() {
+    let e = env();
+    for priced in [false, true] {
+        let mut l = wide_launch(&e, &ALL);
+        if priced {
+            l.deps.prices.models.insert(
+                "local:anything".into(),
+                l.deps.prices.models[OPUS_ID].clone(),
+            );
+        }
+        let mut c = chat(l);
+        c.send("/model local:anything");
+        assert_eq!(
+            c.app.notice.as_deref(),
+            Some("not switched: provider local is not available yet")
+        );
+        assert!(c.app.warning.is_none() && c.app.ctl.as_ref().unwrap().waiting().is_none());
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn the_chat_says_where_the_conversation_is_sent_when_the_change_takes_effect() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &ALL));
+    let opus = model(Anthropic, OPUS_ID);
+    let luna = model(OpenAi, LUNA);
+    for class in [
+        ErrorClass::ContextOverflow,
+        ErrorClass::Invalid,
+        ErrorClass::Auth,
+        ErrorClass::CreditsExhausted,
+        ErrorClass::RetiredModel,
+        ErrorClass::SpendCap,
+        ErrorClass::SignInEnded,
+        ErrorClass::PlanLimit,
+    ] {
+        c.on_live(LiveEvent::ModelSwitched {
+            from: opus.clone(),
+            to: luna.clone(),
+            undone: None,
+        });
+        c.on_live(LiveEvent::ModelSwitched {
+            from: luna.clone(),
+            to: opus.clone(),
+            undone: Some(class),
+        });
+        let notes = c.app.transcript.take_pending();
+        assert!(notes.iter().any(|r| r.text.trim()
+            == "model: now openai:gpt-6-luna. This conversation is now sent to OpenAI."));
+        assert!(notes.iter().any(|r| {
+            r.text
+                .ends_with(" This conversation is sent to Anthropic again.")
+        }));
+        assert!(
+            notes
+                .iter()
+                .all(|r| !r.text.contains("Nothing more is sent"))
+        );
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_change_dropped_for_want_of_a_client_says_so() {
+    let e = env();
+    let mut c = chat(wide_launch(&e, &ALL));
+    c.send(TO_LUNA);
+    confirm(&mut c);
+    assert!(c.app.ctl.as_ref().unwrap().switch.cancel());
+    c.on_live(LiveEvent::ModelSwitchDropped {
+        to: model(OpenAi, LUNA),
+        kept: model(Anthropic, OPUS_ID),
+        size: 0,
+        limit: 0,
+        why: fusor_agent::SwitchDrop::NoProvider,
+    });
+    assert!(!c.app.status_line().contains("next turn"));
+    assert!(c.app.transcript.take_pending().iter().any(|r| r.text.trim() == "model: not changed to openai:gpt-6-luna. No client was built for its provider; choose it again."));
+    c.quit().await;
+}
+
 #[tokio::test]
 async fn a_short_history_switches_without_asking() {
     for first in [false, true] {
@@ -2964,6 +3433,7 @@ async fn the_estimate_is_the_history_size_times_the_new_models_write_rate() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![warning_turn(), end("done")]));
     let mut l = launch(&e, fake.clone(), None);
+    l.providers.add_fake(fake.clone());
     let price = l.deps.prices.models[OPUS_ID].clone();
     l.deps.prices = picker_prices();
     l.deps.prices.models.insert(SONNET_ID.into(), price);
@@ -3205,6 +3675,7 @@ async fn held_second(e: &Env) -> (Chat<TestBackend>, Arc<HeldProvider>) {
     larger.usage.input = 60_000;
     let held = Arc::new(HeldProvider::new(vec![warning_turn(), Ok(larger)]));
     let mut l = launch(e, held.clone(), None);
+    l.providers.add_fake(held.clone());
     l.deps.prices = picker_prices();
     l.compact_at = Arc::new(|m| (m.model == SONNET_ID).then_some(50_000));
     held.release();
@@ -3454,6 +3925,7 @@ async fn held_narrow(e: &Env, cols: u16, rows: u16) -> (Chat<TestBackend>, Arc<H
         end("done"),
     ]));
     let mut l = launch(e, held.clone(), None);
+    l.providers.add_fake(held.clone());
     l.deps.prices = picker_prices();
     held.release();
     let mut c = chat_sized(l, cols, rows);

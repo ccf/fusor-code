@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use fusor_agent::{ModelSwitch, SwitchRequest};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
-use fusor_protocol::ModelRef;
 use fusor_protocol::journal::JournalEntry;
+use fusor_protocol::{ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_provider::models::parse_model_ref;
 use fusor_store::{LiveLock, SessionStore};
@@ -26,6 +26,7 @@ pub struct Controls {
     /// The lead's model in use.
     pub model: ModelRef,
     pub switch: ModelSwitch,
+    pub providers: crate::LeadProviders,
     pub tool_cwd: ToolCwd,
     /// The supervisor, which switches the mode for the lead and later tasks and journals it.
     pub sup: Option<Arc<Supervisor>>,
@@ -51,6 +52,11 @@ impl Controls {
         self.switch.waiting().filter(|w| *w != self.model)
     }
 
+    /// Only for listing the choices. Launch's builder decides whether a change can run.
+    pub fn usable(&self, provider: ProviderId) -> bool {
+        provider == self.model.provider || self.providers.keyed.contains(&provider)
+    }
+
     pub fn change_time(&self, model: &ModelRef) -> &'static str {
         change_time(&self.model, model)
     }
@@ -71,8 +77,8 @@ pub const COMMANDS: [(&str, &str); 12] = [
     ("/help", "list the commands"),
     (
         "/model",
-        "[name] choose the lead's model from a list, or switch to NAME from the next request \
-         (the next turn, when NAME is sent somewhere else)",
+        "[name] choose the lead's model from a list, or switch to NAME: at once inside its \
+         provider, from the next turn at another",
     ),
     (
         "/permissions",
@@ -232,19 +238,26 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
-    if next.provider != ctl.model.provider {
-        app.notice = Some(format!(
-            "not switched: {next} runs at another provider than the lead's ({}); start \
-             fusor with --model to change provider",
-            ctl.model.provider
-        ));
+    if next == ctl.model {
+        return request_change(app, next, Change::Skipped);
+    }
+    if next.provider == ProviderId::Local {
+        let e = fusor_provider::MissingProvider {
+            provider: next.provider,
+        };
+        app.notice = Some(format!("not switched: {e}"));
         return;
     }
-    if next != ctl.model
-        && ctl.switch.prices().lookup_ref(&next).is_some()
-        && app.status.context.is_some()
-        && ctl.switch.size() >= 20_000
-    {
+    if ctl.switch.prices().lookup_ref(&next).is_none() {
+        return request_change(app, next, Change::Skipped);
+    }
+    let crosses = Destination::of(&next) != Destination::of(&ctl.model);
+    if crosses || (app.status.context.is_some() && ctl.switch.size() >= 20_000) {
+        // Refuse before asking. Launch retains the client for the answer.
+        if let Err(e) = (ctl.providers.build)(next.provider) {
+            app.notice = Some(format!("not switched: {e}"));
+            return;
+        }
         app.warning = Some(Warning::new(next));
         app.wait_out_enter();
         return;
@@ -262,8 +275,22 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
     let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
+    // Only an unpriced request, which the handle refuses, goes without a client.
+    let provider = if ctl.switch.prices().lookup_ref(&next).is_none() {
+        None
+    } else {
+        match (ctl.providers.build)(next.provider) {
+            Ok(client) => Some(client),
+            Err(e) => {
+                app.warning = None;
+                app.notice = Some(format!("not switched: {e}"));
+                return;
+            }
+        }
+    };
     let replaced = ctl.waiting();
     let request = SwitchRequest {
+        provider,
         compact_first: true,
         // Also where the conversation is too large now: it may fit by the time of the
         // change, and the note below has said it is compacted.
@@ -288,7 +315,23 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
     // The model on screen is requested too, never only cancelled: the session drops the
     // request when it is on that model, and goes back to it when a change took effect
     // before its event was shown.
-    let note = if next != ctl.model && matches!(answer, Change::Compact) {
+    let destination = Destination::of(&next);
+    let note = if destination != Destination::of(&ctl.model) {
+        let sent = crate::models::sent_to(&destination);
+        if matches!(answer, Change::Compact) {
+            format!(
+                "model: {next} from the {when}, after the conversation is compacted on {}. \
+                From then it is sent to {sent}.",
+                ctl.model
+            )
+        } else {
+            format!(
+                "model: {next} from the {when}. From then this conversation, and the code in it, \
+                is sent to {sent}. It may have nothing cached there, so its first request may \
+                re-read the whole conversation."
+            )
+        }
+    } else if next != ctl.model && matches!(answer, Change::Compact) {
         format!(
             "model: {next} from the {when}, after the conversation is compacted on {}.",
             ctl.model
@@ -416,8 +459,9 @@ fn status(app: &mut App) {
         format!("session: {}", ctl.lock.id()),
         format!("model: {} · effort {}", ctl.model, s.effort),
     ];
-    if let Some(next) = ctl.waiting() {
-        lines.push(format!("next: {next}, from the {}", ctl.change_time(&next)));
+    let waiting = ctl.waiting();
+    if let Some(next) = &waiting {
+        lines.push(format!("next: {next}, from the {}", ctl.change_time(next)));
     }
     lines.extend([
         format!("profile: {}", ctl.profile),
@@ -437,6 +481,12 @@ fn status(app: &mut App) {
         "code goes to: {}",
         (ctl.text.destinations)(&ctl.model, ctl.sidekick.as_ref())
     ));
+    if let Some(next) = waiting.filter(|m| Destination::of(m) != Destination::of(&ctl.model)) {
+        lines.push(format!(
+            "code will go to: {}",
+            (ctl.text.destinations)(&next, ctl.sidekick.as_ref())
+        ));
+    }
     notes(app, &lines);
 }
 

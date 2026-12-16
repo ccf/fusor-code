@@ -113,7 +113,7 @@ fn vendor_name(vendor: &str) -> &str {
     }
 }
 
-fn sent_to(destination: &Destination) -> String {
+pub(crate) fn sent_to(destination: &Destination) -> String {
     if destination.vendor.is_empty() {
         provider_name(destination.provider).to_owned()
     } else {
@@ -123,6 +123,7 @@ fn sent_to(destination: &Destination) -> String {
 
 struct Group {
     provider: ProviderId,
+    no_key: bool,
     models: Vec<ModelRef>,
 }
 
@@ -132,48 +133,62 @@ struct Group {
 /// A superseded model is listed only when it is the lead or the change that waits, so
 /// the check mark and the arrow always have a row.
 fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> Vec<Group> {
-    let provider = lead.provider;
-    let shown = |id: &str| {
-        !SUPERSEDED.contains(&(provider, id))
-            || lead.model == id
-            || waiting.is_some_and(|w| w.provider == provider && w.model == id)
-    };
-    let mut extra = BTreeSet::new();
+    let mut priced = std::collections::BTreeMap::<_, BTreeSet<_>>::new();
     for key in prices.models.keys() {
         // A colon in a bare id is part of the id: only a provider's name is a prefix.
         let (prefix, id) = key
             .split_once(':')
             .filter(|(prefix, _)| PROVIDERS.iter().any(|p| p.as_str() == *prefix))
             .unwrap_or((Anthropic.as_str(), key));
-        if prefix == provider.as_str() && shown(id) {
-            extra.insert(id);
-        }
+        priced.entry(prefix).or_default().insert(id);
     }
-    let reference = |id: &str| ModelRef {
-        provider,
-        model: id.to_owned(),
-    };
-    let mut models = Vec::new();
-    for &(p, id, _) in NAMES {
-        if p == provider && shown(id) {
-            models.push(reference(id));
-            extra.remove(id);
+    let mut groups = Vec::new();
+    for provider in [Anthropic, OpenAi, OpenRouter] {
+        let Some(mut extra) = priced.remove(provider.as_str()) else {
+            continue;
+        };
+        let mut models = Vec::new();
+        for &(p, id, _) in NAMES {
+            if p == provider {
+                models.push(id);
+                extra.remove(id);
+            }
         }
+        models.extend(extra);
+        let models = models
+            .into_iter()
+            .map(|id| ModelRef {
+                provider,
+                model: id.to_owned(),
+            })
+            .filter(|m| {
+                !SUPERSEDED.contains(&(provider, &m.model)) || m == lead || Some(m) == waiting
+            })
+            .collect();
+        groups.push(Group {
+            provider,
+            models,
+            no_key: false,
+        });
     }
-    models.extend(extra.into_iter().map(reference));
-    let destination = Destination::of(lead);
-    models.retain(|model| Destination::of(model) == destination);
-    vec![Group { provider, models }]
+    groups
 }
 
 /// The groups the picker lists for this session, with the waiting change read once for
 /// the draw or key that lists them.
 fn listed(ctl: &Controls, waiting: Option<&ModelRef>) -> Vec<Group> {
-    groups(ctl.switch.prices(), &ctl.model, waiting)
+    let mut groups = groups(ctl.switch.prices(), &ctl.model, waiting);
+    for group in &mut groups {
+        group.no_key = !ctl.usable(group.provider);
+    }
+    groups
 }
 
 fn expanded_height(groups: &[Group]) -> u16 {
-    let count = groups.iter().map(|g| 1 + g.models.len()).sum::<usize>();
+    let count = groups
+        .iter()
+        .map(|g| if g.no_key { 1 } else { 1 + g.models.len() })
+        .sum::<usize>();
     let height = count + groups.len().saturating_sub(1) + 7;
     // Leave room for the task panel and the single spare row in Chat::wanted_height.
     let max = u16::MAX - crate::panel::MAX_ROWS as u16 - 1;
@@ -251,8 +266,8 @@ impl Picker {
         (groups, height)
     }
 
-    fn folded(&self, provider: ProviderId) -> bool {
-        self.filter.is_empty() && self.folded.contains(&provider)
+    fn folded(&self, group: &Group) -> bool {
+        group.no_key || (self.filter.is_empty() && self.folded.contains(&group.provider))
     }
 
     /// Keep the new selection if a later edit brings the old row back.
@@ -279,7 +294,7 @@ impl Picker {
         let mut number = 0;
         for group in groups {
             rows.push(Row::Provider(group));
-            if !self.folded(group.provider) {
+            if !self.folded(group) {
                 for model in &group.models {
                     number += 1;
                     rows.push(Row::Model(number, model));
@@ -289,8 +304,7 @@ impl Picker {
         rows
     }
 
-    /// A row can go while the picker is open: a typed change at OpenRouter takes effect,
-    /// or a superseded model stops being in use or waiting. The cursor then goes to the
+    /// A superseded row can go when it stops being in use or waiting. The cursor goes to the
     /// model in use, where Enter changes nothing, or else to the first model.
     fn position(&self, rows: &[Row<'_>], lead: &ModelRef) -> usize {
         let model = |wanted: &ModelRef| {
@@ -335,7 +349,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
         }
         // A key that follows another was not pressed to accept a cost: the rest of a
         // typed line, a held Enter, the second of a doubled answer to a prompt.
-        if !quiet {
+        if !quiet || !warning.drawn {
             return;
         }
         let facts = warning.facts(ctl);
@@ -358,6 +372,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
     let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
     };
+    app.notice = None;
     if key.code == KeyCode::Esc {
         if picker.filter_open || !picker.filter.is_empty() {
             picker.filter_open = false;
@@ -423,7 +438,7 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent, quiet: bool) {
             picker.cursor = Cursor::Provider(model.provider);
         }
         (KeyCode::Left | KeyCode::Right | KeyCode::Enter, Row::Provider(group))
-            if picker.filter.is_empty() =>
+            if !group.no_key && picker.filter.is_empty() =>
         {
             let provider = group.provider;
             if key.code == KeyCode::Left
@@ -526,9 +541,12 @@ impl<'a> Facts<'a> {
             };
         }
         let info = info(price);
-        let destination = sent_to(&Destination::of(model));
+        let dest = Destination::of(model);
+        let destination = sent_to(&dest);
         if let Some(when) = waits {
             format!("{id} · waits for the {when} · {info} · sent to {destination}")
+        } else if dest != Destination::of(&self.ctl.model) {
+            format!("{id} · {info} · sent to {destination}, from the next turn")
         } else {
             format!("{id} · {info} · sent to {destination}, as now")
         }
@@ -797,7 +815,11 @@ impl Picker {
         let last = (first + capacity).min(rows.len());
         let mut title = Line::from(Span::raw("Select lead").bold());
         if self.filter_open || !self.filter.is_empty() {
-            let n = groups.iter().map(|g| g.models.len()).sum::<usize>();
+            let n = groups
+                .iter()
+                .filter(|g| !g.no_key)
+                .map(|g| g.models.len())
+                .sum::<usize>();
             let count = if n == 1 {
                 "1 match".to_owned()
             } else {
@@ -827,12 +849,17 @@ impl Picker {
                         lines.push(Line::default());
                     }
                     let name = provider_name(group.provider);
-                    let text = if self.folded(group.provider) {
+                    let text = if self.folded(group) {
                         format!(" ▸ {name} ({})", models_text(group.models.len()))
                     } else {
                         format!(" ▾ {name}")
                     };
-                    lines.push(Line::from(vec![cursor, Span::raw(text)]));
+                    let mut line = Line::from(vec![cursor, Span::raw(text)]);
+                    if group.no_key {
+                        right(&mut line, Span::raw("no key"), width);
+                        line = line.dim();
+                    }
+                    lines.push(line);
                 }
                 Row::Model(n, model) => {
                     lines.push(facts.model_line(cursor, *n, model, &columns, width))
@@ -841,11 +868,18 @@ impl Picker {
         }
         let (detail, hint) = match rows.get(index) {
             None => (String::new(), ""),
+            Some(Row::Provider(group)) if group.no_key => {
+                let name = provider_name(group.provider);
+                let reason = (facts.ctl.providers.build)(group.provider)
+                    .err()
+                    .unwrap_or_default();
+                (format!("{name} · no key · {reason}"), "")
+            }
             Some(Row::Provider(group)) => {
                 let name = provider_name(group.provider);
                 let hint = if !self.filter.is_empty() {
                     ""
-                } else if self.folded(group.provider) {
+                } else if self.folded(group) {
                     "enter open · "
                 } else {
                     "enter fold · "
@@ -885,6 +919,8 @@ impl Picker {
 /// The picker stays in place behind a warning opened from its list.
 pub(crate) struct Warning {
     target: ModelRef,
+    /// Set only after the terminal successfully draws the question.
+    pub(crate) drawn: bool,
     /// The Estimate row last written above the area, for a warning too tall for it.
     announced: Option<String>,
     /// The estimate a person can see, in the area or above it: the one Enter records,
@@ -932,9 +968,15 @@ impl Warning {
     pub(crate) fn new(target: ModelRef) -> Self {
         Self {
             target,
+            drawn: false,
             announced: None,
             shown: Cell::new(None),
         }
+    }
+
+    /// Show the full question again, including the short form's rows above the area.
+    pub(crate) fn reset(&mut self) {
+        *self = Self::new(self.target.clone());
     }
 
     fn facts<'a>(&'a self, ctl: &'a Controls) -> WarningFacts<'a> {
@@ -1041,6 +1083,7 @@ impl WarningFacts<'_> {
         let mut sent = sent_to(&destination);
         let time = change_time(self.lead, self.target);
         let when = if crosses {
+            sent.push_str(" as well, from the next turn");
             format!("at the start of the {time}")
         } else {
             sent.push_str(", as now");
@@ -1198,7 +1241,7 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
     };
     if let Some(warning) = &app.warning {
         let mut facts = warning.facts_with(ctl, waiting);
-        facts.waits = app.answers_wait(std::time::Instant::now());
+        facts.waits = !warning.drawn || app.answers_wait(std::time::Instant::now());
         let layout = facts.layout(rect.width, height);
         if layout.live {
             warning
@@ -1217,7 +1260,10 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
         Style::new().fg(Color::Blue)
     };
     let facts = Facts::new(ctl, waiting);
-    let lines = picker.lines(&groups, &facts, rect.width, rect.height, style);
+    let mut lines = picker.lines(&groups, &facts, rect.width, rect.height, style);
+    if let Some(notice) = &app.notice {
+        lines[1] = Line::from(shorten(notice, usize::from(rect.width)));
+    }
     if picker.filter_open {
         let col = lines[1].width().min(usize::from(rect.width - 1));
         frame.set_cursor_position((rect.x + col as u16, rect.y + 1));

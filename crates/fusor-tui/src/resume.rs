@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use fusor_protocol::task::TaskState;
-use fusor_protocol::{ContentBlock, LogEvent, ProviderId, Role, Timestamp};
+use fusor_protocol::{AgentRole, ContentBlock, LogEvent, ModelRef, ProviderId, Role, Timestamp};
+use fusor_provider::Destination;
 use fusor_provider::pricing::PriceTable;
 use fusor_secrets::Scanner;
 use fusor_store::{LogRecord, SessionId, SessionStore};
@@ -46,6 +47,29 @@ pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
         was.display()
     );
     Some(scanner.redact(&note).text)
+}
+
+/// Compare the launch model with the last lead the replay would find before this resume.
+pub fn moved_note(records: &[LogRecord], model: &ModelRef) -> Option<String> {
+    let last = records.iter().rev().find_map(|r| match &r.event {
+        LogEvent::SessionStarted { meta } => Some(&meta.model),
+        LogEvent::SessionResumed { model, .. }
+        | LogEvent::ModelSwitch {
+            role: AgentRole::Lead,
+            to: model,
+            ..
+        } => Some(model),
+        _ => None,
+    })?;
+    let destination = Destination::of(model);
+    if destination == Destination::of(last) {
+        return None;
+    }
+    let sent = crate::models::sent_to(&destination);
+    Some(format!(
+        "this session was last on {last}. It resumes on {model}, so this conversation is now \
+         sent to {sent}. The first request there may re-read the whole conversation."
+    ))
 }
 
 /// The prompt of the last answered request in `records`, in tokens: the status line's

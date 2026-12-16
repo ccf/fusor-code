@@ -7,6 +7,13 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- `/model` lets you move the lead to another provider or OpenRouter vendor when you
+  have a key and the model has a price. The picker lists every provider with a priced
+  model and dims those marked `no key`. Even before the first request, Fusor asks
+  before changing destinations and names the recipient. Starting with the next turn,
+  the new destination gets the conversation's text, tool calls and results without
+  the previous destination's reasoning. `/status` shows where code goes now and
+  where it will go after the change.
 - When you switch upstream vendors at OpenRouter, the new vendor receives the
   conversation's text, tool calls and results without the previous vendor's
   reasoning. Switch back and the first vendor gets its own reasoning again.

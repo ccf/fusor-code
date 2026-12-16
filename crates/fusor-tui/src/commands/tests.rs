@@ -58,9 +58,25 @@ fn texts(rows: &[Row]) -> Vec<String> {
     rows.iter().map(|r| r.text.clone()).collect()
 }
 
+impl crate::LeadProviders {
+    /// Return the script for its provider, keeping the launch refusal for unkeyed ones.
+    pub(crate) fn add_fake(&mut self, fake: Arc<dyn fusor_provider::Provider>) {
+        self.keyed.insert(fake.id());
+        let previous = self.build.clone();
+        self.build = Arc::new(move |id| {
+            if id == fake.id() {
+                Ok(fake.clone())
+            } else {
+                previous(id)
+            }
+        });
+    }
+}
+
 /// A launch whose prices also hold [`OTHER`].
 fn launch_with_other(e: &Env, fake: Arc<FakeProvider>) -> TuiLaunch {
     let mut l = launch(e, fake, None);
+    l.providers.add_fake(l.deps.provider.clone());
     let price = l.deps.prices.models.values().next().unwrap().clone();
     l.deps.prices.models.insert(OTHER.into(), price);
     l
@@ -269,6 +285,7 @@ async fn the_status_line_says_next_turn_for_a_waiting_change_of_destination() {
     let e = env();
     let fake = Arc::new(FakeProvider::default().with_id(ProviderId::OpenRouter));
     let mut l = launch(&e, fake.clone(), None);
+    l.providers.add_fake(fake.clone());
     l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
     l.cfg.model = ModelRef {
         provider: ProviderId::OpenRouter,
@@ -284,6 +301,12 @@ async fn the_status_line_says_next_turn_for_a_waiting_change_of_destination() {
         ),
     ] {
         c.send(&format!("/model {id}"));
+        if when == "next turn" {
+            assert!(c.app.warning.is_some());
+            c.app.pause();
+            key(&mut c.app, KeyCode::Enter);
+            c.draw().unwrap();
+        }
         let line = c.app.status_line();
         assert!(line.contains(&format!("{OPUS} ({name} {when})")), "{line}");
         assert!(has(
@@ -294,6 +317,69 @@ async fn the_status_line_says_next_turn_for_a_waiting_change_of_destination() {
         assert!(has(&c.committed(), &format!("next: {id}, from the {when}")));
     }
     assert!(fake.requests().is_empty());
+    c.quit().await;
+}
+
+fn waiting_for_luna(e: &Env) -> Chat<TestBackend> {
+    let mut l = launch_with_other(e, Arc::default());
+    l.deps.prices =
+        fusor_provider::pricing::load_price_table(fusor_provider::pricing::BUILTIN_PRICES, None)
+            .unwrap();
+    l.providers.add_fake(Arc::new(
+        FakeProvider::new(vec![end("luna")]).with_id(ProviderId::OpenAi),
+    ));
+    let mut c = chat(l);
+    c.send("/model gpt-6-luna");
+    assert!(c.app.warning.is_some());
+    c.app.pause();
+    key(&mut c.app, KeyCode::Enter);
+    assert!(c.app.status_line().contains("GPT-6 Luna next turn"));
+    c
+}
+
+#[tokio::test]
+async fn status_says_where_code_goes_now_and_from_the_next_turn() {
+    let e = env();
+    let mut c = waiting_for_luna(&e);
+    c.send("/status");
+    let before = c.committed();
+    assert!(has(&before, "next: openai:gpt-6-luna, from the next turn"));
+    assert!(has(
+        &before,
+        "code goes to: anthropic (lead claude-opus-5-5)"
+    ));
+    assert!(has(&before, "code will go to: openai (lead gpt-6-luna)"));
+    c.send("next");
+    c.idle().await;
+    c.send("/status");
+    assert!(has(
+        &c.committed(),
+        "code goes to: openai (lead gpt-6-luna)"
+    ));
+    c.quit().await;
+
+    let mut c = chat(launch_with_other(&e, Arc::default()));
+    c.send(&format!("/model {OTHER}"));
+    c.send("/status");
+    assert!(has(
+        &c.committed(),
+        "next: anthropic:claude-sonnet-5-5, from the next request"
+    ));
+    assert!(!has(&c.committed(), "code will go to:"));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn choosing_the_model_in_use_cancels_a_waiting_change_of_destination() {
+    let e = env();
+    let mut c = waiting_for_luna(&e);
+    c.type_str(&format!("/model {FIRST}"));
+    key(&mut c.app, KeyCode::Enter);
+    assert!(c.app.ctl.as_ref().unwrap().waiting().is_none());
+    assert!(c.app.warning.is_none());
+    assert!(texts(&c.app.transcript.take_pending()).contains(&format!(
+        "  model: staying on anthropic:{FIRST}; the change to openai:gpt-6-luna is cancelled"
+    )));
     c.quit().await;
 }
 
@@ -939,7 +1025,10 @@ async fn unpriced_model_is_refused() {
     let fake = Arc::new(FakeProvider::new(vec![end("one")]));
     let mut l = launch_with_other(&e, fake.clone());
     let price = l.deps.prices.models[OTHER].clone();
-    l.deps.prices.models.insert("gpt-6-luna".into(), price);
+    l.deps
+        .prices
+        .models
+        .insert("openai:gpt-6-luna".into(), price);
     let mut c = chat(l);
     c.send("/model claude-unknown-9");
     let notice = c.app.notice.clone().unwrap_or_default();
@@ -947,12 +1036,12 @@ async fn unpriced_model_is_refused() {
         notice.contains("not switched") && notice.contains("claude-unknown-9"),
         "{notice}"
     );
-    // Another provider's model is refused even with a price: the lead keeps its provider.
+    // Another provider's model with a price is refused when there is no key for it.
     c.send("/model openai:gpt-6-luna");
     let notice = c.app.notice.clone().unwrap_or_default();
-    assert!(
-        notice.contains("not switched") && notice.contains("provider"),
-        "{notice}"
+    assert_eq!(
+        notice,
+        "not switched: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`"
     );
     c.send("/status");
     let screen = c.screen();
