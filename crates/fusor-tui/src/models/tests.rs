@@ -8,16 +8,17 @@ use fusor_agent::{
     Answer, Answered, ApprovalRequest, Asker, FakeProvider, HeldProvider, LiveEvent, SwitchRequest,
 };
 use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};
-use fusor_protocol::{ModelRef, ProviderId};
+use fusor_protocol::{CacheTier, CompactionReason, LogEvent, ModelRef, ProviderId};
 use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table};
 use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::{Color, Modifier};
+use rust_decimal::Decimal;
 use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthStr;
 
-use super::{Cursor, Facts, Group, NAMES, groups, name, vendor_name};
+use super::{Cursor, Facts, Group, NAMES, WarningFacts, estimate, groups, name, vendor_name};
 use crate::app::{App, PromptInput};
 use crate::tests::{Env, chat, chat_sized, end, env, has, launch, rows};
 use crate::{Chat, TuiLaunch};
@@ -1262,7 +1263,7 @@ async fn a_too_large_row_is_tagged_and_keeps_its_enter_hint() {
     let screen = rendered(&c.app, 100, 13);
     assert!(screen[7].ends_with("$2 in / $10 out  too large"));
     assert_eq!(screen[12], FOOTER);
-    let detail = "claude-sonnet-5-5 · too large (6,021 of 5,000 tokens) · enter compacts first";
+    let detail = "claude-sonnet-5-5 · too large (6,021 of 5,000 tokens) · compacted first";
     assert_eq!(detail_for(&c.app, &model(Anthropic, SONNET_ID)), detail);
     assert_eq!(screen[10], detail);
     press(&mut c, KeyCode::Enter);
@@ -1311,7 +1312,7 @@ async fn a_limit_equal_to_the_size_is_too_large() {
     assert!(screen[7].ends_with("$2 in / $10 out  too large"));
     assert_eq!(
         screen[10],
-        "claude-sonnet-5-5 · too large (6,021 of 6,021 tokens) · enter compacts first"
+        "claude-sonnet-5-5 · too large (6,021 of 6,021 tokens) · compacted first"
     );
     limit.store(LARGE + 1, Ordering::Relaxed);
     let screen = rendered(&c.app, 100, 13);
@@ -1370,8 +1371,8 @@ async fn the_detail_forms_fit_96_columns_for_the_longest_bundled_id() {
     for (waiting, detail, width) in [
         (
             None,
-            "anthropic/claude-haiku-5.5 · too large (850,021 of 160,000 tokens) · enter compacts first",
-            89,
+            "anthropic/claude-haiku-5.5 · too large (850,021 of 160,000 tokens) · compacted first",
+            84,
         ),
         (
             Some(&haiku),
@@ -1434,7 +1435,7 @@ async fn a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis() {
     assert_eq!(screen[11], format!("{}…", &id[..95]));
     let whole = detail_for(&c.app, &model(Anthropic, &id));
     assert!(whole.starts_with(&format!("{id} · too large (")), "{whole}");
-    assert!(whole.ends_with(" of 0 tokens) · enter compacts first"));
+    assert!(whole.ends_with(" of 0 tokens) · compacted first"));
     close_picker(&mut c);
     c.quit().await;
 }
@@ -2559,4 +2560,635 @@ async fn the_columns_do_not_change_while_a_filter_is_typed() {
     close_picker(&mut c);
     c.quit().await;
     c2.quit().await;
+}
+
+const WARNING: [&str; 10] = [
+    "Change the lead to Sonnet 5.5?",
+    "Sonnet 5.5 may have no cache here: its first request may re-read everything.",
+    "",
+    "  History    412,000 tokens at $4.00 per million (1h cache write)",
+    "  Estimate   up to about $1.65 to re-read this history, then cached reads",
+    "  When       at the next request",
+    "  Sent to    Anthropic, as now",
+    "  Kept       for this session only",
+    "",
+    "enter change · c compact first, then change · esc keep Opus 5.5",
+];
+
+fn warning_rows(facts: &WarningFacts<'_>, width: u16, height: u16) -> Vec<String> {
+    let layout = facts.layout(width, height);
+    assert!(layout.lines.len() <= usize::from(height));
+    assert!(layout.lines.iter().all(|l| l.width() <= usize::from(width)));
+    layout.lines.iter().map(ToString::to_string).collect()
+}
+
+fn mock_warning<'a>(lead: &'a ModelRef, target: &'a ModelRef) -> WarningFacts<'a> {
+    WarningFacts {
+        lead,
+        target,
+        size: 412_000,
+        tier: CacheTier::H1,
+        estimate: estimate(&picker_prices().models[SONNET_ID], CacheTier::H1, 412_000),
+        limit: None,
+    }
+}
+
+#[test]
+fn the_estimate_uses_the_long_prompt_rate_past_its_threshold() {
+    let mut price = picker_prices().models.remove(SONNET_ID).unwrap();
+    let mut long = price.base.clone();
+    long.cache_write.insert(CacheTier::H1, Decimal::from(7));
+    price.long_prompt = Some((100, long));
+    let base = estimate(&price, CacheTier::H1, 100).unwrap();
+    assert_eq!(base.rate, Decimal::from(4));
+    assert_eq!(base.dollars, Decimal::new(400, 6));
+    assert!(!base.long);
+    let high = estimate(&price, CacheTier::H1, 101).unwrap();
+    assert_eq!(high.rate, Decimal::from(7));
+    assert_eq!(high.dollars, Decimal::new(707, 6));
+    assert!(high.long);
+    assert!(estimate(&price, CacheTier::Auto, 101).is_none());
+    let lead = model(Anthropic, OPUS_ID);
+    let target = model(Anthropic, SONNET_ID);
+    let mut facts = mock_warning(&lead, &target);
+    facts.size = 101;
+    facts.estimate = Some(high);
+    assert_eq!(
+        warning_rows(&facts, 80, 10)[3],
+        "  History    101 tokens at $7.00 per million (1h cache write, long prompt)"
+    );
+}
+
+#[test]
+fn the_warning_fits_10_rows_and_80_columns() {
+    let lead = model(Anthropic, OPUS_ID);
+    let target = model(Anthropic, SONNET_ID);
+    let mut facts = mock_warning(&lead, &target);
+    assert_eq!(warning_rows(&facts, 80, 10), WARNING);
+    let dense: Vec<_> = WARNING.into_iter().filter(|s| !s.is_empty()).collect();
+    for height in [8, 9] {
+        assert_eq!(warning_rows(&facts, 80, height), dense);
+    }
+    let longer = model(Anthropic, "thirteen-long");
+    facts.target = &longer;
+    assert_eq!(
+        warning_rows(&facts, 80, 10)[1],
+        "thirteen-long may have no cache here: its first request may re-read everything."
+    );
+    let mut price = picker_prices().models.remove(SONNET_ID).unwrap();
+    price
+        .base
+        .cache_write
+        .insert(CacheTier::Auto, Decimal::new(125, 3));
+    facts.size = 20_000;
+    facts.tier = CacheTier::Auto;
+    facts.estimate = estimate(&price, facts.tier, facts.size);
+    let screen = warning_rows(&facts, 80, 10);
+    assert_eq!(
+        screen[3],
+        "  History    20,000 tokens at $0.125 per million (cache write)"
+    );
+    assert_eq!(
+        screen[4],
+        "  Estimate   under $0.01 to re-read this history, then cached reads"
+    );
+
+    let routed = model(OpenRouter, "anthropic/claude-opus-5.5");
+    for (id, sent) in [
+        (
+            HAIKU_ROUTED,
+            "  Sent to    Anthropic through OpenRouter, as now",
+        ),
+        (
+            "openai/gpt-6-luna",
+            "  Sent to    OpenAI through OpenRouter",
+        ),
+    ] {
+        let other = model(OpenRouter, id);
+        let screen = warning_rows(&mock_warning(&routed, &other), 80, 10);
+        assert_eq!(screen[6], sent);
+        assert!(!has(&screen, "as well"));
+    }
+}
+
+#[tokio::test]
+async fn a_missing_rate_shows_cost_unknown_and_no_number() {
+    let lead = model(Anthropic, OPUS_ID);
+    let target = model(Anthropic, SONNET_ID);
+    let mut facts = mock_warning(&lead, &target);
+    let mut price = picker_prices().models.remove(SONNET_ID).unwrap();
+    price.base.cache_write.clear();
+    facts.estimate = estimate(&price, facts.tier, facts.size);
+    let screen = warning_rows(&facts, 80, 10);
+    assert_eq!(screen[3], "  History    412,000 tokens");
+    assert_eq!(screen[4], "  Estimate   cost unknown");
+    assert!(!has(&screen, "$"));
+
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![warning_turn(), end("done")]));
+    let mut l = picker_launch(&e, fake);
+    l.deps.prices.models.insert(SONNET_ID.into(), price);
+    let mut c = answered(l).await;
+    c.send(CHANGE);
+    let screen = rendered(&c.app, 80, 10);
+    assert_eq!(screen[3], "  History    30,021 tokens");
+    assert_eq!(screen[4], "  Estimate   cost unknown");
+    assert!(!has(&screen, "$"));
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    c.send("second");
+    c.idle().await;
+    check_record(&e, &c, true, None);
+    c.quit().await;
+}
+
+#[test]
+fn the_too_large_form_offers_compact_first_only() {
+    let lead = model(Anthropic, OPUS_ID);
+    let target = model(Anthropic, SONNET_ID);
+    let mut facts = mock_warning(&lead, &target);
+    facts.limit = Some(250_000);
+    let mut expected = WARNING;
+    expected[1] = "About 412,000 tokens here; Sonnet 5.5 takes 250,000. Compact first.";
+    expected[4] = "  Estimate   not shown: the conversation is compacted first";
+    expected[9] = "c compact first, then change · esc keep";
+    assert_eq!(warning_rows(&facts, 80, 10), expected);
+}
+
+fn warning_turn() -> Result<fusor_agent::ScriptedTurn, fusor_provider::ProviderError> {
+    let mut turn = end("large")?;
+    turn.usage.input = 30_000;
+    Ok(turn)
+}
+
+#[tokio::test]
+async fn a_warning_too_tall_for_the_area_is_written_above_it_with_its_answer_row_kept() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![warning_turn()]));
+    let mut c = chat_sized(picker_launch(&e, fake), 80, 6);
+    c.send("first");
+    c.idle().await;
+    c.send(CHANGE);
+    for _ in 0..2 {
+        c.draw().unwrap();
+        let above = c.committed();
+        assert_eq!(above.iter().filter(|s| s.trim() == WARNING[0]).count(), 1);
+        assert!(above.contains(
+            &"    History    30,021 tokens at $4.00 per million (1h cache write)".into()
+        ));
+        assert_eq!(
+            c.live_region(),
+            [
+                WARNING[0],
+                "  (shown in full above)",
+                WARNING[9],
+                "",
+                "",
+                ""
+            ]
+            .join("\n")
+        );
+    }
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+const CHANGE: &str = "/model claude-sonnet-5-5";
+
+async fn answered(l: TuiLaunch) -> Chat<TestBackend> {
+    let mut c = chat(l);
+    c.send("first");
+    c.idle().await;
+    c
+}
+
+async fn long_chat(e: &Env) -> Chat<TestBackend> {
+    answered(picker_launch(
+        e,
+        Arc::new(FakeProvider::new(vec![warning_turn()])),
+    ))
+    .await
+}
+
+fn pick_sonnet(c: &mut Chat<TestBackend>) {
+    c.send("/model");
+    press(c, KeyCode::Down);
+    press(c, KeyCode::Enter);
+}
+
+fn check_record(e: &Env, c: &Chat<TestBackend>, asked: bool, dollars: Option<Decimal>) {
+    let log = e.store.read_log(&c.id).unwrap();
+    let changes: Vec<_> = log
+        .iter()
+        .filter_map(|r| match &r.event {
+            LogEvent::ModelSwitch {
+                to,
+                confirmed,
+                estimate_usd,
+                ..
+            } => Some((to.model.as_str(), *confirmed, *estimate_usd)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(changes, [(SONNET_ID, asked, dollars)]);
+}
+
+#[tokio::test]
+async fn a_short_history_switches_without_asking() {
+    for first in [false, true] {
+        let e = env();
+        let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+        let mut l = picker_launch(&e, fake);
+        // Even a large fixed prefix needs no confirmation before the first reply.
+        l.deps.system = Some(vec![fusor_provider::SystemBlock {
+            text: "a".repeat(70_000),
+            cache: true,
+        }]);
+        let mut c = chat(l);
+        if first {
+            c.send("first");
+            c.idle().await;
+            assert_eq!(c.app.status.context, Some(100));
+        } else {
+            assert!(c.app.status.context.is_none());
+            assert!(c.app.ctl.as_ref().unwrap().switch.size() >= 20_000);
+        }
+        c.send(CHANGE);
+        assert!(c.app.warning.is_none());
+        assert!(c.committed().join("\n").replace("\n  ", " ").contains(
+            "model: anthropic:claude-sonnet-5-5 from the next request. It may have nothing cached here, so its first request may re-read the whole conversation."
+        ));
+        c.send("next");
+        c.idle().await;
+        check_record(&e, &c, false, None);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn the_skip_rule_reads_the_sessions_size_and_not_the_last_prompt() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end(&"x".repeat(70_000))]));
+    let mut c = answered(picker_launch(&e, fake)).await;
+    assert_eq!(c.app.status.context, Some(100));
+    assert!(c.app.ctl.as_ref().unwrap().switch.size() > 20_000);
+    c.send(CHANGE);
+    assert_eq!(rendered(&c.app, 80, 10)[0], WARNING[0]);
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_estimate_is_the_history_size_times_the_new_models_write_rate() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![warning_turn(), end("done")]));
+    let mut l = launch(&e, fake.clone(), None);
+    let price = l.deps.prices.models[OPUS_ID].clone();
+    l.deps.prices = picker_prices();
+    l.deps.prices.models.insert(SONNET_ID.into(), price);
+    let mut c = answered(l).await;
+    let size = c.app.ctl.as_ref().unwrap().switch.size();
+    assert_eq!(size, 30_021);
+    c.send(CHANGE);
+    let dollars = Decimal::from(size) * Decimal::from(10) / Decimal::from(1_000_000);
+    let mut expected = WARNING.map(str::to_owned);
+    expected[3] = "  History    30,021 tokens at $10.00 per million (1h cache write)".into();
+    expected[4] = format!(
+        "  Estimate   up to about {} to re-read this history, then cached reads",
+        crate::status::usd(dollars)
+    );
+    assert_eq!(rendered(&c.app, 80, 10), expected);
+    let dense: Vec<_> = expected.iter().filter(|s| !s.is_empty()).cloned().collect();
+    assert_eq!(rendered(&c.app, 80, 8), dense);
+    // The typed form must keep both rows of the answer under the pointer.
+    let narrow = rendered(&c.app, 60, 10);
+    assert_eq!(
+        &narrow[..4],
+        [
+            WARNING[0],
+            "  (shown in full above)",
+            "enter change · c compact first, then change · esc keep Opus",
+            "5.5",
+        ]
+    );
+    assert!(narrow[4..].iter().all(String::is_empty));
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.warning.is_none());
+    assert!(has(
+        &c.committed(),
+        "model: anthropic:claude-sonnet-5-5 from the next request."
+    ));
+    c.send("next");
+    c.idle().await;
+    assert_eq!(fake.requests()[1].model, SONNET_ID);
+    check_record(&e, &c, true, Some(dollars));
+    c.quit().await;
+}
+
+async fn compact_then_switch(e: &Env, mut c: Chat<TestBackend>, fake: &FakeProvider) {
+    press(&mut c, KeyCode::Char('c'));
+    assert!(c.app.warning.is_none() && c.app.picker.is_none());
+    assert!(c.committed().join("\n").replace("\n  ", "").contains(
+        "model: anthropic:claude-sonnet-5-5 from the next request, after the conversation is compacted on anthropic:claude-opus-5-5."
+    ));
+    c.send("second");
+    c.idle().await;
+    let requests = fake.requests();
+    let models: Vec<_> = requests.iter().map(|r| r.model.as_str()).collect();
+    assert_eq!(models, [OPUS_ID, OPUS_ID, SONNET_ID]);
+    let log = e.store.read_log(&c.id).unwrap();
+    let mut events = log.iter();
+    assert!(events.any(|r| matches!(
+        r.event,
+        LogEvent::CompactionStarted {
+            reason: CompactionReason::Requested,
+            ..
+        }
+    )));
+    assert!(events.any(|r| matches!(r.event, LogEvent::ModelSwitch { .. })));
+    check_record(e, &c, true, None);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_too_large_entry_opens_the_warning_with_compact_first_only() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        warning_turn(),
+        end("summary"),
+        end("done"),
+    ]));
+    let mut l = picker_launch(&e, fake.clone());
+    l.compact_at = Arc::new(|m| (m.model == SONNET_ID).then_some(25_000));
+    let mut c = answered(l).await;
+    c.send("/model");
+    press(&mut c, KeyCode::Down);
+    let picker = rendered(&c.app, 96, 13);
+    assert!(picker[7].ends_with("$2 in / $10 out  too large"));
+    assert_eq!(
+        picker[10],
+        "claude-sonnet-5-5 · too large (30,021 of 25,000 tokens) · compacted first"
+    );
+    let before = area(&mut c, 13);
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(area(&mut c, 13), before);
+    let screen = rendered(&c.app, 80, 13);
+    assert_eq!(
+        screen[1],
+        "About 30,021 tokens here; Sonnet 5.5 takes 25,000. Compact first."
+    );
+    assert_eq!(
+        screen[4],
+        "  Estimate   not shown: the conversation is compacted first"
+    );
+    assert_eq!(screen[9], "c compact first, then change · esc keep");
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(rendered(&c.app, 80, 13), screen);
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    compact_then_switch(&e, c, &fake).await;
+}
+
+#[tokio::test]
+async fn c_compacts_first_even_when_the_conversation_fits() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        warning_turn(),
+        end("summary"),
+        end("done"),
+    ]));
+    let mut c = answered(picker_launch(&e, fake.clone())).await;
+    c.send(CHANGE);
+    assert_eq!(
+        rendered(&c.app, 80, 10)[4],
+        "  Estimate   up to about $0.12 to re-read this history, then cached reads"
+    );
+    compact_then_switch(&e, c, &fake).await;
+}
+
+#[tokio::test]
+async fn esc_on_the_warning_returns_to_the_picker_on_the_same_row() {
+    let e = env();
+    let mut c = long_chat(&e).await;
+    c.send("/model");
+    press(&mut c, KeyCode::Down);
+    let before = rendered(&c.app, 80, 13);
+    assert!(before[7].starts_with("❯   4. Sonnet 5.5"));
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(rendered(&c.app, 80, 13)[0], WARNING[0]);
+    // With the picker's rows, even the wrapped warning fits without blank rows.
+    assert_eq!(
+        rendered(&c.app, 60, 13),
+        [
+            WARNING[0],
+            "Sonnet 5.5 may have no cache here: its first request may re-",
+            "read everything.",
+            "  History    30,021 tokens at $4.00 per million (1h cache wr",
+            "ite)",
+            "  Estimate   up to about $0.12 to re-read this history, then",
+            " cached reads",
+            WARNING[5],
+            WARNING[6],
+            WARNING[7],
+            "enter change · c compact first, then change · esc keep Opus",
+            "5.5",
+            "",
+        ]
+    );
+    for _ in 0..2 {
+        press(&mut c, KeyCode::Esc);
+        assert_eq!(rendered(&c.app, 80, 13), before);
+        assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    }
+    c.app.pause();
+    close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn esc_on_a_typed_warning_closes_it_and_changes_nothing() {
+    let e = env();
+    let mut c = long_chat(&e).await;
+    let before = c.committed();
+    c.send(CHANGE);
+    assert!(c.app.warning.is_some());
+    press(&mut c, KeyCode::Esc);
+    assert!(c.live_region().contains("ready ("));
+    assert_eq!(c.committed(), before);
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_typed_warning_re_creates_no_area() {
+    for (delegating, height) in [(false, 10), (true, 16)] {
+        let e = env();
+        let mut c = chat(picker_launch(
+            &e,
+            Arc::new(FakeProvider::new(vec![warning_turn()])),
+        ));
+        c.app.delegating = delegating;
+        c.send("first");
+        c.idle().await;
+        let before = area(&mut c, height);
+        c.send(CHANGE);
+        assert!(c.app.warning.is_some());
+        assert_eq!(area(&mut c, height), before);
+        press(&mut c, KeyCode::Esc);
+        assert_eq!(area(&mut c, height), before);
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn the_warning_owns_its_keys() {
+    let e = env();
+    let mut c = long_chat(&e).await;
+    c.send(CHANGE);
+    let before = rendered(&c.app, 80, 10);
+    assert_eq!(before[0], WARNING[0]);
+    c.type_str("sx/4");
+    c.on_event(Event::Paste("c\n".into()));
+    c.on_event(ctrl('d'));
+    press(&mut c, KeyCode::Up);
+    press(&mut c, KeyCode::Tab);
+    assert_eq!(rendered(&c.app, 80, 10), before);
+    assert!(c.app.editor.is_empty() && !c.app.quitting);
+    let mut rx = ask(&mut c.app);
+    c.type_str("c");
+    assert!(c.app.editor.is_empty() && c.app.warning.is_some());
+    c.app.pause();
+    c.draw().unwrap();
+    let live = c.live_region();
+    assert!(live.contains("Allow Bash?") && !live.contains(WARNING[0]));
+    press(&mut c, KeyCode::Char('y'));
+    assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
+    assert_eq!(rendered(&c.app, 80, 10), before);
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    c.end_run(&Ok(None));
+    assert!(c.app.warning.is_none());
+    c.app.ending = false;
+    c.quit().await;
+}
+
+async fn held_second(e: &Env) -> (Chat<TestBackend>, Arc<HeldProvider>) {
+    let mut larger = warning_turn().unwrap();
+    larger.usage.input = 60_000;
+    let held = Arc::new(HeldProvider::new(vec![warning_turn(), Ok(larger)]));
+    let mut l = launch(e, held.clone(), None);
+    l.deps.prices = picker_prices();
+    l.compact_at = Arc::new(|m| (m.model == SONNET_ID).then_some(50_000));
+    held.release();
+    let mut c = answered(l).await;
+    c.send("second");
+    c.pump_until(|_| held.requests().len() == 2).await;
+    c.send(CHANGE);
+    assert!(c.app.busy && c.app.warning.is_some());
+    (c, held)
+}
+
+#[tokio::test]
+async fn ctrl_c_on_the_warning_only_closes_it_whether_the_lead_is_idle_or_working() {
+    let e = env();
+    let mut c = long_chat(&e).await;
+    pick_sonnet(&mut c);
+    assert!(c.app.warning.is_some() && c.app.picker.is_some());
+    for _ in 0..2 {
+        c.on_event(ctrl('c'));
+        assert!(c.app.warning.is_none() && c.app.picker.is_none());
+        assert_eq!(c.app.notice, None);
+        assert!(!c.app.quitting && !c.app.interrupting);
+        assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    }
+    c.quit().await;
+
+    for close in [ctrl('c'), key(KeyCode::Esc)] {
+        let (mut c, _held) = held_second(&e).await;
+        for _ in 0..2 {
+            c.on_event(close.clone());
+            assert!(c.app.warning.is_none());
+            assert!(c.app.busy && !c.app.interrupting);
+            assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+        }
+        c.app.pause();
+        c.on_event(ctrl('c'));
+        assert!(c.app.interrupting);
+        c.idle().await;
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
+async fn a_resize_under_10_rows_closes_the_picker_and_the_warning_over_it() {
+    let e = env();
+    let mut c = long_chat(&e).await;
+    pick_sonnet(&mut c);
+    assert!(c.app.warning.is_some());
+    resize(&mut c, 9);
+    assert!(c.app.warning.is_none() && c.app.picker.is_none());
+    assert_eq!(
+        c.committed()
+            .join("\n")
+            .matches("The picker needs 10 rows; this terminal has 9. Use /model NAME.")
+            .count(),
+        1
+    );
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn the_warning_follows_the_session() {
+    let e = env();
+    let (mut c, held) = held_second(&e).await;
+    let before = rendered(&c.app, 80, 10);
+    assert_eq!(before[9], WARNING[9]);
+    let size = c.app.ctl.as_ref().unwrap().switch.size();
+    assert_eq!(
+        before[3],
+        format!(
+            "  History    {} tokens at $4.00 per million (1h cache write)",
+            super::separated(size)
+        )
+    );
+    held.release();
+    c.idle().await;
+    let after = rendered(&c.app, 80, 10);
+    assert_eq!(
+        after[3],
+        "  History    60,021 tokens at $4.00 per million (1h cache write)"
+    );
+    assert_eq!(after[9], "c compact first, then change · esc keep");
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+    assert_eq!(rendered(&c.app, 80, 10), after);
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_repeated_enter_cannot_confirm_a_typed_or_picked_warning_but_c_works() {
+    for pick in [false, true] {
+        let e = env();
+        let mut c = long_chat(&e).await;
+        if pick {
+            pick_sonnet(&mut c);
+        } else {
+            c.send(CHANGE);
+        }
+        for _ in 0..2 {
+            press(&mut c, KeyCode::Enter);
+            assert_eq!(rendered(&c.app, 80, 10)[0], WARNING[0]);
+            assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
+        }
+        press(&mut c, KeyCode::Char('c'));
+        assert!(c.app.warning.is_none() && c.app.picker.is_none());
+        assert_eq!(
+            c.app.ctl.as_ref().unwrap().waiting(),
+            Some(model(Anthropic, SONNET_ID))
+        );
+        c.quit().await;
+    }
 }

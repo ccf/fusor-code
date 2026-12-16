@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
-use fusor_protocol::{ModelRef, ProviderId};
+use fusor_protocol::{CacheTier, ModelRef, ProviderId};
 use fusor_provider::pricing::{ModelPrice, PriceTable};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -16,8 +16,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
 use crate::banner;
-use crate::commands::{self, Controls};
-use crate::render::draw_lines;
+use crate::commands::{self, Change, Controls};
+use crate::render::{LIVE_HEIGHT, draw_lines, wrap};
 
 pub(crate) const PICKER_FLOOR: u16 = 10;
 const MAX_WIDTH: u16 = 96;
@@ -105,6 +105,13 @@ fn vendor_name(vendor: &str) -> &str {
         "anthropic" => "Anthropic",
         "openai" => "OpenAI",
         other => other,
+    }
+}
+
+fn destination(model: &ModelRef) -> String {
+    match (model.provider, vendor(&model.model)) {
+        (OpenRouter, v) if !v.is_empty() => format!("{} through OpenRouter", vendor_name(v)),
+        _ => provider_name(model.provider).to_owned(),
     }
 }
 
@@ -287,6 +294,31 @@ fn filter_text(c: char) -> bool {
 }
 
 pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
+    if let (Some(warning), Some(ctl)) = (&app.warning, &app.ctl) {
+        if key.code == KeyCode::Esc {
+            app.warning = None;
+            app.wait_out(key);
+            return;
+        }
+        let facts = warning.facts(ctl);
+        let answer = match key.code {
+            KeyCode::Enter if key.modifiers.is_empty() && facts.limit.is_none() => {
+                Change::Enter(facts.estimate.map(|est| est.dollars))
+            }
+            KeyCode::Char('c' | 'C') if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                // An oversized conversation already compacts under compact_first.
+                Change::Compact {
+                    always: facts.limit.is_none(),
+                }
+            }
+            _ => return,
+        };
+        commands::request_change(app, warning.target.clone(), answer);
+        if app.warning.is_none() {
+            app.wait_out(key);
+        }
+        return;
+    }
     let (Some(picker), Some(ctl)) = (&mut app.picker, &app.ctl) else {
         return;
     };
@@ -455,14 +487,11 @@ impl<'a> Facts<'a> {
             return if waits {
                 format!("{id} · {WAITS} · {large}")
             } else {
-                format!("{id} · {large} · enter compacts first")
+                format!("{id} · {large} · compacted first")
             };
         }
         let info = info(price);
-        let destination = match (model.provider, vendor(id)) {
-            (OpenRouter, v) if !v.is_empty() => format!("{} through OpenRouter", vendor_name(v)),
-            _ => provider_name(model.provider).to_owned(),
-        };
+        let destination = destination(model);
         if waits {
             format!("{id} · {WAITS} · {info} · sent to {destination}")
         } else {
@@ -814,28 +843,233 @@ impl Picker {
     }
 }
 
-pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
-    let (Some(picker), Some(ctl)) = (&app.picker, &app.ctl) else {
-        return None;
+/// The picker stays in place behind a warning opened from its list.
+pub(crate) struct Warning {
+    target: ModelRef,
+    pub(crate) announced: bool,
+}
+
+struct Estimate {
+    rate: Decimal,
+    dollars: Decimal,
+    long: bool,
+}
+
+fn estimate(price: &ModelPrice, tier: CacheTier, size: u64) -> Option<Estimate> {
+    let (rates, long) = match &price.long_prompt {
+        Some((threshold, rates)) if size > *threshold => (rates, true),
+        _ => (&price.base, false),
     };
+    let rate = *rates.cache_write.get(&tier)?;
+    Some(Estimate {
+        rate,
+        dollars: Decimal::from(size) * rate / Decimal::from(1_000_000),
+        long,
+    })
+}
+
+/// One draw or key, using the same size for the limit and the estimate.
+struct WarningFacts<'a> {
+    lead: &'a ModelRef,
+    target: &'a ModelRef,
+    size: u64,
+    tier: CacheTier,
+    estimate: Option<Estimate>,
+    limit: Option<u64>,
+}
+
+impl Warning {
+    pub(crate) fn new(target: ModelRef) -> Self {
+        Self {
+            target,
+            announced: false,
+        }
+    }
+
+    fn facts<'a>(&'a self, ctl: &'a Controls) -> WarningFacts<'a> {
+        let facts = Facts::new(ctl);
+        let target = &self.target;
+        let tier = fusor_provider::cache::family(target.provider, &target.model)
+            .resolve((ctl.cache_intent)(target));
+        let price = facts.price(target);
+        WarningFacts {
+            lead: &ctl.model,
+            target,
+            size: facts.size,
+            tier,
+            estimate: price.and_then(|p| estimate(p, tier, facts.size)),
+            limit: price.and_then(|p| facts.too_large(target, p)),
+        }
+    }
+
+    pub(crate) fn rows(&self, ctl: &Controls) -> [String; 10] {
+        self.facts(ctl).rows()
+    }
+}
+
+struct WarningLayout {
+    lines: Vec<Line<'static>>,
+    fits: bool,
+}
+
+impl WarningFacts<'_> {
+    fn rows(&self) -> [String; 10] {
+        let target = name(self.target);
+        let size = separated(self.size);
+        let mut history = format!("{size} tokens");
+        if let Some(est) = &self.estimate {
+            let tier = match self.tier {
+                CacheTier::Auto => String::new(),
+                tier => format!("{} ", tier.as_str()),
+            };
+            let long = if est.long { ", long prompt" } else { "" };
+            let rate = est.rate.normalize();
+            let decimals = rate.scale().max(2) as usize;
+            history.push_str(&format!(
+                " at ${rate:.decimals$} per million ({tier}cache write{long})"
+            ));
+        }
+        let (subtitle, cost, answers) = if let Some(limit) = self.limit {
+            (
+                format!(
+                    "About {size} tokens here; {target} takes {}. Compact first.",
+                    separated(limit)
+                ),
+                "not shown: the conversation is compacted first".to_owned(),
+                "c compact first, then change · esc keep".to_owned(),
+            )
+        } else {
+            let cost = match &self.estimate {
+                None => "cost unknown".to_owned(),
+                Some(est) => {
+                    let amount = crate::status::usd(est.dollars);
+                    let amount = if amount == "<$0.01" {
+                        "under $0.01".to_owned()
+                    } else {
+                        format!("up to about {amount}")
+                    };
+                    format!("{amount} to re-read this history, then cached reads")
+                }
+            };
+            (
+                format!(
+                    "{target} may have no cache here: its first request may re-read everything."
+                ),
+                cost,
+                format!(
+                    "enter change · c compact first, then change · esc keep {}",
+                    name(self.lead)
+                ),
+            )
+        };
+        let mut sent = destination(self.target);
+        if self.target.provider != OpenRouter
+            || vendor(&self.target.model) == vendor(&self.lead.model)
+        {
+            sent.push_str(", as now");
+        }
+        [
+            format!("Change the lead to {target}?"),
+            subtitle,
+            String::new(),
+            format!("  History    {history}"),
+            format!("  Estimate   {cost}"),
+            "  When       at the next request".into(),
+            format!("  Sent to    {sent}"),
+            "  Kept       for this session only".into(),
+            String::new(),
+            answers,
+        ]
+    }
+
+    fn layout(&self, width: u16, height: u16) -> WarningLayout {
+        let width = width.min(MAX_WIDTH);
+        let height = usize::from(height);
+        let rows = self.rows();
+        let mut lines = Vec::new();
+        for (i, text) in rows[..9].iter().enumerate() {
+            if text.is_empty() {
+                lines.push(Line::default());
+            }
+            for row in wrap(text, width) {
+                let line = Line::from(row);
+                lines.push(match i {
+                    0 => line.bold(),
+                    1 => line.dim(),
+                    _ => line,
+                });
+            }
+        }
+        let mut answers = wrap(&rows[9], width);
+        if lines.len() + answers.len() > height {
+            lines.retain(|line| !line.spans.is_empty());
+        }
+        let fits = lines.len() + answers.len() <= height;
+        if !fits {
+            // Keep the answers even when they wrap over several rows.
+            lines.truncate(1);
+            lines.extend(
+                wrap("  (shown in full above)", width)
+                    .into_iter()
+                    .map(|s| Line::from(s).dim()),
+            );
+            if answers.len() > height {
+                let keys = if self.limit.is_some() {
+                    "c · esc"
+                } else {
+                    "enter · c · esc"
+                };
+                answers = wrap(keys, width);
+            }
+            lines.truncate(height.saturating_sub(answers.len()));
+        }
+        lines.extend(
+            answers
+                .into_iter()
+                .take(height)
+                .map(|s| Line::from(s).dim()),
+        );
+        WarningLayout { lines, fits }
+    }
+}
+
+pub(crate) fn warning_fits(app: &App, area: Rect) -> bool {
+    let (Some(warning), Some(ctl)) = (&app.warning, &app.ctl) else {
+        return true;
+    };
+    let height = app.overlay_rows().unwrap_or(LIVE_HEIGHT).min(area.height);
+    warning.facts(ctl).layout(area.width, height).fits
+}
+
+pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
+    let ctl = app.ctl.as_ref()?;
     let area = frame.area();
-    let (groups, height) = picker.visible_groups(ctl);
+    let (groups, height) = app
+        .picker
+        .as_ref()
+        .map_or((Vec::new(), LIVE_HEIGHT), |p| p.visible_groups(ctl));
     let height = height.min(area.height);
     let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
     panel.truncate(usize::from(area.height - height));
     draw_lines(&panel, frame.buffer_mut());
+    let rect = Rect {
+        y: area.y + panel.len() as u16,
+        width: area.width.min(MAX_WIDTH),
+        height,
+        ..area
+    };
+    if let Some(warning) = &app.warning {
+        let layout = warning.facts(ctl).layout(rect.width, height);
+        Paragraph::new(layout.lines).render(rect, frame.buffer_mut());
+        return None;
+    }
+    let picker = app.picker.as_ref()?;
     let style = if !app.colour_enabled {
         Style::new()
     } else if app.true_colour {
         Style::new().fg(banner::colour(banner::BLUE))
     } else {
         Style::new().fg(Color::Blue)
-    };
-    let rect = Rect {
-        y: area.y + panel.len() as u16,
-        width: area.width.min(MAX_WIDTH),
-        height,
-        ..area
     };
     let lines = picker.lines(&groups, ctl, rect.width, rect.height, style);
     if picker.filter_open {

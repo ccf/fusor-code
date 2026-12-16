@@ -952,6 +952,8 @@ impl<B: Backend + Clone> Chat<B> {
             .is_some_and(|r| diff::has_diff(&r.tool));
         if diff || !prompt_fits(&self.app, area) {
             self.app.announce_prompt();
+        } else if self.app.approvals.current().is_none() && !models::warning_fits(&self.app, area) {
+            self.app.announce_warning();
         }
         self.flush_transcript(area.width)?;
         let app = &self.app;

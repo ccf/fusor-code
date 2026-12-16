@@ -75,11 +75,12 @@ pub enum LiveEvent {
         to: ModelRef,
         undone: bool,
     },
-    /// The conversation did not fit. The lead stays on `kept`.
+    /// The conversation did not fit or compaction failed. The lead stays on `kept`.
     ModelSwitchDropped {
         to: ModelRef,
         kept: ModelRef,
         size: u64,
+        /// Zero when there was no limit to compare the size with.
         limit: u64,
         why: SwitchDrop,
     },

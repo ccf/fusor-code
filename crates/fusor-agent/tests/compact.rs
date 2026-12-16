@@ -746,6 +746,72 @@ async fn compact_first_runs_on_the_old_model_before_the_switch() {
 }
 
 #[tokio::test]
+async fn a_forced_compaction_runs_when_the_history_fits() {
+    let e = env();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut opts = compact_first(900 * AT, tx);
+    opts.after_first.as_mut().unwrap().compact_always = true;
+    let (mut s, fake) = session(&e, compact_first_script(), opts);
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].model, MODEL);
+    assert_eq!(reqs[1].model, MODEL);
+    assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+    assert_eq!(reqs[2].model, OTHER);
+    assert_eq!(
+        texts(&reqs[2].messages[0])[0],
+        "<fusor_summary>\nSUMMARY\n</fusor_summary>"
+    );
+    let log = events(&e.store, s.id());
+    let mut events = log.iter();
+    assert!(matches!(
+        events.find(|e| matches!(e, LogEvent::CompactionStarted { .. })),
+        Some(LogEvent::CompactionStarted {
+            reason: CompactionReason::Requested,
+            ..
+        })
+    ));
+    assert!(events.any(|e| matches!(e, LogEvent::HistoryReplaced { .. })));
+    assert!(events.any(|e| matches!(e, LogEvent::ModelSwitch { .. })));
+}
+
+#[tokio::test]
+async fn a_rejected_forced_compaction_with_no_limit_is_reported() {
+    let e = env();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let opts = Opts {
+        compact_at: None,
+        after_first: Some(SwitchRequest {
+            compact_first: true,
+            compact_always: true,
+            ..change(NO_WINDOW, None)
+        }),
+        live: Some(tx),
+        ..Opts::default()
+    };
+    let (mut s, fake) = session(&e, rejected_summary_script(), opts);
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+    assert_eq!(reqs[2].model, MODEL);
+    assert!(switches(&events(&e.store, s.id())).is_empty());
+    assert!(live_events(&mut rx).iter().any(|event| matches!(
+        event,
+        LiveEvent::ModelSwitchDropped {
+            to, kept, limit: 0, why: SwitchDrop::CompactionFailed, ..
+        } if *to == model(NO_WINDOW) && *kept == model(MODEL)
+    )));
+}
+
+#[tokio::test]
 async fn a_history_still_over_the_window_drops_the_change() {
     let e = env();
     let (tx, mut rx) = mpsc::unbounded_channel();

@@ -227,6 +227,26 @@ fn the_picker_lists_the_bundled_models_on_a_real_terminal() {
 }
 
 #[test]
+fn the_warning_is_answered_on_a_real_terminal() {
+    let answer = format!("{}\ndone", "x".repeat(69_995));
+    let mut rig = Rig::start(100, false, vec![reply(&answer)]);
+    rig.send("start\r");
+    rig.see("done");
+    rig.see("ready (");
+    rig.send("/model sonnet\r");
+    rig.see("Change the lead to Sonnet 5.5?");
+    rig.see("1h cache write");
+    rig.see("enter change");
+    // A different key ends the wait for a held Enter.
+    rig.send("\t\r");
+    rig.see("from the next request");
+    rig.see("ready (");
+    let history = rig.screen_with_history();
+    assert!(!history.contains("Change the lead to"), "{history}");
+    rig.quit();
+}
+
+#[test]
 fn under_10_rows_the_picker_says_so_on_a_real_terminal() {
     let mut rig = Rig::spawn(open_size(80, 8), false, vec![], false);
     rig.send("/model\r");

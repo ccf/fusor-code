@@ -85,7 +85,8 @@ pub struct App {
     /// What the slash commands act on, once the session exists.
     pub ctl: Option<Controls>,
     pub picker: Option<models::Picker>,
-    /// The key that just opened or closed the picker, and when: its repeat within [`PAUSE`]
+    pub warning: Option<models::Warning>,
+    /// The key that opened or closed the picker or warning: its repeat within [`PAUSE`]
     /// does nothing. A held Esc or a doubled Ctrl+C does not also interrupt the lead or arm
     /// the quit, and a doubled Enter neither chooses the row the picker opens on nor sends
     /// the draft after a pick.
@@ -163,6 +164,7 @@ impl App {
             status,
             ctl: None,
             picker: None,
+            warning: None,
             closed_by: None,
             rows: u16::MAX,
             cleared: false,
@@ -185,24 +187,34 @@ impl App {
         }
     }
 
+    fn overlay_open(&self) -> bool {
+        self.picker.is_some() || self.warning.is_some()
+    }
+
     pub fn overlay_rows(&self) -> Option<u16> {
-        self.picker.as_ref()?;
-        self.ctl.as_ref().map(models::picker_rows)
+        if self.picker.is_some() {
+            self.ctl.as_ref().map(models::picker_rows)
+        } else {
+            self.warning.as_ref().map(|_| crate::render::LIVE_HEIGHT)
+        }
     }
 
     pub fn close_overlay(&mut self) {
+        self.warning = None;
         self.picker = None;
     }
 
-    /// Enter opened the picker or kept its filter, and its repeat is not taken for a moment.
+    /// A held Enter must not choose a row or confirm a cost on the next screen.
     pub fn wait_out_enter(&mut self) {
         self.closed_by = Some((Instant::now(), KeyCode::Enter, false));
     }
 
-    /// Esc, Ctrl+C or the Enter of a pick closes the picker, and its repeat is not taken
-    /// for a moment.
     pub fn close_overlay_by(&mut self, key: KeyEvent) {
         self.close_overlay();
+        self.wait_out(key);
+    }
+
+    pub fn wait_out(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         self.closed_by = Some((Instant::now(), key.code, ctrl));
     }
@@ -251,7 +263,7 @@ impl App {
             crate::quit::on_key(self, key, ctrl);
             return;
         }
-        if ctrl && key.code == KeyCode::Char('c') && self.picker.is_some() {
+        if ctrl && key.code == KeyCode::Char('c') && self.overlay_open() {
             self.close_overlay_by(key);
             return;
         }
@@ -262,7 +274,7 @@ impl App {
         if self.guarded(now) && self.approvals.current().is_some() {
             // Restart the pause, but never type into a draft hidden by the picker.
             self.guard = Some(now);
-            if self.picker.is_some() {
+            if self.overlay_open() {
                 return;
             }
             self.files.close();
@@ -277,7 +289,7 @@ impl App {
             self.prompt_key(key, ctrl);
             return;
         }
-        if self.picker.is_some() {
+        if self.overlay_open() {
             models::on_key(self, key);
             return;
         }
@@ -496,6 +508,16 @@ impl App {
         }
     }
 
+    pub fn announce_warning(&mut self) {
+        if let (Some(warning), Some(ctl)) = (&mut self.warning, &self.ctl)
+            && !warning.announced
+        {
+            warning.announced = true;
+            self.transcript
+                .block(warning.rows(ctl).into_iter().map(Row::note));
+        }
+    }
+
     /// Writes the prompt on screen in full above the live region, once, for a prompt too tall
     /// for it or one that changes a file, whose diff goes under it.
     pub fn announce_prompt(&mut self) {
@@ -641,10 +663,10 @@ impl App {
         if self.guarded(now) {
             self.guard = Some(now);
         }
-        if let Some(picker) = &mut self.picker
-            && !matches!(self.prompt, PromptInput::Comment(_))
-        {
-            if self.approvals.current().is_none()
+        if self.overlay_open() && !matches!(self.prompt, PromptInput::Comment(_)) {
+            if self.warning.is_none()
+                && self.approvals.current().is_none()
+                && let Some(picker) = &mut self.picker
                 && let Some(ctl) = &self.ctl
             {
                 picker.paste(ctl, text);
@@ -942,8 +964,7 @@ impl App {
 
     /// The commands the popup offers for what is typed, while no prompt is on screen.
     pub fn popup(&self) -> Vec<(&'static str, &'static str)> {
-        if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.picker.is_some()
-        {
+        if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.overlay_open() {
             return Vec::new();
         }
         commands::popup(self.editor.text())
