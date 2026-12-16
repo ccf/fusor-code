@@ -108,7 +108,13 @@ pub(crate) fn load_or_create(fusor_dir: &Path) -> Result<String, HostIdError> {
     let result = written
         .map_err(io_at(&tmp))
         .and_then(|()| match fs::hard_link(&tmp, &path) {
-            Ok(()) => Ok(id),
+            Ok(()) => {
+                // Make the new name last through a power loss, or the next sign-in
+                // would make a different ID. A directory that cannot be synced is
+                // not an error: the ID is published and readable now.
+                let _ = File::open(fusor_dir).and_then(|dir| dir.sync_all());
+                Ok(id)
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read(&path),
             Err(error) => Err(io_at(&path)(error)),
         });
