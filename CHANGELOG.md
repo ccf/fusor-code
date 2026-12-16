@@ -11,6 +11,9 @@ Entries are written for people who use Fusor or script against it.
   threshold to the new model's window. If the conversation is too long, Fusor first
   compacts it on the model in use. If it still won't fit, Fusor keeps the current model.
   If the new model refuses its first request as too long, Fusor switches back and retries.
+  The change waits for the next request, and until then the status line shows it after the
+  model in use as `(NAME next request)`. Typing `/model` with the model in use cancels a
+  waiting change.
   Older versions of Fusor cannot read a session log after a model change or a requested compaction.
 
 ### Removed

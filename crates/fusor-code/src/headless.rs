@@ -915,6 +915,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         sidekick: _,
         cache_intent: _,
         compact_at: _,
+        auto_compact: _,
         cache_note: _,
         resumed: _,
         reconciled: _,

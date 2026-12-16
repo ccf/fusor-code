@@ -67,13 +67,38 @@ fn models(fake: &FakeProvider) -> Vec<String> {
     fake.requests().into_iter().map(|r| r.model).collect()
 }
 
+fn anthropic(name: &str) -> ModelRef {
+    ModelRef {
+        provider: ProviderId::Anthropic,
+        model: name.into(),
+    }
+}
+
+fn switched(from: &str, to: &str, undone: bool) -> LiveEvent {
+    LiveEvent::ModelSwitched {
+        from: anthropic(from),
+        to: anthropic(to),
+        undone,
+    }
+}
+
+/// Waits until the session has made `n` requests, with their events still in the channel.
+async fn requests_made(fake: &FakeProvider, n: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while fake.requests().len() < n {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn status_line_shows_mode_spend_and_sandbox_off() {
     let meter = Arc::new(SpendMeter::new(None, None));
     meter.charge("0.5".parse().unwrap());
     let mut status = Status {
         model: "claude-opus-5-5".into(),
-        next: None,
         effort: "medium".into(),
         window: Some(1_000),
         context: Some(250),
@@ -128,8 +153,9 @@ async fn model_switch_applies_to_the_next_request() {
         "{screen}"
     );
     assert!(
-        screen.replace("\n  ", "").contains(
-            "It has nothing cached here, so its first request re-reads the whole conversation."
+        screen.replace("\n  ", " ").contains(
+            "It may have nothing cached here, so its first request may re-read the whole \
+             conversation."
         ),
         "{screen}"
     );
@@ -208,7 +234,13 @@ async fn choosing_the_model_in_use_cancels_a_waiting_change() {
         "{screen}"
     );
     assert!(screen.contains("is cancelled"), "{screen}");
-    assert!(c.app.ctl.as_ref().unwrap().switch.waiting().is_none());
+    // Only the change to OTHER warned about the cache.
+    assert_eq!(screen.matches("cached here").count(), 1, "{screen}");
+    // The session gets the model in use as a request, which it drops as a no-op.
+    assert_eq!(
+        c.app.ctl.as_ref().unwrap().switch.waiting(),
+        Some(anthropic(FIRST))
+    );
     c.send(&format!("/model {FIRST}"));
     assert!(
         c.screen()
@@ -242,22 +274,19 @@ async fn choose_original_with_queued_event(replace: bool) {
     c.send(&format!("/model {OTHER}"));
     c.send("first");
     // The session sends ModelSwitched before making the request. Leave it in the channel.
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while fake.requests().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    requests_made(&fake, 1).await;
     assert_eq!(models(&fake), [OTHER]);
     if replace {
         c.send(&format!("/model {third}"));
     }
     c.send(&format!("/model {FIRST}"));
     c.idle().await;
+    // The event says the session is on OTHER, and the request to go back still waits.
     let live = c.live_region();
-    assert!(live.contains(FIRST) && !live.contains(OTHER), "{live}");
-    assert!(!live.contains("next request"), "{live}");
+    assert!(
+        live.contains(&format!("{OTHER} ({FIRST} next request)")),
+        "{live}"
+    );
     c.send("/status");
     let screen = c.screen();
     assert!(
@@ -265,13 +294,159 @@ async fn choose_original_with_queued_event(replace: bool) {
         "{screen}"
     );
     assert!(
-        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        screen.contains(&format!("model: anthropic:{OTHER} · effort")),
+        "{screen}"
+    );
+    assert!(
+        screen.contains(&format!("next: anthropic:{FIRST}, from the next request")),
         "{screen}"
     );
     c.send("second");
     c.idle().await;
     assert_eq!(models(&fake), [OTHER, FIRST]);
-    assert!(!c.live_region().contains("next request"));
+    let live = c.live_region();
+    assert!(
+        live.contains(FIRST) && !live.contains("next request"),
+        "{live}"
+    );
+    c.quit().await;
+}
+
+/// The session drops a request for the model it is on without an event.
+#[tokio::test]
+async fn a_dropped_no_op_does_not_leave_a_change_waiting_on_the_status_line() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        end("one"),
+        end("two"),
+        end("three"),
+    ]));
+    let mut c = chat(launch_with_other(&e, fake.clone()));
+    c.send(&format!("/model {OTHER}"));
+    c.send("first");
+    requests_made(&fake, 1).await;
+    // Handled before the "now OTHER" event is read.
+    c.send(&format!("/model {FIRST}"));
+    c.idle().await;
+    c.send(&format!("/model {OTHER}"));
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("staying on anthropic:{OTHER}")),
+        "{screen}"
+    );
+    let line = c.app.status_line();
+    assert!(
+        line.contains(OTHER) && !line.contains("next request"),
+        "{line}"
+    );
+    for text in ["second", "third"] {
+        c.send(text);
+        c.idle().await;
+        let line = c.app.status_line();
+        assert!(
+            line.contains(OTHER) && !line.contains("next request"),
+            "{line}"
+        );
+    }
+    assert_eq!(models(&fake), [OTHER, OTHER, OTHER]);
+    c.quit().await;
+}
+
+/// The session undoes a change and drops the request to go back as a no-op, while the
+/// undo's event is still in the channel.
+#[tokio::test]
+async fn a_choice_made_before_an_undo_is_shown_waits_on_the_status_line() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut c = chat(launch_with_other(&e, fake));
+    let taken = |c: &Chat<TestBackend>| c.app.ctl.as_ref().unwrap().switch.cancel();
+    c.send(&format!("/model {OTHER}"));
+    assert!(taken(&c));
+    c.on_live(switched(FIRST, OTHER, false));
+    // OTHER's first request is in flight.
+    c.send(&format!("/model {FIRST}"));
+    // OTHER refused it: the session is back on FIRST and has dropped the no-op.
+    assert!(taken(&c));
+    c.send(&format!("/model {OTHER}"));
+    c.on_live(switched(OTHER, FIRST, true));
+    let line = c.app.status_line();
+    assert!(
+        line.contains(&format!("{FIRST} ({OTHER} next request)")),
+        "{line}"
+    );
+    assert!(taken(&c));
+    c.on_live(switched(FIRST, OTHER, false));
+    let line = c.app.status_line();
+    assert!(
+        line.contains(OTHER) && !line.contains(FIRST) && !line.contains("next request"),
+        "{line}"
+    );
+    c.quit().await;
+}
+
+/// Each choice replaces the one before, and the session is on a model the screen has yet
+/// to show.
+#[tokio::test]
+async fn choices_made_before_a_change_is_shown_end_on_the_last_one() {
+    const THIRD: &str = "claude-haiku-5-5";
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));
+    let mut l = launch_with_other(&e, fake.clone());
+    let price = l.deps.prices.models[OTHER].clone();
+    l.deps.prices.models.insert(THIRD.into(), price);
+    let mut c = chat(l);
+    c.send(&format!("/model {OTHER}"));
+    c.send("first");
+    requests_made(&fake, 1).await;
+    for name in [FIRST, THIRD, FIRST] {
+        c.send(&format!("/model {name}"));
+    }
+    c.idle().await;
+    let line = c.app.status_line();
+    assert!(
+        line.contains(&format!("{OTHER} ({FIRST} next request)")),
+        "{line}"
+    );
+    c.send("second");
+    c.idle().await;
+    assert_eq!(models(&fake), [OTHER, FIRST]);
+    let line = c.app.status_line();
+    assert!(
+        line.contains(FIRST) && !line.contains(OTHER) && !line.contains("next request"),
+        "{line}"
+    );
+    c.quit().await;
+}
+
+/// A rejected summary's drop is read after its replacement, for the same model, was applied.
+#[tokio::test]
+async fn a_drop_read_after_its_replacement_was_taken_does_not_hide_the_change() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+    let mut c = chat(launch_with_other(&e, fake));
+    c.send(&format!("/model {OTHER}"));
+    c.send(&format!("/model {OTHER}"));
+    // The session took the replacement before either event is read.
+    assert!(c.app.ctl.as_ref().unwrap().switch.cancel());
+    c.on_live(LiveEvent::ModelSwitchDropped {
+        to: anthropic(OTHER),
+        kept: anthropic(FIRST),
+        size: 6_000,
+        limit: 5_000,
+        why: SwitchDrop::CompactionFailed,
+    });
+    c.on_live(switched(FIRST, OTHER, false));
+    let line = c.app.status_line();
+    assert!(
+        line.contains(OTHER) && !line.contains(FIRST) && !line.contains("next request"),
+        "{line}"
+    );
+    c.send("/status");
+    let screen = c.screen();
+    assert!(
+        screen.contains(&format!("model: anthropic:{OTHER} · effort")),
+        "{screen}"
+    );
     c.quit().await;
 }
 
@@ -466,6 +641,28 @@ async fn the_status_line_goes_back_when_a_change_is_undone() {
     c.quit().await;
 }
 
+/// A launch on a model with no known window says the same.
+#[tokio::test]
+async fn a_change_to_a_model_with_no_threshold_says_compaction_is_off() {
+    for auto_compact in [true, false] {
+        let e = env();
+        let fake = Arc::new(FakeProvider::new(vec![end("one")]));
+        let mut l = launch_with_other(&e, fake);
+        l.auto_compact = auto_compact;
+        let mut c = chat(l);
+        c.send(&format!("/model {OTHER}"));
+        c.send("first");
+        c.idle().await;
+        let lines = c.committed();
+        assert!(
+            has(&lines, &format!("model: now anthropic:{OTHER}")),
+            "{lines:?}"
+        );
+        assert_eq!(has(&lines, "Compaction is off"), auto_compact, "{lines:?}");
+        c.quit().await;
+    }
+}
+
 /// A change's event can still be in the channel when a later `/model` names another model.
 #[tokio::test]
 async fn an_older_change_does_not_replace_a_newer_choice_on_the_status_line() {
@@ -480,18 +677,14 @@ async fn an_older_change_does_not_replace_a_newer_choice_on_the_status_line() {
     c.idle().await;
     c.send(&format!("/model {NEWER}"));
     assert!(c.live_region().contains(NEWER), "{}", c.screen());
-    let model = |name: &str| ModelRef {
-        provider: ProviderId::Anthropic,
-        model: name.into(),
-    };
-    c.on_live(LiveEvent::ModelSwitched {
-        from: model("claude-opus-5-5"),
-        to: model(OTHER),
-        undone: false,
-    });
+    c.on_live(switched(FIRST, OTHER, false));
     c.draw().unwrap();
+    // The session is on OTHER, whatever was chosen since. The newer choice still waits.
     let live = c.live_region();
-    assert!(live.contains(NEWER) && !live.contains(OTHER), "{live}");
+    assert!(
+        live.contains(&format!("{OTHER} ({NEWER} next request)")),
+        "{live}"
+    );
     let screen = c.screen();
     assert!(
         screen.contains(&format!("model: now anthropic:{OTHER}")),
@@ -500,7 +693,7 @@ async fn an_older_change_does_not_replace_a_newer_choice_on_the_status_line() {
     c.send("/status");
     let screen = c.screen();
     assert!(
-        screen.contains(&format!("model: anthropic:{FIRST} · effort")),
+        screen.contains(&format!("model: anthropic:{OTHER} · effort")),
         "{screen}"
     );
     assert!(

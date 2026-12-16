@@ -146,6 +146,7 @@ pub(crate) fn launch(
         cache_note: None,
         cache_intent: Arc::new(|_| CacheIntent::Long),
         compact_at: Arc::new(|_| None),
+        auto_compact: false,
         resume: None,
         update_notice: None,
         version: "test",
@@ -1563,7 +1564,7 @@ fn an_idle_chat_shows_no_spark() {
 fn a_busy_chat_leads_its_status_with_the_spark() {
     let e = env();
     let (mut a, _rx) = app(&e);
-    let facts = a.status.facts().join(" · ");
+    let facts = a.status.facts(None).join(" · ");
     type_into(&mut a, "start");
     press(&mut a, key(KeyCode::Enter));
     assert_eq!(

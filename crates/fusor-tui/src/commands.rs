@@ -23,11 +23,6 @@ pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 pub struct Controls {
     /// The lead's model in use.
     pub model: ModelRef,
-    /// The latest choice, until the session reports what happened to it.
-    pub waiting: Option<ModelRef>,
-    /// An earlier choice left the session's slot before its replacement was typed.
-    /// Cancelling the replacement alone may no longer keep the model on screen.
-    pub superseded: bool,
     pub switch: ModelSwitch,
     pub tool_cwd: ToolCwd,
     /// The supervisor, which switches the mode for the lead and later tasks and journals it.
@@ -43,6 +38,16 @@ pub struct Controls {
     pub text: TuiText,
     pub cache_intent: crate::TierChoice,
     pub compact_at: crate::CompactAt,
+    /// Whether the session compacts at a threshold when the model's window is known.
+    pub auto_compact: bool,
+}
+
+impl Controls {
+    /// The change the session has yet to make, read from the session each time: a copy
+    /// kept here could disagree with it for good. A request for the model in use is none.
+    pub fn waiting(&self) -> Option<ModelRef> {
+        self.switch.waiting().filter(|w| *w != self.model)
+    }
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
@@ -168,7 +173,7 @@ fn no_session(app: &mut App) {
 }
 
 fn model(app: &mut App, arg: &str) {
-    let Some(ctl) = &mut app.ctl else {
+    let Some(ctl) = &app.ctl else {
         return no_session(app);
     };
     if arg.is_empty() {
@@ -176,7 +181,7 @@ fn model(app: &mut App, arg: &str) {
             "model: {} · /model NAME switches it from the next request",
             ctl.model
         );
-        if let Some(next) = &ctl.waiting {
+        if let Some(next) = ctl.waiting() {
             line.push_str(&format!(" · {next} waits for the next request"));
         }
         app.transcript.aside_note(&line);
@@ -198,22 +203,7 @@ fn model(app: &mut App, arg: &str) {
         ));
         return;
     }
-    if next == ctl.model {
-        let Some(other) = ctl.waiting.take() else {
-            app.transcript.aside_note(&format!("model: already {next}"));
-            return;
-        };
-        app.status.next = None;
-        if ctl.switch.cancel() && !ctl.superseded {
-            app.transcript.aside_note(&format!(
-                "model: staying on {next}; the change to {other} is cancelled"
-            ));
-            return;
-        }
-        // The session took this choice or an earlier one. Ask for the displayed
-        // model again in case the change took effect before we saw its event.
-    }
-    let previous_taken = ctl.waiting.is_some() && ctl.switch.waiting().is_none();
+    let replaced = ctl.waiting();
     let request = SwitchRequest {
         compact_first: true,
         profile: Some(ctl.profile.clone()),
@@ -227,16 +217,20 @@ fn model(app: &mut App, arg: &str) {
         app.notice = Some(format!("not switched: {e}"));
         return;
     }
-    app.transcript.aside_note(&format!(
-        "model: {next} from the next request. It has nothing cached here, so its first \
-         request re-reads the whole conversation."
-    ));
-    // A request for the model already in use is a no-op, with no event to clear it.
-    if next != ctl.model {
-        ctl.superseded |= previous_taken;
-        app.status.next = Some(next.model.clone());
-        ctl.waiting = Some(next);
-    }
+    // The model on screen is requested too, never only cancelled: the session drops the
+    // request when it is on that model, and goes back to it when a change took effect
+    // before its event was shown.
+    let note = if next != ctl.model {
+        format!(
+            "model: {next} from the next request. It may have nothing cached here, so its \
+             first request may re-read the whole conversation."
+        )
+    } else if let Some(other) = replaced {
+        format!("model: staying on {next}; the change to {other} is cancelled")
+    } else {
+        format!("model: already {next}")
+    };
+    app.transcript.aside_note(&note);
 }
 
 fn permissions(app: &mut App, arg: &str) {
@@ -348,7 +342,7 @@ fn status(app: &mut App) {
         format!("session: {}", ctl.lock.id()),
         format!("model: {} · effort {}", ctl.model, s.effort),
     ];
-    if let Some(next) = &ctl.waiting {
+    if let Some(next) = ctl.waiting() {
         lines.push(format!("next: {next}, from the next request"));
     }
     lines.extend([

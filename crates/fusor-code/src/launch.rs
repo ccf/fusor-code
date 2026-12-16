@@ -165,6 +165,9 @@ pub(crate) struct Launch {
     pub cache_intent: fusor_tui::TierChoice,
     /// The compaction threshold for a model selected with `/model`.
     pub compact_at: fusor_tui::CompactAt,
+    /// Whether automatic compaction is on, for a `/model` change to a model with no known
+    /// window to say that compaction is off.
+    pub auto_compact: bool,
     /// Explains a named cache tier the selected model cannot use.
     pub cache_note: Option<String>,
     /// Whether `deps.session` is an earlier session reopened, to continue it.
@@ -830,6 +833,7 @@ async fn prepare_resuming(
             let window = switch_prices.lookup_ref(m).and_then(|p| p.context_window);
             fusor_agent::compact_at(window, auto_compact, auto_window)
         }),
+        auto_compact,
         resumed: resume.is_some(),
         reconciled,
     })
@@ -1913,6 +1917,13 @@ mod tests {
             (launch.compact_at)(&launch.cfg.model),
             launch.cfg.compact_at
         );
+        // A model with no known window gets none, and the chat can tell why.
+        let unknown = ModelRef {
+            model: "no-such-model".into(),
+            ..launch.cfg.model.clone()
+        };
+        assert_eq!((launch.compact_at)(&unknown), None);
+        assert!(launch.auto_compact);
     }
 
     #[tokio::test(flavor = "multi_thread")]

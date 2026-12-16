@@ -96,6 +96,9 @@ pub struct TuiLaunch {
     pub cache_intent: TierChoice,
     /// The automatic compaction threshold for a model selected with `/model`.
     pub compact_at: CompactAt,
+    /// Whether automatic compaction is on. A change to a model with no known window then
+    /// says that compaction is off, as launch does.
+    pub auto_compact: bool,
     /// A startup note when a named cache tier is unavailable on a chosen model.
     pub cache_note: Option<String>,
     /// The session to continue, which `deps.session` holds reopened; `None` starts one.
@@ -542,6 +545,7 @@ impl<B: Backend + Clone> Chat<B> {
             text,
             cache_intent,
             compact_at,
+            auto_compact,
             cache_note,
             resume,
             update_notice,
@@ -568,7 +572,6 @@ impl<B: Backend + Clone> Chat<B> {
         )));
         let status = Status {
             model: cfg.model.model.clone(),
-            next: None,
             effort: serde_json::to_value(cfg.effort)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
@@ -674,8 +677,6 @@ impl<B: Backend + Clone> Chat<B> {
         let id = *session.id();
         app.ctl = Some(commands::Controls {
             model,
-            waiting: None,
-            superseded: false,
             switch: session.model_switch(),
             tool_cwd: session.tool_cwd(),
             sup: sup.clone(),
@@ -688,6 +689,7 @@ impl<B: Backend + Clone> Chat<B> {
             text,
             cache_intent,
             compact_at,
+            auto_compact,
         });
         let c = cancel.clone();
         let session = tokio::spawn(async move {
