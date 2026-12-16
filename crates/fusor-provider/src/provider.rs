@@ -10,6 +10,8 @@ use futures::stream::BoxStream;
 use reqwest::header::HeaderMap;
 use url::Url;
 
+use crate::Destination;
+
 /// One block of the system prompt. `cache: true` puts a cache breakpoint after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemBlock {
@@ -23,6 +25,9 @@ pub struct ModelRequest {
     pub model: String,
     pub system: Vec<SystemBlock>,
     pub messages: Vec<Message>,
+    /// The destination that produced each message, index for index with `messages`. `None`,
+    /// or no entry, for a message no model produced. Such a message is sent as it is.
+    pub origins: Vec<Option<Destination>>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: u32,
     pub effort: Effort,

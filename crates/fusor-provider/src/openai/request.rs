@@ -25,6 +25,38 @@ pub const ITEM_ID_KEY: &str = "openai_item_id";
 /// against https://developers.openai.com/api/docs/guides/tools-apply-patch on 2026-11-16.
 pub const APPLY_PATCH: &str = "apply_patch";
 
+/// The operations an `apply_patch` call can hold, each with whether it needs a `diff`.
+/// A copy of the tool's own rules (`fusor-tools`, `src/apply_patch.rs`: its `Op` enum and
+/// input schema), which this crate cannot depend on; `fusor-agent`'s
+/// `tests/patch_operation.rs` checks the two agree. OpenAI's native form gives a diff to
+/// create and update a file, and none to delete one.
+pub const PATCH_OPERATIONS: &[(&str, bool)] = &[
+    ("create_file", true),
+    ("update_file", true),
+    ("delete_file", false),
+];
+
+/// Whether `input` is an `apply_patch` operation the tool would take: an object whose
+/// `type` is in [`PATCH_OPERATIONS`], with a string `path`, a string `diff` where the
+/// operation needs one (and a string one if present where it does not), and no other field.
+pub fn is_patch_operation(input: &Value) -> bool {
+    let Some(fields) = input.as_object() else {
+        return false;
+    };
+    let op = fields.get("type").and_then(Value::as_str);
+    let Some(&(_, needs_diff)) = PATCH_OPERATIONS.iter().find(|(name, _)| Some(*name) == op) else {
+        return false;
+    };
+    let diff = match fields.get("diff") {
+        Some(d) => d.is_string(),
+        None => !needs_diff,
+    };
+    diff && fields.get("path").is_some_and(Value::is_string)
+        && fields
+            .keys()
+            .all(|k| ["type", "path", "diff"].contains(&k.as_str()))
+}
+
 /// The highest `reasoning.effort` each model accepts, from its model page. A model not
 /// listed gets at most `high`, which every reasoning model accepts.
 const HIGHEST_EFFORT: &[(&str, Effort)] = &[
@@ -85,11 +117,15 @@ fn with_id(mut item: Value, extra: &Map<String, Value>) -> Value {
 /// (a reasoning item) is sent exactly as received. Anthropic thinking blocks have no
 /// Responses form and are left out. Only the key path sends native `apply_patch` calls.
 /// `patch_calls` collects those calls' ids so their results can be told apart.
+/// A patch call another destination made (`foreign`) is native only when its input is an
+/// operation the tool takes ([`is_patch_operation`]): one cut off or malformed there goes as
+/// a function call, so OpenAI never sees a native call that fails its own checks.
 fn push_items(
     m: &Message,
     items: &mut Vec<Value>,
     patch_calls: &mut HashSet<String>,
     native: bool,
+    foreign: bool,
 ) {
     let role = match m.role {
         Role::User => "user",
@@ -116,7 +152,7 @@ fn push_items(
                 name,
                 input,
                 extra,
-            } if native && name == APPLY_PATCH => {
+            } if native && name == APPLY_PATCH && (!foreign || is_patch_operation(input)) => {
                 patch_calls.insert(id.clone());
                 items.push(with_id(
                     json!({"type": "apply_patch_call", "call_id": id, "status": "completed",
@@ -198,8 +234,10 @@ pub(super) fn build(req: &ModelRequest, wire: Wire) -> (Value, RequestCache) {
         .join("\n\n");
     let mut input = Vec::new();
     let mut patch_calls = HashSet::new();
-    for m in &req.messages {
-        push_items(m, &mut input, &mut patch_calls, wire == Wire::Key);
+    let (messages, foreign) = crate::view::attributed(req, ProviderId::OpenAi);
+    for (i, m) in messages.iter().enumerate() {
+        let foreign = foreign.get(i).is_some_and(|f| *f);
+        push_items(m, &mut input, &mut patch_calls, wire == Wire::Key, foreign);
     }
     let tools: Vec<Value> = req
         .tools

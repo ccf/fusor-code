@@ -487,6 +487,8 @@ pub struct Session {
     specs: Vec<ToolSpec>,
     prefix_len: usize,
     history: Vec<Message>,
+    /// The destination of each reply, aligned with history through compaction and resume.
+    origins: Vec<Option<Destination>>,
     /// The history's last user message carries text a person typed, which the messages
     /// do not say. Set as each user message joins the history; a run's prompt is the
     /// first to, so a resumed history needs none read from its log.
@@ -705,6 +707,7 @@ impl Session {
             lock,
             ctx,
             history: std::mem::take(&mut replay.history),
+            origins: replay.origins,
             spoke: false,
             outbox: Vec::new(),
             outbox_instructions: Vec::new(),
@@ -1108,10 +1111,15 @@ impl Session {
                 continue;
             }
 
+            if let Err(e) = attributed(self.history.len(), self.origins.len()) {
+                tracing::error!(error = %e, "ending the session");
+                return Ok(stopped_by(e.class));
+            }
             let req = ModelRequest {
                 model: self.cfg.model.model.clone(),
                 system: self.system.clone(),
                 messages: self.history.clone(),
+                origins: self.origins.clone(),
                 tools: self.specs.clone(),
                 max_tokens: self.cfg.max_tokens,
                 effort: self.cfg.effort,
@@ -1335,6 +1343,7 @@ impl Session {
             self.trial = None;
             let request = self.request_meta(&req)?;
             self.history.push(message.clone());
+            self.origins.push(Some(Destination::of(&self.cfg.model)));
             self.publish_size();
             self.log(&LogEvent::ModelTurn {
                 model: req.model,
@@ -1553,6 +1562,11 @@ impl Session {
         if self.meter.exhausted() {
             return Ok(Compacted::Rejected);
         }
+        // No summary is asked for either. The next request ends the session.
+        if let Err(e) = attributed(self.history.len(), self.origins.len()) {
+            tracing::error!(error = %e, "compaction rejected");
+            return Ok(Compacted::Rejected);
+        }
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         self.log(&LogEvent::CompactionStarted {
             reason,
@@ -1561,10 +1575,13 @@ impl Session {
         self.show(LiveEvent::CompactionStarted { reason });
         let mut messages = self.history[..n].to_vec();
         messages.push(instruction());
+        let mut origins = self.origins[..n].to_vec();
+        origins.push(None);
         let req = ModelRequest {
             model: self.cfg.model.model.clone(),
             system: self.system.clone(),
             messages,
+            origins,
             tools: self.specs.clone(),
             max_tokens: self.cfg.max_tokens,
             effort: self.cfg.effort,
@@ -1681,7 +1698,13 @@ impl Session {
         // the flag true to its meaning. After a summary of the whole history it cannot be
         // observed: that history holds no tool result, so it is a start whoever spoke.
         self.spoke &= n < self.history.len();
-        replace_history(&mut self.history, &mut self.placed, n, message);
+        replace_history(
+            &mut self.history,
+            &mut self.origins,
+            &mut self.placed,
+            n,
+            message,
+        );
         self.prompt_tokens = 0;
         self.last_ok = 0;
         self.publish_size();
@@ -2135,6 +2158,7 @@ impl Session {
             self.spoke = !typed.is_empty();
         }
         self.history.push(message);
+        self.origins.push(None);
         self.publish_size();
         Ok(())
     }
@@ -2345,6 +2369,25 @@ async fn stream_turn(
     })
 }
 
+/// Refuses to build a request unless every history message has its origin entry. One
+/// entry missing would file each later reply under its neighbour's destination, and the
+/// view would then send a provider another's opaque data, or withhold its own. The
+/// history is not sent: the error is of the class no retry follows.
+fn attributed(messages: usize, origins: usize) -> Result<(), ProviderError> {
+    if messages == origins {
+        return Ok(());
+    }
+    Err(ProviderError {
+        class: ErrorClass::Invalid,
+        status: None,
+        message: format!(
+            "internal error: {messages} history messages have {origins} origins; not sent"
+        )
+        .into(),
+        usage: None,
+    })
+}
+
 /// The outcome for an error `with_retries` gave up on. Any rate limit it returns waited
 /// past its budget, or the session may not wait (a sidekick's), so the session pauses.
 fn stopped_by(class: ErrorClass) -> TurnOutcome {
@@ -2440,6 +2483,26 @@ mod tests {
         Message {
             role,
             content: vec![text(t.into())],
+        }
+    }
+
+    #[test]
+    fn a_history_and_origins_of_different_lengths_fail_the_request() {
+        for n in [0, 1, 7] {
+            assert_eq!(attributed(n, n), Ok(()));
+        }
+        for (messages, origins) in [(3, 2), (2, 3), (1, 0), (0, 1)] {
+            let e = attributed(messages, origins).unwrap_err();
+            assert_eq!(e.class, ErrorClass::Invalid);
+            assert!(e.message.starts_with("internal error: "), "{e}");
+            // Not sent again, and the session ends: it does not pause to try later.
+            assert_eq!(retry_action(&e.class), RetryAction::Fail);
+            assert_eq!(
+                stopped_by(e.class),
+                TurnOutcome::Failed {
+                    class: ErrorClass::Invalid
+                }
+            );
         }
     }
 

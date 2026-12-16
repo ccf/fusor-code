@@ -37,7 +37,10 @@ use crate::provider::{
 
 use plan::PlanAccess;
 pub use plan::{PlanStop, PlanTokenSource};
-pub use request::{APPLY_PATCH, ITEM_ID_KEY, build_body, build_plan_body, effort_for};
+pub use request::{
+    APPLY_PATCH, ITEM_ID_KEY, PATCH_OPERATIONS, build_body, build_plan_body, effort_for,
+    is_patch_operation,
+};
 
 fn provider_error(class: ErrorClass, status: Option<u16>, message: String) -> ProviderError {
     ProviderError {

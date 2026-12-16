@@ -5,11 +5,12 @@ use std::path::PathBuf;
 
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
-    AgentRole, BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, RequestMeta, Role,
+    AgentRole, BlobRef, ContentBlock, InstructionPlacement, LogEvent, Message, ModelRef,
+    RequestMeta, Role,
 };
-use fusor_provider::ModelRequest;
 use fusor_provider::prefix::parse_prefix;
 use fusor_provider::pricing::{PriceTable, turn_cost};
+use fusor_provider::{Destination, ModelRequest};
 use fusor_store::{LogRecord, SessionId, SessionStore, StoreError};
 use fusor_tools::StoredBlobs;
 use rust_decimal::Decimal;
@@ -90,6 +91,7 @@ pub fn rebuild_requests(
             model: turn.model,
             system,
             messages: turn.messages,
+            origins: turn.origins,
             tools,
             max_tokens: turn.request.max_tokens,
             effort: turn.request.effort,
@@ -105,6 +107,7 @@ pub(crate) struct Turn {
     pub(crate) model: String,
     pub(crate) request: RequestMeta,
     pub(crate) messages: Vec<Message>,
+    pub(crate) origins: Vec<Option<Destination>>,
 }
 
 /// The history a log replays to, record by record, by [`rebuild_requests`]'s rules, and what
@@ -113,6 +116,8 @@ pub(crate) struct Turn {
 #[derive(Default)]
 pub(crate) struct Replay {
     pub(crate) history: Vec<Message>,
+    pub(crate) origins: Vec<Option<Destination>>,
+    lead: Option<ModelRef>,
     /// On-demand instruction bodies and their positions in the current history.
     pub(crate) placed: Vec<(usize, String)>,
     /// All files placed in those bodies, including before compaction.
@@ -203,6 +208,13 @@ impl Replay {
     /// Takes in one record; for a `ModelTurn`, the request it rebuilds.
     pub(crate) fn step(&mut self, record: &LogRecord) -> Result<Option<Turn>, StoreError> {
         match &record.event {
+            LogEvent::SessionStarted { meta } => self.lead = Some(meta.model.clone()),
+            LogEvent::SessionResumed { model, .. }
+            | LogEvent::ModelSwitch {
+                role: AgentRole::Lead,
+                to: model,
+                ..
+            } => self.lead = Some(model.clone()),
             LogEvent::HistoryMessage {
                 message,
                 instructions,
@@ -225,6 +237,7 @@ impl Replay {
                     self.loaded_paths.extend(placement.paths);
                 }
                 self.history.push(message.clone());
+                self.origins.push(None);
             }
             LogEvent::CompactionStarted { messages, .. } => {
                 self.compacting = Some(*messages as usize);
@@ -240,7 +253,13 @@ impl Replay {
                         self.history.len()
                     )));
                 }
-                replace_history(&mut self.history, &mut self.placed, n, message.clone());
+                replace_history(
+                    &mut self.history,
+                    &mut self.origins,
+                    &mut self.placed,
+                    n,
+                    message.clone(),
+                );
                 self.prompt_tokens = 0;
                 self.last_ok = 0;
             }
@@ -265,23 +284,28 @@ impl Replay {
                     .compacting
                     .take()
                     .filter(|n| count == n + 1 && *n <= self.history.len());
-                let messages = match summary {
-                    Some(n) => {
-                        let mut m = self.history[..n].to_vec();
-                        m.push(instruction());
-                        m
-                    }
-                    _ if count <= self.history.len() => self.history[..count].to_vec(),
-                    _ => {
-                        return Err(StoreError::Corrupt(format!(
-                            "seq {}: request has {count} messages, but the log holds {}",
-                            record.seq,
-                            self.history.len()
-                        )));
-                    }
-                };
-                if summary.is_none() {
+                let n = summary.unwrap_or(count);
+                if n > self.history.len() {
+                    return Err(StoreError::Corrupt(format!(
+                        "seq {}: request has {count} messages, but the log holds {}",
+                        record.seq,
+                        self.history.len()
+                    )));
+                }
+                let mut messages = self.history[..n].to_vec();
+                let mut origins = self.origins[..n].to_vec();
+                if summary.is_some() {
+                    messages.push(instruction());
+                    origins.push(None);
+                } else {
+                    // Older logs can change OpenRouter vendor without a switch record.
+                    // The turn itself always names the model that produced the reply.
+                    let origin = self
+                        .lead
+                        .as_ref()
+                        .map(|lead| Destination::at(lead.provider, model));
                     self.history.push(message.clone());
+                    self.origins.push(origin);
                     self.results.clear();
                     self.turns += 1;
                     self.prompt_tokens = usage.prompt_tokens();
@@ -291,6 +315,7 @@ impl Replay {
                     model: model.clone(),
                     request: request.clone(),
                     messages,
+                    origins,
                 }));
             }
             _ => {}
@@ -369,11 +394,13 @@ fn legacy_source<'a>(content: &'a str, blob: &BlobRef) -> Option<&'a str> {
 /// message. The rest move up with their messages in the kept tail.
 pub(crate) fn replace_history(
     history: &mut Vec<Message>,
+    origins: &mut Vec<Option<Destination>>,
     placed: &mut [(usize, String)],
     n: usize,
     message: Message,
 ) {
     history.splice(..n, [message]);
+    origins.splice(..n, [None]);
     for (at, _) in placed {
         *at = if *at < n { 0 } else { *at - n + 1 };
     }

@@ -78,6 +78,7 @@ fn request() -> ModelRequest {
         model: "gpt-6-luna".into(),
         system: vec![],
         messages: vec![],
+        origins: Vec::new(),
         tools: vec![],
         max_tokens: 4096,
         effort: Effort::High,

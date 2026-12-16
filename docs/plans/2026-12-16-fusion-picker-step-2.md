@@ -970,14 +970,15 @@ Do not start any of these.
 
 ## To verify on the first live run
 
-The spec's first five items are settled by step 2's first live run. No test in this plan makes a live call. Four more follow from decisions made here:
+The spec's first five items are settled by step 2's first live run. No test in this plan makes a live call. Five more follow from decisions made here:
 
 1. That each of the three providers accepts a tool-call id of the form D8 allows, when another provider made it: an Anthropic `toolu_…` id as an OpenAI `call_id`, and the reverse.
 2. That OpenAI accepts an `apply_patch_call` input item with no `id`. A foreign patch call is sent so, because its item id is dropped.
 3. That an upstream at OpenRouter other than Anthropic's and OpenAI's accepts ids under D8. No such model is in the bundled table.
 4. That Anthropic and OpenRouter accept a turn OpenAI produced with an empty message item, once the view has dropped its empty text (D6). That Anthropic refuses an empty text block is believed here, not checked.
+5. Whether Anthropic refuses duplicate tool-use ids. The view gives each call of a repeated refused id its own replacement, and leaves a valid id that repeats in one foreign turn as it is (2c review, minor 2).
 
-**These four, and the spec's items 1 and 2, gate the first release that holds 2e.** That release is not cut until each has been run against the real provider and has passed. They are run by a person with keys, by hand, on a build of 2e's merge commit.
+**These five, and the spec's items 1 and 2, gate the first release that holds 2e.** That release is not cut until each has been run against the real provider and has passed. They are run by a person with keys, by hand, on a build of 2e's merge commit.
 
 What happens if one fails in a session, and why the gate is still needed:
 
@@ -1003,3 +1004,4 @@ So the undo keeps a session alive through the likeliest failure, the first reque
 - An invalid refusal that arrives inside a stream, with no HTTP status, is not undone (D23). The three providers answer a request they cannot read with an HTTP error before any stream starts.
 - An own turn's empty text block goes back to its own provider as stored, as today. Only a foreign one is dropped (D6).
 - A change to another destination that is asked for while a refused first request is being undone applies at the undo's resend, when that history is a start (D4, withdrawn). It is what the person asked for last, and it gets a trial of its own.
+- OpenAI's key and plan wires are one destination. So reasoning items made on one are "own" on the other after a relaunch with different access, and go back as stored. For the sign-in design to settle before plan access is selectable (2c review).

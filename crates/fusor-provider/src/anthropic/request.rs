@@ -59,7 +59,7 @@ pub(super) fn build(req: &ModelRequest) -> (Value, RequestCache) {
         "tools": tools_json(req),
         "thinking": {"type": "adaptive"},
         "output_config": {"effort": req.effort},
-        "messages": req.messages,
+        "messages": crate::view::messages(req, ProviderId::Anthropic),
     });
     (body, cache)
 }

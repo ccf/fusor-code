@@ -14,6 +14,7 @@ pub mod pricing;
 mod provider;
 mod providers;
 pub mod retry;
+mod view;
 
 pub use destination::Destination;
 pub use provider::{ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};

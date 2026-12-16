@@ -23,7 +23,7 @@ use fusor_protocol::{
 use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates};
 use fusor_provider::retry::{FakeClock, RetryPolicy};
-use fusor_provider::{ModelRequest, Provider, ProviderError};
+use fusor_provider::{Destination, ModelRequest, Provider, ProviderError, openrouter};
 use fusor_store::{SessionId, SessionStore};
 use fusor_tools::{ProcessGroups, ToolRegistry};
 use rust_decimal::Decimal;
@@ -818,8 +818,16 @@ async fn an_overflow_compaction_that_keeps_a_tail_keeps_who_spoke_last() {
         let e = env();
         let inbox = Arc::new(TwoTurns::default());
         let hook = Arc::new(DuringCompaction(Mutex::new(None)));
+        let detail = json!({"type":"reasoning.text","text":"opus-only detail"});
         let script = vec![
-            read("r1", "f.txt", 100),
+            turn(
+                vec![
+                    ContentBlock::Raw(detail.clone()),
+                    tool_use("r1", "Read", json!({"file_path": "f.txt"})),
+                ],
+                StopReason::ToolUse,
+                usage(100, 10),
+            ),
             err(ErrorClass::ContextOverflow),
             summary("SUMMARY", 100, 10),
             end("one"),
@@ -858,6 +866,16 @@ async fn an_overflow_compaction_that_keeps_a_tail_keeps_who_spoke_last() {
         assert_eq!(sent[1..], reqs[1].messages[1..]);
         assert!(has_result(&sent[2]));
         assert_eq!(texts(&sent[2]), [event.text.as_str()]);
+        // The kept reply is still Opus's: its reasoning goes back to Opus and not to Luna.
+        let opus = Some(Destination::of(&upstream(OPUS)));
+        assert_eq!(reqs[3].origins, [None, opus, None], "{event:?}");
+        assert_eq!(sent[1].content[0], ContentBlock::Raw(detail.clone()));
+        let body = openrouter::build_body(&reqs[3], false);
+        assert_eq!(
+            body.to_string().contains("opus-only detail"),
+            resend == OPUS,
+            "{body}"
+        );
         let log = events(&e.store, s.id());
         assert_eq!(started(&log), [(CompactionReason::Overflow, 1)]);
         assert_eq!(switches(&log), [(OPUS, LUNA)]);
@@ -2468,5 +2486,131 @@ async fn interrupted_overflow_compaction_leaves_the_next_overflow_its_attempt() 
     assert_eq!(
         rebuild_requests(&e.store, s.id()).unwrap(),
         vec![reqs[0].clone(), reqs[4].clone(), reqs[5].clone()]
+    );
+}
+
+#[tokio::test]
+async fn each_reply_is_filed_under_the_destination_that_produced_it() {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let script = vec![read("r1", "f.txt", 100), end("one"), end("two")];
+    let (mut s, fake) = routed_session(&e, script, Some(inbox.clone()));
+    let switch = s.model_switch();
+    inbox.then(move || switch.request(routed_change(LUNA)).unwrap());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("two")
+    );
+    let reqs = fake.requests();
+    let a = Some(Destination::of(&upstream(OPUS)));
+    assert_eq!(reqs[0].origins, [None]);
+    assert_eq!(reqs[1].origins, [None, a.clone(), None]);
+    assert_eq!(reqs[2].model, LUNA);
+    assert_eq!(reqs[2].origins, [None, a.clone(), None, a, None]);
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+}
+
+// The person speaks alongside a Read result, then again after the second vendor answers.
+async fn there_and_back(compact: bool) -> Vec<ModelRequest> {
+    let e = env();
+    let inbox = Arc::new(TwoTurns::default());
+    let first = turn(
+        vec![
+            ContentBlock::Raw(json!({"type":"reasoning.text","text":"first detail"})),
+            tool_use("read:1", "Read", json!({"file_path":"f.txt"})),
+        ],
+        StopReason::ToolUse,
+        usage(100, 10),
+    );
+    let second = turn(
+        vec![
+            ContentBlock::Raw(json!({"type":"reasoning.encrypted","data":"second detail"})),
+            text("second"),
+        ],
+        StopReason::EndTurn,
+        usage(100, 10),
+    );
+    let mut script = vec![first, second];
+    if compact {
+        script.push(summary("SUMMARY", 1000, 10));
+    }
+    script.push(end("back"));
+    let (mut s, fake) = routed_session(&e, script, Some(inbox.clone()));
+    let switch = s.model_switch();
+    inbox.bring(vec![LeadEvent::human("go on")]);
+    inbox.then(move || switch.request(routed_change(LUNA)).unwrap());
+    let switch = s.model_switch();
+    let mut back = routed_change(OPUS);
+    back.compact_always = compact;
+    inbox.then(move || switch.request(back).unwrap());
+    assert_eq!(
+        s.run("go".into(), CancellationToken::new()).await,
+        completed("back")
+    );
+    let reqs = fake.requests();
+    assert_eq!(
+        switches(&events(&e.store, s.id())),
+        [(OPUS, LUNA), (LUNA, OPUS)]
+    );
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
+    reqs
+}
+
+#[tokio::test]
+async fn a_change_back_sends_the_first_destinations_turns_as_they_were() {
+    let reqs = there_and_back(false).await;
+    assert_eq!(reqs.len(), 3);
+    let away = openrouter::build_body(&reqs[1], false);
+    assert!(!away.to_string().contains("first detail"));
+    assert!(!away.to_string().contains("read:1"));
+    assert_eq!(reqs[2].messages[..reqs[1].messages.len()], reqs[1].messages);
+    let back = openrouter::build_body(&reqs[2], false);
+    let messages = back["messages"].as_array().unwrap();
+    let assistants: Vec<_> = messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .collect();
+    assert_eq!(assistants.len(), 2);
+    assert_eq!(
+        assistants[0]["reasoning_details"],
+        json!([{"type":"reasoning.text","text":"first detail"}])
+    );
+    assert_eq!(assistants[0]["tool_calls"][0]["id"], "read:1");
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "read:1")
+    );
+    assert_eq!(assistants[1]["content"], "second");
+    assert!(assistants[1].get("reasoning_details").is_none());
+    assert!(!back.to_string().contains("second detail"));
+}
+
+#[tokio::test]
+async fn a_summary_has_no_origin_and_its_request_carries_the_origins_it_summarises() {
+    let reqs = there_and_back(true).await;
+    assert_eq!(reqs.len(), 4);
+    let summary = &reqs[2];
+    assert_eq!(summary.model, LUNA);
+    assert_eq!(summary.messages.last(), Some(&instruction()));
+    assert_eq!(
+        summary.origins,
+        [
+            None,
+            Some(Destination::of(&upstream(OPUS))),
+            None,
+            Some(Destination::of(&upstream(LUNA))),
+            None,
+            None,
+        ]
+    );
+    let wire = openrouter::build_body(summary, false).to_string();
+    assert!(!wire.contains("first detail"));
+    assert!(wire.contains("second detail"));
+    assert_eq!(reqs[3].model, OPUS);
+    assert_eq!(reqs[3].origins, [None]);
+    assert_eq!(
+        texts(&reqs[3].messages[0])[0],
+        "<fusor_summary>\nSUMMARY\n</fusor_summary>"
     );
 }

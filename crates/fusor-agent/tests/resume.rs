@@ -441,6 +441,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
         model: MODEL.into(),
         system: vec![],
         messages: vec![first_user],
+        origins: Vec::new(),
         tools: vec![],
         max_tokens: 1000,
         effort: Effort::Medium,
@@ -1123,4 +1124,109 @@ async fn a_resumed_session_sizes_its_whole_request_until_its_first_reply() {
         switch.size(),
         100 + size::tokens(size::message_bytes(std::slice::from_ref(&reply)))
     );
+}
+
+#[tokio::test]
+async fn a_resumed_session_rebuilds_each_turns_destination() {
+    use fusor_agent::{
+        Inbox, LeadEvent, ModelSwitch, Pause, SafePoint, SwitchRequest, TurnInterrupt,
+    };
+    use fusor_provider::{Destination, openrouter};
+    use std::sync::Mutex;
+
+    struct GoOn {
+        change: Mutex<Option<(ModelSwitch, SwitchRequest)>>,
+        interrupt: Option<Arc<TurnInterrupt>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Inbox for GoOn {
+        async fn at_safe_point(&self) -> SafePoint {
+            let mut point = SafePoint::default();
+            if let Some((switch, change)) = self.change.lock().unwrap().take() {
+                switch.request(change).unwrap();
+                if let Some(interrupt) = &self.interrupt {
+                    // The result is flushed on its own before the person speaks.
+                    interrupt.fire();
+                } else {
+                    point.events.push(LeadEvent::human("go on"));
+                }
+            }
+            point
+        }
+
+        async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            (why == Pause::Interrupted).then(|| vec![LeadEvent::human("go on")])
+        }
+    }
+
+    let upstream = |model: &str| ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: model.into(),
+    };
+    let mut config = cfg();
+    config.model = upstream("anthropic/claude-opus-5.5");
+    let luna = upstream("openai/gpt-6-luna");
+    let change = || SwitchRequest::new(luna.clone(), CacheIntent::Long, None);
+    for separate in [false, true] {
+        let e = env();
+        let routed = |session, script| {
+            let (mut d, _) = deps(&e, vec![], session);
+            let fake = Arc::new(FakeProvider::new(script).with_id(ProviderId::OpenRouter));
+            d.provider = fake.clone();
+            d.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+            (d, fake)
+        };
+        let read = turn(
+            vec![
+                ContentBlock::Raw(json!({"type":"reasoning.text","text":"first private detail"})),
+                tool_use("tool:0/read+1", "Read", json!({"file_path":"a.txt"})),
+            ],
+            StopReason::ToolUse,
+        );
+        let (mut d, first) = routed(None, vec![read, end("one")]);
+        let inbox = Arc::new(GoOn {
+            change: Mutex::default(),
+            interrupt: separate.then(|| Arc::new(TurnInterrupt::new())),
+        });
+        d.inbox = Some(inbox.clone());
+        d.interrupt = inbox.interrupt.clone();
+        let mut s = Session::new(d, config.clone()).unwrap();
+        *inbox.change.lock().unwrap() = Some((s.model_switch(), change()));
+        let id = *s.id();
+        let out = s.run("read a.txt".into(), CancellationToken::new()).await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+        drop(s);
+
+        let created = CreatedSession::reopen(&e.store, &id).unwrap();
+        let (d, second) = routed(Some(created), vec![end("two")]);
+        let mut s = Session::resume(d, config.clone()).unwrap();
+        s.model_switch().request(change()).unwrap();
+        let out = s.run("again".into(), CancellationToken::new()).await;
+        assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
+
+        let mut sent = first.requests();
+        sent.extend(second.requests());
+        assert_eq!(sent.len(), 3);
+        let before = &sent[1];
+        let after = &sent[2];
+        assert_eq!(before.messages.len(), if separate { 4 } else { 3 });
+        let mut expected = vec![None; before.messages.len()];
+        expected[1] = Some(Destination::of(&config.model));
+        assert_eq!(before.origins, expected);
+        expected.extend([Some(Destination::of(&luna)), None]);
+        assert_eq!(after.origins, expected);
+        assert_eq!(after.messages[..before.messages.len()], before.messages);
+        for req in [before, after] {
+            assert_eq!(req.model, luna.model);
+            let wire = openrouter::build_body(req, false);
+            assert!(!wire.to_string().contains("first private detail"));
+            let messages = wire["messages"].as_array().unwrap();
+            let call = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+            let result = messages.iter().find(|m| m["role"] == "tool").unwrap();
+            assert_eq!(call["tool_calls"][0]["id"], "call_1ae535f5beac06d2");
+            assert_eq!(result["tool_call_id"], call["tool_calls"][0]["id"]);
+        }
+        assert_eq!(rebuild_requests(&e.store, &id).unwrap(), sent);
+    }
 }
