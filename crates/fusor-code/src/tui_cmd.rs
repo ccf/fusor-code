@@ -218,6 +218,7 @@ async fn chat(
         Ok(l) => l,
         Err(code) => return (code, None),
     };
+    let plan = launch.plan.clone();
     // Keep even an in-flight check across /clear and /resume.
     let mut updates = match notices {
         Some(rx) if launch.update_check => rx.clone(),
@@ -300,6 +301,7 @@ async fn chat(
     if matches!(next, Some(Target::New)) {
         eprintln!("fusor: cleared; starting a new session");
     }
+    headless::finish_plan(plan).await;
     (end.code, next)
 }
 

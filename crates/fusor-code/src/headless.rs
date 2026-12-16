@@ -45,6 +45,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::chatgpt::source::{PlanSource, drain_plan};
 use crate::config_cmd::report_text;
 use crate::credentials::{self, Keys};
 use crate::launch::{self, Launch, LaunchMode};
@@ -484,12 +485,27 @@ pub fn run(args: RunArgs) -> u8 {
     };
     let code = rt.block_on(async {
         match launch::prepare(&args, LaunchMode::Print).await {
-            Ok(launch) => drive(launch, args.output_format).await,
+            Ok(mut launch) => {
+                let plan = launch.plan.take();
+                let code = drive(launch, args.output_format).await;
+                finish_plan(plan).await;
+                code
+            }
             Err(code) => code,
         }
     });
     rt.shutdown_timeout(Duration::from_secs(5));
     code
+}
+
+pub(crate) async fn finish_plan(plan: Option<PlanSource>) {
+    const WAITING: &str = "fusor: waiting up to 35 seconds for a ChatGPT sign-in refresh to finish; \
+                           a second interrupt now may end the sign-in";
+    const GAVE_UP: &str = "fusor: a ChatGPT sign-in refresh did not finish in time; \
+                           if the sign-in has ended, run fusor login";
+    if !drain_plan(plan, || eprintln!("{WAITING}")).await {
+        eprintln!("{GAVE_UP}");
+    }
 }
 
 /// The supervisor's limits for this run: the defaults, and in a test build the free-space
@@ -900,6 +916,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let Launch {
         deps,
         cfg,
+        plan: _,
         prompt,
         prices,
         store,

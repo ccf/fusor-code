@@ -13,12 +13,16 @@ use fusor_secrets::Scanner;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use super::flow::Ctx;
 use super::issuer::{Issuer, IssuerClient};
 use super::refresh::{Access, Ended, RefreshError, Why, refresh_with_tail, stored};
 
 pub(crate) const COOL_DOWN: Duration = Duration::from_secs(45);
+// One issuer request (30 seconds) plus five seconds for the write.
+const DRAIN_WAIT: Duration = Duration::from_secs(35);
+const DRAIN_NOTICE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Cause {
@@ -47,6 +51,7 @@ struct Shared {
 #[derive(Default)]
 struct Tasks {
     handles: Vec<JoinHandle<()>>,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -99,12 +104,21 @@ impl PlanSource {
         // Read before the wait for the gate, to see a failure during the wait.
         let seen = self.0.status().failed;
         {
-            let mut tasks = self.0.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tasks = self.0.tasks();
+            if tasks.closed {
+                return Err(PlanStop::Unavailable);
+            }
             tasks.handles.retain(|task| !task.is_finished());
             // The source owns the work even if the caller cancels mid-refresh.
             let shared = Arc::clone(&self.0);
             tasks.handles.push(tokio::spawn(async move {
                 let gate = shared.gate.lock().await;
+                // A drain may have closed the source while we waited at the gate.
+                if shared.tasks().closed {
+                    drop(gate);
+                    let _ = answer.send(Err(PlanStop::Unavailable));
+                    return;
+                }
                 let (result, tail) = shared.access(rejected, seen).await;
                 let result = shared.answer(result);
                 drop(gate);
@@ -117,9 +131,63 @@ impl PlanSource {
         }
         answered.await.unwrap_or(Err(PlanStop::Unavailable))
     }
+
+    /// Close the source and wait for all its work, including revocations.
+    async fn drain(&self, limit: Duration) -> bool {
+        let mut pending = Vec::new();
+        let join = async {
+            loop {
+                {
+                    let mut tasks = self.0.tasks();
+                    tasks.closed = true;
+                    std::mem::swap(&mut pending, &mut tasks.handles);
+                }
+                if pending.is_empty() {
+                    return;
+                }
+                // Leave each handle in the list until its wait completes.
+                while let Some(task) = pending.last_mut() {
+                    let _ = task.await;
+                    pending.pop();
+                }
+            }
+        };
+        if timeout(limit, join).await.is_err() {
+            self.0.tasks().handles.extend(pending);
+            return false;
+        }
+        true
+    }
+}
+
+pub(crate) async fn drain_plan(plan: Option<PlanSource>, on_wait: impl FnOnce()) -> bool {
+    match plan {
+        None => true,
+        Some(plan) => drain_noting(plan, DRAIN_WAIT, DRAIN_NOTICE, on_wait).await,
+    }
+}
+
+async fn drain_noting(
+    plan: PlanSource,
+    limit: Duration,
+    notice: Duration,
+    on_wait: impl FnOnce(),
+) -> bool {
+    let mut drain = std::pin::pin!(plan.drain(limit));
+    match timeout(notice, &mut drain).await {
+        Ok(done) => done,
+        Err(_) => {
+            on_wait();
+            drain.await
+        }
+    }
 }
 
 impl Shared {
+    fn tasks(&self) -> MutexGuard<'_, Tasks> {
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn status(&self) -> MutexGuard<'_, Status> {
         self.status.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -315,10 +383,12 @@ mod tests {
     use std::ops::ControlFlow;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use fusor_agent::ScanningProvider;
-    use fusor_protocol::{CacheIntent, Effort, ErrorClass, ProviderId, Timestamp};
+    use fusor_protocol::{
+        CacheIntent, ContentBlock, Effort, ErrorClass, Message, ProviderId, Role, Timestamp,
+    };
     use fusor_provider::errors::{RetryAction, retry_action};
     use fusor_provider::openai::{OpenAiProvider, PlanStop, PlanTokenSource};
     use fusor_provider::retry::{FakeClock, RetryPolicy, with_retries};
@@ -329,9 +399,13 @@ mod tests {
     use secrecy::{ExposeSecret, SecretString};
     use serde_json::json;
     use time::SignedDuration;
+    use tokio::time::timeout;
     use wiremock::ResponseTemplate;
 
-    use super::{COOL_DOWN, Cause, PlanBuildError, PlanSource, plan_openai, wrap};
+    use super::{
+        COOL_DOWN, Cause, DRAIN_NOTICE, DRAIN_WAIT, PlanBuildError, PlanSource, drain_noting,
+        drain_plan, plan_openai, wrap,
+    };
     use crate::chatgpt::fake::{FakeIssuer, FakeResponses};
     use crate::chatgpt::flow::{PLAN_SCOPE, empty_record};
     use crate::chatgpt::store::{self, Account, Record, State, Tokens};
@@ -1210,5 +1284,246 @@ mod tests {
         assert!(!code.contains("Debug for PlanSource"));
         let (before, _) = code.split_once("pub(crate) struct PlanSource").unwrap();
         assert!(!before.lines().last().unwrap().contains("Debug"));
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_token_is_redacted_by_the_wrappers_scanner_and_never_sent_in_a_body() {
+        let r = Rig::start(DUE).await;
+        let responses = FakeResponses::start().await;
+        responses.answers(vec![FakeResponses::completed()]).await;
+        r.fake.token_answers(vec![r.grant()]).await;
+        let provider = r.provider(&responses);
+        let mut stream = r.scanner.stream();
+        complete(provider.as_ref()).await.unwrap();
+        assert_eq!(r.refreshes().await, 1);
+        sent(&responses, &[ACCESS]).await;
+
+        let line = format!("before {ACCESS} and {REFRESH} after");
+        let expected =
+            "before [redacted: chatgpt access token] and [redacted: chatgpt refresh token] after";
+        assert_eq!(r.scanner.redact(&line).text, expected);
+        let mut bytes = stream.push(line.as_bytes());
+        bytes.extend(stream.finish().0);
+        assert_eq!(bytes, expected.as_bytes());
+
+        let mut holding = request();
+        holding.messages.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("it holds {ACCESS} here"),
+                extra: Default::default(),
+            }],
+        });
+        let error = provider.stream(&holding).await.err().unwrap();
+        assert_eq!(error.class, ErrorClass::Invalid);
+        let message = error.message.to_string();
+        assert!(message.contains("chatgpt access token"));
+        assert!(!message.contains(ACCESS));
+        assert_eq!(responses.bodies().await.len(), 1);
+    }
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const SHORT: Duration = Duration::from_millis(100);
+
+    async fn refresh_in_flight(
+        r: &Rig,
+        source: &PlanSource,
+        answer: ResponseTemplate,
+    ) -> tokio::task::JoinHandle<Result<SecretString, PlanStop>> {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let seen = arrived.clone();
+        r.fake
+            .token_answer_after(
+                move || seen.notify_one(),
+                answer.set_delay(Duration::from_millis(300)),
+            )
+            .await;
+        let source = source.clone();
+        let caller = tokio::spawn(async move { source.current().await });
+        timeout(WAIT, arrived.notified()).await.unwrap();
+        caller
+    }
+
+    #[tokio::test]
+    async fn a_refresh_whose_caller_gave_up_is_finished_before_drain_returns() {
+        let r = Rig::start(DUE).await;
+        let caller = refresh_in_flight(&r, &r.source, r.grant()).await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        assert!(r.source.drain(WAIT).await);
+        r.rotated();
+    }
+
+    #[tokio::test]
+    async fn a_drain_lets_the_refresh_in_flight_finish_and_starts_no_other() {
+        let r = Rig::start(DUE).await;
+        let before = r.bytes();
+        let source = r.with_cool_down(Duration::ZERO);
+        let first = refresh_in_flight(&r, &source, ResponseTemplate::new(500)).await;
+        let waiter = source.clone();
+        let second = tokio::spawn(async move { waiter.current().await });
+        // The second call must have passed the outer check before we close.
+        timeout(WAIT, async {
+            while source.0.tasks.lock().unwrap().handles.len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(source.drain(WAIT).await);
+        assert_eq!(r.refreshes().await, 1);
+        token(first.await.unwrap(), OLD_ACCESS);
+        assert!(matches!(second.await.unwrap(), Err(PlanStop::Unavailable)));
+        assert!(r.bytes() == before);
+    }
+
+    async fn fail_rotation_write(r: &Rig) {
+        // Obstruct the temporary file after the locked read has cleaned it up.
+        let tmp = store::tmp_path(r.dir.path());
+        r.fake
+            .token_answer_after(move || fs::create_dir(&tmp).unwrap(), r.grant())
+            .await;
+        assert!(matches!(
+            timeout(WAIT, r.source.current()).await.unwrap(),
+            Err(PlanStop::Unavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn drain_stops_new_refreshes_and_gives_up_at_its_limit() {
+        let r = Rig::start(DUE).await;
+        assert!(r.source.drain(WAIT).await);
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::Unavailable)
+        ));
+        r.no_requests().await;
+
+        let r = Rig::start(EXPIRED).await;
+        // Unlike a fixed response delay, this hold ends only when we release it.
+        let (arrived, mut seen) = tokio::sync::mpsc::channel(1);
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        r.fake
+            .revocation_answer_after(
+                move || {
+                    arrived.try_send(()).unwrap();
+                    let _ = wait.lock().unwrap().recv_timeout(WAIT);
+                },
+                200,
+            )
+            .await;
+        fail_rotation_write(&r).await;
+        timeout(WAIT, seen.recv()).await.unwrap().unwrap();
+        let start = tokio::time::Instant::now();
+        assert!(
+            !timeout(Duration::from_secs(1), r.source.drain(SHORT))
+                .await
+                .unwrap()
+        );
+        assert!(start.elapsed() >= SHORT);
+
+        // Keep polling the same second drain. Losing the first drain's handles
+        // would let it finish immediately, with the revocation still outstanding.
+        let mut second = std::pin::pin!(r.source.drain(WAIT));
+        assert!(
+            timeout(Duration::from_millis(300), &mut second)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout_at(start + Duration::from_secs(2), &mut second)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert!(second.await);
+        let forms = r.fake.revocation_bodies().await;
+        assert_eq!(forms.len(), 1);
+        assert!(forms[0].iter().any(|(k, v)| k == "token" && v == REFRESH));
+    }
+
+    #[tokio::test]
+    async fn a_source_with_nothing_in_flight_drains_at_once() {
+        use std::task::{Context, Poll, Waker};
+
+        assert_eq!(DRAIN_WAIT, Duration::from_secs(35));
+        assert_eq!(DRAIN_NOTICE, Duration::from_secs(1));
+        let r = Rig::start(IN_DATE).await;
+        for _ in 0..20 {
+            token(r.source.current().await, OLD_ACCESS);
+        }
+        let start = Instant::now();
+        assert!(drain_plan(Some(r.source.clone()), || panic!("idle source waited")).await);
+        assert!(start.elapsed() < SHORT);
+        assert!(r.source.0.tasks.lock().unwrap().handles.is_empty());
+        r.no_requests().await;
+
+        // A launch without plan access must finish on the very first poll.
+        let mut none = std::pin::pin!(drain_plan(None, || panic!("no source waited")));
+        assert_eq!(
+            none.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_has_to_wait_says_so_once() {
+        let notice = Duration::from_millis(50);
+        for (limit, expected) in [(WAIT, true), (SHORT, false)] {
+            let r = Rig::start(EXPIRED).await;
+            let mut arrived = r
+                .fake
+                .revocation_held(REFRESH, Duration::from_secs(2))
+                .await;
+            fail_rotation_write(&r).await;
+            timeout(WAIT, arrived.recv()).await.unwrap().unwrap();
+            let mut notices = 0;
+            let start = Instant::now();
+            let done = drain_noting(r.source.clone(), limit, notice, || {
+                assert!(start.elapsed() >= notice);
+                notices += 1;
+            })
+            .await;
+            assert_eq!(done, expected);
+            assert_eq!(notices, 1);
+        }
+    }
+
+    // Step 5 removes this guard when launch can select plan access.
+    #[test]
+    fn nothing_at_launch_builds_plan_access_yet() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src.clone()];
+        let mut files = std::collections::BTreeMap::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    if path != src.join("chatgpt") {
+                        dirs.push(path);
+                    }
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let code = fs::read_to_string(&path).unwrap();
+                    for name in ["plan_openai", "OpenAiProvider::plan", "PlanSource::new"] {
+                        assert!(!code.contains(name), "{} contains {name}", path.display());
+                    }
+                    files.insert(path, code);
+                }
+            }
+        }
+        for file in [
+            "launch.rs",
+            "headless.rs",
+            "tui_cmd.rs",
+            "setup.rs",
+            "main.rs",
+        ] {
+            assert!(files.contains_key(&src.join(file)), "missed {file}");
+        }
+        let launch = &files[&src.join("launch.rs")];
+        assert_eq!(launch.matches("plan: None").count(), 1);
+        assert!(!launch.contains("plan: Some"));
     }
 }
