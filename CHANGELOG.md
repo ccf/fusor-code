@@ -5,6 +5,8 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
 ### Changed
 
 - Once the lead has answered and the conversation reaches 20,000 tokens, `/model` asks
