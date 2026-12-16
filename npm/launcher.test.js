@@ -22,21 +22,33 @@ test("refuse the placeholder versions already on the registry", () => {
   assert.notEqual(main.version, "0.0.0");
 });
 
-for (const os of ["darwin", "linux"]) {
-  for (const cpu of ["arm64", "x64"]) {
-    test(`resolve the pinned binary for ${os}-${cpu}`, () => {
-      const header = os === "linux" ? { glibcVersionRuntime: "2.38" } : {};
-      const name = packageFor(os, cpu, header);
-      const pkg = require(`./${os}-${cpu}/package.json`);
-      assert.equal(name, pkg.name);
-      assert.equal(main.optionalDependencies[name], main.version);
-      assert.equal(pkg.version, main.version);
-      assert.deepEqual(pkg.os, [os]);
-      assert.deepEqual(pkg.cpu, [cpu]);
-      assert.deepEqual(pkg.libc, os === "linux" ? ["glibc"] : undefined);
-    });
-  }
+for (const [os, cpu] of [["darwin", "arm64"], ["linux", "arm64"], ["linux", "x64"]]) {
+  test(`resolve the pinned binary for ${os}-${cpu}`, () => {
+    const header = os === "linux" ? { glibcVersionRuntime: "2.38" } : {};
+    const name = packageFor(os, cpu, header);
+    const pkg = require(`./${os}-${cpu}/package.json`);
+    assert.equal(name, pkg.name);
+    assert.equal(main.optionalDependencies[name], main.version);
+    assert.equal(pkg.version, main.version);
+    assert.deepEqual(pkg.os, [os]);
+    assert.deepEqual(pkg.cpu, [cpu]);
+    assert.deepEqual(pkg.libc, os === "linux" ? ["glibc"] : undefined);
+  });
 }
+
+test("the release has exactly the three supported binaries", () => {
+  assert.deepEqual(Object.keys(main.optionalDependencies).sort(), [
+    "@fusor-code/darwin-arm64", "@fusor-code/linux-arm64", "@fusor-code/linux-x64",
+  ]);
+  assert.equal(fs.existsSync(path.join(__dirname, "darwin-x64")), false);
+});
+
+test("refuse an Intel Mac and point it at 0.1.0", () => {
+  assert.throws(() => packageFor("darwin", "x64"), {
+    message: "Fusor 0.1.0 was the last version with an Intel macOS build. " +
+      "To install it, run npm install -g fusor-code@0.1.0.",
+  });
+});
 
 test("reject musl, unknown Linux libc, and unsupported platforms", () => {
   assert.throws(() => packageFor("linux", "x64", { glibcVersionCompiler: "2.38" }), /musl/);

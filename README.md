@@ -38,8 +38,12 @@ cargo install fusor-code --locked
   [install.sh](install.sh) first if you prefer.
 - **cargo** builds from source, which takes several minutes.
 
-The prebuilt binaries cover macOS and Linux on arm64 and x64. On Linux they need glibc 2.35
-or later. Check the install with `fusor --version`.
+Prebuilt binaries exist for macOS on Apple silicon, Linux on x86_64 and Linux on arm64. On
+Linux they need glibc 2.35 or later. Check the install with `fusor --version`.
+
+Intel Macs have no prebuilt binary after 0.1.0. On an Intel Mac, install 0.1.0 with
+`npm install -g fusor-code@0.1.0` or with `FUSOR_VERSION=0.1.0` and the install script. Or
+build the latest version from source with `cargo install fusor-code --locked`.
 
 To build from a checkout instead, you need [rustup](https://rustup.rs); the toolchain
 pinned in `rust-toolchain.toml` installs itself on the first build.

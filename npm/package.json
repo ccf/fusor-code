@@ -20,7 +20,6 @@
   ],
   "optionalDependencies": {
     "@fusor-code/darwin-arm64": "0.1.0",
-    "@fusor-code/darwin-x64": "0.1.0",
     "@fusor-code/linux-x64": "0.1.0",
     "@fusor-code/linux-arm64": "0.1.0"
   }

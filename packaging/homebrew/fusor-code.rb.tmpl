@@ -6,15 +6,13 @@ class FusorCode < Formula
 
   release = "https://github.com/ccf/fusor-code/releases/download/v#{version}"
 
+  # Fusor 0.1.0 was the last version with an Intel macOS build. The arch requirement
+  # refuses an Intel Mac before anything is downloaded. The URL stays outside on_arm
+  # so the formula still loads there and Homebrew can show that refusal.
   on_macos do
-    on_arm do
-      url "#{release}/fusor-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "{{SHA256_aarch64-apple-darwin}}"
-    end
-    on_intel do
-      url "#{release}/fusor-#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "{{SHA256_x86_64-apple-darwin}}"
-    end
+    depends_on arch: :arm64
+    url "#{release}/fusor-#{version}-aarch64-apple-darwin.tar.gz"
+    sha256 "{{SHA256_aarch64-apple-darwin}}"
   end
 
   on_linux do
