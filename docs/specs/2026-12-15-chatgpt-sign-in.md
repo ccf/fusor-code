@@ -499,7 +499,7 @@ In the owner's words: "Let's add a /login, that's how most users expect to do it
 
 Those words cover nothing else.
 
-## Proposed by the lead with this amendment, awaiting the owner
+## Proposed with this amendment, awaiting the owner
 
 1. `/logout` in the chat: it asks first in a session on the plan, never moves the session to a key and offers no relaunch (section 10).
 2. `/login status`, with a last line that names the session's access (section 10).
