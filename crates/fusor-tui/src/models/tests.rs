@@ -825,6 +825,65 @@ async fn a_shrink_retried_after_its_second_cursor_query_fails_keeps_every_reply_
     assert!(has(&all, "› a"), "{}", all.join("\n"));
 }
 
+// The loop's own step: an idle chat gets no other event to draw on, so a draw that failed
+// stays pending for the next tick, but not for ever from a terminal that never answers.
+#[tokio::test]
+async fn a_failed_draw_stays_pending_for_a_few_ticks_and_no_longer() {
+    let e = env();
+    let answers = Arc::new(AtomicU64::new(u64::MAX));
+    let backend = || Flaky {
+        inner: TestBackend::new(80, 30),
+        silent: Arc::new(AtomicBool::new(false)),
+        answers: answers.clone(),
+    };
+    #[track_caller]
+    fn shrunk(c: &Chat<Flaky>, reply: &[String]) {
+        assert_eq!(c.height, 9);
+        let all = everything(&c.term.backend().inner);
+        for line in reply {
+            let count = all.iter().filter(|row| row.contains(line.as_str())).count();
+            assert_eq!(count, 1, "{line}\n{}", all.join("\n"));
+        }
+        assert!(has(&all, "› a"), "{}", all.join("\n"));
+    }
+    let (mut c, reply) = drafting_under_a_long_reply(&e, backend()).await;
+    let mut failed = 0;
+
+    // One failure, and the next tick's attempt shows the shorter layout.
+    shorten(&mut c.term.backend_mut().inner, 9);
+    let old = everything(&c.term.backend().inner);
+    answers.store(0, Ordering::Relaxed);
+    assert!(c.redraw(&mut failed));
+    assert_eq!(everything(&c.term.backend().inner), old);
+    assert_eq!(c.height, 10);
+    answers.store(u64::MAX, Ordering::Relaxed);
+    assert!(!c.redraw(&mut failed));
+    assert_eq!(failed, 0);
+    shrunk(&c, &reply);
+
+    // A terminal that never answers is asked a few times, each changing nothing.
+    let f = env();
+    let (mut c, reply) = drafting_under_a_long_reply(&f, backend()).await;
+    shorten(&mut c.term.backend_mut().inner, 9);
+    let old = everything(&c.term.backend().inner);
+    answers.store(0, Ordering::Relaxed);
+    for attempt in 1..=crate::DRAW_RETRIES {
+        let pending = c.redraw(&mut failed);
+        assert_eq!(pending, attempt < crate::DRAW_RETRIES, "attempt {attempt}");
+        assert_eq!(everything(&c.term.backend().inner), old);
+    }
+    // An event sets the redraw pending again: one more attempt, and no more after it fails.
+    c.on_event(key(KeyCode::Right));
+    assert!(!c.redraw(&mut failed));
+    assert_eq!(everything(&c.term.backend().inner), old);
+    // The terminal answers the attempt after the next event, and the count starts again.
+    answers.store(u64::MAX, Ordering::Relaxed);
+    c.on_event(key(KeyCode::Left));
+    assert!(!c.redraw(&mut failed));
+    assert_eq!(failed, 0);
+    shrunk(&c, &reply);
+}
+
 // A cursor reported below the last row puts the area's top where it cannot be. Nothing is
 // cleared from that row: the resize is ratatui's own, as it is when the width changes too.
 #[tokio::test]
@@ -1863,6 +1922,62 @@ async fn typing_s_or_a_digit_in_the_filter_chooses_nothing() {
     assert!(c.app.editor.is_empty());
     press(&mut c, KeyCode::Esc);
     close_picker(&mut c);
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_repeated_enter_that_keeps_the_filter_chooses_nothing() {
+    let e = env();
+    let mut c = opened(picker_launch(&e, Arc::default()));
+    let waiting = |c: &Chat<TestBackend>| c.app.ctl.as_ref().unwrap().waiting();
+    let before = c.committed();
+    c.type_str("/son");
+    // A held Enter: the repeat lands on the one row left, which is not the model in use.
+    for _ in 0..2 {
+        press(&mut c, KeyCode::Enter);
+        let picker = c.app.picker.as_ref().unwrap();
+        assert!(!picker.filter_open);
+        assert_eq!(picker.filter, "son");
+        assert!(matches!(&picker.cursor, Cursor::Model(m) if m.model == SONNET_ID));
+        assert_eq!(waiting(&c), None);
+        assert_eq!(c.committed(), before);
+    }
+    c.app.pause();
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert_eq!(waiting(&c), Some(model(Anthropic, SONNET_ID)));
+
+    // Any other key ends the wait: the Enter after it is meant.
+    c.send("/model");
+    c.type_str("/hai");
+    press(&mut c, KeyCode::Enter);
+    press(&mut c, KeyCode::Down);
+    assert!(c.app.picker.is_some());
+    press(&mut c, KeyCode::Enter);
+    assert!(c.app.picker.is_none());
+    assert_eq!(waiting(&c), Some(model(Anthropic, "claude-haiku-5-5")));
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn a_held_esc_that_clears_the_filter_does_not_interrupt_a_working_lead() {
+    let e = env();
+    let mut c = working(&e).await;
+    c.send("/model");
+    c.type_str("/5");
+    press(&mut c, KeyCode::Esc);
+    let picker = c.app.picker.as_ref().unwrap();
+    assert!(!picker.filter_open && picker.filter.is_empty());
+    // The repeats: one closes the picker, and the rest are not taken.
+    for _ in 0..3 {
+        press(&mut c, KeyCode::Esc);
+        assert!(c.app.picker.is_none());
+        assert!(c.app.busy && !c.app.interrupting && !c.app.quitting);
+    }
+    c.app.pause();
+    c.on_event(key(KeyCode::Esc));
+    assert!(c.app.interrupting);
+    c.idle().await;
     c.quit().await;
 }
 

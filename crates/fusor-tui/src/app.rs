@@ -194,7 +194,7 @@ impl App {
         self.picker = None;
     }
 
-    /// Enter opened the picker, and its repeat is not taken for a moment.
+    /// Enter opened the picker or kept its filter, and its repeat is not taken for a moment.
     pub fn wait_out_enter(&mut self) {
         self.closed_by = Some((Instant::now(), KeyCode::Enter, false));
     }

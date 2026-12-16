@@ -196,6 +196,8 @@ impl Stream for Events<'_> {
 /// was not enough and a typed line was read after the chat had let go. A reader stuck in
 /// a read delays quit by this much, once.
 const READER_WAIT: Duration = Duration::from_millis(250);
+/// How many draws may fail one after another before the loop stops trying on its own.
+const DRAW_RETRIES: u8 = 5;
 
 impl Drop for Events<'_> {
     fn drop(&mut self) {
@@ -842,6 +844,19 @@ impl<B: Backend + Clone> Chat<B> {
         r
     }
 
+    /// Draws, and says whether a redraw stays pending. A draw that failed is tried again on
+    /// the next tick: an idle chat has no other event to draw on. After [`DRAW_RETRIES`]
+    /// failures in a row it waits for the next event, so a terminal that never answers does
+    /// not keep the loop asking.
+    fn redraw(&mut self, failed: &mut u8) -> bool {
+        if self.draw().is_ok() {
+            *failed = 0;
+            return false;
+        }
+        *failed = failed.saturating_add(1);
+        *failed < DRAW_RETRIES
+    }
+
     fn replay_due(&self) -> bool {
         self.replay_at.is_some_and(|at| Instant::now() >= at)
     }
@@ -1007,6 +1022,8 @@ impl<B: Backend + Clone> Chat<B> {
         tasks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut pulse = None;
         let mut dirty = true;
+        // Draws that failed one after another.
+        let mut failed = 0;
         let mut keys_open = true;
         let mut checking = true;
         // The session's end, kept while the supervisor ends the run.
@@ -1070,8 +1087,7 @@ impl<B: Backend + Clone> Chat<B> {
                 }
                 _ = tick.tick(), if dirty || self.replay_at.is_some() || self.banner.is_some() => {
                     if dirty || self.replay_due() || self.banner.as_ref().is_some_and(banner::Opening::due) {
-                        let _ = self.draw();
-                        dirty = false;
+                        dirty = self.redraw(&mut failed);
                     }
                 }
             }

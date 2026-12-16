@@ -317,6 +317,8 @@ pub(crate) fn on_key(app: &mut App, key: KeyEvent) {
             KeyCode::Up | KeyCode::Down => {}
             KeyCode::Enter => {
                 picker.filter_open = false;
+                // Its repeat would choose the highlighted row.
+                app.wait_out_enter();
                 return;
             }
             KeyCode::Backspace => {
