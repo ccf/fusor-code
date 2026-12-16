@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::chatgpt::source::PlanSource;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
     DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_intent, cancel_on_signals,
@@ -136,6 +137,8 @@ pub(crate) type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answ
 pub(crate) struct Launch {
     pub deps: SessionDeps,
     pub cfg: LeadConfig,
+    /// The ChatGPT token source when OpenAI runs on plan access. Step 5 sets it.
+    pub plan: Option<PlanSource>,
     /// The `-p` prompt; `None` in the interactive session.
     pub prompt: Option<String>,
     pub prices: PriceTable,
@@ -811,6 +814,7 @@ async fn prepare_resuming(
     Ok(Launch {
         deps,
         cfg,
+        plan: None,
         prompt,
         prices,
         store,
