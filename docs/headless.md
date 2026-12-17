@@ -95,7 +95,12 @@ Other flags that matter for an unattended run:
   [limits of this session](../SECURITY.md#without-the-folders-files).
   You cannot combine `--no-trust` with `--trust`. Fusor ignores `--land` with
   a warning and reports `off: this folder's files are not loaded` in
-  `fusor.delegation`.
+  `fusor.delegation`. The project's `.fusorignore` can only hide more paths
+  in this run, and your own instruction files that point into the project are
+  skipped; each is said in one line on stderr.
+- In an untrusted project `-p` never asks: it prints how to use `fusor trust`,
+  `--trust` or `--no-trust`, and exits 3. An interactive `fusor` whose stderr is
+  not a terminal does the same.
 - With `-p` and no prompt, the prompt is read from stdin when stdin is not a terminal.
 
 Exit codes: 0 done, 1 failed, 2 usage, 3 untrusted project, 4 paused, 5 turn or

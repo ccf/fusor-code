@@ -77,8 +77,9 @@ project settings file cannot be read, Fusor stops instead and says which. Review
 before using `--trust` for one run, or pass `--no-trust` to skip them.
 In your home directory, its parents or `/`, a bare `fusor` automatically
 starts [without the folder's files](SECURITY.md#without-the-folders-files).
-The `-p` command never asks, and neither does a terminal whose `TERM` is
-unset, empty or `dumb`.
+The `-p` command never asks. Neither does a launch whose error output is not
+a terminal (`fusor 2>file`) or whose `TERM` is unset, empty or `dumb`: it
+prints how to use `fusor trust`, `--trust` or `--no-trust`, and exits 3.
 
 ## How it works
 

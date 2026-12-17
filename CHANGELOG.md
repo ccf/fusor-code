@@ -7,14 +7,45 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
-- In an untrusted project, interactive Fusor offers **Yes, for this session only**
-  or **Quit** unless the project has an allow rule or a non-default permission
-  mode, or a settings file Fusor could not read. In that case it stops and tells
-  you how to use `--trust`; when both are true it says both, and names the file it
-  could not read. Use `/status` to see how the project is trusted. A wrong
-  `--permission-mode`, and a wrong `--model` with `--resume`, still exit 2 before
-  the question, and with `TERM` unset, empty or `dumb` Fusor does not ask and
-  exits 3 as before.
+- In an untrusted project, interactive Fusor offers **Yes, for this session only**,
+  **No, start without this folder's files** or **Quit**, unless the project has an
+  allow rule or a non-default permission mode, or a settings file Fusor could not
+  read. In that case it stops and tells you how to use `--trust` or `--no-trust`;
+  when both are true it says both, and names the file it could not read. Use
+  `/status` to see how the project is trusted. A wrong `--permission-mode`, and a
+  wrong `--model` with `--resume`, still exit 2 before the question. Fusor does not
+  ask, and exits 3 as before, when `TERM` is unset, empty or `dumb`, or when error
+  output is not a terminal (`fusor 2>file`). The message it prints when a project
+  is not trusted now names `--no-trust` as well as `--trust`.
+- `fusor --no-trust` and `fusor -p PROMPT --no-trust` start a session without the
+  folder's files, as the **No** answer does, even in a trusted project. Fusor
+  loads none of the project's settings or instruction files and runs no git
+  command at launch, and the lead works alone. With `-p`, `--land` is not needed,
+  and `fusor.delegation` is `off: this folder's files are not loaded`.
+  `--no-trust` cannot be combined with `--trust`. A session started this way can
+  be resumed only the same way, and one started with the folder's files only
+  with them. See SECURITY.md for what this session does not protect against.
+- In your home directory, a directory above it or `/`, a bare `fusor` now starts
+  a session without the folder's files and says why, on error output and when the
+  chat opens. It used to exit 3. `--trust` there is still refused with exit 3.
+- In a session without the folder's files, the project's `.fusorignore` can only
+  hide more paths. Its lines that start with `!` are not applied, so it cannot
+  un-hide what `~/.fusor/fusorignore` hides, and Fusor says so in one line when
+  it drops any. A session that loads the project's files reads the two files as
+  before.
+- In a session without the folder's files, your own instruction files cannot
+  bring the project's files in. A file under `~/.claude` (your `CLAUDE.md`, a
+  rule, or anything they import, however deep) that resolves to a path inside
+  the project is not read, and Fusor names the file that asked and the path, on
+  error output and when the chat opens. In your home directory, files inside
+  `~/.claude` and `~/.fusor` still load. `fusor config report` lists the same
+  skips for a project that is not trusted.
+- The working directory that Fusor sends with your first message is now escaped:
+  `&`, `"`, `<` and `>` in it are written `&amp;`, `&quot;`, `&lt;` and `&gt;`
+  (a folder named `R&D` is sent as `R&amp;D`), a control character or a direction
+  mark is written `?`, and the line says so when it wrote one of the four. A path
+  with none of these is sent as before. The note a resume from another directory
+  adds is escaped the same way.
 - Fusor does not load a project settings file that is larger than 1 MiB or is
   not a regular file, such as a pipe or a device, even in a trusted project.
   `fusor config report` lists the errors. While one of the three project settings

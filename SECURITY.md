@@ -68,11 +68,31 @@ root and all subfolders for one run. `fusor trust` saves that grant.
 **No, start without this folder's files** skips project settings and
 instruction files. `--no-trust` does the same even in a trusted folder.
 A bare `fusor` starts this way in your home directory, its parents and `/`.
-The lead works alone. Fusor skips git discovery and still reads
-`.fusorignore` at the project root. Its patterns can override those in
-`~/.fusor/fusorignore`, including with `!` exceptions.
+The lead works alone. Fusor skips git discovery.
 
-This keeps the folder from configuring Fusor. It does not make the folder's code safe.
+- **The folder's `.fusorignore` can only hide more.** Fusor still reads it at the
+  project root, apart from `~/.fusor/fusorignore`: a path is hidden when either
+  file hides it. Lines in the folder's file that start with `!` are not applied,
+  and Fusor says so in one line when it drops any. So the folder's file cannot
+  un-hide what your own file hides. In a session that loads the folder's files,
+  the folder's file is read after yours and can override it, `!` lines included.
+- **Your own instruction files cannot bring the folder's files in.** When
+  `~/.claude/CLAUDE.md`, a file in `~/.claude/rules`, or anything they import at
+  any depth resolves to a path inside the project (an `@/path/in/project`
+  import, a symbolic link), Fusor does not read it, and so reads nothing it
+  imports in turn. It names the file that asked and the path that was skipped.
+  The path is checked after links are resolved. One exception: when the project
+  contains your own configuration directories (your home directory, or a
+  directory above it), files that resolve inside `~/.claude` or `~/.fusor` are
+  still yours and load; other files below the project, such as `~/notes/x.md`
+  or a rule linked from a dotfiles repository, are skipped there.
+- **Nothing is asked when it cannot be answered.** `-p`, a launch whose error
+  output is not a terminal (`fusor 2>file`) and a terminal whose `TERM` is
+  unset, empty or `dumb` get no question in an untrusted folder. Fusor prints
+  how to use `fusor trust`, `--trust` or `--no-trust`, and exits 3.
+
+This keeps the folder from configuring Fusor. It is not a sandbox, and it does
+not make the folder's code safe.
 
 - **The person's own allow rules still apply.** A rule in `~/.fusor/settings.json`
   or `~/.claude/settings.json` such as `Bash(npm test:*)` approves a command that
@@ -87,6 +107,11 @@ This keeps the folder from configuring Fusor. It does not make the folder's code
   nothing recorded was started with the folder's files. Use `--no-trust` to
   resume one started without them. `--continue` never falls back to an older
   session, and the session picker explains why a session cannot be chosen.
+- **Do not resume such a session with an older build of Fusor.** A build from
+  before this session existed does not understand the journal entry that
+  records it. It reports the session's journal as corrupt and falls back to
+  the launch's permission mode, and with `--trust --continue` it loads the
+  folder's settings and instruction files into the session.
 
 ### Permissions
 

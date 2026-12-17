@@ -1337,6 +1337,18 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 - `no_instruction_file_loads_on_demand_from_a_nested_repository` (`crates/fusor-config/tests/instructions.rs`): `vendor/lib/.git` and `vendor/lib/CLAUDE.md` exist. With `nested_repositories` false, a touch of `vendor/lib/src/a.rs` loads nothing from `vendor/lib` or below, and `vendor/CLAUDE.md` still loads. With true, it loads as today.
 - `status_says_the_folders_files_are_not_loaded` (`crates/fusor-tui/src/commands/tests.rs`, at the end of the file).
 
+### The fix round of 1b-3
+
+After the review of this part. The spec's lines 35 and 36 hold the two rulings.
+
+- **A folder's `.fusorignore` can only add** (line 35). `SessionIgnore::load_adding_only` (`fusor-git/src/fusorignore.rs`) compiles the person's file and the folder's apart, the folder's without its `!` lines, and a path is listed when either lists it; `dropped_negations` counts the lines dropped. `prepare_resuming` calls it for `Folder::Without` and `SessionIgnore::load`, unchanged, otherwise. Tests: four in `fusor-git/tests/fusorignore.rs`, and `a_folders_fusorignore_can_only_hide_more_without_the_folders_files` (`trust_gate.rs`).
+- **A person-scope instruction read that resolves inside the folder is skipped** (line 36). While the project root is not trusted, `load_launch_instructions` gives its loader a `Shut` (`fusor-config/src/instructions.rs`): the resolved root, and the person's configuration directories inside it. The loader's `read` and `imports.rs`'s `import` ask it about each resolved path before anything is opened, and a skip is a `FolderSkip` in `ParseReport::folder_skips` and an entry in `file_errors`. Tests: four in `fusor-config/tests/instructions.rs`, and `a_persons_instruction_files_bring_in_no_folder_file_without_the_folders_files` (`trust_gate.rs`).
+- **What was left out is said.** `fusor-code/src/no_files.rs` (new) builds one line for each skip and one for dropped `!` lines. `prepare_resuming` prints them and adds them to `FirstRun.notes`. Test: `what_a_session_without_the_folders_files_left_out_is_among_the_first_notes` (`launch.rs`).
+- **The resume note is escaped.** `fusor_agent::tag_escaped` is `env_facts`'s escape made public, and `fusor_tui::resume::cwd_note` applies it to both directory names. `env_facts` adds one clause when it wrote an entity, so the model can read the name back; any other path is sent as before.
+- **A new session loads nothing on demand:** `a_new_session_without_the_folders_files_loads_nothing_on_demand` (`trust_gate.rs`), with a `--trust` run of the same fixture as its control.
+- **The home directory's line is a first note of the chat too** (`first_run::broad_note`), and `Started without this folder's files…` is printed only by a launch that started, so a refused `--no-trust --continue` does not say it. Tests: `the_home_directory_starts_without_a_question_and_says_why` and `a_refused_continue_does_not_say_it_started_without_the_folders_files` (`terminal/trust.rs`).
+- **The not-trusted line names `--no-trust`:** `` … Run `fusor trust /path` to trust it, pass --trust to trust it for this run only, or pass --no-trust to start without its files. `` `print_mode_never_asks_and_exits_3` and two terminal tests pin the new text.
+
 ### Verifying 1b-3
 
 ```
