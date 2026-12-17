@@ -302,8 +302,19 @@ impl Supervisor {
     /// once it has been rebuilt from them; the reason when the rebuild failed, which refuses
     /// every admission and restart until the files are fixed. Rebuilds run one at a time.
     pub(crate) async fn ensure_policy(&self) -> Result<(), String> {
+        let check = {
+            let mut st = lock(&self.state);
+            st.policy_checks_started += 1;
+            st.policy_checks_started
+        };
         let result = self.refresh_policy().await;
-        lock(&self.state).policy_blocked = result.is_err();
+        // Concurrent checks can finish out of order. Only a newer completed
+        // check supersedes this one, since a pending check may be cancelled.
+        let mut st = lock(&self.state);
+        if check > st.policy_check_shown {
+            st.policy_check_shown = check;
+            st.policy_blocked = result.is_err();
+        }
         result
     }
 

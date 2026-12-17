@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use fusor_protocol::ErrorClass;
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
 use fusor_protocol::task::{TaskId, TaskState};
-use fusor_store::{JournalRecord, SessionId, SessionStore};
+use fusor_protocol::{ContentBlock, ErrorClass, LogEvent, Role, StopReason, Timestamp};
+use fusor_store::{JournalRecord, LogRecord, SessionId, SessionStore};
 use fusor_supervisor::events::state_name;
 use fusor_supervisor::{Supervisor, TaskRow};
 use ratatui::style::Modifier;
@@ -71,37 +71,48 @@ impl Panel {
         rang
     }
 
-    /// Replay the existing journal once, priming the landing lookup and
-    /// recovering which terminal moves came after the last human message.
-    pub fn restore(&mut self, rows: Vec<TaskRow>, cursor: &mut JournalCursor) {
+    /// Prime the landing lookup and recover completion times. HumanMessage
+    /// records when the supervisor received text, which can be much later
+    /// than the keypress that dismissed the rows.
+    pub fn restore(&mut self, rows: Vec<TaskRow>, cursor: &mut JournalCursor, log: &[LogRecord]) {
         let mut ended = BTreeMap::new();
         for record in cursor.read() {
             cursor.note(&record.entry);
-            match record.entry {
-                JournalEntry::TaskMoved { task, to, .. } if to.is_terminal() => {
-                    ended.insert(task, SystemTime::from(record.ts));
-                }
-                JournalEntry::HumanMessage { .. } => {
-                    self.gone.extend(std::mem::take(&mut ended).into_keys());
-                }
-                _ => {}
+            if let JournalEntry::TaskMoved { task, to, .. } = record.entry
+                && to.is_terminal()
+            {
+                ended.insert(task, record.ts);
             }
         }
         self.update(rows, SystemTime::now());
+        if let Some(boundary) = prompt_boundary(log) {
+            self.dismiss(|task| {
+                ended
+                    .get(&task.id)
+                    .is_some_and(|at| boundary.includes(task, *at))
+            });
+        }
         for row in &mut self.rows {
             if let Some(&at) = ended.get(&row.task.id) {
-                row.ended = Some(elapsed(&row.task, at));
+                row.ended = Some(elapsed(&row.task, at.into()));
             }
         }
     }
 
-    /// The person sent a message: tasks that had ended come off the panel.
+    /// The live snapshot was taken just before handing off this prompt.
     pub fn prompt_sent(&mut self) {
-        let (ended, kept): (Vec<Row>, Vec<Row>) = std::mem::take(&mut self.rows)
-            .into_iter()
-            .partition(|r| r.task.state.is_terminal());
-        self.gone.extend(ended.into_iter().map(|r| r.task.id));
-        self.rows = kept;
+        self.dismiss(|_| true);
+    }
+
+    /// Only tasks known to have ended before submission leave the list.
+    fn dismiss(&mut self, before_prompt: impl Fn(&TaskRow) -> bool) {
+        self.rows.retain(|row| {
+            if row.task.state.is_terminal() && before_prompt(&row.task) {
+                self.gone.insert(row.task.id);
+                return false;
+            }
+            true
+        });
     }
 
     /// The tasks on the panel that have not ended.
@@ -162,6 +173,78 @@ impl Panel {
         }
         out
     }
+}
+
+/// What was already complete when the lead last took input before a prompt.
+#[derive(Clone, Copy)]
+struct PromptBoundary<'a> {
+    before: Timestamp,
+    wake: Option<(Timestamp, &'a str)>,
+}
+
+impl PromptBoundary<'_> {
+    fn includes(&self, task: &TaskRow, ended: Timestamp) -> bool {
+        if ended < self.before {
+            return true;
+        }
+        // A task can finish while the lead is idle. Only the event that
+        // woke the lead is known to precede the next queue drain. A second
+        // task could finish before the wake was logged but after that drain.
+        let Some((at, header)) = self.wake else {
+            return false;
+        };
+        ended < at
+            && header.starts_with(&format!(
+                r#"<fusor_event kind="task" task="{}" state="{}""#,
+                task.id,
+                state_name(task.state)
+            ))
+    }
+}
+
+/// A typed batch can include prompts queued at any point since the
+/// preceding inbox drain. Never date them by their own delivery time.
+/// Missing or tied evidence leaves the finished row visible.
+fn prompt_boundary(log: &[LogRecord]) -> Option<PromptBoundary<'_>> {
+    let mut previous = None;
+    let mut work = None;
+    let mut boundary = None;
+    for record in log {
+        match &record.event {
+            LogEvent::SessionStarted { .. } | LogEvent::SessionResumed { .. } => {
+                previous = Some(PromptBoundary {
+                    before: record.ts,
+                    wake: None,
+                });
+                work = None;
+            }
+            // Tools finish before the next safe point. EndTurn precedes
+            // the inbox wait, which can itself take already queued input.
+            LogEvent::ToolResult { .. } => work = Some((record.ts, false)),
+            LogEvent::ModelTurn {
+                stop: StopReason::EndTurn,
+                ..
+            } => work = Some((record.ts, true)),
+            LogEvent::HistoryMessage { message, typed, .. } if message.role == Role::User => {
+                if typed.as_ref().is_some_and(|indices| !indices.is_empty()) {
+                    boundary = previous.filter(|p| p.before < record.ts);
+                }
+                if let Some((before, waited)) = work.take() {
+                    // Only inspect the first runtime block of a separate,
+                    // explicitly untyped wake, never user text or tool output.
+                    let wake = match (waited, typed.as_deref(), message.content.first()) {
+                        (true, Some([]), Some(ContentBlock::Text { text, .. })) => {
+                            Some((record.ts, text.as_str()))
+                        }
+                        _ => None,
+                    };
+                    previous = Some(PromptBoundary { before, wake });
+                }
+            }
+            _ => {}
+        }
+    }
+    boundary
 }
 
 /// Whether a task in `s` has stopped and someone may want to know: it ended or was parked.

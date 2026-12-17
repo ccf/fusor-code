@@ -1308,6 +1308,44 @@ async fn accepting_tasks_tracks_the_latest_policy_check_even_for_cached_hashes()
     assert_eq!(rebuilds(&h).len(), 1);
 }
 
+#[test]
+fn an_older_policy_check_cannot_overwrite_a_newer_refusal_or_recovery() {
+    use futures::FutureExt;
+    use tokio::task::spawn_blocking;
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let h = reloading(true, Limits::default()).await;
+            let path = settings(&h);
+            let mut accepting = Vec::new();
+            for repaired in [false, true] {
+                // Queue the first check's hash behind a barrier on the sole
+                // blocking thread. Drain that queue without polling the check.
+                let (resume, wait) = tokio::sync::oneshot::channel();
+                spawn_blocking(move || wait.blocking_recv());
+                let mut older = h.inbox.before_call();
+                assert!((&mut older).now_or_never().is_none());
+                resume.send(()).unwrap();
+                spawn_blocking(|| ()).await.unwrap();
+
+                if repaired {
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    std::fs::write(&path, "not json").unwrap();
+                }
+                h.inbox.before_call().await;
+                assert_eq!(h.sup.accepting_tasks(), repaired);
+                older.await;
+                accepting.push(h.sup.accepting_tasks());
+            }
+            assert_eq!(accepting, [false, true]);
+        });
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_rebuild_refuses_admission_and_tells_the_lead() {
     let repo = Repo::new();

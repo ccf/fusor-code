@@ -247,6 +247,9 @@ pub(crate) struct State {
     /// The hashes a rebuild last failed for, with why: admissions and restarts are refused
     /// until the files change again.
     pub rebuild_failed: Option<(PolicyHashes, String)>,
+    /// Check numbers for the display, including checks that reuse cached hashes.
+    pub policy_checks_started: u64,
+    pub policy_check_shown: u64,
     /// Display only. The latest check can pass with the last good files
     /// while `rebuild_failed` still caches a refusal for other hashes.
     pub policy_blocked: bool,
@@ -656,6 +659,8 @@ impl Supervisor {
                 policy_hashes,
                 policy_gen: 0,
                 rebuild_failed: None,
+                policy_checks_started: 0,
+                policy_check_shown: 0,
                 policy_blocked: false,
                 queue: Default::default(),
                 rng: fastrand::Rng::with_seed(deps.rng_seed),

@@ -707,6 +707,28 @@ fn type_and(a: &mut crate::app::App, s: &str, then: KeyCode) {
 }
 
 #[test]
+fn send_now_dismisses_only_tasks_finished_when_the_person_pressed_the_keys() {
+    for pause in [fusor_agent::Pause::EndTurn, fusor_agent::Pause::Interrupted] {
+        let (mut app, _rx) = bare_app(&env(), true);
+        type_and(&mut app, "first", KeyCode::Enter);
+        app.on_tasks(
+            vec![row(1, TaskState::Delivered), row(2, TaskState::Running)],
+            vec![],
+        );
+        app.editor.set("replace");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        assert_eq!(app.panel.height(), 1);
+        app.on_tasks(
+            vec![row(1, TaskState::Delivered), row(2, TaskState::Delivered)],
+            vec![],
+        );
+        app.on_live(fusor_agent::LiveEvent::Paused(pause));
+        assert_eq!(app.panel.height(), 1);
+        assert_eq!(app.panel.rows[0].task.id, TaskId(2));
+    }
+}
+
+#[test]
 fn with_delegation_an_interrupt_leaves_queued_messages_for_the_lead() {
     let e = env();
     let (mut a, _rx) = bare_app(&e, true);
@@ -1234,6 +1256,13 @@ async fn resume_after_delivery(
             .await;
         assert_eq!(c.app.panel.height(), 0);
     }
+    reopen_chat(fx, c).await
+}
+
+async fn reopen_chat(
+    fx: &Fx,
+    c: crate::Chat<ratatui::backend::TestBackend>,
+) -> crate::Chat<ratatui::backend::TestBackend> {
     let id = c.quit().await.id;
     // The supervisor can still be releasing the lead lock after the chat exits.
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1248,6 +1277,113 @@ async fn resume_after_delivery(
     chat(launch)
 }
 
+#[test]
+fn a_delivery_does_not_date_the_next_prompt_queued_during_that_flush() {
+    use crate::tests::text;
+
+    let record = |seq, event| LogRecord {
+        seq,
+        ts: (SystemTime::UNIX_EPOCH + Duration::from_secs(seq)).into(),
+        schema: fusor_store::SCHEMA_VERSION,
+        event,
+    };
+    let input = |seq, typed| {
+        record(
+            seq,
+            LogEvent::HistoryMessage {
+                message: fusor_protocol::Message {
+                    role: Role::User,
+                    content: vec![text("one"), text("two")],
+                },
+                instructions: None,
+                typed,
+            },
+        )
+    };
+    let open = record(
+        1,
+        LogEvent::SessionResumed {
+            model: model(LEAD),
+            fusor_version: "test".into(),
+        },
+    );
+    let result = record(
+        3,
+        LogEvent::ToolResult {
+            id: "tool".into(),
+            content: "done".into(),
+            pointer: None,
+            pointer_source: None,
+            is_error: false,
+            duration_ms: 0,
+        },
+    );
+    let mut log = vec![open, input(2, Some(vec![0])), result];
+    // The tool was complete at 3. At 4, after the queue was drained,
+    // the person could already have submitted the next two messages.
+    log.push(input(5, Some(vec![1])));
+    log.push(input(6, Some(vec![0, 1])));
+    assert_eq!(prompt_boundary(&log).unwrap().before, log[2].ts);
+    // Another flush without an intervening known drain cannot advance
+    // the boundary. A legacy record is no evidence of a typed prompt.
+    log.push(input(7, Some(vec![0])));
+    log.push(input(8, None));
+    assert_eq!(prompt_boundary(&log).unwrap().before, log[2].ts);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_queued_before_delivery_keeps_the_finished_row_on_resume() {
+    let fx = fixture();
+    let mut script = delegate(&brief(TaskKind::Query, "find the readme", &[]));
+    script.extend([end("looking"), end("saw both")]);
+    let lead = Arc::new(HeldProvider::new(script));
+    lead.release();
+    lead.release();
+    let side = Arc::new(HeldProvider::new(vec![call(
+        "r",
+        "Report",
+        report("found"),
+    )]));
+    let (launch, sup) = delegating(&fx, lead.clone(), side.clone(), None).await;
+    let mut c = chat(launch);
+    c.send("look it up");
+    c.pump_until(|c| lead.requests().len() == 3 && c.app.panel.live() == 1)
+        .await;
+    c.send("and the guide");
+    assert_eq!(c.app.queued(), ["and the guide"]);
+    side.release();
+    c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("Delivered")))
+        .await;
+    // The lead is still streaming. Only the first prompt has been journalled.
+    assert_eq!(
+        journal(&fx, &sup)
+            .iter()
+            .filter(|e| matches!(e, JournalEntry::HumanMessage { .. }))
+            .count(),
+        1
+    );
+    lead.release();
+    lead.release();
+    c.pump_until(|c| !c.app.busy && has(&c.committed(), "saw both"))
+        .await;
+    assert!(
+        journal(&fx, &sup)
+            .iter()
+            .any(|e| matches!(e, JournalEntry::HumanMessage { text } if text == "and the guide"))
+    );
+    assert!(panel_row(&mut c, "t1").unwrap().contains("Delivered"));
+    drop(sup);
+    let mut resumed = reopen_chat(&fx, c).await;
+    resumed.poll_tasks();
+    resumed.draw().unwrap();
+    assert!(
+        panel_row(&mut resumed, "t1").is_some_and(|r| r.contains("Delivered")),
+        "{}",
+        resumed.screen()
+    );
+    resumed.quit().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dismissed_task_stays_gone_on_resume() {
     let fx = fixture();
@@ -1255,6 +1391,39 @@ async fn a_dismissed_task_stays_gone_on_resume() {
     assert_eq!(c.app.panel.height(), 0);
     c.poll_tasks();
     assert_eq!(c.app.panel.height(), 0);
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_different_tasks_wakeup_cannot_dismiss_a_concurrent_finish() {
+    let fx = fixture();
+    let c = resume_after_delivery(&fx, true).await;
+    let mut log = fx.store.read_log(&c.id).unwrap();
+    // Keep the original times, but model an unrelated event waking the
+    // lead. t1 could have finished after that wake drained the queue and
+    // before the lead logged the event. Only change this in-memory copy.
+    let wake = log
+        .iter_mut()
+        .rev()
+        .find_map(|record| match &mut record.event {
+            LogEvent::HistoryMessage {
+                message,
+                typed: Some(typed),
+                ..
+            } if typed.is_empty() && message.role == Role::User => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    wake.content = vec![crate::tests::text(
+        r#"<fusor_event kind="task" task="t2" state="delivered">"#,
+    )];
+    let mut panel = Panel::default();
+    panel.restore(
+        c.sup.as_ref().unwrap().task_rows(),
+        &mut JournalCursor::new(fx.store.clone(), c.id),
+        &log,
+    );
+    assert_eq!(panel.height(), 1);
     c.quit().await;
 }
 

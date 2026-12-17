@@ -364,7 +364,7 @@ impl App {
                 }
             }
             KeyCode::Char('x') if ctrl => self.chord = true,
-            KeyCode::Char('s') if ctrl && chord => self.send_now(),
+            KeyCode::Char('s') if ctrl && chord => self.submit(true),
             // A terminal in raw mode reports Ctrl+J as itself, not as Enter.
             KeyCode::Char('j') if ctrl => self.editor.insert('\n'),
             KeyCode::Char('a') if ctrl => self.editor.home(),
@@ -379,8 +379,7 @@ impl App {
             }
             KeyCode::BackTab => commands::cycle_mode(self),
             // Where the terminal reports it.
-            KeyCode::Enter if ctrl => self.send_now(),
-            KeyCode::Enter => self.submit(),
+            KeyCode::Enter => self.submit(ctrl),
             KeyCode::Esc if self.busy => self.interrupt(),
             KeyCode::Backspace => self.editor.backspace(),
             KeyCode::Delete => self.editor.delete(),
@@ -409,60 +408,23 @@ impl App {
         }
     }
 
-    /// Ctrl+X Ctrl+S: while the lead works, interrupts it and sends the message once it has
-    /// stopped; while it is idle, sends as Enter does.
-    fn send_now(&mut self) {
-        if !self.busy {
-            self.submit();
-            return;
-        }
-        // One replacement at a time: a second would overwrite the first after both left the
-        // editor.
-        if self.send_after.is_some() {
-            self.notice = Some("a message is already waiting for the interrupt".into());
-            return;
-        }
-        let Some(text) = self.checked() else {
-            return;
-        };
-        self.history.push(&text, &mut self.editor);
-        self.send_after = Some(text);
-        self.interrupt();
-    }
-
     /// The messages sent while the lead works that it has not taken yet.
     pub fn queued(&self) -> Vec<String> {
         self.steer.pending()
     }
 
-    /// Take the snapshot before handing off a prompt. A task may have
-    /// finished since the last poll, or may finish in response to this prompt.
-    fn refresh_tasks(&mut self) {
-        if let Some(sup) = self.ctl.as_ref().and_then(|ctl| ctl.sup.as_ref()) {
-            self.panel
-                .update(sup.task_rows(), std::time::SystemTime::now());
-        }
-    }
-
-    fn queue(&mut self, text: String) {
-        self.refresh_tasks();
-        self.panel.prompt_sent();
-        self.steer.push(text);
-    }
-
     /// Sends `text` to the idle lead. The first message, the session's prompt, shows at once;
     /// every later one shows when the request that carries it is built.
-    fn send(&mut self, text: String) {
-        self.refresh_tasks();
+    fn send(&mut self, text: String) -> bool {
         if self.user.send(UserInput::Message(text.clone())).is_err() {
             self.notice = Some("the session has ended".into());
-            return;
+            return false;
         }
         if !std::mem::replace(&mut self.started, true) {
             self.transcript.user(&text);
         }
         self.busy = true;
-        self.panel.prompt_sent();
+        true
     }
 
     /// The supervisor's task rows and the labelled rows its journal gave since the last
@@ -800,10 +762,9 @@ impl App {
                 self.interrupting = false;
                 self.interrupt.clear();
                 self.steer.resumed();
-                // The messages sent while it worked went to the supervisor's journal as they
-                // were sent (Ruling T7): they reach the lead now, with a send-now's after them.
+                // Keep the replacement after any messages already queued for the lead.
                 if let Some(text) = self.send_after.take() {
-                    self.queue(text);
+                    self.steer.push(text);
                 }
                 self.busy = self.steer.will_resume();
             }
@@ -948,18 +909,34 @@ impl App {
         }
     }
 
-    /// Enter: sends the message to an idle lead, or queues it for the next tool boundary
-    /// while the lead works (Ruling T7).
-    fn submit(&mut self) {
+    /// Enter queues a prompt while the lead works. Ctrl+Enter or Ctrl+X
+    /// Ctrl+S interrupts first and delivers the replacement after the pause.
+    fn submit(&mut self, interrupt: bool) {
+        if self.busy && interrupt && self.send_after.is_some() {
+            self.notice = Some("a message is already waiting for the interrupt".into());
+            return;
+        }
         let Some(text) = self.checked() else {
             return;
         };
-        self.history.push(&text, &mut self.editor);
-        if self.busy {
-            self.queue(text);
-        } else {
-            self.send(text);
+        // Snapshot at submission, before saving history or waiting for the
+        // lead. A later delivery must not dismiss a newly finished task.
+        if let Some(sup) = self.ctl.as_ref().and_then(|ctl| ctl.sup.as_ref()) {
+            self.panel
+                .update(sup.task_rows(), std::time::SystemTime::now());
         }
+        self.history.push(&text, &mut self.editor);
+        if !self.busy {
+            if !self.send(text) {
+                return;
+            }
+        } else if interrupt {
+            self.send_after = Some(text);
+            self.interrupt();
+        } else {
+            self.steer.push(text);
+        }
+        self.panel.prompt_sent();
     }
 
     /// The editor's message, if it can be sent: a `/` command runs instead, nothing is sent

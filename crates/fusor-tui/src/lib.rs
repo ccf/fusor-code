@@ -694,7 +694,7 @@ impl<B: Backend + Clone> Chat<B> {
                 for line in rows.iter().filter_map(|row| resume::task_note(sup, row)) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
-                app.panel.restore(rows, &mut w.cursor);
+                app.panel.restore(rows, &mut w.cursor, &log);
                 app.landings.update(sup.landings().list(), None);
                 if let Some(note) = app.landings.resume_note() {
                     app.transcript.note(&note);
