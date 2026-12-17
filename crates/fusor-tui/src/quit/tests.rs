@@ -200,14 +200,28 @@ fn ctrl_c_while_parking_switches_to_cancel() {
     press(&mut a, KeyCode::Enter);
     assert_eq!(a.end_choice, Some(RunEnd::Quit));
     a.ending = true;
+    assert!(a.status_rows(54)[0].starts_with("Parking · Ctrl+C cancels tasks"));
+    assert_eq!(a.status_rows(30)[0], "Parking · Ctrl+C cancels tasks");
+    assert_eq!(a.status_rows(28)[0], "Parking Ctrl+C cancels tasks");
     assert!(
         a.status_line()
-            .contains("a merge in progress finishes first")
+            .contains("a merge in progress finishes first… (Ctrl+C cancels the tasks)")
     );
     ctrl(&mut a, 'c');
     assert_eq!(a.end_choice, Some(RunEnd::Interrupted));
     assert!(a.take_cancel_asked());
-    assert!(a.status_line().contains("cancelling the tasks"));
+    assert!(a.status_line().contains("Cancelling the tasks"));
+}
+
+#[test]
+fn the_quit_keys_change_as_soon_as_park_is_chosen() {
+    let (mut a, _rx) = bare(true);
+    a.busy = true;
+    a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    command(&mut a, "/quit");
+    assert_eq!(a.status_rows(30)[0], "Quit? p park w wait c cancel");
+    press(&mut a, KeyCode::Enter);
+    assert!(a.status_rows(54)[0].contains("Ctrl+C cancels tasks"));
 }
 
 /// A message typed while the run ends reaches no one: it is refused, and stays in the

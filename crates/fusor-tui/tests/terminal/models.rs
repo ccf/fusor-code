@@ -36,7 +36,7 @@ fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal(
     let mut rig = Rig::bare_fresh(home.clone(), &project, &[], &env, DEFAULTS_FOOTER_2);
     assert!(rig.screen().contains("❯ 1. Opus 5.5 ✦ Haiku 5.5"));
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick anthropic:claude-haiku-5-5. /model changes the lead.";
     assert!(rig.output.contains(saved), "{}", rig.output);
     assert!(
@@ -60,7 +60,7 @@ fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal(
         fs::metadata(&file).unwrap().permissions().mode() & 0o777,
         0o640
     );
-    let mut again = Rig::bare_fresh(home, &project, &[], &env, "ready (");
+    let mut again = Rig::bare_fresh(home, &project, &[], &env, READY);
     assert!(!again.output.contains("Pick the models"));
     again.quit();
 }
@@ -86,7 +86,7 @@ fn a_bare_fusor_with_no_key_asks_for_one_then_opens_the_chat_on_a_real_terminal(
     // With a key and no default saved, the defaults question comes before the chat.
     rig.see(DEFAULTS_FOOTER_2);
     rig.send("\x1b");
-    rig.see("ready (");
+    rig.see(READY);
     rig.quit();
     let file = rig.home.path().join(".fusor/credentials.json");
     assert_eq!(
@@ -166,14 +166,9 @@ fn a_saved_lead_without_its_key_asks_on_a_real_terminal() {
     rig.send("1");
     rig.see("❯ 1. Use Opus 5.5");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     assert!(rig.screen().contains("Opus 5.5"));
-    rig.send("/clear\r");
-    rig.wait_for("the second chat", |r| {
-        r.output
-            .split_once("cleared; starting a new session")
-            .is_some_and(|(_, after)| after.contains("ready ("))
-    });
+    rig.clear_chat();
     rig.quit();
     // The reader draws the question a cell at a time, so its words reach the terminal
     // apart. One word of its text is the mark of one drawing.
@@ -188,7 +183,7 @@ fn enter_alone_at_the_launch_question_does_nothing() {
     rig.see("❯ 1. Use Opus 5.5");
     rig.send("\x03");
     rig.wait_for_exit(2);
-    assert!(!rig.output.contains("ready ("));
+    rig.assert_no_chat();
 }
 
 /// A local stand-in for a provider's model list. It reports each request it gets and,
@@ -370,7 +365,7 @@ fn echo_is_back_after_a_completed_key_step() {
     rig.send("\r");
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     leave_chat(&mut rig);
     assert!(restored(&rig));
 }
@@ -391,7 +386,7 @@ fn suspend_and_quit_keys_at_the_key_prompt_do_nothing_and_a_paste_leaves_only_th
     rig.send("\r");
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     leave_chat(&mut rig);
     assert!(restored(&rig));
     assert_eq!(
@@ -459,7 +454,7 @@ fn typing_during_a_keys_check_answers_no_later_prompt() {
     rig.send("\r");
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     leave_chat(&mut rig);
     assert!(restored(&rig));
     assert!(others.got_nothing());
@@ -512,7 +507,7 @@ fn a_launch_stopped_and_continued_at_the_key_prompt_still_hides_the_key() {
     rig.send("\r");
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     leave_chat(&mut rig);
     assert!(restored(&rig));
     assert_eq!(stored(&rig), Some(json!({"anthropic": "sk-ant-test-key"})));
@@ -645,9 +640,9 @@ fn after_no_the_key_step_and_the_launch_question_follow_and_use_nothing_of_the_f
         "{}",
         rig.output
     );
-    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.assert_no_chat();
     rig.send("\x1b");
-    rig.see("ready (");
+    rig.see(READY);
     rig.send("/status\r");
     rig.see("trust: none (this folder's files are not loaded)");
     leave_chat(&mut rig);
@@ -754,7 +749,7 @@ fn leaving_the_launch_question_without_a_key_row_leaves_echo_on() {
     rig.send("1");
     rig.see("❯ 1. Use Opus 5.5");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     leave_chat(&mut rig);
     assert!(restored(&rig));
 }
@@ -879,7 +874,7 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
             true,
             |rig, _| {
                 yes(rig);
-                rig.see("ready (");
+                rig.see(READY);
                 // The chat did not start from the settings that hide a key.
                 let chat = stty(rig);
                 assert!(
@@ -965,7 +960,7 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
             true,
             |rig, _| {
                 no(rig);
-                rig.see("ready (");
+                rig.see(READY);
                 let chat = stty(rig);
                 assert!(
                     chat.contains("susp = ^Z") && chat.contains("quit = ^\\"),
@@ -1000,7 +995,7 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
         ),
         Way {
             args: &["--no-trust"],
-            first: "ready (",
+            first: READY,
             ..Way::new(
                 "--no-trust, the chat, then Ctrl+D",
                 true,
@@ -1023,13 +1018,8 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
             true,
             |rig, _| {
                 yes(rig);
-                rig.see("ready (");
-                rig.send("/clear\r");
-                rig.wait_for("the second chat", |r| {
-                    r.output
-                        .split_once("cleared; starting a new session")
-                        .is_some_and(|(_, after)| after.contains("ready ("))
-                });
+                rig.see(READY);
+                rig.clear_chat();
                 rig.send("\x04");
             },
             0,
@@ -1039,7 +1029,7 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
             true,
             |rig, _| {
                 yes(rig);
-                rig.see("ready (");
+                rig.see(READY);
                 rig.send("/resume\r");
                 // The picker, or the exit when it has nothing to offer.
                 rig.settle(Duration::from_millis(500));
@@ -1154,7 +1144,7 @@ fn a_hangup_signal_during_the_chat_ends_it_as_sigterm_does() {
         let home = saved_defaults(Rig::home(false, vec![]));
         let env = [("ANTHROPIC_API_KEY", "sk-ant-test-key")];
         let cmd = CommandBuilder::new(fusor());
-        let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, "ready (");
+        let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, READY);
         rig.process.signal(signal);
         let deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {
@@ -1185,16 +1175,6 @@ fn settings_value(rig: &Rig) -> Value {
     serde_json::from_slice(&settings_bytes(rig)).unwrap()
 }
 
-fn clear(rig: &mut Rig) {
-    let start = rig.output.len();
-    rig.send("/clear\r");
-    rig.wait_for("the second chat", |r| {
-        r.output[start..]
-            .split_once("cleared; starting a new session")
-            .is_some_and(|(_, after)| after.contains("ready ("))
-    });
-}
-
 // A folder with rules meets the same steps after a deliberate Yes as an ordinary folder
 // does after Enter: the trust question (with its rules shown), then the defaults
 // question. The folder's accepted settings name a model too. It runs this session and is
@@ -1223,7 +1203,7 @@ fn a_folder_with_rules_answered_yes_meets_the_defaults_question_with_only_the_pe
     rig.see(DEFAULTS_FOOTER_2);
     rig.see(DEFAULTS);
     assert!(!rig.output.contains(FIRST_KEY), "{}", rig.output);
-    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.assert_no_chat();
     let screen = rig.trimmed_screen();
     let rows: Vec<_> = screen
         .lines()
@@ -1247,7 +1227,7 @@ fn a_folder_with_rules_answered_yes_meets_the_defaults_question_with_only_the_pe
         "{screen}"
     );
     rig.send("\x1b");
-    rig.see("ready (");
+    rig.see(READY);
     assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
     assert_eq!(settings_bytes(&rig), before);
     // The rule the person accepted approves the command with no question.
@@ -1268,9 +1248,9 @@ fn esc_at_the_defaults_question_is_not_asked_again_after_clear() {
     let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, DEFAULTS_FOOTER_2);
     let before = settings_bytes(&rig);
     rig.send("\x1b");
-    rig.see("ready (");
+    rig.see(READY);
     assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
-    clear(&mut rig);
+    rig.clear_chat();
     leave_chat(&mut rig);
     assert!(restored(&rig), "{}", stty(&rig));
     // The reader draws the question a cell at a time, so its words reach the terminal
@@ -1300,7 +1280,7 @@ fn a_pick_at_the_defaults_question_runs_this_session_and_the_chat_after_clear() 
     rig.send("2");
     rig.see("❯ 2. Opus 5.5 ✦ Haiku 5.5");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     let picked = "code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)";
     rig.send("/status\r");
     rig.see(picked);
@@ -1318,7 +1298,7 @@ fn a_pick_at_the_defaults_question_runs_this_session_and_the_chat_after_clear() 
         r#"{"launchBanner":"off"}"#,
     )
     .unwrap();
-    clear(&mut rig);
+    rig.clear_chat();
     let start = rig.output.len();
     rig.send("/status\r");
     rig.wait_for("the status of the second chat", |r| {
@@ -1344,7 +1324,7 @@ fn with_term(term: &str, home: Arc<TempDir>, env: &[(&str, &str)], first: &str) 
 #[test]
 fn a_dumb_terminal_is_not_asked_for_defaults_and_the_chat_starts() {
     for term in ["TERM=dumb", "TERM=", "unset TERM"] {
-        let mut rig = with_term(term, Rig::home(false, vec![]), &[KEY, NO_PAUSE], "ready (");
+        let mut rig = with_term(term, Rig::home(false, vec![]), &[KEY, NO_PAUSE], READY);
         let before = settings_bytes(&rig);
         rig.quit();
         for said in ["delegated", "No default saved", "Saved to", "Enter saves"] {
@@ -1363,7 +1343,7 @@ fn with_stderr_redirected_a_launch_is_not_asked_for_defaults_and_the_chat_starts
     cmd.args(["-c", r#"exec "$0" --trust 2>err.txt"#]);
     cmd.arg(fusor());
     let env = [KEY, NO_PAUSE];
-    let mut rig = Rig::start_command(open(100), None, home, project, cmd, &env, "ready (");
+    let mut rig = Rig::start_command(open(100), None, home, project, cmd, &env, READY);
     let before = settings_bytes(&rig);
     rig.quit();
     let err = fs::read_to_string(rig.project.join("err.txt")).unwrap();
@@ -1387,12 +1367,8 @@ fn a_dumb_terminal_is_not_asked_the_launch_question_and_exits_2() {
         .unwrap();
         let mut rig = with_term(term, home, &[KEY, NO_PAUSE], "OPENAI_API_KEY");
         rig.wait_for_exit(2);
-        for said in [
-            "No row is marked",
-            "Your default lead",
-            "delegated",
-            "ready (",
-        ] {
+        rig.assert_no_chat();
+        for said in ["No row is marked", "Your default lead", "delegated"] {
             assert!(!rig.output.contains(said), "{term}: {}", rig.output);
         }
         // What `--trust` says, then the one line.
@@ -1420,9 +1396,9 @@ fn a_first_run_asks_for_trust_then_a_key_then_the_defaults_and_enter_saves() {
     rig.see(DEFAULTS_FOOTER_2);
     rig.see(DEFAULTS);
     rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
-    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.assert_no_chat();
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick \
                  anthropic:claude-haiku-5-5. /model changes the lead.";
     assert!(rig.output.contains(saved), "{}", rig.output);
@@ -1470,9 +1446,9 @@ fn a_first_run_in_a_folder_with_rules_asks_for_trust_then_a_key_then_the_default
     rig.see(DEFAULTS_FOOTER_2);
     rig.see(DEFAULTS);
     rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
-    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.assert_no_chat();
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     leave_chat(&mut rig);
     assert!(restored(&rig), "{}", stty(&rig));
     assert_eq!(
@@ -1503,9 +1479,9 @@ fn the_launch_question_is_followed_by_the_defaults_question() {
     rig.send("\r");
     rig.see(DEFAULTS_FOOTER_2);
     rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
-    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.assert_no_chat();
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     leave_chat(&mut rig);
     assert!(restored(&rig), "{}", stty(&rig));
     let mut expected = before;
@@ -1549,9 +1525,12 @@ fn ctrl_c_at_the_defaults_question_restores_the_terminal_saves_nothing_and_exits
         assert!(restored(&rig), "{confirm}: {}", stty(&rig));
         assert!(!rig.parser.screen().hide_cursor(), "{confirm}");
         assert_eq!(settings_bytes(&rig), before, "{confirm}");
-        for said in ["Saved to", "ready ("] {
-            assert!(!rig.output.contains(said), "{confirm}: {}", rig.output);
-        }
+        rig.assert_no_chat();
+        assert!(
+            !rig.output.contains("Saved to"),
+            "{confirm}: {}",
+            rig.output
+        );
         assert!(!rig.home.path().join(".fusor/sessions").exists());
         assert!(anthropic.got_nothing() && others.got_nothing());
     }
@@ -1645,7 +1624,8 @@ fn a_signal_at_the_defaults_question_restores_the_terminal_saves_nothing_and_exi
             assert!((at.restored)(rig), "{signal} {confirm}: {}", stty(rig));
             assert!(!rig.parser.screen().hide_cursor(), "{signal} {confirm}");
             assert_eq!(settings_bytes(rig), at.before, "{signal} {confirm}");
-            for said in ["Saved to", "ready (", "No default saved"] {
+            rig.assert_no_chat();
+            for said in ["Saved to", "No default saved"] {
                 assert!(!rig.output.contains(said), "{signal}: {}", rig.output);
             }
             assert!(!rig.home.path().join(".fusor/sessions").exists());
@@ -1680,7 +1660,7 @@ fn the_defaults_question_in_a_tiny_window_is_answered_only_once_it_is_whole() {
             && !screen.contains("keys active in a moment")
     });
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     assert!(rig.output.contains("Saved to ~/.fusor/settings.json: lead"));
     rig.quit();
     assert_eq!(
@@ -1706,7 +1686,7 @@ fn a_pick_that_cannot_be_saved_says_why_and_the_chat_opens_with_it() {
     let before = settings_bytes(&rig);
     rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     let line = "Not saved: lead in ~/.fusor/settings.json is not an object. Fix or remove it, and \
                 Fusor will ask again next time.";
     assert_eq!(rig.output.matches(line).count(), 1, "{}", rig.output);
@@ -1752,9 +1732,9 @@ fn without_the_folders_files_the_defaults_question_is_asked_and_enter_saves() {
         assert!(screen.contains("  2. Not now"), "{way}: {screen}");
         assert!(!screen.contains("Haiku 5.5 ✦"), "{way}: {screen}");
         assert!(!rig.output.contains("This folder's model"), "{way}");
-        assert!(!rig.output.contains("ready ("), "{way}: {}", rig.output);
+        rig.assert_no_chat();
         rig.send("\r");
-        rig.see("ready (");
+        rig.see(READY);
         let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick \
                      anthropic:claude-haiku-5-5. /model changes the lead.";
         assert!(rig.output.contains(saved), "{way}: {}", rig.output);
