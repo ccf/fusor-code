@@ -2048,23 +2048,26 @@ Saving anything. ChatGPT sign-in: when its step 5 lands, the key step and this q
 
 ### Task 26: the one writer
 
-`write_pairing(fusor_dir, lead, sidekick) -> Result<(), NotSaved>` is the only code that writes `~/.fusor/settings.json`.
+`write_models(fusor_dir, lead, sidekick) -> Result<(), NotSaved>` is the only code that writes `~/.fusor/settings.json`. Each role is optional: a role given `None` is left byte for byte as stored. `write_pairing` is the same call with both roles, for the defaults question.
 
 - **What it writes:** `lead.model` and `sidekick.model`, each a full `provider:model` reference.
-- **The merge:** every other key in the file is kept. A `lead` or `sidekick` that is not an object is replaced by one, as today (`setup.rs:359` to `365`).
+- **The merge:** every other key in the file is kept, in the file's order. A `lead` or `sidekick` that is to be written and is present and not an object is refused and named (as built, after the review: `main` replaced it): the file is left whole and the error is `NotSaved::KeyNotAnObject`.
 - **The directory:** made with mode 0700 when missing.
 - **The mode:** a new file gets 0600. An existing file keeps its mode.
 - **The write:** `credentials::write_whole` (`credentials.rs:144`): a temporary file beside the target, synced, renamed over it.
-- **A link:** a linked file is resolved and the write replaces the file the link names, as today (`setup.rs:345`) and as the spec says (R4).
-- **Never:** a file in the folder, or `~/.claude/settings.json`.
+- **A link:** a linked file is resolved and the write replaces the file the link names, whatever file that is, as today (`setup.rs:345`) and as the spec says (R4). A link that names no file is replaced by a new file, as today.
+- **Never:** a file in the folder, or `~/.claude/settings.json`, unless the person's own link names it.
 - **The read:** the writer reads the file when it writes. It is never given the settings the launch loaded, which can be minutes old after a question. It takes no lock, for the reason in "One read for a check and its use": the later of two answers stands, and no other key is lost between two Fusor writers.
-- **When it cannot write:** the file is left as it was. A file that is not a JSON object gives `NotSaved::NotAnObject`; any other failure gives `NotSaved::Io`. The choice still applies to this session.
+- **When it cannot write:** the file is left as it was. A file that is not a JSON object gives `NotSaved::NotAnObject`; a `lead` or `sidekick` that is not an object gives `NotSaved::KeyNotAnObject` with its name (`Not saved: lead in ~/.fusor/settings.json is not an object. Fix or remove it, and Fusor will ask again next time.`); any other failure gives `NotSaved::Io`. The choice still applies to this session.
+- **`fusor setup` and saved models (as built, after the review; the spec's owner line 37):** setup keeps a saved `lead.model` and `sidekick.model` that can run (a working key, a price row, a provider in this build), exactly as stored, and writes only a role it changes. It checks a kept model against its provider's model list as it checks the recommended pair: retired or not offered is said, nothing is written, exit 1. A key whose check got no answer is unknown: a saved model at that provider is kept and said to be unchecked. A role with no saved model is filled with the recommended one. A saved model that cannot run is replaced and said when the recommended one goes to the same destination; where it goes elsewhere interactive setup asks one yes/no question, default No, and `--non-interactive`, or a No, keeps the saved model, says the reason and the fix, writes nothing and exits 1.
 
 **Failing tests first,** in `defaults.rs`:
 
 - `a_new_settings_file_is_0600_and_an_existing_one_keeps_its_mode`.
 - `the_writer_keeps_other_keys_and_writes_through_a_link`: the moved link test, plus a second key kept.
 - `the_writer_leaves_a_file_that_is_not_an_object`: `[]` and `{not json`: the bytes are unchanged and the error is `NotAnObject`.
+- `the_writer_leaves_a_file_whose_lead_or_sidekick_is_not_an_object` and `a_role_that_is_not_written_is_left_as_stored` (added after the review).
+- `a_dangling_link_is_replaced_by_a_new_file` (added after the review).
 - `the_writer_makes_the_directory_0700`.
 - `the_writer_replaces_the_file_whole_and_leaves_no_temporary_file`: the moved test.
 - `setup_writes_pairing_and_credentials_0600` (`crates/fusor-code/tests/setup.rs:128`) passes unchanged: the mode it checks is the credentials file's. No test pins 0644 for the settings file.
@@ -2106,7 +2109,7 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter.
 - The questions are asked through `Prechat::ask`.
 - **Not saved:** `Not saved: ~/.fusor/settings.json is not a JSON object. Fix it, and Fusor will ask again next time.` (or D27). The session uses the pick.
 - **A session that cannot delegate** is still asked, and says its lead-alone line after.
-- **Never asked** in `-p`, with no terminal, or when the keys can run no pair.
+- **Never asked** in `-p`, with no terminal, with `TERM` unset, empty or `dumb`, after the first chat of a launch, or when the keys can run no pair. A session without the folder's files is asked as any other.
 
 **Failing tests first,** in `defaults.rs`, with a scripted answer source:
 
@@ -2143,7 +2146,7 @@ Integrator only: `cargo test --locked --workspace`; `cargo deny check`; `node --
 
 ### Out of scope for 2b
 
-The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion`. Setup's wording.
+The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion`. Setup's wording where nothing is saved.
 
 ### How the reviewer checks 2b
 
@@ -2152,7 +2155,7 @@ The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion
 - The rows are built from the keys, the price table and `pairings`. `defaults_question` takes no settings value that a folder's file can set.
 - A new destination's question cannot be skipped: there is no path from Enter on such a row to `write_pairing` but through it.
 - `write_pairing` takes model references from a row and reads the file itself: no caller passes it settings loaded earlier.
-- `fusor setup` prints what it printed: its tests were not edited.
+- `fusor setup` prints what it printed where no model is saved: the tests it had were not edited. With a model saved it follows the rule in Task 26.
 
 ## Safety checks the reviewer can run on the whole unit
 
