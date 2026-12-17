@@ -14,7 +14,7 @@ use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::{Terminal, TerminalOptions, Viewport};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::Input;
 use crate::approvals::PAUSE;
@@ -96,6 +96,64 @@ pub fn shown_rule(text: &str) -> String {
     shown
 }
 
+/// Under this many columns the question is not drawn: wrapped that hard it could not be
+/// read, so the reader asks for a wider window instead.
+const NARROW: u16 = 40;
+
+/// Said in the footer while keys do not count yet, as the chat's prompts say it.
+const WAITS: &str = "keys active in a moment";
+
+/// Break `text` into lines of at most `width` columns, by display width. The first line
+/// starts with `head` and the others with as many spaces. A line breaks at its last
+/// space, which is not drawn; a word wider than the room is broken where the room ends.
+/// Nothing else is dropped, so what a folder wrote is all on screen.
+fn wrap(text: &str, head: &str, width: usize) -> Vec<String> {
+    let indent = head.width();
+    let room = width.saturating_sub(indent).max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut used = 0;
+    // The byte in `line` of its last space.
+    let mut space = None;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > room {
+            let rest = match space {
+                _ if ch == ' ' => String::new(),
+                Some(at) => {
+                    let rest = line.split_off(at + 1);
+                    line.pop();
+                    rest
+                }
+                None => String::new(),
+            };
+            lines.push(std::mem::replace(&mut line, rest));
+            used = line.width();
+            space = None;
+            if ch == ' ' {
+                continue;
+            }
+            // A wide character after a line that was all but full.
+            if used + w > room {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+        }
+        if ch == ' ' {
+            space = Some(line.len());
+        }
+        line.push(ch);
+        used += w;
+    }
+    lines.push(line);
+    let pad = " ".repeat(indent);
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| format!("{}{line}", if i == 0 { head } else { &pad }))
+        .collect()
+}
+
 pub struct Question {
     /// Printed once before the rows. The caller has made these lines safe.
     pub text: Vec<String>,
@@ -109,7 +167,7 @@ pub struct Row {
     pub label: String,
     /// A second line under the label, indented.
     pub detail: Option<String>,
-    /// Why this row is dim and cannot be chosen.
+    /// Why this row is dim and cannot be chosen. Drawn on its own line under the label.
     pub not_offered: Option<String>,
 }
 
@@ -134,39 +192,43 @@ impl Question {
             .is_some_and(|row| row.not_offered.is_none())
     }
 
-    /// The rows, their detail lines, one blank line and the footer.
-    fn height(&self) -> usize {
-        self.rows.len() + self.rows.iter().filter(|r| r.detail.is_some()).count() + 2
-    }
-
-    fn lines(&self, fits: bool) -> Vec<Line<'static>> {
-        if !fits {
-            return vec![Line::from("Make the window taller to answer.")];
-        }
+    /// Every line of the live region for a window `width` columns wide, wrapped so that
+    /// none is clipped. Each row's label, then the reason it is not offered, then its
+    /// detail, the last two at the label's text column. Then a blank line and the footer.
+    fn layout(&self, width: usize, waiting: bool) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
             let marked = self.marked == Some(i) && self.offered(i);
             let mark = if marked { '❯' } else { ' ' };
-            let mut label = format!("{mark} {}. {}", i + 1, row.label);
-            if let Some(reason) = &row.not_offered {
-                label.push_str("  ");
-                label.push_str(reason);
-            }
-            let line = |s| {
-                let line = Line::from(s);
-                if row.not_offered.is_some() {
-                    line.dim()
-                } else {
-                    line
+            let head = format!("{mark} {}. ", i + 1);
+            let pad = " ".repeat(head.width());
+            let parts = [
+                (Some(&row.label), &head),
+                (row.not_offered.as_ref(), &pad),
+                (row.detail.as_ref(), &pad),
+            ];
+            for (text, head) in parts {
+                for line in text.iter().flat_map(|text| wrap(text, head, width)) {
+                    let line = Line::from(line);
+                    lines.push(if row.not_offered.is_some() {
+                        line.dim()
+                    } else {
+                        line
+                    });
                 }
-            };
-            lines.push(line(label));
-            if let Some(detail) = &row.detail {
-                lines.push(line(format!("     {detail}")));
             }
         }
         lines.push(Line::default());
-        lines.push(Line::from(self.footer.clone()));
+        if waiting {
+            let footer = format!("{WAITS} · {}", self.footer);
+            lines.extend(
+                wrap(&footer, "", width)
+                    .into_iter()
+                    .map(|s| Line::from(s).dim()),
+            );
+        } else {
+            lines.extend(wrap(&self.footer, "", width).into_iter().map(Line::from));
+        }
         lines
     }
 }
@@ -186,8 +248,12 @@ pub struct Asking {
     fits: Cell<bool>,
     // A draw has shown the rows after one that could not. Nobody has read them yet.
     grown: Cell<bool>,
-    // The rows did not fit because a line is wider than the window.
+    // The window is under `NARROW` columns.
     narrow: Cell<bool>,
+    // The width the last `fits` was asked about. Lines are wrapped to it.
+    width: Cell<u16>,
+    // The footer says that keys wait.
+    waits: bool,
 }
 
 #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -217,6 +283,8 @@ impl Asking {
             fits: Cell::new(true),
             grown: Cell::new(false),
             narrow: Cell::new(false),
+            width: Cell::new(u16::MAX),
+            waits: false,
         }
     }
 
@@ -252,7 +320,11 @@ impl Asking {
             .pop_back_if(|(t, _)| now.duration_since(*t) < self.burst);
         match event {
             Event::Resize(..) => return Step::Redraw,
-            Event::Paste(_) => self.held.clear(),
+            // A paste is typing too: whenever it comes, a quiet second starts after it.
+            Event::Paste(_) => {
+                self.held.clear();
+                self.quiet = now;
+            }
             // Every key inside the pause restarts it, as the chat's prompts do, so neither
             // a held key nor a line typed across the draw answers. A repeat is a held
             // key whenever it comes: it answers nothing and the pause starts again.
@@ -301,17 +373,33 @@ impl Asking {
         }
     }
 
-    /// Whether a window of this size shows every row whole. A line wider than the
-    /// window would be clipped, so it counts as not fitting.
+    /// Whether keys still wait at `now`: the quiet second is not over.
+    pub fn waiting(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.quiet) < self.pause
+    }
+
+    /// Set what the footer says from the clock. Returns whether that changed, so the
+    /// caller redraws: the footer must not say Enter chooses while Enter is swallowed.
+    pub fn mark_waiting(&mut self, now: Instant) -> bool {
+        let waits = self.waiting(now);
+        std::mem::replace(&mut self.waits, waits) != waits
+    }
+
+    /// How many lines the question takes in a window `width` columns wide. Counted with
+    /// the footer that says keys wait, the longer of the two, so the count does not
+    /// change when the wait ends.
+    pub fn height(&self, width: u16) -> u16 {
+        let lines = self.question.layout(usize::from(width.max(NARROW)), true);
+        u16::try_from(lines.len()).unwrap_or(u16::MAX)
+    }
+
+    /// Whether a window of this size shows every line whole. Lines are wrapped to the
+    /// width and never clipped, so only the height can be short, but for a window under
+    /// `NARROW` columns, which is asked to be wider.
     pub fn fits(&self, width: u16, height: u16) -> bool {
-        let tall = usize::from(height) >= self.question.height();
-        let wide = self
-            .question
-            .lines(true)
-            .iter()
-            .all(|line| line.width() <= usize::from(width));
-        self.narrow.set(tall && !wide);
-        tall && wide
+        self.width.set(width);
+        self.narrow.set(width < NARROW);
+        width >= NARROW && height >= self.height(width)
     }
 
     /// Draw the live region and remember whether the person can see the rows.
@@ -319,10 +407,14 @@ impl Asking {
         if !self.fits.replace(fits) && fits {
             self.grown.set(true);
         }
-        if !fits && self.narrow.get() {
-            return vec![Line::from("Make the window wider to answer.")];
+        if fits {
+            self.question
+                .layout(usize::from(self.width.get()), self.waits)
+        } else if self.narrow.get() {
+            vec![Line::from("Make the window wider to answer.")]
+        } else {
+            vec![Line::from("Make the window taller to answer.")]
         }
-        self.question.lines(fits)
     }
 }
 
@@ -364,29 +456,71 @@ fn drain(input: &Input) -> io::Result<()> {
     Ok(())
 }
 
+type Screen = Terminal<CrosstermBackend<io::Stdout>>;
+
+fn viewport(height: u16) -> io::Result<Screen> {
+    Terminal::with_options(
+        CrosstermBackend::new(io::stdout()),
+        TerminalOptions {
+            viewport: Viewport::Inline(height),
+        },
+    )
+}
+
+/// Put the cursor on the live region's top row and erase from there down.
+fn erase(term: &mut Screen) -> io::Result<()> {
+    let top = term.get_frame().area().as_position();
+    term.set_cursor_position(top)?;
+    term.backend_mut().clear_region(ClearType::AfterCursor)?;
+    Backend::flush(term.backend_mut())
+}
+
+/// The live region for this question in a window of this size: as tall as its wrapped
+/// lines, and never taller than the window.
+fn wanted(asking: &Asking, size: ratatui::layout::Size) -> u16 {
+    asking.height(size.width).min(size.height).max(1)
+}
+
 /// One draw. Returns the window's size as the draw saw it.
 fn draw(
-    term: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    term: &mut Screen,
     asking: &mut Asking,
+    height: &mut u16,
 ) -> io::Result<ratatui::layout::Size> {
-    let drawn = term.draw(|frame| {
-        let area = frame.area();
-        let fits = asking.fits(area.width, area.height);
-        frame.render_widget(Paragraph::new(asking.lines(fits)), area);
-    })?;
-    let size = drawn.area.as_size();
-    asking.settle(Instant::now());
-    Ok(size)
+    // A narrower window wraps into more lines, and a wider one into fewer. The live
+    // region is made again at the old one's top when the count changes.
+    let given = wanted(asking, term.size()?);
+    if given != *height {
+        erase(term)?;
+        *term = viewport(given)?;
+        *height = given;
+    }
+    loop {
+        asking.mark_waiting(Instant::now());
+        let drawn = term.draw(|frame| {
+            let area = frame.area();
+            let fits = asking.fits(area.width, area.height);
+            frame.render_widget(Paragraph::new(asking.lines(fits)), area);
+        })?;
+        let size = drawn.area.as_size();
+        asking.settle(Instant::now());
+        // Rows this draw showed for the first time start their pause now, and the
+        // footer has to say so.
+        if !asking.mark_waiting(Instant::now()) {
+            return Ok(size);
+        }
+    }
 }
 
 async fn read_answer(
-    term: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    question: Question,
+    term: &mut Screen,
+    asking: &mut Asking,
+    height: &mut u16,
     input: &mut Input,
 ) -> io::Result<Answer> {
-    let mut asking = Asking::new(question, Instant::now());
-    let mut size = draw(term, &mut asking)?;
     // The pause runs from the first draw, whatever it showed.
+    asking.quiet = Instant::now();
+    let mut size = draw(term, asking, height)?;
     asking.quiet = Instant::now();
     let mut events = input.events();
     let mut tick = tokio::time::interval(Duration::from_millis(10));
@@ -401,15 +535,19 @@ async fn read_answer(
                 Some(event) => asking.on_event(&event, Instant::now()),
                 None => return Ok(Answer::Interrupt),
             },
-            _ = tick.tick(), if !asking.held.is_empty() => {
+            // While keys wait, the tick also ends the footer's wait on time.
+            _ = tick.tick(), if !asking.held.is_empty() || asking.waits => {
                 // A missed resize must not let Enter choose a row that disappeared.
                 if term.size()? != size { Step::Redraw } else { asking.on_tick(Instant::now()) }
             }
         };
         match step {
             Step::Done(answer) => return Ok(answer),
+            Step::Redraw => size = draw(term, asking, height)?,
+            Step::Wait if asking.mark_waiting(Instant::now()) => {
+                size = draw(term, asking, height)?;
+            }
             Step::Wait => {}
-            Step::Redraw => size = draw(term, &mut asking)?,
         }
     }
 }
@@ -431,20 +569,13 @@ pub async fn ask(question: Question, input: &mut Input) -> io::Result<Answer> {
         stdout.flush()?;
         crate::enter()?;
         drain(input)?;
-        let height = u16::try_from(question.height())
-            .map_err(|_| io::Error::other("too many rows in question"))?;
-        let mut term = Terminal::with_options(
-            CrosstermBackend::new(stdout),
-            TerminalOptions {
-                viewport: Viewport::Inline(height),
-            },
-        )?;
-        let result = read_answer(&mut term, question, input).await;
+        let mut asking = Asking::new(question, Instant::now());
+        let (width, rows) = crossterm::terminal::size()?;
+        let mut height = wanted(&asking, (width, rows).into());
+        let mut term = viewport(height)?;
+        let result = read_answer(&mut term, &mut asking, &mut height, input).await;
         // Erase the live region even if reading or drawing failed.
-        let top = term.get_frame().area().as_position();
-        term.set_cursor_position(top)?;
-        term.backend_mut().clear_region(ClearType::AfterCursor)?;
-        Backend::flush(term.backend_mut())?;
+        erase(&mut term)?;
         io::stdout().flush()?;
         result
     }

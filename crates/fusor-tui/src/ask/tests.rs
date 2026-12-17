@@ -43,11 +43,18 @@ fn press(asking: &mut Asking, code: KeyCode, at: Instant) -> Step {
     asking.on_tick(at + ms(60))
 }
 
+/// The row the mark is on, read from the number drawn after it. A row can take more
+/// than one line.
 fn mark(asking: &Asking) -> Option<usize> {
-    asking
-        .lines(true)
-        .iter()
-        .position(|line| line.to_string().starts_with('❯'))
+    let lines = asking.lines(true);
+    let mut marked = lines.iter().filter_map(|line| {
+        let text = line.to_string();
+        let number = text.strip_prefix("❯ ")?.split('.').next()?.parse::<usize>();
+        Some(number.unwrap() - 1)
+    });
+    let row = marked.next();
+    assert_eq!(marked.next(), None);
+    row
 }
 
 #[test]
@@ -362,8 +369,13 @@ fn a_row_that_is_not_offered_shows_its_reason() {
     q.rows[0].not_offered = Some("not offered: unavailable".into());
     let asking = Asking::new(q, Instant::now());
     let rows = asking.lines(true);
-    assert!(rows[0].to_string().ends_with("not offered: unavailable"));
+    // The reason has a line of its own, under the label and at its text column.
+    assert_eq!(rows[0].to_string(), "  1. First");
+    assert_eq!(rows[1].to_string(), "     not offered: unavailable");
+    assert_eq!(rows[2].to_string(), "  2. Second");
     assert!(rows[0].style.add_modifier.contains(Modifier::DIM));
+    assert!(rows[1].style.add_modifier.contains(Modifier::DIM));
+    assert!(!rows[2].style.add_modifier.contains(Modifier::DIM));
 }
 
 #[test]
@@ -526,35 +538,143 @@ fn rows_first_shown_by_a_resize_get_their_own_pause() {
     assert_eq!(press(&mut asking, Enter, now + ms(1100)), Done(Chosen(0)));
 }
 
-#[test]
-fn a_line_wider_than_the_window_takes_no_answer() {
-    let now = Instant::now();
-    let wide = "w".repeat(40);
-    let rows = |edit: fn(&mut Row, String)| {
-        let mut q = question(Some(0));
-        edit(&mut q.rows[1], "w".repeat(40));
-        Asking::new(q, now)
-    };
-    let label = rows(|row, wide| row.label = wide);
-    let detail = rows(|row, wide| row.detail = Some(wide));
-    let reason = rows(|row, wide| row.not_offered = Some(wide));
-    let mut footer = question(Some(0));
-    footer.footer = wide;
-    for (asking, height) in [
-        (label, 5),
-        (detail, 6),
-        (reason, 5),
-        (Asking::new(footer, now), 5),
-    ] {
-        assert!(asking.fits(80, height));
-        assert!(!asking.fits(80, height - 1));
-        assert!(!asking.fits(39, height));
-    }
+/// A reason of 126 columns, the longest a later part writes.
+fn long_reason() -> String {
+    let reason = "not offered: this folder is owned by another user, or anyone on this machine \
+                  can write to it, so it is not safe to remember it";
+    assert_eq!(reason.len(), 126);
+    reason.into()
+}
 
-    let mut asking = rows(|row, wide| row.label = wide);
-    // "  2. " and the label.
-    assert!(asking.fits(45, 5));
-    let fits = asking.fits(44, 5);
+fn words(lines: &[Line<'static>]) -> Vec<String> {
+    lines
+        .iter()
+        .flat_map(|line| {
+            let text = line.to_string();
+            text.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn a_row_with_a_long_reason_is_answerable_at_80_columns_and_24_rows() {
+    let now = Instant::now();
+    let mut q = question(Some(1));
+    q.rows[0].not_offered = Some(long_reason());
+    let mut asking = Asking::new(q, now);
+    let fits = asking.fits(80, 24);
+    assert!(fits);
+    let lines = asking.lines(fits);
+    assert!(lines.iter().all(|line| line.width() <= 80));
+    assert_eq!(lines[0].to_string(), "  1. First");
+    // Every word of the reason is drawn, in order, on lines under the label.
+    let reason: Vec<String> = long_reason().split(' ').map(str::to_owned).collect();
+    assert_eq!(words(&lines[1..3]), reason);
+    for line in &lines[1..3] {
+        assert!(line.to_string().starts_with("     "));
+        assert!(!line.to_string().starts_with("      "));
+        assert!(line.style.add_modifier.contains(Modifier::DIM));
+    }
+    assert_eq!(lines[3].to_string(), "❯ 2. Second");
+    assert_eq!(lines.len(), 7);
+    assert_eq!(press(&mut asking, Enter, now + ms(1100)), Done(Chosen(1)));
+}
+
+#[test]
+fn a_wrapped_question_in_too_few_rows_says_taller_and_takes_no_answer() {
+    let now = Instant::now();
+    let mut q = question(Some(1));
+    q.rows[0].not_offered = Some(long_reason());
+    let mut asking = Asking::new(q, now);
+    // Three rows, two lines of reason, a blank line and the footer.
+    assert!(asking.fits(80, 7));
+    let fits = asking.fits(80, 6);
+    assert!(!fits);
+    assert_eq!(
+        asking.lines(fits),
+        [Line::from("Make the window taller to answer.")]
+    );
+    assert_eq!(press(&mut asking, Enter, now + ms(1100)), Wait);
+    // A narrower window needs more rows for the same words.
+    assert!(!asking.fits(40, 7));
+    assert!(asking.fits(40, 9));
+}
+
+#[test]
+fn a_long_label_a_detail_and_a_footer_wrap_too() {
+    let now = Instant::now();
+    let text = ["word"; 30].join(" ");
+    let mut q = question(None);
+    q.rows[1].label = text.clone();
+    q.rows[1].detail = Some(text.clone());
+    q.footer = text.clone();
+    let asking = Asking::new(q, now);
+    assert!(asking.fits(80, 24));
+    let lines = asking.lines(true);
+    assert!(lines.iter().all(|line| line.width() <= 80));
+    // "  2. " and 15 words, then the other 15 at the label's column.
+    assert_eq!(
+        lines[1].to_string(),
+        format!("  2. {}", ["word"; 15].join(" "))
+    );
+    assert_eq!(
+        lines[2].to_string(),
+        format!("     {}", ["word"; 15].join(" "))
+    );
+    assert_eq!(lines[3].to_string(), lines[2].to_string());
+    assert_eq!(lines[4].to_string(), lines[2].to_string());
+    assert_eq!(lines[5].to_string(), "  3. Third");
+    // The footer starts at the left edge: 16 words fit in 80 columns.
+    assert_eq!(lines[7].to_string(), ["word"; 16].join(" "));
+    assert_eq!(lines[8].to_string(), ["word"; 14].join(" "));
+    assert_eq!(words(&lines).iter().filter(|w| *w == "word").count(), 90);
+}
+
+#[test]
+fn a_word_longer_than_the_window_is_broken_and_nothing_is_lost() {
+    let mut q = question(None);
+    q.rows[0].label = format!("Bash({}) tail", "x".repeat(200));
+    q.rows[1].label = format!("{}  b", "a".repeat(74));
+    let asking = Asking::new(q, Instant::now());
+    assert!(asking.fits(80, 24));
+    let lines = asking.lines(true);
+    assert!(lines.iter().all(|line| line.width() <= 80));
+    assert_eq!(lines[0].width(), 80);
+    let drawn: String = lines[..3]
+        .iter()
+        .map(|line| line.to_string()[5..].to_owned())
+        .collect();
+    assert_eq!(drawn, format!("Bash({}) tail", "x".repeat(200)));
+    // Only the one space at a break is not drawn.
+    assert_eq!(lines[3].to_string(), format!("  2. {} ", "a".repeat(74)));
+    assert_eq!(lines[4].to_string(), "     b");
+}
+
+#[test]
+fn wide_characters_wrap_by_display_width() {
+    let mut q = question(None);
+    q.rows[0].label = "界".repeat(60);
+    let asking = Asking::new(q, Instant::now());
+    assert!(asking.fits(80, 24));
+    let lines = asking.lines(true);
+    assert!(lines.iter().all(|line| line.width() <= 80));
+    // 75 columns after "  1. " hold 37 characters of two columns.
+    assert_eq!(lines[0].to_string(), format!("  1. {}", "界".repeat(37)));
+    assert_eq!(lines[1].to_string(), format!("     {}", "界".repeat(23)));
+    assert_eq!(lines[2].to_string(), "  2. Second");
+    // 120 columns of text need three lines at 60 columns.
+    assert!(asking.fits(60, 7));
+    assert!(!asking.fits(60, 6));
+}
+
+#[test]
+fn a_window_under_40_columns_says_wider() {
+    let now = Instant::now();
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert!(asking.fits(40, 24));
+    let fits = asking.fits(39, 24);
     assert!(!fits);
     assert_eq!(
         asking.lines(fits),
@@ -562,11 +682,71 @@ fn a_line_wider_than_the_window_takes_no_answer() {
     );
     assert_eq!(press(&mut asking, Enter, now + ms(1100)), Wait);
     assert_eq!(press(&mut asking, Down, now + ms(1200)), Wait);
-    let fits = asking.fits(44, 4);
+    let fits = asking.fits(40, 4);
     assert_eq!(
         asking.lines(fits),
         [Line::from("Make the window taller to answer.")]
     );
+}
+
+#[test]
+fn a_paste_starts_a_fresh_quiet_second() {
+    let now = Instant::now();
+    let paste = Event::Paste("y".into());
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(asking.on_event(&paste, now + ms(300)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(1050)), Wait);
+
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(asking.on_event(&paste, now + ms(5000)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(5500)), Wait);
+
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(asking.on_event(&paste, now + ms(5000)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(5999)), Wait);
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(asking.on_event(&paste, now + ms(5000)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(6000)), Done(Chosen(0)));
+}
+
+#[test]
+fn the_footer_says_when_keys_wait() {
+    let now = Instant::now();
+    let mut asking = Asking::new(question(Some(0)), now);
+    let footer = |asking: &Asking| asking.lines(true).pop().unwrap();
+
+    assert!(asking.waiting(now + ms(999)));
+    assert!(asking.mark_waiting(now + ms(10)));
+    let line = footer(&asking);
+    assert_eq!(line.to_string(), "keys active in a moment · Footer");
+    assert!(line.style.add_modifier.contains(Modifier::DIM));
+    // Nothing to redraw until the second is over.
+    assert!(!asking.mark_waiting(now + ms(999)));
+
+    assert!(!asking.waiting(now + ms(1000)));
+    assert!(asking.mark_waiting(now + ms(1000)));
+    let line = footer(&asking);
+    assert_eq!(line.to_string(), "Footer");
+    assert!(!line.style.add_modifier.contains(Modifier::DIM));
+    assert!(!asking.mark_waiting(now + ms(1050)));
+
+    // A key that starts the wait again brings the words back.
+    let repeat = key_of(Enter, KeyEventKind::Repeat);
+    assert_eq!(asking.on_event(&repeat, now + ms(1100)), Wait);
+    assert!(asking.mark_waiting(now + ms(1100)));
+    assert_eq!(
+        footer(&asking).to_string(),
+        "keys active in a moment · Footer"
+    );
+    assert!(asking.mark_waiting(now + ms(2100)));
+    assert_eq!(footer(&asking).to_string(), "Footer");
+
+    // The longer footer is the one the height is counted with.
+    let mut q = question(None);
+    q.footer = "f".repeat(70);
+    let asking = Asking::new(q, now);
+    assert!(!asking.fits(80, 5));
+    assert!(asking.fits(80, 6));
 }
 
 #[test]
