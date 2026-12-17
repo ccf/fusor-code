@@ -293,20 +293,21 @@ pub(crate) fn cancel_instead(app: &mut App) -> bool {
     true
 }
 
-/// The status line's state while the session or the run ends, if it is.
-pub(crate) fn state(app: &App) -> Option<&'static str> {
+/// The status line's state and keys while the session or the run ends.
+pub(crate) fn state(app: &App) -> Option<(&'static str, &'static str)> {
     if app.quit_dialog.is_some() {
-        return Some("quit? p park · w wait · c cancel");
+        return Some(("Quit?", "p park · w wait · c cancel"));
     }
     if !app.ending {
         return None;
     }
     Some(match app.end_choice {
-        Some(RunEnd::Quit) => {
-            "parking the tasks; a merge in progress finishes first… (Ctrl+C cancels the tasks)"
-        }
-        Some(RunEnd::Interrupted) => "cancelling the tasks…",
-        _ => "the session ended; stopping its tasks…",
+        Some(RunEnd::Quit) => (
+            "Parking the tasks; a merge in progress finishes first…",
+            "(Ctrl+C cancels the tasks)",
+        ),
+        Some(RunEnd::Interrupted) => ("Cancelling the tasks…", ""),
+        _ => ("The session ended; stopping its tasks…", ""),
     })
 }
 

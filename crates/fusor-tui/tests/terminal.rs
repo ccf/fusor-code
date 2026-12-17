@@ -39,6 +39,8 @@ fn ask() -> Vec<Value> {
     ]
 }
 
+// One span, so the same marker also works in raw output with colour escapes.
+const READY: &str = "Ready";
 const TAGLINE: &str = "a lead plans  ·  sidekicks do the legwork";
 const LAST_LINE: &str = "╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝";
 const TAG_COLOUR: vt100::Color = vt100::Color::Rgb(140, 140, 148);
@@ -126,7 +128,7 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
         Some(r#"printf 'old-1\nold-2\nold-3\n'; exec "$@""#),
         &[],
     );
-    rig.see("ready (");
+    rig.see(READY);
     let screen = rig.screen();
     assert!(!screen.contains("old-"), "{screen}");
     assert!(screen.starts_with("  ███████╗"), "{screen}");
@@ -137,9 +139,72 @@ fn the_chat_starts_on_a_clear_screen_at_the_top() {
     // A later chat in the same process does not clear what the first one left.
     rig.send("/clear\r");
     rig.see("starting a new session");
-    rig.see("ready (");
+    rig.see(READY);
     assert_eq!(rig.screen_with_history().matches(LAST_LINE).count(), 1);
     assert!(rig.screen().contains(LAST_LINE), "{}", rig.screen());
+    rig.quit();
+}
+
+#[test]
+fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
+    // Rig::launch disables delegation. Start with the default pair in a committed repo.
+    let home = Rig::home(false, vec![]);
+    Rig::seed(&home);
+    trust::commit(&home);
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("--trust");
+    let mut rig = Rig::start_command(
+        open_size(80, 24),
+        None,
+        home,
+        project,
+        cmd,
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        READY,
+    );
+    let first = rig.parser.callbacks().first_frame.as_deref().unwrap();
+    let rows: Vec<_> = first.trim_end().lines().map(str::trim_end).collect();
+    let editor = rows.iter().position(|&row| row == "›").unwrap();
+    assert_eq!(rows[editor + 1], "─".repeat(80));
+    assert_eq!(
+        &rows[editor + 2..],
+        [
+            format!("{READY} · Lead: Opus 5.5 · Effort: Medium · Context: 0% · Cost: $0.00"),
+            "Mode: Default · Delegation: On · Sandbox: Off · Auto reviewer: Off".to_owned(),
+        ],
+        "{first}"
+    );
+    rig.quit();
+}
+
+#[test]
+fn no_color_leaves_both_status_rows_plain() {
+    let mut rig = Rig::launch(
+        open(100),
+        false,
+        Rig::home(false, vec![]),
+        &[],
+        None,
+        &[("NO_COLOR", "1")],
+    );
+    let screen = rig.parser.screen();
+    let (editor, _) = screen.cursor_position();
+    for (y, prefix) in [(editor + 2, READY), (editor + 3, "Mode:")] {
+        assert!(
+            screen
+                .rows(0, 100)
+                .nth(usize::from(y))
+                .unwrap()
+                .starts_with(prefix)
+        );
+        for x in 0..100 {
+            let cell = screen.cell(y, x).unwrap();
+            assert_eq!(cell.fgcolor(), vt100::Color::Default);
+            assert_eq!(cell.bgcolor(), vt100::Color::Default);
+            assert!(!cell.dim());
+        }
+    }
     rig.quit();
 }
 
@@ -176,18 +241,18 @@ fn a_terminal_one_row_taller_than_the_live_region_does_not_tear() {
             rig.resize(80, 11);
         }
         let before = rig.trimmed_screen();
-        let status = &before[before.find("ready (").unwrap()..];
+        let status = &before[before.find(READY).unwrap()..];
         rig.send("start\r");
         rig.wait_for("the last reply line", |r| {
             r.screen_with_history().contains("reply-6")
         });
-        rig.see("ready (");
+        rig.see(READY);
         let screen = rig.trimmed_screen();
         let history = rig.screen_with_history();
         assert_eq!(screen.matches(&"─".repeat(80)).count(), 2, "{history}");
         assert_eq!(history.matches('─').count(), 2 * 80, "{history}");
         assert!(screen.ends_with(status), "{history}");
-        assert_eq!(history.matches("ready (").count(), 1, "{history}");
+        assert_eq!(history.matches(READY).count(), 1, "{history}");
         for line in answer.lines() {
             assert_eq!(history.matches(line).count(), 1, "{history}");
         }
@@ -201,13 +266,13 @@ fn the_picker_opens_and_closes_on_a_real_terminal() {
     let mut rig = Rig::start(100, false, vec![reply("hello")]);
     rig.send("start\r");
     rig.see("hello");
-    rig.see("ready (");
+    rig.see(READY);
     let before = rig.trimmed_screen();
     rig.send("/model\r");
     rig.see("Select lead");
-    assert!(!rig.screen().contains("ready ("), "{}", rig.screen());
+    assert!(!rig.screen().contains(READY), "{}", rig.screen());
     rig.send("\x1b");
-    rig.see("ready (");
+    rig.see(READY);
     assert_eq!(rig.trimmed_screen(), before);
     let history = rig.screen_with_history();
     assert!(!history.contains("Select lead"), "{history}");
@@ -236,7 +301,7 @@ fn before_the_warning() -> Rig {
     let mut rig = Rig::start(100, false, vec![reply(&answer)]);
     rig.send("start\r");
     rig.see("done");
-    rig.see("ready (");
+    rig.see(READY);
     rig
 }
 
@@ -254,7 +319,7 @@ fn the_warning_is_answered_on_a_real_terminal() {
     assert!(!history.contains("from the next request"), "{history}");
     rig.send("\r");
     rig.see("from the next request");
-    rig.see("ready (");
+    rig.see(READY);
     let history = rig.screen_with_history();
     assert!(!history.contains("Change the lead to"), "{history}");
     rig.quit();
@@ -279,7 +344,7 @@ fn the_lead_moves_to_another_provider_on_a_real_terminal() {
     );
     rig.send("start\r");
     rig.see("from opus");
-    rig.see("ready (");
+    rig.see(READY);
     rig.send("/model openai:gpt-6-luna\r");
     rig.see("Change the lead to GPT-6 Luna?");
     rig.see("OpenAI as well, from the next turn");
@@ -375,7 +440,7 @@ fn a_line_typed_on_after_a_model_change_answers_nothing_on_a_real_terminal() {
     // Shown a second after the last key of the write was taken.
     rig.see("enter change");
     rig.send("\x1b");
-    rig.see("ready (");
+    rig.see(READY);
     let history = rig.screen_with_history();
     assert!(!history.contains("from the next request"), "{history}");
     assert!(!history.contains("Compacting"), "{history}");
@@ -410,7 +475,7 @@ fn a_resize_under_the_picker_keeps_the_rows_that_arrived_while_it_was_open() {
         rig.see("finished the tool");
         rig.resize(120, rows);
         rig.send("\x1b");
-        rig.see("ready (");
+        rig.see(READY);
         let history = rig.screen_with_history();
         assert_eq!(
             history.matches("finished the tool").count(),
@@ -434,7 +499,7 @@ fn a_terminal_made_shorter_than_the_open_picker_keeps_none_of_it_after_it_closes
             let mut rig = Rig::spawn(open_size(120, 24), false, vec![reply(answer)], false);
             rig.send("start\r");
             rig.see(last);
-            rig.see("ready (");
+            rig.see(READY);
             rig.send("/model\r");
             rig.see("Select lead");
             if filter {
@@ -449,7 +514,7 @@ fn a_terminal_made_shorter_than_the_open_picker_keeps_none_of_it_after_it_closes
                 rig.wait_for("the filter cleared", |r| !r.screen().contains("1 match"));
             }
             rig.send("\x1b");
-            rig.see("ready (");
+            rig.see(READY);
             let history = rig.screen_with_history();
             let case = format!("{rows} rows, filter {filter}");
             for text in ["Select lead", "/son", "Anthropic", "esc close"] {
@@ -471,19 +536,19 @@ fn a_resize_under_an_approval_prompt_keeps_the_rows_replayed_above_it() {
     for rows in [30, 14] {
         let mut rig = Rig::start(100, false, ask());
         rig.send("markerline\r");
-        rig.see("waiting for your answer");
+        rig.see("Waiting for your answer");
         rig.output.clear();
         rig.resize(110, 24);
         rig.wait_for("the replayed message", |r| {
             r.output.contains("markerline") && r.screen().contains("markerline")
         });
-        rig.see("waiting for your answer");
+        rig.see("Waiting for your answer");
         let before = rig.screen_with_history().matches("markerline").count();
         rig.output.clear();
         rig.resize(110, rows);
         rig.wait_for("the prompt drawn again", |r| {
-            r.output.contains("waiting for your answer")
-                && r.screen().contains("waiting for your answer")
+            r.output.contains("Waiting for your answer")
+                && r.screen().contains("Waiting for your answer")
         });
         let history = rig.screen_with_history();
         assert_eq!(
@@ -504,7 +569,7 @@ fn exit_leaves_no_rule_behind() {
     // Push the conversation into scrollback before clearing the live region.
     rig.send("start\r");
     rig.see("long reply");
-    rig.see("ready (");
+    rig.see(READY);
     rig.quit();
     let history = rig.screen_with_history();
     assert!(history.contains("long reply"), "{history}");
@@ -563,7 +628,7 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
     for (cols, rows) in [(80, 24), (120, 24), (100, 25), (100, 17), (40, 24)] {
         let mut rig = animating_banner();
         rig.resize(cols, rows);
-        rig.see("ready (");
+        rig.see(READY);
         let screen = rig.screen();
         if cols < 45 {
             for text in ["█", "Fusor Code v", "~/project"] {
@@ -642,7 +707,7 @@ fn the_banner_is_not_shown_again_after_clear() {
     rig.wait_for("a new session", |r| {
         r.output.contains("starting a new session")
     });
-    rig.see("ready (");
+    rig.see(READY);
     rig.assert_no_banner();
     rig.quit();
 }
@@ -668,7 +733,7 @@ fn banner_home_with_session(setting: &str) -> Arc<TempDir> {
     let mut rig = Rig::spawn_in(open(100), false, home.clone(), &[]);
     rig.send("earlier prompt\r");
     rig.see("earlier reply");
-    rig.see("ready (");
+    rig.see(READY);
     rig.quit();
     home
 }
@@ -681,7 +746,7 @@ fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
         if flag == "--resume" {
             rig.assert_no_banner();
             rig.send("\r");
-            rig.see("ready (");
+            rig.see(READY);
         }
         // The taller banner and the spaced transcript no longer fit one 24-row screen
         // above the live region, so the order is read from the screen and its history.
@@ -695,7 +760,7 @@ fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
         rig.send("/resume\r");
         rig.see("Resume a session");
         rig.send("\r");
-        rig.see("ready (");
+        rig.see(READY);
         rig.assert_no_banner();
         rig.quit();
     }
@@ -741,7 +806,7 @@ fn esc_interrupts_under_a_pty() {
     rig.see("first stream");
     rig.send("\x1b");
     rig.see("interrupted");
-    rig.see("ready (");
+    rig.see(READY);
     rig.send("try again\r");
     rig.see("second stream");
     rig.interrupt_and_quit();
@@ -751,7 +816,7 @@ fn esc_interrupts_under_a_pty() {
 fn approval_is_answerable_under_a_pty() {
     let mut rig = Rig::start(120, false, ask());
     rig.send("make it\r");
-    rig.see("waiting for your answer");
+    rig.see("Waiting for your answer");
     let screen = rig.screen();
     for part in ["Allow Bash?", "lead", "touch made.txt", "why:", "[y] yes"] {
         assert!(screen.contains(part), "{part} missing in {screen}");
@@ -779,7 +844,7 @@ fn without_true_colour_the_mark_is_ansi_blue_and_with_no_color_it_is_plain() {
         assert_eq!(rig.foreground("streaming"), Some(vt100::Color::Default));
         rig.send("\x1b");
         rig.see("interrupted");
-        rig.see("ready (");
+        rig.see(READY);
         assert_eq!(rig.foreground("● streaming"), Some(colour), "{env:?}");
         rig.quit();
     }
@@ -800,7 +865,7 @@ fn the_summary_is_committed_once() {
     }
     rig.send("read files\r");
     rig.see("done reading");
-    rig.see("ready (");
+    rig.see(READY);
     rig.quit();
     let history = rig.screen_with_history();
     let rows: Vec<_> = history
@@ -838,7 +903,7 @@ fn a_running_call_uses_the_working_spark() {
     });
     writeln!(release, "tool done").unwrap();
     rig.see("finished the tool");
-    rig.see("ready (");
+    rig.see(READY);
     let history = rig.screen_with_history();
     assert!(
         history.contains("✓ Bash(read line < gate && echo \"$line\") · "),
@@ -850,14 +915,18 @@ fn a_running_call_uses_the_working_spark() {
 
 #[test]
 fn the_spark_pulses_while_the_lead_works() {
-    for env in [&[][..], &[("NO_COLOR", "1")], &[("COLORTERM", "256color")]] {
+    for (env, working) in [
+        (&[][..], vt100::Color::Rgb(255, 154, 60)),
+        (&[("NO_COLOR", "1")], vt100::Color::Default),
+        (&[("COLORTERM", "256color")], vt100::Color::Idx(3)),
+    ] {
         let mut rig = Rig::launch(open(100), false, Rig::home(true, held()), &[], None, env);
         rig.send("start\r");
         rig.see("first stream");
         let first = rig.working_spark();
-        let colour = rig.foreground(&format!("{first} working (")).unwrap();
+        let colour = rig.foreground(&format!("{first} Working (")).unwrap();
         assert_eq!(colour == vt100::Color::Default, !env.is_empty(), "{env:?}");
-        assert_eq!(rig.foreground("working ("), Some(vt100::Color::Default));
+        assert_eq!(rig.foreground("Working ("), Some(working), "{env:?}");
         let deadline = Instant::now() + Duration::from_secs(1);
         while rig.parser.callbacks().drawing || rig.working_spark() == first {
             assert!(
@@ -898,7 +967,7 @@ fn finish_working_turn() -> Rig {
     rig.working_spark();
     writeln!(release, "tool done").unwrap();
     rig.see("finished the tool");
-    rig.see("ready (");
+    rig.see(READY);
     rig
 }
 
@@ -925,7 +994,7 @@ fn gated_tool(pair: PtyPair) -> (Rig, fs::File) {
         .open(gate)
         .unwrap();
     rig.send("start\r");
-    rig.see("waiting for your answer");
+    rig.see("Waiting for your answer");
     rig.send("y");
     rig.wait_for("running Bash", |rig| {
         rig.screen().lines().any(|line| {
@@ -1022,7 +1091,7 @@ fn exit_restores_the_terminal() {
     );
     // The approval hides the cursor. Exiting from the ordinary editor already shows it.
     rig.send("make it\r");
-    rig.see("waiting for your answer");
+    rig.see("Waiting for your answer");
     assert!(rig.parser.screen().hide_cursor());
     rig.send("n\r");
     rig.see("finished the tool");
@@ -1049,14 +1118,14 @@ fn resize_replays_a_bounded_tail() {
     let mut rig = Rig::start(100, false, vec![reply(&answer), reply("still reading")]);
     rig.send("long answer\r");
     rig.see("answer249");
-    rig.see("ready (");
+    rig.see(READY);
     for cols in [72, 110] {
         rig.output.clear();
         rig.resize(cols, 24);
         rig.wait_for("replayed answer", |r| {
             r.output.contains("answer249") && r.screen().contains("answer249")
         });
-        rig.see("ready (");
+        rig.see(READY);
         // Check all output since resize. Merely checking the visible screen would miss
         // a replay of the whole conversation that scrolled right off the top.
         assert_eq!(rig.output.matches("answer").count(), 200);
@@ -1073,7 +1142,7 @@ fn a_drag_resize_replays_once() {
     let mut rig = Rig::start(100, false, vec![reply("resizeMarker")]);
     rig.send("start\r");
     rig.see("resizeMarker");
-    rig.see("ready (");
+    rig.see(READY);
     rig.output.clear();
     // Wait for each viewport to move, so SIGWINCH coalescing can't hide a replay.
     for cols in 101..=106 {
@@ -1098,19 +1167,19 @@ fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
     let mut rig = Rig::start(100, false, vec![reply("firstReply"), reply("secondReply")]);
     rig.send("one\r");
     rig.see("firstReply");
-    rig.see("ready (");
+    rig.see(READY);
     rig.output.clear();
     rig.send("/clear\r");
     rig.wait_for("a new session", |r| {
         r.output.contains("starting a new session")
     });
-    rig.see("ready (");
+    rig.see(READY);
     // The script starts over for the new session.
     rig.send("two\r");
     rig.wait_for("the new session's reply", |r| {
         r.output.contains("firstReply")
     });
-    rig.see("ready (");
+    rig.see(READY);
     rig.output.clear();
     rig.send("/resume\r");
     rig.see("Resume a session");
@@ -1120,13 +1189,13 @@ fn keys_reach_the_chat_and_the_picker_across_clear_and_resume() {
         r.screen().contains("› just now · $0 · one")
     });
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     rig.output.clear();
     rig.send("three\r");
     rig.wait_for("the resumed session's reply", |r| {
         r.output.contains("firstReply")
     });
-    rig.see("ready (");
+    rig.see(READY);
     rig.quit();
 }
 
@@ -1172,7 +1241,7 @@ fn a_line_typed_between_chats_is_not_sent() {
     rig.see("[rig between]");
     rig.send("typed between\r");
     rig.see("starting a new session");
-    rig.see("ready (");
+    rig.see(READY);
     // The cooked newline should be Ctrl+J in the new draft. Add a second
     // line so we can distinguish it from the tty's echo and the transcript.
     rig.send("still editing");
@@ -1195,12 +1264,12 @@ fn after_clear_with_parked_work() -> (Rig, fusor_store::SessionId) {
     let mut rig = Rig::start(120, false, vec![reply("firstReply")]);
     rig.send("one\r");
     rig.see("firstReply");
-    rig.see("ready (");
+    rig.see(READY);
     let store = SessionStore::open(&rig.home.path().join(".fusor")).unwrap();
     let id = store.latest_lead().unwrap().unwrap();
     rig.send("/clear\r");
     rig.see("starting a new session");
-    rig.see("ready (");
+    rig.see(READY);
     // The rig runs without delegation. Give the closed session a recorded park
     // before reopening it, then switch away from it again.
     let lock = store.lock_session(&id).unwrap().unwrap();
@@ -1238,14 +1307,14 @@ fn after_clear_with_parked_work() -> (Rig, fusor_store::SessionId) {
     rig.see("Resume a session");
     rig.send("\r");
     rig.see("resumed session");
-    rig.see("ready (");
+    rig.see(READY);
     rig.output.clear();
     rig.send("/clear\r");
     rig.wait_for("a new chat", |r| {
         r.output.contains("starting a new session")
     });
     rig.see(&format!("fusor --resume {id}"));
-    rig.see("ready (");
+    rig.see(READY);
     (rig, id)
 }
 
@@ -1283,7 +1352,7 @@ fn unparsable_input_does_not_freeze_the_picker() {
     let mut rig = Rig::spawn(pair, false, vec![reply("firstReply")], false);
     rig.send("one\r");
     rig.see("firstReply");
-    rig.see("ready (");
+    rig.see(READY);
     rig.send("/resume\r");
     rig.see("Resume a session");
     // A paste cannot choose or cancel. Check the picker is still drawing on resize.
@@ -1310,7 +1379,7 @@ fn a_switch_without_delegation_is_restored_on_resume() {
     let mut rig = Rig::start(120, false, vec![reply("done")]);
     rig.send("one\r");
     rig.see("done");
-    rig.see("ready (");
+    rig.see(READY);
     // The rig runs with --no-delegate. Resume twice to check that a later
     // switch supersedes the more permissive one in the same session.
     for mode in ["acceptEdits", "plan"] {
@@ -1319,7 +1388,7 @@ fn a_switch_without_delegation_is_restored_on_resume() {
         rig.send("/resume\r");
         rig.see("Resume a session");
         rig.send("\r");
-        rig.see("ready (");
+        rig.see(READY);
         rig.assert_restored(mode);
     }
     rig.quit();
@@ -1336,7 +1405,7 @@ fn switch_from_launch_flag() -> Rig {
     rig.assert_mode("acceptEdits");
     rig.send("first prompt\r");
     rig.see("done");
-    rig.see("ready (");
+    rig.see(READY);
     rig.send("/permissions plan\r");
     rig.see("mode: plan");
     rig
@@ -1348,7 +1417,7 @@ fn an_in_chat_resume_keeps_a_stricter_switch_over_the_launch_flag() {
     rig.send("/resume\r");
     rig.see("Resume a session");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     rig.assert_restored("plan");
     rig.quit();
 
@@ -1369,7 +1438,7 @@ fn resume_another_session(saved: &str, current: &str) -> (Rig, fusor_store::Sess
     first.assert_mode(saved);
     first.send("earlier prompt\r");
     first.see("done");
-    first.see("ready (");
+    first.see(READY);
     first.quit();
     let store = fusor_store::SessionStore::open(&home.path().join(".fusor")).unwrap();
     let id = store.latest_lead().unwrap().unwrap();
@@ -1378,13 +1447,13 @@ fn resume_another_session(saved: &str, current: &str) -> (Rig, fusor_store::Sess
     rig.assert_mode(current);
     rig.send("current prompt\r");
     rig.see("done");
-    rig.see("ready (");
+    rig.see(READY);
     rig.send("/resume\r");
     rig.see("Resume a session");
     // Down to the older session, then Enter.
     rig.send("\x1b[B\r");
     rig.see(&format!("resumed session {}", id.tag()));
-    rig.see("ready (");
+    rig.see(READY);
     (rig, id)
 }
 
@@ -1438,7 +1507,7 @@ fn a_clear_does_not_start_looser_than_a_stricter_setting() {
     rig.wait_for("a new session", |r| {
         r.output.contains("starting a new session")
     });
-    rig.see("ready (");
+    rig.see(READY);
     rig.assert_mode("plan");
     rig.quit();
 }
@@ -1451,11 +1520,11 @@ fn a_clear_keeps_the_current_mode_not_the_launch_flag() {
     rig.wait_for("a new session", |r| {
         r.output.contains("starting a new session")
     });
-    rig.see("ready (");
+    rig.see(READY);
     rig.assert_mode("plan");
     rig.send("second prompt\r");
     rig.wait_for("the new session's reply", |r| r.output.contains("done"));
-    rig.see("ready (");
+    rig.see(READY);
     rig.quit();
 
     let mut fresh = Rig::spawn_in(open(120), false, rig.home.clone(), &["--continue"]);
@@ -1517,7 +1586,7 @@ fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String, String)> {
     let mut rig = Rig::tmux_sized(120, 24, vec![reply(&long_reply())])?;
     rig.send("start\r");
     rig.pane_shows("the reply", |pane| {
-        pane.contains("line-30.") && pane.contains("ready (")
+        pane.contains("line-30.") && pane.contains(READY)
     });
     let before = rig.pane();
     rig.send("/model\r");
@@ -1569,7 +1638,7 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
     };
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        pane.contains("ready (") && !pane.contains("Select lead")
+        pane.contains(READY) && !pane.contains("Select lead")
     });
     assert_one_copy_in_tmux(&rig, "close");
     assert_eq!(rig.pane(), closed_over(&before, &open));
@@ -1592,7 +1661,7 @@ fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
     assert_eq!(picker, 14, "{open}");
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        pane.contains("ready (") && !pane.contains("Select lead")
+        pane.contains(READY) && !pane.contains("Select lead")
     });
     let pane = rig.pane();
     let blank = pane.lines().rev().take_while(|row| row.is_empty()).count();
@@ -1606,7 +1675,7 @@ fn assert_one_copy_in_tmux(rig: &Rig, case: &str) {
     for text in ["Select lead", "Anthropic", "Sonnet 5.5", "esc close"] {
         assert!(!history.contains(text), "{case}: {text}\n{history}");
     }
-    for line in long_reply().lines().chain(["› start", "ready ("]) {
+    for line in long_reply().lines().chain(["› start", READY]) {
         assert_eq!(
             history.matches(line).count(),
             1,
@@ -1634,7 +1703,7 @@ fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
     });
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        pane.contains("ready (") && !pane.contains("Select lead")
+        pane.contains(READY) && !pane.contains("Select lead")
     });
     assert_one_copy_in_tmux(&rig, "shrink, grow, close");
     // The live area is under the end of the reply again, where closing the picker leaves
@@ -1655,7 +1724,7 @@ fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
     });
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        pane.contains("ready (") && !pane.contains("Select lead")
+        pane.contains(READY) && !pane.contains("Select lead")
     });
     assert_one_copy_in_tmux(&rig, "shrink, close");
     rig.resize_pane(120, 24);
@@ -1670,22 +1739,18 @@ fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
 }
 
 #[test]
-fn narrow_status_includes_the_sandbox() {
+fn narrow_status_keeps_delegation_and_drops_the_sandbox() {
     let mut rig = Rig::start(40, true, held());
     let screen = rig.screen();
-    assert!(
-        screen.contains("sandbox: off (not in this build)"),
-        "{screen}"
-    );
-    assert!(screen.contains("delegation: off"), "{screen}");
+    let mode = "Mode: Default · Delegation: Off";
+    assert!(screen.contains(mode), "{screen}");
+    assert!(!screen.contains("Sandbox:"), "{screen}");
     rig.send("start\r");
     rig.see("first stream");
-    let working = rig.screen().replace('\n', "");
+    let working = rig.screen();
     assert!(working.contains("Enter queues)"), "{working}");
-    assert!(
-        working.contains("sandbox: off (not in this build)"),
-        "{working}"
-    );
+    assert!(working.contains(mode), "{working}");
+    assert!(!working.contains("Sandbox:"), "{working}");
     rig.interrupt_and_quit();
 }
 
@@ -1693,13 +1758,13 @@ fn narrow_status_includes_the_sandbox() {
 fn a_narrow_terminal_keeps_the_approval_command_in_view() {
     let mut rig = Rig::start(30, false, ask());
     rig.send("make it\r");
-    rig.see("waiting for your answer");
+    rig.see("Waiting for your answer");
     let screen = rig.screen();
     // The command could also be in the card above the live prompt.
     let (_, prompt) = screen
         .split_once("Allow Bash?")
         .unwrap_or_else(|| panic!("{screen}"));
-    for part in ["touch made.txt", "[y] yes", "waiting for your answer", "…"] {
+    for part in ["touch made.txt", "[y] yes", "Waiting for your answer", "…"] {
         assert!(prompt.contains(part), "{part} missing in {screen}");
     }
     rig.send("n\r");
@@ -2105,7 +2170,7 @@ impl Rig {
         let first = if args == ["--resume"] {
             "Resume a session"
         } else {
-            "ready ("
+            READY
         };
         let env = &[env, &[("FUSOR_RIG_SKIP_KEYS", "1")]].concat();
         Self::start_command(pair, socket, home, project, cmd, env, first)
@@ -2189,7 +2254,7 @@ impl Rig {
             .find_map(|row| {
                 let mut chars = row.chars();
                 let glyph = chars.next()?;
-                (matches!(glyph, '⋅' | '✧' | '✦') && chars.as_str().starts_with(" working ("))
+                (matches!(glyph, '⋅' | '✧' | '✦') && chars.as_str().starts_with(" Working ("))
                     .then_some(glyph)
             })
             .unwrap_or_else(|| panic!("missing spark before working:\n{screen}"))
@@ -2319,12 +2384,12 @@ impl Rig {
 
     fn assert_mode(&self, mode: &str) {
         let screen = self.screen();
-        let status = screen
-            .lines()
-            .rev()
-            .find(|line| line.starts_with("ready ("))
-            .unwrap();
-        assert!(status.contains(&format!("mode: {mode}")), "{screen}");
+        let mut lines = screen.lines().rev();
+        let status = lines.find(|line| line.starts_with("Mode: ")).unwrap();
+        assert!(lines.next().unwrap().starts_with(READY), "{screen}");
+        let mut name = mode.to_owned();
+        name[..1].make_ascii_uppercase();
+        assert!(status.starts_with(&format!("Mode: {name} · ")), "{screen}");
     }
 
     fn assert_restored(&self, mode: &str) {
@@ -2397,7 +2462,7 @@ impl Rig {
 
     fn interrupt_and_quit(&mut self) {
         self.send("\x1b");
-        self.see("ready (");
+        self.see(READY);
         self.quit();
     }
 

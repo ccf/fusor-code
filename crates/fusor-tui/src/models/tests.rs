@@ -108,11 +108,11 @@ async fn the_model_command_opens_the_picker_and_esc_closes_it() {
     assert!(live.starts_with(
         "Select lead\nEnter uses your pick for this session only.\n\n  ▾ Anthropic\n"
     ));
-    assert!(!live.contains('─') && !live.contains("ready ("));
+    assert!(!live.contains('─') && !live.contains("Ready · "));
     c.on_event(key(KeyCode::Esc));
     c.draw().unwrap();
     let live = c.live_region();
-    assert!(live.contains("ready ("));
+    assert!(live.contains("Ready · "));
     assert_eq!(live.lines().filter(|l| l.contains('─')).count(), 2);
     assert_eq!(c.committed(), before);
     assert!(!c.app.interrupting && !c.app.quitting);
@@ -207,7 +207,7 @@ async fn ctrl_c_under_the_picker_only_closes_it_whether_the_lead_is_idle_or_work
     c.on_event(ctrl('c'));
     c.draw().unwrap();
     assert!(c.app.picker.is_none());
-    assert!(c.live_region().contains("ready ("));
+    assert!(c.live_region().contains("Ready · "));
     assert!(!c.app.quitting && !c.app.interrupting);
     assert_eq!(c.app.notice, None);
     // The second of a habitual pair does not arm the quit.
@@ -437,7 +437,7 @@ async fn a_short_terminal_that_grows_gets_the_usual_height_back() {
     area(&mut c, 10);
     let live = c.live_region();
     assert_eq!(live.matches(&"─".repeat(80)).count(), 2);
-    assert!(live.contains("ready ("));
+    assert!(live.contains("Ready · "));
     c.quit().await;
 
     let mut c = start(30);
@@ -514,7 +514,7 @@ async fn a_resize_under_an_open_picker_re_creates_its_rows_and_closes_it_under_1
     assert_eq!(c.live_region().matches("Select lead").count(), 1);
     resize(&mut c, 9);
     assert!(c.app.picker.is_none());
-    assert!(c.live_region().contains("ready ("));
+    assert!(c.live_region().contains("Ready · "));
     c.draw().unwrap();
     assert_eq!(
         c.committed()
@@ -712,7 +712,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     };
     c.draw().unwrap();
     let usual = screen(&c);
-    assert!(has(&usual, "ready ("));
+    assert!(has(&usual, "Ready · "));
 
     // Opening: nothing is cleared, and no picker is left open over an area never made.
     silent.store(true, Ordering::Relaxed);
@@ -733,7 +733,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
             .contains("the picker closed")
     );
     c.draw().unwrap();
-    assert!(has(&screen(&c), "ready ("));
+    assert!(has(&screen(&c), "Ready · "));
 
     // Closing: the picker's rows stay on screen until the usual area exists.
     silent.store(false, Ordering::Relaxed);
@@ -750,7 +750,7 @@ async fn a_live_area_that_cannot_be_re_created_is_left_as_it_was() {
     c.draw().unwrap();
     assert_eq!(c.height, 10);
     let after = screen(&c);
-    assert!(has(&after, "ready (") && !has(&after, "Select lead"));
+    assert!(has(&after, "Ready · ") && !has(&after, "Select lead"));
 
     send(&mut c, "/quit");
     tokio::time::timeout(
@@ -3623,7 +3623,7 @@ async fn esc_on_a_typed_warning_closes_it_and_changes_nothing() {
     c.send(CHANGE);
     assert!(c.app.warning.is_some());
     press(&mut c, KeyCode::Esc);
-    assert!(c.live_region().contains("ready ("));
+    assert!(c.live_region().contains("Ready · "));
     assert_eq!(c.committed(), before);
     assert_eq!(c.app.ctl.as_ref().unwrap().switch.waiting(), None);
     c.quit().await;

@@ -59,7 +59,7 @@ fn one_interrupt_after_the_last_chat_ends_leaves_its_exit_alone() {
             ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
             ("FUSOR_RIG_HOLD_AFTER_CHAT_MS", "1500"),
         ],
-        "ready (",
+        READY,
     );
     rig.send("\x04");
     rig.see("[rig after chat]");
@@ -80,7 +80,7 @@ fn an_interrupt_before_the_next_chat_exits_130() {
             ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
             ("FUSOR_RIG_HOLD_BEFORE_CHAT_MS", "2000"),
         ],
-        "ready (",
+        READY,
     );
     rig.send("/clear\r");
     rig.wait_for("the second launch", |rig| {
@@ -104,7 +104,7 @@ fn one_interrupt_after_the_resume_picker_is_cancelled_leaves_the_exit_alone() {
             ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
             ("FUSOR_RIG_HOLD_AT_EXIT_MS", "1500"),
         ],
-        "ready (",
+        READY,
     );
     rig.send("/resume\r");
     rig.wait_for(
@@ -147,7 +147,7 @@ fn opened_chat() -> Rig {
     rig.send("2");
     rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     let line = format!("Trusted {} for this session.", rig.project.display());
     assert!(rig.output.contains(&line), "{}", rig.output);
     rig
@@ -189,8 +189,10 @@ fn still_on_first_row(mut rig: Rig) {
 fn keys_typed_before_the_question_answer_nothing() {
     // Signal Rig::shell before sleeping. Only $1 is the binary, the rest are flags.
     let mut rig = Rig::shell(
-        r#"echo 'ready (shell)'; sleep 1
-        ANTHROPIC_API_KEY=sk-ant-test-key FUSOR_RIG_ASK_PAUSE_MS=0 exec "$1""#,
+        &format!(
+            r#"echo '{READY} (shell)'; sleep 1
+        ANTHROPIC_API_KEY=sk-ant-test-key FUSOR_RIG_ASK_PAUSE_MS=0 exec "$1""#
+        ),
         vec![],
     );
     rig.send("\x1b[B");
@@ -243,8 +245,7 @@ fn clear_does_not_ask_again() {
     let start = rig.output.len();
     rig.send("/clear\r");
     rig.wait_for("second chat", |r| {
-        r.output[start..].contains("starting a new session")
-            && r.output[start..].contains("ready (")
+        r.output[start..].contains("starting a new session") && r.output[start..].contains(READY)
     });
     // The reader draws the question a cell at a time, so its words reach the terminal
     // apart. Each drawing has two Yes rows.
@@ -309,7 +310,7 @@ fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
     rig.send("1");
     rig.see(YES);
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     rig.quit();
 }
 
@@ -328,7 +329,7 @@ fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     rig.send("1");
     rig.see(YES);
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     rig.quit();
 }
 
@@ -456,9 +457,9 @@ fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
         FOOTER,
     );
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     rig.send("write it\r");
-    rig.see("waiting for your answer");
+    rig.see("Waiting for your answer");
     rig.see("Allow Write?");
     rig.see("is a protected path");
     rig.send("y");
@@ -467,7 +468,7 @@ fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
     assert_eq!(fs::read_to_string(&local).unwrap(), allow_all);
     // In the same session the rule is not in force.
     rig.send("make it\r");
-    rig.see("waiting for your answer");
+    rig.see("Waiting for your answer");
     rig.see("Allow Bash?");
     rig.see("touch made.txt");
     rig.see("[n] no");
@@ -678,7 +679,7 @@ fn a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole() {
     rig.send("2");
     rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     let line = format!("Trusted {} for this session.", rig.project.display());
     assert!(rig.output.contains(&line), "{}", rig.output);
     rig.quit();
@@ -733,7 +734,7 @@ fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
     rig.send("2");
     rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     rig.send("/status\r");
     rig.see("trust: this session");
     assert!(rig.output.contains("Trusted "), "{}", rig.output);
@@ -780,7 +781,7 @@ fn a_pipe_as_a_folder_settings_file_opens_the_chat_with_the_lead_alone() {
         &project,
         &["--trust"],
         &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "ready (",
+        READY,
     );
     let note = "fusor: .claude/settings.json in this folder is not a regular file, so the lead \
                 works alone (no sidekick).";
@@ -938,7 +939,7 @@ fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
         "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 2 move.",
     );
     rig.send("\x1b");
-    rig.see("ready (");
+    rig.see(READY);
     let screen = rig.trimmed_screen();
     for line in [
         "permission mode acceptEdits comes from .claude/settings.json in this folder.",
@@ -1000,7 +1001,7 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
     rig.send("3");
     rig.see("❯ 3. No, start without this folder's files");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
     assert!(rig.output.contains(WITHOUT));
     rig.send("/status\r");
@@ -1014,7 +1015,7 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
     .unwrap();
     let start = rig.output.len();
     rig.send("/clear\r");
-    rig.wait_for("second chat", |r| r.output[start..].contains("ready ("));
+    rig.wait_for("second chat", |r| r.output[start..].contains(READY));
     rig.assert_mode("default");
     rig.quit();
     assert_eq!(rig.output.matches("Yes,").count(), 2);
@@ -1044,7 +1045,7 @@ fn check_no(flag: bool) {
             &project,
             &["--no-trust"],
             &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-            "ready (",
+            READY,
         );
         assert!(!rig.output.contains("Yes,"));
         rig
@@ -1053,12 +1054,12 @@ fn check_no(flag: bool) {
         rig.send("3");
         rig.see("❯ 3. No, start without this folder's files");
         rig.send("\r");
-        rig.see("ready (");
+        rig.see(READY);
         rig
     };
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
     rig.send("make it\r");
-    rig.see("waiting for your answer");
+    rig.see("Waiting for your answer");
     rig.see("Allow Bash?");
     rig.see("touch made.txt");
     rig.see("[n] no");
@@ -1080,7 +1081,7 @@ fn the_home_directory_starts_without_a_question_and_says_why() {
         &cwd,
         &[],
         &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "ready (",
+        READY,
     );
     assert!(!rig.output.contains("Yes,"));
     let line = format!(
@@ -1109,7 +1110,7 @@ fn a_refused_continue_does_not_say_it_started_without_the_folders_files() {
         ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
         ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
     ];
-    let mut rig = Rig::bare(home.clone(), &project, &CHAT, &env, "ready (");
+    let mut rig = Rig::bare(home.clone(), &project, &CHAT, &env, READY);
     rig.send("hello\r");
     rig.see("earlier reply");
     rig.quit();
@@ -1163,7 +1164,7 @@ fn narrowing_the_resume_picker_keeps_every_row_and_the_refusal_on_screen() {
     let project = home.path().join("project").canonicalize().unwrap();
     let env = [("ANTHROPIC_API_KEY", "sk-ant-test-key")];
     for n in 0..3 {
-        let mut rig = Rig::bare(home.clone(), &project, &CHAT, &env, "ready (");
+        let mut rig = Rig::bare(home.clone(), &project, &CHAT, &env, READY);
         rig.send(&format!("prompt-{n}\r"));
         rig.see("earlier reply");
         rig.quit();
@@ -1213,7 +1214,7 @@ const ACTIVE: (&str, &str) = ("FUSOR_RIG_ASK_PAUSE_MS", "0");
 fn remembered() -> (Arc<TempDir>, PathBuf) {
     let mut rig = question("0", "50");
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     assert!(rig.output.contains(&format!(
         "Trusted {}. Fusor asks again only if its settings change. fusor trust --forget undoes it.",
         rig.project.display()
@@ -1238,7 +1239,7 @@ fn a_new_allow_rule_in_a_remembered_folder_asks_before_it_applies() {
     );
     assert!(rig.trimmed_screen().replace('\n', " ").starts_with(&title));
     rig.see("new allow rule   Bash(touch *)");
-    assert!(!rig.screen().contains('❯') && !rig.output.contains("ready ("));
+    assert!(!rig.screen().contains('❯') && !rig.output.contains(READY));
     rig.send("\x03");
     rig.wait_for_exit(3);
     assert!(rig.output.contains("Not started:"));
@@ -1265,7 +1266,7 @@ fn a_new_allow_rule_in_a_remembered_folder_asks_before_it_applies() {
     again.send("2");
     again.see("❯ 2. Use them for this session only");
     again.send("\r");
-    again.see("ready (");
+    again.see(READY);
     again.assert_mode("plan");
     assert!(
         again
@@ -1278,7 +1279,7 @@ fn a_new_allow_rule_in_a_remembered_folder_asks_before_it_applies() {
 #[test]
 fn one_enter_remembers_an_ordinary_folder_and_the_next_launch_asks_nothing_on_a_real_terminal() {
     let (home, project) = remembered();
-    let mut again = Rig::bare(home, &project, &[], &[KEY], "ready (");
+    let mut again = Rig::bare(home, &project, &[], &[KEY], READY);
     assert!(!again.output.contains("Yes,"));
     again.send("/status\r");
     again.see("trust: remembered");
@@ -1335,10 +1336,10 @@ fn two_enters_start_a_fresh_repository_and_neither_is_asked_again() {
         rig.see("Enter saves the marked row to ~/.fusor/settings.json.");
         rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
         rig.send("\r");
-        rig.see("ready (");
+        rig.see(READY);
         assert!(rig.output.contains("Saved to ~/.fusor/settings.json: lead"));
         rig.quit();
-        let mut again = launch("ready (");
+        let mut again = launch(READY);
         for word in ["Yes,", "delegated", "Enter saves", "gained rules"] {
             assert!(!again.output.contains(word), "{}", again.output);
         }
@@ -1383,7 +1384,7 @@ fn a_folder_anyone_can_write_is_not_offered_the_remembered_row_on_a_real_termina
         rows(&rig);
     }
     rig.send("\r");
-    rig.see("ready (");
+    rig.see(READY);
     let line = format!("Trusted {} for this session.", project.display());
     assert!(rig.output.contains(&line), "{}", rig.output);
     for never in ["Not remembered", "Fusor asks again only", "Saving"] {
@@ -1407,7 +1408,7 @@ fn assert_stopped_as_moved(rig: &mut Rig) {
         "Trusted",
         "Not remembered",
         "is not trusted",
-        "ready (",
+        READY,
         "Saving",
         "CANARY",
     ] {
@@ -1565,7 +1566,7 @@ fn a_remembered_answer_that_waits_for_the_lock_says_saving() {
     assert!(!rig.output.contains("Trusted"), "{}", rig.output);
     assert!(!rig.home.path().join(".fusor/trust.json").exists());
     lock.unlock().unwrap();
-    rig.see("ready (");
+    rig.see(READY);
     // The line is erased before the result is printed.
     let trusted = format!(
         "Saving…\r\x1b[2KTrusted {}. Fusor asks again",

@@ -25,6 +25,8 @@ pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 pub struct Controls {
     /// The lead's model in use.
     pub model: ModelRef,
+    /// Launch caches one client per provider. Keep its access across switches and undos.
+    pub plan_provider: Option<ProviderId>,
     pub switch: ModelSwitch,
     pub providers: crate::LeadProviders,
     pub tool_cwd: ToolCwd,
@@ -285,7 +287,7 @@ pub(crate) enum Change {
 }
 
 pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
-    let Some(ctl) = &app.ctl else {
+    let Some(ctl) = &mut app.ctl else {
         return no_session(app);
     };
     // Only an unpriced request, which the handle refuses, goes without a client.
@@ -293,7 +295,12 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
         None
     } else {
         match (ctl.providers.build)(next.provider) {
-            Ok(client) => Some(client),
+            Ok(client) => {
+                if client.access() == fusor_provider::Access::Plan {
+                    ctl.plan_provider = Some(next.provider);
+                }
+                Some(client)
+            }
             Err(e) => {
                 app.warning = None;
                 return refuse(app, e);
