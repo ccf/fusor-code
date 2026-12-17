@@ -13,7 +13,7 @@ use fusor_agent::{
 };
 use fusor_config::{
     LaunchBanner, MergedSettings, OnDemand, PROJECT_SETTINGS_FILES, ParseReport, TrustState,
-    load_launch_instructions, load_settings,
+    folder_settings_not_plain, load_launch_instructions,
 };
 use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
@@ -44,7 +44,7 @@ use crate::headless::{
     run_limits, run_profile, start_delegation, stored_keys, unused_folder_model,
 };
 use crate::prechat::Asker;
-use crate::{Launch as Process, exit, stats, trust_cmd};
+use crate::{Launch as Process, exit, first_run, stats};
 
 /// Who the session runs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,13 +102,77 @@ fn folder_mode_in_force(
     (matches!(origin, ModeOrigin::Setting) && mode == in_force).then_some(file)
 }
 
-fn say_folder_mode(file: Option<&str>, mode: PermissionMode) {
-    if let Some(file) = file {
-        eprintln!(
-            "fusor: permission mode {} comes from {file} in this folder.",
-            mode.name()
-        );
-    }
+/// Says it, and gives the line for the chat's first notes: the chat's first screen clears
+/// what was printed before it.
+fn say_folder_mode(file: Option<&str>, mode: PermissionMode) -> Option<String> {
+    let line = format!(
+        "permission mode {} comes from {} in this folder.",
+        mode.name(),
+        file?
+    );
+    eprintln!("fusor: {line}");
+    Some(line)
+}
+
+/// The folder's settings that change what a session costs and are the values in force:
+/// `model`, `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow`,
+/// each with its value and the folder file it came from. They grant nothing, so they stop
+/// no launch, and none applies unsaid. `--effort` and `--level` decide their own two, and
+/// with compaction off the window decides nothing. `folder_model` is the file whose `model`
+/// leads (`Models::folder_model`): none under `--model`, the person's `lead.model`, a
+/// resumed session's own model, or a refusal.
+pub(crate) fn folder_cost_settings(
+    settings: &MergedSettings,
+    effort_flag: bool,
+    level_flag: bool,
+    folder_model: Option<&'static str>,
+) -> Vec<(&'static str, String, &'static str)> {
+    let model = folder_model.and_then(|file| Some(("model", settings.model()?, file)));
+    let text = |pointer: &str| {
+        let value = settings.value.pointer(pointer)?;
+        value.as_str().map(str::to_owned)
+    };
+    let effort = settings.effort().filter(|_| !effort_flag);
+    let level = settings
+        .profile_level()
+        .filter(|l| !level_flag && l.parse::<fusor_supervisor::profile::LevelName>().is_ok());
+    let enabled = settings.value.get("autoCompactEnabled");
+    let window = settings
+        .auto_compact_window()
+        .filter(|_| settings.auto_compact_enabled());
+    let rest = [
+        ("effortLevel", effort.and_then(|_| text("/effortLevel"))),
+        ("profile.level", level),
+        (
+            "autoCompactEnabled",
+            enabled
+                .and_then(serde_json::Value::as_bool)
+                .map(|on| on.to_string()),
+        ),
+        ("autoCompactWindow", window.map(|w| w.to_string())),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        let pointer = format!("/{}", name.replace('.', "/"));
+        Some((name, value?, settings.folder_file(&pointer)?))
+    });
+    model.into_iter().chain(rest).collect()
+}
+
+/// One line for each of [`folder_cost_settings`], in the words of the mode's line.
+fn folder_cost_lines(
+    settings: &MergedSettings,
+    effort_flag: bool,
+    level_flag: bool,
+    folder_model: Option<&'static str>,
+) -> Vec<String> {
+    folder_cost_settings(settings, effort_flag, level_flag, folder_model)
+        .into_iter()
+        .map(|(name, value, file)| {
+            let value = fusor_tui::shown_safely(&value);
+            format!("{name} {value} comes from {file} in this folder.")
+        })
+        .collect()
 }
 
 /// The person's own mode when it is no mode's name and a folder set a mode. With no folder
@@ -319,6 +383,7 @@ pub(crate) struct Launch {
     pub resumed: bool,
     /// What reconcile did before a resumed session was reopened, when it ran.
     pub reconciled: Option<ReconcileReport>,
+    pub first_run: fusor_tui::FirstRun,
 }
 
 /// Checks the arguments, the trust, the config, the prices and the key, in that order, then
@@ -381,6 +446,21 @@ fn cache_note(settings: &MergedSettings, m: &ModelRef) -> Option<String> {
     ))
 }
 
+/// The mode `--permission-mode` names. One that is no mode's name is a usage error whatever
+/// the folder holds, so the chat checks it before it asks about the folder.
+pub(crate) fn flag_mode(args: &RunArgs) -> Result<Option<PermissionMode>, u8> {
+    let Some(s) = &args.permission_mode else {
+        return Ok(None);
+    };
+    PermissionMode::parse(s).map(Some).ok_or_else(|| {
+        eprintln!(
+            "fusor: unknown permission mode {s:?}: use default, acceptEdits, plan, dontAsk or \
+             bypassPermissions"
+        );
+        exit::USAGE
+    })
+}
+
 /// [`prepare_in`], continuing the session `resume` when it is given.
 async fn prepare_resuming(
     launch: Process,
@@ -399,10 +479,15 @@ async fn prepare_resuming(
     };
     let land = match (kind, args.land) {
         (LaunchMode::Interactive, _) => LandMode::Attended,
-        // Only the supervisor uses this mode, and `--no-delegate` never starts one.
-        (LaunchMode::Print, land) if args.no_delegate => {
+        // Only the supervisor uses this mode. Neither flag starts one.
+        (LaunchMode::Print, land) if args.no_trust || args.no_delegate => {
             if land.is_some() {
-                eprintln!("fusor: --land has no effect with --no-delegate");
+                let flag = if args.no_trust {
+                    "--no-trust"
+                } else {
+                    "--no-delegate"
+                };
+                eprintln!("fusor: --land has no effect with {flag}");
             }
             LandMode::Hold
         }
@@ -413,40 +498,45 @@ async fn prepare_resuming(
             return Err(exit::USAGE);
         }
     };
-    let flag_mode = match &args.permission_mode {
-        None => None,
-        Some(s) => match PermissionMode::parse(s) {
-            Some(m) => Some(m),
-            None => {
-                eprintln!(
-                    "fusor: unknown permission mode {s:?}: use default, acceptEdits, plan, \
-                     dontAsk or bypassPermissions"
-                );
-                return Err(exit::USAGE);
-            }
-        },
-    };
+    let flag_mode = flag_mode(args)?;
 
     let paths = &launch.paths;
     let root = &paths.project_root;
-    let view = trust_cmd::for_run(paths, args.trust)?;
-    let state = view.state_for(root);
-    if state != TrustState::Trusted {
-        eprintln!(
-            "fusor: {r} is not trusted, so Fusor will not load its config or run in it. Run \
-             `fusor trust {r}` to trust it, or pass --trust to trust it for this run only.",
-            r = root.display()
-        );
-        return Err(exit::UNTRUSTED);
+    let folder = match asker.as_ref() {
+        Some(a) => a.pre.folder.clone().ok_or(exit::UNTRUSTED)?,
+        None => first_run::unattended(&launch, args)?,
+    };
+    let state = folder.state_for(root);
+    let loaded = matches!(folder, first_run::Folder::With(_));
+    if loaded && state != TrustState::Trusted {
+        return Err(first_run::refused(root));
     }
 
-    let (settings, mut report) = load_settings(paths, &launch.fs, state, args.settings.as_deref());
+    let accepted = match &folder {
+        first_run::Folder::With(t) => t.accepted.clone(),
+        first_run::Folder::Without => None,
+    };
+    let by_trust_flag = accepted.as_ref().is_some_and(|a| a.by_flag);
+    let fail = |reason: String| {
+        let (code, line) = first_run::launch_failure(&reason, by_trust_flag);
+        eprintln!("{line}");
+        code
+    };
+    let (settings, mut report, mode_moved) = first_run::load_noting(
+        paths,
+        &launch.fs,
+        state,
+        args.settings.as_deref(),
+        accepted.as_deref(),
+    )
+    .map_err(|e| fail(e.to_string()))?;
     let (setting, said_unknown_mode) =
         say_folder_refusals(&report, root, &settings, flag_mode.is_some());
     if let Some(flag) = &args.settings {
         let flag = paths.cwd.join(flag);
         if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
-            eprintln!("fusor: --settings {}: {e}", flag.display());
+            let problem = fusor_tui::shown_safely(&format!("{}: {e}", flag.display()));
+            eprintln!("fusor: --settings {problem}");
             return Err(exit::USAGE);
         }
     }
@@ -481,7 +571,14 @@ async fn prepare_resuming(
         );
         return Err(exit::PAUSED);
     }
-    let (instructions, skipped) = load_launch_instructions(paths, &launch.fs, &view.as_fn());
+    let (instructions, skipped) =
+        load_launch_instructions(paths, &launch.fs, &|dir| folder.state_for(dir));
+    // What a session without the folder's files left out of the person's own instruction
+    // files and of the folder's `.fusorignore`: said here and in the chat's first notes.
+    let mut left_out = crate::no_files::skip_lines(&skipped);
+    for line in &left_out {
+        eprintln!("fusor: {line}");
+    }
     report.merge(skipped);
     if !report.is_empty() {
         eprintln!(
@@ -492,7 +589,7 @@ async fn prepare_resuming(
 
     // The keys decide the default pairing, so they are found first: the environment's,
     // then the credentials file's (Ruling P8).
-    let (keys, scanner) = keys_and_scanner(&launch);
+    let mut access = keys_and_scanner(&launch);
     let open_store = || {
         SessionStore::open(&paths.fusor_dir).map_err(|e| {
             eprintln!("fusor: {e}");
@@ -503,7 +600,10 @@ async fn prepare_resuming(
     // it before considering today's settings or default pairing.
     let resumed = if let Some(id) = resume {
         let store = open_store()?;
-        let meta = resumable(&store, &id, root)?;
+        let meta = resumable(&store, &id, root, loaded).map_err(|reason| {
+            eprintln!("fusor: {reason}");
+            exit::USAGE
+        })?;
         Some((store, id, meta))
     } else {
         None
@@ -511,30 +611,55 @@ async fn prepare_resuming(
     let recorded = resumed.as_ref().map(|(_, _, meta)| meta.model.to_string());
     // Delegation needs a git repository, so outside one no sidekick is chosen, priced, keyed
     // or named as a destination.
-    let discovered = UserRepo::discover(root);
-    let may_delegate = !args.no_delegate && discovered.is_ok();
+    let discovered = loaded.then(|| UserRepo::discover(root));
+    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+    let candidate = !args.no_delegate && user_repo.is_some();
+    // The supervisor hashes the folder's settings files with a plain read, which a pipe or
+    // a device would hold for ever. While one of them is not a regular file within the cap,
+    // no supervisor starts, so that read is never asked for.
+    let settings_off = candidate
+        .then(|| folder_settings_not_plain(paths, &launch.fs))
+        .flatten()
+        .map(|(file, problem)| {
+            let problem = fusor_tui::shown_safely(&problem);
+            (
+                format!("{file} is {problem}"),
+                format!(
+                    "{file} in this folder is {problem}, so the lead works alone (no \
+                     sidekick). Make it an ordinary file of at most 1 MiB, or remove it, to \
+                     turn delegation on."
+                ),
+            )
+        });
+    let may_delegate = candidate && settings_off.is_none();
+    // Keep the reason before delegation turns the discovery error into a string.
+    let repo_note = match &discovered {
+        Some(Err(fusor_git::GitError::NotAWorkTree(_))) => Some((
+            "not a git repository",
+            "not a git repository, so the lead works alone (no sidekick). \
+             git init and a first commit turn delegation on.",
+        )),
+        Some(Err(fusor_git::GitError::NoCommits(_))) => Some((
+            "no commits yet",
+            "this repository has no commits yet, so the lead works alone (no sidekick). \
+             Make a first commit to turn delegation on.",
+        )),
+        _ => None,
+    };
+    let lead_flag = args.model.as_deref().or(recorded.as_deref());
+    let sidekick_flag = args.sidekick_model.as_deref();
     // Read once: a folder's `model` leads only when it has a price.
     let prices = stats::prices(&paths.fusor_dir);
-    let models = choose_models(
-        args.model.as_deref().or(recorded.as_deref()),
-        args.sidekick_model.as_deref(),
-        may_delegate,
-        &settings,
-        &launch.env,
-        &keys.available(),
-        &|m| has_price(&prices, m),
-    )
-    .map_err(|e| {
-        let lead_flag = args.model.as_deref().or(recorded.as_deref());
-        let available = keys.available();
-        let priced = |m: &ModelRef| has_price(&prices, m);
+    let priced = |m: &ModelRef| has_price(&prices, m);
+    // A launch that stops over its models first names a folder's `model` it did not use.
+    let usage = |e: &str, keys: &ProviderKeys| {
         let lead_alone = choose_models(
             lead_flag,
             None,
             false,
             &settings,
             &launch.env,
-            &available,
+            &keys.available(),
             &priced,
         );
         if let Some(file) = unused_model_on_error(lead_flag, &settings, lead_alone) {
@@ -542,7 +667,92 @@ async fn prepare_resuming(
         }
         eprintln!("fusor: {e}");
         exit::USAGE
-    })?;
+    };
+    let plan_for = |keys: &ProviderKeys| {
+        let available = keys.available();
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        let skip = !print && launch.env.contains_key("FUSOR_RIG_SKIP_KEYS");
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        let available = if skip {
+            [ProviderId::Anthropic].into()
+        } else {
+            available
+        };
+        crate::launch_plan::plan(
+            (lead_flag, sidekick_flag),
+            &settings,
+            &launch,
+            &available,
+            &prices,
+            may_delegate,
+            |p| {
+                #[cfg(all(feature = "test-rig", debug_assertions))]
+                if skip {
+                    return Ok(());
+                }
+                provider_key(p, keys).map(|_| ())
+            },
+        )
+        .map_err(|e| usage(&e, keys))
+    };
+    let mut asker = asker;
+    let mut solo_note = None;
+    // The chat has stdin and stdout on a terminal. A prompt also needs stderr there:
+    // with it redirected the person would be asked for a key they cannot see asked for.
+    let can_ask = std::io::stderr().is_terminal();
+    let models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
+        let ctx = crate::launch_plan::Interactive {
+            launch: &launch,
+            settings: &settings,
+            flags: (lead_flag, sidekick_flag),
+            prices: &prices,
+            may_delegate,
+            recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
+            draws: first_run::can_ask(launch.env.get("TERM").map(String::as_str)),
+        };
+        let first_chat = asker.pre.first_chat;
+        let (models, note) =
+            crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
+                .await?;
+        solo_note = note;
+        models
+    } else {
+        use crate::headless::ModelError;
+        use crate::launch_plan::Plan;
+        let planned = plan_for(&access.0)?;
+        let usage = |e: &str| usage(e, &access.0);
+        match planned {
+            Plan::Run(models) => models,
+            Plan::NoKey if print => {
+                return Err(usage(
+                    "no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
+                 OPENROUTER_API_KEY, or run fusor setup.",
+                ));
+            }
+            // An interactive launch whose error output is redirected.
+            Plan::NoKey => {
+                return Err(usage(
+                    "no provider key found, and this launch cannot ask because its error \
+                     output is not a terminal. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, \
+                     or run fusor setup.",
+                ));
+            }
+            // The chat needs no answer to start a lead alone.
+            Plan::LeadAlone(models) if !print => {
+                solo_note = Some(crate::launch_plan::LEAD_ALONE);
+                models
+            }
+            Plan::LeadAlone(models) => {
+                let error = ModelError::NoSidekick {
+                    lead: models.lead.model,
+                };
+                return Err(usage(&error.to_string()));
+            }
+            Plan::Cannot(c) => return Err(usage(&c.today)),
+        }
+    };
+    let (keys, scanner) = access;
+    let folder_model_file = models.folder_model;
     let lead = models.lead;
     if let Some(note) = &lead.unsupported {
         eprintln!("fusor: {note}");
@@ -583,6 +793,17 @@ async fn prepare_resuming(
         .map(Effort::from)
         .or_else(|| settings.effort())
         .unwrap_or(level.lead_effort);
+    // Said at a first launch and on a resume alike, and carried into the chat, whose first
+    // screen clears what was printed before it.
+    let cost_lines = folder_cost_lines(
+        &settings,
+        args.effort.is_some(),
+        args.level.is_some(),
+        folder_model_file,
+    );
+    for line in &cost_lines {
+        eprintln!("fusor: {line}");
+    }
     let (mut mode, mode_origin) = match (flag_mode, setting.as_deref()) {
         (Some(mode), _) => (mode, ModeOrigin::Flag),
         (None, Some(m)) if PermissionMode::parse(m).is_some() => {
@@ -610,11 +831,25 @@ async fn prepare_resuming(
     }
     // A resume says it once the journal has decided the mode in force.
     let folder_mode = folder_loosened_mode(&settings);
+    let mut mode_note = None;
     if resume.is_none() {
-        say_folder_mode(folder_mode_in_force(mode_origin, mode, folder_mode), mode);
+        mode_note = say_folder_mode(folder_mode_in_force(mode_origin, mode, folder_mode), mode);
+    }
+    // A folder mode that was accepted and then dropped or tightened is not refused, and
+    // is not silent. A resume's mode is the journal's, so nothing is said of it here.
+    let moved_note = first_run::mode_moved_line(
+        mode_moved.as_ref().filter(|_| resume.is_none()),
+        accepted.as_deref(),
+        settings.own_default_mode(),
+        mode,
+        matches!(mode_origin, ModeOrigin::Flag),
+    );
+    if let Some(line) = &moved_note {
+        eprintln!("fusor: {line}");
     }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
+    let mut first_run = folder.first_run(root);
     let reload = policy_loader(
         paths,
         root,
@@ -624,12 +859,19 @@ async fn prepare_resuming(
             mode,
             env: launch.env.clone(),
             unattended: print,
+            accepted: accepted.clone(),
+            told: if print {
+                Arc::new(|line| eprintln!("fusor: {line}"))
+            } else {
+                let (tx, rx) = mpsc::unbounded_channel();
+                first_run.told = Some(rx);
+                Arc::new(move |line| {
+                    let _ = tx.send(line.to_owned());
+                })
+            },
         },
     );
-    let mut policy = reload().map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::USAGE
-    })?;
+    let mut policy = reload().map_err(fail)?;
     for e in &policy.invalid_rules {
         eprintln!("fusor: ignoring {e}");
     }
@@ -695,15 +937,25 @@ async fn prepare_resuming(
     // `.fusorignore` is read before anything else runs, delegation or not (Ruling S12): one
     // that exists and cannot be read safely stops the run, since a lead without the matcher
     // would read the paths it lists.
-    let user_repo = discovered.as_ref().ok().cloned();
-    let user_root = discovered.as_ref().map_or(root.as_path(), |u| u.root());
-    let fusorignore =
-        SessionIgnore::load(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
-            .map(Arc::new)
-            .map_err(|e| {
-                eprintln!("fusor: {e}; fix or remove it");
-                exit::USAGE
-            })?;
+    let user_root = user_repo.as_ref().map_or(root.as_path(), |u| u.root());
+    // Without the folder's files, the folder's own `.fusorignore` may hide more and may
+    // never un-hide what the person's `~/.fusor/fusorignore` hides.
+    let load_ignore = if loaded {
+        SessionIgnore::load
+    } else {
+        SessionIgnore::load_adding_only
+    };
+    let fusorignore = load_ignore(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
+        .map(Arc::new)
+        .map_err(|e| {
+            let problem = fusor_tui::shown_safely(&e.to_string());
+            eprintln!("fusor: {problem}; fix or remove it");
+            exit::USAGE
+        })?;
+    if let Some(line) = crate::no_files::ignore_line(fusorignore.dropped_negations()) {
+        eprintln!("fusor: {line}");
+        left_out.push(line);
+    }
     let store = Arc::new(match resumed {
         Some((store, _, _)) => store,
         None => open_store()?,
@@ -811,7 +1063,8 @@ async fn prepare_resuming(
 
     let sidekick_model = sidekick.clone();
     let mut delegation = match (sidekick, discovered) {
-        (Some(sidekick), Ok(user)) => {
+        (_, None) => Delegation::off("this folder's files are not loaded", None),
+        (Some(sidekick), Some(Ok(user))) => {
             let input = DelegationIn {
                 store: store.clone(),
                 paths: paths.clone(),
@@ -841,10 +1094,12 @@ async fn prepare_resuming(
                 scanner: scanner.clone(),
                 fusorignore,
                 resume,
+                accepted: accepted.clone(),
             };
             start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?
         }
-        (_, Err(e)) if !args.no_delegate => Delegation::off(e, None),
+        (_, Some(Err(e))) if !args.no_delegate => Delegation::off(e, None),
+        (_, Some(Ok(_))) if let Some((reason, _)) = &settings_off => Delegation::off(reason, None),
         _ => Delegation::off("--no-delegate", None),
     };
     // Delegation can still fall back after discovering a usable repo.
@@ -873,8 +1128,25 @@ async fn prepare_resuming(
             cfg.model
         );
     }
-    if !args.no_delegate && delegation.on.is_none() {
-        eprintln!("fusor: delegation {}", delegation.status);
+    if loaded && !args.no_delegate && delegation.on.is_none() {
+        let off_note = repo_note
+            .map(|(reason, note)| (reason.to_owned(), note.to_owned()))
+            .or(settings_off)
+            .or(solo_note.map(|(reason, note)| (reason.to_owned(), note.to_owned())));
+        let shown = if let Some((reason, note)) = off_note {
+            eprintln!("fusor: {note}");
+            format!("off: {reason}")
+        } else {
+            // Git's diagnostic can contain a path chosen by the folder, and can run over
+            // several lines. Each line break or tab reads as one space, so it is one sentence.
+            let safe = fusor_tui::ask::shown_safely(&delegation.status.replace(['\n', '\t'], " "));
+            eprintln!("fusor: delegation {safe}");
+            safe
+        };
+        // The chat needs the display text. Scripts keep the full reason in the JSON.
+        if !print {
+            delegation.status = shown;
+        }
     }
     let mut reconciled = delegation.reconciled.take();
     let lead_session = match (delegation.lead.take(), resume) {
@@ -897,6 +1169,17 @@ async fn prepare_resuming(
             reopen(&store, &id, &prices, &meter)?
         }
     };
+    if !loaded && resume.is_none() {
+        store
+            .journal_append(
+                lead_session.lock(),
+                &JournalEntry::FolderFiles { loaded: false },
+            )
+            .map_err(|e| {
+                eprintln!("fusor: cannot record folder trust in the journal: {e}");
+                exit::FAILED
+            })?;
+    }
     if let Some(id) = resume {
         // Delegation already resolved the mode under this lock before
         // restarting tasks. Do the same for a lead resuming on its own.
@@ -915,7 +1198,7 @@ async fn prepare_resuming(
             }
         };
         policy.mode = decision.0;
-        say_folder_mode(
+        mode_note = say_folder_mode(
             folder_mode_in_force(mode_origin, decision.0, folder_mode),
             decision.0,
         );
@@ -923,11 +1206,15 @@ async fn prepare_resuming(
     } else if flag_mode.is_some() || mode_floor.is_some() {
         record_mode(&store, &lead_session, mode)?;
     }
-    let cwd_note = resume
-        .and_then(|_| fusor_tui::resume::cwd_note(&lead_session.meta().cwd, &paths.cwd, &scanner));
+    let cwd_note = resume.and_then(|_| {
+        fusor_tui::resume::cwd_system_note(&lead_session.meta().cwd, &paths.cwd, &scanner)
+    });
     let tools = delegation.tools();
-    let on_demand = (view.state_for(root) == TrustState::Trusted)
-        .then(|| OnDemand::new(paths, &instructions, &launch.fs));
+    let on_demand = match &folder {
+        first_run::Folder::With(trusted) => (trusted.view.state_for(root) == TrustState::Trusted)
+            .then(|| OnDemand::for_trust(paths, &instructions, &launch.fs, trusted.tree)),
+        first_run::Folder::Without => None,
+    };
     let mut deps = SessionDeps {
         provider,
         tools,
@@ -1084,6 +1371,32 @@ async fn prepare_resuming(
         auto_compact,
         resumed: resume.is_some(),
         reconciled,
+        first_run: {
+            if !loaded && print {
+                eprintln!("fusor: running without this folder's files; the lead works alone");
+            }
+            if !loaded && !print {
+                // Said only by a launch that got this far: one refused above never started.
+                for line in &first_run.notes {
+                    eprintln!("{line}");
+                }
+                // A folder too broad to trust was told why before the chat's first screen
+                // cleared it.
+                if !args.no_trust {
+                    first_run.notes.splice(0..0, first_run::broad_note(paths));
+                }
+            }
+            if !print {
+                // Error output said it before the chat's first screen cleared it.
+                let warning = crate::trust_cmd::home_warning(paths);
+                first_run.notes.splice(0..0, warning);
+            }
+            first_run.notes.extend(left_out);
+            first_run
+                .notes
+                .extend(mode_note.into_iter().chain(moved_note).chain(cost_lines));
+            first_run
+        },
     })
 }
 
@@ -1127,28 +1440,31 @@ pub(crate) fn reopen(
     Ok(lead)
 }
 
-/// The earlier lead session's metadata, provided it belongs to this project.
+/// Check project and folder trust before discovery, reconciliation or model use.
 fn resumable(
     store: &SessionStore,
     id: &SessionId,
     root: &std::path::Path,
-) -> Result<SessionMeta, u8> {
-    let meta = store.meta(id).map_err(|_| {
-        eprintln!("fusor: there is no session {id}");
-        exit::USAGE
-    })?;
+    loaded: bool,
+) -> Result<SessionMeta, String> {
+    let meta = store
+        .meta(id)
+        .map_err(|_| format!("there is no session {id}"))?;
     if meta.parent.is_some() {
-        eprintln!("fusor: session {id} is a sidekick's; resume its lead session instead");
-        return Err(exit::USAGE);
+        return Err(format!(
+            "session {id} is a sidekick's; resume its lead session instead"
+        ));
     }
     let canonical =
         |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if canonical(&meta.project_root) != canonical(root) {
-        eprintln!(
-            "fusor: session {id} was started in {}; resume it from there",
-            meta.project_root.display()
-        );
-        return Err(exit::USAGE);
+        let path = fusor_tui::shown_safely(&meta.project_root.to_string_lossy());
+        return Err(format!(
+            "session {id} was started in {path}; resume it from there"
+        ));
+    }
+    if let Some(reason) = fusor_tui::resume::folder_files_notice(store, id, loaded) {
+        return Err(reason);
     }
     Ok(meta)
 }
@@ -1283,7 +1599,7 @@ mod tests {
 
     use clap::Parser;
     use fusor_agent::{FakeProvider, ScriptedTurn, Session};
-    use fusor_config::{ConfigPaths, StdFs};
+    use fusor_config::{ConfigPaths, StdFs, load_settings};
     use fusor_protocol::{CacheIntent, ContentBlock, ErrorClass, Message, ProviderId, Role};
     use fusor_provider::ModelRequest;
     use serde_json::json;
@@ -1620,6 +1936,101 @@ mod tests {
             stop: StopReason::EndTurn,
         };
         Arc::new(FakeProvider::new(vec![Ok(answer); turns]))
+    }
+
+    async fn started(f: &Fixture, flag: &str) -> (SessionId, Arc<SessionStore>) {
+        let flags = args(&[flag, "--no-delegate"]);
+        let mut launch = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        launch.deps.provider = fake_lead(1);
+        let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+        session.run("start".into(), launch.cancel).await;
+        (*session.id(), launch.store)
+    }
+
+    #[tokio::test]
+    async fn a_resume_across_trust_states_is_refused_both_ways_and_says_why() {
+        let f = Fixture::new();
+        let (with, _) = started(&f, "--trust").await;
+        let (without, store) = started(&f, "--no-trust").await;
+        let root = f.repo_path();
+        assert_eq!(
+            resumable(&store, &with, &root, false).unwrap_err(),
+            format!(
+                "session {with} was started with this folder's files, and this launch is \
+                     without them. Trust the folder to resume it, or start a new session."
+            )
+        );
+        assert_eq!(
+            resumable(&store, &without, &root, true).unwrap_err(),
+            format!(
+                "session {without} was started without this folder's files. Answer No at \
+                     the question, or pass --no-trust, to resume it; or start a new session."
+            )
+        );
+        for (id, flag, allowed) in [
+            (with, "--no-trust", false),
+            (without, "--trust", false),
+            (with, "--trust", true),
+            (without, "--no-trust", true),
+        ] {
+            let flags = args(&[flag, "--no-delegate"]);
+            let resumed =
+                prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id)).await;
+            if allowed {
+                let launch = resumed.unwrap();
+                assert_eq!(launch.deps.on_demand.is_some(), id == with);
+            } else {
+                assert!(matches!(resumed, Err(2)), "{id}, {flag}");
+            }
+        }
+        assert_eq!(store.read_journal(&without).unwrap().len(), 1);
+        // A journal that cannot be read says nothing either way, so neither kind of launch
+        // resumes the session. A session with no journal is an older build's, with the files.
+        let journal = f
+            .process()
+            .paths
+            .fusor_dir
+            .join("sessions")
+            .join(without.to_string())
+            .join("journal.jsonl");
+        // A final line of invalid JSON would just be dropped as a torn write.
+        fs::write(&journal, "{}\n").unwrap();
+        assert!(store.read_journal(&without).is_err());
+        let unread = format!(
+            "session {without}: its journal could not be read, so Fusor cannot tell whether \
+             it was started with this folder's files. Start a new session."
+        );
+        for loaded in [true, false] {
+            assert_eq!(
+                resumable(&store, &without, &root, loaded).unwrap_err(),
+                unread
+            );
+        }
+        for flag in ["--trust", "--no-trust"] {
+            let flags = args(&[flag, "--no-delegate"]);
+            let resumed =
+                prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(without)).await;
+            assert!(matches!(resumed, Err(2)), "{flag}");
+        }
+        fs::remove_file(&journal).unwrap();
+        assert!(resumable(&store, &without, &root, true).is_ok());
+        assert!(resumable(&store, &without, &root, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn continue_refuses_a_newest_session_of_the_other_kind_and_never_an_older_one() {
+        let f = Fixture::new();
+        let (older, _) = started(&f, "--trust").await;
+        let (newer, store) = started(&f, "--no-trust").await;
+        let root = f.repo_path();
+        let latest = fusor_tui::resume::latest(&store, &root).unwrap();
+        assert_eq!(latest, Some(newer));
+        assert_ne!(latest, Some(older));
+        let flags = args(&["--trust", "--continue", "--no-delegate"]);
+        let result = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, latest).await;
+        assert!(matches!(result, Err(2)));
     }
 
     #[tokio::test]
@@ -2330,6 +2741,175 @@ mod tests {
     }
 
     #[test]
+    fn a_first_build_that_meets_the_guard_says_to_run_fusor_again_and_exits_2() {
+        let f = Fixture::new();
+        let process = f.process();
+        let paths = &process.paths;
+        let root = &paths.project_root;
+        let first_run::Folder::With(trusted) =
+            first_run::unattended(&process, &args(&["--trust"])).unwrap()
+        else {
+            panic!()
+        };
+        let accepted = trusted.accepted.unwrap();
+        let load = || {
+            first_run::load_checked(
+                paths,
+                &process.fs,
+                TrustState::Trusted,
+                None,
+                Some(&accepted),
+            )
+        };
+        assert!(load().is_ok());
+        let build = policy_loader(
+            paths,
+            root,
+            LoadOptions {
+                trust: TrustState::Trusted,
+                flag_file: None,
+                mode: PermissionMode::Default,
+                env: process.env.clone(),
+                unattended: true,
+                accepted: Some(accepted.clone()),
+                told: Arc::new(|_| panic!("a failed launch has no session to notify")),
+            },
+        );
+        fs::create_dir(root.join(".claude")).unwrap();
+        fs::write(
+            root.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":["Bash"]}}"#,
+        )
+        .unwrap();
+        let own = load().err().unwrap();
+        // `--trust` gave the trust, so the line does not say to run the same command again.
+        for reason in [own.to_string(), build().unwrap_err()] {
+            assert_eq!(first_run::launch_failure(&reason, accepted.by_flag),
+                (2, "fusor: this folder's settings gained a rule you have not accepted. Run fusor without --trust to review it.".into()));
+        }
+    }
+
+    // Finding m3: the mode comes from the launch's own load and not from the policy
+    // build, so that load is checked too. The folder gains a mode after `--trust` read
+    // its rules. The person's own settings turn the sandbox on, which stops a launch
+    // with exit 4 just after its own load: a launch that got that far took the load.
+    #[tokio::test]
+    async fn the_launchs_own_load_stops_a_launch_whose_folder_gained_a_mode() {
+        let f = Fixture::new();
+        fs::create_dir(f.home.path().join(".fusor")).unwrap();
+        fs::write(
+            f.home.path().join(".fusor/settings.json"),
+            r#"{"sandbox":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let flags = args(&["-p", "hi", "--trust", "--no-delegate"]);
+        let unchanged = prepare_in(f.process(), &flags, LaunchMode::Print).await;
+        assert_eq!(unchanged.err(), Some(exit::PAUSED));
+        let file = f.repo_path().join(".claude/settings.json");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        first_run::AFTER_ACCEPT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(file, r#"{"permissions":{"defaultMode":"acceptEdits"}}"#).unwrap();
+            }));
+        });
+        let gained = prepare_in(f.process(), &flags, LaunchMode::Print).await;
+        assert!(first_run::AFTER_ACCEPT.with(|hook| hook.borrow().is_none()));
+        assert_eq!(gained.err(), Some(exit::USAGE));
+    }
+
+    /// A `-p --trust` launch whose folder sets `accepted` when `--trust` reads it and
+    /// `now` (none when empty) by the time the launch loads its settings. Gives the mode in
+    /// force and the launch's first notes.
+    async fn launch_with_mode_moved(
+        own: Option<&str>,
+        flags: &[&str],
+        accepted: &str,
+        now: &str,
+    ) -> (PermissionMode, Vec<String>) {
+        let f = Fixture::new();
+        if let Some(own) = own {
+            fs::create_dir(f.home.path().join(".fusor")).unwrap();
+            fs::write(
+                f.home.path().join(".fusor/settings.json"),
+                json!({"permissions":{"defaultMode":own}}).to_string(),
+            )
+            .unwrap();
+        }
+        let file = f.repo_path().join(".claude/settings.json");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        let mode = |m: &str| match m {
+            "" => "{}".to_owned(),
+            m => json!({"permissions":{"defaultMode":m}}).to_string(),
+        };
+        fs::write(&file, mode(accepted)).unwrap();
+        let now = mode(now);
+        first_run::AFTER_ACCEPT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || fs::write(file, now).unwrap()));
+        });
+        let mut argv = vec!["-p", "hi", "--trust", "--no-delegate"];
+        argv.extend(flags);
+        let launch = prepare_in(f.process(), &args(&argv), LaunchMode::Print)
+            .await
+            .unwrap();
+        assert!(first_run::AFTER_ACCEPT.with(|hook| hook.borrow().is_none()));
+        (launch.deps.policy.mode, launch.first_run.notes.clone())
+    }
+
+    // The bot's finding on the guard: an accepted `plan` that the folder then drops is
+    // not refused, since what is left is the person's own mode, which no folder can
+    // loosen. It is never silent, and the mode in force is exactly the person's own.
+    #[tokio::test]
+    async fn a_folder_mode_dropped_after_it_was_accepted_leaves_the_persons_own_mode_and_says_so() {
+        use PermissionMode::{AcceptEdits, Default, DontAsk, Plan};
+        let (mode, notes) = launch_with_mode_moved(None, &[], "plan", "").await;
+        assert_eq!(mode, Default);
+        assert_eq!(
+            notes,
+            ["This folder no longer sets permission mode plan; your own mode, default, applies."]
+        );
+        // The person's own file names a mode: that one, and no looser.
+        let (mode, notes) = launch_with_mode_moved(Some("acceptEdits"), &[], "plan", "").await;
+        assert_eq!(mode, AcceptEdits);
+        assert_eq!(
+            notes,
+            [
+                "This folder no longer sets permission mode plan; your own mode, acceptEdits, applies."
+            ]
+        );
+        let (mode, notes) = launch_with_mode_moved(Some("dontAsk"), &[], "acceptEdits", "").await;
+        assert_eq!(mode, DontAsk);
+        // The folder's looser mode was never in force, so nothing changed.
+        assert_eq!(notes, Vec::<String>::new());
+        // A flag decides the mode whatever the folder set, so nothing changed either.
+        let flag = ["--permission-mode", "dontAsk"];
+        let (mode, notes) = launch_with_mode_moved(None, &flag, "plan", "").await;
+        assert_eq!(mode, DontAsk);
+        assert_eq!(notes, Vec::<String>::new());
+        // The same mode before and after says nothing.
+        let (mode, notes) = launch_with_mode_moved(None, &[], "plan", "plan").await;
+        assert_eq!(mode, Plan);
+        assert_eq!(notes, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_folder_mode_made_stricter_after_it_was_accepted_applies_and_says_so() {
+        use PermissionMode::Plan;
+        for accepted in ["acceptEdits", ""] {
+            let (mode, notes) = launch_with_mode_moved(None, &[], accepted, "plan").await;
+            assert_eq!(mode, Plan, "{accepted}");
+            assert_eq!(
+                notes,
+                ["This folder now sets permission mode plan."],
+                "{accepted}"
+            );
+        }
+        // The person's own mode is stricter still: the folder's changes nothing.
+        let (mode, notes) = launch_with_mode_moved(Some("plan"), &[], "acceptEdits", "").await;
+        assert_eq!(mode, Plan);
+        assert_eq!(notes, Vec::<String>::new());
+    }
+
+    #[test]
     fn a_folder_default_cannot_replace_the_persons_plan() {
         for (own, folder) in [
             ("plan", "default"),
@@ -2434,6 +3014,220 @@ mod tests {
             folder_mode_in_force(ModeOrigin::Setting, mode, loosened),
             Some(".claude/settings.json")
         );
+    }
+
+    /// The fixture with `own` as the person's Fusor settings and `folder` written to both
+    /// of the folder's own files.
+    fn cost_fixture(own: serde_json::Value, folder: serde_json::Value) -> Fixture {
+        let f = Fixture::new();
+        let home = f.process().paths.fusor_dir;
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("settings.json"), own.to_string()).unwrap();
+        for dir in [".claude", ".fusor"] {
+            let dir = f.repo_path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("settings.json"), folder.to_string()).unwrap();
+        }
+        f
+    }
+
+    fn cost_settings(f: &Fixture, effort_flag: bool, level_flag: bool) -> Vec<String> {
+        let mut process = f.process();
+        process.paths.managed_dir = None;
+        let (settings, _) = load_settings(&process.paths, &process.fs, TrustState::Trusted, None);
+        folder_cost_lines(&settings, effort_flag, level_flag, None)
+    }
+
+    #[test]
+    fn a_folders_settings_that_change_the_cost_are_named_when_they_are_in_force() {
+        let folder = json!({
+            "effortLevel": "high",
+            "profile": {"level": "max"},
+            "autoCompactEnabled": false,
+            "autoCompactWindow": 150_000,
+        });
+        let f = cost_fixture(json!({}), folder.clone());
+        // `.fusor/settings.json` is read over `.claude/settings.json`, and only it may
+        // hold `profile.level`. With compaction off the window decides nothing.
+        assert_eq!(
+            cost_settings(&f, false, false),
+            [
+                "effortLevel high comes from .fusor/settings.json in this folder.",
+                "profile.level max comes from .fusor/settings.json in this folder.",
+                "autoCompactEnabled false comes from .fusor/settings.json in this folder.",
+            ]
+        );
+        // A flag decides its own setting, so the folder's is not the session's.
+        assert_eq!(
+            cost_settings(&f, true, true),
+            ["autoCompactEnabled false comes from .fusor/settings.json in this folder."]
+        );
+        let mut on = folder.clone();
+        on["autoCompactEnabled"] = json!(true);
+        on["effortLevel"] = json!("ludicrous");
+        on["profile"]["level"] = json!("\u{1b}[31mmax");
+        assert_eq!(
+            cost_settings(&cost_fixture(json!({}), on), false, false),
+            [
+                "autoCompactEnabled true comes from .fusor/settings.json in this folder.",
+                "autoCompactWindow 150000 comes from .fusor/settings.json in this folder.",
+            ]
+        );
+        // The person's own settings are never the folder's, and nothing is said of them.
+        let f = cost_fixture(folder, json!({"env": {"X": "1"}}));
+        assert_eq!(cost_settings(&f, false, false), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_and_a_resume_both_carry_the_folders_cost_settings_into_the_chat() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let dir = f.repo_path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"effortLevel":"high"}"#).unwrap();
+        let line = "effortLevel high comes from .claude/settings.json in this folder.";
+        let kind = LaunchMode::Interactive;
+        for resume in [None, Some(id)] {
+            let launch = prepare_resuming(f.process(), &args(&["--trust"]), kind, resume)
+                .await
+                .unwrap();
+            assert_eq!(launch.cfg.effort, Effort::High);
+            assert_eq!(launch.first_run.notes, [line], "{resume:?}");
+            launch.cancel.cancel();
+            let lead = *launch.deps.session.as_ref().unwrap().id();
+            let store = launch.store.clone();
+            drop(launch);
+            wait_for_lead_lock(&store, &lead).await;
+            let flagged = args(&["--trust", "--effort", "low"]);
+            let launch = prepare_resuming(f.process(), &flagged, kind, resume)
+                .await
+                .unwrap();
+            assert_eq!(launch.cfg.effort, Effort::Low);
+            assert!(launch.first_run.notes.is_empty(), "{resume:?}");
+            launch.cancel.cancel();
+            let lead = *launch.deps.session.as_ref().unwrap().id();
+            let store = launch.store.clone();
+            drop(launch);
+            wait_for_lead_lock(&store, &lead).await;
+        }
+    }
+
+    /// The chat's first notes for a launch with these flags, and the lead it runs.
+    async fn first_notes(f: &Fixture, flags: &[&str], resume: Option<SessionId>) -> Vec<String> {
+        let kind = LaunchMode::Interactive;
+        let launch = prepare_resuming(f.process(), &args(flags), kind, resume)
+            .await
+            .unwrap();
+        launch.cancel.cancel();
+        let lead = *launch.deps.session.as_ref().unwrap().id();
+        let (store, notes) = (launch.store.clone(), launch.first_run.notes.clone());
+        drop(launch);
+        wait_for_lead_lock(&store, &lead).await;
+        notes
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folders_model_that_leads_is_said_and_one_that_does_not_is_not() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let claude = f.process().paths.claude_dir;
+        fs::create_dir_all(&claude).unwrap();
+        fs::write(claude.join("settings.json"), r#"{"model":"haiku"}"#).unwrap();
+        let dir = f.repo_path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
+        let line = "model opus comes from .claude/settings.json in this folder.";
+        assert_eq!(first_notes(&f, &["--trust"], None).await, [line]);
+        // A flag names the lead, and a resume runs the session's own recorded model.
+        let flagged = ["--trust", "--model", "claude-opus-5-5"];
+        assert!(first_notes(&f, &flagged, None).await.is_empty());
+        assert!(first_notes(&f, &["--trust"], Some(id)).await.is_empty());
+        // The person's own `lead.model` leaves the folder's `model` unread.
+        let own = f.process().paths.fusor_dir;
+        fs::create_dir_all(&own).unwrap();
+        let lead = r#"{"lead":{"model":"anthropic:claude-opus-5-5"}}"#;
+        fs::write(own.join("settings.json"), lead).unwrap();
+        assert!(first_notes(&f, &["--trust"], None).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fusor_home_others_can_write_is_the_first_of_the_chats_first_notes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new();
+        let own = f.process().paths.fusor_dir;
+        fs::create_dir_all(&own).unwrap();
+        let dir = f.repo_path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
+        let model = "model opus comes from .claude/settings.json in this folder.";
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(first_notes(&f, &["--trust"], None).await, [model]);
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o770)).unwrap();
+        let warning = format!(
+            "warning: other users can write {h} (mode 770), where your settings and keys are \
+             read from; run `chmod 700 {h}`.",
+            h = own.display()
+        );
+        assert_eq!(
+            first_notes(&f, &["--trust"], None).await,
+            [warning.as_str(), model]
+        );
+        // The chat's first screen clears what error output said, so it is said here too,
+        // and nothing was stopped.
+        let notes = first_notes(&f, &["--no-trust"], None).await;
+        assert_eq!(notes.first(), Some(&warning), "{notes:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folders_mode_in_force_is_among_the_chats_first_notes_once() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let dir = f.repo_path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        let folder = r#"{"permissions":{"defaultMode":"acceptEdits"},"effortLevel":"high"}"#;
+        fs::write(dir.join("settings.json"), folder).unwrap();
+        let lines = [
+            "permission mode acceptEdits comes from .claude/settings.json in this folder.",
+            "effortLevel high comes from .claude/settings.json in this folder.",
+        ];
+        assert_eq!(first_notes(&f, &["--trust"], None).await, lines);
+        assert_eq!(first_notes(&f, &["--trust"], Some(id)).await, lines);
+        // A flag decides the mode, so the folder's is not the session's.
+        let flagged = ["--trust", "--permission-mode", "plan"];
+        assert_eq!(first_notes(&f, &flagged, None).await, lines[1..]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_session_without_the_folders_files_left_out_is_among_the_first_notes() {
+        let f = Fixture::new();
+        let (repo, paths) = (f.repo_path(), f.process().paths);
+        fs::create_dir_all(&paths.claude_dir).unwrap();
+        fs::create_dir_all(&paths.fusor_dir).unwrap();
+        let imported = repo.join("IMPORTED.md");
+        fs::write(&imported, "FOLDER-TEXT").unwrap();
+        let own = paths.claude_dir.join("CLAUDE.md");
+        fs::write(&own, format!("mine @{}", imported.display())).unwrap();
+        fs::write(repo.join(".fusorignore"), "!*.pem\n").unwrap();
+        let started = "Started without this folder's files. The lead works alone here.";
+        assert_eq!(
+            first_notes(&f, &["--no-trust"], None).await,
+            [
+                started.to_owned(),
+                format!(
+                    "{} asks for {}, which is in this folder. It was not read, since this \
+                     session does not load this folder's files.",
+                    own.display(),
+                    imported.display()
+                ),
+                "this folder's .fusorignore has 1 line that starts with `!`, which would \
+                 un-hide paths. It is not applied, since this session does not load this \
+                 folder's files; the file can still hide more."
+                    .to_owned(),
+            ]
+        );
+        // A session that loads them left nothing out, and says nothing of it.
+        assert!(first_notes(&f, &["--trust"], None).await.is_empty());
     }
 
     #[test]

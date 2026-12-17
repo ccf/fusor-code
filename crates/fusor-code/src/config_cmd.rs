@@ -8,8 +8,7 @@ use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, lo
 use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
-use crate::headless::without_controls;
-use crate::launch::{folder_loosened_mode, settings_mode};
+use crate::launch::{folder_cost_settings, folder_loosened_mode, settings_mode};
 use crate::{Launch, exit, headless, stats, trust_cmd};
 
 pub fn run(as_json: bool) -> u8 {
@@ -31,6 +30,8 @@ pub fn run(as_json: bool) -> u8 {
     let (settings, mut report) = load_settings(paths, &launch.fs, state, None);
     let (_, instructions) = load_launch_instructions(paths, &launch.fs, &trust);
     report.merge(instructions);
+    // A launch says each of these in a line of its own; here they are listed with the rest.
+    report.file_errors.extend(report.folder_skips_as_errors());
     let (mode, refused_mode) = settings_mode(&settings);
     if let Some(file) = refused_mode {
         report.refused_repo_keys.push(KeyRef {
@@ -61,6 +62,8 @@ pub fn run(as_json: bool) -> u8 {
         &keys.available(),
         &|m| headless::has_price(&prices, m),
     );
+    let folder_model = chosen.as_ref().ok().and_then(|m| m.folder_model);
+    let folder_cost = folder_cost_settings(&settings, false, false, folder_model);
     let (lead, model_error, refused_model) = match chosen {
         Ok(models) => (Some(models.lead), None, models.refused_model),
         Err(e) => (
@@ -108,6 +111,12 @@ pub fn run(as_json: bool) -> u8 {
         doc["folder_mode"] = json!(
             folder_mode.map(|(file, mode)| json!({"file": root.join(file), "mode": mode.name()}))
         );
+        doc["folder_cost_settings"] = folder_cost
+            .iter()
+            .map(|(name, value, file)| {
+                json!({"setting": name, "value": value, "file": root.join(file)})
+            })
+            .collect();
         doc["trust_error"] = json!(trust_error);
         println!("{}", printed_json(&doc));
     } else {
@@ -138,6 +147,9 @@ pub fn run(as_json: bool) -> u8 {
                 mode.name()
             );
         }
+        for (name, value, file) in &folder_cost {
+            println!("{name}: {}, from {file} in this folder", safe(value));
+        }
         if let Some((file, note)) = &unsupported_model {
             println!(
                 "Not supported yet: {} /model: {}",
@@ -158,7 +170,7 @@ pub fn run(as_json: bool) -> u8 {
 /// A value for the text report. A folder chooses its key names, its rules and its model, so
 /// none of them reaches the terminal with a control character in it.
 fn safe(value: &dyn std::fmt::Display) -> String {
-    without_controls(&value.to_string())
+    fusor_tui::ask::shown_safely(&value.to_string())
 }
 
 /// The report as JSON text. `serde_json` escapes the C0 controls and leaves DEL and the C1

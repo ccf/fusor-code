@@ -455,3 +455,506 @@ fn setup_says_a_key_it_could_not_reach_its_provider_for_was_not_checked() {
     assert!(line.contains("try again"), "{line}");
     assert!(!line.contains("refused"), "{line}");
 }
+
+// A `~/.fusor/settings.json` that is a link is written through the link, whatever file
+// it names: here the person keeps one settings file for both tools.
+#[test]
+fn setup_writes_through_a_link_to_the_claude_settings_file() {
+    let env = Env::new();
+    all_models(&env);
+    let link = env.fusor_dir().join("settings.json");
+    let mut shared = settings(&env);
+    shared["updateCheck"] = json!(false);
+    shared["output"] = json!({"capChars": 1234});
+    let claude = env.home.path().join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    let target = claude.join("settings.json");
+    fs::write(&target, shared.to_string()).unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-opus-5-5");
+    assert_eq!(saved["sidekick"]["model"], "anthropic:claude-haiku-5-5");
+    assert_eq!(saved["output"]["capChars"], 1234);
+    assert_eq!(saved["updateCheck"], false);
+    assert_eq!(saved["providers"], shared["providers"]);
+}
+
+const FABLE: &str = "claude-fable-5-2";
+
+/// Saves these models in `~/.fusor/settings.json`, beside the mock endpoints and one
+/// other key, and returns the file's bytes.
+fn save_models(env: &Env, lead: Option<&str>, sidekick: Option<&str>) -> Vec<u8> {
+    let mut s = settings(env);
+    s["output"] = json!({"capChars": 1234});
+    if let Some(lead) = lead {
+        s["lead"] = json!({"model": lead});
+    }
+    if let Some(sidekick) = sidekick {
+        s["sidekick"] = json!({"model": sidekick, "keepRemoteCredentials": []});
+    }
+    let file = env.fusor_dir().join("settings.json");
+    fs::write(&file, s.to_string()).unwrap();
+    fs::read(file).unwrap()
+}
+
+const BOTH_KEYS: [(&str, &str); 2] = [
+    ("ANTHROPIC_API_KEY", TEST_KEY),
+    ("OPENAI_API_KEY", OPENAI_TEST_KEY),
+];
+
+// A pair chosen at the chat's question is not replaced by the recommended one: with an
+// OpenAI key too, setup used to move the sidekick to OpenAI with no question asked.
+#[test]
+fn setup_keeps_saved_models_that_can_run_and_leaves_the_file_alone() {
+    for args in [&["--non-interactive"][..], &[]] {
+        let env = Env::new();
+        all_models(&env);
+        let before = save_models(
+            &env,
+            Some("anthropic:claude-opus-5-5"),
+            Some("anthropic:claude-haiku-5-5"),
+        );
+        // Interactive setup asks only for the key that is not in the environment.
+        let out = setup(&env, &BOTH_KEYS, args, "\n");
+        let all = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{all}");
+        let file = env.fusor_dir().join("settings.json");
+        assert_eq!(fs::read(&file).unwrap(), before, "{all}");
+        let kept = format!(
+            "Keeping your saved models: lead anthropic:claude-opus-5-5, sidekick \
+             anthropic:claude-haiku-5-5. Change them with lead.model and sidekick.model in {}.",
+            file.display()
+        );
+        assert_eq!(all.lines().filter(|l| *l == kept).count(), 1, "{all}");
+        assert!(
+            all.contains(
+                "Code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"
+            ),
+            "{all}"
+        );
+        assert!(!all.contains("gpt-6-luna"), "{all}");
+        assert!(!all.contains("Saved lead.model"), "{all}");
+        assert!(!all.contains("Pairing:"), "{all}");
+        no_key_printed(&out);
+    }
+}
+
+#[test]
+fn setup_fills_a_missing_sidekick_and_keeps_the_saved_lead() {
+    let env = Env::new();
+    serve_models(&env, &[OPUS, HAIKU, FABLE], &[LUNA], &[]);
+    save_models(&env, Some("anthropic:claude-fable-5-2"), None);
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    let s = settings(&env);
+    assert_eq!(s["lead"], json!({"model": "anthropic:claude-fable-5-2"}));
+    assert_eq!(s["sidekick"], json!({"model": "openai:gpt-6-luna"}));
+    assert_eq!(s["output"]["capChars"], 1234);
+    assert!(
+        all.contains("Keeping your saved lead: anthropic:claude-fable-5-2.\n"),
+        "{all}"
+    );
+    assert!(
+        all.contains(&format!(
+            "Pairing: lead anthropic:{FABLE}, sidekick openai:gpt-6-luna\n"
+        )),
+        "{all}"
+    );
+    assert!(!all.contains("Replacing"), "{all}");
+    assert!(all.contains("Saved sidekick.model to"), "{all}");
+    assert!(!all.contains("Saved lead.model"), "{all}");
+}
+
+const SAVED_OPUS: &str = "anthropic:claude-opus-5-5";
+const SAVED_HAIKU: &str = "anthropic:claude-haiku-5-5";
+
+fn settings_file(env: &Env) -> std::path::PathBuf {
+    env.fusor_dir().join("settings.json")
+}
+
+// A check that got no answer says nothing about the key. The saved pair is kept, and
+// setup says it was not checked.
+#[test]
+fn setup_keeps_saved_models_at_a_provider_it_could_not_reach() {
+    let env = Env::new();
+    all_models(&env);
+    let mut s = settings(&env);
+    // Nothing listens on port 1.
+    s["providers"]["anthropic"]["baseUrl"] = json!("http://127.0.0.1:1");
+    s["lead"] = json!({"model": SAVED_OPUS});
+    s["sidekick"] = json!({"model": SAVED_HAIKU});
+    fs::write(settings_file(&env), s.to_string()).unwrap();
+    let before = fs::read(settings_file(&env)).unwrap();
+    let keys = [
+        ("ANTHROPIC_API_KEY", TEST_KEY),
+        ("OPENROUTER_API_KEY", OPENROUTER_TEST_KEY),
+    ];
+    let out = setup(&env, &keys, &["--non-interactive"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before, "{all}");
+    assert!(all.contains("could not be checked"), "{all}");
+    for role in ["lead", "sidekick"] {
+        let line =
+            format!("Your saved {role} was not checked, because Anthropic could not be reached.\n");
+        assert_eq!(all.matches(&line).count(), 1, "{all}");
+    }
+    assert!(
+        all.contains("Keeping your saved models: lead anthropic:claude-opus-5-5, sidekick"),
+        "{all}"
+    );
+    assert!(
+        all.contains("Code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"),
+        "{all}"
+    );
+    for wrong in ["Replacing", "openrouter:anthropic", "no working"] {
+        assert!(!all.contains(wrong), "{all}");
+    }
+}
+
+/// Saved Opus and Haiku at Anthropic, an Anthropic key its provider refuses and an
+/// OpenRouter key that works: the recommended pair is at another destination.
+fn refused_anthropic(args: &[&str], stdin: &str) -> (Env, Vec<u8>, Output) {
+    let env = Env::new();
+    all_models(&env);
+    let before = save_models(&env, Some(SAVED_OPUS), Some(SAVED_HAIKU));
+    let keys = [
+        ("ANTHROPIC_API_KEY", "sk-ant-FAKE-refused"),
+        ("OPENROUTER_API_KEY", OPENROUTER_TEST_KEY),
+    ];
+    let out = setup(&env, &keys, args, stdin);
+    (env, before, out)
+}
+
+fn kept_line(role: &str, saved: &str, new: &str, fix: &str) -> String {
+    format!(
+        "Kept your saved {role} {saved}, which cannot run: no working Anthropic key was found. \
+         Setup did not replace it with {new}, because that sends code somewhere else. {fix}\n"
+    )
+}
+
+#[test]
+fn setup_non_interactive_never_moves_a_saved_model_to_another_destination() {
+    let (env, before, out) = refused_anthropic(&["--non-interactive"], "y\ny\ny\n");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before, "{all}");
+    let file = settings_file(&env);
+    for (role, saved, new) in [
+        ("lead", SAVED_OPUS, "openrouter:anthropic/claude-opus-5.5"),
+        ("sidekick", SAVED_HAIKU, "openrouter:openai/gpt-6-luna"),
+    ] {
+        let fix = format!(
+            "Set ANTHROPIC_API_KEY to a working key, or change {role}.model in {}.",
+            file.display()
+        );
+        let line = kept_line(role, saved, new, &fix);
+        assert_eq!(all.matches(&line).count(), 1, "{all}");
+    }
+    for wrong in ["Replacing", "Code goes to", "Pairing:", "Saved ", "[y/N]"] {
+        assert!(!all.contains(wrong), "{all}");
+    }
+}
+
+#[test]
+fn setup_asks_before_moving_a_saved_model_to_another_destination() {
+    let question = "Your saved lead anthropic:claude-opus-5-5 cannot run: no working Anthropic key \
+                    was found.\n\
+                    Your saved sidekick anthropic:claude-haiku-5-5 cannot run: no working Anthropic \
+                    key was found.\n\
+                    Replace the lead with openrouter:anthropic/claude-opus-5.5 and the sidekick \
+                    with openrouter:openai/gpt-6-luna? Code would then go to: openrouter (lead \
+                    anthropic/claude-opus-5.5, sidekick openai/gpt-6-luna). [y/N] ";
+    // The first line answers the OpenAI key prompt. No is the default.
+    for no in ["\n\n", "\nn\n", "\nmaybe\n", "\n"] {
+        let (env, before, out) = refused_anthropic(&[], no);
+        let all = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{no:?}: {all}");
+        assert_eq!(fs::read(settings_file(&env)).unwrap(), before, "{all}");
+        let asked = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .contains(&question[..question.find("Replace the").unwrap()]),
+            "{asked}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains(&question[question.find("Replace the").unwrap()..]),
+            "{asked}"
+        );
+        assert!(
+            all.contains("Kept your saved lead anthropic:claude-opus-5-5,"),
+            "{all}"
+        );
+        assert!(
+            all.contains("Kept your saved sidekick anthropic:claude-haiku-5-5,"),
+            "{all}"
+        );
+        for wrong in ["Replacing", "Code goes to:", "Pairing:", "Saved "] {
+            assert!(!all.contains(wrong), "{all}");
+        }
+    }
+    for yes in ["\ny\n", "\nYES\n"] {
+        let (env, _, out) = refused_anthropic(&[], yes);
+        let all = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{all}");
+        let s = settings(&env);
+        assert_eq!(
+            s["lead"],
+            json!({"model": "openrouter:anthropic/claude-opus-5.5"})
+        );
+        assert_eq!(
+            s["sidekick"],
+            json!({"model": "openrouter:openai/gpt-6-luna", "keepRemoteCredentials": []})
+        );
+        assert_eq!(s["output"]["capChars"], 1234);
+        assert!(all.contains("[y/N] "), "{all}");
+        assert!(
+            all.contains(
+                "Code goes to: openrouter (lead anthropic/claude-opus-5.5, sidekick \
+                 openai/gpt-6-luna)\n"
+            ),
+            "{all}"
+        );
+        assert!(
+            all.contains("Saved lead.model and sidekick.model to"),
+            "{all}"
+        );
+        assert!(!all.contains("Kept your saved"), "{all}");
+    }
+}
+
+// A saved model with no price row cannot run, and the recommended one is at the same
+// provider: setup replaces it and says so, and leaves the other role as it is stored.
+#[test]
+fn setup_replaces_a_saved_model_at_the_same_destination_and_says_why() {
+    let env = Env::new();
+    all_models(&env);
+    let unpriced = "anthropic:claude-unpriced-9-9";
+    save_models(&env, Some(unpriced), Some("haiku"));
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    let s = settings(&env);
+    assert_eq!(s["lead"], json!({"model": SAVED_OPUS}));
+    assert_eq!(
+        s["sidekick"],
+        json!({"model": "haiku", "keepRemoteCredentials": []})
+    );
+    assert!(
+        all.contains(&format!(
+            "Replacing your saved lead {unpriced} with {SAVED_OPUS}: it has no price row, so \
+             Fusor cannot price its turns.\n"
+        )),
+        "{all}"
+    );
+    assert!(
+        all.contains("Keeping your saved sidekick: haiku (anthropic:claude-haiku-5-5).\n"),
+        "{all}"
+    );
+    assert!(all.contains("Saved lead.model to"), "{all}");
+    assert!(
+        all.contains(
+            "Pairing: lead anthropic:claude-opus-5-5, sidekick anthropic:claude-haiku-5-5\n"
+        ),
+        "{all}"
+    );
+}
+
+// A saved `default` names no model of its own: a launch runs the recommended lead for
+// it, so writing that lead changes no destination.
+#[test]
+fn setup_replaces_a_saved_default_with_the_model_it_stands_for() {
+    let env = Env::new();
+    all_models(&env);
+    save_models(&env, Some("default"), Some(SAVED_HAIKU));
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert_eq!(settings(&env)["lead"], json!({"model": SAVED_OPUS}));
+    assert!(
+        all.contains(&format!(
+            "Replacing your saved lead default with {SAVED_OPUS}: it names no one model.\n"
+        )),
+        "{all}"
+    );
+}
+
+#[test]
+fn setup_keeps_a_saved_model_whose_provider_is_not_in_this_build_and_exits_1() {
+    let env = Env::new();
+    all_models(&env);
+    let before = save_models(&env, Some("local:llama"), Some(SAVED_HAIKU));
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before, "{all}");
+    assert!(
+        all.contains(&format!(
+            "Kept your saved lead local:llama, which cannot run: its provider is not in this \
+             build. Setup did not replace it with {SAVED_OPUS}, because that sends code somewhere \
+             else. Change lead.model in {}.\n",
+            settings_file(&env).display()
+        )),
+        "{all}"
+    );
+}
+
+// Aliases are kept as they are stored, and shown with what they name today.
+#[test]
+fn setup_keeps_saved_aliases_as_stored() {
+    let env = Env::new();
+    all_models(&env);
+    let before = save_models(&env, Some("opus"), Some("haiku"));
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before, "{all}");
+    assert!(
+        all.contains(
+            "Keeping your saved models: lead opus (anthropic:claude-opus-5-5), sidekick haiku \
+             (anthropic:claude-haiku-5-5). Change them with"
+        ),
+        "{all}"
+    );
+}
+
+// Writing the other role must not turn a kept alias into the model it names today:
+// without the variable it would name another model later.
+#[test]
+fn setup_leaves_a_kept_alias_as_stored_when_it_writes_the_other_role() {
+    let env = Env::new();
+    serve_models(&env, &[OPUS, HAIKU, FABLE], &[LUNA], &[]);
+    save_models(&env, Some("opus"), None);
+    let keys = [
+        BOTH_KEYS[0],
+        BOTH_KEYS[1],
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", FABLE),
+    ];
+    let out = setup(&env, &keys, &["--non-interactive"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    let s = settings(&env);
+    assert_eq!(s["lead"], json!({"model": "opus"}));
+    assert_eq!(s["sidekick"], json!({"model": "openai:gpt-6-luna"}));
+    assert!(
+        all.contains("Keeping your saved lead: opus (anthropic:claude-fable-5-2).\n"),
+        "{all}"
+    );
+    assert!(all.contains("Saved sidekick.model to"), "{all}");
+}
+
+// A kept model is checked against its provider's own list, as the recommended pair is.
+#[test]
+fn setup_says_a_saved_model_is_retired_or_not_offered_and_exits_1() {
+    for (lists, line) in [
+        (
+            &["claude-opus-6-0", HAIKU][..],
+            "model claude-opus-5-5 is retired; try claude-opus-6-0\n",
+        ),
+        (
+            &[OPUS][..],
+            "model claude-haiku-5-5 is not offered to this anthropic key; pick another with \
+             --model or --sidekick-model\n",
+        ),
+    ] {
+        let env = Env::new();
+        serve_models(&env, lists, &[LUNA], &[]);
+        let before = save_models(&env, Some(SAVED_OPUS), Some(SAVED_HAIKU));
+        let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+        let all = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{all}");
+        assert_eq!(fs::read(settings_file(&env)).unwrap(), before, "{all}");
+        assert_eq!(all.matches(line).count(), 1, "{all}");
+        for wrong in ["Keeping your saved models", "Code goes to", "Saved "] {
+            assert!(!all.contains(wrong), "{all}");
+        }
+    }
+}
+
+// The line names the key that is not an object, where it used to say the file was not one.
+#[test]
+fn setup_names_a_lead_that_is_not_an_object() {
+    let env = Env::new();
+    all_models(&env);
+    let mut s = settings(&env);
+    s["lead"] = json!("opus");
+    fs::write(settings_file(&env), s.to_string()).unwrap();
+    let before = fs::read(settings_file(&env)).unwrap();
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+    assert!(
+        all.contains(&format!(
+            "Could not save the pairing: lead in {} is not an object; fix or remove it and run \
+             fusor setup again\n",
+            settings_file(&env).canonicalize().unwrap().display()
+        )),
+        "{all}"
+    );
+}
+
+// A saved name that cannot be read as a model sends code nowhere Fusor can name, so its
+// replacement is the person's to make.
+#[test]
+fn setup_keeps_a_saved_name_it_cannot_read_and_exits_1() {
+    let env = Env::new();
+    all_models(&env);
+    let before = save_models(&env, Some("nosuch:model"), Some(SAVED_HAIKU));
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before, "{all}");
+    assert!(
+        all.contains("Kept your saved lead nosuch:model, which cannot run: "),
+        "{all}"
+    );
+    assert!(
+        all.contains(&format!(
+            "because that sends code somewhere else. Change lead.model in {}.\n",
+            settings_file(&env).display()
+        )),
+        "{all}"
+    );
+}

@@ -1994,7 +1994,12 @@ impl Rig {
         );
         let path = home.path().join("script.json");
         fs::write(&path, serde_json::to_vec(&(hold, script)).unwrap()).unwrap();
-        fs::create_dir(home.path().join(".fusor")).unwrap();
+        // Mode 0700 whatever the caller's umask: a Fusor home that its group can write is
+        // refused by the trust file's check.
+        use std::os::unix::fs::PermissionsExt as _;
+        let fusor = home.path().join(".fusor");
+        fs::create_dir(&fusor).unwrap();
+        fs::set_permissions(&fusor, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(
             home.path().join(".fusor/settings.json"),
             r#"{"launchBanner":"off"}"#,
@@ -2007,8 +2012,47 @@ impl Rig {
         Self::launch(pair, tmux, home, args, None, &[])
     }
 
-    /// A launch with only the supplied flags, which can stop before the chat.
+    /// Saves both default models in this home, keeping what its settings already hold,
+    /// so a launch with no model flag asks nothing about them. A test that is not about
+    /// a first run uses this; one that is leaves the home as `Rig::home` made it.
+    fn seed(home: &TempDir) {
+        let file = home.path().join(".fusor/settings.json");
+        let mut doc: Value = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(e) => panic!("reading rig settings: {e}"),
+        };
+        let mut changed = false;
+        for (role, model) in [
+            ("lead", "anthropic:claude-opus-5-5"),
+            ("sidekick", "anthropic:claude-haiku-5-5"),
+        ] {
+            if doc[role].get("model").is_none() {
+                doc[role]["model"] = json!(model);
+                changed = true;
+            }
+        }
+        if changed {
+            fs::write(file, doc.to_string()).unwrap();
+        }
+    }
+
+    /// A launch with only the supplied flags, which can stop before the chat. Its home
+    /// has saved defaults (`Rig::seed`), so the defaults question is not part of it.
     fn bare(
+        home: Arc<TempDir>,
+        cwd: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        first: &str,
+    ) -> Self {
+        Self::seed(&home);
+        Self::bare_fresh(home, cwd, args, env, first)
+    }
+
+    /// The same launch with the home's settings exactly as supplied: a first run when
+    /// they hold no default model.
+    fn bare_fresh(
         home: Arc<TempDir>,
         cwd: &Path,
         args: &[&str],
@@ -2063,6 +2107,7 @@ impl Rig {
         } else {
             "ready ("
         };
+        let env = &[env, &[("FUSOR_RIG_SKIP_KEYS", "1")]].concat();
         Self::start_command(pair, socket, home, project, cmd, env, first)
     }
 

@@ -3,7 +3,7 @@
 //! reopen an earlier lead session of this folder, including its tasks and held landings
 //! when delegation starts.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use fusor_config::LaunchBanner;
@@ -85,10 +85,32 @@ pub fn run(mut args: RunArgs) -> u8 {
     // launch.
     let mut notices = None;
     let mut input = Input::default();
+    let process = match Process::here() {
+        Ok(process) => process,
+        Err(code) => return code,
+    };
+    // A flag that is wrong whatever the folder holds is said before anything is asked.
+    if let Err(code) = launch::flag_mode(&args) {
+        return code;
+    }
+    if matches!(target, Target::Pick)
+        && let Err(code) = picker_usage(&process, args.model.as_deref())
+    {
+        return code;
+    }
+    let asker = Asker {
+        pre: &mut pre,
+        input: &mut input,
+    };
+    pre.folder = match rt.block_on(crate::first_run::attended(&process, &args, asker)) {
+        Ok(folder) => Some(folder),
+        Err(code) => return code,
+    };
     let mut pending = PendingWork::default();
     let mut first_chat = true;
+    let loaded = matches!(pre.folder, Some(crate::first_run::Folder::With(_)));
     let code = loop {
-        let resume = match rt.block_on(find(target, args.model.as_deref(), &mut input)) {
+        let resume = match rt.block_on(find(target, args.model.as_deref(), loaded, &mut input)) {
             Ok(Some(id)) => Some(id),
             Ok(None) if matches!(target, Target::New) => None,
             // The picker was cancelled, or offered nothing. No launch follows, so the
@@ -125,7 +147,7 @@ pub fn run(mut args: RunArgs) -> u8 {
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        eprintln!("[rig at exit]");
+        let _ = writeln!(std::io::stderr(), "[rig at exit]");
         std::thread::sleep(Duration::from_millis(ms));
     }
     drop(input);
@@ -142,6 +164,7 @@ pub fn run(mut args: RunArgs) -> u8 {
 async fn find(
     target: Target,
     model_flag: Option<&str>,
+    loaded: bool,
     input: &mut Input,
 ) -> Result<Option<SessionId>, u8> {
     let (store, process) = match target {
@@ -182,7 +205,7 @@ async fn find(
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
-    let choices = fusor_tui::resume::choices(&store, root, &scanner, &prices, provider);
+    let choices = fusor_tui::resume::choices(&store, root, &scanner, &prices, provider, loaded);
     // Between chats there is no active session to cancel on a signal.
     let listen = |kind| {
         signal(kind).map_err(|e| {
@@ -202,6 +225,22 @@ async fn find(
     }
     fusor_tui::restore_terminal();
     Err(exit::INTERRUPTED)
+}
+
+/// The usage errors `find` reports for the picker, which read nothing from the folder: a
+/// `--model` that names no provider, and a price table that cannot be read. `run` asks
+/// before the trust question, so they still come first.
+fn picker_usage(process: &Process, model_flag: Option<&str>) -> Result<(), u8> {
+    let usage = |e: String| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    };
+    if let Some(name) = model_flag {
+        let (keys, _) = launch::keys_and_scanner(process);
+        picker_provider(name, &keys).map_err(|e| usage(e.to_string()))?;
+    }
+    stats::prices(&process.paths.fusor_dir).map_err(usage)?;
+    Ok(())
 }
 
 /// Only an explicit --model constrains the picker. Alias overrides can change
@@ -241,10 +280,14 @@ async fn chat(
     pending: &mut PendingWork,
     first_chat: bool,
 ) -> (u8, Option<Target>) {
+    pre.first_chat = first_chat;
     let prepared = match resume {
         Some(id) => launch::prepare_resumed(args, id, Some(Asker { pre, input })).await,
         None => launch::prepare(args, LaunchMode::Interactive, Some(Asker { pre, input })).await,
     };
+    // The launch has asked all it will. The chat must start from, and so leave, a
+    // terminal that echoes.
+    pre.show_typing();
     let launch = match prepared {
         Ok(l) => l,
         Err(code) => return (code, None),
@@ -287,6 +330,7 @@ async fn chat(
         compact_at: launch.compact_at,
         auto_compact: launch.auto_compact,
         cache_note: launch.cache_note,
+        delegation_off: launch.delegation.strip_prefix("off: ").map(str::to_owned),
         fresh_screen: first_chat,
         version: env!("CARGO_PKG_VERSION"),
         banner: if first_chat {
@@ -298,6 +342,7 @@ async fn chat(
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
         }),
+        first_run: launch.first_run,
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
     // The chat's own handler keeps the signals through everything below, as it did before
@@ -308,9 +353,12 @@ async fn chat(
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        eprintln!("[rig after chat]");
+        let _ = writeln!(std::io::stderr(), "[rig after chat]");
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
+    // A hangup ends a chat, and then the terminal is gone: `eprintln!` would panic on it.
+    // What is said from here to the end of the run is written with its failure ignored.
+    let mut err = std::io::stderr();
     let next = next(end.clear, end.resume);
     if next.is_some() {
         // The launch flag is spent. Carry the live mode as a floor, so the
@@ -338,11 +386,11 @@ async fn chat(
             lines.pop();
         }
         for line in lines {
-            eprintln!("fusor: {line}");
+            let _ = writeln!(err, "fusor: {line}");
         }
     }
     if matches!(next, Some(Target::New)) {
-        eprintln!("fusor: cleared; starting a new session");
+        let _ = writeln!(err, "fusor: cleared; starting a new session");
     }
     headless::finish_plan(plan).await;
     (end.code, next)

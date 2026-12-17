@@ -55,6 +55,7 @@ pub use crate::ask::{shown_rule, shown_safely};
 pub use crate::banner::{Banner, true_colour};
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
+pub use crate::models::{name as model_name, sent_to};
 use crate::panel::Watcher;
 pub use crate::quit::PendingWork;
 #[cfg(test)]
@@ -95,6 +96,15 @@ pub struct LeadProviders {
     pub build: BuildProvider,
 }
 
+/// The trust decision for /status and the lines left by the question.
+#[derive(Default)]
+pub struct FirstRun {
+    pub trust: String,
+    pub notes: Vec<String>,
+    /// Notices from a policy rebuild after the chat opens.
+    pub told: Option<mpsc::UnboundedReceiver<String>>,
+}
+
 /// Everything the chat needs, built by `fusor-code`'s launch.
 pub struct TuiLaunch {
     pub deps: SessionDeps,
@@ -121,6 +131,8 @@ pub struct TuiLaunch {
     pub auto_compact: bool,
     /// A startup note when a named cache tier is unavailable on a chosen model.
     pub cache_note: Option<String>,
+    /// Why the lead works alone, for `/status`.
+    pub delegation_off: Option<String>,
     /// The session to continue, which `deps.session` holds reopened; `None` starts one.
     pub resume: Option<Resumed>,
     /// A release notice to show when the status area has room.
@@ -131,6 +143,7 @@ pub struct TuiLaunch {
     pub banner: Option<Banner>,
     /// Start on a clear screen, at the top: set for the first chat of this process.
     pub fresh_screen: bool,
+    pub first_run: FirstRun,
 }
 
 /// Resolves a model's cache intent from the settings, as launch does.
@@ -355,8 +368,12 @@ pub async fn run(
         clear: false,
         resume: false,
     };
+    // From here the terminal may be gone: a hangup ends the chat, and `eprintln!` panics
+    // when the error output cannot be written. Each line is written with its failure
+    // ignored instead.
+    let mut err = std::io::stderr();
     if let Err(e) = enter() {
-        eprintln!("fusor: cannot set up the terminal: {e}");
+        let _ = writeln!(err, "fusor: cannot set up the terminal: {e}");
         restore_terminal();
         return failed(1);
     }
@@ -368,7 +385,7 @@ pub async fn run(
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
-            eprintln!("fusor: {msg}");
+            let _ = writeln!(err, "fusor: {msg}");
             return failed(code);
         }
     };
@@ -381,14 +398,14 @@ pub async fn run(
     }
     pending.remember(ended.id, store, ended.report.as_ref());
     for line in ended.landing_outcomes {
-        eprintln!("{line}");
+        let _ = writeln!(err, "{line}");
     }
     if let Some(o) = &ended.outcome
         && !matches!(o, TurnOutcome::Completed { .. })
         && !ended.quit
         && !ended.cleared
     {
-        eprintln!("fusor: session {}: {}", ended.id, (text.describe)(o));
+        let _ = writeln!(err, "fusor: session {}: {}", ended.id, (text.describe)(o));
     }
     ChatEnd {
         code: ended.code,
@@ -539,6 +556,7 @@ struct Chat<B: Backend> {
     /// The person's resolves of held landings, when the session delegates.
     landings: Option<landings::Driver>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
+    told: Option<mpsc::UnboundedReceiver<String>>,
     /// Replaces the initial notice if the release check finishes during chat.
     updates: watch::Receiver<Option<String>>,
     /// The approval requests, shown as prompts.
@@ -574,11 +592,13 @@ impl<B: Backend + Clone> Chat<B> {
             compact_at,
             auto_compact,
             cache_note,
+            delegation_off,
             resume,
             update_notice,
             version,
             banner,
             fresh_screen: _,
+            first_run,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
@@ -633,6 +653,11 @@ impl<B: Backend + Clone> Chat<B> {
         app.update_notice = update_notice;
         // A resumed session's earlier conversation goes into the scrollback first.
         let resumed = resume.is_some();
+        let launch_notes = |app: &mut App| {
+            for line in first_run.notes.iter().chain(&cache_note) {
+                app.transcript.note(line);
+            }
+        };
         if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
             let log = deps
@@ -646,9 +671,7 @@ impl<B: Backend + Clone> Chat<B> {
                 .unwrap_or_else(fusor_secrets::Scanner::empty);
             app.transcript
                 .block(resume::transcript_tail(&log, &deps.cwd, &scanner));
-            if let Some(note) = cache_note {
-                app.transcript.note(&note);
-            }
+            launch_notes(&mut app);
             // The status line goes on from where the session was.
             app.status.context = resume::last_context(&log);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
@@ -687,8 +710,8 @@ impl<B: Backend + Clone> Chat<B> {
             if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
                 app.transcript.note(&note);
             }
-        } else if let Some(note) = cache_note {
-            app.transcript.note(&note);
+        } else {
+            launch_notes(&mut app);
         }
         let banner =
             banner.map(|mode| banner::Opening::new(mode, version, &deps.cwd, &deps.policy.home));
@@ -716,11 +739,13 @@ impl<B: Backend + Clone> Chat<B> {
             store,
             lock: session.lock().clone(),
             sidekick,
+            delegation_off,
             profile,
             text,
             cache_intent,
             compact_at,
             auto_compact,
+            trust: first_run.trust,
         });
         let c = cancel.clone();
         let session = tokio::spawn(async move {
@@ -758,6 +783,7 @@ impl<B: Backend + Clone> Chat<B> {
             sup,
             cancelling: None,
             live,
+            told: first_run.told,
             updates,
             requests,
             session,
@@ -1104,6 +1130,7 @@ impl<B: Backend + Clone> Chat<B> {
                     self.on_live(ev);
                     dirty = true;
                 }
+                () = receive_note(&mut self.told, &mut self.app.transcript) => dirty = true,
                 Some((req, tx)) = recv(&mut self.requests) => {
                     self.on_request(req, tx);
                     dirty = true;
@@ -1220,6 +1247,11 @@ impl<B: Backend + Clone> Chat<B> {
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
         }
+        if let Some(told) = &mut self.told {
+            while let Ok(line) = told.try_recv() {
+                self.app.transcript.note(&line);
+            }
+        }
         if let Some(cancelling) = &mut self.cancelling {
             let _ = cancelling.await;
         }
@@ -1324,6 +1356,20 @@ async fn next_resolved(d: &mut Option<landings::Driver>) -> Option<landings::Res
         Some(d) => d.next().await,
         None => std::future::pending().await,
     }
+}
+
+async fn receive_note(
+    told: &mut Option<mpsc::UnboundedReceiver<String>>,
+    transcript: &mut transcript::Transcript,
+) {
+    if let Some(rx) = told {
+        if let Some(line) = rx.recv().await {
+            transcript.note(&line);
+            return;
+        }
+        *told = None;
+    }
+    std::future::pending().await
 }
 
 /// The next approval request, or never when there are none to come.

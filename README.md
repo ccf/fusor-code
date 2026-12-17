@@ -59,15 +59,52 @@ cargo build --release
 ## Get started
 
 ```sh
-fusor setup                      # find or ask for your keys, test them, pick the models
-fusor                            # start a chat in this project
+fusor                            # start a chat and choose your defaults on first use
+fusor setup                      # test your keys; saves the recommended pair where none is saved
 fusor --continue                 # continue the last session started here
 fusor --resume                   # pick a session to resume
 fusor -p "fix the failing test" --land in-place   # run one prompt and exit
 ```
 
-Fusor runs only in a project you trust. In an untrusted one it stops and tells you why.
-Run `fusor trust` once to record your trust, or pass `--trust` for a single run.
+In an untrusted project, Fusor asks whether to load the project's files.
+If its settings allow commands or set a non-default permission mode, Fusor
+shows the mode on its own row, then every broad allow rule: each bare tool
+name such as `Bash` or `Write`, each rule whose pattern has a wildcard, and
+each path rule such as `Edit(src)`, however many there are. Up to five exact
+commands such as `Bash(git status)` follow, and a line counts the other
+exact ones and names the files they are in. Read those files
+before you answer: **Yes** accepts every rule, shown or not. If the list is
+taller than the window, Fusor asks for a taller window and takes no answer. **No row
+is marked** in such a project, or in one with a settings file Fusor could
+not read, so use ↑ ↓ or 1 to 3 and press Enter. Otherwise, Enter chooses
+**Yes, for this session only** once the keys become active.
+
+To skip project settings and instructions, choose **No, start without this
+folder's files** or run `fusor --no-trust`. The lead works alone and can
+still read files and run approved commands. The last choice is **Quit**.
+
+Session trust and `--trust` hold the project to the rules they accepted.
+A [new allow rule or a looser mode](SECURITY.md#folder-trust) in any of
+`.claude/settings.local.json`, `.fusor/settings.json` and
+`.claude/settings.json` is not applied until you start Fusor again and
+accept it. That includes a rule you add to your own
+`.claude/settings.local.json` during a session. `fusor trust` trusts the
+project and its subfolders on future runs without checking for new rules.
+Use `fusor trust --list` to see saved paths and what each covers.
+`fusor trust --forget [DIR]` removes trust for DIR and for the project
+containing it (the current project by default), and prints one line for
+each. It tells you if a parent directory still grants trust. A project
+that no longer exists can be named by its old path.
+
+For one run, `fusor --trust PATH` checks that PATH names this project or
+a parent. Fusor refuses your home directory, its parents and `/`. Even
+when you name a parent, the grant covers only this project and its tree.
+
+In your home directory, its parents or `/`, a bare `fusor` automatically
+starts [without the folder's files](SECURITY.md#without-the-folders-files).
+The `-p` command never asks. Neither does a launch whose error output is not
+a terminal (`fusor 2>file`) or whose `TERM` is unset, empty or `dumb`: it
+prints how to use `fusor trust`, `--trust` or `--no-trust`, and exits 3.
 
 ## How it works
 
@@ -114,7 +151,13 @@ independent open-source implementation and is not affiliated with it.
 ## Models and keys
 
 Fusor reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY` from the
-environment, or keys saved by `fusor setup`. The keys you have decide the default pairing:
+environment or uses saved keys. If you have no key, the chat asks for one.
+When either model is missing from your defaults, Fusor shows the pairs your keys
+can run, where your code goes and what each model costs. Press Enter to save the
+marked pair in `~/.fusor/settings.json` or Esc to decide next time. `fusor setup`
+keeps a saved pair that your keys can run.
+
+Your keys determine which pair Fusor recommends.
 
 | Keys present | Lead | Sidekick |
 |---|---|---|
@@ -122,7 +165,10 @@ environment, or keys saved by `fusor setup`. The keys you have decide the defaul
 | OpenRouter, without both direct keys | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
-An OpenAI key alone cannot run the lead. Name your own models with `--model` and `--sidekick-model`, as an alias or `provider:model`, or
+With only an OpenAI key, you can choose GPT-6 Luna to work alone in the chat. Fusor
+asks at each launch; to stop it asking, set `lead.model` to `openai:gpt-6-luna` in
+`~/.fusor/settings.json`.
+Name your own models with `--model` and `--sidekick-model`, as an alias or `provider:model`, or
 switch the lead during a chat with `/model`. `--level max`
 raises both models' effort and the delegation limits. More in [Keys and models](docs/setup.md).
 

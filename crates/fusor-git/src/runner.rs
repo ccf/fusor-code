@@ -50,6 +50,10 @@ pub enum GitError {
     },
     /// Fusor refused the operation before running it, with the reason.
     Refused(String),
+    /// Discovery failed and the project root has no `.git` entry.
+    NotAWorkTree(String),
+    /// Delegation needs a commit to start from.
+    NoCommits(String),
     Io(io::Error),
 }
 
@@ -71,7 +75,9 @@ impl fmt::Display for GitError {
             GitError::Output { argv, detail } => {
                 write!(f, "git {}: unexpected output: {detail}", argv.join(" "))
             }
-            GitError::Refused(reason) => f.write_str(reason),
+            GitError::Refused(reason)
+            | GitError::NotAWorkTree(reason)
+            | GitError::NoCommits(reason) => f.write_str(reason),
             GitError::Io(e) => write!(f, "{e}"),
         }
     }

@@ -26,7 +26,7 @@ The names 1b-2, 1b-3 and 1b-4 do not mean what they meant in this plan's first d
 | **2a-2** The key step, the lead alone and the launch question at an interactive launch | A | 2a-1, 1b-1 | `fusor-code/src/{launch_plan,prechat,launch,setup}.rs`; `fusor-tui/src/{lib,models}.rs`; `fusor-tui/tests/terminal.rs` (one line), `fusor-tui/tests/terminal/models.rs`; `docs/setup.md`; `CHANGELOG.md` | about 1,250 | An interactive launch with no key asks for one. A named lead with no possible sidekick starts alone. A model that cannot run gets a question. Until 1b-2 has merged, these are seen only in a trusted folder or with `--trust` |
 | **1b-3** The session without the folder's files | B | 1b-2; and 2a-1 merged first (two shared places in `launch.rs`) | `fusor-code/src/{first_run,headless,launch,tui_cmd}.rs`; `fusor-protocol/src/journal.rs`; `fusor-supervisor/src/{reconcile,redact,supervisor}.rs`; `fusor-config/src/instructions.rs`; `fusor-agent/src/prompt.rs`; `fusor-tui/src/resume.rs`; tests; `docs/headless.md`; `SECURITY.md` | about 1,110 | The question gains `No, start without this folder's files`. `fusor --no-trust` and `fusor -p --no-trust` start a lead alone on the person's own settings. In the home directory a bare `fusor` starts that way and says why. The refusal for a folder with rules names `--no-trust` too |
 | **2b** The shared writer and the defaults question | A | 2a-2 | new `fusor-code/src/defaults.rs`; `fusor-code/src/{main,setup,launch_plan,launch}.rs`; `fusor-tui/tests/terminal/models.rs`; `docs/setup.md`; `README.md`; `CHANGELOG.md` | about 1,150 | A launch with a default not set asks which pair to save |
-| **1b-4** The folder's rules shown, and the refused rebuild | B | 1b-3 | new `fusor-git/src/tracked.rs`; `fusor-git/src/lib.rs`; `fusor-config/src/{accepted,fs,lib}.rs`; `fusor-code/src/{first_run,headless,launch}.rs`; `fusor-tui/src/lib.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 950 | A folder whose settings carry rules gets the question too: the rules are shown and no row is marked. A rule that a pull or a checkout adds during a session is not applied, and the person is told |
+| **1b-4** The folder's rules shown, and the refused rebuild | B | 1b-3 | `fusor-config/src/{accepted,fs,lib}.rs`; `fusor-code/src/{first_run,headless,launch}.rs`; `fusor-tui/src/lib.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 950 | A folder whose settings carry rules gets the question too: the rules are shown and no row is marked. A rule that a pull or a checkout adds during a session is not applied, and the person is told |
 | **1c-1** The trust file's `folders` key, `fusor trust --list` and `--forget`, `--trust PATH` | B | 1b-4 | `fusor-config/src/trust.rs`; `fusor-code/src/{main,trust_cmd,headless,first_run}.rs`; tests; `README.md`; `docs/headless.md` | about 1,010 | `fusor trust --list` and `--forget` exist. `--trust PATH` is accepted. Nothing writes a `folders` record yet, so launches are as after 1b-4 |
 | **1c-2** The remembered row, the launch check, the change question, the `-p` texts | B | 1c-1 | `fusor-code/src/{first_run,config_cmd}.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 1,230 | The question's first row remembers one folder, and in an ordinary folder the mark starts on it. A remembered folder is not asked about again until its settings gain a rule. `-p` in an untrusted folder says the new text |
 
@@ -53,7 +53,7 @@ Two builders can work at once because each shared file is cut by function, and t
 | `fusor-tui/src/commands.rs`, `status` (`460`) | The `delegation:` line (`485` to `488`) | One line after `mode:` (`480`) | None: three unchanged lines lie between. In `commands/tests.rs` lane A's test goes directly after `status_shows_the_profile_and_level` and lane B's at the end of the file |
 | `fusor-tui/src/{tests.rs,panel/tests.rs}`, the `TuiLaunch` literals | One field after `cache_note` | One field at the end | None |
 | `fusor-tui/tests/terminal.rs` and `tests/terminal/` | One line in `Rig::launch` (2a-2); every test in `terminal/models.rs` | `Rig::bare` and two `mod` lines (1b-1); every test in `terminal/trust.rs` | None |
-| `crates/fusor-git` | `src/runner.rs`, `src/user_repo.rs` (2a-1) | new `src/tracked.rs` and one line of `src/lib.rs` (1b-4) | None |
+| `crates/fusor-git` | `src/runner.rs`, `src/user_repo.rs` (2a-1) | Nothing: 1b-4 runs no git command (the spec's line 38) | None |
 | `fusor-code/tests/` | `headless.rs`, `delegation.rs`, `setup.rs` | `trust_gate.rs`, `smoke.rs` | None |
 | `fusor-code/src/setup.rs`, `fusor-provider/src/pairing.rs`, `docs/setup.md` | Lane A only | | None |
 | `fusor-config`, `fusor-protocol`, `fusor-supervisor`, `fusor-agent`, `fusor-code/src/{trust_cmd,config_cmd}.rs`, `SECURITY.md` | | Lane B only | None |
@@ -113,8 +113,8 @@ The spec is merged on `main`. The pull request that carries this plan edits it s
 The plan departs from the spec's letter here, for the reason given. None changes what the spec means.
 
 1. **The fixture has no allow rule.** The spec's test `a_folder_allow_rule_does_not_apply_after_no` names the `malicious-repo` fixture. That fixture's settings hold `env`, `apiKeyHelper`, `hooks`, `statusLine` and a refused mode, and no `permissions.allow` (`crates/fusor-code/tests/fixtures/malicious-repo/_claude/settings.json`). The tests write an allow rule into their own copy. The fixture's bytes do not change, so its existing guarantees stay as they are.
-2. **1b needs git's answer about the local settings file.** The spec's 1c lists "the tracked-file rule". But the guard of 1b keeps the accepted rules "from the same files the launch check counts", with the answer "git gave at launch". 1b-4 builds that answer. 1c-2 reuses it.
-3. **The file lists are short.** These steps also change: `crates/fusor-git/src/{runner,user_repo,lib}.rs` and a new `tracked.rs`; `crates/fusor-protocol/src/journal.rs`; `crates/fusor-supervisor/src/{reconcile,redact,supervisor}.rs`; `crates/fusor-agent/src/prompt.rs`; `crates/fusor-tui/src/{lib,resume,models}.rs`; `crates/fusor-tui/tests/terminal.rs` and two files under `tests/terminal/`; `crates/fusor-code/src/config_cmd.rs`; `crates/fusor-config/src/fs.rs` and a new `accepted.rs`; new `crates/fusor-code/src/{prechat,launch_plan}.rs`; `crates/fusor-code/Cargo.toml` (one feature, Task 5); tests in six crates.
+2. **No part asks git about the local settings file.** The spec's first draft had a "tracked-file rule": `.claude/settings.local.json` counted only when git tracked it. The review of 1b-4 bypassed it, and the spec's line 38 removed it: all three settings files count, always, in the question, the accepted rules, the guard, and 1c's record, launch check and change question.
+3. **The file lists are short.** These steps also change: `crates/fusor-git/src/{runner,user_repo}.rs`; `crates/fusor-protocol/src/journal.rs`; `crates/fusor-supervisor/src/{reconcile,redact,supervisor}.rs`; `crates/fusor-agent/src/prompt.rs`; `crates/fusor-tui/src/{lib,resume,models}.rs`; `crates/fusor-tui/tests/terminal.rs` and two files under `tests/terminal/`; `crates/fusor-code/src/config_cmd.rs`; `crates/fusor-config/src/fs.rs` and a new `accepted.rs`; new `crates/fusor-code/src/{prechat,launch_plan}.rs`; `crates/fusor-code/Cargo.toml` (one feature, Task 5); tests in six crates.
 4. **The terminal rig cannot start a bare `fusor`.** `Rig::launch` always passes `--trust`, `--no-delegate` and `--model anthropic:claude-opus-5-5` (`crates/fusor-tui/tests/terminal.rs:2036` to `2041`) and then waits for `ready (` (`2089` to `2093`). A question asked before the chat needs a second way in, `Rig::bare` (1b-1, Task 5).
 5. **The question grows a row at a time.** The spec says row 1 is "not yet drawn" in 1b and gives no numbering for that. In 1b-2 the rows are 1 and 2 (this session, Quit). 1b-3 adds No, and they are 1 to 3. 1c-2 adds the remembered row first, and they are the spec's 1 to 4 (decision D6).
 6. **`/resume` in the chat cannot "print the line and change nothing".** Today `/resume` ends the chat and opens the session picker (`tui_cmd.rs:326` to `332`, the loop at `79` to `100`). A session of the other kind is shown in the picker with the refusal as its notice, and cannot be chosen (decision D10).
@@ -153,7 +153,7 @@ The spec's list "Proposed with this spec, awaiting the owner" is not answered. E
 | 1. One Enter remembers an ordinary folder | 18 (the first row and where the mark starts). With "no row is ever marked": also 7 (the mark in 1b-2) |
 | 2. Rules shown, no row marked; the keys that answer nothing | 3, 4 (the reader's rules); 14 (the second form) |
 | 3. Remembered trust covers one folder | 11 (no on-demand load from a nested repository); 15 (the record); 18 (`row_one_refusal`) |
-| 4. New rules ask again | 6, 12, 13 (the rules, git's answer, the guard); 15 (the stored rules and the cap); 19, 20 (the launch check, the `-p` stop, the change question) |
+| 4. New rules ask again | 6, 12, 13 (the rules, the comparison, the guard); 15 (the stored rules and the cap); 19, 20 (the launch check, the `-p` stop, the change question) |
 | 5. "No" starts a session without the folder's files | 9, 10, 11 (the session, `--no-trust`, the row, the home rule, the refused resume) |
 | 6. One release, the destination rule first | 1; and the release is not cut before all ten have merged |
 | 7. The defaults question | 26, 27 |
@@ -191,7 +191,7 @@ The spec's list "Proposed with this spec, awaiting the owner" is not answered. E
 **The reader.**
 
 - **D1. The reader lives in `crates/fusor-tui/src/ask.rs`** and draws as `resume::pick` does: an inline viewport on stdout, keys from `Input`. Reason: one terminal owner and one input queue for the process; a second reader of stdin would race the first.
-- **D2. The question's text is printed first, as plain lines, and only the rows and the footer are the live region.** The text stays in the scrollback. The live region is erased at the answer and one line says what was chosen. Reason: a long question must not be cut by a short window, and the rules a person accepted stay readable above.
+- **D2. The question's text is drawn by the reader, above the rows, and counted with them** (changed in 1b-2's fix round; before, it was printed once as plain lines and only the rows and the footer were the live region). At the answer the rows and the footer are erased, the text stays, and one line says what was chosen. Reason: text printed outside the live region was lost when a resize moved or cleared that region, and the rows stayed answerable under a question nobody could read. A window too small for the whole question takes no answer (D5).
 - **D3. A key takes effect only after 50 milliseconds with no other input.** The reader holds each key. Any event that arrives within 50 milliseconds of it voids both. Reason: it is the only way to make "keys that arrive together do nothing" true of the first key of a burst too.
 - **D4. The pause is measured when Fusor receives the key.** A reader that the machine starves for more than a second could hand over a key pressed earlier. More than a second of delay on the line, as over a slow remote shell, does the same: a key pressed before the person saw the question can arrive after the pause. The typed-ahead drain and the burst rule still cover it unless it is one key alone. Reason: the kernel does not stamp keys. Noted, not fixed. **The pause starts again at every key that arrives inside it,** as the chat's prompts do, so it ends only after a second with no key. A held key and a line typed across the draw therefore answer nothing. **A repeat event never answers** and starts the pause again whenever it comes; only a press can be held or applied. **A paste** starts the pause again whenever it comes, as a repeat does. **Rows first shown by a resize** (a window too short or too narrow at the first draw, and grown later) get the pause again, and a key held from before is dropped.
 - **D5. When the window is too short for the rows, no answer is taken.** The live region says `Make the window taller to answer.` Esc and Ctrl+C still work. Reason: a row the person cannot see must not be chosen.
@@ -255,7 +255,8 @@ One component reads every question of these steps: the trust question, the chang
 
 ```rust
 pub struct Question {
-    /// Printed once, as plain lines, before the rows. The caller has made them safe.
+    /// Drawn above the rows, wrapped like them and counted with them. The caller has made
+    /// these lines safe.
     pub text: Vec<String>,
     pub rows: Vec<Row>,
     /// The row the mark starts on. `None`: no row is marked.
@@ -300,13 +301,13 @@ pub async fn ask(question: Question, input: &mut Input) -> std::io::Result<Answe
 **How `ask` runs.**
 
 1. If stdin or stdout is not a terminal it returns `Answer::Interrupt` and reads nothing. No caller reaches it that way: `tui_cmd::run` has already exited 2 (`tui_cmd.rs:41` to `47`).
-2. It prints `question.text` and a blank line to stdout, in cooked mode.
+2. (Removed in 1b-2's fix round: the text is no longer printed before the rows. It is part of what step 5 draws.)
 3. It calls `crate::enter()`: raw mode, bracketed paste on, and the panic hook that restores the terminal.
 4. **It throws away input that was waiting,** before it makes the viewport. While `fusor_tools::poll_input(&stdin, Duration::ZERO)` says there is input, it reads up to 1,024 bytes from file descriptor 0 and drops them. The reader thread is not running then: it starts at the first `input.events()`, and between questions it is paused. A reader that is still leaving a read is waited for, up to `READER_WAIT`, the bound a chat uses when it lets go of input; after that the drain fails and so does `ask`. The drain comes first because making an inline viewport asks the terminal where the cursor is, and that read may take waiting bytes itself.
-5. It makes an inline viewport as tall as the question is when wrapped to the window's width (`Asking::height`), and draws. Each draw asks `Asking::fits` with the size of the area it has. When the window's width changes, the wrapped line count can change with it, and the viewport is made again at the old one's top. A window with too few rows for every wrapped line gets `Make the window taller to answer.` A window under 40 columns gets `Make the window wider to answer.`
+5. It makes an inline viewport as tall as the question is when wrapped to the window's width (`Asking::height`, which counts the text, a blank line, the rows, a blank line and the footer), and draws. Each draw asks `Asking::fits` with the size of the area it has. **On any change of the window's size** the reader trusts nothing it drew before: where a terminal moves or rewraps old lines is its own business. It clears the window, makes the viewport again at the top and draws everything it owns, the text included. A window with too few rows for every wrapped line gets `Make the window taller to answer.` A window under 40 columns gets `Make the window wider to answer.`, wrapped to the window when it is narrower than those words (`Asking::wanted`).
 6. It takes the time of the first draw as the start of the pause. Only then does it call `input.events()`. After every later draw it calls `settle` with the time.
 7. It loops on three things: the next event, a 10 millisecond tick while a key is held or the footer says keys wait, and the 100 millisecond check of the window's size that `pick` makes (`resume.rs:606`, `632`). It redraws on `Step::Redraw`, and when `mark_waiting` says the footer's words changed.
-8. At `Done`, or at an error, or at the end of the stream, it erases the live region as `pick` does (`resume.rs:637` to `642`) and calls `crate::leave(false)`. It leaves on every path out of the function: a guard value made before `enter` calls `leave` when it is dropped. That covers a return, an error, and a caller that drops the future before it ends: raw mode goes off, bracketed paste goes off and the cursor is shown.
+8. At `Done`, or at an error, or at the end of the stream, it erases the rows and the footer (the whole region when the question was not on screen) and calls `crate::leave(false)`. It leaves on every path out of the function: a guard value made before `enter` calls `leave` when it is dropped. That covers a return, an error, and a caller that drops the future before it ends: raw mode goes off, bracketed paste goes off and the cursor is shown.
 
 **The rules `Asking` keeps.** They hold for every question.
 
@@ -478,11 +479,12 @@ pub enum Rule {
 /// A folder's rules, read from its three settings files and applied to nothing.
 pub struct FolderRules { /* the rules of each file, in the order of PROJECT_SETTINGS_FILES */ }
 impl FolderRules {
-    /// The canonical form: no duplicates, sorted by kind and then by bytes. `local` says
-    /// whether `.claude/settings.local.json` counts.
-    pub fn counted(&self, local: bool) -> BTreeSet<Rule>;
-    /// Each rule with the file it is in now, for a question: Bash allow rules first,
-    /// then other allow rules, then the mode. The local file always counts here.
+    /// The canonical form: no duplicates, sorted by kind and then by bytes. All three
+    /// files count, `.claude/settings.local.json` included (the spec's line 38).
+    pub fn counted(&self) -> BTreeSet<Rule>;
+    /// Each rule once, with the highest-precedence file that holds it, for a question:
+    /// the mode first, then every bare name, every wildcard rule, every path rule, and
+    /// the specific rules (the spec's line 39).
     pub fn shown(&self) -> Vec<(Rule, &'static str)>;
 }
 
@@ -501,20 +503,26 @@ pub fn removed_rules<'a>(now: &BTreeSet<Rule>, accepted: &'a BTreeSet<Rule>) -> 
 - **The read is bounded** (Task 6). `read_object` today is `fs.read` (`settings.rs:871`), which is `std::fs::read` (`fusor-config/src/fs.rs:74`): it follows links and has no limit. The question reads these files before the folder is trusted, so a `.claude/settings.json` that links to a FIFO or to `/dev/zero` would hang the launch or exhaust memory. For a folder's scope, `read_object` reads through a new `ReadFs::read_bounded`: what the path opens, links followed, must be a regular file of at most 1 MiB, or the read is an error in the report and the file carries nothing. The file is opened once, without blocking, and both checks and the read are made on that one open handle (Task 6). The bound sits in `read_object`, which `folder_rules` and `load_settings` share, so the rules shown and the rules applied cannot differ.
 - The mode that would apply is that of the first of the counted files, in the order of `PROJECT_SETTINGS_FILES`, that sets one. A rule the policy would ignore still counts (D16), and so does a mode that Task 2 would refuse: counting more can only ask more.
 - One function builds the canonical form and one compares. The first question, the launch check, the change question, the guard and `fusor trust --list` all call them.
-- **Git's answer about the local file** (1b-4). A new file, `crates/fusor-git/src/tracked.rs`, holds `pub fn tracks(root: &Path, file: &Path) -> bool`. It runs `git ls-files --error-unmatch -- FILE` in `root` with the hardening every runner passes (`runner.rs:25` to `30`). It returns false without running git when `root` holds no `.git`. **Git's exit decides:** 0 is tracked, 1 is untracked, and anything else (128 for a fatal error, a signal, git that cannot be started) counts as tracked, so the file counts and a question can only be asked more often. It is called only after the folder is trusted, once, at launch. The answer is kept for the session.
+- **All three files count, always** (1b-4, the spec's line 38). No git command is run for the trust decision: git's answer at one moment does not say who owns `.claude/settings.local.json` later (a checkout adds it, a link or a submodule holds it, a case-folding filesystem tracks it under another name). `crates/fusor-git` is not touched.
+- **The order of `shown`** (1b-4, the spec's line 39) is Fusor's and not the folder's: every bare tool name (Bash, then by name), then every rule whose pattern holds a wildcard (Bash, then the shorter pattern, then by text), then every path rule (by tool, then by text), then the specific rules (Bash first, otherwise in the files' order). `breadth(rule) -> Breadth` (`Bare(name)`, `Wild`, `Path`, `Specific`) is public, so a question can draw every rule of the first three kinds and cap only the fourth. The wildcards are `*`, `?`, `[` and `{`, the ones the policy's matchers honour. A path rule is one with a pattern for `Read`, `Glob`, `Grep`, `LSP`, `Edit`, `Write` or `NotebookEdit`: the policy matches `Read` and `Edit` by path and those two names cover the rest.
 
 ```rust
 // first_run.rs, from 1b-4
 pub(crate) struct Accepted {
+    /// From all three settings files.
     pub rules: BTreeSet<Rule>,
-    /// Git's answer at launch: whether `.claude/settings.local.json` counts.
-    pub local: bool,
+    /// `--trust` accepted them with no question, so the guard's lines say to run
+    /// without the flag.
+    pub by_flag: bool,
+    /// Set once delegation has started: from then a refused rebuild is told to the
+    /// person; before, the launch reports it in its one line.
+    pub started: AtomicBool,
 }
-/// The accepted rules: `drawn` when a question drew them, else read now. Asks git once.
+/// The accepted rules: `drawn` when a question drew them, else read now (`--trust`).
 pub(crate) fn accept(paths: &ConfigPaths, fs: &dyn ReadFs, drawn: Option<&FolderRules>) -> Accepted;
 ```
 
-**The rules accepted are the rules shown.** After a question, `accept` takes the `FolderRules` that the question drew. It does not read the folder again. It only asks git about the local file and calls `counted`. A rule that lands while the question is up (a pull in another terminal) is therefore not accepted, and the launch's next load of the folder's settings meets the guard below.
+**The rules accepted are the rules shown.** After a question, `accept` takes the `FolderRules` that the question drew. It does not read the folder again and runs no command. It calls `counted`. A rule that lands while the question is up (a pull in another terminal) is therefore not accepted, and the launch's next load of the folder's settings meets the guard below.
 
 ### The guard during a session
 
@@ -546,7 +554,7 @@ pub(crate) fn load_checked(
 ) -> Result<(MergedSettings, ParseReport), GainedRule>;
 ```
 
-`load_checked` makes one `OnceFs` over `fs`. When `accepted` is given it counts `folder_rules(paths, &once).counted(accepted.local)` and calls `new_rules`; any new rule is `Err(GainedRule)`. Then it returns `load_settings(paths, &once, …)`. Both calls read through the same `OnceFs`, and both go through `read_object` and `sanitise`, so the rules that were checked are the rules that are merged. The `OnceFs` lives for one call: the next call reads the files afresh. With `accepted` `None` it is `load_settings` as today.
+`load_checked` makes one `OnceFs` over `fs`. When `accepted` is given it counts `folder_rules(paths, &once).counted()` and calls `new_rules`; any new rule is `Err(GainedRule)`, but for a mode stricter than the accepted one, which is not new (`mode_is_stricter`; no mode is `default`; `plan` and `dontAsk` are not comparable, so that pair is new). Then it returns `load_settings(paths, &once, …)`. Both calls read through the same `OnceFs`, and both go through `read_object` and `sanitise`, so the rules that were checked are the rules that are merged. The `OnceFs` lives for one call: the next call reads the files afresh. With `accepted` `None` it is `load_settings` as today.
 
 **From 1b-4 on, a launch that holds accepted rules loads the folder's settings through `load_checked` and no other way.** There are two such loads, and 1c-2 adds a third:
 
@@ -568,6 +576,8 @@ This folder's settings changed, so Fusor kept the rules you accepted. Restart Fu
 fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.
 ```
 
+- **The same stop at the start of delegation.** The supervisor builds the policy again as it starts. A rule that lands between the launch's first build and that one is `SupervisorError::Policy` with the guard's reason, and `start_delegation` prints the same one line and exits 2. `told` is not called before delegation has started (`Accepted.started`), so a launch that stops says one line.
+- **Where `--trust` gave the trust** (`Accepted.by_flag`), running the same command again would accept the new rule unseen. The launch's line then ends `Run fusor without --trust to review it.`, and the line a session is told says `Restart Fusor without --trust to review the new ones.`
 - **A folder trusted through a `dirs` entry has no guard** (R1): `accepted` is `None`, and a rebuild applies what the files say, as today.
 - With `--trust` nothing was drawn, so `accept` reads the folder, and the launch's own load reads it again a moment later. A rule that lands between those two is refused with the same line and exit 2. It is not applied.
 - The policy crate is not touched. The check reads files and returns an error from a closure the supervisor already calls.
@@ -688,7 +698,7 @@ The review bot's three findings on this plan were one fault: something is checke
 | After a key is stored, the keys are read again | Two reads, on purpose: the scanner must know every key on disk. A key that another process changed in between is used untested, and its provider refuses it at the first request. Noted, not fixed | 2a-2 |
 | Instruction files named in the banner, then loaded | Not in this plan: the banner's `Instructions:` line is the spec's step 4. That step must print the list the loader returned and not look at the disk again. The lead is told | none |
 
-Two smaller ones stay as they are, each for a stated reason: git's answer about the local file is asked once and kept (the spec's rule), and `row_one_refusal` looks at the folder's owner and mode when the question is built and not again at the answer (R3 is advice about who can write the folder, and R2 already says a path is not a fixed thing).
+One smaller one stays as it is, for a stated reason: `row_one_refusal` looks at the folder's owner and mode when the question is built and not again at the answer (R3 is advice about who can write the folder, and R2 already says a path is not a fixed thing).
 
 ## What a launch prints and returns, by state
 
@@ -706,7 +716,8 @@ Two smaller ones stay as they are, each for a stated reason: git's answer about 
 | Remembered by the question, same rules or fewer | Runs. Writes nothing | Exit 2 | 1c-2 |
 | Remembered by the question, a new rule | Exit 3: `fusor: the settings in /path gained rules since you trusted it, and -p never asks. Run fusor there to review them, or pass --trust for this run.` | Exit 2 | 1c-2 |
 | A broken `trust.json` | Exit 3, the error and its fix, as today | Exit 2 | pinned today |
-| No key at all | Exit 2: `fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run fusor setup.` | Exit 2 | 2a-1 |
+| No key at all, no lead named, or a named lead that resolves to no provider with a key | Exit 2: `fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run fusor setup.` | Exit 2 | 2a-1 |
+| No key at all, a named or saved lead at Anthropic, OpenAI or OpenRouter | Exit 2, today's text for that provider's key: ``fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup` `` | Exit 2 | 2a-1 |
 | An OpenAI key alone, nothing named | Exit 2, today's text | Exit 2 | pinned in 2a-1 |
 | A named lead, keys that give no sidekick | Exit 2: `fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.` | Exit 2 | 2a-1 |
 | A model with no key, no price row, or a provider not built | Exit 2, today's text | Exit 2 | pinned in 2a-1 |
@@ -715,10 +726,17 @@ Two smaller ones stay as they are, each for a stated reason: git's answer about 
 **What `-p` changes for a script, in full.** Named here because the rule is "as today unless named":
 
 - A trusted folder's `lead.model`, `sidekick.model`, and a `model` at another destination, are not used; and its permission mode is not used where it would loosen the person's own (1a). Each says one line on stderr.
-- A folder's settings file that is not a regular file, or is over 1 MiB, is reported and applies nothing (1b-2).
+- A folder's settings file that is not a regular file, or is over 1 MiB, is reported and applies nothing, and while there is one the run does not delegate: the lead works alone, with one line (1b-2).
+- A trusted folder's `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow` each say one line on stderr when they are the value in force (1b-2).
 - With `--trust`, a rule that the folder's settings gain during the run is not applied, and new delegation stops (1b-4). A folder trusted by `fusor trust` is not affected.
 - The texts of four stops change and their exit codes do not: not trusted (1c-2), no key, a named lead with no sidekick, and the delegation-off line outside a repository or in one with no commit (2a-1).
+- With no key and a named or saved lead that resolves to Anthropic, OpenAI or OpenRouter, the stop is today's text for that provider's missing key, not the general no-key text (2a-1, the spec's line 30).
+- On stderr only, a lead that cannot run (no key, no price row, a provider not built) is reported before a missing sidekick. Before, a named lead with keys that give no sidekick got the sidekick text first (2a-1).
+- On stderr only, notes that used to precede a stop are not printed when the launch now stops earlier, over the lead's or the sidekick's key or price. There are five: the `opusplan` note, the 1M-context note, the folder-mode origin line (`permission mode … comes from … in this folder`), the `ignoring unknown permissions.defaultMode` warning and the `ignoring permission rule …` lines (2a-1).
+- A price table that cannot be read can now be reported before a bad sidekick name, a missing default sidekick or a provider that is not built. Before, each of those came first. The exit code is 2 either way (2a-1).
+- The `fusor: delegation off: <reason>` line is one line: a line break or tab in git's reason is shown as a space (2a-1).
 - `--no-trust` and `--trust PATH` are new.
+- In a Fusor home that group or others can write and that holds no `trust.json`, stderr differs and the exit code does not (1c-1). Before, every launch there stopped with exit 3 and the `… has mode 775, which others can write, so nothing is trusted` text. Now the launch goes on to the folder's own trust decision, so an untrusted folder is still exit 3, with the not-trusted text, and a `--trust` or `--no-trust` run starts. Each such launch says one line first: ``fusor: warning: other users can write /home/you/.fusor (mode 775), where your settings and keys are read from; run `chmod 700 /home/you/.fusor`.`` A home that holds a `trust.json` is refused as before, after the same line. A home with mode 0700, or one others can only read, says nothing.
 
 ## Unchanged behaviour, and the tests that pin it
 
@@ -1014,13 +1032,15 @@ Any question's words. Any use of the `Asker` but `hand_over`. Any field on `Prec
 
 | File | Change |
 | --- | --- |
-| `crates/fusor-config/src/accepted.rs` (new) | `Rule`, `FolderRules` with `counted` and `shown`, `folder_rules`. |
+| `crates/fusor-config/src/accepted.rs` (new) | `Rule`, `FolderRules` with `counted` and `shown`, `folder_rules`; `folder_settings_not_plain` (fix round). |
 | `crates/fusor-config/src/settings.rs` | `read_object` (`865`) takes the scope and reads a folder's file through `read_bounded`; `sanitise` (`897`) becomes `pub(crate)`. |
 | `crates/fusor-config/src/fs.rs` | `ReadFs::read_bounded`, with a default; `StdFs` overrides it with one non-blocking open and checks on the handle. 3 tests in its module. |
 | `crates/fusor-config/Cargo.toml` | `libc.workspace = true`. |
 | `crates/fusor-config/src/lib.rs` | The exports. |
 | `crates/fusor-config/tests/accepted.rs` (new) | 9 tests. |
-| `crates/fusor-code/src/first_run.rs` (new) | `Folder`, `Trusted`, `How`, `unattended`, `attended`, `trust_question`, `after`. 9 tests. |
+| `crates/fusor-code/src/first_run.rs` (new) | `Folder`, `Trusted`, `How`, `unattended`, `attended`, `trust_question`, `after`; `can_ask` and `check_files` (fix round). 13 tests. |
+| `crates/fusor-tui/src/ask.rs` (fix round) | The text is drawn and counted by the reader; any resize clears and redraws; `Asking::wanted`. 4 tests. |
+| `crates/fusor-code/src/config_cmd.rs` (fix round) | `fusor config report` lists the folder's cost settings. |
 | `crates/fusor-code/src/main.rs` | `mod first_run;`. |
 | `crates/fusor-code/src/prechat.rs` | The field `folder`. |
 | `crates/fusor-code/src/launch.rs` | The trust block (`268` to `281`) takes the decision; the instruction view (`320`) and the on-demand loader (`719` to `720`) read it; `Launch` gains `first_run` as its last field. |
@@ -1033,7 +1053,7 @@ Any question's words. Any use of the `Asker` but `hand_over`. Any field on `Prec
 
 ### Task 6: the folder's rules, read safely
 
-Build `Rule`, `FolderRules` and `folder_rules` as "The folder's rules and the accepted rules" gives them. `new_rules`, `removed_rules` and git's answer wait for 1b-4.
+Build `Rule`, `FolderRules` and `folder_rules` as "The folder's rules and the accepted rules" gives them. `new_rules` and `removed_rules` wait for 1b-4. (1b-2 built `counted(local: bool)`; 1b-4 made it `counted()`, the spec's line 38.)
 
 `ReadFs` (`fs.rs:15`) gains:
 
@@ -1046,7 +1066,7 @@ fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> { /* `read`, t
 
 1. The refusal of stored login credentials that `read` makes (`fs.rs:55` to `73`).
 2. One open, for reading, with `O_NONBLOCK | O_NOCTTY | O_CLOEXEC`, through `custom_flags`, as `fusor-git/src/capture.rs:1105` does. An open like this returns at once on a FIFO, and never makes a terminal device the process's own. Nothing about the path is checked first: no `std::fs::metadata`, no `exists`.
-3. `File::metadata` on that handle. Not a regular file is an error, `not a regular file`. A length over the cap is an error, `larger than 1 MiB`.
+3. `File::metadata` on that handle. Not a regular file is an error, `not a regular file`. A length over the cap is an error, `larger than 1 MiB`. Both are a `NotBounded` value inside the `io::Error`, so a caller can tell them from a file that could not be opened, and the second names the cap it was given (`larger than 10 bytes` for a cap of 10).
 4. The read, through the same handle, of at most `cap` bytes and one more. If the extra byte comes, the file grew after step 3, and the error is `larger than 1 MiB`.
 
 The handle is closed on every path. `crates/fusor-config/Cargo.toml` gains `libc.workspace = true` for the three flags. `libc` is a workspace dependency already and is in the lock file, so `Cargo.lock` gains one line, in `fusor-config`'s own list. If it gains more, stop and tell the lead. The other implementations keep the default: `RecordingFs` (`fs.rs:123`), and `BaseTreeFs` (`fusor-supervisor/src/base_fs.rs:79`), which reads a commit's tree and cannot meet a FIFO.
@@ -1059,7 +1079,7 @@ The handle is closed on every path. `crates/fusor-config/Cargo.toml` gains `libc
 - `default_is_no_rule_and_a_refused_mode_is_no_rule`: `default` and `bypassPermissions` give no rule.
 - `a_folders_env_is_no_rule`: a file with `env` entries alone gives no rule.
 - `a_file_that_does_not_parse_carries_nothing`.
-- `the_local_file_counts_only_when_asked`: `counted(false)` leaves its rules out, and takes the mode from the next file.
+- `the_local_file_counts_like_the_other_two` (as 1b-4 left it; 1b-2 built it as `the_local_file_counts_only_when_asked`).
 - `a_rule_in_two_files_is_one_rule`.
 - `a_settings_file_that_is_a_fifo_or_a_device_is_not_read`: `.claude/settings.json` is a FIFO, and then a link to `/dev/zero`. Each call returns at once, the report holds a file error, and no rule is counted. The same two files given to `load_settings` with `TrustState::Trusted` give the same error and apply nothing.
 - `a_settings_file_over_the_limit_is_not_read`: 1 MiB and one byte.
@@ -1069,9 +1089,11 @@ In `fs.rs`'s own test module, since they need a private seam. `StdFs::read_bound
 - `a_settings_file_swapped_for_a_fifo_before_the_open_cannot_block`: the path is a regular file. The first hook replaces it with a FIFO. The read returns at once with `not a regular file`. Then the same with a link to a regular file that the hook points at a FIFO.
 - `a_settings_file_that_grows_after_the_check_is_still_refused`: the file is at the cap. The second hook adds one byte. The error is `larger than 1 MiB`, and no byte of the file is returned.
 - `a_bounded_read_judges_what_it_opened_and_not_what_was_there_before`: the path is a FIFO. The first hook replaces it with a regular file under the cap. The bytes come back. A read that checks the path before it opens says `not a regular file` here, so this test fails if a path check is put back.
-- `the_rules_shown_are_the_rules_trust_applies`: over a tree with all three files, a refused mode, a file that does not parse and a file over the limit, the allow rules that `load_settings(Trusted)` gives from the folder's layers equal the allow rules of `folder_rules(..).counted(true)`.
+- `the_rules_shown_are_the_rules_trust_applies`: over a tree with all three files, a refused mode, a file that does not parse and a file over the limit, the allow rules that `load_settings(Trusted)` gives from the folder's layers equal the allow rules of `folder_rules(..).counted()`.
 
 Every existing test of `crates/fusor-config/tests/settings.rs` passes unchanged.
+
+**Added in the fix round.** `folder_settings_not_plain(paths, fs)` gives the first of the three files that exists and is not a regular file within the cap, with why, through the same bounded open. A file that cannot be opened at all is not one: a plain read of it fails at once. `launch.rs` calls it before it lets a launch delegate (Task 8). Tests: `a_folder_settings_file_that_is_not_a_regular_file_within_the_cap_is_named` (`tests/accepted.rs`) and `the_error_of_a_bounded_read_names_its_own_cap` (`fs.rs`).
 
 ### Task 7: the question and its answers, as functions
 
@@ -1101,6 +1123,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move.
 
 - The path is the canonical folder, through `shown_safely`. When the working directory is below it, the next line is `You are in src/app/web; trust is decided for the whole project.`, the relative path shown safely.
 - The mark starts on the first row.
+- All of it is `Question.text`, which the reader draws and counts (D2): at 80 columns the question is 12 lines, 13 with the `You are in` line, and a window that cannot show every one of them takes no answer.
 
 **What the answers leave,** copied from the spec:
 
@@ -1124,6 +1147,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move.
 
 `attended`:
 
+0. Before `attended`, `tui_cmd::run` calls `launch::flag_mode`: a `--permission-mode` that names no mode is exit 2 with today's text and no question, as before this part. With `--resume` and no id it also calls `picker_usage`: a `--model` that names no provider, and a price table that cannot be read, are exit 2 before the question, as they were before the trust check.
 1. `--trust`: as `unattended`.
 2. The folder is too broad (the home directory, `/`, a directory above home): exit 3 with one line, until 1b-3 gives it a session:
 
@@ -1131,9 +1155,18 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move.
 fusor: Fusor never trusts /Users/you itself, since that would cover everything below it. Start it in a project folder.
 ```
 
-   It names no flag, because `--trust` and `-p` are both exit 3 there today.
+   It names no flag, because `--trust` and `-p` are both exit 3 there today. When the launch is below that folder (a home that holds `.git`), the line says so first: `fusor: /Users/you/notes is part of the project at /Users/you, the nearest folder above it that holds .git, and Fusor never trusts /Users/you itself, since that would cover everything below it. Start it in a folder with a .git of its own.`
 3. The stored trust says trusted: `With`, `Remembered`, `tree: true`. A broken `trust.json` is exit 3 with its fix, as today, until 1c-2.
+3a. `TERM` is unset, empty or `dumb`: no question, since it could not be drawn. Exit 3 with today's not-trusted line alone (the spec's line 34).
 4. Else read `folder_rules(paths, fs)`. Nothing has been loaded from the folder: `load_settings` has not been called and no git command has run.
+4a. A file was not read at all (`FolderRules.unread`: no permission, over 1 MiB, not a regular file, invalid JSON, no object at the top): no question. Exit 3 with today's text and one more line for each such file (the spec's line 33):
+
+```
+fusor: .claude/settings.json in this folder could not be read (not a regular file), so Fusor does not ask about this folder here. Fix or remove that file; --trust starts without that file's settings for one run.
+```
+
+   An entry that `sanitise` skipped in a file that was read is not this: that file is judged by step 5. Step 5 always runs too, so a folder with an unread file and a rule in another file gets both lines (`first_run::refusal_lines`).
+
 5. `shown()` is not empty: no question. Exit 3 with today's text and one more line:
 
 ```
@@ -1144,6 +1177,10 @@ fusor: its settings approve commands or set a permission mode, so Fusor does not
 6. Else build the question and ask through `Prechat::ask`.
 
 `tui_cmd::run` calls `attended` after the `Prechat` is made and before the loop, and keeps the result in `Prechat.folder`. `/clear` and `/resume` go round the loop and do not ask again. The lines a question leaves go to stderr and into `FirstRun.notes` (D7). `/status` says `trust: this session` or `trust: remembered`.
+
+**A settings file that is not a regular file turns delegation off** (fix round, the spec's line 32). `fusor-policy`'s `hash_policy_files` reads the three files with a plain read, and only a supervisor calls it (`Supervisor::start`, `ensure_policy`). So in `prepare_resuming`, where a launch could delegate, `folder_settings_not_plain` is asked first. If it names a file, `may_delegate` is false, no sidekick is chosen and no supervisor starts; the launch prints `fusor: .claude/settings.json in this folder is not a regular file, so the lead works alone (no sidekick). Make it an ordinary file of at most 1 MiB, or remove it, to turn delegation on.`, and `/status` and the `-p` JSON say `off: .claude/settings.json is not a regular file`. The lead-alone path never reaches the hash. Not closed: a file swapped for a pipe while a delegating session runs.
+
+**A folder's settings that change the cost are said** (fix round, the spec's line 31). `launch::folder_cost_settings` gives `model` (from `Models::folder_model`, so only where the folder's leads), `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow` where a folder's file supplied the value in force. Part 1a's `permission mode … comes from …` line joins the same first notes, once, at a first launch and on a resume. A folder's `autoCompactEnabled` or `autoCompactWindow` of the wrong type is dropped and reported (`settings::check_folder_compaction`); the person's own files are not checked, since that would change what a mistyped value of theirs does today. Each prints `fusor: effortLevel high comes from .claude/settings.json in this folder.`, at a first launch and on a resume, and is added to `FirstRun.notes`. `fusor config report` prints `effortLevel: high, from .claude/settings.json in this folder` and lists them as `folder_cost_settings` with `--json`.
 
 **Between the answer and the load.** The folder's settings are read once to decide whether to ask, and again by `load_settings` after the answer. A rule that lands between the two is applied, as it would be with `--trust` today. 1b-4 closes this: from then on the rules accepted are the rules the question drew.
 
@@ -1166,6 +1203,8 @@ In `crates/fusor-tui/tests/terminal/trust.rs`, through `Rig::bare`. Each waits o
 - `a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal`: the project's `.claude/settings.json` holds `Bash(touch *)`. No question is drawn, the output holds both lines, exit 3.
 
 1b-1's pin `a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal` is removed: the first test above replaces it.
+
+Added in the fix round, in the same file: `narrowing_the_window_keeps_the_question_and_the_path_on_screen` (100 to 80 columns), `narrowing_then_widening_the_window_leaves_one_copy_of_the_question` (80, 70, 80), `a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole` (30 by 5, then 80 by 24), `a_hostile_folder_name_reaches_the_terminal_only_as_question_marks`, `a_pipe_as_a_folder_settings_file_opens_the_chat_with_the_lead_alone` (`--trust`), `a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question`, `a_usage_error_exits_2_before_the_trust_question` and `a_dumb_terminal_is_never_asked_and_exits_3`. `clear_does_not_ask_again` counts a word of the first row, since the reader now draws the question a cell at a time. In `first_run.rs`: `below_a_home_that_holds_git_the_line_says_whose_project_this_is`, `a_terminal_that_cannot_draw_the_question_is_never_asked`, `a_settings_file_that_could_not_be_read_whole_is_not_asked_about_and_is_named`. In `fusor-tui/src/ask/tests.rs`: four tests of the text's height, `fits`, wrapping and the wrapped floor. In `fusor-code/tests/delegation.rs`: `a_pipe_as_a_folder_settings_file_turns_delegation_off_and_nothing_hangs`. In `fusor-code/tests/trust_gate.rs` and `launch.rs`: three tests of the cost lines.
 
 In `crates/fusor-code/tests/smoke.rs`:
 
@@ -1201,7 +1240,9 @@ The "No" row and `--no-trust`. The rules shown. The guard. The remembered row an
 - **A folder with an allow rule or a mode is never asked about in this part,** and the text of the question promises nothing about later changes.
 - **A hostile folder's settings cannot pick a model, a provider or a looser mode:** 1a's `trust_gate` tests still pass.
 - `-p` is as today: `trust_gate.rs`'s existing tests, and 1a's pin, pass unedited.
-- The nine rig tests were run, and by whom.
+- The nine rig tests, and the eight the fix round added, were run, and by whom.
+- **A resize redraws the whole question.** In `ask.rs`'s `draw`, any change of size clears the window and makes the viewport again; `fits` counts the text.
+- **No launch that could delegate reaches `hash_policy_files` with a pipe in place:** `folder_settings_not_plain` is asked before `may_delegate` is set.
 
 ## Part 1b-3: the session without the folder's files
 
@@ -1292,7 +1333,7 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 
 ### Task 11: the resume, the nested repository
 
-`resumable` reads the session's journal. A `FolderFiles { loaded: false }` entry and a launch with the files, or no entry and a launch without, is exit 2 with the spec's line, the path shown safely. A journal that cannot be read counts as "with the files".
+`resumable` reads the session's journal. A `FolderFiles { loaded: false }` entry and a launch with the files, or no entry and a launch without, is exit 2 with the spec's line, the path shown safely. A journal that cannot be read is refused for both kinds of launch, with a line that says so (changed after the review: it used to count as "with the files"); a session with no journal, or none of these entries, counts as "with the files".
 
 `OnDemand::new` gets `Trusted.tree` as `nested_repositories` (D11): true for `--trust` and for a `dirs` entry, false for session trust.
 
@@ -1305,6 +1346,20 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 - `the_folder_files_entry_round_trips` (`crates/fusor-protocol/tests/serde.rs`).
 - `no_instruction_file_loads_on_demand_from_a_nested_repository` (`crates/fusor-config/tests/instructions.rs`): `vendor/lib/.git` and `vendor/lib/CLAUDE.md` exist. With `nested_repositories` false, a touch of `vendor/lib/src/a.rs` loads nothing from `vendor/lib` or below, and `vendor/CLAUDE.md` still loads. With true, it loads as today.
 - `status_says_the_folders_files_are_not_loaded` (`crates/fusor-tui/src/commands/tests.rs`, at the end of the file).
+
+### The fix round of 1b-3
+
+After the review of this part. The spec's lines 35 and 36 hold the two rulings.
+
+- **A folder's `.fusorignore` can only add** (line 35). `SessionIgnore::load_adding_only` (`fusor-git/src/fusorignore.rs`) compiles the person's file and the folder's apart, the folder's without its `!` lines, and a path is listed when either lists it; `dropped_negations` counts the lines dropped. `prepare_resuming` calls it for `Folder::Without` and `SessionIgnore::load`, unchanged, otherwise. Tests: four in `fusor-git/tests/fusorignore.rs`, and `a_folders_fusorignore_can_only_hide_more_without_the_folders_files` (`trust_gate.rs`).
+- **A person-scope instruction read that resolves inside the folder is skipped** (line 36). While the project root is not trusted, `load_launch_instructions` gives its loader a `Shut` (`fusor-config/src/instructions.rs`): the resolved root, and the person's configuration directories inside it. The loader's `read` and `imports.rs`'s `import` ask it about each resolved path before anything is opened, and a skip is a `FolderSkip` in `ParseReport::folder_skips`. Tests: four in `fusor-config/tests/instructions.rs`, and `a_persons_instruction_files_bring_in_no_folder_file_without_the_folders_files` (`trust_gate.rs`).
+- **What was left out is said.** `fusor-code/src/no_files.rs` (new) builds one line for each skip and one for dropped `!` lines. `prepare_resuming` prints them and adds them to `FirstRun.notes`. Test: `what_a_session_without_the_folders_files_left_out_is_among_the_first_notes` (`launch.rs`).
+- **The resume note is escaped.** `fusor_agent::tag_escaped` is `env_facts`'s escape made public, and `fusor_tui::resume::cwd_note` applies it to both directory names. `env_facts` adds one clause when it wrote an entity, so the model can read the name back; any other path is sent as before.
+- **A new session loads nothing on demand:** `a_new_session_without_the_folders_files_loads_nothing_on_demand` (`trust_gate.rs`), with a `--trust` run of the same fixture as its control.
+- **The home directory's line is a first note of the chat too** (`first_run::broad_note`), and `Started without this folder's files…` is printed only by a launch that started, so a refused `--no-trust --continue` does not say it. Tests: `the_home_directory_starts_without_a_question_and_says_why` and `a_refused_continue_does_not_say_it_started_without_the_folders_files` (`terminal/trust.rs`).
+- **The not-trusted line names `--no-trust`:** `` … Run `fusor trust /path` to trust it, pass --trust to trust it for this run only, or pass --no-trust to start without its files. `` `print_mode_never_asks_and_exits_3` and two terminal tests pin the new text.
+- **After the lead's rulings on the fix round.** `Shut::new` gives none for a root too broad to trust, so the home directory's session loads the person's own files, imports and links as before. A skip is no longer in `file_errors`, so it does not bring the general line; `fusor config report` adds `folder_skips_as_errors` to its list. `cwd_note` is the chat's rendering, with the names as they are, and `cwd_system_note` is the escaped one for the system block. `-p --no-trust` prints its line once the launch is past its checks. Tests: `a_project_too_broad_to_trust_shuts_none_of_the_persons_files`, `a_persons_configuration_directory_inside_an_ordinary_project_is_still_the_persons`, `a_session_in_the_home_directory_loads_the_persons_own_files_wherever_they_are_kept`, `print_mode_says_it_runs_without_the_folders_files_only_past_its_usage_checks`.
+- **After the re-review and the bot's review.** `Shut::holds` walks a person-scope path a link and a component at a time (`ReadFs::read_link`) and holds it when any step is inside the root; the own-directory exception is gone. `folder_files_notice` keeps three states of a journal apart and refuses an unreadable one both ways. The picker's `height` is counted at each width and `frame` asks for a larger window when it does not fit. The resume note for the model carries the first message's clause. The trust-file error names `--no-trust`. The terminal rig makes its Fusor home mode 0700.
 
 ### Verifying 1b-3
 
@@ -1343,8 +1398,7 @@ The rules shown. The guard. The remembered row. The rest of the spec's step 4: t
 
 | File | Change |
 | --- | --- |
-| `crates/fusor-config/src/accepted.rs` | `new_rules`, `removed_rules`. 3 tests more in `tests/accepted.rs`. |
-| `crates/fusor-git/src/tracked.rs` (new), `src/lib.rs` | `tracks`, and its export. Three tests. |
+| `crates/fusor-config/src/accepted.rs` | `new_rules`, `removed_rules`; `counted()` over all three files; `shown()` with the mode first and the rules broadest first. Five tests more in `tests/accepted.rs`. |
 | `crates/fusor-config/src/fs.rs`, `src/lib.rs` | `OnceFs`, and its export. 2 tests. |
 | `crates/fusor-code/src/first_run.rs` | `Accepted`, `accept`, `load_checked`; the question's second form; the question in a folder with rules. 9 tests. |
 | `crates/fusor-code/src/headless.rs` | `LoadOptions`; `policy_loader` loads through `load_checked`. Six tests in its module. |
@@ -1353,26 +1407,21 @@ The rules shown. The guard. The remembered row. The rest of the spec's step 4: t
 | `crates/fusor-tui/tests/terminal/trust.rs` | 3 tests. |
 | `README.md`, `SECURITY.md`, `CHANGELOG.md` | The rules in the question; what a change during a session does. |
 
-### Task 12: the comparison, and git's answer
+### Task 12: the comparison
 
-Build `new_rules`, `removed_rules`, `tracks`, `Accepted` and `accept` as "The folder's rules and the accepted rules" gives them.
+Build `new_rules`, `removed_rules`, `Accepted` and `accept` as "The folder's rules and the accepted rules" gives them. No git command is run: all three settings files count (the spec's line 38).
 
 **Failing tests first.** In `crates/fusor-config/tests/accepted.rs`:
 
 - `a_rule_moved_to_another_file_is_the_same_rule`: `new_rules` after the move is empty.
 - `two_rules_that_differ_in_a_hidden_character_are_two_rules`: one allow text with U+200B and one without: `new_rules` gives one.
 - `a_changed_mode_is_a_new_rule_and_a_removed_rule_is_not`.
-
-In `fusor-git`, with a repository made in a temporary directory:
-
-- `an_untracked_file_is_not_tracked_and_a_committed_one_is`.
-- `outside_a_repository_nothing_is_tracked_and_git_is_not_run`: `PATH` holds only a `git` that writes a marker; no marker.
-- `a_git_that_fails_counts_the_file_as_tracked`: with a `git` on `PATH` that exits 128, and with one that cannot be started, `tracks` is true. Only exit 1 is "untracked".
+- `the_local_file_counts_like_the_other_two`, and `a_local_default_is_the_folders_mode_and_hides_the_one_below_it`: a `default` in the local file is the folder's mode, so nothing is shown or accepted, and taking the local file away makes the mode below it new.
 
 In `first_run.rs`'s module:
 
 - `the_rules_accepted_are_the_rules_the_question_drew`: `accept` is given the drawn rules, a rule is then written to the folder's file, and the accepted set does not hold it.
-- `an_untracked_local_file_is_left_out_of_the_accepted_rules`: in a real repository.
+- `the_local_settings_file_is_accepted_and_guarded_like_the_other_two`: in a real repository that does not track the file.
 
 ### Task 13: the guard
 
@@ -1394,7 +1443,8 @@ In `headless.rs`'s module. Each builds the loader for a temporary folder, calls 
 - `a_rule_removed_during_a_session_is_applied`: the second policy lacks the rule.
 - `a_mode_changed_during_a_session_is_not_applied`: it is an error.
 - `a_rule_moved_to_another_file_during_a_session_is_applied`.
-- `an_untracked_local_file_is_outside_the_guard_and_a_tracked_one_is_inside`: with `local` false a new rule in the local file is applied, as today; with `local` true it is refused.
+- `a_rule_added_to_an_untracked_local_file_is_not_applied`, and the four ways a repository can own a local file that git calls untracked: `a_local_file_that_a_checkout_adds_is_under_the_guard`, `a_local_file_tracked_under_another_letter_case_is_under_the_guard`, `a_local_file_behind_a_tracked_link_is_under_the_guard`, `a_local_file_in_a_submodule_is_under_the_guard`.
+- `a_rule_that_lands_before_delegation_starts_exits_2` (and nothing is told), and `a_rule_that_lands_after_delegation_started_is_told_to_the_person`.
 - `a_session_with_nothing_accepted_has_no_guard`: `accepted` is `None`, as it is without the folder's files and for a folder trusted by `fusor trust`; a new rule in the folder is not an error.
 
 In `launch.rs`'s test module: `a_first_build_that_meets_the_guard_says_to_run_fusor_again_and_exits_2`, for the launch's own load and for the first build.
@@ -1418,7 +1468,7 @@ command and set no permission mode today. If that changes, Fusor asks before
 using them.
 ```
 
-**The second form,** copied from the spec, in a folder whose settings carry rules:
+**The second form,** in a folder whose settings carry rules:
 
 ```
 Do you trust the files in this folder?
@@ -1426,10 +1476,9 @@ Do you trust the files in this folder?
   /Users/you/src/app
 
 This folder's settings would let Fusor act without asking you:
-
-  allow rule        Bash(npm run deploy:*)       .claude/settings.json
-  allow rule        Bash(python3 *)              .claude/settings.local.json
   permission mode   acceptEdits                  .fusor/settings.json
+  allow rule        Bash(python3 *)              .claude/settings.local.json
+  allow rule        Bash(npm run deploy:*)       .claude/settings.json
 
 A command an allow rule approves runs with no question, and can run code
 from this folder. Fusor will also load the folder's instruction files, and
@@ -1442,8 +1491,9 @@ the model reads them as your own instructions. Trust only code you know.
 No row is marked. Press ↑ ↓ or 1 to 3, then Enter.
 ```
 
-- The rules are `rules.shown()`: the local file always counts here, since no git is run before the answer. Each text goes through `shown_rule`. The mode is Fusor's own word. Five rows at most, then `and 7 more` with the real count.
-- Any rule gives the second form, with `marked: None`. No rule gives the first, with the mark on the first row.
+- The rules are `rules.shown()`, from all three files. Each text goes through `shown_rule`. The mode is Fusor's own word and has its own row, first. Then every broad rule (`Breadth::Bare`, shown as the bare name, `Breadth::Wild` and `Breadth::Path`) on a row of its own, however many. Then five specific rows at most (`RULES_SHOWN`), then one line that counts the other specific rules, names their files and says to read them: `and 3 more, in .claude/settings.json and .claude/settings.local.json. Read those files before you answer.` The file names are `PROJECT_SETTINGS_FILES`' own.
+- **No blank line follows `This folder's settings…`.** With it, the tallest question short rules can make (a launch from below the folder, a mode, five rules, and a count line that names three files and wraps) is 25 lines at 80 columns and would ask for a taller window on a 24-row terminal. Without it that case is exactly 24.
+- Any rule gives the second form, with `marked: None`. No rule gives the first, with the mark on the first row, unless a settings file could not be read: then no row is marked either, and the file's line reads `fusor: FILE in this folder could not be read (WHY). Fusor skips it, and will not apply a rule from it if it can be read later.`
 - After "this session", `accept` gets these same rules.
 
 **Failing tests first,** in `first_run.rs`'s module:
@@ -1451,7 +1501,8 @@ No row is marked. Press ↑ ↓ or 1 to 3, then Enter.
 - `a_folder_with_an_allow_rule_or_a_mode_shows_them_and_marks_no_row`: two folders, one for each kind; each gives the second form and `marked: None`.
 - `the_rules_are_shown_cut_and_with_control_characters_replaced`: an allow rule of 200 characters holding `\x1b[2J`, a newline and U+202E: its row is 80 characters of text with `?` in their places.
 - `a_folders_env_is_not_shown_and_not_counted`: a folder with an allow rule and an `env` entry named `ENV-CANARY` with the value `SECRET-CANARY`: neither word is in any line.
-- `more_than_five_rules_are_counted`: twelve rules give five rows and `and 7 more`.
+- `more_than_five_rules_are_counted`: twelve rules give five rows and the count line, `and 7 more, in .claude/settings.local.json. Read that file before you answer.`
+- `five_harmless_rules_cannot_hide_a_mode_or_a_broad_rule`, `the_broadest_rules_are_drawn_ahead_of_the_narrow_ones`, `the_count_line_names_the_files_the_other_rules_are_in` (the tallest case is 24 lines), `a_file_that_could_not_be_read_leaves_no_row_marked`.
 - `the_first_form_says_fusor_asks_if_that_changes`: the whole text.
 
 In `crates/fusor-tui/tests/terminal/trust.rs`:
@@ -1460,11 +1511,25 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 - `a_folder_allow_rule_does_not_apply_after_no`, now through the "No" row.
 - `clear_after_the_folder_gained_a_rule_says_to_run_fusor_again`: session trust, then a rule written to `.claude/settings.json`, then `/clear`: the guard's line, and exit 2.
 
+### The fix round of 1b-4
+
+After the review of this part, which found two major and six minor problems. The spec's lines 38 and 39 hold the two rulings; where this section and the text above differ, this section is what was built.
+
+- **The local settings file is guarded like the other two** (line 38). `fusor-git/src/tracked.rs` and `tracks` are gone, and so is `Accepted.local`: `FolderRules::counted()` takes no argument and counts all three files, and no git command is run for the trust decision. Parts 1c-1 and 1c-2 therefore reuse no answer of git's: the record, the launch check and the change question count the same three files. Tests: `the_local_settings_file_is_accepted_and_guarded_like_the_other_two` (`first_run.rs`); in `headless.rs`, in place of `an_untracked_local_file_is_outside_the_guard_and_a_tracked_one_is_inside`, the plain case and the review's four (`a_rule_added_to_an_untracked_local_file_is_not_applied`, `a_local_file_that_a_checkout_adds_is_under_the_guard`, `…tracked_under_another_letter_case…`, `…behind_a_tracked_link…`, `…in_a_submodule…`); `a_local_settings_file_the_model_wrote_approves_nothing_after_clear` (`terminal/trust.rs`).
+- **The mode always, the broadest rules first, the files named** (line 39). `FolderRules::shown()` gives the mode first and the allow rules by `breadth`; `trust_question` draws the mode's row outside `RULES_SHOWN`, and the count line names the files. Tests: `the_rules_are_shown_broadest_first_whatever_order_the_folder_wrote_them_in` (`tests/accepted.rs`); `five_harmless_rules_cannot_hide_a_mode_or_a_broad_rule`, `the_broadest_rules_are_drawn_ahead_of_the_narrow_ones`, `the_count_line_names_the_files_the_other_rules_are_in` (`first_run.rs`); `five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal`.
+- **A rule that lands before delegation starts exits 2, with one line.** `start_delegation` maps `SupervisorError::Policy` with the guard's reason through `first_run::launch_failure`. The loader tells the person of a refused rebuild only once delegation has started (`Accepted.started`, set by `start_delegation`), so the launch's line is the only one. Tests: `a_rule_that_lands_before_delegation_starts_exits_2`, `a_rule_that_lands_after_delegation_started_is_told_to_the_person`.
+- **After the review bot's two findings on the pull request.** (1) No broad rule is ever behind the count line: `breadth` classes each allow entry, `trust_question` draws every `Bare` and `Wild` rule and caps only `Specific` ones, and a question taller than the window asks for a taller one. Tests: `a_rule_is_broad_when_it_is_a_bare_name_or_its_pattern_holds_a_wildcard` (`tests/accepted.rs`); `no_bare_name_is_ever_behind_the_count_line`, `every_wildcard_rule_is_drawn_and_only_specific_rules_are_counted` (`first_run.rs`); `thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough` (`terminal/trust.rs`). (2) An accepted mode that the folder drops, or makes stricter, is not refused and is said: `load_noting` returns a `ModeMoved`, and `mode_moved_line` gives the launch one line when the mode in force is no longer what the accepted folder mode gave (`Accepted.mode_said` keeps it to once). Tests: `a_folder_mode_dropped_after_it_was_accepted_leaves_the_persons_own_mode_and_says_so`, `a_folder_mode_made_stricter_after_it_was_accepted_applies_and_says_so` (`launch.rs`). (3) By a further ruling, a path rule is broad too: `Edit(src)` can name a directory, and the disk is not asked, so `Breadth::Path` rules are always drawn and only exact commands are capped. The trailing-`/` test of the first fix is gone, since every path rule is drawn. Tests: `every_path_rule_is_drawn_and_only_exact_commands_are_counted` (`first_run.rs`), and `Edit(src)` in the terminal test of the thirty rules. Not built: a line for a folder `deny` or `ask` rule that the folder drops. Those rules are outside the accepted set (`folder_rules` reads `allow` and `defaultMode` only), so a later part must count them before anything can be said.
+- **The blank line under `This folder's settings…` stays out.** It was weighed again after the review: the tallest ordinary question is exactly 24 lines at 80 columns without it and 25 with it, so the line would be the difference between fitting a 24-row terminal and not. `the_count_line_names_the_files_the_other_rules_are_in` pins the 24.
+- **After the merge with part 2b.** The order at a first run is the trust question (with the rules where the folder has them), the key step, the launch question, the defaults question. `a_folder_with_rules_answered_yes_meets_the_defaults_question_with_only_the_persons_pairs` (`terminal/models.rs`) holds it for a folder with rules that also names a `model`: no row of the defaults question is the folder's, and the accepted rule is in force in the chat. The way of `every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it` that is refused before the question reaches it with `TERM=dumb`, since a folder with rules is asked.
+- **A file that could not be read marks no row,** and its line says what a trusted load and the guard do. Tests: `a_file_that_could_not_be_read_leaves_no_row_marked`, `a_file_mended_after_the_question_was_drawn_brings_no_rule_in`.
+- **The launch's own load is pinned at the launch.** `the_launchs_own_load_stops_a_launch_whose_folder_gained_a_mode` (`launch.rs`) changes the folder between `accept` and the load through a test-only hook, `first_run::AFTER_ACCEPT`, and tells the two stops apart by the sandbox refusal (exit 4) that follows the load.
+- **A stricter mode applies.** `first_run::gained` leaves out a mode stricter than the accepted one by `mode_is_stricter`, and keeps the `plan` and `dontAsk` pair as new. Tests: `a_stricter_mode_added_later_applies_and_a_looser_one_is_refused`, `a_stricter_mode_does_not_excuse_a_new_allow_rule`.
+- **Trust from `--trust` is told to run without it.** `Accepted.by_flag`, `launch_failure(reason, by_flag)` and `told_line(by_flag)`. Tests: `the_guards_lines_say_to_run_without_the_flag_when_the_flag_gave_the_trust`, `a_session_trusted_by_the_flag_is_told_to_restart_without_it`.
+
 ### Verifying 1b-4
 
 ```
 cargo test --locked -p fusor-config
-cargo test --locked -p fusor-git --lib tracks
 cargo test --locked -p fusor-code --bin fusor during_a_session
 cargo test --locked -p fusor-code --bin fusor first_run
 cargo test --locked -p fusor-code --test trust_gate
@@ -1484,7 +1549,7 @@ Storing the rules. The remembered row. `fusor-policy`.
 
 - `git diff --stat` shows no file under `crates/fusor-policy`, and `Cargo.lock` is unchanged.
 - `folder_rules` returns values and nothing reads them into a `MergedSettings`.
-- `tracks` is called from one place, `accept`, after trust, and not from `policy_loader`.
+- No git command is run for the trust decision: `git diff --stat` shows no file under `crates/fusor-git`.
 - `accept` after a question reads no file of the folder: it is given the rules the question drew.
 - **No load of the folder's settings is unchecked.** `grep -rn 'load_settings(' crates/fusor-code/src` shows it called from `load_checked`, from tests, and from two places that hold no accepted rules: `config_cmd.rs` (until 1c-2) and `setup.rs`, which loads no folder file. `launch.rs` and `headless.rs` no longer call it. In `load_checked` the check and the load read through one `OnceFs`.
 - The loader's error text and the told line hold no text from the folder.
@@ -1561,6 +1626,24 @@ fusor: --trust names /x, but this session runs in /y.
 
 - `trust_with_a_path_must_name_this_folder`: the folder itself, by `--trust PATH` and by `--trust=PATH`, runs; a directory above it runs; a sibling is exit 2 with the line; the home directory is exit 2; a path that does not exist is exit 2.
 - The existing `trust_flag_grants_one_run_without_persisting` and `trust_flag_refuses_the_home_directory` pass unchanged.
+
+### The fix round of 1c-1
+
+After the review of this part, which found one major and six minor problems. Where this section and the text above differ, this section is what was built.
+
+- **The home rule, as built.** A Fusor home that group or others can write, or that another user owns, is refused (`TrustError::Insecure`) only when it holds a `trust.json`, or when Fusor is about to write one or take the lock: `read_file` checks the directory only once the file exists, and `lock_within` and `update` check it before every write. Before this part, `load` checked the directory whether or not the file was there, so a hand-made `~/.fusor` with mode 0775 stopped every launch. A missing file grants nothing, so nothing is trusted from such a home either way.
+- **The warning.** Settings (a provider's base URL among them) are read from that directory all the same, so every launch of a session says one line when `TrustStore::open_home` finds it open: `main` prints it on stderr before anything else (`trust_cmd::warn_about_home`), for `-p` and for the chat, and `prepare_resuming` puts it first among the chat's first notes, since the first screen clears stderr. No launch is stopped and no exit code changes. The directory in the `chmod 700` command is one word for a POSIX shell (`shell_word`): the name is made safe for the terminal first and then single-quoted when it holds anything a shell reads, so pasting the command runs nothing else, and a name that held a control character names no directory. `fusor trust`, `setup`, `stats`, `config` and `land` do not say it. Tests: `a_fusor_home_others_can_write_is_said_at_every_launch_and_stops_none`, `a_fusor_home_shown_in_the_warning_is_shown_safely` (`trust_gate.rs`); `a_fusor_home_others_can_write_is_the_first_of_the_chats_first_notes` (`launch.rs`); `a_home_others_can_write_or_that_someone_else_owns_is_open` (`trust.rs`).
+- **`--forget` forgets the folder named and its project root.** A saved folder can stop being a project root: `fusor trust` in a folder P with no `.git` saves P, and a `.git` that appears in a directory A above it moves the root to A. `--forget` then looked only for A, said `A was not remembered`, and P's entry stayed and kept everything below P trusted. `trust_cmd::forget` now forgets the project root found from DIR and, when it is another path, the resolved DIR itself, and prints one line for each: `Forgot /a.` or `/a was not remembered.` The `still trusted through` line is said once, for the project root, or else for DIR when only DIR is still covered. So `fusor trust --forget sub` in a project prints two lines where it printed one. Test: `forget_removes_a_saved_folder_that_is_no_longer_a_project_root`.
+- **A folder that is gone is found however its path is typed.** `trust_cmd::as_stored` walks the path from the root as the kernel does: each part that exists is resolved before the next is applied, so a `..` after a link climbs from where the link leads (`/work/link/../gone`, with the link to `/other/child`, is `/other/gone` and not `/work/gone`), and `/tmp/x/gone` finds a stored `/private/tmp/x/gone`. From the first part that does not exist, `.` and `..` are taken out as written, and a `..` with no missing part before it climbs the resolved part. The line names the stored path. Tests: `forget_finds_a_missing_folder_however_its_path_is_typed`, `forget_follows_a_link_before_the_dots_after_it` (the review bot's case). No other path in `trust_cmd.rs` or `trust.rs` is cleaned as written: the folder named, the project root, `--trust PATH` and every lookup go through `canonicalize`, and a stored path with `..` in it makes the file corrupt.
+- **The lock file must be the person's alone.** `check_lock` looks at the open handle: a `trust.lock` owned by another user, or with any group or other bit (`mode & 0o077`), is `TrustError::InsecureLock` and nothing is written, since whoever can open the file can hold the lock. Its one line names `chmod 600`. `Busy` now reads `waited 5 seconds for the lock on <path>: another fusor may be writing, so try again; if none is running, remove <path>`. Tests: `a_lock_file_others_can_read_or_write_is_refused_with_its_fix`, `a_busy_lock_names_a_next_step`, `a_lock_file_that_is_a_link_is_not_followed` (`tests/trust.rs`); `a_lock_file_others_can_open_stops_a_write_with_one_line_and_its_fix` (`trust_gate.rs`).
+- **One folder recorded twice makes the file corrupt.** Two `folders` keys that are one path (`/a/b` beside `/a/b/`, `/a//b` or `/a/./b`) are refused: which record a person meant is not known. **A key repeated letter for letter is not seen:** `serde_json` keeps the last one before `parse` sees the object, and telling would take a deserialiser of our own, which needs `serde` as a dependency of `fusor-config`. So a repeated `dirs`, `folders` or `content` key, and a `folders` path repeated exactly, are last-one-wins, as before. Test: `a_folder_recorded_twice_makes_the_file_corrupt`.
+- **`--list` says `unreadable`.** A path whose state cannot be told (a directory above it cannot be searched), and a record with a settings file that is there and was not read (`FolderRules::unread`), are labelled `unreadable`, not left blank. `new rules` wins when both hold. A `dirs` entry's settings are still not read. Test: `list_marks_a_record_whose_folder_or_settings_cannot_be_read`.
+- **Tests that kill six mutants:** a `trust.json` that is a pipe, loaded with a time limit (`a_trust_file_that_is_a_pipe_is_an_error_and_is_never_waited_on`: the `O_NONBLOCK` open and the regular-file check); a record past the cap in the file (`a_record_past_the_cap_makes_the_file_corrupt`); a `trust.lock` that is a link (`O_NOFOLLOW`); and `check_directory`, `check_file` and `check_lock` take the effective uid, so `a_directory_a_file_or_a_lock_owned_by_someone_else_is_refused` passes another.
+- **Files beyond the table above:** `crates/fusor-code/src/launch.rs` (the first note and its test), `SECURITY.md` and `CHANGELOG.md`. `main.rs` gained the warning's call.
+- **Known limits, not fixed.**
+  - A build before this one ignores `folders` records and drops them at its next write. It takes no lock, so its write can land between this build's read and rename and one of the two changes is lost. And it writes from its own copy, so it can write back an entry this build forgot.
+  - Only the mode bits and the owner are read. An ACL that lets another user write the Fusor home, `trust.json` or `trust.lock` is not seen.
+  - With umask 002 a hand-made `~/.fusor` is 0775, and the warning is then said at every launch until `chmod 700`.
 
 ### Verifying 1c-1
 
@@ -1676,7 +1759,7 @@ fusor: the settings in /Users/you/src/app gained rules since you trusted it, and
 - `a_rule_moved_to_another_file_asks_nothing`.
 - `a_changed_mode_is_a_new_rule`.
 - `a_remembered_folder_that_grows_past_the_cap_asks`.
-- `an_untracked_local_settings_file_is_not_in_the_accepted_rules_and_a_tracked_one_is`: in a real repository.
+- `the_local_settings_file_is_in_the_accepted_rules_tracked_or_not`: in a real repository, once untracked and once committed; its rule is in the record and a rule it gains is new (the spec's line 38).
 - `a_folder_trusted_by_fusor_trust_is_never_checked_for_rules`: a `trust.json` written by hand with `dirs` alone, for the folder and for a directory above it. A new allow rule in the folder asks nothing in the chat's check, stops nothing in `-p`, and writes nothing.
 - `a_remembered_folders_view_loads_its_instruction_files`: the view of a `Folder` result says `Trusted` for the folder and for a path below it.
 
@@ -1709,9 +1792,9 @@ The settings in /Users/you/src/app gained rules since you trusted it.
 No row is marked. Press ↑ ↓ or 1 to 4, then Enter.
 ```
 
-- It lists the new rules and only those, each with the file it is in now, made safe and cut as in the first question: five rows, then the count.
+- It lists the new rules and only those, each with the file it is in now, made safe, cut and ordered as in the first question: a new mode on its own row, then every new broad rule (bare, wildcard or path), then five rows of new specific rules, then the count line that names their files.
 - The removed line is left out when none was removed. It reads `2 rules were removed.` for more than one.
-- Row 1 replaces the record with the rules the question drew: the ones the launch check read, counted with git's answer. The folder is not read again for it. It is not offered, with the cap's reason, when those rules pass the cap.
+- Row 1 replaces the record with the rules the question drew: the ones the launch check read, counted from all three files. The folder is not read again for it. It is not offered, with the cap's reason, when those rules pass the cap.
 - Row 2 is session trust: `Folder::With`, `how: Session`, `tree: false`, with the rules the question drew as its accepted set. That set is in memory and has no cap, so the row is offered where row 1 is not. It says `Trusted /Users/you/src/app for this session.`
 - Row 3 is `Folder::Without`.
 - Rows 2 and 3 leave the record as it was, so the next launch asks again.
@@ -2003,23 +2086,26 @@ Saving anything. ChatGPT sign-in: when its step 5 lands, the key step and this q
 
 ### Task 26: the one writer
 
-`write_pairing(fusor_dir, lead, sidekick) -> Result<(), NotSaved>` is the only code that writes `~/.fusor/settings.json`.
+`write_models(fusor_dir, lead, sidekick) -> Result<(), NotSaved>` is the only code that writes `~/.fusor/settings.json`. Each role is optional: a role given `None` is left byte for byte as stored. `write_pairing` is the same call with both roles, for the defaults question.
 
 - **What it writes:** `lead.model` and `sidekick.model`, each a full `provider:model` reference.
-- **The merge:** every other key in the file is kept. A `lead` or `sidekick` that is not an object is replaced by one, as today (`setup.rs:359` to `365`).
+- **The merge:** every other key in the file is kept, in the file's order. A `lead` or `sidekick` that is to be written and is present and not an object is refused and named (as built, after the review: `main` replaced it): the file is left whole and the error is `NotSaved::KeyNotAnObject`.
 - **The directory:** made with mode 0700 when missing.
 - **The mode:** a new file gets 0600. An existing file keeps its mode.
 - **The write:** `credentials::write_whole` (`credentials.rs:144`): a temporary file beside the target, synced, renamed over it.
-- **A link:** a linked file is resolved and the write replaces the file the link names, as today (`setup.rs:345`) and as the spec says (R4).
-- **Never:** a file in the folder, or `~/.claude/settings.json`.
+- **A link:** a linked file is resolved and the write replaces the file the link names, whatever file that is, as today (`setup.rs:345`) and as the spec says (R4). A link that names no file is replaced by a new file, as today.
+- **Never:** a file in the folder, or `~/.claude/settings.json`, unless the person's own link names it.
 - **The read:** the writer reads the file when it writes. It is never given the settings the launch loaded, which can be minutes old after a question. It takes no lock, for the reason in "One read for a check and its use": the later of two answers stands, and no other key is lost between two Fusor writers.
-- **When it cannot write:** the file is left as it was. A file that is not a JSON object gives `NotSaved::NotAnObject`; any other failure gives `NotSaved::Io`. The choice still applies to this session.
+- **When it cannot write:** the file is left as it was. A file that is not a JSON object gives `NotSaved::NotAnObject`; a `lead` or `sidekick` that is not an object gives `NotSaved::KeyNotAnObject` with its name (`Not saved: lead in ~/.fusor/settings.json is not an object. Fix or remove it, and Fusor will ask again next time.`); any other failure gives `NotSaved::Io`. The choice still applies to this session.
+- **`fusor setup` and saved models (as built, after the review; the spec's owner line 37):** setup keeps a saved `lead.model` and `sidekick.model` that can run (a working key, a price row, a provider in this build), exactly as stored, and writes only a role it changes. It checks a kept model against its provider's model list as it checks the recommended pair: retired or not offered is said, nothing is written, exit 1. A key whose check got no answer is unknown: a saved model at that provider is kept and said to be unchecked. A role with no saved model is filled with the recommended one. A saved model that cannot run is replaced and said when the recommended one goes to the same destination; where it goes elsewhere interactive setup asks one yes/no question, default No, and `--non-interactive`, or a No, keeps the saved model, says the reason and the fix, writes nothing and exits 1.
 
 **Failing tests first,** in `defaults.rs`:
 
 - `a_new_settings_file_is_0600_and_an_existing_one_keeps_its_mode`.
 - `the_writer_keeps_other_keys_and_writes_through_a_link`: the moved link test, plus a second key kept.
 - `the_writer_leaves_a_file_that_is_not_an_object`: `[]` and `{not json`: the bytes are unchanged and the error is `NotAnObject`.
+- `the_writer_leaves_a_file_whose_lead_or_sidekick_is_not_an_object` and `a_role_that_is_not_written_is_left_as_stored` (added after the review).
+- `a_dangling_link_is_replaced_by_a_new_file` (added after the review).
 - `the_writer_makes_the_directory_0700`.
 - `the_writer_replaces_the_file_whole_and_leaves_no_temporary_file`: the moved test.
 - `setup_writes_pairing_and_credentials_0600` (`crates/fusor-code/tests/setup.rs:128`) passes unchanged: the mode it checks is the credentials file's. No test pins 0644 for the settings file.
@@ -2061,7 +2147,7 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter.
 - The questions are asked through `Prechat::ask`.
 - **Not saved:** `Not saved: ~/.fusor/settings.json is not a JSON object. Fix it, and Fusor will ask again next time.` (or D27). The session uses the pick.
 - **A session that cannot delegate** is still asked, and says its lead-alone line after.
-- **Never asked** in `-p`, with no terminal, or when the keys can run no pair.
+- **Never asked** in `-p`, with no terminal, with `TERM` unset, empty or `dumb`, after the first chat of a launch, or when the keys can run no pair. A session without the folder's files is asked as any other.
 
 **Failing tests first,** in `defaults.rs`, with a scripted answer source:
 
@@ -2098,7 +2184,7 @@ Integrator only: `cargo test --locked --workspace`; `cargo deny check`; `node --
 
 ### Out of scope for 2b
 
-The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion`. Setup's wording.
+The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion`. Setup's wording where nothing is saved.
 
 ### How the reviewer checks 2b
 
@@ -2107,7 +2193,7 @@ The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion
 - The rows are built from the keys, the price table and `pairings`. `defaults_question` takes no settings value that a folder's file can set.
 - A new destination's question cannot be skipped: there is no path from Enter on such a row to `write_pairing` but through it.
 - `write_pairing` takes model references from a row and reads the file itself: no caller passes it settings loaded earlier.
-- `fusor setup` prints what it printed: its tests were not edited.
+- `fusor setup` prints what it printed where no model is saved: the tests it had were not edited. With a model saved it follows the rule in Task 26.
 
 ## Safety checks the reviewer can run on the whole unit
 
@@ -2164,7 +2250,6 @@ The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion
 - **An older build** resumes a session that was started without the folder's files as if it had them, when the folder is trusted there: it cannot read the new journal entry and falls back as it does for any journal it cannot read (`launch.rs:701`).
 - **A link that is pointed at a stored login credentials file between the refusal and the open.** `StdFs::read` checks the path and its resolved form and then opens the path again (`fs.rs:56` to `73`), and `read_bounded` makes the same refusal before its one open. This is today's code for every file Fusor reads, and this plan does not change it. The lead is told.
 - **Two key steps that finish in the same instant** can lose one typed key, and a key that another process changes just after it was stored is used untested. Both are as `fusor setup` is today.
-- **A local settings file that a pull adds during a session** is outside the guard when git said "untracked" at launch, because the spec keeps git's first answer.
 - **`fusor setup` leaves the terminal as it does today** if it is killed while its hidden prompt is up. Only the launch's key step is covered by the listener.
 - **The lines a trust question leaves appear twice:** in the scrollback, and as the chat's first notes (D7).
 - **A command that a folder's allow rule approves can write `trust.json`.** The spec says so and designs no guard (its open question 1).

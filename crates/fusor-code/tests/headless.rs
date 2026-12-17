@@ -70,6 +70,33 @@ fn p_no_delegate_warns_only_if_land_was_given_and_still_runs() {
 }
 
 #[test]
+fn print_mode_asks_nothing() {
+    use std::os::unix::fs::MetadataExt;
+
+    let env = Env::git(&[]);
+    // Only the local mock endpoints are configured. No default has been saved.
+    let path = env.fusor_dir().join("settings.json");
+    let before = fs::read(&path).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"hello\n");
+    let err = stderr_of(&out);
+    assert!(!err.contains("Pick the models"), "{err}");
+    assert_eq!(
+        line_starting(&err, "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        fs::metadata(path).unwrap().ino(),
+        file.metadata().unwrap().ino()
+    );
+    assert!(!env.repo_path().join(".fusor/settings.json").exists());
+}
+
+#[test]
 fn print_mode_has_no_banner() {
     let env = Env::new();
     env.write_fusor_settings(json!({"launchBanner": "animated"}));
@@ -1429,6 +1456,173 @@ fn credentials_file_readable_by_group_is_refused() {
     assert!(err.contains("chmod 600"), "{err}");
     assert!(!err.contains(TEST_KEY), "{err}");
     assert!(env.requests().is_empty());
+}
+
+#[test]
+fn print_mode_keeps_its_text_for_an_openai_key_alone() {
+    let env = Env::new();
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        line_starting(&stderr_of(&out), "fusor: an OpenAI key"),
+        "fusor: an OpenAI key alone cannot run the lead: set ANTHROPIC_API_KEY too (Opus 5.5 \
+         leads, GPT-6 Luna is the sidekick), or OPENROUTER_API_KEY for both, or run `fusor setup`"
+    );
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
+fn print_mode_keeps_its_exit_2_for_a_missing_key() {
+    let env = Env::new();
+    let out = env
+        .fusor()
+        .args([
+            "-p",
+            "hello",
+            "--trust",
+            "--model",
+            "openai:gpt-6-luna",
+            "--no-delegate",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        line_starting(&stderr_of(&out), "fusor: set "),
+        "fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`"
+    );
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+}
+
+#[test]
+fn print_mode_keeps_its_exit_2_for_a_lead_with_no_price() {
+    let env = Env::new();
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--model", "claude-unpriced-9"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        line_starting(&stderr_of(&out), "fusor: no price"),
+        "fusor: no price for model `anthropic:claude-unpriced-9`: add it to ~/.fusor/prices.json"
+    );
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn no_key_is_reported_as_no_key_even_when_a_lead_is_named() {
+    let env = Env::git(&[]);
+    env.write_claude_settings(json!({"model": "fable"}));
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    // The named lead is Anthropic's, so the key asked for is the one that runs it.
+    assert_eq!(
+        line_starting(&err, "fusor: set "),
+        "fusor: set ANTHROPIC_API_KEY to an Anthropic API key, or run `fusor setup`"
+    );
+    assert!(!err.contains("sidekick"), "{err}");
+    assert!(env.requests().is_empty() && env.sessions().is_empty());
+}
+
+const NO_KEY: &str = "fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
+                      OPENROUTER_API_KEY, or run fusor setup.";
+
+#[test]
+fn no_key_names_the_key_of_the_provider_the_named_lead_needs() {
+    let env = Env::git(&[]);
+    let run = |args: &[&str]| {
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .args(["-p", "hi", "--trust"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        stderr_of(&out)
+    };
+    for delegate in [&["--no-delegate"][..], &["--land", "hold"]] {
+        let named = |model| run(&[&["--model", model][..], delegate].concat());
+        assert_eq!(
+            line_starting(&named("openai:gpt-6-luna"), "fusor: set "),
+            "fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`"
+        );
+        assert_eq!(
+            line_starting(
+                &named("openrouter:anthropic/claude-opus-5.5"),
+                "fusor: set "
+            ),
+            "fusor: set OPENROUTER_API_KEY to an OpenRouter API key, or run `fusor setup`"
+        );
+        // Nothing named, and a name that resolves to no provider: the general text.
+        for err in [run(delegate), named("unknown:x")] {
+            assert_eq!(line_starting(&err, "fusor: no provider key"), NO_KEY);
+            assert!(!err.contains("fusor: set "), "{err}");
+        }
+    }
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn no_key_is_reported_before_a_price_table_that_cannot_be_read() {
+    let env = Env::git(&[]);
+    fs::create_dir_all(env.fusor_dir()).unwrap();
+    fs::write(env.fusor_dir().join("prices.json"), "{not json").unwrap();
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert_eq!(line_starting(&err, "fusor: no provider key"), NO_KEY);
+    assert!(!err.contains("prices.json"), "{err}");
+    // With a key, the table's error is still what stops the run.
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(err.contains("prices.json"), "{err}");
+    assert!(!err.contains("no provider key"), "{err}");
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn print_mode_keeps_exit_2_for_a_named_lead_with_no_sidekick() {
+    let env = Env::git(&[]);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(RUN)
+        .args(["--trust", "--model", "openai:gpt-6-luna"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(
+        line_starting(&stderr_of(&out), "fusor: openai:gpt-6-luna"),
+        "fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. \
+         Name one with --sidekick-model, or pass --no-delegate to run the lead alone."
+    );
+    assert!(env.openai_requests().is_empty() && env.sessions().is_empty());
 }
 
 #[test]

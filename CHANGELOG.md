@@ -7,6 +7,175 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- A new chat offers to save a lead and sidekick when either default is
+  missing. Each pair shows its destinations and list rates. Fusor asks
+  again before adding a destination. Press Esc to decide on a later launch.
+  With `TERM` unset, empty or `dumb` Fusor does not ask this, and the chat
+  starts with the pair your keys give. On such a terminal a model that cannot
+  run stops the launch with one line and exit 2, where it used to draw a
+  question.
+- The chat and `fusor setup` create `~/.fusor/settings.json` with mode 0600
+  and keep the permissions of an existing file. A `lead` or `sidekick` in it
+  that is not an object is no longer replaced: nothing is written, and Fusor
+  says which of the two is not an object.
+- `fusor setup` no longer writes the recommended pair every time. It keeps a
+  saved `lead.model` and `sidekick.model` that can run with your keys, exactly
+  as they are stored, and writes only a role it changes.
+  - It checks a kept model against its provider's model list, and exits 1 if
+    the model is retired or not offered to your key, as it does for the
+    recommended pair.
+  - When a provider could not be reached, its key is not judged: a saved model
+    there is kept, and setup says it was not checked.
+  - A saved model that cannot run is replaced by the recommended one only when
+    that sends code to the same place. Otherwise setup asks first, and the
+    answer defaults to No. With `--non-interactive`, or after No, it keeps the
+    saved model, says why it cannot run and how to fix it, writes nothing and
+    exits 1.
+- A hangup during a chat, such as closing the terminal window, now ends the
+  chat as SIGTERM does: the terminal is restored and Fusor exits 130. Before,
+  the signal killed it. Closing the terminal during a turn no longer ends in
+  a panic.
+- When an interactive launch finds no provider key, Fusor asks for one with
+  hidden input. You can retry a refused key or press Enter to skip it. A
+  named lead can now work alone when your keys give no default sidekick.
+  Fusor asks only when its input, output and error output are all a terminal.
+  With only the error output redirected it exits 2 with one line saying that no
+  key was found and that the launch cannot ask. A hangup before the chat starts
+  restores the terminal and exits 129. A credentials
+  file that cannot be used stops the launch with code 1 before any key is asked for.
+- If a model can't run, interactive launch offers alternatives with their
+  destinations and list rates. Choose one for this session, enter a missing
+  key, or quit. Fusor leaves your saved models unchanged.
+- `fusor trust --list` prints one line for each saved path: the path, whether
+  the trust covers everything below it, and `missing`, `new rules` or
+  `unreadable` when that applies. `fusor trust --forget [DIR]` removes the
+  saved trust for DIR and for the project that holds it (the working directory
+  by default), prints one line for each path it removed or did not find, and
+  says when a directory above is still trusted. A project that no longer
+  exists can be named by its old path, however it is typed. `fusor trust DIR`
+  is unchanged.
+- `--trust` takes an optional path: `fusor -p PROMPT --trust PATH` runs only
+  when PATH is this project or a directory above it, and exits 2 otherwise.
+  The grant is still this project's tree, for one run.
+- Every change to `~/.fusor/trust.json` now holds `~/.fusor/trust.lock`, so
+  two Fusor processes cannot undo each other's changes. A write waits up to
+  5 seconds for the lock and then stops with one line. Fusor makes the lock
+  file with mode 0600, and refuses one that others can read or write. A Fusor
+  build before this one takes no lock: do not change trust with both at once.
+- A `~/.fusor` that group or others can write no longer stops every launch.
+  It is refused only when it holds a `trust.json` or when Fusor is about to
+  write one, as before. With no `trust.json` in it, a launch goes on and says
+  one warning line on error output and when the chat opens, naming the
+  directory, its mode and `chmod 700`. For a script: `-p` in an untrusted
+  project there still exits 3, with the warning and the not-trusted text in
+  place of the old refusal.
+- In an untrusted project, interactive Fusor offers **Yes, for this session only**,
+  **No, start without this folder's files** and **Quit**. If the project's
+  settings have allow rules or a non-default permission mode, the question
+  shows them and marks no row, so Enter alone does not trust the project. The
+  mode has a row of its own. Every broad allow rule follows, whatever order the
+  project wrote them in and however many there are: each bare tool name such as
+  `Bash` or `Write`, then each rule whose pattern has a wildcard, then each path
+  rule such as `Edit(src)`, which can name a directory. Up to five exact
+  commands come last, and a line counts the other exact ones and names the
+  files they are in. **Yes** accepts all of them, shown or not. A question
+  taller than the window asks for a taller window and takes no answer.
+  A settings file Fusor could not read is named in the question, and no row is
+  marked then either. Use `/status` to see how the project is trusted. A wrong `--permission-mode`, and a
+  wrong `--model` with `--resume`, still exit 2 before the question. Fusor does not
+  ask, and exits 3 as before, when `TERM` is unset, empty or `dumb`, or when error
+  output is not a terminal (`fusor 2>file`). The message it prints when a project
+  is not trusted now names `--no-trust` as well as `--trust`.
+- Session trust and `--trust` now hold a project to the allow rules and the
+  permission mode they accepted, in all three of its settings files:
+  `.claude/settings.local.json`, `.fusor/settings.json` and
+  `.claude/settings.json`. A new allow rule, or a mode that is not stricter
+  than the accepted one, is not applied. A launch that meets one (after the
+  question, on `/clear` or `/resume`, or in `-p --trust`) stops with exit 2 and
+  says how to review it. During a delegating session the policy rebuild is
+  refused: the previous policy stays, Fusor says so once in the chat or on
+  stderr, and new delegation waits until the files match again or you restart.
+  A removed rule, a rule moved between the three files and a stricter mode
+  apply with no question. `fusor trust DIR` still accepts future changes.
+- A permission mode the project drops after you accepted it leaves your own
+  mode in force, and a launch that meets the change says so in one line, as it
+  does when the project makes its mode stricter.
+- This covers your own `.claude/settings.local.json` too, tracked by git or
+  not. If you add an allow rule to it during a session, Fusor refuses it with
+  the same message until you start Fusor again and accept it. A model that
+  writes that file, after you approve the write, gains nothing by it.
+- When `--trust` gave the trust, those messages say to run Fusor without
+  `--trust` to review the new rule, since the same command would accept it
+  unseen.
+- `fusor --no-trust` and `fusor -p PROMPT --no-trust` start a session without the
+  folder's files, as the **No** answer does, even in a trusted project. Fusor
+  loads none of the project's settings or instruction files and runs no git
+  command at launch, and the lead works alone. With `-p`, `--land` is not needed,
+  and `fusor.delegation` is `off: this folder's files are not loaded`.
+  `--no-trust` cannot be combined with `--trust`. A session started this way can
+  be resumed only the same way, and one started with the folder's files only
+  with them. See SECURITY.md for what this session does not protect against.
+- A session whose journal cannot be read is no longer resumed: Fusor cannot tell
+  whether it was started with the folder's files, so `--resume`, `--continue` and
+  `/resume` refuse it with one line and exit 2, and the picker says so on its row.
+- The session picker counts its height again when the window's width changes, so
+  a long explanation under a row no longer pushes other rows out of view. In a
+  window too short to show it all, the picker asks for a larger window and takes
+  no answer but Esc.
+- When `~/.fusor` or its `trust.json` cannot be used, the message now names
+  `--no-trust` as well as `--trust`.
+- In your home directory, a directory above it or `/`, a bare `fusor` now starts
+  a session without the folder's files and says why, on error output and when the
+  chat opens. It used to exit 3. `--trust` there is still refused with exit 3.
+- In a session without the folder's files, the project's `.fusorignore` can only
+  hide more paths. Its lines that start with `!` are not applied, so it cannot
+  un-hide what `~/.fusor/fusorignore` hides, and Fusor says so in one line when
+  it drops any. A session that loads the project's files reads the two files as
+  before.
+- In a session without the folder's files that you chose (the **No** answer or
+  `--no-trust` in an ordinary project), your own instruction files cannot bring
+  the project's files in. A file under `~/.claude` (your `CLAUDE.md`, a rule, or
+  anything they import, however deep) that leads to a path inside the project,
+  or passes through the project on the way to another file (a link in the
+  project that points out of it), is not read, and Fusor names the file that
+  asked and the path, on error output and when the chat opens. This is so even
+  when your configuration directory is inside the project or links into it. `fusor config report` lists the same skips for a
+  project that is not trusted. This does not apply in your home directory, a
+  directory above it or `/`: there your own instruction files, their imports and
+  their links load as before, so an import of yours that points into a
+  repository below your home directory still loads.
+- The working directory that Fusor sends with your first message is now escaped:
+  `&`, `"`, `<` and `>` in it are written `&amp;`, `&quot;`, `&lt;` and `&gt;`
+  (a folder named `R&D` is sent as `R&amp;D`), a control character or a direction
+  mark is written `?`, and the line says so when it wrote one of the four. A path
+  with none of these is sent as before. The note that a resume from another
+  directory adds for the model is escaped the same way and says so too; the chat
+  shows the directory names as they are.
+- Fusor does not load a project settings file that is larger than 1 MiB or is
+  not a regular file, such as a pipe or a device, even in a trusted project.
+  `fusor config report` lists the errors. While one of the three project settings
+  files is like that, the lead works alone: Fusor says so in one line and
+  `/status` gives the reason. A file that turns into a pipe while a delegating
+  session runs can still stall that session.
+- When a trusted project's settings set `model`, `effortLevel`, `profile.level`,
+  `autoCompactEnabled` or `autoCompactWindow` and that value is the one in use,
+  Fusor names the setting, its value and the file at launch and on resume, and
+  the chat shows the line when it opens. `fusor config report` lists them too, as
+  `folder_cost_settings` with `--json`. The chat now also shows the line that
+  names a permission mode taken from the project.
+- A project's `autoCompactEnabled` that is not true or false, or
+  `autoCompactWindow` that is not a positive whole number, is skipped and listed
+  by `fusor config report`, so your own setting stays in use.
+- With no provider key, `fusor -p` now reports the missing key even when your
+  settings name a lead. When the lead you named belongs to a provider, the message
+  names that provider's key (for example `OPENAI_API_KEY`); otherwise it names the
+  keys that work. If the lead can run but the keys give no default sidekick, the
+  message explains how to run with `--no-delegate`. Each case still exits 2. A
+  lead that cannot run is now reported before a missing sidekick.
+- Outside a git repository or before its first commit, Fusor explains in one
+  line how to enable delegation. `/status` shows why delegation is off. Any other
+  reason keeps its `delegation off:` line, now printed as one line.
+  The `fusor.delegation` field in `-p` JSON keeps its full diagnostic.
 - A trusted folder can no longer change where Fusor sends your code. Fusor ignores
   its `lead.model` and `sidekick.model`. Its `model` can select another lead only
   at the same provider and, on OpenRouter, the same upstream vendor. When Fusor

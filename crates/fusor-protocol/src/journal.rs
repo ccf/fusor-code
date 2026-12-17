@@ -519,6 +519,11 @@ pub enum JournalEntry {
     ModeChanged {
         mode: String,
     },
+    /// Written once for a lead started without project settings and instructions.
+    /// Sessions without this entry started with the folder's files.
+    FolderFiles {
+        loaded: bool,
+    },
     /// A task, or the lead when there are no tasks, lost plan access.
     /// This stop applies only to the current run.
     PlanAccessStopped {

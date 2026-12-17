@@ -13,14 +13,14 @@ sidekicks' merged work reaches it only at the end of the run.
 - `--land in-place` runs the final gates on the merged work, then writes it
   into your working tree. `--land hold` runs the same gates and records the
   result as a held landing for you to apply later. With `-p`, choose one of
-  these modes unless you pass `--no-delegate`.
+  these modes unless you pass `--no-delegate` or `--no-trust`.
 - `--no-delegate` runs the lead alone, with no delegation tools or prompt.
   The lead edits your working tree directly. If you also pass `--land`, Fusor
   warns you and ignores it. The lead also runs alone outside a git repo, in a
-  repo Fusor does not support yet (a partial clone, a sparse checkout or
-  `core.autocrlf=true`), or when the first snapshot of your tree fails. Fusor
-  prints one line saying why, and the JSON result records it in
-  `fusor.delegation`.
+  repo with no commits, in a repo Fusor does not support yet (a partial clone,
+  a sparse checkout or `core.autocrlf=true`), or when the first snapshot of
+  your tree fails. Fusor prints one line saying why, and the JSON result
+  records it in `fusor.delegation`.
 - `--model ID` and `--sidekick-model ID` pick the lead and sidekick models,
   as an alias or `provider:model`. Without them, the lead is the `lead.model`
   setting in `~/.fusor/settings.json`, else Claude Code's `model` setting; the
@@ -42,6 +42,40 @@ Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
 a tasks root inside or around your repo or its own directories, and exits 2
 naming the setting to change.
 
+Fusor checks for a provider key before choosing models. With no key and no
+lead named, `-p` exits 2 and writes this line to stderr.
+
+```text
+fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run fusor setup.
+```
+
+With no key and a lead named by `--model` or your settings, the line names
+the key of that lead's provider, since that is the key the run needs. For
+`--model openai:gpt-6-luna` it is this line. A name that resolves to no
+provider gets the line above.
+
+```text
+fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`
+```
+
+If the lead can run but the keys give no default sidekick, a run that needs
+one also exits 2. With only an OpenAI key and `--model openai:gpt-6-luna`,
+you get this message.
+
+```text
+fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.
+```
+
+Outside a git repository or before its first commit, the run goes ahead
+without a sidekick. Fusor writes one of these notes to stderr and keeps
+the full reason in the JSON field `fusor.delegation`. A bare repository, or
+one git cannot read, keeps the `fusor: delegation off: <reason>` line.
+
+```text
+fusor: not a git repository, so the lead works alone (no sidekick). git init and a first commit turn delegation on.
+fusor: this repository has no commits yet, so the lead works alone (no sidekick). Make a first commit to turn delegation on.
+```
+
 Other flags that matter for an unattended run:
 
 - `--output-format text|json|stream-json`: the final message; one result object; or one
@@ -53,7 +87,53 @@ Other flags that matter for an unattended run:
 - `--permission-mode` takes `default`, `acceptEdits`, `plan`, `dontAsk` or
   `bypassPermissions`.
 - `--settings FILE` applies a settings file over user and project settings.
-- `--trust` trusts the project for this run only, without recording it.
+- `--trust` trusts the project for this run only, without recording it. It
+  accepts the allow rules and the permission mode that the project's three
+  settings files (`.claude/settings.local.json`, `.fusor/settings.json`,
+  `.claude/settings.json`) hold when the run starts, and the run is held to
+  them. If those files gain an allow rule, or a mode that is not stricter,
+  after that:
+  - at launch, the run stops with exit 2 and one line on stderr,
+    `fusor: this folder's settings gained a rule you have not accepted. Run
+    fusor without --trust to review it.` This can happen at the launch's own
+    load of the settings, at its first policy build, or when delegation
+    starts. No model is called.
+  - during the run, a policy rebuild is refused. The run keeps the policy it
+    had, prints one line on stderr (`fusor: This folder's settings changed, so
+    Fusor kept the rules you accepted. Restart Fusor without --trust to review
+    the new ones.`), and starts or restarts no task until the files match
+    again.
+
+  A run whose settings files do not change behaves as before. A project
+  trusted with `fusor trust` is not checked.
+- Use `--trust PATH` or `--trust=PATH` to check which project a script runs
+  in. PATH must resolve to the project root or an ancestor other than
+  your home directory, its parents or `/`. A mismatch or missing path
+  exits 2. The grant still covers only the project's tree for this run.
+- `fusor trust --list` prints one line per saved path, with its coverage
+  and a `missing`, `new rules` or `unreadable` label when applicable.
+  `fusor trust --forget [DIR]` removes the entries for DIR and for the
+  project that holds it, defaulting to the working directory, and prints one
+  line for each: `Forgot PATH.` or `PATH was not remembered.` It exits 0
+  either way. A grant on a parent directory still applies, and is named.
+- A `~/.fusor` that group or others can write, and that holds no `trust.json`,
+  no longer stops a run. The run says one `fusor: warning:` line on stderr
+  first, with the directory, its mode and `chmod 700`; exit codes are
+  unchanged. Once the directory holds a `trust.json`, the run stops with
+  exit 3 as before.
+- `fusor -p PROMPT --no-trust` runs the lead alone, even in a trusted project.
+  Fusor skips the project's settings and instructions and runs no git command
+  at launch. Your own settings and instructions still apply. The lead can
+  read files and run permitted commands in the project. See the
+  [limits of this session](../SECURITY.md#without-the-folders-files).
+  You cannot combine `--no-trust` with `--trust`. Fusor ignores `--land` with
+  a warning and reports `off: this folder's files are not loaded` in
+  `fusor.delegation`. The project's `.fusorignore` can only hide more paths
+  in this run, and your own instruction files that point into the project are
+  skipped; each is said in one line on stderr.
+- In an untrusted project `-p` never asks: it prints how to use `fusor trust`,
+  `--trust` or `--no-trust`, and exits 3. An interactive `fusor` whose stderr is
+  not a terminal does the same.
 - With `-p` and no prompt, the prompt is read from stdin when stdin is not a terminal.
 
 Exit codes: 0 done, 1 failed, 2 usage, 3 untrusted project, 4 paused, 5 turn or

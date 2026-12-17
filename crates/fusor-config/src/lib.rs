@@ -1,5 +1,6 @@
 //! Configuration loading, including parsing configs already in Claude Code format.
 
+mod accepted;
 mod fs;
 mod imports;
 mod instructions;
@@ -9,16 +10,20 @@ mod rules;
 mod settings;
 mod trust;
 
+pub use accepted::{
+    Breadth, FolderRules, Rule, breadth, folder_rules, folder_settings_not_plain, new_rules,
+    removed_rules,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub use fs::RecordingFs;
-pub use fs::{NEVER_READ, ReadFs, StdFs};
+pub use fs::{NEVER_READ, NotBounded, OnceFs, ReadFs, StdFs};
 pub use imports::{ImportCtx, MAX_IMPORT_HOPS, expand_imports};
 pub use instructions::{
     InstructionFile, LoadReason, MAX_INSTRUCTION_BYTES, MAX_INSTRUCTION_CHARS, OnDemand,
     load_launch_instructions,
 };
 pub use paths::{ConfigPaths, TasksDirError};
-pub use report::{KeyRef, ParseReport};
+pub use report::{FolderSkip, KeyRef, ParseReport};
 pub use settings::{
     DEFAULT_CAP_CHARS, DEFAULT_MAX_WAIT_MINUTES, FUSOR_KEYS, LaunchBanner, MergedSettings,
     PROJECT_SETTINGS_FILES, PermissionSettings, RuleOrigin, SandboxSettings, Scope, TrustState,

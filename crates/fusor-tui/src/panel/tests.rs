@@ -691,6 +691,7 @@ pub(crate) async fn delegating_at(
         profile: "generic@2/standard".into(),
         text: crate::tests::test_text(),
         cache_note: None,
+        delegation_off: None,
         cache_intent: Arc::new(|_| fusor_protocol::CacheIntent::Long),
         compact_at: Arc::new(|_| None),
         auto_compact: false,
@@ -699,6 +700,7 @@ pub(crate) async fn delegating_at(
         version: "test",
         banner: None,
         fresh_screen: false,
+        first_run: Default::default(),
     };
     (l, sup)
 }

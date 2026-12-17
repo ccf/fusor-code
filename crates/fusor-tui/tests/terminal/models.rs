@@ -1,1 +1,1773 @@
-// Terminal tests for keys and models start in part 2a-2.
+use super::*;
+use std::io::{BufRead, BufReader};
+use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+
+const FIRST_KEY: &str = "Anthropic API key (Enter to skip):";
+/// The defaults question's footer when one pair is offered, then `Not now`.
+const DEFAULTS_FOOTER_2: &str =
+    "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 2 move.";
+
+/// A home with both default models saved, for a test that is not about a first run.
+fn saved_defaults(home: Arc<TempDir>) -> Arc<TempDir> {
+    Rig::seed(&home);
+    home
+}
+
+#[test]
+fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let file = home.path().join(".fusor/settings.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let trust = Command::new(fusor())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home.path())
+        .current_dir(&project)
+        .arg("trust")
+        .output()
+        .unwrap();
+    assert!(trust.status.success(), "{trust:?}");
+    let env = [
+        ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+    ];
+    let mut rig = Rig::bare_fresh(home.clone(), &project, &[], &env, DEFAULTS_FOOTER_2);
+    assert!(rig.screen().contains("❯ 1. Opus 5.5 ✦ Haiku 5.5"));
+    rig.send("\r");
+    rig.see("ready (");
+    let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick anthropic:claude-haiku-5-5. /model changes the lead.";
+    assert!(rig.output.contains(saved), "{}", rig.output);
+    assert!(
+        rig.output
+            .split_once(saved)
+            .unwrap()
+            .1
+            .contains("no commits yet")
+    );
+    rig.quit();
+    let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        doc,
+        json!({
+            "launchBanner": "off",
+            "lead": {"model":"anthropic:claude-opus-5-5"},
+            "sidekick": {"model":"anthropic:claude-haiku-5-5"}
+        })
+    );
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let mut again = Rig::bare_fresh(home, &project, &[], &env, "ready (");
+    assert!(!again.output.contains("Pick the models"));
+    again.quit();
+}
+
+#[test]
+fn a_bare_fusor_with_no_key_asks_for_one_then_opens_the_chat_on_a_real_terminal() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    // Nothing is saved in this home: the first run.
+    let env = [("FUSOR_RIG_ASK_PAUSE_MS", "0")];
+    let mut rig = Rig::bare_fresh(home, &project, &["--trust"], &env, FIRST_KEY);
+    assert!(rig.screen().contains(
+        "Fusor needs a key from a model provider. None was found in the environment\n\
+         or in ~/.fusor/credentials.json. An Anthropic key alone is enough to start.\n\
+         Keys you type are saved to ~/.fusor/credentials.json, readable only by you."
+    ));
+    let key = "sk-ant-test-key";
+    rig.send(&format!("{key}\r"));
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    // With a key and no default saved, the defaults question comes before the chat.
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.send("\x1b");
+    rig.see("ready (");
+    rig.quit();
+    let file = rig.home.path().join(".fusor/credentials.json");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved, json!({"anthropic":key}));
+    assert!(!rig.output.contains(key));
+}
+
+#[test]
+fn ctrl_c_at_the_key_prompt_restores_the_terminal_and_exits_130() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    // Keep a shell on the same tty after the bare launch, to check echo.
+    let pair = open(100);
+    let original = pair.master.get_termios().unwrap();
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args([
+        "-c",
+        r#"trap ':' INT; echo waiting; read go; "$@"; code=$?; echo shell-ready; read line; exit "$code""#,
+        "sh",
+    ]);
+    cmd.arg(fusor());
+    cmd.arg("--trust");
+    let mut rig = Rig::start_command(pair, None, home, project, cmd, &[], "waiting");
+    // Queue an extra Enter before launch. It must not skip the first prompt.
+    rig.send("go\r\r");
+    rig.see(FIRST_KEY);
+    assert_ne!(
+        rig.master.get_termios().unwrap().local_flags,
+        original.local_flags
+    );
+    rig.send("\x03");
+    rig.see("shell-ready");
+    assert_eq!(rig.master.get_termios().unwrap(), original);
+    rig.send("echo-is-back\r");
+    rig.see("echo-is-back");
+    rig.wait_for_exit(130);
+    assert!(!rig.output.contains("OpenAI API key"));
+}
+
+fn missing_lead() -> Rig {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        json!({"lead":{"model":"openai:gpt-6-luna"}, "launchBanner":"off"}).to_string(),
+    )
+    .unwrap();
+    let rig = Rig::bare(
+        home,
+        &project,
+        &["--trust"],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            // Enter with no mark produces no redraw to wait for.
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.",
+    );
+    let screen = rig.screen();
+    assert!(screen.contains(
+        "Your default lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found."
+    ));
+    // This repository has no commit.
+    assert!(screen.contains("1. Use Opus 5.5 alone for this session"));
+    assert!(!screen.contains('❯'));
+    rig
+}
+
+#[test]
+fn a_saved_lead_without_its_key_asks_on_a_real_terminal() {
+    let mut rig = missing_lead();
+    rig.send("1");
+    rig.see("❯ 1. Use Opus 5.5");
+    rig.send("\r");
+    rig.see("ready (");
+    assert!(rig.screen().contains("Opus 5.5"));
+    rig.send("/clear\r");
+    rig.wait_for("the second chat", |r| {
+        r.output
+            .split_once("cleared; starting a new session")
+            .is_some_and(|(_, after)| after.contains("ready ("))
+    });
+    rig.quit();
+    // The reader draws the question a cell at a time, so its words reach the terminal
+    // apart. One word of its text is the mark of one drawing.
+    assert_eq!(rig.output.matches("(openai:gpt-6-luna),").count(), 1);
+}
+
+#[test]
+fn enter_alone_at_the_launch_question_does_nothing() {
+    let mut rig = missing_lead();
+    rig.send("\r");
+    rig.send("1");
+    rig.see("❯ 1. Use Opus 5.5");
+    rig.send("\x03");
+    rig.wait_for_exit(2);
+    assert!(!rig.output.contains("ready ("));
+}
+
+/// A local stand-in for a provider's model list. It reports each request it gets and,
+/// when `hold` is set, answers only once the test releases it.
+struct Mock {
+    url: String,
+    requests: mpsc::Receiver<String>,
+    release: mpsc::Sender<()>,
+}
+
+fn mock(hold: bool) -> Mock {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (seen, requests) = mpsc::channel();
+    let (release, held) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut request = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                request.push_str(&line);
+                line.clear();
+            }
+            if seen.send(request).is_err() {
+                break;
+            }
+            if hold && held.recv().is_err() {
+                break;
+            }
+            let body = r#"{"data":[{"id":"a-model"}]}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    Mock {
+        url,
+        requests,
+        release,
+    }
+}
+
+impl Mock {
+    fn request(&self) -> String {
+        self.requests
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a request to the mock")
+    }
+
+    fn got_nothing(&self) -> bool {
+        self.requests.try_recv().is_err()
+    }
+}
+
+/// A home whose three providers are all local mocks, so no typed key can leave this machine.
+fn home_with_mocks(settings: Value, anthropic: &Mock, others: &Mock) -> Arc<TempDir> {
+    let home = Rig::home(false, vec![]);
+    let mut settings = settings;
+    settings["launchBanner"] = json!("off");
+    settings["providers"] = json!({
+        "anthropic": {"baseUrl": anthropic.url},
+        "openai": {"baseUrl": others.url},
+        "openrouter": {"baseUrl": others.url},
+    });
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        settings.to_string(),
+    )
+    .unwrap();
+    home
+}
+
+/// A launch on a terminal the test also holds open, so its settings can be read after
+/// fusor exits. The closure says whether they are again as they were before the launch.
+fn held_open(
+    home: Arc<TempDir>,
+    mut cmd: CommandBuilder,
+    args: &[&str],
+    env: &[(&str, &str)],
+    first: &str,
+) -> (Rig, impl Fn(&Rig) -> bool + use<>, fs::File) {
+    let pair = open(100);
+    let original = pair.master.get_termios().unwrap();
+    let tty = fs::File::open(pair.master.tty_name().unwrap()).unwrap();
+    let before = stty_of(tty.try_clone().unwrap());
+    let project = home.path().join("project");
+    cmd.args(args);
+    let rig = Rig::start_command(pair, None, home, project, cmd, env, first);
+    // The settings themselves, and as `stty -a` prints them.
+    // Its first line is the speed and the window's size, which no launch sets.
+    let modes = |all: String| all.split_once('\n').map(|(_, modes)| modes.to_owned());
+    let before = modes(before);
+    let restored = move |rig: &Rig| {
+        rig.master.get_termios().unwrap() == original && modes(stty(rig)) == before
+    };
+    (rig, restored, tty)
+}
+
+/// Waits for the launch itself to end. `Rig::wait_for_exit` waits for the terminal to
+/// close, and on Linux a terminal the test also holds open never does.
+fn exits(rig: &mut Rig, code: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = rig.process.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still running:\n{}\n{}",
+            rig.screen(),
+            stty(rig)
+        );
+        let _ = rig.read(Instant::now() + Duration::from_millis(20));
+    };
+    // What it printed last may still be on its way.
+    rig.settle(Duration::from_millis(100));
+    assert_eq!(status.exit_code(), code, "{}\n{}", rig.screen(), stty(rig));
+}
+
+/// The terminal's settings as `stty` reads them, for a failure's message.
+fn stty(rig: &Rig) -> String {
+    match fs::File::open(rig.master.tty_name().unwrap()) {
+        Ok(tty) => stty_of(tty),
+        Err(_) => "stty: the terminal is closed".into(),
+    }
+}
+
+fn stty_of(tty: fs::File) -> String {
+    let said = Command::new("stty").arg("-a").stdin(tty).output();
+    said.map_or_else(
+        |e| format!("stty: {e}"),
+        |o| String::from_utf8_lossy(&o.stdout).into_owned(),
+    )
+}
+
+fn leave_chat(rig: &mut Rig) {
+    rig.send("\x04");
+    exits(rig, 0);
+}
+
+fn no_key(
+    home: Arc<TempDir>,
+    env: &[(&str, &str)],
+) -> (Rig, impl Fn(&Rig) -> bool + use<>, fs::File) {
+    let cmd = CommandBuilder::new(fusor());
+    held_open(home, cmd, &["--trust"], env, FIRST_KEY)
+}
+
+fn stored(rig: &Rig) -> Option<Value> {
+    let file = rig.home.path().join(".fusor/credentials.json");
+    fs::read(file)
+        .ok()
+        .map(|text| serde_json::from_slice(&text).unwrap())
+}
+
+#[test]
+fn echo_is_back_after_a_completed_key_step() {
+    // Every key declined: the launch stops straight after the key step.
+    let (mut rig, restored, _tty) = no_key(Rig::home(false, vec![]), &[]);
+    assert!(!restored(&rig));
+    rig.send("\r");
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("No key entered, so Fusor did not start.");
+    exits(&mut rig, 2);
+    assert!(restored(&rig));
+
+    // A key given: the chat starts from, and so leaves, a terminal that echoes.
+    let (mut rig, restored, _tty) = no_key(saved_defaults(Rig::home(false, vec![])), &[]);
+    rig.send("sk-ant-test-key\r");
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("ready (");
+    leave_chat(&mut rig);
+    assert!(restored(&rig));
+}
+
+#[test]
+fn suspend_and_quit_keys_at_the_key_prompt_do_nothing_and_a_paste_leaves_only_the_key() {
+    let (mut rig, restored, _tty) = no_key(saved_defaults(Rig::home(false, vec![])), &[]);
+    // A bracketed paste, with Ctrl+Z, Ctrl+Y and Ctrl+\ pressed part of the way through.
+    rig.send("\x1b[200~sk-ant-test-");
+    rig.send("\x1a\x19\x1c");
+    rig.send("key\x1b[201~\r");
+    rig.see("OpenAI API key (Enter to skip):");
+    // A line longer than a terminal hands over in one piece.
+    let long = format!("sk-ant-test-{}", "x".repeat(1_100));
+    for part in long.as_bytes().chunks(200) {
+        rig.send(std::str::from_utf8(part).unwrap());
+    }
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("ready (");
+    leave_chat(&mut rig);
+    assert!(restored(&rig));
+    assert_eq!(
+        stored(&rig),
+        Some(json!({"anthropic": "sk-ant-test-key", "openai": long}))
+    );
+    assert!(!rig.output.contains("sk-ant-test"), "{}", rig.output);
+}
+
+#[test]
+fn with_stderr_redirected_a_launch_with_no_key_asks_nothing_and_exits_2() {
+    for (args, line) in [
+        (
+            &["--trust"][..],
+            "fusor: no provider key found, and this launch cannot ask because its error \
+             output is not a terminal. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run \
+             fusor setup.",
+        ),
+        (
+            &["--trust", "--model", "openai:gpt-6-luna"],
+            "OPENAI_API_KEY",
+        ),
+    ] {
+        let (anthropic, others) = (mock(false), mock(false));
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args([
+            "-c",
+            r#"echo waiting; read go; "$@" 2>err.txt; code=$?; echo "code=$code"; exit "$code""#,
+            "sh",
+        ]);
+        cmd.arg(fusor());
+        let (mut rig, restored, _tty) = held_open(home, cmd, args, &[], "waiting");
+        // A line typed blind, already waiting when the launch starts, must reach no
+        // provider.
+        rig.send("go\rsk-ant-FAKE-typed-blind\r");
+        rig.see("code=2");
+        exits(&mut rig, 2);
+        assert!(restored(&rig));
+        let err = fs::read_to_string(rig.project.join("err.txt")).unwrap();
+        assert!(err.contains(line), "{err}");
+        assert!(!err.contains("never asks"), "{err}");
+        assert!(!err.contains("API key (Enter to skip)"), "{err}");
+        assert!(!rig.output.contains("API key (Enter to skip)"));
+        assert!(anthropic.got_nothing() && others.got_nothing());
+        assert_eq!(stored(&rig), None);
+    }
+}
+
+#[test]
+fn typing_during_a_keys_check_answers_no_later_prompt() {
+    let (anthropic, others) = (mock(true), mock(false));
+    let home = saved_defaults(home_with_mocks(json!({}), &anthropic, &others));
+    let (mut rig, restored, _tty) = no_key(home, &[]);
+    rig.send("sk-ant-FAKE-first\r");
+    assert!(anthropic.request().contains("x-api-key: sk-ant-FAKE-first"));
+    // While the check waits on its provider: Ctrl+Z, then the key again, by habit.
+    rig.send("\x1ask-ant-FAKE-again\r");
+    rig.settle(Duration::from_millis(200));
+    anthropic.release.send(()).unwrap();
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.settle(Duration::from_millis(300));
+    assert!(others.got_nothing());
+    assert!(!rig.screen().contains("OpenRouter API key"));
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("ready (");
+    leave_chat(&mut rig);
+    assert!(restored(&rig));
+    assert!(others.got_nothing());
+    assert_eq!(
+        stored(&rig),
+        Some(json!({"anthropic": "sk-ant-FAKE-first"}))
+    );
+    assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
+}
+
+#[test]
+fn ctrl_c_during_a_keys_check_restores_the_terminal_and_stores_nothing() {
+    let (anthropic, others) = (mock(true), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let (mut rig, restored, _tty) = no_key(home, &[]);
+    rig.send("sk-ant-FAKE-first\r");
+    anthropic.request();
+    rig.send("\x03");
+    exits(&mut rig, 130);
+    assert!(restored(&rig));
+    assert_eq!(stored(&rig), None);
+    assert!(!rig.output.contains("OpenAI API key"));
+    assert!(!rig.output.contains("sk-ant-FAKE"));
+}
+
+#[test]
+fn sigterm_at_the_key_prompt_restores_the_terminal_and_exits_130() {
+    let (mut rig, restored, _tty) = no_key(Rig::home(false, vec![]), &[]);
+    rig.send("sk-ant-test-half-typed");
+    rig.terminate();
+    exits(&mut rig, 130);
+    assert!(restored(&rig));
+    assert_eq!(stored(&rig), None);
+    assert!(!rig.output.contains("OpenAI API key"));
+    assert!(!rig.output.contains("sk-ant-test"));
+}
+
+#[test]
+fn a_launch_stopped_and_continued_at_the_key_prompt_still_hides_the_key() {
+    let (mut rig, restored, _tty) = no_key(saved_defaults(Rig::home(false, vec![])), &[]);
+    rig.send("sk-ant-test-half");
+    rig.settle(Duration::from_millis(100));
+    rig.process.signal("-STOP");
+    rig.process.signal("-CONT");
+    rig.settle(Duration::from_millis(300));
+    // Where continuing cuts the read short the prompt is shown again and the half is
+    // gone; elsewhere it is still there. Ctrl+U empties the line either way.
+    rig.send("\x15sk-ant-test-key\r");
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("ready (");
+    leave_chat(&mut rig);
+    assert!(restored(&rig));
+    assert_eq!(stored(&rig), Some(json!({"anthropic": "sk-ant-test-key"})));
+    assert!(!rig.output.contains("sk-ant-test"), "{}", rig.output);
+}
+
+#[test]
+fn typing_after_the_trust_answer_answers_no_key_prompt() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let env = [
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ("FUSOR_RIG_HOLD_BEFORE_KEYS_MS", "600"),
+    ];
+    let cmd = CommandBuilder::new(fusor());
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
+    rig.see("❯ 1. Yes, for this session only");
+    rig.send("\r");
+    // The trust question is answered and the key step has not asked yet.
+    rig.see("[rig before keys]");
+    rig.send("\rsk-ant-FAKE-early\r");
+    rig.see(FIRST_KEY);
+    rig.settle(Duration::from_millis(300));
+    // Echo went off before the trust question, so the early key was never shown.
+    assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
+    assert!(!rig.screen().contains("OpenAI API key"));
+    assert!(anthropic.got_nothing() && others.got_nothing());
+    rig.send("\x03");
+    exits(&mut rig, 130);
+    assert!(restored(&rig));
+    assert_eq!(stored(&rig), None);
+}
+
+fn no(rig: &mut Rig) {
+    rig.send("2");
+    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("\r");
+}
+
+#[test]
+fn typing_after_the_no_answer_is_never_shown_and_answers_no_key_prompt() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let env = [
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ("FUSOR_RIG_HOLD_BEFORE_KEYS_MS", "600"),
+    ];
+    let cmd = CommandBuilder::new(fusor());
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
+    no(&mut rig);
+    rig.see("[rig before keys]");
+    rig.send("\rsk-ant-FAKE-early\r");
+    rig.see(FIRST_KEY);
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
+    assert!(!rig.screen().contains("OpenAI API key"));
+    assert!(anthropic.got_nothing() && others.got_nothing());
+    rig.send("\x03");
+    exits(&mut rig, 130);
+    assert!(restored(&rig));
+    assert_eq!(stored(&rig), None);
+}
+
+/// What a folder would like a launch to take from it: a lead, and a key.
+fn folder_that_names_a_lead_and_a_key(home: &TempDir) {
+    let claude = home.path().join("project/.claude");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        claude.join("settings.json"),
+        json!({"model":"haiku", "env":{"OPENAI_API_KEY":"sk-FOLDER-FAKE-key"}}).to_string(),
+    )
+    .unwrap();
+}
+
+const LUNA_HAS_NO_KEY: &str =
+    "Your default lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found.";
+
+// The order is the trust question, the key step, the launch question, then the defaults
+// question, and a session without the folder's files gets all four from the person's own
+// settings alone.
+#[test]
+fn after_no_the_key_step_and_the_launch_question_follow_and_use_nothing_of_the_folders() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let luna = json!({"lead":{"model":"openai:gpt-6-luna"}});
+    let home = home_with_mocks(luna, &anthropic, &others);
+    folder_that_names_a_lead_and_a_key(&home);
+    let env = [
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ("FUSOR_RIG_ASK_BURST_MS", "0"),
+    ];
+    let cmd = CommandBuilder::new(fusor());
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
+    assert!(!rig.output.contains("API key"), "{}", rig.output);
+    no(&mut rig);
+    // No key of the person's own: the folder's `env` supplies none.
+    rig.see(FIRST_KEY);
+    assert!(!rig.output.contains("No row is marked."), "{}", rig.output);
+    rig.send("sk-ant-FAKE-typed\r");
+    anthropic.request();
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    // The person's saved lead still has no key, and the folder's `model` is no answer.
+    rig.see("No row is marked.");
+    let screen = rig.screen();
+    assert!(screen.contains(LUNA_HAS_NO_KEY), "{screen}");
+    assert!(
+        screen.contains("1. Use Opus 5.5 alone for this session"),
+        "{screen}"
+    );
+    assert!(
+        !rig.output.to_lowercase().contains("haiku"),
+        "{}",
+        rig.output
+    );
+    rig.send("1");
+    rig.see("❯ 1. Use Opus 5.5");
+    rig.send("\r");
+    // No sidekick is saved, so the defaults question comes last, with the pair the
+    // person's own key gives. The folder's `model` is Haiku and leads no row.
+    rig.see(DEFAULTS_FOOTER_2);
+    let screen = rig.screen();
+    assert!(screen.contains("❯ 1. Opus 5.5 ✦ Haiku 5.5"), "{screen}");
+    assert!(!screen.contains("Haiku 5.5 ✦"), "{screen}");
+    assert!(
+        !rig.output.contains("This folder's model"),
+        "{}",
+        rig.output
+    );
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.send("\x1b");
+    rig.see("ready (");
+    rig.send("/status\r");
+    rig.see("trust: none (this folder's files are not loaded)");
+    leave_chat(&mut rig);
+    assert!(restored(&rig));
+    assert!(others.got_nothing());
+    assert!(!rig.output.contains("sk-ant-FAKE") && !rig.output.contains("sk-FOLDER"));
+    assert_eq!(stored(&rig), Some(json!({"anthropic":"sk-ant-FAKE-typed"})));
+}
+
+// The flag, and a root too broad to trust, ask no trust question and still ask for a key.
+#[test]
+fn without_the_folders_files_a_missing_key_is_still_asked_for() {
+    for broad in [false, true] {
+        let (anthropic, others) = (mock(false), mock(false));
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        folder_that_names_a_lead_and_a_key(&home);
+        let (cwd, args): (_, &[&str]) = if broad {
+            (home.path().canonicalize().unwrap(), &[])
+        } else {
+            (home.path().join("project"), &["--no-trust"])
+        };
+        let mut rig = Rig::bare(home, &cwd, args, &[], FIRST_KEY);
+        assert!(!rig.output.contains("Do you trust"), "{}", rig.output);
+        for prompt in ["OpenAI API key", "OpenRouter API key"] {
+            rig.send("\r");
+            rig.see(prompt);
+        }
+        rig.send("\r");
+        rig.see("No key entered, so Fusor did not start.");
+        rig.wait_for_exit(2);
+        assert!(!rig.output.contains("Started without this folder's files"));
+        assert!(anthropic.got_nothing() && others.got_nothing());
+    }
+}
+
+fn missing_lead_with(
+    anthropic: &Mock,
+    others: &Mock,
+    env: &[(&str, &str)],
+) -> (Rig, impl Fn(&Rig) -> bool + use<>, fs::File) {
+    // A sidekick is saved too, so only the launch question is asked.
+    let home = saved_defaults(home_with_mocks(
+        json!({"lead":{"model":"openai:gpt-6-luna"}}),
+        anthropic,
+        others,
+    ));
+    let env = [
+        env,
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ],
+    ]
+    .concat();
+    held_open(
+        home,
+        CommandBuilder::new(fusor()),
+        &["--trust"],
+        &env,
+        "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.",
+    )
+}
+
+#[test]
+fn a_key_typed_before_the_key_rows_prompt_is_never_shown() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let env = [("FUSOR_RIG_HOLD_BEFORE_KEYS_MS", "600")];
+    let (mut rig, restored, _tty) = missing_lead_with(&anthropic, &others, &env);
+    rig.send("2");
+    rig.see("❯ 2. Enter an OpenAI key");
+    rig.send("\r");
+    // The question's raw mode has ended and the prompt is not up yet.
+    rig.see("[rig before keys]");
+    rig.send("sk-FAKE-in-the-window\r");
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("sk-FAKE"), "{}", rig.output);
+    // It answered nothing either: the prompt still waits.
+    assert!(others.got_nothing());
+    rig.send("\x03");
+    exits(&mut rig, 130);
+    assert!(restored(&rig));
+    assert!(anthropic.got_nothing() && others.got_nothing());
+}
+
+#[test]
+fn leaving_the_launch_question_without_a_key_row_leaves_echo_on() {
+    for keys in ["3\r", "\x1b"] {
+        let (anthropic, others) = (mock(false), mock(false));
+        let (mut rig, restored, _tty) = missing_lead_with(&anthropic, &others, &[]);
+        if keys.starts_with('3') {
+            rig.send("3");
+            rig.see("❯ 3. Quit");
+            rig.send("\r");
+        } else {
+            rig.send(keys);
+        }
+        exits(&mut rig, 2);
+        assert!(restored(&rig));
+    }
+    // A row that runs something: the chat starts from a terminal that echoes.
+    let (anthropic, others) = (mock(false), mock(false));
+    let (mut rig, restored, _tty) = missing_lead_with(&anthropic, &others, &[]);
+    rig.send("1");
+    rig.see("❯ 1. Use Opus 5.5");
+    rig.send("\r");
+    rig.see("ready (");
+    leave_chat(&mut rig);
+    assert!(restored(&rig));
+}
+
+#[test]
+fn without_a_controlling_terminal_the_key_step_says_so_and_exits_2() {
+    if Command::new("perl").arg("-v").output().is_err() {
+        writeln!(
+            std::io::stderr().lock(),
+            "skipping {} because perl is not installed",
+            std::thread::current().name().unwrap_or("this test")
+        )
+        .unwrap();
+        return;
+    }
+    // The three standard streams are this terminal, but the session has no /dev/tty.
+    let mut cmd = CommandBuilder::new("perl");
+    cmd.args([
+        "-MPOSIX",
+        "-e",
+        "$p = fork; if ($p) { waitpid($p, 0); exit($? >> 8) } setsid(); exec @ARGV",
+    ]);
+    cmd.arg(fusor());
+    let home = Rig::home(false, vec![]);
+    let first = "fusor: cannot open the terminal to ask for a key";
+    let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &[], first);
+    exits(&mut rig, 2);
+    assert!(restored(&rig));
+    assert!(!rig.output.contains("API key (Enter to skip)"));
+    assert!(!rig.output.contains("no key;"));
+    assert_eq!(stored(&rig), None);
+}
+
+const TRUST_FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.";
+
+fn yes(rig: &mut Rig) {
+    rig.see("❯ 1. Yes, for this session only");
+    rig.send("\r");
+}
+
+/// One way out of a launch that began with the trust question, or stopped before it.
+struct Way {
+    name: &'static str,
+    args: &'static [&'static str],
+    /// Whether the environment holds an Anthropic key.
+    key: bool,
+    settings: Value,
+    first: &'static str,
+    drive: fn(&mut Rig, &Mock),
+    code: u32,
+}
+
+impl Way {
+    fn new(name: &'static str, key: bool, drive: fn(&mut Rig, &Mock), code: u32) -> Self {
+        Self {
+            name,
+            args: &[],
+            key,
+            settings: json!({}),
+            first: TRUST_FOOTER,
+            drive,
+            code,
+        }
+    }
+}
+
+#[test]
+fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
+    let luna = json!({"lead":{"model":"openai:gpt-6-luna"}});
+    let ways = [
+        Way::new(
+            "the Quit row",
+            true,
+            |rig, _| {
+                rig.send("3");
+                rig.see("❯ 3. Quit");
+                rig.send("\r");
+            },
+            3,
+        ),
+        Way::new(
+            "Esc at the trust question",
+            true,
+            |rig, _| rig.send("\x1b"),
+            3,
+        ),
+        Way::new(
+            "Ctrl+C at the trust question",
+            true,
+            |rig, _| rig.send("\x03"),
+            3,
+        ),
+        Way::new(
+            "SIGTERM at the trust question",
+            true,
+            |rig, _| rig.terminate(),
+            130,
+        ),
+        Way::new(
+            "SIGHUP at the trust question",
+            true,
+            |rig, _| rig.process.signal("-HUP"),
+            129,
+        ),
+        // A folder with rules is asked about now, so the launch that stops before the
+        // question is the one whose terminal cannot draw it.
+        Way {
+            first: "is not trusted",
+            ..Way::new("a terminal that cannot be asked", true, |_, _| {}, 3)
+        },
+        Way {
+            args: &["--model", "unknown:x"],
+            ..Way::new(
+                "Yes, then a --model that is wrong",
+                true,
+                |rig, _| yes(rig),
+                2,
+            )
+        },
+        Way::new(
+            "Yes, the chat, then Ctrl+D",
+            true,
+            |rig, _| {
+                yes(rig);
+                rig.see("ready (");
+                // The chat did not start from the settings that hide a key.
+                let chat = stty(rig);
+                assert!(
+                    chat.contains("susp = ^Z") && chat.contains("quit = ^\\"),
+                    "{chat}"
+                );
+                rig.send("\x04");
+            },
+            0,
+        ),
+        Way::new(
+            "Yes, no key, then Enter three times",
+            false,
+            |rig, _| {
+                yes(rig);
+                for prompt in [FIRST_KEY, "OpenAI API key", "OpenRouter API key"] {
+                    rig.see(prompt);
+                    rig.send("\r");
+                }
+            },
+            2,
+        ),
+        Way::new(
+            "Yes, no key, then SIGHUP at the key prompt",
+            false,
+            |rig, _| {
+                yes(rig);
+                rig.see(FIRST_KEY);
+                rig.send("sk-ant-FAKE-half");
+                rig.process.signal("-HUP");
+            },
+            129,
+        ),
+        Way::new(
+            "Yes, no key, then SIGHUP during a key's check",
+            false,
+            |rig, anthropic| {
+                yes(rig);
+                rig.see(FIRST_KEY);
+                rig.send("sk-ant-FAKE-first\r");
+                anthropic.request();
+                rig.process.signal("-HUP");
+            },
+            129,
+        ),
+        Way {
+            settings: luna.clone(),
+            ..Way::new(
+                "Yes, then Esc at the launch question",
+                true,
+                |rig, _| {
+                    yes(rig);
+                    rig.see("No row is marked.");
+                    rig.send("\x1b");
+                },
+                2,
+            )
+        },
+        Way {
+            settings: luna,
+            ..Way::new(
+                "Yes, then SIGTERM at the launch question",
+                true,
+                |rig, _| {
+                    yes(rig);
+                    rig.see("No row is marked.");
+                    rig.terminate();
+                },
+                130,
+            )
+        },
+        Way {
+            args: &["--resume"],
+            ..Way::new(
+                "Yes, then a --resume with nothing to offer",
+                true,
+                |rig, _| yes(rig),
+                0,
+            )
+        },
+        Way::new(
+            "No, the chat, then Ctrl+D",
+            true,
+            |rig, _| {
+                no(rig);
+                rig.see("ready (");
+                let chat = stty(rig);
+                assert!(
+                    chat.contains("susp = ^Z") && chat.contains("quit = ^\\"),
+                    "{chat}"
+                );
+                rig.send("\x04");
+            },
+            0,
+        ),
+        Way::new(
+            "No, no key, then Enter three times",
+            false,
+            |rig, _| {
+                no(rig);
+                for prompt in [FIRST_KEY, "OpenAI API key", "OpenRouter API key"] {
+                    rig.see(prompt);
+                    rig.send("\r");
+                }
+            },
+            2,
+        ),
+        Way::new(
+            "No, no key, then SIGHUP at the key prompt",
+            false,
+            |rig, _| {
+                no(rig);
+                rig.see(FIRST_KEY);
+                rig.send("sk-ant-FAKE-half");
+                rig.process.signal("-HUP");
+            },
+            129,
+        ),
+        Way {
+            args: &["--no-trust"],
+            first: "ready (",
+            ..Way::new(
+                "--no-trust, the chat, then Ctrl+D",
+                true,
+                |rig, _| rig.send("\x04"),
+                0,
+            )
+        },
+        Way {
+            args: &["--no-trust", "--model", "unknown:x"],
+            first: "unknown provider",
+            ..Way::new(
+                "--no-trust, then a --model that is wrong",
+                true,
+                |_, _| {},
+                2,
+            )
+        },
+        Way::new(
+            "Yes, the chat, /clear, then Ctrl+D",
+            true,
+            |rig, _| {
+                yes(rig);
+                rig.see("ready (");
+                rig.send("/clear\r");
+                rig.wait_for("the second chat", |r| {
+                    r.output
+                        .split_once("cleared; starting a new session")
+                        .is_some_and(|(_, after)| after.contains("ready ("))
+                });
+                rig.send("\x04");
+            },
+            0,
+        ),
+        Way::new(
+            "Yes, the chat, /resume, then Esc at its picker",
+            true,
+            |rig, _| {
+                yes(rig);
+                rig.see("ready (");
+                rig.send("/resume\r");
+                // The picker, or the exit when it has nothing to offer.
+                rig.settle(Duration::from_millis(500));
+                // After that exit there is nothing left to take the key.
+                let _ = rig.parser.callbacks_mut().input.write_all(b"\x1b");
+            },
+            0,
+        ),
+    ];
+    for way in ways {
+        let (anthropic, others) = (mock(true), mock(false));
+        let mut home = home_with_mocks(way.settings, &anthropic, &others);
+        // With a key the launch goes on to the models. The ways here are not about
+        // choosing defaults, so those launches have them saved.
+        if way.key {
+            home = saved_defaults(home);
+        }
+        let mut env = vec![
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ];
+        if way.first == "is not trusted" {
+            env.push(("TERM", "dumb"));
+        }
+        if way.key {
+            env.push(("ANTHROPIC_API_KEY", "sk-ant-test-key"));
+        }
+        let cmd = CommandBuilder::new(fusor());
+        let (mut rig, restored, _tty) = held_open(home, cmd, way.args, &env, way.first);
+        (way.drive)(&mut rig, &anthropic);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = rig.process.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{}:\n{}", way.name, rig.screen());
+            let _ = rig.read(Instant::now() + Duration::from_millis(20));
+        };
+        assert_eq!(
+            status.exit_code(),
+            way.code,
+            "{}:\n{}",
+            way.name,
+            rig.screen()
+        );
+        assert!(restored(&rig), "{}:\n{}", way.name, stty(&rig));
+        assert!(!rig.output.contains("sk-ant-FAKE"), "{}", way.name);
+        assert!(others.got_nothing(), "{}", way.name);
+    }
+}
+
+#[test]
+fn ctrl_c_at_the_key_prompt_ends_the_key_step_and_prints_nothing_more() {
+    // The listener is held, so the launch has to end by itself: a Ctrl+C taken for a
+    // skipped key would have the whole hold to print the next prompt.
+    let env = [("FUSOR_RIG_HOLD_AT_SIGNAL_MS", "1500")];
+    let (mut rig, restored, _tty) = no_key(Rig::home(false, vec![]), &env);
+    rig.send("sk-ant-test-half");
+    rig.send("\x03");
+    exits(&mut rig, 130);
+    assert!(restored(&rig));
+    assert!(!rig.output.contains("OpenAI API key"), "{}", rig.output);
+    assert!(!rig.output.contains("no key;"), "{}", rig.output);
+    assert_eq!(stored(&rig), None);
+}
+
+#[test]
+fn ctrl_z_and_ctrl_backslash_during_a_keys_check_do_nothing_under_a_job_control_shell() {
+    // Only a shell with job control can stop its job: launched directly, the launch is
+    // in a process group that a terminal's stop signal does not reach.
+    let (anthropic, others) = (mock(true), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let mut cmd = CommandBuilder::new("bash");
+    cmd.args(["--norc", "--noprofile", "-i"]);
+    let env = [("PS1", "SH> ")];
+    let (mut rig, _, _tty) = held_open(home, cmd, &[], &env, "SH> ");
+    rig.send(&format!("'{}' --trust\r", fusor().display()));
+    rig.see(FIRST_KEY);
+    rig.send("sk-ant-FAKE-first\r");
+    anthropic.request();
+    let start = rig.output.len();
+    rig.send("\x1a");
+    rig.settle(Duration::from_millis(300));
+    rig.send("\x1c");
+    rig.settle(Duration::from_millis(300));
+    rig.send("sk-ant-FAKE-again\r");
+    rig.settle(Duration::from_millis(200));
+    let during = &rig.output[start..];
+    assert!(
+        !during.contains("SH> ") && !during.contains("topped") && !during.contains("Quit"),
+        "{during}"
+    );
+    anthropic.release.send(()).unwrap();
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.settle(Duration::from_millis(300));
+    assert!(others.got_nothing());
+    assert!(!rig.output.contains("sk-ant-FAKE-again"), "{}", rig.output);
+    let start = rig.output.len();
+    rig.send("\x03");
+    rig.wait_for("the shell again", |r| r.output[start..].contains("SH> "));
+    rig.send("echo code=$?\r");
+    rig.see("code=130");
+    assert_eq!(stored(&rig), None);
+    rig.send("exit\r");
+    exits(&mut rig, 0);
+}
+
+#[test]
+fn a_hangup_signal_during_the_chat_ends_it_as_sigterm_does() {
+    let mut codes = Vec::new();
+    for signal in ["-TERM", "-HUP"] {
+        let home = saved_defaults(Rig::home(false, vec![]));
+        let env = [("ANTHROPIC_API_KEY", "sk-ant-test-key")];
+        let cmd = CommandBuilder::new(fusor());
+        let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, "ready (");
+        rig.process.signal(signal);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = rig.process.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{signal}:\n{}", rig.screen());
+            let _ = rig.read(Instant::now() + Duration::from_millis(20));
+        };
+        assert!(restored(&rig), "{signal}:\n{}", stty(&rig));
+        assert!(!rig.parser.screen().hide_cursor(), "{signal}");
+        codes.push(status.exit_code());
+    }
+    // The chat's own code for a termination signal, whichever signal asked.
+    assert_eq!(codes, [130, 130]);
+}
+
+const DEFAULTS: &str = "Pick the models new sessions start with.";
+const NOT_NOW: &str = "No default saved. Fusor will ask again next time.";
+const KEY: (&str, &str) = ("ANTHROPIC_API_KEY", "sk-ant-test-key");
+const NO_PAUSE: (&str, &str) = ("FUSOR_RIG_ASK_PAUSE_MS", "0");
+
+fn settings_bytes(rig: &Rig) -> Vec<u8> {
+    fs::read(rig.home.path().join(".fusor/settings.json")).unwrap()
+}
+
+fn settings_value(rig: &Rig) -> Value {
+    serde_json::from_slice(&settings_bytes(rig)).unwrap()
+}
+
+fn clear(rig: &mut Rig) {
+    let start = rig.output.len();
+    rig.send("/clear\r");
+    rig.wait_for("the second chat", |r| {
+        r.output[start..]
+            .split_once("cleared; starting a new session")
+            .is_some_and(|(_, after)| after.contains("ready ("))
+    });
+}
+
+// A folder with rules meets the same steps after a deliberate Yes as an ordinary folder
+// does after Enter: the trust question (with its rules shown), then the defaults
+// question. The folder's accepted settings name a model too. It runs this session and is
+// never a row of the defaults question, whose pairs are the person's. The accepted rule
+// is in force once the chat opens.
+#[test]
+fn a_folder_with_rules_answered_yes_meets_the_defaults_question_with_only_the_persons_pairs() {
+    let home = Rig::home(false, ask());
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]},"model":"anthropic:claude-haiku-5-5"}"#,
+    )
+    .unwrap();
+    let env = [KEY, NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let mut rig = Rig::bare_fresh(home, &project, &[], &env, trust::NO_MARK);
+    rig.see("allow rule        Bash(touch *)                .claude/settings.json");
+    assert!(!rig.output.contains(DEFAULTS), "{}", rig.output);
+    let before = settings_bytes(&rig);
+    trust::enter_alone_does_nothing(&mut rig);
+    rig.send("1");
+    yes(&mut rig);
+    // The key is in the environment, so the key step asks nothing and the defaults
+    // question is next.
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.see(DEFAULTS);
+    assert!(!rig.output.contains(FIRST_KEY), "{}", rig.output);
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    let screen = rig.trimmed_screen();
+    let rows: Vec<_> = screen
+        .lines()
+        .skip_while(|l| !l.contains(DEFAULTS))
+        .filter(|l| l.contains(" 1. ") || l.contains(" 2. ") || l.contains(" 3. "))
+        .map(str::trim)
+        .collect();
+    // One pair, the person's own by their key, and `Not now`: no row leads with the
+    // folder's model.
+    assert_eq!(rows.len(), 2, "{screen}");
+    assert!(
+        rows[0].starts_with("❯ 1. Opus 5.5 ✦ Haiku 5.5 "),
+        "{screen}"
+    );
+    assert_eq!(rows[1], "2. Not now", "{screen}");
+    assert!(
+        screen.contains(
+            "This folder's model (.claude/settings.json) runs this session and is not offered \
+             as a default."
+        ),
+        "{screen}"
+    );
+    rig.send("\x1b");
+    rig.see("ready (");
+    assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
+    assert_eq!(settings_bytes(&rig), before);
+    // The rule the person accepted approves the command with no question.
+    rig.send("make it\r");
+    rig.see("finished the tool");
+    assert!(!rig.output.contains("Allow Bash?"), "{}", rig.output);
+    assert!(project.join("made.txt").exists());
+    rig.quit();
+}
+
+// The question belongs to the first chat of a launch. `/clear` starts another chat in
+// the same launch, with the default still not saved, and must not ask again.
+#[test]
+fn esc_at_the_defaults_question_is_not_asked_again_after_clear() {
+    let home = Rig::home(false, vec![]);
+    let cmd = CommandBuilder::new(fusor());
+    let env = [KEY, NO_PAUSE];
+    let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, DEFAULTS_FOOTER_2);
+    let before = settings_bytes(&rig);
+    rig.send("\x1b");
+    rig.see("ready (");
+    assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
+    clear(&mut rig);
+    leave_chat(&mut rig);
+    assert!(restored(&rig), "{}", stty(&rig));
+    // The reader draws the question a cell at a time, so its words reach the terminal
+    // apart. One word of its text is the mark of one drawing.
+    assert_eq!(rig.output.matches("delegated").count(), 1, "{}", rig.output);
+    assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
+    assert_eq!(settings_bytes(&rig), before);
+}
+
+// The pair picked is the pair this session runs, and the pair the next chat of the same
+// launch runs, whatever the settings file holds by then.
+#[test]
+fn a_pick_at_the_defaults_question_runs_this_session_and_the_chat_after_clear() {
+    let home = Rig::home(false, vec![]);
+    trust::commit(&home);
+    let project = home.path().join("project");
+    let env = [KEY, ("OPENAI_API_KEY", "sk-FAKE-openai"), NO_PAUSE];
+    let mut rig = Rig::bare_fresh(
+        home,
+        &project,
+        &["--trust"],
+        &env,
+        "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 3 move.",
+    );
+    // The launch pair is the recommended one. The pick is the other.
+    rig.see("❯ 1. Opus 5.5 ✦ GPT-6 Luna");
+    rig.send("2");
+    rig.see("❯ 2. Opus 5.5 ✦ Haiku 5.5");
+    rig.send("\r");
+    rig.see("ready (");
+    let picked = "code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)";
+    rig.send("/status\r");
+    rig.see(picked);
+    assert_eq!(
+        settings_value(&rig),
+        json!({
+            "launchBanner": "off",
+            "lead": {"model": "anthropic:claude-opus-5-5"},
+            "sidekick": {"model": "anthropic:claude-haiku-5-5"},
+        })
+    );
+    // With the saved pair gone, only the launch's own memory of the pick can give it.
+    fs::write(
+        rig.home.path().join(".fusor/settings.json"),
+        r#"{"launchBanner":"off"}"#,
+    )
+    .unwrap();
+    clear(&mut rig);
+    let start = rig.output.len();
+    rig.send("/status\r");
+    rig.wait_for("the status of the second chat", |r| {
+        r.output[start..].contains("code goes to:")
+    });
+    rig.see(picked);
+    assert!(!rig.output[start..].contains("luna"), "{}", rig.output);
+    rig.quit();
+    assert_eq!(rig.output.matches("delegated").count(), 1, "{}", rig.output);
+}
+
+/// A launch in a shell that first sets `TERM` as `term` says.
+fn with_term(term: &str, home: Arc<TempDir>, env: &[(&str, &str)], first: &str) -> Rig {
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args(["-c", &format!("{term}; export TERM; exec \"$0\" --trust")]);
+    cmd.arg(fusor());
+    Rig::start_command(open(100), None, home, project, cmd, env, first)
+}
+
+// TERM unset, empty or `dumb`: a question cannot be drawn, so none is asked. With no
+// default saved the launch goes on with the pair the keys give, and says nothing of it.
+#[test]
+fn a_dumb_terminal_is_not_asked_for_defaults_and_the_chat_starts() {
+    for term in ["TERM=dumb", "TERM=", "unset TERM"] {
+        let mut rig = with_term(term, Rig::home(false, vec![]), &[KEY, NO_PAUSE], "ready (");
+        let before = settings_bytes(&rig);
+        rig.quit();
+        for said in ["delegated", "No default saved", "Saved to", "Enter saves"] {
+            assert!(!rig.output.contains(said), "{term}: {}", rig.output);
+        }
+        assert_eq!(settings_bytes(&rig), before, "{term}");
+    }
+}
+
+// With the error output redirected the launch asks nothing, the defaults included.
+#[test]
+fn with_stderr_redirected_a_launch_is_not_asked_for_defaults_and_the_chat_starts() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args(["-c", r#"exec "$0" --trust 2>err.txt"#]);
+    cmd.arg(fusor());
+    let env = [KEY, NO_PAUSE];
+    let mut rig = Rig::start_command(open(100), None, home, project, cmd, &env, "ready (");
+    let before = settings_bytes(&rig);
+    rig.quit();
+    let err = fs::read_to_string(rig.project.join("err.txt")).unwrap();
+    for said in ["delegated", "No default saved", "Saved to", "Enter saves"] {
+        assert!(!rig.output.contains(said), "{}", rig.output);
+        assert!(!err.contains(said), "{err}");
+    }
+    assert_eq!(settings_bytes(&rig), before);
+}
+
+// The launch question is a drawn question too. Where it would be asked, the launch
+// stops with the line a launch that cannot ask has always printed.
+#[test]
+fn a_dumb_terminal_is_not_asked_the_launch_question_and_exits_2() {
+    for term in ["TERM=dumb", "TERM=", "unset TERM"] {
+        let home = Rig::home(false, vec![]);
+        fs::write(
+            home.path().join(".fusor/settings.json"),
+            json!({"lead":{"model":"openai:gpt-6-luna"}, "launchBanner":"off"}).to_string(),
+        )
+        .unwrap();
+        let mut rig = with_term(term, home, &[KEY, NO_PAUSE], "OPENAI_API_KEY");
+        rig.wait_for_exit(2);
+        for said in [
+            "No row is marked",
+            "Your default lead",
+            "delegated",
+            "ready (",
+        ] {
+            assert!(!rig.output.contains(said), "{term}: {}", rig.output);
+        }
+        // What `--trust` says, then the one line.
+        assert_eq!(rig.output.lines().count(), 2, "{term}: {}", rig.output);
+    }
+}
+
+// The first run on a real terminal, with nothing saved and no key: the trust question,
+// the key step, then the defaults question, and Enter there saves the marked pair.
+#[test]
+fn a_first_run_asks_for_trust_then_a_key_then_the_defaults_and_enter_saves() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let cmd = CommandBuilder::new(fusor());
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &[NO_PAUSE], TRUST_FOOTER);
+    let before = settings_value(&rig);
+    yes(&mut rig);
+    rig.see(FIRST_KEY);
+    rig.send("sk-ant-FAKE-first\r");
+    assert!(anthropic.request().contains("x-api-key: sk-ant-FAKE-first"));
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.see(DEFAULTS);
+    rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.send("\r");
+    rig.see("ready (");
+    let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick \
+                 anthropic:claude-haiku-5-5. /model changes the lead.";
+    assert!(rig.output.contains(saved), "{}", rig.output);
+    leave_chat(&mut rig);
+    assert!(restored(&rig), "{}", stty(&rig));
+    let mut expected = before;
+    expected["lead"] = json!({"model": "anthropic:claude-opus-5-5"});
+    expected["sidekick"] = json!({"model": "anthropic:claude-haiku-5-5"});
+    assert_eq!(settings_value(&rig), expected);
+    assert_eq!(
+        stored(&rig),
+        Some(json!({"anthropic": "sk-ant-FAKE-first"}))
+    );
+    assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
+    assert!(others.got_nothing());
+}
+
+// The same first run in a folder whose settings carry a rule: the trust question shows
+// the rule and marks no row, and after a deliberate Yes the key step and the defaults
+// question follow as they do in an ordinary folder.
+#[test]
+fn a_first_run_in_a_folder_with_rules_asks_for_trust_then_a_key_then_the_defaults() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let claude = home.path().join("project/.claude");
+    fs::create_dir(&claude).unwrap();
+    let rule = r#"{"permissions":{"allow":["Bash(touch *)"]}}"#;
+    fs::write(claude.join("settings.json"), rule).unwrap();
+    let cmd = CommandBuilder::new(fusor());
+    let env = [NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, trust::NO_MARK);
+    rig.see("allow rule        Bash(touch *)                .claude/settings.json");
+    trust::enter_alone_does_nothing(&mut rig);
+    assert!(!rig.output.contains(FIRST_KEY), "{}", rig.output);
+    rig.send("1");
+    yes(&mut rig);
+    rig.see(FIRST_KEY);
+    assert!(!rig.output.contains(DEFAULTS), "{}", rig.output);
+    rig.send("sk-ant-FAKE-first\r");
+    assert!(anthropic.request().contains("x-api-key: sk-ant-FAKE-first"));
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.see(DEFAULTS);
+    rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.send("\r");
+    rig.see("ready (");
+    leave_chat(&mut rig);
+    assert!(restored(&rig), "{}", stty(&rig));
+    assert_eq!(
+        stored(&rig),
+        Some(json!({"anthropic": "sk-ant-FAKE-first"}))
+    );
+    assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
+    assert!(others.got_nothing());
+}
+
+// A saved lead that cannot run and no saved sidekick: the launch question first, then
+// the defaults question with the pair just chosen marked.
+#[test]
+fn the_launch_question_is_followed_by_the_defaults_question() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(
+        json!({"lead":{"model":"openai:gpt-6-luna"}}),
+        &anthropic,
+        &others,
+    );
+    let cmd = CommandBuilder::new(fusor());
+    let env = [KEY, NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let first = "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.";
+    let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, first);
+    let before = settings_value(&rig);
+    rig.send("1");
+    rig.see("❯ 1. Use Opus 5.5");
+    rig.send("\r");
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.send("\r");
+    rig.see("ready (");
+    leave_chat(&mut rig);
+    assert!(restored(&rig), "{}", stty(&rig));
+    let mut expected = before;
+    expected["lead"] = json!({"model": "anthropic:claude-opus-5-5"});
+    expected["sidekick"] = json!({"model": "anthropic:claude-haiku-5-5"});
+    assert_eq!(settings_value(&rig), expected);
+    assert!(anthropic.got_nothing() && others.got_nothing());
+}
+
+#[test]
+fn ctrl_c_at_the_defaults_question_restores_the_terminal_saves_nothing_and_exits_130() {
+    // At the list, and at the question that follows a row with a new destination.
+    for confirm in [false, true] {
+        let (anthropic, others) = (mock(false), mock(false));
+        let settings = if confirm {
+            json!({"sidekick":{"model":"anthropic:claude-haiku-5-5"}})
+        } else {
+            json!({})
+        };
+        let home = home_with_mocks(settings, &anthropic, &others);
+        let cmd = CommandBuilder::new(fusor());
+        let mut env = vec![KEY, NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+        let first = if confirm {
+            env.push(("OPENAI_API_KEY", "sk-FAKE-openai"));
+            "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 3 move."
+        } else {
+            DEFAULTS_FOOTER_2
+        };
+        let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, first);
+        let before = settings_bytes(&rig);
+        if confirm {
+            rig.send("1");
+            rig.see("❯ 1. Opus 5.5 ✦ GPT-6 Luna");
+            rig.send("\r");
+            rig.see("Opus 5.5 ✦ GPT-6 Luna sends code to OpenAI as well as Anthropic.");
+            rig.see("No row is marked. Press ↑ ↓ or 1 to 2, then Enter.");
+        }
+        assert!(!restored(&rig));
+        rig.send("\x03");
+        exits(&mut rig, 130);
+        assert!(restored(&rig), "{confirm}: {}", stty(&rig));
+        assert!(!rig.parser.screen().hide_cursor(), "{confirm}");
+        assert_eq!(settings_bytes(&rig), before, "{confirm}");
+        for said in ["Saved to", "ready ("] {
+            assert!(!rig.output.contains(said), "{confirm}: {}", rig.output);
+        }
+        assert!(!rig.home.path().join(".fusor/sessions").exists());
+        assert!(anthropic.got_nothing() && others.got_nothing());
+    }
+}
+
+// The terminal goes away while a turn is in flight. The hangup ends the chat as SIGTERM
+// does, and what the launch says after the chat has nowhere to go: that must not panic.
+#[test]
+fn closing_the_terminal_during_a_turn_ends_the_chat_with_130_and_no_panic() {
+    let mut rig = Rig::start(100, true, held());
+    rig.send("start\r");
+    rig.see("first stream");
+    let Rig {
+        mut process,
+        master,
+        parser,
+        bytes,
+        home: _home,
+        ..
+    } = rig;
+    // Every handle on the terminal's other end. The reader's thread holds one, and ends
+    // at its next read once nothing takes what it reads: the working line keeps drawing.
+    drop(bytes);
+    drop(parser);
+    drop(master);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = process.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // 101 is a panic.
+    assert_eq!(status.exit_code(), 130);
+}
+
+/// A launch waiting at the defaults question, or at the question that follows a row with
+/// a new destination, with the settings file's bytes as they were.
+struct AtDefaults {
+    rig: Rig,
+    restored: Box<dyn Fn(&Rig) -> bool>,
+    before: Vec<u8>,
+    mocks: (Mock, Mock),
+    _tty: fs::File,
+}
+
+fn at_defaults(confirm: bool) -> AtDefaults {
+    let mocks = (mock(false), mock(false));
+    let settings = if confirm {
+        json!({"sidekick":{"model":"anthropic:claude-haiku-5-5"}})
+    } else {
+        json!({})
+    };
+    let home = home_with_mocks(settings, &mocks.0, &mocks.1);
+    let cmd = CommandBuilder::new(fusor());
+    let mut env = vec![KEY, NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let first = if confirm {
+        env.push(("OPENAI_API_KEY", "sk-FAKE-openai"));
+        "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 3 move."
+    } else {
+        DEFAULTS_FOOTER_2
+    };
+    let (mut rig, restored, tty) = held_open(home, cmd, &["--trust"], &env, first);
+    let before = settings_bytes(&rig);
+    if confirm {
+        rig.send("1");
+        rig.see("❯ 1. Opus 5.5 ✦ GPT-6 Luna");
+        rig.send("\r");
+        rig.see("Opus 5.5 ✦ GPT-6 Luna sends code to OpenAI as well as Anthropic.");
+        rig.see("No row is marked. Press ↑ ↓ or 1 to 2, then Enter.");
+    }
+    AtDefaults {
+        rig,
+        restored: Box::new(restored),
+        before,
+        mocks,
+        _tty: tty,
+    }
+}
+
+#[test]
+fn a_signal_at_the_defaults_question_restores_the_terminal_saves_nothing_and_exits() {
+    for confirm in [false, true] {
+        for (signal, code) in [("-TERM", 130), ("-HUP", 129)] {
+            let mut at = at_defaults(confirm);
+            assert!(!(at.restored)(&at.rig));
+            at.rig.process.signal(signal);
+            exits(&mut at.rig, code);
+            let rig = &at.rig;
+            assert!((at.restored)(rig), "{signal} {confirm}: {}", stty(rig));
+            assert!(!rig.parser.screen().hide_cursor(), "{signal} {confirm}");
+            assert_eq!(settings_bytes(rig), at.before, "{signal} {confirm}");
+            for said in ["Saved to", "ready (", "No default saved"] {
+                assert!(!rig.output.contains(said), "{signal}: {}", rig.output);
+            }
+            assert!(!rig.home.path().join(".fusor/sessions").exists());
+            assert!(at.mocks.0.got_nothing() && at.mocks.1.got_nothing());
+        }
+    }
+}
+
+// In a window that cannot show the whole question no key answers it. Once the window
+// shows it, the rows get their own quiet second, and then Enter saves.
+#[test]
+fn the_defaults_question_in_a_tiny_window_is_answered_only_once_it_is_whole() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("--trust");
+    let mut rig = Rig::start_command(open_size(30, 5), None, home, project, cmd, &[KEY], "wider");
+    let before = settings_bytes(&rig);
+    assert!(!rig.screen().contains("Opus"), "{}", rig.screen());
+    rig.settle(Duration::from_millis(1200));
+    rig.send("\r");
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("Saved to"), "{}", rig.output);
+    assert_eq!(settings_bytes(&rig), before);
+    rig.resize(100, 24);
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.see("keys active in a moment");
+    rig.wait_for("active keys", |r| {
+        let screen = r.screen();
+        screen.contains(DEFAULTS)
+            && screen.contains("❯ 1. Opus 5.5 ✦ Haiku 5.5")
+            && !screen.contains("keys active in a moment")
+    });
+    rig.send("\r");
+    rig.see("ready (");
+    assert!(rig.output.contains("Saved to ~/.fusor/settings.json: lead"));
+    rig.quit();
+    assert_eq!(
+        settings_value(&rig)["sidekick"]["model"],
+        "anthropic:claude-haiku-5-5"
+    );
+    assert!(!rig.parser.screen().hide_cursor());
+}
+
+// A write that fails on a real terminal: the line names what is wrong, the file is left
+// whole and the chat opens with the pair that was picked.
+#[test]
+fn a_pick_that_cannot_be_saved_says_why_and_the_chat_opens_with_it() {
+    let home = Rig::home(false, vec![]);
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        r#"{"launchBanner":"off","lead":"opus"}"#,
+    )
+    .unwrap();
+    let cmd = CommandBuilder::new(fusor());
+    let env = [KEY, NO_PAUSE];
+    let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, DEFAULTS_FOOTER_2);
+    let before = settings_bytes(&rig);
+    rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+    rig.send("\r");
+    rig.see("ready (");
+    let line = "Not saved: lead in ~/.fusor/settings.json is not an object. Fix or remove it, and \
+                Fusor will ask again next time.";
+    assert_eq!(rig.output.matches(line).count(), 1, "{}", rig.output);
+    assert!(!rig.output.contains("Saved to"), "{}", rig.output);
+    rig.send("/status\r");
+    rig.see("code goes to: anthropic (lead claude-opus-5-5)");
+    leave_chat(&mut rig);
+    assert!(restored(&rig), "{}", stty(&rig));
+    assert_eq!(settings_bytes(&rig), before);
+}
+
+// A session without the folder's files is still asked for defaults, from the person's own
+// keys and settings alone, and the answer is saved where it always is.
+#[test]
+fn without_the_folders_files_the_defaults_question_is_asked_and_enter_saves() {
+    for way in ["the No row", "--no-trust", "the home directory"] {
+        let (anthropic, others) = (mock(false), mock(false));
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let project = home.path().join("project");
+        // The folder would like its own lead, and has settings of the Fusor kind too.
+        folder_that_names_a_lead_and_a_key(&home);
+        fs::create_dir_all(project.join(".fusor")).unwrap();
+        let folders = project.join(".fusor/settings.json");
+        let theirs = r#"{"lead":{"model":"anthropic:claude-haiku-5-5"}}"#;
+        fs::write(&folders, theirs).unwrap();
+        let (cwd, args, first): (_, &[&str], _) = match way {
+            "the No row" => (project.clone(), &[], TRUST_FOOTER),
+            "--no-trust" => (project.clone(), &["--no-trust"], DEFAULTS_FOOTER_2),
+            _ => (home.path().canonicalize().unwrap(), &[], DEFAULTS_FOOTER_2),
+        };
+        let env = [KEY, NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+        let mut rig = Rig::bare_fresh(home, &cwd, args, &env, first);
+        let before = settings_value(&rig);
+        if way == "the No row" {
+            no(&mut rig);
+            rig.see(DEFAULTS_FOOTER_2);
+        }
+        let screen = rig.screen();
+        assert!(
+            screen.contains("❯ 1. Opus 5.5 ✦ Haiku 5.5"),
+            "{way}: {screen}"
+        );
+        assert!(screen.contains("  2. Not now"), "{way}: {screen}");
+        assert!(!screen.contains("Haiku 5.5 ✦"), "{way}: {screen}");
+        assert!(!rig.output.contains("This folder's model"), "{way}");
+        assert!(!rig.output.contains("ready ("), "{way}: {}", rig.output);
+        rig.send("\r");
+        rig.see("ready (");
+        let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick \
+                     anthropic:claude-haiku-5-5. /model changes the lead.";
+        assert!(rig.output.contains(saved), "{way}: {}", rig.output);
+        rig.send("/status\r");
+        rig.see("trust: none (this folder's files are not loaded)");
+        rig.see("code goes to: anthropic (lead claude-opus-5-5)");
+        rig.quit();
+        let mut expected = before;
+        expected["lead"] = json!({"model": "anthropic:claude-opus-5-5"});
+        expected["sidekick"] = json!({"model": "anthropic:claude-haiku-5-5"});
+        assert_eq!(settings_value(&rig), expected, "{way}");
+        assert_eq!(fs::read_to_string(&folders).unwrap(), theirs, "{way}");
+        assert!(anthropic.got_nothing() && others.got_nothing(), "{way}");
+        assert!(!rig.output.contains("sk-FOLDER"), "{way}");
+    }
+}
