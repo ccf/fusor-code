@@ -881,3 +881,55 @@ fn redirected_stderr_never_asks() {
     rig.wait_for_exit(3);
     never_asked(&rig);
 }
+
+// The picker's height is counted again at each width, so a refusal that wraps into more
+// lines pushes no row off the bottom; and a window too short for it takes no answer.
+#[test]
+fn narrowing_the_resume_picker_keeps_every_row_and_the_refusal_on_screen() {
+    let home = Rig::home(false, vec![reply("earlier reply")]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let env = [("ANTHROPIC_API_KEY", "sk-ant-test-key")];
+    for n in 0..3 {
+        let mut rig = Rig::bare(home.clone(), &project, &CHAT, &env, "ready (");
+        rig.send(&format!("prompt-{n}\r"));
+        rig.see("earlier reply");
+        rig.quit();
+    }
+    let args = ["--no-trust", "--resume"];
+    let mut rig = Rig::bare(home, &project, &args, &env, "Resume a session");
+    // Wrapping breaks at spaces, so compare with every space and line break taken out.
+    let squashed = |text: &str| text.split_whitespace().collect::<String>();
+    let refusal = squashed(
+        "was started with this folder's files, and this launch is without them. Trust the \
+         folder to resume it, or start a new session.",
+    );
+    let whole = move |r: &Rig| {
+        let screen = squashed(&r.screen());
+        (0..3).all(|n| screen.contains(&format!("prompt-{n}"))) && screen.contains(&refusal)
+    };
+    rig.wait_for("the picker at 100 columns", &whole);
+    rig.resize(40, 24);
+    rig.wait_for("the whole picker at 40 columns", |r| {
+        whole(r)
+            && r.screen()
+                .lines()
+                .all(|l| l.trim_end().chars().count() <= 40)
+    });
+    // Too short for the selected row's refusal: nothing is cut off, and Enter is not taken.
+    rig.resize(40, 6);
+    rig.wait_for("the words that ask for a larger window", |r| {
+        r.screen()
+            .contains("Enlarge the window to choose a session.")
+    });
+    assert!(!rig.screen().contains("prompt-"), "{}", rig.screen());
+    rig.send("\r\x1b[B");
+    rig.resize(100, 24);
+    rig.wait_for("the picker at 100 columns again", &whole);
+    // The keys sent while it was short moved nothing: the first row is still the marked one.
+    let screen = rig.screen();
+    let marked = screen.lines().find(|l| l.starts_with('›')).unwrap();
+    let first = screen.lines().find(|l| l.contains("prompt-")).unwrap();
+    assert_eq!(marked, first, "{screen}");
+    rig.send("\x1b");
+    rig.wait_for_exit(0);
+}

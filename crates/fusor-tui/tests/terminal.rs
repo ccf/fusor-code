@@ -1994,7 +1994,12 @@ impl Rig {
         );
         let path = home.path().join("script.json");
         fs::write(&path, serde_json::to_vec(&(hold, script)).unwrap()).unwrap();
-        fs::create_dir(home.path().join(".fusor")).unwrap();
+        // Mode 0700 whatever the caller's umask: a Fusor home that its group can write is
+        // refused by the trust file's check.
+        use std::os::unix::fs::PermissionsExt as _;
+        let fusor = home.path().join(".fusor");
+        fs::create_dir(&fusor).unwrap();
+        fs::set_permissions(&fusor, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(
             home.path().join(".fusor/settings.json"),
             r#"{"launchBanner":"off"}"#,
