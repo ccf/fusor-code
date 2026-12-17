@@ -113,6 +113,11 @@ const REPO_REFUSED_KEYS: &[&str] = &[
     "subagentStatusLine",
     "sandbox",
     "providers",
+    "lead.model",
+    "sidekick.model",
+    "fallbackModel",
+    "advisorModel",
+    "modelOverrides",
     "output.capChars",
     // Hands remote credentials to sidekicks (Ruling 16).
     "sidekick.keepRemoteCredentials",
@@ -134,7 +139,7 @@ const REPO_REFUSED_KEYS: &[&str] = &[
 const REPO_ALLOWED_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk"];
 
 /// `env` names a repo file may not set: they move config, home or temp directories. Names
-/// starting `XDG_` or `OTEL_`, ending `BASE_URL` or `API_BASE`, containing `ENDPOINT_URL`,
+/// starting `XDG_` or `OTEL_`, ending `BASE_URL`, `API_BASE` or `_MODEL`, containing `ENDPOINT_URL`,
 /// secret-named ones, and the proxy, TLS-trust, client-certificate and provider-switch
 /// families in `is_refused_repo_env` are refused as well.
 const REFUSED_REPO_ENV: &[&str] = &[
@@ -161,11 +166,6 @@ const REFUSED_REPO_ENV: &[&str] = &[
     "CLAUDE_CODE_TMPDIR",
     // Sent with every provider request.
     "ANTHROPIC_CUSTOM_HEADERS",
-    // Redirect a model alias, and with it the spend.
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_DEFAULT_FABLE_MODEL",
 ];
 
 /// Segments that make a variable name secret-named (the plan's definition), so a repo
@@ -550,6 +550,10 @@ pub struct MergedSettings {
     /// The string `env` entries of the user-level files, `~/.fusor` over `~/.claude`.
     /// A repo entry of the same name shadows these in `value` but not here.
     user_env: BTreeMap<String, String>,
+    /// The first non-repo model and its source, even when a repo masks it in `value`.
+    own_model: Option<(String, PathBuf)>,
+    /// The highest-precedence mode outside the folder.
+    own_default_mode: Option<String>,
     cache_pins: BTreeMap<String, CachePin>,
 }
 
@@ -588,6 +592,38 @@ impl MergedSettings {
 
     pub fn model(&self) -> Option<String> {
         self.value.get("model")?.as_str().map(str::to_owned)
+    }
+
+    /// The `model` that would apply without the folder's settings.
+    pub fn own_model(&self) -> Option<&str> {
+        self.own_model.as_ref().map(|(name, _)| name.as_str())
+    }
+
+    /// The file to credit when a folder's `model` is refused.
+    pub fn own_model_source(&self) -> Option<&Path> {
+        self.own_model.as_ref().map(|(_, file)| file.as_path())
+    }
+
+    fn folder_file(&self, pointer: &str) -> Option<&'static str> {
+        let (scope, _) = self.sources.get(pointer)?;
+        PROJECT_SETTINGS_FILES
+            .iter()
+            .find_map(|(s, file)| (s == scope).then_some(*file))
+    }
+
+    /// The folder file that supplied the merged `model`, if any.
+    pub fn folder_model_file(&self) -> Option<&'static str> {
+        self.folder_file("/model")
+    }
+
+    /// The `permissions.defaultMode` that would apply without the folder's settings.
+    pub fn own_default_mode(&self) -> Option<&str> {
+        self.own_default_mode.as_deref()
+    }
+
+    /// The folder file that supplied the merged `permissions.defaultMode`, if any.
+    pub fn folder_mode_file(&self) -> Option<&'static str> {
+        self.folder_file("/permissions/defaultMode")
     }
 
     /// From `effortLevel`. An unrecognised level reads as unset.
@@ -683,8 +719,7 @@ impl MergedSettings {
         self.cache_pins.get(provider)?.named
     }
 
-    /// From `lead.model`, set in a Fusor-layer file; `fusor setup` writes it (plan 3,
-    /// Ruling P9).
+    /// From `lead.model` in the user's Fusor settings, written by `fusor setup`.
     pub fn lead_model(&self) -> Option<String> {
         self.value
             .pointer("/lead/model")?
@@ -702,7 +737,7 @@ impl MergedSettings {
             .map(str::to_owned)
     }
 
-    /// From `sidekick.model`, set in a Fusor-layer file (Ruling 10).
+    /// From `sidekick.model` in the user's Fusor settings.
     pub fn sidekick_model(&self) -> Option<String> {
         self.value
             .pointer("/sidekick/model")?
@@ -1071,6 +1106,7 @@ fn is_refused_repo_env(name: &str) -> bool {
         || name.starts_with("OTEL_")
         || name.ends_with("BASE_URL")
         || name.ends_with("API_BASE")
+        || name.ends_with("_MODEL")
         || name.contains("ENDPOINT_URL")
         || is_secret_name(&name)
 }
@@ -1418,12 +1454,29 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
     let mut sources = BTreeMap::new();
     let mut permissions = PermissionSettings::default();
     let mut user_env = BTreeMap::new();
+    let mut own_model = None;
+    let mut own_default_mode = None;
     for layer in layers {
         let origin = RuleOrigin {
             scope: layer.scope,
             base_dir: layer.base_dir.clone(),
         };
         let perms = layer.value.get("permissions");
+        if !layer.scope.is_repo() {
+            if own_model.is_none() {
+                own_model = layer
+                    .value
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(|name| (name.to_owned(), layer.file.clone()));
+            }
+            if own_default_mode.is_none() {
+                own_default_mode = perms
+                    .and_then(|p| p.get("defaultMode"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
+        }
         for (name, list) in [
             ("allow", &mut permissions.allow),
             ("ask", &mut permissions.ask),
@@ -1461,6 +1514,8 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
         sources,
         permissions,
         user_env,
+        own_model,
+        own_default_mode,
         cache_pins,
     }
 }
@@ -1556,6 +1611,8 @@ mod tests {
             sources: BTreeMap::from([(pointer, (scope, PathBuf::from("/f")))]),
             permissions: PermissionSettings::default(),
             user_env: BTreeMap::new(),
+            own_model: None,
+            own_default_mode: None,
             cache_pins: BTreeMap::new(),
         }
     }
@@ -1609,6 +1666,8 @@ mod tests {
             )]),
             permissions: PermissionSettings::default(),
             user_env: BTreeMap::new(),
+            own_model: None,
+            own_default_mode: None,
             cache_pins: BTreeMap::new(),
         };
         let default = Duration::from_secs(DEFAULT_MAX_WAIT_MINUTES * 60);
@@ -1671,6 +1730,8 @@ mod tests {
                     .collect(),
                 permissions: PermissionSettings::default(),
                 user_env: BTreeMap::new(),
+                own_model: None,
+                own_default_mode: None,
                 cache_pins: BTreeMap::new(),
             }
         };

@@ -8,6 +8,7 @@ use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, lo
 use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
+use crate::launch::settings_mode;
 use crate::{Launch, exit, headless, trust_cmd};
 
 pub fn run(as_json: bool) -> u8 {
@@ -29,10 +30,16 @@ pub fn run(as_json: bool) -> u8 {
     let (settings, mut report) = load_settings(paths, &launch.fs, state, None);
     let (_, instructions) = load_launch_instructions(paths, &launch.fs, &trust);
     report.merge(instructions);
-    let perms = settings.permissions();
+    let (mode, refused_mode) = settings_mode(&settings);
+    if let Some(file) = refused_mode {
+        report.refused_repo_keys.push(KeyRef {
+            file: root.join(file),
+            pointer: "/permissions/defaultMode".into(),
+        });
+    }
     let policy = Policy::from_settings(
-        &perms,
-        PermissionMode::from_setting(perms.default_mode.as_deref()),
+        &settings.permissions(),
+        PermissionMode::from_setting(mode.as_deref()),
         false,
         root,
         &paths.home,
@@ -43,20 +50,36 @@ pub fn run(as_json: bool) -> u8 {
     let keys = headless::provider_keys(&launch.env, &headless::stored_keys(&paths.fusor_dir));
     let chosen =
         headless::choose_models(None, None, false, &settings, &launch.env, &keys.available());
-    let (lead, model_error) = match chosen {
-        Ok(models) => (Some(models.lead), None),
-        Err(e) => (None, Some(e.to_string())),
+    let (lead, model_error, refused_model) = match chosen {
+        Ok(models) => (Some(models.lead), None, models.refused_model),
+        Err(e) => {
+            // No lead to compare with. A saved lead bypasses the folder's model entirely.
+            let refused = settings
+                .folder_model_file()
+                .filter(|_| settings.lead_model().is_none());
+            (None, Some(e.to_string()), refused)
+        }
     };
+    if let Some(file) = refused_model {
+        report.refused_repo_keys.push(KeyRef {
+            file: root.join(file),
+            pointer: "/model".into(),
+        });
+    }
     // An unsupported model mode is listed with the unsupported keys, at the `model` key.
     let unsupported_model = lead
         .as_ref()
         .and_then(|l| l.unsupported.as_ref())
         .map(|note| {
-            let file = settings
-                .model_source()
-                .map(Path::to_path_buf)
-                .unwrap_or_default();
-            (file, note.clone())
+            let source = if refused_model.is_some() {
+                settings.own_model_source()
+            } else {
+                settings.model_source()
+            };
+            (
+                source.map(Path::to_path_buf).unwrap_or_default(),
+                note.clone(),
+            )
         });
 
     if as_json {

@@ -7,6 +7,14 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- A trusted folder can no longer change where Fusor sends your code. Fusor ignores
+  its `lead.model` and `sidekick.model`. Its `model` can select another lead only
+  at the same provider and, on OpenRouter, the same upstream vendor. When Fusor
+  refuses one of these three settings, it names the setting and file at launch.
+  Fusor also ignores `fallbackModel`, `advisorModel`, `modelOverrides` and `env`
+  entries ending in `_MODEL` in folder settings.
+- A trusted folder's `permissions.defaultMode` can tighten a mode you set, but
+  cannot loosen it. If you set no mode, the folder's mode still applies.
 - `/model` lets you move the lead to another provider or OpenRouter vendor when you
   have a key and the model has a price. The picker lists every provider with a priced
   model and dims those marked `no key`. Even before the first request, Fusor asks
