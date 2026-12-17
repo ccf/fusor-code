@@ -278,19 +278,46 @@ pub(crate) async fn settle(
 ) -> Result<(Models, Option<DelegationNote>), u8> {
     let launch = ctx.launch;
     let dir = &launch.paths.fusor_dir;
+    // The sidekick of an earlier answer that this launch cannot reuse as it stands.
+    let mut preferred = None;
     if let Some(previous) = io.models() {
-        let (mut models, note) = previous.selected(&ctx);
+        // The answer itself is kept as given, for the chats after this one.
+        let mut restored = Answered {
+            lead: previous.lead.clone(),
+            sidekick: previous.sidekick.clone(),
+        };
         // A later /resume keeps the chosen sidekick or solo answer. Unless
         // --model overrides it, the history supplies its own lead.
         if let Some(recorded) = ctx.recorded
             && ctx.flags.0 == Some(&recorded.to_string())
         {
-            models.lead.model.clone_from(recorded);
+            restored.lead.clone_from(recorded);
         }
-        return Ok((models, note));
+        // The answer was checked for the launch that asked. This one may resume a
+        // session elsewhere, so it passes what a fresh launch passes: a key, a price,
+        // and on a resume the recorded destination.
+        let same_place = ctx
+            .recorded
+            .is_none_or(|m| Destination::of(m) == Destination::of(&restored.lead));
+        restored.sidekick.take_if(|m| !can_run(m, &ctx, &access.0));
+        if same_place && can_run(&restored.lead, &ctx, &access.0) {
+            return Ok(restored.selected(&ctx));
+        }
+        // Plan afresh, keeping the sidekick, or the lead alone, that was chosen.
+        preferred = Some(restored.sidekick);
     }
     loop {
-        let only = match plan_for(&access.0)? {
+        let planned = plan_for(&access.0)?;
+        if let (Plan::Run(models) | Plan::LeadAlone(models), Some(sidekick)) =
+            (&planned, &preferred)
+        {
+            let kept = Answered {
+                lead: models.lead.model.clone(),
+                sidekick: sidekick.clone(),
+            };
+            return Ok(kept.selected(&ctx));
+        }
+        let only = match planned {
             Plan::Run(models) => return Ok((models, None)),
             Plan::LeadAlone(models) => return Ok((models, Some(LEAD_ALONE))),
             Plan::Cannot(c) if !access.0.available().is_empty() => {
@@ -361,6 +388,12 @@ pub(crate) async fn settle(
         });
         return Err(exit::USAGE);
     }
+}
+
+/// Whether this model has what a launch needs of it: a provider in this build, a price
+/// row and a key.
+fn can_run(model: &ModelRef, ctx: &Interactive<'_>, keys: &ProviderKeys) -> bool {
+    built(model).is_ok() && has_price(ctx.prices, model) && keys.get(model.provider).is_some()
 }
 
 /// Inputs held fixed while a question or key prompt is on screen.
@@ -1258,5 +1291,99 @@ mod tests {
             assert_eq!(chat.run().await.err(), Some(1));
             assert!(chat.io.prompts.is_empty(), "{:?}", chat.io.prompts);
         }
+    }
+
+    fn luna() -> ModelRef {
+        ModelRef {
+            provider: OpenAi,
+            model: SIDEKICK.into(),
+        }
+    }
+
+    /// An Anthropic key, a sidekick that cannot run, and the row at `index` chosen.
+    async fn answered(index: usize) -> Chat {
+        let mut chat = Chat::new(&[Anthropic], &["openai-test-key"]);
+        chat.file(SAVED, json!({"sidekick":{"model":LUNA}}));
+        chat.io.answer = Some(Answer::Row(index));
+        chat.run().await.unwrap();
+        assert_eq!(chat.io.questions.len(), 1);
+        chat
+    }
+
+    #[tokio::test]
+    async fn an_earlier_answer_is_checked_again_when_a_resume_brings_another_lead() {
+        // Row 0 is the pair, row 1 the lead alone.
+        for (row, sidekick, note) in [
+            (0, Some("claude-haiku-5-5"), None),
+            (1, None, Some("lead alone for this session")),
+        ] {
+            let mut chat = answered(row).await;
+            // /resume of an earlier OpenAI session: its lead has no key.
+            chat.recorded = Some(luna());
+            chat.lead = Some(LUNA);
+            chat.io.answer = Some(Answer::Row(0));
+            let (models, said) = chat.run().await.unwrap();
+            let q = &chat.io.questions[1];
+            assert_eq!(
+                q.text,
+                [
+                    "This session's lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found."
+                ]
+            );
+            let labels: Vec<_> = q.rows.iter().map(|r| r.label.as_str()).collect();
+            assert_eq!(labels, ["Enter an OpenAI key", "Quit"]);
+            assert_eq!(chat.io.prompts, ["OpenAI API key (Enter to skip): "]);
+            // The key given, the history's lead runs with what was chosen before.
+            assert_eq!(models.lead.model, luna());
+            assert_eq!(models.sidekick.map(|m| m.model).as_deref(), sidekick);
+            assert_eq!(said.map(|(reason, _)| reason), note);
+
+            // /clear after it: the first answer still stands, and nothing is asked.
+            chat.recorded = None;
+            chat.lead = None;
+            let (models, _) = chat.run().await.unwrap();
+            assert_eq!(models.lead.model.model, "claude-opus-5-5");
+            assert_eq!(models.sidekick.map(|m| m.model).as_deref(), sidekick);
+            assert_eq!(chat.io.questions.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_earlier_answer_is_not_used_for_a_resume_at_another_destination() {
+        // `--model` names a lead with no key, so the history's lead is not taken, and
+        // the answer's lead is at Anthropic while the session was at OpenRouter.
+        let mut chat = answered(0).await;
+        chat.lead = Some(LUNA);
+        chat.recorded = Some(ModelRef {
+            provider: ProviderId::OpenRouter,
+            model: "openai/gpt-6-luna".into(),
+        });
+        chat.io.answer = Some(Answer::Esc);
+        assert_eq!(chat.run().await.err(), Some(2));
+        let q = &chat.io.questions[1];
+        assert!(q.text[0].starts_with("The model you named is GPT-6 Luna"));
+        let labels: Vec<_> = q.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["Enter an OpenAI key", "Quit"]);
+    }
+
+    #[tokio::test]
+    async fn an_earlier_answer_is_reused_by_clear_and_by_a_resume_it_fits() {
+        let mut chat = answered(1).await;
+        for recorded in [None, Some("claude-opus-5-5"), Some("claude-fable-5-2")] {
+            let recorded = recorded.map(|model| ModelRef {
+                provider: Anthropic,
+                model: model.into(),
+            });
+            let named = recorded.as_ref().map(ToString::to_string);
+            chat.lead = named.map(|name| &*name.leak());
+            chat.recorded = recorded.clone();
+            let (models, note) = chat.run().await.unwrap();
+            let lead = recorded.map_or("claude-opus-5-5".into(), |m| m.model);
+            assert_eq!(models.lead.model.model, lead);
+            assert!(models.sidekick.is_none());
+            assert_eq!(note.unwrap().0, "lead alone for this session");
+        }
+        assert_eq!(chat.io.questions.len(), 1);
+        assert!(chat.io.prompts.is_empty());
     }
 }
