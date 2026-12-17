@@ -4,8 +4,8 @@
 //! with the first occurrence kept. Objects merge key by key. When two scopes disagree on
 //! a value's type, the higher scope's value stands.
 //!
-//! Repo files (project, local and Fusor project) are not read at all until the repo is
-//! trusted, and even then cannot set endpoints, keys or environment that would redirect
+//! Only the trust question inspects repo settings before trust. Even once trusted,
+//! repo files cannot set endpoints, keys or environment that would redirect
 //! or leak credentials: each such key is reported and dropped.
 
 use std::collections::BTreeMap;
@@ -21,8 +21,7 @@ use crate::fs::ReadFs;
 use crate::paths::ConfigPaths;
 use crate::report::{KeyRef, ParseReport};
 
-/// Whether the user has trusted the directory Fusor runs in. Until then nothing
-/// repo-derived is read.
+/// Until the user trusts the directory, `load_settings` skips all repo files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustState {
     Untrusted,
@@ -136,7 +135,7 @@ const REPO_REFUSED_KEYS: &[&str] = &[
 /// The only `permissions.defaultMode` values a repo file may set, compared exactly but
 /// ignoring ASCII case. Anything else from a repo (`bypassPermissions`, `auto`, a padded
 /// or unknown value) is refused, so it cannot mask the user's mode.
-const REPO_ALLOWED_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk"];
+pub(crate) const REPO_ALLOWED_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk"];
 
 /// `env` names a repo file may not set: they move config, home or temp directories. Names
 /// starting `XDG_` or `OTEL_`, ending `BASE_URL`, `API_BASE` or `_MODEL`, containing `ENDPOINT_URL`,
@@ -605,7 +604,8 @@ impl MergedSettings {
         self.own_model.as_ref().map(|(_, file)| file.as_path())
     }
 
-    fn folder_file(&self, pointer: &str) -> Option<&'static str> {
+    /// The folder file that supplied the merged value at `pointer`, if one of them did.
+    pub fn folder_file(&self, pointer: &str) -> Option<&'static str> {
         let (scope, _) = self.sources.get(pointer)?;
         PROJECT_SETTINGS_FILES
             .iter()
@@ -880,8 +880,7 @@ pub fn load_settings(
     let mut layers = Vec::new();
     let mut cache_pins = BTreeMap::new();
     for (scope, file, base_dir) in files {
-        let required = scope == Scope::Flag;
-        let Some(mut value) = read_object(fs, &file, required, &mut report) else {
+        let Some(mut value) = read_object(fs, &file, scope, &mut report) else {
             continue;
         };
         let bad_mode = (!scope.is_repo())
@@ -920,16 +919,24 @@ fn managed_drop_ins(fs: &dyn ReadFs, dir: &Path, report: &mut ParseReport) -> Ve
     entries
 }
 
-/// Reads `file` as a JSON object. A missing file is skipped unless `required`.
-fn read_object(
+/// A folder's settings file over this many bytes is not read.
+pub(crate) const FOLDER_SETTINGS_CAP: u64 = 1 << 20;
+
+/// Reads `file` as a JSON object. Only an explicit `--settings` file is required.
+pub(crate) fn read_object(
     fs: &dyn ReadFs,
     file: &Path,
-    required: bool,
+    scope: Scope,
     report: &mut ParseReport,
 ) -> Option<Map<String, Value>> {
-    let bytes = match fs.read(file) {
+    let read = if scope.is_repo() {
+        fs.read_bounded(file, FOLDER_SETTINGS_CAP)
+    } else {
+        fs.read(file)
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !required => return None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && scope != Scope::Flag => return None,
         Err(e) => {
             report.file_errors.push((file.to_path_buf(), e.to_string()));
             return None;
@@ -953,7 +960,12 @@ fn read_object(
 }
 
 /// Drops refused, unsupported, unknown and mistyped keys from one file, reporting each.
-fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &mut ParseReport) {
+pub(crate) fn sanitise(
+    value: &mut Map<String, Value>,
+    scope: Scope,
+    file: &Path,
+    report: &mut ParseReport,
+) {
     let key_ref = |pointer: String| KeyRef {
         file: file.to_path_buf(),
         pointer,
@@ -1034,6 +1046,9 @@ fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &
     let known = Known::new(scope.is_fusor_layer());
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     check_typed_leaves(value, file, report);
+    if scope.is_repo() {
+        check_folder_compaction(value, file, report);
+    }
     check_read_paths(value, file, report);
     if let Some(sandbox) = mistyped_sandbox {
         value.insert("sandbox".to_string(), sandbox);
@@ -1442,6 +1457,28 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             "/sandbox/enabled: expected a boolean; runs are refused until it is true or false"
                 .to_string(),
         ));
+    }
+}
+
+/// A folder's compaction value of the wrong type is dropped and reported, so it cannot
+/// shadow the person's own with a value that reads as the default. The person's own files
+/// are not checked: there a mistyped value reads as it always has, with no new line.
+fn check_folder_compaction(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
+    type Check = (&'static str, &'static str, fn(&Value) -> bool);
+    let checks: [Check; 2] = [
+        ("autoCompactEnabled", "a boolean", Value::is_boolean),
+        ("autoCompactWindow", "a positive integer", |v| {
+            v.as_u64().is_some_and(|w| w > 0)
+        }),
+    ];
+    for (key, expected, ok) in checks {
+        if value.get(key).is_some_and(|v| !ok(v)) {
+            value.remove(key);
+            report.file_errors.push((
+                file.to_path_buf(),
+                format!("/{key}: expected {expected}; entry skipped"),
+            ));
+        }
     }
 }
 

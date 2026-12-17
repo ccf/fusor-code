@@ -154,6 +154,7 @@ pub(crate) fn launch(
         version: "test",
         banner: None,
         fresh_screen: false,
+        first_run: Default::default(),
     }
 }
 
@@ -2345,3 +2346,25 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
 }
 
 mod conversation;
+
+#[tokio::test]
+async fn the_launchs_notes_open_the_chat() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let note = "Trusted /work for this session.";
+    l.first_run.notes.push(note.into());
+    let mut c = chat(l);
+    c.draw().unwrap();
+    assert!(has(&c.committed(), note));
+    let id = c.quit().await.id;
+
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.deps.session = Some(fusor_agent::CreatedSession::reopen(&e.store, &id).unwrap());
+    l.resume = Some(Resumed::default());
+    l.first_run.notes.push(note.into());
+    let mut c = chat(l);
+    c.draw().unwrap();
+    let screen = c.screen();
+    assert!(screen.find(note).unwrap() < screen.find("resumed session").unwrap());
+    c.quit().await;
+}

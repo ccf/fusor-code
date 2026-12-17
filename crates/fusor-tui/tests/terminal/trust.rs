@@ -119,10 +119,148 @@ fn one_interrupt_after_the_resume_picker_is_cancelled_leaves_the_exit_alone() {
     rig.wait_for_exit(0);
 }
 
-#[test]
-fn a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal() {
+const QUESTION: &str = "Do you trust the files in this folder?";
+const YES: &str = "❯ 1. Yes, for this session only";
+const FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 2 move.";
+
+fn question(pause: &str, burst: &str) -> Rig {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", pause),
+            ("FUSOR_RIG_ASK_BURST_MS", burst),
+        ],
+        FOOTER,
+    );
+    rig.see(QUESTION);
+    rig.see(YES);
+    rig
+}
+
+fn opened_chat() -> Rig {
+    let mut rig = question("0", "50");
+    rig.send("\r");
+    rig.see("ready (");
+    let line = format!("Trusted {} for this session.", rig.project.display());
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    rig
+}
+
+fn assert_quit(rig: &mut Rig) {
+    rig.wait_for_exit(3);
+    let root = rig.project.canonicalize().unwrap();
+    let line = format!("Not started: {} is not trusted.", root.display());
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    assert!(!rig.output.contains("Trusted"));
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+    assert!(!rig.parser.screen().hide_cursor());
+    let flags = rig.master.get_termios().unwrap().local_flags;
+    assert!(flags.iter_names().any(|(name, _)| name == "ECHO"));
+}
+
+#[test]
+fn a_bare_fusor_in_a_fresh_repository_asks_then_opens_the_chat_on_a_real_terminal() {
+    let mut rig = opened_chat();
+    rig.send("/status\r");
+    rig.see("trust: this session");
+    rig.quit();
+}
+
+// Watch for an unexpected redraw beyond the reader's 50 ms key hold. Ctrl+C
+// works even during a pause or a burst.
+fn still_on_first_row(mut rig: Rig) {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while rig.read(deadline).is_ok() {
+        assert!(!rig.screen().contains("❯ 2."), "{}", rig.screen());
+    }
+    assert!(rig.screen().contains(YES), "{}", rig.screen());
+    rig.send("\x03");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn keys_typed_before_the_question_answer_nothing() {
+    // Signal Rig::shell before sleeping. Only $1 is the binary, the rest are flags.
+    let mut rig = Rig::shell(
+        r#"echo 'ready (shell)'; sleep 1
+        ANTHROPIC_API_KEY=sk-ant-test-key FUSOR_RIG_ASK_PAUSE_MS=0 exec "$1""#,
+        vec![],
+    );
+    rig.send("\x1b[B");
+    rig.see(FOOTER);
+    still_on_first_row(rig);
+}
+
+#[test]
+fn a_key_in_the_first_second_answers_nothing() {
+    let mut rig = question("30000", "50");
+    rig.see("keys active in a moment");
+    rig.send("\r");
+    still_on_first_row(rig);
+}
+
+#[test]
+fn a_burst_of_keys_answers_nothing() {
+    let mut rig = question("0", "30000");
+    rig.send("2\r");
+    still_on_first_row(rig);
+}
+
+#[test]
+fn a_paste_answers_nothing() {
+    let mut rig = question("0", "50");
+    rig.send("\x1b[200~1\r\x1b[201~");
+    still_on_first_row(rig);
+}
+
+#[test]
+fn quit_exits_3_and_calls_no_model() {
+    let mut rig = question("0", "50");
+    rig.send("2");
+    rig.see("❯ 2. Quit");
+    rig.send("\r");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn session_trust_writes_no_trust_file() {
+    let mut rig = opened_chat();
+    rig.send("/exit\r");
+    rig.wait_for_exit(0);
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+}
+
+#[test]
+fn clear_does_not_ask_again() {
+    let mut rig = opened_chat();
+    let start = rig.output.len();
+    rig.send("/clear\r");
+    rig.wait_for("second chat", |r| {
+        r.output[start..].contains("starting a new session")
+            && r.output[start..].contains("ready (")
+    });
+    // The reader draws the question a cell at a time, so its words reach the terminal
+    // apart. A word of the first row is the mark of one drawing.
+    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert!(!rig.screen().contains(QUESTION), "{}", rig.screen());
+    rig.quit();
+}
+
+#[test]
+fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+    )
+    .unwrap();
     let mut rig = Rig::bare(
         home,
         &project,
@@ -131,12 +269,427 @@ fn a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal() {
         "is not trusted",
     );
     rig.wait_for_exit(3);
+    never_asked(&rig);
     assert_eq!(
-        rig.output.trim_end(),
-        format!(
-            "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
+        rig.output.lines().collect::<Vec<_>>(),
+        [
+            format!(
+                "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
              `fusor trust {root}` to trust it, or pass --trust to trust it for this run only.",
-            root = project.display(),
-        )
+                root = project.display()
+            ),
+            "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
+             about it here yet. Read its settings files first; --trust uses them for one run."
+                .into(),
+        ]
     );
+}
+
+#[test]
+fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
+    let mut rig = question("1000", "50");
+    let whole = |r: &Rig, footer: &str| {
+        let screen = r.trimmed_screen();
+        screen.contains(QUESTION) && screen.contains(&format!("{YES}\n  2. Quit\n\n{footer}"))
+    };
+    rig.wait_for("wide question", |r| whole(r, FOOTER));
+    rig.resize(40, 24);
+    rig.wait_for("wrapped footer", |r| {
+        whole(r, "Enter chooses the marked row. ↑ ↓ or 1\nto 2 move.")
+    });
+    rig.resize(100, 24);
+    rig.wait_for("wide again", |r| whole(r, FOOTER));
+    // Restart the real quiet second and let the footer tell us when to answer.
+    rig.send("\x1b[200~x\x1b[201~");
+    rig.see("keys active in a moment");
+    rig.wait_for("active keys", |r| whole(r, FOOTER));
+    rig.send("\x1b[B");
+    rig.see("❯ 2. Quit");
+    rig.send("\r");
+    assert_quit(&mut rig);
+}
+
+/// The whole question, intro included, once each, in the rig's window.
+fn whole_question(r: &Rig) -> bool {
+    let screen = r.trimmed_screen();
+    let path = format!("  {}", r.project.display());
+    let once = |text: &str| screen.matches(text).count() == 1;
+    once(QUESTION)
+        && screen.lines().filter(|line| *line == path).count() == 1
+        && once("command and set no permission mode today.")
+        && once("1. Yes, for this session only")
+        && once("2. Quit")
+        && once("Enter chooses the marked row.")
+}
+
+#[test]
+fn narrowing_the_window_keeps_the_question_and_the_path_on_screen() {
+    // No burst window: a key straight after the resize event still counts.
+    let mut rig = question("0", "0");
+    rig.wait_for("the question at 100 columns", whole_question);
+    rig.resize(80, 24);
+    // The mark moves only in a draw made after the resize was acted on.
+    rig.send("\x1b[B");
+    rig.see("❯ 2. Quit");
+    assert!(whole_question(&rig), "{}", rig.screen());
+    rig.send("\r");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn narrowing_then_widening_the_window_leaves_one_copy_of_the_question() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::start_command(
+        open_size(80, 24),
+        None,
+        home,
+        project,
+        CommandBuilder::new(fusor()),
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        FOOTER,
+    );
+    rig.wait_for("the question at 80 columns", whole_question);
+    rig.resize(70, 24);
+    rig.wait_for("the question at 70 columns", |r| {
+        // The paragraph's lines are longer than 70 columns, so they wrap.
+        r.trimmed_screen().contains(
+            "Fusor will load this folder's instruction files, including ones added\nlater,",
+        ) && r.trimmed_screen().matches(QUESTION).count() == 1
+    });
+    rig.resize(80, 24);
+    rig.wait_for("the paragraph unwrapped", |r| {
+        !r.trimmed_screen().contains("added\nlater,")
+    });
+    rig.send("\x1b[B");
+    rig.see("❯ 2. Quit");
+    assert!(whole_question(&rig), "{}", rig.screen());
+    rig.send("\r");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::start_command(
+        open_size(30, 5),
+        None,
+        home,
+        project,
+        CommandBuilder::new(fusor()),
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "wider",
+    );
+    // The floor's own words wrap in a window narrower than they are.
+    rig.wait_for("the wrapped floor", |r| {
+        r.trimmed_screen()
+            .contains("Make the window wider to\nanswer.")
+    });
+    assert!(!rig.screen().contains("1. Yes"), "{}", rig.screen());
+    // Enter in the tiny window chooses nothing, however long it waits.
+    rig.settle(Duration::from_millis(1200));
+    rig.send("\r");
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("Trusted"), "{}", rig.output);
+    rig.resize(80, 24);
+    rig.wait_for("the whole question at 80x24", whole_question);
+    // The rows are new to the person: their own quiet second runs first.
+    rig.see("keys active in a moment");
+    rig.wait_for("active keys", |r| {
+        whole_question(r) && !r.screen().contains("keys active in a moment")
+    });
+    rig.send("\r");
+    rig.see("ready (");
+    let line = format!("Trusted {} for this session.", rig.project.display());
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    rig.quit();
+    assert!(!rig.parser.screen().hide_cursor());
+    let flags = rig.master.get_termios().unwrap().local_flags;
+    assert!(flags.iter_names().any(|(name, _)| name == "ECHO"));
+}
+
+// A folder's name is the folder's own text. Nothing a launch prints on the way to the
+// chat, the banner included, may carry its controls or its marks that draw nothing.
+#[test]
+fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
+    let home = Rig::home(false, vec![]);
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        r#"{"launchBanner":"static"}"#,
+    )
+    .unwrap();
+    // 360 characters over two directories: one name cannot be that long.
+    let name = format!(
+        "a\x1b[31mRED\r\nb\u{9b}c\u{202e}d\u{200b}e{}",
+        "x".repeat(162)
+    );
+    assert_eq!(name.chars().count(), 180);
+    let project = home.path().canonicalize().unwrap().join(&name).join(&name);
+    fs::create_dir_all(&project).unwrap();
+    assert!(
+        Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .args(["init", "--quiet"])
+            .arg(&project)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ],
+        FOOTER,
+    );
+    let shown = "a?[31mRED??b?c?d?e";
+    let flat = rig.trimmed_screen().replace('\n', "");
+    assert_eq!(flat.matches(shown).count(), 2, "{}", rig.screen());
+    rig.send("\r");
+    rig.see("ready (");
+    rig.send("/status\r");
+    rig.see("trust: this session");
+    assert!(rig.output.contains("Trusted "), "{}", rig.output);
+    for hostile in ["\u{9b}", "\u{202e}", "\u{200b}", "\x1b[31mRED", "RED\r\nb"] {
+        assert!(!rig.output.contains(hostile), "{hostile:?} in the output");
+    }
+    rig.quit();
+}
+
+/// One commit in the rig's project, so that a launch could delegate.
+fn commit(home: &TempDir) {
+    let made = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(home.path().join("project"))
+        .args([
+            "-c",
+            "user.name=rig",
+            "-c",
+            "user.email=rig@example.invalid",
+        ])
+        .args(["commit", "--quiet", "--allow-empty", "-m", "first"])
+        .status();
+    assert!(made.unwrap().success());
+}
+
+fn mkfifo(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
+// A pipe as a settings file would hold the supervisor's read of it for ever. The launch
+// reaches the chat with the lead alone, and says why.
+#[test]
+fn a_pipe_as_a_folder_settings_file_opens_the_chat_with_the_lead_alone() {
+    let home = Rig::home(false, vec![]);
+    commit(&home);
+    let project = home.path().join("project").canonicalize().unwrap();
+    mkfifo(&project.join(".claude/settings.json"));
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--trust"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "ready (",
+    );
+    let note = "fusor: .claude/settings.json in this folder is not a regular file, so the lead \
+                works alone (no sidekick).";
+    assert!(
+        rig.output.replace("\r\n", " ").contains(note),
+        "{}",
+        rig.output
+    );
+    rig.send("/status\r");
+    rig.see("delegation: off (.claude/settings.json is not a regular file)");
+    rig.quit();
+}
+
+fn refusal(project: &Path) -> String {
+    format!(
+        "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
+         `fusor trust {root}` to trust it, or pass --trust to trust it for this run only.",
+        root = project.display()
+    )
+}
+
+fn never_asked(rig: &Rig) {
+    assert!(!rig.screen().contains(QUESTION), "{}", rig.screen());
+    assert!(!rig.output.contains("Yes,"), "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+}
+
+// A settings file Fusor could not read whole is not asked about: the question says what
+// the folder's settings approve, and these were not seen.
+#[test]
+fn a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    mkfifo(&project.join(".claude/settings.json"));
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "is not trusted",
+    );
+    rig.wait_for_exit(3);
+    never_asked(&rig);
+    assert_eq!(
+        rig.output.lines().collect::<Vec<_>>(),
+        [
+            refusal(&project),
+            "fusor: .claude/settings.json in this folder could not be read (not a regular file), \
+             so Fusor does not ask about this folder here. Fix or remove that file; --trust \
+             starts without that file's settings for one run."
+                .into(),
+        ]
+    );
+}
+
+// A flag that is wrong whatever the folder holds is said before anything is asked.
+#[test]
+fn a_usage_error_exits_2_before_the_trust_question() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--permission-mode", "bogus"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "unknown permission mode",
+    );
+    rig.wait_for_exit(2);
+    never_asked(&rig);
+    assert_eq!(
+        rig.output.lines().collect::<Vec<_>>(),
+        [
+            "fusor: unknown permission mode \"bogus\": use default, acceptEdits, plan, dontAsk or \
+             bypassPermissions"
+        ]
+    );
+}
+
+// TERM unset, empty or `dumb`: the question cannot be drawn, so it is never asked.
+#[test]
+fn a_dumb_terminal_is_never_asked_and_exits_3() {
+    for term in ["TERM=dumb", "TERM=", "unset TERM"] {
+        let home = Rig::home(false, vec![]);
+        let project = home.path().join("project").canonicalize().unwrap();
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", &format!("{term}; export TERM; exec \"$0\"")]);
+        cmd.arg(fusor());
+        let mut rig = Rig::start_command(
+            open(100),
+            None,
+            home,
+            project.clone(),
+            cmd,
+            &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+            "is not trusted",
+        );
+        rig.wait_for_exit(3);
+        never_asked(&rig);
+        assert_eq!(
+            rig.output.lines().collect::<Vec<_>>(),
+            [refusal(&project)],
+            "{term}"
+        );
+    }
+}
+
+// One file was not read and another approves a command: each is said, and neither line
+// says more of `--trust` than a trusted load does.
+#[test]
+fn an_unread_settings_file_and_a_rule_in_another_are_both_said() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(project.join(".claude/settings.local.json"), "[]").unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "is not trusted",
+    );
+    rig.wait_for_exit(3);
+    never_asked(&rig);
+    assert_eq!(
+        rig.output.lines().collect::<Vec<_>>(),
+        [
+            refusal(&project),
+            "fusor: .claude/settings.local.json in this folder could not be read (not a JSON \
+             object), so Fusor does not ask about this folder here. Fix or remove that file; \
+             --trust starts without that file's settings for one run."
+                .into(),
+            "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
+             about it here yet. Read its settings files first; --trust uses them for one run."
+                .into(),
+        ]
+    );
+}
+
+// The chat's first screen clears what the launch printed, so a mode the folder set is
+// among the chat's first notes.
+#[test]
+fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits"},"model":"claude-opus-5-5"}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--trust"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "ready (",
+    );
+    let screen = rig.trimmed_screen();
+    for line in [
+        "permission mode acceptEdits comes from .claude/settings.json in this folder.",
+        "model claude-opus-5-5 comes from .claude/settings.json in this folder.",
+    ] {
+        assert_eq!(screen.matches(line).count(), 1, "{line}\n{screen}");
+    }
+    rig.assert_mode("acceptEdits");
+    rig.quit();
+}
+
+// Main said this before it looked at trust. It still comes before the question.
+#[test]
+fn a_resume_with_an_unknown_provider_exits_2_before_the_trust_question() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--resume", "--model", "bogus:x"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "unknown provider",
+    );
+    rig.wait_for_exit(2);
+    never_asked(&rig);
+    assert_eq!(rig.output.lines().count(), 1, "{}", rig.output);
 }

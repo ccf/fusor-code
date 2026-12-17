@@ -85,6 +85,27 @@ pub fn run(mut args: RunArgs) -> u8 {
     // launch.
     let mut notices = None;
     let mut input = Input::default();
+    let process = match Process::here() {
+        Ok(process) => process,
+        Err(code) => return code,
+    };
+    // A flag that is wrong whatever the folder holds is said before anything is asked.
+    if let Err(code) = launch::flag_mode(&args) {
+        return code;
+    }
+    if matches!(target, Target::Pick)
+        && let Err(code) = picker_usage(&process, args.model.as_deref())
+    {
+        return code;
+    }
+    let asker = Asker {
+        pre: &mut pre,
+        input: &mut input,
+    };
+    pre.folder = match rt.block_on(crate::first_run::attended(&process, &args, asker)) {
+        Ok(folder) => Some(folder),
+        Err(code) => return code,
+    };
     let mut pending = PendingWork::default();
     let mut first_chat = true;
     let code = loop {
@@ -204,6 +225,22 @@ async fn find(
     Err(exit::INTERRUPTED)
 }
 
+/// The usage errors `find` reports for the picker, which read nothing from the folder: a
+/// `--model` that names no provider, and a price table that cannot be read. `run` asks
+/// before the trust question, so they still come first.
+fn picker_usage(process: &Process, model_flag: Option<&str>) -> Result<(), u8> {
+    let usage = |e: String| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    };
+    if let Some(name) = model_flag {
+        let (keys, _) = launch::keys_and_scanner(process);
+        picker_provider(name, &keys).map_err(|e| usage(e.to_string()))?;
+    }
+    stats::prices(&process.paths.fusor_dir).map_err(usage)?;
+    Ok(())
+}
+
 /// Only an explicit --model constrains the picker. Alias overrides can change
 /// the model id but never its provider.
 fn picker_provider(
@@ -299,6 +336,7 @@ async fn chat(
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
         }),
+        first_run: launch.first_run,
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
     // The chat's own handler keeps the signals through everything below, as it did before
