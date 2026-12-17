@@ -17,12 +17,20 @@ Entries are written for people who use Fusor or script against it.
 - The chat and `fusor setup` create `~/.fusor/settings.json` with mode 0600
   and keep the permissions of an existing file. A `lead` or `sidekick` in it
   that is not an object is no longer replaced: nothing is written, and Fusor
-  says the file is not a JSON object.
-- `fusor setup` keeps a saved `lead.model` and `sidekick.model` that can run
-  with your keys, says so in one line and leaves the file as it is. It writes
-  the recommended model only for a role that is missing or cannot run, and
-  says which saved model it replaced and why. Before, it wrote the recommended
-  pair every time.
+  says which of the two is not an object.
+- `fusor setup` no longer writes the recommended pair every time. It keeps a
+  saved `lead.model` and `sidekick.model` that can run with your keys, exactly
+  as they are stored, and writes only a role it changes.
+  - It checks a kept model against its provider's model list, and exits 1 if
+    the model is retired or not offered to your key, as it does for the
+    recommended pair.
+  - When a provider could not be reached, its key is not judged: a saved model
+    there is kept, and setup says it was not checked.
+  - A saved model that cannot run is replaced by the recommended one only when
+    that sends code to the same place. Otherwise setup asks first, and the
+    answer defaults to No. With `--non-interactive`, or after No, it keeps the
+    saved model, says why it cannot run and how to fix it, writes nothing and
+    exits 1.
 - A hangup during a chat, such as closing the terminal window, now ends the
   chat as SIGTERM does: the terminal is restored and Fusor exits 130. Before,
   the signal killed it. Closing the terminal during a turn no longer ends in

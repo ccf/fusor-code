@@ -84,11 +84,11 @@ The chat and `fusor setup` both keep other settings and the file's existing
 permissions. They follow a link to its target, whatever file that is, and
 replace the file in one rename. A link that names no file is replaced by a
 new file. A new file gets mode 0600 in a directory created with mode 0700.
-The file is rewritten as plain JSON: its keys keep their values, but not
-their order or spacing, a key written twice is kept once, and a number too
-large to hold exactly is rewritten. If `lead` or `sidekick` is there and is
-not an object, nothing is written and Fusor says the file is not a JSON
-object.
+The file is rewritten as plain JSON: its keys keep their values and their
+order, but not their spacing, a key written twice is kept once,
+and a number too large to hold exactly is rewritten. If `lead` or `sidekick`
+is there and is not an object, nothing is written and Fusor says which one,
+for example `Not saved: lead in ~/.fusor/settings.json is not an object.`
 If saving fails, the chat still uses your choice and tells you why it
 couldn't save it. Set `FUSOR_HOME` to use a directory other than `~/.fusor`.
 
@@ -102,11 +102,30 @@ the pairing to `lead.model` and `sidekick.model` in `~/.fusor/settings.json`
 and prints where code will be sent.
 
 Setup keeps a model you have saved there when it can run: its provider has a
-working key, it has a price, and this build supports its provider. With both
-models kept, setup says `Keeping your saved models` and leaves the file as it
-is. It writes the recommended model only for a role that is missing or cannot
-run, and says which saved model it replaced and why. To change a saved model,
-edit `lead.model` or `sidekick.model` in the file.
+working key, it has a price, and this build supports its provider. A kept
+model stays exactly as it is stored, an alias such as `opus` included, and
+setup shows what the alias names today. With both models kept, setup says
+`Keeping your saved models` and leaves the file as it is. It fills a role
+that has no saved model with the recommended one, and writes only that role.
+To change a saved model, edit `lead.model` or `sidekick.model` in the file.
+
+Setup checks a kept model against its provider's model list, as it checks
+the recommended pair. If the model is retired or not offered to your key,
+setup says so, writes nothing and exits with code 1.
+
+If a provider could not be reached, setup cannot tell whether its key
+works. It keeps a saved model at that provider and says the model was not
+checked.
+
+A saved model that cannot run is replaced only with your agreement when the
+recommended model would send your code somewhere else: to another provider
+or, on OpenRouter, another upstream vendor. Setup names the saved model, why
+it cannot run, the replacement and where code would then go, and asks
+`[y/N]`. Enter means No. After No, and always with `--non-interactive`,
+setup keeps the saved model, says how to fix it (the key to set, or the
+setting to change), writes nothing and exits with code 1. When the
+recommended model goes to the same place, as when a saved model has lost its
+price, setup replaces it and says which model it replaced and why.
 
 Keys you type are saved to
 `credentials.json` with mode 0600; keys from the environment are never saved,
