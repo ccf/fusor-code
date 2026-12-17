@@ -777,7 +777,7 @@ In `choose_models` the lead's part (`132` to `179`) becomes one inner function t
 
 1. The first lead gave an error: the folder's value is refused, and the error stands as it would without the folder.
 2. The folder's value is worked out by the same function, with the same `lookup` for an alias's variable (`130`), so the person's own override applies and the folder's never does.
-3. It does not resolve: refused.
+3. It does not resolve, or resolves to a model with no price row: refused. `choose_models` takes the price check as a function, so launch and `fusor config report` give it the one table they read.
 4. `Destination::of` of the two leads are equal: the folder's lead is used and `folder_model` is set.
 5. Else: refused. The first lead is used and `refused_model` is set.
 
@@ -790,7 +790,7 @@ fusor: sidekick.model in .fusor/settings.json is not used: a folder's settings c
 ```
 
 - The first is for `Models.refused_model`.
-- The other two are new with ruling R1. Without them, a refused `lead.model` or `sidekick.model` moves a run to the default pairing, which can be another provider, and only the general "some config was skipped" line (`launch.rs:322` to `327`) says anything. Launch prints one for each entry of `report.refused_repo_keys` whose pointer is `/lead/model` or `/sidekick/model`.
+- The other two are new with ruling R1. Without them, a refused `lead.model` or `sidekick.model` moves a run to the default pairing, which can be another provider, and only the general "some config was skipped" line (`launch.rs:322` to `327`) says anything. Launch prints one for each file with an entry of `report.refused_repo_keys` whose pointer is `/lead/model` or `/sidekick/model` or lies below one of them (a value that is an object). They are printed before `choose_models` is called, so a launch that stops there has named them; on that error launch also prints the first line when a folder's `model` is set and no flag, resumed session or `lead.model` named the lead.
 - The file is one of the three names Fusor holds. The value is never printed.
 
 **A pin first,** added and passing before any change, in `crates/fusor-code/tests/trust_gate.rs`:
@@ -838,8 +838,8 @@ So with `plan` in `~/.fusor/settings.json`, a trusted folder's `default` or `acc
 **The rule.** `settings_mode(settings: &MergedSettings) -> (Option<String>, Option<&'static str>)` in `launch.rs` gives the mode the settings name and, when a folder's mode was refused, that folder file's name:
 
 1. The merged mode did not come from a folder (`folder_mode_file` is `None`): the merged mode, as today.
-2. It came from a folder, and the person's own layers set none, or set a word that is no mode (`own_default_mode`): the folder's mode, as today. In the question it is shown as a rule.
-3. It came from a folder and the person's own layers set one: the folder's mode is used only when the person's is not stricter than it, by `mode_is_stricter` (`fusor-supervisor/src/approvals.rs:46` to `56`), the order launch already uses. Otherwise the person's own mode is used and the folder's file is named.
+2. It came from a folder, and the person's own layers set none (`own_default_mode`): the folder's mode, as today. In the question it is shown as a rule. Where it is looser than `default` and is the mode in force, launch says `fusor: permission mode acceptEdits comes from .claude/settings.json in this folder.`, on a resume once the journal has decided the mode, and `fusor config report` shows it. Where the person's own layers set a word that is no mode, or a value that is present and is not text (a number, an object, `null`, or a `permissions` that is no object; the loader keeps its JSON text before `sanitise`), launch says `ignoring unknown permissions.defaultMode`, it counts as `default`, and a folder's looser mode is refused with the line below. A valid mode in a lower layer of the person's own still stands.
+3. It came from a folder and the person's own layers set one: the folder's mode is used only when the person's is not stricter than it, by `mode_is_stricter` (`fusor-supervisor/src/approvals.rs:46` to `56`), the order launch already uses. Otherwise the person's own mode is used and the folder's file is named. `plan` and `dontAsk` are not comparable: for that pair, either way round, the person's own stands and the folder's file is named. The pair is checked in `settings_mode`; `mode_is_stricter` is not edited.
 
 "The person's own layers" are every layer that is not a folder's: managed, `--settings`, `~/.fusor/settings.json` and `~/.claude/settings.json`. `--permission-mode` still wins over all of it, as today. Launch prints, once, on stderr, in both modes:
 
@@ -847,7 +847,7 @@ So with `plan` in `~/.fusor/settings.json`, a trusted folder's `default` or `acc
 fusor: permissions.defaultMode in .claude/settings.json is not used: a folder's settings cannot loosen your permission mode.
 ```
 
-So a folder's `default` can never replace the person's `plan` or `dontAsk`, and a folder's `acceptEdits` can never replace the person's `default`, `plan` or `dontAsk`. A folder can still tighten: its `plan` is used over the person's `acceptEdits`. The settings loader does not change, and neither does `sanitise`.
+So a folder's `default` can never replace the person's `plan` or `dontAsk`, and a folder's `acceptEdits` can never replace the person's `default`, `plan` or `dontAsk`. A folder can still tighten: its `plan` is used over the person's `acceptEdits`, but not over the person's `dontAsk`. The settings loader does not change, and neither does `sanitise`.
 
 **Failing tests first.**
 
@@ -856,7 +856,7 @@ So a folder's `default` can never replace the person's `plan` or `dontAsk`, and 
   - `a_folder_default_cannot_replace_the_persons_plan`: `settings_mode` gives `plan` and names the file. The same for a folder's `acceptEdits` against the person's `default`, and a folder's `dontAsk` against the person's `plan`.
   - `a_folder_mode_stricter_than_the_persons_is_used`: a folder's `plan` over the person's `acceptEdits`, and over the person's `bypassPermissions`.
   - `a_folder_mode_applies_when_the_person_set_none`: `acceptEdits` from a folder, nothing from the person: used, and no file is named.
-- `a_folder_mode_cannot_loosen_the_persons_mode` (`crates/fusor-code/tests/trust_gate.rs`): the home's `~/.fusor/settings.json` says `plan`, the fixture's copy says `acceptEdits`, and the scripted reply calls `Edit`. With `--trust` the logged decision is not `allow`, the file is unchanged, and stderr holds the line. With the person's file removed, the same run allows the edit: the folder's mode is real.
+- `a_folder_mode_cannot_loosen_the_persons_mode` (`crates/fusor-code/tests/trust_gate.rs`): the home's `~/.fusor/settings.json` says `plan`, the fixture's copy says `acceptEdits`, and the scripted reply calls `Edit`. With `--trust` the logged decision is not `allow`, the file is unchanged, and stderr holds the line. With the person's file removed, the same run allows the edit, and stderr holds the line that says the mode comes from the folder: the folder's mode is real and is said.
 
 ### Verifying 1a
 

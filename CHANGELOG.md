@@ -7,6 +7,26 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- A trusted folder can no longer change where Fusor sends your code. Fusor ignores
+  its `lead.model` and `sidekick.model`. Its `model` can select another lead only
+  at the same provider and, on OpenRouter, the same upstream vendor. When Fusor
+  refuses one of these three settings, it names the setting and file at launch,
+  and a launch that cannot start after a refusal names the refused setting too.
+  A folder's `model` that does not resolve or has no price is now refused and the
+  launch continues with your lead, where it was an error. Fusor also ignores
+  `fallbackModel`, `advisorModel`, `modelOverrides` and `env` entries ending in
+  `_MODEL` in folder settings.
+- A trusted folder's `permissions.defaultMode` can tighten a mode you set in your
+  settings, but cannot loosen it; Fusor names the file when it refuses one. `plan`
+  and `dontAsk` do not rank against each other, so yours stands. A mode in your
+  settings that Fusor cannot read (mistyped, or not text) counts as `default`
+  against a folder's. If you set no mode, the folder's mode still applies, and
+  when it is `acceptEdits` and in force Fusor says, at launch and on resume, which
+  file it comes from. `--permission-mode` still decides the mode over every setting.
+- `fusor config report` shows a folder's mode when it is the one in force and
+  looser than `default`, and its JSON gains a `folder_mode` field (`null` when
+  none). It replaces control characters in the text it prints with `?`, and its
+  JSON writes DEL and the C1 controls as `\u` escapes.
 - `/model` lets you move the lead to another provider or OpenRouter vendor when you
   have a key and the model has a price. The picker lists every provider with a priced
   model and dims those marked `no key`. Even before the first request, Fusor asks

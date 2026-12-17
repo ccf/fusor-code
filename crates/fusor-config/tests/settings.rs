@@ -876,6 +876,79 @@ fn keep_remote_credentials_is_ignored_from_a_project() {
 }
 
 #[test]
+fn a_repository_file_cannot_set_either_model() {
+    let t = Tree::new();
+    let files = [t.local(), t.fusor_project(), t.project()];
+    for file in &files {
+        write(
+            file,
+            json!({
+                "lead": {"model": "openai:gpt-6-luna"},
+                "sidekick": {"model": "openai:gpt-6-luna"},
+            }),
+        );
+    }
+    let (merged, report) = load(&t, None);
+    assert_eq!(merged.lead_model(), None);
+    assert_eq!(merged.sidekick_model(), None);
+    for file in &files {
+        assert_eq!(
+            pointers_for(&report.refused_repo_keys, file),
+            ["/lead/model", "/sidekick/model"]
+        );
+    }
+
+    write(
+        &t.fusor_user(),
+        json!({
+            "lead": {"model": "opus"},
+            "sidekick": {"model": "haiku"},
+        }),
+    );
+    let (merged, _) = load(&t, None);
+    assert_eq!(merged.lead_model().as_deref(), Some("opus"));
+    assert_eq!(merged.sidekick_model().as_deref(), Some("haiku"));
+}
+
+#[test]
+fn a_repository_file_cannot_set_a_fallback_advisor_or_override_model() {
+    let t = Tree::new();
+    let models = json!({
+        "fallbackModel": "sonnet",
+        "advisorModel": "opus",
+        "modelOverrides": {"haiku": "claude-sonnet-5-5"},
+    });
+    write(&t.project(), models.clone());
+    let (merged, report) = load(&t, None);
+    assert_eq!(
+        pointers_for(&report.refused_repo_keys, &t.project()),
+        ["/advisorModel", "/fallbackModel", "/modelOverrides/haiku"]
+    );
+    assert_eq!(merged.value, json!({}));
+    write(&t.user(), models.clone());
+    assert_eq!(load(&t, None).0.value, models);
+}
+
+#[test]
+fn a_repository_env_name_ending_model_is_refused() {
+    let t = Tree::new();
+    write(
+        &t.local(),
+        json!({"env": {
+            "MY_MODEL": "opus",
+            "anthropic_small_fast_model": "haiku",
+            "MODEL_DIR": "models",
+        }}),
+    );
+    let (merged, report) = load(&t, None);
+    assert_eq!(
+        pointers_for(&report.refused_repo_keys, &t.local()),
+        ["/env/MY_MODEL", "/env/anthropic_small_fast_model"]
+    );
+    assert_eq!(merged.value["env"], json!({"MODEL_DIR": "models"}));
+}
+
+#[test]
 fn sidekick_model_comes_from_a_fusor_layer() {
     // Ruling 10: the Fusor-layer setting `sidekick.model`.
     let t = Tree::new();
@@ -892,7 +965,11 @@ fn sidekick_model_comes_from_a_fusor_layer() {
     write(&t.fusor_project(), json!({ "sidekick": { "model": 7 } }));
     let (merged, report) = load(&t, None);
     assert_eq!(merged.sidekick_model().as_deref(), Some("claude-haiku-5-5"));
-    assert!(!report.file_errors.is_empty(), "{report:?}");
+    assert_eq!(
+        report.refused_repo_keys,
+        [key(&t.fusor_project(), "/sidekick/model")]
+    );
+    assert!(report.file_errors.is_empty(), "{report:?}");
 }
 
 #[test]
@@ -922,7 +999,11 @@ fn lead_model_comes_from_a_fusor_layer() {
         merged.lead_model().as_deref(),
         Some("anthropic:claude-opus-5-5")
     );
-    assert!(!report.file_errors.is_empty(), "{report:?}");
+    assert_eq!(
+        report.refused_repo_keys,
+        [key(&t.fusor_project(), "/lead/model")]
+    );
+    assert!(report.file_errors.is_empty(), "{report:?}");
 }
 
 #[test]
@@ -989,6 +1070,76 @@ fn repo_default_mode_auto_is_refused() {
         pointers_for(&report.refused_repo_keys, &t.local()),
         ["/permissions/defaultMode"]
     );
+}
+
+#[test]
+fn own_model_is_the_highest_layer_that_is_not_a_folders() {
+    let t = Tree::new();
+    write(&t.user(), json!({"model": "opus"}));
+    write(&t.fusor_user(), json!({"model": "sonnet"}));
+    write(&t.project(), json!({"model": "openai:gpt-6-luna"}));
+    let (merged, _) = load(&t, None);
+    assert_eq!(merged.own_model(), Some("sonnet"));
+    assert_eq!(merged.own_model_source(), Some(t.fusor_user().as_path()));
+    assert_eq!(merged.folder_model_file(), Some(".claude/settings.json"));
+    assert_eq!(merged.model().as_deref(), Some("openai:gpt-6-luna"));
+}
+
+#[test]
+fn own_default_mode_leaves_the_folder_out() {
+    let t = Tree::new();
+    let mode = |name| json!({"permissions": {"defaultMode": name}});
+    write(&t.user(), mode("acceptEdits"));
+    write(&t.fusor_user(), mode("plan"));
+    write(&t.project(), mode("default"));
+    let (merged, _) = load(&t, None);
+    assert_eq!(merged.own_default_mode(), Some("plan"));
+    assert_eq!(merged.folder_mode_file(), Some(".claude/settings.json"));
+    assert_eq!(
+        merged.permissions().default_mode.as_deref(),
+        Some("default")
+    );
+
+    write(&t.flag(), mode("dontAsk"));
+    let (flag, _) = load(&t, Some(&t.flag()));
+    assert_eq!(flag.own_default_mode(), Some("dontAsk"));
+    assert_eq!(flag.folder_mode_file(), None);
+    write(&t.managed_file(), mode("plan"));
+    let (managed, _) = load(&t, Some(&t.flag()));
+    assert_eq!(managed.own_default_mode(), Some("plan"));
+    assert_eq!(managed.folder_mode_file(), None);
+}
+
+#[test]
+fn an_own_mode_that_is_present_but_not_text_is_kept_as_its_json() {
+    for (permissions, text) in [
+        (json!({"defaultMode": 7}), "7"),
+        (json!({"defaultMode": {"a": 1}}), r#"{"a":1}"#),
+        (json!({"defaultMode": null}), "null"),
+        (json!("plan"), r#""plan""#),
+        (json!(null), "null"),
+    ] {
+        let t = Tree::new();
+        write(&t.fusor_user(), json!({"permissions": permissions}));
+        write(
+            &t.project(),
+            json!({"permissions": {"defaultMode": "acceptEdits"}}),
+        );
+        let (merged, _) = load(&t, None);
+        assert_eq!(merged.own_default_mode(), Some(text), "{permissions}");
+        assert_eq!(merged.folder_mode_file(), Some(".claude/settings.json"));
+        // A valid mode in a lower file of the person's own still stands.
+        write(&t.user(), json!({"permissions": {"defaultMode": "plan"}}));
+        let (merged, _) = load(&t, None);
+        assert_eq!(merged.own_default_mode(), Some("plan"), "{permissions}");
+    }
+    // A folder's own unreadable mode is not the person's.
+    let t = Tree::new();
+    write(&t.project(), json!({"permissions": {"defaultMode": 7}}));
+    assert_eq!(load(&t, None).0.own_default_mode(), None);
+    // An absent mode is absent.
+    write(&t.fusor_user(), json!({"permissions": {"allow": []}}));
+    assert_eq!(load(&t, None).0.own_default_mode(), None);
 }
 
 #[test]
