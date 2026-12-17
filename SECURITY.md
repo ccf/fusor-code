@@ -81,11 +81,14 @@ The lead works alone. Fusor skips git discovery.
   any depth resolves to a path inside the project (an `@/path/in/project`
   import, a symbolic link), Fusor does not read it, and so reads nothing it
   imports in turn. It names the file that asked and the path that was skipped.
-  The path is checked after links are resolved. One exception: when the project
-  contains your own configuration directories (your home directory, or a
-  directory above it), files that resolve inside `~/.claude` or `~/.fusor` are
-  still yours and load; other files below the project, such as `~/notes/x.md`
-  or a rule linked from a dotfiles repository, are skipped there.
+  The path is checked after links are resolved. This holds for an ordinary
+  folder you chose not to trust (the **No** answer, `--no-trust`). It does not
+  hold in your home directory, a directory above it or `/`: there, being inside
+  the project says nothing about who wrote a file, so your own instruction
+  files, their imports and their links load as they always did, with no
+  skip. The exposure that remains: in such a session, an import or a link of
+  yours that points into a repository below your home directory still loads
+  that repository's file.
 - **Nothing is asked when it cannot be answered.** `-p`, a launch whose error
   output is not a terminal (`fusor 2>file`) and a terminal whose `TERM` is
   unset, empty or `dumb` get no question in an untrusted folder. Fusor prints

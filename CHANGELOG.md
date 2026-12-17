@@ -33,19 +33,23 @@ Entries are written for people who use Fusor or script against it.
   un-hide what `~/.fusor/fusorignore` hides, and Fusor says so in one line when
   it drops any. A session that loads the project's files reads the two files as
   before.
-- In a session without the folder's files, your own instruction files cannot
-  bring the project's files in. A file under `~/.claude` (your `CLAUDE.md`, a
-  rule, or anything they import, however deep) that resolves to a path inside
-  the project is not read, and Fusor names the file that asked and the path, on
-  error output and when the chat opens. In your home directory, files inside
-  `~/.claude` and `~/.fusor` still load. `fusor config report` lists the same
-  skips for a project that is not trusted.
+- In a session without the folder's files that you chose (the **No** answer or
+  `--no-trust` in an ordinary project), your own instruction files cannot bring
+  the project's files in. A file under `~/.claude` (your `CLAUDE.md`, a rule, or
+  anything they import, however deep) that resolves to a path inside the project
+  is not read, and Fusor names the file that asked and the path, on error output
+  and when the chat opens. `fusor config report` lists the same skips for a
+  project that is not trusted. This does not apply in your home directory, a
+  directory above it or `/`: there your own instruction files, their imports and
+  their links load as before, so an import of yours that points into a
+  repository below your home directory still loads.
 - The working directory that Fusor sends with your first message is now escaped:
   `&`, `"`, `<` and `>` in it are written `&amp;`, `&quot;`, `&lt;` and `&gt;`
   (a folder named `R&D` is sent as `R&amp;D`), a control character or a direction
   mark is written `?`, and the line says so when it wrote one of the four. A path
-  with none of these is sent as before. The note a resume from another directory
-  adds is escaped the same way.
+  with none of these is sent as before. The note that a resume from another
+  directory adds for the model is escaped the same way; the chat shows the
+  directory names as they are.
 - Fusor does not load a project settings file that is larger than 1 MiB or is
   not a regular file, such as a pipe or a device, even in a trusted project.
   `fusor config report` lists the errors. While one of the three project settings
