@@ -74,10 +74,7 @@ pub(crate) fn refused(folder: &Path) -> u8 {
 fn existing(process: &Process, args: &RunArgs) -> Result<Option<Folder>, u8> {
     let paths = &process.paths;
     if args.no_trust {
-        // The chat's line is the launch's to say, once it has started.
-        if args.print.is_some() {
-            eprintln!("fusor: running without this folder's files; the lead works alone");
-        }
+        // The launch says so itself, once it is past everything that could refuse it.
         return Ok(Some(Folder::Without));
     }
     let view = trust_cmd::for_run(paths, args.trust)?;

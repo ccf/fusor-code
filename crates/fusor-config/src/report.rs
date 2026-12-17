@@ -32,15 +32,14 @@ pub struct ParseReport {
     /// Files that could not be read or parsed, and entries of the wrong type.
     pub file_errors: Vec<(PathBuf, String)>,
     /// The person's own instruction reads skipped because they resolved inside a project
-    /// whose files are not loaded. Each is in `file_errors` too, which is what
-    /// [`ParseReport::is_empty`] reads.
+    /// whose files are not loaded. A launch says each in a line of its own, so they are not
+    /// in `file_errors` and [`ParseReport::is_empty`] does not count them.
     pub folder_skips: Vec<FolderSkip>,
 }
 
 impl ParseReport {
-    /// Records a [`FolderSkip`] once, against the file that asked. `what` names the read in
-    /// the file's own words: empty for the file itself, `import @path ` for an import.
-    pub(crate) fn skip_in_folder(&mut self, asked_by: &std::path::Path, what: &str, real: PathBuf) {
+    /// Records a [`FolderSkip`] once, against the file that asked.
+    pub(crate) fn skip_in_folder(&mut self, asked_by: &std::path::Path, real: PathBuf) {
         let skip = FolderSkip {
             asked_by: asked_by.to_path_buf(),
             path: real,
@@ -49,13 +48,23 @@ impl ParseReport {
             return;
         }
         self.folder_skips.push(skip);
-        self.file_errors.push((
-            asked_by.to_path_buf(),
-            format!(
-                "{what}resolves inside this folder, whose files are not loaded; skipped, not \
-                 read"
-            ),
-        ));
+    }
+
+    /// The skips as `file_errors` entries, for a report that lists everything in one place.
+    pub fn folder_skips_as_errors(&self) -> Vec<(PathBuf, String)> {
+        self.folder_skips
+            .iter()
+            .map(|skip| {
+                (
+                    skip.asked_by.clone(),
+                    format!(
+                        "asks for {}, which is inside this folder, whose files are not \
+                         loaded; skipped, not read",
+                        skip.path.display()
+                    ),
+                )
+            })
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {

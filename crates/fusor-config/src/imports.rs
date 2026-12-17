@@ -126,7 +126,7 @@ fn import(
         Located::Skipped(why) => return skip(why),
     };
     if shut.is_some_and(|s| s.holds(ctx.scope, &real)) {
-        report.skip_in_folder(file, &format!("import {token} "), real);
+        report.skip_in_folder(file, real);
         return None;
     }
     if stack.len() > MAX_IMPORT_HOPS {

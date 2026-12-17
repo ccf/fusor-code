@@ -1134,8 +1134,9 @@ async fn prepare_resuming(
     } else if flag_mode.is_some() || mode_floor.is_some() {
         record_mode(&store, &lead_session, mode)?;
     }
-    let cwd_note = resume
-        .and_then(|_| fusor_tui::resume::cwd_note(&lead_session.meta().cwd, &paths.cwd, &scanner));
+    let cwd_note = resume.and_then(|_| {
+        fusor_tui::resume::cwd_system_note(&lead_session.meta().cwd, &paths.cwd, &scanner)
+    });
     let tools = delegation.tools();
     let on_demand = match &folder {
         first_run::Folder::With(trusted) => (trusted.view.state_for(root) == TrustState::Trusted)
@@ -1300,6 +1301,9 @@ async fn prepare_resuming(
         reconciled,
         first_run: {
             let mut first_run = folder.first_run(root);
+            if !loaded && print {
+                eprintln!("fusor: running without this folder's files; the lead works alone");
+            }
             if !loaded && !print {
                 // Said only by a launch that got this far: one refused above never started.
                 for line in &first_run.notes {

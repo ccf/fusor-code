@@ -1547,10 +1547,98 @@ fn a_persons_instruction_files_bring_in_no_folder_file_without_the_folders_files
         assert_eq!(count(&stderr, &line), 1, "{stderr}");
     }
     assert_eq!(stderr.matches("It was not read").count(), 2, "{stderr}");
+    // Each has its own line, so the general line has nothing to add.
+    assert!(!stderr.contains("some config was skipped"), "{stderr}");
+    // `fusor config report` lists them for the folder, which is not trusted.
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let listed = json(&out.stdout)["file_errors"].to_string();
+    for path in [&imported, &rule] {
+        assert!(listed.contains(&path.display().to_string()), "{listed}");
+    }
+    // Something else skipped still brings the general line, beside the specific ones.
+    fs::write(claude.join("rules/empty.md"), "---\npaths: []\n---\nnever").unwrap();
+    let (_, stderr) = run(&["--no-trust"]);
+    assert_eq!(stderr.matches("It was not read").count(), 2, "{stderr}");
+    assert_eq!(
+        stderr.matches("some config was skipped").count(),
+        1,
+        "{stderr}"
+    );
+    fs::remove_file(claude.join("rules/empty.md")).unwrap();
     // With the folder's files, a person's own import and link read as they always did.
     let (sent, stderr) = run(&["--trust", "--no-delegate"]);
     for canary in canaries {
         assert!(sent.contains(canary), "{canary}: {sent}");
     }
     assert!(!stderr.contains("It was not read"), "{stderr}");
+}
+
+#[test]
+fn a_session_in_the_home_directory_loads_the_persons_own_files_wherever_they_are_kept() {
+    let env = Env::new();
+    let home = fs::canonicalize(env.home.path()).unwrap();
+    for dir in [".claude", "dotfiles", "notes"] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    fs::write(
+        home.join("dotfiles/CLAUDE.md"),
+        format!("DOTFILES-TEXT @{}", home.join("notes/style.md").display()),
+    )
+    .unwrap();
+    fs::write(home.join("notes/style.md"), "HOME-NOTE-TEXT").unwrap();
+    std::os::unix::fs::symlink(
+        home.join("dotfiles/CLAUDE.md"),
+        home.join(".claude/CLAUDE.md"),
+    )
+    .unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .current_dir(&home)
+        .args(["-p", PROMPT, "--no-trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sent = request_text(&env, 0);
+    assert!(
+        sent.contains("DOTFILES-TEXT") && sent.contains("HOME-NOTE-TEXT"),
+        "{sent}"
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("It was not read"), "{stderr}");
+    assert!(!stderr.contains("some config was skipped"), "{stderr}");
+}
+
+#[test]
+fn print_mode_says_it_runs_without_the_folders_files_only_past_its_usage_checks() {
+    let env = folder_with_rule();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    for (args, code) in [
+        (&["--model", "bogus:x"][..], 2),
+        (&["--permission-mode", "nope"][..], 2),
+        (&["--settings", "no-such-file.json"][..], 2),
+        (&["--max-budget-usd", "-1"][..], 2),
+        (&[][..], 0),
+    ] {
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT, "--no-trust"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            count(&stderr, WITHOUT),
+            usize::from(code == 0),
+            "{args:?}: {stderr}"
+        );
+        let stdout = if code == 0 { &b"hello\n"[..] } else { &b""[..] };
+        assert_eq!(out.stdout, stdout, "{args:?}");
+    }
 }

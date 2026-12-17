@@ -35,12 +35,9 @@ pub struct Resumed {
     pub reconciled: Option<ReconcileReport>,
 }
 
-/// The same correction for the lead's system prompt and the chat. The original
-/// environment block remains in the conversation after a resume.
-///
-/// Both directory names are the folder's to choose, and the note is a system block of its
-/// own, so they are escaped as the environment block's path is: neither can open or close
-/// a tag there.
+/// The chat's line for a session resumed from another directory. The original environment
+/// block remains in the conversation after a resume. The names are drawn as they are, less
+/// what a terminal would act on.
 pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
     if was == cwd {
         return None;
@@ -50,8 +47,14 @@ pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
         cwd.display(),
         was.display()
     );
-    let shown = crate::shown_safely(&scanner.redact(&note).text);
-    Some(fusor_agent::tag_escaped(&shown))
+    Some(crate::shown_safely(&scanner.redact(&note).text))
+}
+
+/// [`cwd_note`] for the lead's system prompt, where it is a block of its own. Both
+/// directory names are the folder's to choose, so they are escaped as the environment
+/// block's path is: neither can open or close a tag there.
+pub fn cwd_system_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
+    cwd_note(was, cwd, scanner).map(|shown| fusor_agent::tag_escaped(&shown))
 }
 
 /// Compare the launch model with the last lead the replay would find before this resume.

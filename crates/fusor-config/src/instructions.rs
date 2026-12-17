@@ -67,7 +67,7 @@ pub fn load_launch_instructions(
     let root = &paths.project_root;
     let trusted = trust(root) == TrustState::Trusted;
     if !trusted {
-        loader.shut = Some(Shut::new(paths, fs));
+        loader.shut = Shut::new(paths, fs);
     }
     let mut files = Vec::new();
     let launch = LoadReason::SessionStart;
@@ -362,10 +362,15 @@ impl OnDemand {
 /// `~/.claude` cannot bring in what the folder's author wrote. Only the resolved path is
 /// asked: the path as written says nothing.
 ///
-/// One exception. When the project root holds the person's own configuration directories
-/// (the home directory, or a directory above it), a path that resolves inside one of them
-/// (`~/.claude`, the Fusor home) is still the person's own and loads. A project that is
-/// itself inside one of those directories gets no such exception.
+/// This holds for an ordinary folder the person did not trust. A project root too broad to
+/// trust (the home directory, a directory above it, `/`) is never shut: there "inside the
+/// project root" says nothing about who wrote a file, and the person's own files, their
+/// imports and their links load as they always did.
+///
+/// One exception. A configuration directory of the person's own that is inside the project
+/// root (`CLAUDE_CONFIG_DIR` or `FUSOR_HOME` set there) is still theirs, and what resolves
+/// inside it loads. A project that is itself inside one of those directories, such as a
+/// repository cloned below `~/.claude`, gets no such exception.
 pub(crate) struct Shut {
     /// The project root, resolved.
     root: PathBuf,
@@ -374,15 +379,19 @@ pub(crate) struct Shut {
 }
 
 impl Shut {
-    fn new(paths: &ConfigPaths, fs: &dyn ReadFs) -> Self {
+    /// `None` for a project root too broad to trust.
+    fn new(paths: &ConfigPaths, fs: &dyn ReadFs) -> Option<Self> {
         let resolved = |p: &Path| fs.canonicalize(p).unwrap_or_else(|_| normalize(p));
         let root = resolved(&paths.project_root);
+        if crate::trust::too_broad(&root, &resolved(&paths.home)) {
+            return None;
+        }
         let own = [&paths.claude_dir, &paths.fusor_dir]
             .into_iter()
             .map(|dir| resolved(dir))
             .filter(|dir| dir.starts_with(&root))
             .collect();
-        Self { root, own }
+        Some(Self { root, own })
     }
 
     /// Whether `real`, a resolved path a `scope` file asked for, is the folder's.
@@ -486,7 +495,7 @@ impl Loader {
             return None;
         }
         if self.shut.as_ref().is_some_and(|s| s.holds(scope, &real)) {
-            self.report.skip_in_folder(path, "", real);
+            self.report.skip_in_folder(path, real);
             self.skipped.insert(written);
             return None;
         }

@@ -1468,15 +1468,9 @@ fn a_persons_files_load_nothing_from_a_folder_whose_files_are_not_loaded() {
             (t.home.join(".claude/rules/linked.md"), rule.clone()),
         ]
     );
-    assert_eq!(report.file_errors.len(), 3, "{:?}", report.file_errors);
-    assert!(
-        report
-            .file_errors
-            .iter()
-            .all(|(_, why)| why.contains("inside this folder")),
-        "{:?}",
-        report.file_errors
-    );
+    // A skip is said by its own line, so it is not among what the general line counts.
+    assert!(report.file_errors.is_empty(), "{:?}", report.file_errors);
+    assert!(report.is_empty());
 }
 
 #[test]
@@ -1500,32 +1494,62 @@ fn a_persons_files_still_reach_into_a_folder_whose_files_are_loaded() {
 }
 
 #[test]
-fn a_persons_own_directories_inside_the_project_are_still_the_persons() {
+fn a_project_too_broad_to_trust_shuts_none_of_the_persons_files() {
+    // In the home directory, or above it, "inside the project" says nothing about who
+    // wrote a file: a `CLAUDE.md` kept in a dotfiles folder, and what it imports from
+    // below home, are the person's own and load as they always did.
     let t = Tree::new();
     let own = t.home.join(".claude/CLAUDE.md");
     write(
-        &own,
-        "MINE @extra/more.md @~/.fusor/mine.md @~/notes/style.md",
+        &t.home.join("dotfiles/claude/CLAUDE.md"),
+        "MINE @~/notes/style.md @~/src/app/NOTES.md",
     );
-    write(&t.home.join(".claude/extra/more.md"), "OWN-MORE");
-    write(&t.home.join(".fusor/mine.md"), "OWN-FUSOR");
+    std::os::unix::fs::symlink(t.home.join("dotfiles/claude/CLAUDE.md"), &own).unwrap();
     write(&t.home.join("notes/style.md"), "HOME-NOTE");
-    write(&t.home.join(".claude/rules/own.md"), "OWN-RULE");
-    // The home directory, and a directory above it: the project holds the person's own
-    // configuration directories, and what resolves inside those still loads.
-    for root in [t.home.clone(), t.home.parent().unwrap().to_path_buf()] {
+    write(&t.home.join("src/app/NOTES.md"), "REPO-UNDER-HOME");
+    write(&t.home.join("dotfiles/rule.md"), "LINKED-RULE");
+    fs::create_dir_all(t.home.join(".claude/rules")).unwrap();
+    std::os::unix::fs::symlink(
+        t.home.join("dotfiles/rule.md"),
+        t.home.join(".claude/rules/linked.md"),
+    )
+    .unwrap();
+    for root in [
+        t.home.clone(),
+        t.home.parent().unwrap().to_path_buf(),
+        PathBuf::from("/"),
+    ] {
         let mut paths = t.paths_at(&root);
         paths.project_root = root.clone();
         let (files, report) = load_launch_instructions(&paths, &std_fs(), &untrusted);
         let text = all_text(&files);
-        for present in ["MINE", "OWN-MORE", "OWN-FUSOR", "OWN-RULE"] {
-            assert!(text.contains(present), "{present}: {text}");
+        for present in ["MINE", "HOME-NOTE", "REPO-UNDER-HOME", "LINKED-RULE"] {
+            assert!(text.contains(present), "{root:?} {present}: {text}");
         }
-        assert!(!text.contains("HOME-NOTE"), "{text}");
-        assert_eq!(report.folder_skips.len(), 1, "{report:?}");
-        assert_eq!(report.folder_skips[0].asked_by, own);
-        assert_eq!(report.folder_skips[0].path, t.home.join("notes/style.md"));
+        assert!(report.folder_skips.is_empty(), "{root:?}: {report:?}");
+        assert!(report.is_empty(), "{root:?}: {report:?}");
     }
+}
+
+#[test]
+fn a_persons_configuration_directory_inside_an_ordinary_project_is_still_the_persons() {
+    // `CLAUDE_CONFIG_DIR` set to a directory in the project: what resolves inside it loads,
+    // and the rest of the project is still the folder's.
+    let t = Tree::new();
+    let mut paths = t.paths();
+    paths.claude_dir = t.repo.join(".mine");
+    write(
+        &t.repo.join(".mine/CLAUDE.md"),
+        "MINE @more.md @../FOLDER.md",
+    );
+    write(&t.repo.join(".mine/more.md"), "OWN-MORE");
+    write(&t.repo.join("FOLDER.md"), "FOLDER-TEXT");
+    let (files, report) = load_launch_instructions(&paths, &std_fs(), &untrusted);
+    let text = all_text(&files);
+    assert!(text.contains("MINE") && text.contains("OWN-MORE"), "{text}");
+    assert!(!text.contains("FOLDER-TEXT"), "{text}");
+    assert_eq!(report.folder_skips.len(), 1, "{report:?}");
+    assert_eq!(report.folder_skips[0].path, t.repo.join("FOLDER.md"));
 }
 
 #[test]
