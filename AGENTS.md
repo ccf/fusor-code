@@ -92,7 +92,9 @@ check in `fusor-policy`, run with `--ignored`); CI does not run them.
 - `crates/fusor-provider/tests/fixtures/anthropic/` is recorded from the live API by the
   ignored tests in `tests/anthropic.rs`, which scrub account data as they write.
 - Some tests read source or prose and fail on a forbidden pattern, for example:
-  - `crates/fusor-tui/src/banner.rs` pins the README logo to the launch banner;
+  - `crates/fusor-tui/src/banner.rs` pins the README's startup picture
+    (`docs/assets/fusor-startup.svg`) to the launch banner: its last frame must hold the
+    banner as the program draws it, and the picture must fetch and run nothing;
   - `crates/fusor-supervisor/tests/machine.rs` reads the architecture spec and SECURITY.md;
   - `crates/fusor-code/src/chatgpt/mod.rs` requires the module's `deny` lint attribute,
     forbids printing, logging, panics, unwraps and starting processes in the module's

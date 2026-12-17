@@ -162,9 +162,9 @@ jobs:
         if: env.FULL == 'true'
         with:
           tool: cargo-deny
-      # Some tests read prose files: the README's logo must be the chat's launch banner,
-      # and the state-machine tests check the architecture spec and SECURITY.md. A prose
-      # change runs exactly those.
+      # Some tests read prose files: the README's startup picture must end on the chat's
+      # launch banner, and the state-machine tests check the architecture spec and
+      # SECURITY.md. A prose change runs exactly those.
       - name: Tests that read prose
         if: env.PROSE == 'true'
         run: |
@@ -177,7 +177,7 @@ jobs:
         run: |
           found="$(grep -rhoE 'include_str!\("(\.\./)+[^"]+"\)' crates --include='*.rs' \
             | grep -E '"(\.\./){3}' | sed -E 's/.*"(\.\.\/)+([^"]+)".*/\2/' | sort -u)"
-          want="$(printf '%s\n' README.md SECURITY.md docs/specs/2026-11-12-fusion-architecture.md | sort -u)"
+          want="$(printf '%s\n' README.md SECURITY.md docs/assets/fusor-startup.svg docs/specs/2026-11-12-fusion-architecture.md | sort -u)"
           if [ "$found" != "$want" ]; then
             echo "Tests read these files outside crates/:"; echo "$found"
             echo "Update 'Tests that read prose' and this list in ci.yml."

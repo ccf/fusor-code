@@ -1,128 +1,94 @@
-```text
-███████╗██╗   ██╗███████╗ ██████╗ ██████╗
-██╔════╝██║   ██║██╔════╝██╔═══██╗██╔══██╗
-█████╗  ██║ ✦ ██║███████╗██║   ██║██████╔╝
-██╔══╝  ██║   ██║╚════██║██║   ██║██╔══██╗
-██║     ╚██████╔╝███████║╚██████╔╝██║  ██║
-╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝
+# Fusor
 
-a lead plans  ·  sidekicks do the legwork
-```
+<p align="center">
+  <img src="docs/assets/fusor-startup.svg" width="720" alt="A terminal: the command fusor is typed, Fusor asks whether to trust the files in the folder, draws its launch banner and opens a chat ready for a prompt.">
+</p>
 
-**Fusor** is a coding agent for your terminal that pairs two models. A frontier lead model
-plans the work, makes the decisions and reviews the results. It hands well-defined steps,
-such as searching, editing and running checks, to a cheaper sidekick model. The aim is to
-spend the expensive model's tokens on judgement and the cheap model's tokens on legwork.
-Fusor has not yet measured what this saves.
+**Fusor** is an open-source coding agent for your terminal that pairs two models. A
+frontier lead model plans the work, reviews the results and talks to you. A cheaper
+sidekick model does the legwork: searching, editing and running the tests.
 
 > [!NOTE]
-> Fusor is at version 0.2, an early release. It runs on macOS and Linux only, and
-> commands, settings and output formats can still change between releases. See
-> [Status](#status).
+> Fusor is at version 0.2, an early release for macOS and Linux. Lines marked
+> <sup>soon</sup> describe what is being built now. See [Status](#status).
 
 ## Install
 
-Any one of these installs `fusor`:
+**Homebrew**
+
+```sh
+brew install ccf/fusor/fusor-code
+```
+
+**npm** (Node.js 22.15 LTS or 24 and later, with optional dependencies on)
 
 ```sh
 npm install -g fusor-code
-brew install ccf/fusor/fusor-code
+```
+
+**Install script** (checks the download against the release's `SHA256SUMS`; read [install.sh](install.sh) first if you prefer)
+
+```sh
 curl -fsSL https://raw.githubusercontent.com/ccf/fusor-code/main/install.sh | sh
+```
+
+**Cargo** (builds from source, which takes several minutes)
+
+```sh
 cargo install fusor-code --locked
 ```
 
-- **npm** needs Node.js 22.15 LTS or 24 and later, with optional dependencies on.
-- **curl** downloads the binary for your machine from the
-  [latest release](https://github.com/ccf/fusor-code/releases/latest), checks it against the
-  release's `SHA256SUMS` and puts it in `~/.local/bin`. Set `FUSOR_INSTALL_DIR` to put it
-  elsewhere, or `FUSOR_VERSION` to pick a release. Read
-  [install.sh](install.sh) first if you prefer.
-- **cargo** builds from source, which takes several minutes.
-
-Prebuilt binaries exist for macOS on Apple silicon, Linux on x86_64 and Linux on arm64. On
-Linux they need glibc 2.35 or later. Check the install with `fusor --version`.
-
-Intel Macs have no prebuilt binary after 0.1.0. On an Intel Mac, install 0.1.0 with
-`npm install -g fusor-code@0.1.0` or with `FUSOR_VERSION=0.1.0` and the install script. Or
-build the latest version from source with `cargo install fusor-code --locked`.
-
-To build from a checkout instead, you need [rustup](https://rustup.rs); the toolchain
-pinned in `rust-toolchain.toml` installs itself on the first build.
+**Prebuilt archive** (download the one for your machine from the [latest release](https://github.com/ccf/fusor-code/releases/latest), then unpack it)
 
 ```sh
-git clone https://github.com/ccf/fusor-code.git
-cd fusor-code
-cargo build --release
-./target/release/fusor --version
+tar -xzf fusor-*.tar.gz fusor && mv fusor ~/.local/bin/
 ```
 
-## Get started
+Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, with glibc
+2.35 or later. On other platforms, build with Cargo; see the
+[platform notes](docs/platform-support.md).
+
+## Why Fusor
+
+- **Two models working as one.** A frontier lead plans, reviews and talks to you, and a
+  cheaper sidekick explores, edits and runs the tests.
+- **Done means the checks passed.** Each edit comes with commands that must pass, and
+  Fusor runs them itself in a fresh checkout instead of taking the sidekick's word.
+- **The lead reviews before anything merges.** It gets the sidekick's report, the check
+  results and the diff, and it can send the work back or take the task over.
+- **Changes you can hold and undo.** The sidekick works in its own checkout outside your
+  repo, and its merged work reaches your tree as a landing you can hold, apply or revert.
+- **Cost per model, waste included.** `fusor stats last` shows what each model cost and
+  what was spent on attempts that were thrown away.
+- **One command to start.** `fusor` asks whether to trust the folder, asks for a key if it
+  finds none, and offers a lead and a sidekick with their prices and where each sends code.
+- **Sign in with ChatGPT.** <sup>soon</sup> Use your ChatGPT plan through a native browser
+  login, with no API key.
+- **Your Claude Code setup works as it is.** Fusor reads your `CLAUDE.md` files, settings
+  and rules, so there is nothing to migrate.
+- **Pairs by name, and a new sidekick mid-session.** <sup>soon</sup> Pick a named pair such
+  as `opus+luna`, save your own, and change either model without leaving the chat.
+
+## Quick start
 
 ```sh
-fusor                            # start a chat and choose your defaults on first use
-fusor setup                      # test your keys; saves the recommended pair where none is saved
-fusor --continue                 # continue the last session started here
-fusor --resume                   # pick a session to resume
-fusor -p "fix the failing test" --land in-place   # run one prompt and exit
+brew install ccf/fusor/fusor-code
+cd your-project
+fusor
 ```
 
-In an untrusted project, Fusor asks whether to load the project's files.
-If its settings allow commands or set a non-default permission mode, Fusor
-shows the mode on its own row, then every broad allow rule: each bare tool
-name such as `Bash` or `Write`, each rule whose pattern has a wildcard, and
-each path rule such as `Edit(src)`, however many there are. Up to five exact
-commands such as `Bash(git status)` follow, and a line counts the other
-exact ones and names the files they are in. Read those files
-before you answer: **Yes** accepts every rule, shown or not. If the list is
-taller than the window, Fusor asks for a taller window and takes no answer. **No row
-is marked** in such a project, or in one with a settings file Fusor could
-not read, so use ↑ ↓ or 1 to 3 and press Enter. Otherwise, Enter chooses
-**Yes, for this session only** once the keys become active.
-
-To skip project settings and instructions, choose **No, start without this
-folder's files** or run `fusor --no-trust`. The lead works alone and can
-still read files and run approved commands. The last choice is **Quit**.
-
-Session trust and `--trust` hold the project to the rules they accepted.
-A [new allow rule or a looser mode](SECURITY.md#folder-trust) in any of
-`.claude/settings.local.json`, `.fusor/settings.json` and
-`.claude/settings.json` is not applied until you start Fusor again and
-accept it. That includes a rule you add to your own
-`.claude/settings.local.json` during a session. `fusor trust` trusts the
-project and its subfolders on future runs without checking for new rules.
-Use `fusor trust --list` to see saved paths and what each covers.
-`fusor trust --forget [DIR]` removes trust for DIR and for the project
-containing it (the current project by default), and prints one line for
-each. It tells you if a parent directory still grants trust. A project
-that no longer exists can be named by its old path.
-
-For one run, `fusor --trust PATH` checks that PATH names this project or
-a parent. Fusor refuses your home directory, its parents and `/`. Even
-when you name a parent, the grant covers only this project and its tree.
-
-In your home directory, its parents or `/`, a bare `fusor` automatically
-starts [without the folder's files](SECURITY.md#without-the-folders-files).
-The `-p` command never asks. Neither does a launch whose error output is not
-a terminal (`fusor 2>file`) or whose `TERM` is unset, empty or `dumb`: it
-prints how to use `fusor trust`, `--trust` or `--no-trust`, and exits 3.
+That is all: Fusor asks what it needs to know. On the 0.2.0 release, run `fusor trust` and
+`fusor setup` first (see [Status](#status)). What the trust question covers, and how to
+trust a project for future runs, is in [SECURITY.md](SECURITY.md#folder-trust).
 
 ## How it works
 
-```text
-              you
-               │
-          ┌────▼─────┐
-          │   lead   │   plans, delegates, reviews each result
-          └──┬────▲──┘
-       brief │    │ report, check results, diff
-          ┌──▼────┴──┐
-          │ sidekick │   one task at a time, in its own checkout outside your repo
-          └────┬─────┘
-               │        Fusor checks the result and the lead accepts it before it merges
-          ┌────▼─────┐
-          │ landing  │──▶ your working tree
-          └──────────┘
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.svg">
+    <img src="docs/assets/how-it-works.svg" width="820" alt="You talk to the lead. The lead sends the sidekick a brief. Fusor runs the brief's checks again in a fresh checkout and gives the lead the report, the check results and the diff. When the lead accepts, the work becomes a landing, which lands in your working tree or is held for you.">
+  </picture>
+</p>
 
 - **The lead** is the model you talk to. It owns the plan, the judgement calls and the
   review. Its instructions have it keep design choices, unclear requirements,
@@ -148,16 +114,43 @@ a pair: [How it works](docs/how-it-works.md). The lead-and-sidekick approach was
 [described by Cognition for Devin](https://cognition.com/blog/local-fusion); Fusor is an
 independent open-source implementation and is not affiliated with it.
 
-## Models and keys
+## Providers
 
-Fusor reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY` from the
-environment or uses saved keys. If you have no key, the chat asks for one.
-When either model is missing from your defaults, Fusor shows the pairs your keys
-can run, where your code goes and what each model costs. Press Enter to save the
-marked pair in `~/.fusor/settings.json` or Esc to decide next time. `fusor setup`
-keeps a saved pair that your keys can run.
+<table>
+  <tr>
+    <th></th>
+    <th align="left">Provider</th>
+    <th align="left">Connect with</th>
+    <th align="left">Runs as</th>
+  </tr>
+  <tr>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/claude-dark.svg"><img src="docs/assets/providers/claude.svg" width="24" height="24" alt="Claude"></picture></td>
+    <td><b>Claude</b><br>Anthropic</td>
+    <td><code>ANTHROPIC_API_KEY</code></td>
+    <td>lead, sidekick</td>
+  </tr>
+  <tr>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/chatgpt-dark.svg"><img src="docs/assets/providers/chatgpt.svg" width="24" height="24" alt="ChatGPT"></picture></td>
+    <td><b>ChatGPT</b><br>OpenAI</td>
+    <td><b>Sign in with ChatGPT</b> <sup>soon</sup><br>native login: <code>fusor login</code> uses your ChatGPT plan<br>or <code>OPENAI_API_KEY</code></td>
+    <td>lead, sidekick</td>
+  </tr>
+  <tr>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/gemini-dark.svg"><img src="docs/assets/providers/gemini.svg" width="24" height="24" alt="Gemini"></picture></td>
+    <td><b>Gemini</b><br>Google</td>
+    <td>API key <sup>soon</sup></td>
+    <td>lead, sidekick <sup>soon</sup></td>
+  </tr>
+  <tr>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/openrouter-dark.svg"><img src="docs/assets/providers/openrouter.svg" width="24" height="24" alt="OpenRouter"></picture></td>
+    <td><b>OpenRouter</b></td>
+    <td><code>OPENROUTER_API_KEY</code></td>
+    <td>lead, sidekick, both on one key</td>
+  </tr>
+</table>
 
-Your keys determine which pair Fusor recommends.
+Fusor reads keys from the environment or from its own saved keys. With no key, the chat
+asks for one. Your keys decide the pair it recommends:
 
 | Keys present | Lead | Sidekick |
 |---|---|---|
@@ -165,12 +158,10 @@ Your keys determine which pair Fusor recommends.
 | OpenRouter, without both direct keys | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
-With only an OpenAI key, you can choose GPT-6 Luna to work alone in the chat. Fusor
-asks at each launch; to stop it asking, set `lead.model` to `openai:gpt-6-luna` in
-`~/.fusor/settings.json`.
-Name your own models with `--model` and `--sidekick-model`, as an alias or `provider:model`, or
-switch the lead during a chat with `/model`. `--level max`
-raises both models' effort and the delegation limits. More in [Keys and models](docs/setup.md).
+With only an OpenAI key, GPT-6 Luna can work alone. Name your own models with `--model` and
+`--sidekick-model`, as an alias or `provider:model`, or switch the lead during a chat with
+`/model`. `--level max` raises both models' effort and the delegation limits. More in
+[Keys and models](docs/setup.md).
 
 ## In a chat
 
@@ -189,7 +180,8 @@ raises both models' effort and the delegation limits. More in [Keys and models](
 
 <kbd>Enter</kbd> sends, <kbd>Ctrl+J</kbd> starts a new line, <kbd>Esc</kbd> interrupts,
 <kbd>Shift+Tab</kbd> switches the permission mode and <kbd>Ctrl+O</kbd> switches tool output between
-collapsed and full.
+collapsed and full. `fusor --continue` continues the last session started in the folder, and
+`fusor --resume` lets you pick one.
 
 ## Unattended runs
 
@@ -225,8 +217,9 @@ fusor stats last                 # tokens, cache behaviour and cost of the last 
 fusor stats last --json
 ```
 
-Cache-write columns carry each provider's own tier names, and `--max-budget-usd` stops a
-run before its next request once it has spent that much. More in [Costs and cache tiers](docs/costs.md).
+`--max-budget-usd` stops a run before its next request once it has spent that much. Fusor
+has published no benchmark and makes no claim about what a pair saves: it gives you the
+numbers for your own sessions. More in [Costs and cache tiers](docs/costs.md).
 
 ## Coming from Claude Code
 
@@ -239,18 +232,22 @@ configuration skipped, refused or does not support yet.
 
 This build has no operating-system sandbox. Commands the agent runs start without your
 provider keys in their environment, and `.fusorignore` keeps listed paths out of every
-tool and every task checkout. Read [Security notes](docs/security-notes.md) for what these
-do and do not protect against, and [SECURITY.md](SECURITY.md) to report a flaw.
+tool and every task checkout. A project's settings cannot change where your code is sent,
+and its allow rules apply only once you trust the project. Read
+[Security notes](docs/security-notes.md) for what these do and do not protect against, and
+[SECURITY.md](SECURITY.md) to report a flaw.
 
 ## Status
 
-Version 0.2. Interactive chat, unattended runs, delegation and landings work on macOS on Apple
-silicon and on Linux. A session log written by 0.2 after a model change or a requested
-compaction cannot be read by 0.1.
-Only the Anthropic path has been run against a live key so far; the
-OpenAI and OpenRouter paths are covered only by tests against hand-written responses from a
-mock server. Expect breaking changes between 0.x releases; [CHANGELOG.md](CHANGELOG.md)
-lists what each release changes and its known limits.
+The current release is 0.2.0: interactive chat, unattended runs, delegation and landings,
+on macOS on Apple silicon and on Linux. The first-run questions (trust, key and default
+models) are on `main` and ship in the next release; on 0.2.0, run `fusor trust` and
+`fusor setup` in your project first. Lines marked <sup>soon</sup> are not in a release yet
+and land after that.
+
+Only the Anthropic path has been run against a live key so far; the OpenAI and OpenRouter
+paths are covered only by tests against a mock server. Expect breaking changes between 0.x
+releases; [CHANGELOG.md](CHANGELOG.md) lists what each release changes and its known limits.
 
 ## Docs
 
@@ -267,3 +264,6 @@ lists what each release changes and its known limits.
 ## Licence
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Claude, ChatGPT, Gemini, OpenRouter and their logos are trademarks of their owners. They
+are shown here only to say which services Fusor works with.

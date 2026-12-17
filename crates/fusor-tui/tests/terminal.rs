@@ -701,6 +701,58 @@ fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
     }
 }
 
+/// The wordmark and the tagline as the README's startup picture ends on them: the rows
+/// of `docs/assets/fusor-startup.svg` that stay when its animation ends (class `z`), from
+/// the wordmark's first row to the tagline, with the markup and the indent removed.
+fn pictured_logo() -> String {
+    let readme = include_str!("../../../README.md");
+    assert!(readme.contains(r#"<img src="docs/assets/fusor-startup.svg""#));
+    let mut rows = Vec::new();
+    for line in include_str!("../../../docs/assets/fusor-startup.svg").lines() {
+        let Some(rest) = line.strip_prefix("<text class=\"") else {
+            continue;
+        };
+        let (class, rest) = rest.split_once("\" y=\"").unwrap();
+        if !class.split(' ').any(|name| name == "z") {
+            continue;
+        }
+        let (y, markup) = rest.split_once("\">").unwrap();
+        let mut text = String::new();
+        let mut tag = false;
+        for ch in markup.chars() {
+            match ch {
+                '<' => tag = true,
+                '>' => tag = false,
+                _ if !tag => text.push(ch),
+                _ => {}
+            }
+        }
+        rows.push((y.parse::<u32>().unwrap(), text.trim().to_owned()));
+    }
+    rows.sort();
+    let first = rows.iter().position(|(_, text)| text.starts_with('█'));
+    let first = first.expect("the wordmark in the picture");
+    let last = rows.iter().position(|(_, text)| text == TAGLINE);
+    let last = last.expect("the tagline in the picture");
+    assert_eq!(last - first, 6, "six rows of wordmark, then the tagline");
+    let step = rows[first + 1].0 - rows[first].0;
+    let mut logo = String::new();
+    for (r, (y, text)) in rows[first..=last].iter().enumerate() {
+        // The tagline is two rows below the wordmark's last row.
+        let row = if r == 6 { 7 } else { r as u32 };
+        assert_eq!(*y, rows[first].0 + row * step);
+        logo.push_str(if r == 6 {
+            "\n\n"
+        } else if r > 0 {
+            "\n"
+        } else {
+            ""
+        });
+        logo.push_str(text);
+    }
+    logo
+}
+
 #[test]
 fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
     let home = banner_home_with_session("animated");
@@ -708,16 +760,13 @@ fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
     rig.assert_animated_first_frame();
     rig.wait_for_resting_banner();
     let history = rig.screen_with_history();
-    let (_, logo) = include_str!("../../../README.md")
-        .split_once("```text\n")
-        .unwrap();
-    let (logo, _) = logo.split_once("\n```").unwrap();
+    let logo = pictured_logo();
     let plain = history
         .lines()
         .map(str::trim)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(plain.contains(logo), "{history}");
+    assert!(plain.contains(&logo), "{history}");
     let mut rows = history.lines();
     for text in [
         LAST_LINE,

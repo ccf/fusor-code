@@ -590,11 +590,78 @@ mod tests {
         }
     }
 
+    /// The rows of the startup picture that stay when its animation ends (class `z`),
+    /// top to bottom, as their baseline and their text with the markup removed.
+    fn resting_rows(svg: &str) -> Vec<(u32, String)> {
+        let mut rows = Vec::new();
+        for line in svg.lines() {
+            let Some(rest) = line.strip_prefix("<text class=\"") else {
+                continue;
+            };
+            let (class, rest) = rest.split_once("\" y=\"").unwrap();
+            if !class.split(' ').any(|name| name == "z") {
+                continue;
+            }
+            let (y, markup) = rest.split_once("\">").unwrap();
+            let mut text = String::new();
+            let mut tag = false;
+            for ch in markup.chars() {
+                match ch {
+                    '<' => tag = true,
+                    '>' => tag = false,
+                    _ if !tag => text.push(ch),
+                    _ => {}
+                }
+            }
+            let text = text.replace("&lt;", "<").replace("&gt;", ">");
+            rows.push((y.parse().unwrap(), text.replace("&amp;", "&")));
+        }
+        rows.sort();
+        rows
+    }
+
+    // The README opens with a picture of Fusor starting, built from captures of the
+    // real program. Its last frame must hold the banner as `frame` draws it at rest.
     #[test]
     fn the_readme_logo_is_the_launch_banner() {
         let readme = include_str!("../../../README.md");
-        let (_, block) = readme.split_once("```text\n").unwrap();
-        let (logo, _) = block.split_once("\n```").unwrap();
-        assert_eq!(logo, format!("{}\n\n{TAG}", ROWS.join("\n")));
+        assert!(readme.contains(r#"<img src="docs/assets/fusor-startup.svg""#));
+        assert!(
+            !readme.contains('█'),
+            "the logo is drawn once, in the picture"
+        );
+
+        let svg = include_str!("../../../docs/assets/fusor-startup.svg");
+        // GitHub shows a README's pictures through a proxy that plays only a picture
+        // with nothing to fetch and nothing to run.
+        for banned in [
+            "<script",
+            "href",
+            "url(",
+            "@import",
+            "@font-face",
+            "<foreignObject",
+        ] {
+            assert!(!svg.contains(banned), "{banned}");
+        }
+        assert!(svg.contains("prefers-reduced-motion"));
+
+        let rows = resting_rows(svg);
+        let top = format!("{INDENT}{}", ROWS[0]);
+        let first = rows.iter().position(|(_, text)| *text == top).unwrap();
+        let (y, _) = rows[first];
+        let step = rows[first + 1].0 - y;
+        let banner = frame(None, 80, "test", "~/project");
+        // The six rows of the wordmark and the tagline, on the rows where `frame` puts them.
+        for (r, line) in banner.iter().enumerate().take(8) {
+            let line = line.to_string();
+            let drawn = rows.iter().find(|(at, _)| *at == y + r as u32 * step);
+            assert_eq!(
+                drawn.map(|(_, text)| text.as_str()),
+                (!line.is_empty()).then_some(line.as_str())
+            );
+        }
+        let name = rows.iter().find(|(at, _)| *at == y + 9 * step).unwrap();
+        assert!(name.1.starts_with("  Fusor Code v"), "{}", name.1);
     }
 }
