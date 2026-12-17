@@ -269,7 +269,7 @@ fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal()
         "is not trusted",
     );
     rig.wait_for_exit(3);
-    assert!(!rig.output.contains(QUESTION));
+    never_asked(&rig);
     assert_eq!(
         rig.output.lines().collect::<Vec<_>>(),
         [
@@ -552,8 +552,8 @@ fn a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question() {
         [
             refusal(&project),
             "fusor: .claude/settings.json in this folder could not be read (not a regular file), \
-             so Fusor does not ask about it here. Fix or remove that file; --trust starts \
-             without its settings for one run."
+             so Fusor does not ask about this folder here. Fix or remove that file; --trust \
+             starts without that file's settings for one run."
                 .into(),
         ]
     );
@@ -608,4 +608,88 @@ fn a_dumb_terminal_is_never_asked_and_exits_3() {
             "{term}"
         );
     }
+}
+
+// One file was not read and another approves a command: each is said, and neither line
+// says more of `--trust` than a trusted load does.
+#[test]
+fn an_unread_settings_file_and_a_rule_in_another_are_both_said() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(project.join(".claude/settings.local.json"), "[]").unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "is not trusted",
+    );
+    rig.wait_for_exit(3);
+    never_asked(&rig);
+    assert_eq!(
+        rig.output.lines().collect::<Vec<_>>(),
+        [
+            refusal(&project),
+            "fusor: .claude/settings.local.json in this folder could not be read (not a JSON \
+             object), so Fusor does not ask about this folder here. Fix or remove that file; \
+             --trust starts without that file's settings for one run."
+                .into(),
+            "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
+             about it here yet. Read its settings files first; --trust uses them for one run."
+                .into(),
+        ]
+    );
+}
+
+// The chat's first screen clears what the launch printed, so a mode the folder set is
+// among the chat's first notes.
+#[test]
+fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits"},"model":"claude-opus-5-5"}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--trust"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "ready (",
+    );
+    let screen = rig.trimmed_screen();
+    for line in [
+        "permission mode acceptEdits comes from .claude/settings.json in this folder.",
+        "model claude-opus-5-5 comes from .claude/settings.json in this folder.",
+    ] {
+        assert_eq!(screen.matches(line).count(), 1, "{line}\n{screen}");
+    }
+    rig.assert_mode("acceptEdits");
+    rig.quit();
+}
+
+// Main said this before it looked at trust. It still comes before the question.
+#[test]
+fn a_resume_with_an_unknown_provider_exits_2_before_the_trust_question() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--resume", "--model", "bogus:x"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "unknown provider",
+    );
+    rig.wait_for_exit(2);
+    never_asked(&rig);
+    assert_eq!(rig.output.lines().count(), 1, "{}", rig.output);
 }

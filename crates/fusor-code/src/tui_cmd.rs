@@ -93,6 +93,11 @@ pub fn run(mut args: RunArgs) -> u8 {
     if let Err(code) = launch::flag_mode(&args) {
         return code;
     }
+    if matches!(target, Target::Pick)
+        && let Err(code) = picker_usage(&process, args.model.as_deref())
+    {
+        return code;
+    }
     let asker = Asker {
         pre: &mut pre,
         input: &mut input,
@@ -218,6 +223,22 @@ async fn find(
     }
     fusor_tui::restore_terminal();
     Err(exit::INTERRUPTED)
+}
+
+/// The usage errors `find` reports for the picker, which read nothing from the folder: a
+/// `--model` that names no provider, and a price table that cannot be read. `run` asks
+/// before the trust question, so they still come first.
+fn picker_usage(process: &Process, model_flag: Option<&str>) -> Result<(), u8> {
+    let usage = |e: String| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    };
+    if let Some(name) = model_flag {
+        let (keys, _) = launch::keys_and_scanner(process);
+        picker_provider(name, &keys).map_err(|e| usage(e.to_string()))?;
+    }
+    stats::prices(&process.paths.fusor_dir).map_err(usage)?;
+    Ok(())
 }
 
 /// Only an explicit --model constrains the picker. Alias overrides can change

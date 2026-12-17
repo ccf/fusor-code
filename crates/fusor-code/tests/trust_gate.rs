@@ -360,6 +360,12 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
     set_in_folder(
         &env,
         ".claude/settings.json",
+        "model",
+        json!("claude-opus-5-5"),
+    );
+    set_in_folder(
+        &env,
+        ".claude/settings.json",
         "autoCompactWindow",
         json!(150_000),
     );
@@ -375,6 +381,7 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
         "autoCompactEnabled",
         json!(true),
     );
+    let model = "fusor: model claude-opus-5-5 comes from .claude/settings.json in this folder.";
     let lines = [
         "fusor: effortLevel high comes from .claude/settings.json in this folder.",
         "fusor: profile.level max comes from .fusor/settings.json in this folder.",
@@ -396,6 +403,11 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
     for line in lines {
         assert_eq!(count(&stderr, line), 1, "{line}\n{stderr}");
     }
+    assert_eq!(count(&stderr, model), 1, "{stderr}");
+    assert_eq!(stderr.matches("comes from").count(), 5, "{stderr}");
+    // `--model` names the lead, so the folder's `model` is not the session's.
+    let stderr = run(&["--model", "claude-opus-5-5"]);
+    assert_eq!(count(&stderr, model), 0, "{stderr}");
     assert_eq!(stderr.matches("comes from").count(), 4, "{stderr}");
     // A flag decides its own setting, so the folder's is not the session's.
     let stderr = run(&["--effort", "low", "--level", "standard"]);
@@ -404,7 +416,7 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
         0,
         "{stderr}"
     );
-    assert_eq!(stderr.matches("comes from").count(), 2, "{stderr}");
+    assert_eq!(stderr.matches("comes from").count(), 3, "{stderr}");
 
     let trusted = env.fusor().arg("trust").output().unwrap();
     assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
@@ -417,6 +429,7 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
     assert_eq!(
         json(report(&["config", "report", "--json"]).as_bytes())["folder_cost_settings"],
         json!([
+            {"setting": "model", "value": "claude-opus-5-5", "file": claude},
             {"setting": "effortLevel", "value": "high", "file": claude},
             {"setting": "profile.level", "value": "max", "file": fusor},
             {"setting": "autoCompactEnabled", "value": "true", "file": fusor},
@@ -425,6 +438,7 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
     );
     let text = report(&["config", "report"]);
     for shown in [
+        "model: claude-opus-5-5, from .claude/settings.json in this folder",
         "effortLevel: high, from .claude/settings.json in this folder",
         "profile.level: max, from .fusor/settings.json in this folder",
         "autoCompactEnabled: true, from .fusor/settings.json in this folder",

@@ -264,3 +264,48 @@ fn a_folder_settings_file_that_is_not_a_regular_file_within_the_cap_is_named() {
     });
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
 }
+
+#[test]
+fn files_that_were_not_read_are_told_apart_from_entries_that_were_skipped() {
+    let (_dir, paths, fs) = tree();
+    let root = &paths.project_root;
+    // Read, with one entry of the wrong type: its other rule is a rule.
+    fs::write(
+        root.join(PROJECT),
+        r#"{"permissions":{"allow":[1,"Bash(ls)"]}}"#,
+    )
+    .unwrap();
+    let rules = folder_rules(&paths, &fs);
+    assert!(!rules.report.file_errors.is_empty());
+    assert!(rules.unread.is_empty(), "{:?}", rules.unread);
+    assert_eq!(rules.shown(), [(Allow("Bash(ls)".into()), PROJECT)]);
+    // Not read at all: invalid JSON, and no object at the top.
+    fs::write(root.join(LOCAL), "{broken").unwrap();
+    fs::write(root.join(FUSOR), "[]").unwrap();
+    let rules = folder_rules(&paths, &fs);
+    let unread: Vec<_> = rules.unread.iter().map(|(file, _)| *file).collect();
+    assert_eq!(unread, [LOCAL, FUSOR]);
+    assert!(rules.unread[0].1.starts_with("invalid JSON: "));
+    assert_eq!(rules.unread[1].1, "not a JSON object");
+    assert_eq!(rules.shown(), [(Allow("Bash(ls)".into()), PROJECT)]);
+}
+
+// A `permissions` or an `allow` of the wrong shape was read and grants nothing, for the
+// question and for a trusted load alike.
+#[test]
+fn a_permissions_value_of_the_wrong_shape_is_read_and_carries_no_rule() {
+    for json in [
+        r#"{"permissions":"x"}"#,
+        r#"{"permissions":{"allow":"Bash"}}"#,
+    ] {
+        let (_dir, paths, fs) = tree();
+        fs::write(paths.project_root.join(PROJECT), json).unwrap();
+        let rules = folder_rules(&paths, &fs);
+        assert!(rules.unread.is_empty(), "{json}");
+        assert!(rules.shown().is_empty(), "{json}");
+        let (settings, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
+        let perms = settings.permissions();
+        assert!(perms.allow.is_empty(), "{json}");
+        assert_eq!(perms.default_mode, None, "{json}");
+    }
+}

@@ -1046,6 +1046,9 @@ pub(crate) fn sanitise(
     let known = Known::new(scope.is_fusor_layer());
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     check_typed_leaves(value, file, report);
+    if scope.is_repo() {
+        check_folder_compaction(value, file, report);
+    }
     check_read_paths(value, file, report);
     if let Some(sandbox) = mistyped_sandbox {
         value.insert("sandbox".to_string(), sandbox);
@@ -1454,6 +1457,28 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
             "/sandbox/enabled: expected a boolean; runs are refused until it is true or false"
                 .to_string(),
         ));
+    }
+}
+
+/// A folder's compaction value of the wrong type is dropped and reported, so it cannot
+/// shadow the person's own with a value that reads as the default. The person's own files
+/// are not checked: there a mistyped value reads as it always has, with no new line.
+fn check_folder_compaction(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
+    type Check = (&'static str, &'static str, fn(&Value) -> bool);
+    let checks: [Check; 2] = [
+        ("autoCompactEnabled", "a boolean", Value::is_boolean),
+        ("autoCompactWindow", "a positive integer", |v| {
+            v.as_u64().is_some_and(|w| w > 0)
+        }),
+    ];
+    for (key, expected, ok) in checks {
+        if value.get(key).is_some_and(|v| !ok(v)) {
+            value.remove(key);
+            report.file_errors.push((
+                file.to_path_buf(),
+                format!("/{key}: expected {expected}; entry skipped"),
+            ));
+        }
     }
 }
 

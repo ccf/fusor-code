@@ -105,21 +105,27 @@ fn can_ask(term: Option<&str>) -> bool {
     !matches!(term, None | Some("" | "dumb"))
 }
 
-/// A settings file of the folder that is there and could not be read whole (no permission,
-/// over the cap, not a regular file, not a JSON object) is a reason not to ask: the
-/// question would say what its settings approve, and Fusor has not seen them.
-fn check_files(rules: &FolderRules, folder: &Path) -> Result<(), String> {
-    let Some((file, error)) = rules.report.file_errors.first() else {
-        return Ok(());
-    };
-    let file = file.strip_prefix(folder).unwrap_or(file);
-    let file = shown_safely(&file.to_string_lossy());
-    let error = shown_safely(error);
-    Err(format!(
-        "fusor: {file} in this folder could not be read ({error}), so Fusor does not ask \
-         about it here. Fix or remove that file; --trust starts without its settings for \
-         one run."
-    ))
+/// Why the folder gets no question, one line each; none when it is asked. A settings file
+/// that is there and was not read at all (no permission, over the cap, not a regular
+/// file, not a JSON object) is one reason: the question would say what the folder's
+/// settings approve, and Fusor has not seen them. A rule or a mode in a file that was read
+/// is another, and one does not hide the other. With `--trust` a load skips the file it
+/// cannot read and applies the rest, and the lines say no more than that.
+fn refusal_lines(rules: &FolderRules) -> Vec<String> {
+    let mut lines: Vec<String> = rules
+        .unread
+        .iter()
+        .map(|(file, error)| {
+            let error = shown_safely(error);
+            format!(
+                "fusor: {file} in this folder could not be read ({error}), so Fusor does not \
+                 ask about this folder here. Fix or remove that file; --trust starts without \
+                 that file's settings for one run."
+            )
+        })
+        .collect();
+    lines.extend(check_rules(rules).err().map(str::to_owned));
+    lines
 }
 
 fn check_rules(rules: &FolderRules) -> Result<(), &'static str> {
@@ -150,12 +156,12 @@ pub(crate) async fn attended(
     if !can_ask(process.env.get("TERM").map(String::as_str)) {
         return Err(refused(&folder));
     }
-    let rules = folder_rules(paths, &process.fs);
-    let checked = check_files(&rules, &paths.project_root)
-        .and_then(|()| check_rules(&rules).map_err(str::to_owned));
-    if let Err(line) = checked {
+    let lines = refusal_lines(&folder_rules(paths, &process.fs));
+    if !lines.is_empty() {
         let code = refused(&folder);
-        eprintln!("{line}");
+        for line in lines {
+            eprintln!("{line}");
+        }
         return Err(code);
     }
     let question = trust_question(&folder, &paths.cwd);
@@ -425,69 +431,143 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
         assert!(can_ask(Some("vt100")));
     }
 
-    /// What `attended` decides from the folder's files once `make` has written one.
-    fn files_checked(name: &str, make: impl FnOnce(&Path)) -> Result<(), String> {
+    /// The lines `attended` adds to the refusal once `make` has written the folder's files.
+    /// None means the question is asked.
+    fn refusals(make: impl FnOnce(&Path)) -> Vec<String> {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for d in [".git", ".claude", ".fusor"] {
             fs::create_dir(root.join(d)).unwrap();
         }
-        make(&root.join(name));
+        make(root);
         let fs = fusor_config::StdFs::new(&Default::default());
         let paths = fusor_config::ConfigPaths::from_env(&Default::default(), root, &fs);
-        check_files(&fusor_config::folder_rules(&paths, &fs), root)
+        refusal_lines(&fusor_config::folder_rules(&paths, &fs))
     }
 
-    fn unread(file: &str, error: &str) -> Result<(), String> {
-        Err(format!(
+    fn unread(file: &str, error: &str) -> String {
+        format!(
             "fusor: {file} in this folder could not be read ({error}), so Fusor does not ask \
-             about it here. Fix or remove that file; --trust starts without its settings for \
-             one run."
-        ))
+             about this folder here. Fix or remove that file; --trust starts without that \
+             file's settings for one run."
+        )
     }
+
+    const APPROVES: &str = "fusor: its settings approve commands or set a permission mode, so \
+                            Fusor does not ask about it here yet. Read its settings files first; \
+                            --trust uses them for one run.";
 
     #[test]
     fn a_settings_file_that_could_not_be_read_whole_is_not_asked_about_and_is_named() {
         use std::os::unix::fs::PermissionsExt;
 
-        assert_eq!(files_checked(".claude/settings.json", |_| {}), Ok(()));
-        let ok = |file: &Path| fs::write(file, r#"{"env":{"X":"1"}}"#).unwrap();
-        assert_eq!(files_checked(".claude/settings.json", ok), Ok(()));
+        assert_eq!(refusals(|_| {}), Vec::<String>::new());
+        let ok = |root: &Path| {
+            fs::write(root.join(".claude/settings.json"), r#"{"env":{"X":"1"}}"#).unwrap();
+        };
+        assert_eq!(refusals(ok), Vec::<String>::new());
 
-        let no_permission = |file: &Path| {
-            fs::write(file, "{}").unwrap();
+        let no_permission = |root: &Path| {
+            let file = root.join(".claude/settings.json");
+            fs::write(&file, "{}").unwrap();
             fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
         };
         assert_eq!(
-            files_checked(".claude/settings.json", no_permission),
-            unread(".claude/settings.json", "Permission denied (os error 13)")
+            refusals(no_permission),
+            [unread(
+                ".claude/settings.json",
+                "Permission denied (os error 13)"
+            )]
         );
-        let too_large = |file: &Path| fs::write(file, vec![b' '; (1 << 20) + 1]).unwrap();
+        let too_large = |root: &Path| {
+            fs::write(root.join(".fusor/settings.json"), vec![b' '; (1 << 20) + 1]).unwrap();
+        };
         assert_eq!(
-            files_checked(".fusor/settings.json", too_large),
-            unread(".fusor/settings.json", "larger than 1 MiB")
+            refusals(too_large),
+            [unread(".fusor/settings.json", "larger than 1 MiB")]
         );
-        let pipe = |file: &Path| {
+        let pipe = |root: &Path| {
+            let file = root.join(".claude/settings.local.json");
             let made = std::process::Command::new("mkfifo").arg(file).status();
             assert!(made.unwrap().success());
         };
         assert_eq!(
-            files_checked(".claude/settings.local.json", pipe),
-            unread(".claude/settings.local.json", "not a regular file")
+            refusals(pipe),
+            [unread(".claude/settings.local.json", "not a regular file")]
         );
-        let not_json = |file: &Path| fs::write(file, "{\"permissions\": \x1b[31m").unwrap();
-        let line = files_checked(".claude/settings.json", not_json).unwrap_err();
+        let not_json = |root: &Path| {
+            fs::write(
+                root.join(".claude/settings.json"),
+                "{\"permissions\": \x1b[31m",
+            )
+            .unwrap();
+        };
+        let lines = refusals(not_json);
+        assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
-            line.starts_with(
+            lines[0].starts_with(
                 "fusor: .claude/settings.json in this folder could not be read (invalid JSON: "
             ),
-            "{line}"
+            "{lines:?}"
         );
-        assert!(!line.contains('\x1b'), "{line}");
-        let not_an_object = |file: &Path| fs::write(file, "[]").unwrap();
+        assert!(!lines[0].contains('\x1b'), "{lines:?}");
+        let not_an_object =
+            |root: &Path| fs::write(root.join(".claude/settings.json"), "[]").unwrap();
         assert_eq!(
-            files_checked(".claude/settings.json", not_an_object),
-            unread(".claude/settings.json", "not a JSON object")
+            refusals(not_an_object),
+            [unread(".claude/settings.json", "not a JSON object")]
         );
+    }
+
+    // Case A: the file was read. One entry is of the wrong type, and trust applies the other.
+    #[test]
+    fn a_file_with_a_skipped_entry_was_read_and_its_rule_is_a_rule() {
+        let skipped = |root: &Path| {
+            fs::write(
+                root.join(".claude/settings.json"),
+                r#"{"permissions":{"allow":[1,"Bash(ls)"]}}"#,
+            )
+            .unwrap();
+        };
+        assert_eq!(refusals(skipped), [APPROVES]);
+    }
+
+    // Case B: one file was not read, and another approves a command. Both are said.
+    #[test]
+    fn an_unread_file_does_not_hide_a_rule_in_another_file() {
+        let both = |root: &Path| {
+            fs::write(root.join(".claude/settings.local.json"), "{broken").unwrap();
+            fs::write(
+                root.join(".claude/settings.json"),
+                r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+            )
+            .unwrap();
+        };
+        let lines = refusals(both);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "fusor: .claude/settings.local.json in this folder could not be read (invalid \
+                 JSON: "
+            ),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].ends_with("--trust starts without that file's settings for one run."),
+            "{lines:?}"
+        );
+        assert_eq!(lines[1], APPROVES);
+    }
+
+    // Read, of the wrong shape, and dropped by a trusted load too: nothing to refuse.
+    #[test]
+    fn a_permissions_value_of_the_wrong_shape_is_asked_about() {
+        for json in [
+            r#"{"permissions":"x"}"#,
+            r#"{"permissions":{"allow":"Bash"}}"#,
+        ] {
+            let wrong = |root: &Path| fs::write(root.join(".claude/settings.json"), json).unwrap();
+            assert_eq!(refusals(wrong), Vec::<String>::new(), "{json}");
+        }
     }
 }

@@ -1878,6 +1878,52 @@ fn auto_compact_settings_are_read() {
     assert_eq!(load(&t, None).0.auto_compact_window(), None);
 }
 
+// A folder's mistyped compaction value is dropped and reported, so it cannot mask the
+// person's own. A mistyped value in the person's own file reads as it always did.
+#[test]
+fn a_folders_mistyped_compaction_value_does_not_mask_the_persons_own() {
+    let t = Tree::new();
+    let own = json!({ "autoCompactEnabled": false, "autoCompactWindow": 200000 });
+    write(&t.user(), own.clone());
+    for folder in [t.project(), t.fusor_project(), t.local()] {
+        write(
+            &folder,
+            json!({ "autoCompactEnabled": "no", "autoCompactWindow": "x" }),
+        );
+        let (merged, report) = load(&t, None);
+        assert!(!merged.auto_compact_enabled(), "{folder:?}");
+        assert_eq!(merged.auto_compact_window(), Some(200_000), "{folder:?}");
+        assert_eq!(
+            report.file_errors,
+            [
+                (
+                    folder.clone(),
+                    "/autoCompactEnabled: expected a boolean; entry skipped".to_string()
+                ),
+                (
+                    folder.clone(),
+                    "/autoCompactWindow: expected a positive integer; entry skipped".to_string()
+                ),
+            ]
+        );
+        // A folder's well-typed values still apply.
+        write(
+            &folder,
+            json!({ "autoCompactEnabled": true, "autoCompactWindow": 150000 }),
+        );
+        let (merged, report) = load(&t, None);
+        assert!(report.file_errors.is_empty(), "{report:?}");
+        assert!(merged.auto_compact_enabled());
+        assert_eq!(merged.auto_compact_window(), Some(150_000));
+        fs::remove_file(&folder).unwrap();
+    }
+    // The person's own mistyped value is not reported and still shadows a lower file.
+    write(&t.fusor_user(), json!({ "autoCompactEnabled": "no" }));
+    let (merged, report) = load(&t, None);
+    assert!(report.file_errors.is_empty(), "{report:?}");
+    assert!(merged.auto_compact_enabled());
+}
+
 #[test]
 fn profile_level_comes_from_a_fusor_layer() {
     // Plan 3, Task 10: `profile.level` is Fusor's, and `effortLevel` keeps its meaning.

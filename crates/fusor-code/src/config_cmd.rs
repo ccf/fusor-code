@@ -38,7 +38,6 @@ pub fn run(as_json: bool) -> u8 {
         });
     }
     let folder_mode = folder_loosened_mode(&settings);
-    let folder_cost = folder_cost_settings(&settings, false, false);
     let policy = Policy::from_settings(
         &settings.permissions(),
         PermissionMode::from_setting(mode.as_deref()),
@@ -61,6 +60,8 @@ pub fn run(as_json: bool) -> u8 {
         &keys.available(),
         &|m| headless::has_price(&prices, m),
     );
+    let folder_model = chosen.as_ref().ok().and_then(|m| m.folder_model);
+    let folder_cost = folder_cost_settings(&settings, false, false, folder_model);
     let (lead, model_error, refused_model) = match chosen {
         Ok(models) => (Some(models.lead), None, models.refused_model),
         Err(e) => (

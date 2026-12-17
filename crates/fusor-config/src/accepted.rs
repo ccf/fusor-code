@@ -20,15 +20,27 @@ pub struct FolderRules {
     files: Vec<(Scope, &'static str, Vec<Rule>)>,
     /// Read errors and diagnostics for the two permission keys inspected here.
     pub report: ParseReport,
+    /// The files that are there and were not read at all, each with why: no permission,
+    /// not a regular file, over the cap, invalid JSON, no object at the top. A file with
+    /// an entry of the wrong type was read, and is not one of these.
+    pub unread: Vec<(&'static str, String)>,
 }
 
 /// Use the same bounded read and per-scope refusals as a trusted load.
 pub fn folder_rules(paths: &ConfigPaths, fs: &dyn ReadFs) -> FolderRules {
     let mut report = ParseReport::default();
     let mut files = Vec::new();
+    let mut unread = Vec::new();
     for (scope, name) in PROJECT_SETTINGS_FILES {
         let path = paths.project_root.join(name);
+        let errors = report.file_errors.len();
         let Some(mut obj) = read_object(fs, &path, scope, &mut report) else {
+            // A missing file reports nothing.
+            unread.extend(
+                report.file_errors[errors..]
+                    .iter()
+                    .map(|(_, e)| (name, e.clone())),
+            );
             continue;
         };
         // Avoid building a diagnostic path for every leaf of unrelated, untrusted objects.
@@ -62,7 +74,11 @@ pub fn folder_rules(paths: &ConfigPaths, fs: &dyn ReadFs) -> FolderRules {
         }
         files.push((scope, name, rules));
     }
-    FolderRules { files, report }
+    FolderRules {
+        files,
+        report,
+        unread,
+    }
 }
 
 /// The first of the folder's settings files that exists and is not a regular file within
