@@ -142,7 +142,14 @@ async fn replay_and_picker_redact_a_now_known_secret() {
     )));
     let mut l = resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None);
     l.deps.scanner = Some(scanner.clone());
-    let picker = Picker::new(choices(&e.store, &e.root, &scanner, &l.deps.prices, None));
+    let picker = Picker::new(choices(
+        &e.store,
+        &e.root,
+        &scanner,
+        &l.deps.prices,
+        None,
+        true,
+    ));
     let mut c = chat(l);
     c.draw().unwrap();
     let replay = c.committed().join("\n");
@@ -500,7 +507,8 @@ async fn a_key_sessions_spend_text_is_unchanged() {
     let e = env();
     let id = quarter_dollar_session(&e).await;
     let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let prices = &l.deps.prices;
+    let list = choices(&e.store, &e.root, &Scanner::empty(), prices, None, true);
     let now = list[0].last;
     assert_eq!(
         Picker::new(list).lines(80, now)[1],
@@ -567,7 +575,14 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
         .deps
         .prices;
     let picker = |provider| {
-        let mut list = choices(&e.store, &e.root, &Scanner::empty(), &prices, provider);
+        let mut list = choices(
+            &e.store,
+            &e.root,
+            &Scanner::empty(),
+            &prices,
+            provider,
+            true,
+        );
         list.sort_by_key(|c| c.id != other);
         Picker::new(list)
     };
@@ -600,6 +615,56 @@ async fn picking_another_providers_session_does_not_end_the_chat() {
 }
 
 #[tokio::test]
+async fn the_picker_marks_a_session_of_the_other_kind_and_cannot_choose_it() {
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let prices = launch(&e, Arc::new(FakeProvider::default()), None)
+        .deps
+        .prices;
+    let lock = e.store.lock_session(&id).unwrap().unwrap();
+    e.store
+        .journal_append(
+            &lock,
+            &fusor_protocol::journal::JournalEntry::FolderFiles { loaded: false },
+        )
+        .unwrap();
+    drop(lock);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None, true);
+    let notice = format!(
+        "session {id} was started without this folder's files. Answer No at the question, \
+         or pass --no-trust, to resume it; or start a new session."
+    );
+    assert_eq!(list[0].notice.as_ref(), Some(&notice));
+    let mut picker = Picker::new(list);
+    let before = picker.lines(80, Timestamp::now());
+    assert!(before.iter().all(|line| line.chars().count() <= 80));
+    assert!(before.concat().contains(&notice));
+    assert_eq!(
+        picker.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        Picked::Open
+    );
+    assert!(
+        picker
+            .lines(80, Timestamp::now())
+            .concat()
+            .starts_with(&notice)
+    );
+}
+
+#[test]
+fn a_resume_note_shows_both_directory_names_safely() {
+    let note = cwd_note(
+        Path::new("/a\n"),
+        Path::new("/b\u{202e}"),
+        &Scanner::empty(),
+    );
+    assert_eq!(
+        note.as_deref(),
+        Some("Working directory is now /b? (was /a?)")
+    );
+}
+
+#[tokio::test]
 async fn choices_are_this_folders_sessions_newest_first() {
     let e = env();
     let prices = launch(&e, Arc::new(FakeProvider::new(vec![])), None)
@@ -607,7 +672,7 @@ async fn choices_are_this_folders_sessions_newest_first() {
         .prices;
     let first = one_exchange(&e, "one").await;
     let second = one_exchange(&e, "two").await;
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None, true);
     let ids: Vec<SessionId> = list.iter().map(|c| c.id).collect();
     // Same-second timestamps keep their order by id, newest first only when times differ.
     assert!(ids.contains(&first) && ids.contains(&second), "{list:?}");
@@ -615,7 +680,7 @@ async fn choices_are_this_folders_sessions_newest_first() {
         list.iter().all(|c| c.prompt == "what is in a.txt?"),
         "{list:?}"
     );
-    assert!(choices(&e.store, &e.base, &Scanner::empty(), &prices, None).is_empty());
+    assert!(choices(&e.store, &e.base, &Scanner::empty(), &prices, None, true).is_empty());
 }
 
 /// A person's message that starts with `<` is theirs: the replay and the picker show it, and
@@ -633,7 +698,7 @@ async fn a_prompt_that_starts_with_a_tag_is_kept() {
     let prices = launch(&e, Arc::new(FakeProvider::new(vec![])), None)
         .deps
         .prices;
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None);
+    let list = choices(&e.store, &e.root, &Scanner::empty(), &prices, None, true);
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!(list[0].prompt, prompt);
     let mut c = chat(resumed(&e, &id, Arc::new(FakeProvider::new(vec![])), None));
@@ -775,7 +840,8 @@ async fn a_pasted_instructions_block_is_still_the_first_prompt() {
     let id = c.quit().await.id;
 
     let l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let prices = &l.deps.prices;
+    let list = choices(&e.store, &e.root, &Scanner::empty(), prices, None, true);
     assert_eq!(list.len(), 1, "{list:?}");
     assert_eq!((list[0].id, list[0].prompt.as_str()), (id, prompt));
     assert_eq!(latest(&e.store, &e.root).unwrap(), Some(id));
@@ -896,7 +962,8 @@ async fn the_picker_marks_a_session_with_plan_turns() {
         billing: mark,
     };
     e.store.append(lock, &failed).unwrap();
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let prices = &l.deps.prices;
+    let list = choices(&e.store, &e.root, &Scanner::empty(), prices, None, true);
     let now = list[0].last;
     assert_eq!(list[0].spend, Some(Decimal::new(25, 2)));
     let picker = Picker::new(list);
@@ -937,7 +1004,8 @@ async fn the_picker_marks_a_session_with_plan_turns() {
         });
         let (_, child) = e.store.create_child_session(lead.lock(), &meta).unwrap();
         e.store.append(&child, &turn).unwrap();
-        let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+        let prices = &l.deps.prices;
+        let list = choices(&e.store, &e.root, &Scanner::empty(), prices, None, true);
         assert_eq!(list.len(), 1);
         assert!(!fusor_agent::has_plan_records(
             &e.store.read_log(&id).unwrap()
@@ -978,7 +1046,8 @@ async fn the_picker_shows_unknown_for_costs_that_overflow() {
     for _ in 0..2 {
         e.store.append(lock, &turn).unwrap();
     }
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let prices = &l.deps.prices;
+    let list = choices(&e.store, &e.root, &Scanner::empty(), prices, None, true);
     assert_eq!(list[0].spend, None);
     let now = list[0].last;
     assert_eq!(
@@ -1044,7 +1113,8 @@ async fn restored_spend_counts_a_billed_failed_attempt() {
     ] {
         e.store.append(lock, &event).unwrap();
     }
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let prices = &l.deps.prices;
+    let list = choices(&e.store, &e.root, &Scanner::empty(), prices, None, true);
     let session = Session::resume(l.deps, l.cfg).unwrap();
     // Two successful turns at $0.00075, then billed failures at $0.05 and $0.07.
     let expected = Decimal::new(1215, 4);
@@ -1079,7 +1149,8 @@ async fn restored_spend_prices_a_failed_attempt_at_its_own_model() {
         billing: None,
     };
     e.store.append(lock, &failed).unwrap();
-    let list = choices(&e.store, &e.root, &Scanner::empty(), &l.deps.prices, None);
+    let prices = &l.deps.prices;
+    let list = choices(&e.store, &e.root, &Scanner::empty(), prices, None, true);
     let session = Session::resume(l.deps, l.cfg).unwrap();
     // Two successful turns at $0.00075, then the failure at $7 per million: $0.07.
     let expected = Decimal::new(715, 4);

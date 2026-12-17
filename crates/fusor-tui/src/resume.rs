@@ -46,7 +46,7 @@ pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
         cwd.display(),
         was.display()
     );
-    Some(scanner.redact(&note).text)
+    Some(crate::shown_safely(&scanner.redact(&note).text))
 }
 
 /// Compare the launch model with the last lead the replay would find before this resume.
@@ -379,6 +379,30 @@ fn first_prompt(log: &[LogRecord]) -> Option<&str> {
     log.iter().flat_map(|r| user_text(r, legacy_first)).next()
 }
 
+/// Shared by the picker and the launch that rechecks its choice. Only an explicit
+/// false records a session without project files. Old or unreadable journals count
+/// as sessions with the files.
+pub fn folder_files_notice(store: &SessionStore, id: &SessionId, loaded: bool) -> Option<String> {
+    use fusor_protocol::journal::JournalEntry;
+
+    let without = store.read_journal(id).is_ok_and(|journal| {
+        journal
+            .iter()
+            .any(|r| matches!(r.entry, JournalEntry::FolderFiles { loaded: false }))
+    });
+    match (without, loaded) {
+        (false, false) => Some(format!(
+            "session {id} was started with this folder's files, and this launch is without \
+             them. Trust the folder to resume it, or start a new session."
+        )),
+        (true, true) => Some(format!(
+            "session {id} was started without this folder's files. Answer No at the question, \
+             or pass --no-trust, to resume it; or start a new session."
+        )),
+        _ => None,
+    }
+}
+
 /// The lead sessions started in the project at `root`, newest first, each with its first
 /// prompt, when it was last active and what the lead spent. Sessions whose log cannot be
 /// read, or that never got a prompt, are left out. Only an explicit `--model` restricts
@@ -389,6 +413,7 @@ pub fn choices(
     scanner: &Scanner,
     prices: &PriceTable,
     model_provider: Option<ProviderId>,
+    loaded: bool,
 ) -> Vec<Choice> {
     let root = canonical(root);
     let Ok(list) = store.sessions() else {
@@ -420,15 +445,17 @@ pub fn choices(
                             .is_ok_and(|log| fusor_agent::has_plan_records(&log))
                 });
             let last = log.last().map_or(meta.created_at, |r| r.ts);
-            let notice = model_provider
-                .filter(|&p| p != meta.model.provider)
-                .map(|_| {
-                    format!(
-                        "(started on {}; resume with --model {})",
-                        meta.model.provider,
-                        scanner.redact(&meta.model.to_string()).text
-                    )
-                });
+            let notice = folder_files_notice(store, id, loaded).or_else(|| {
+                model_provider
+                    .filter(|&p| p != meta.model.provider)
+                    .map(|_| {
+                        format!(
+                            "(started on {}; resume with --model {})",
+                            meta.model.provider,
+                            crate::shown_safely(&scanner.redact(&meta.model.to_string()).text)
+                        )
+                    })
+            });
             Some(Choice {
                 id: *id,
                 prompt,
@@ -572,7 +599,12 @@ impl Picker {
             if let Some(notice) = &c.notice
                 && (i != self.selected || self.notice.is_none())
             {
-                out.push(format!("  {notice}"));
+                let hint = format!("  {notice}");
+                if i == self.selected {
+                    out.extend(crate::render::wrap(&hint, width));
+                } else {
+                    out.push(hint);
+                }
             }
         }
         out
@@ -590,10 +622,17 @@ pub async fn pick(
         return Ok(None);
     }
     let mut picker = Picker::new(choices);
-    let notices = picker.choices.iter().filter(|c| c.notice.is_some()).count();
-    let height =
-        u16::try_from(picker.choices.len().min(Picker::ROWS) + notices.min(Picker::ROWS) + 1)
-            .unwrap_or(1);
+    // Reserve enough room for the selected row's full refusal, including on Enter.
+    let width = crossterm::terminal::size()?.0;
+    let notices = picker.choices.iter().filter_map(|c| c.notice.as_ref());
+    let count = notices.clone().count().min(Picker::ROWS);
+    let extra = notices
+        .map(|n| crate::render::wrap(&format!("  {n}"), width).len())
+        .max()
+        .unwrap_or(1)
+        .saturating_sub(1);
+    let height = u16::try_from(picker.choices.len().min(Picker::ROWS) + count + extra + 1)
+        .unwrap_or(u16::MAX);
     let picked = async {
         crate::enter()?;
         let mut term = Terminal::with_options(

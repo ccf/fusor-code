@@ -119,10 +119,10 @@ pub fn load_launch_instructions(
 /// directories between the project root and the touched file, and rules whose `paths`
 /// match it. Each file loads once per session.
 ///
-/// A session only runs in a trusted project (an untrusted directory exits before the
-/// first turn), so this does not ask about trust again.
+/// Only sessions that load the project's files construct this loader.
 pub struct OnDemand {
     cwd: PathBuf,
+    nested_repositories: bool,
     loader: Loader,
     rules: Vec<ScopedRule>,
 }
@@ -136,10 +136,56 @@ struct ScopedRule {
     body: String,
 }
 
+/// An import or symlink can bypass the directory walk. Check the resolved
+/// instruction path that `read_text` is about to open, including for imports.
+struct OneProject<'a> {
+    fs: &'a dyn ReadFs,
+    root: &'a Path,
+}
+
+impl ReadFs for OneProject<'_> {
+    fn read(&self, real: &Path) -> io::Result<Vec<u8>> {
+        let root = self.fs.canonicalize(self.root)?;
+        if real.starts_with(&root)
+            && real
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != root)
+                .any(|dir| self.fs.exists(&dir.join(".git")))
+        {
+            return Err(io::Error::other("instruction inside a nested repository"));
+        }
+        self.fs.read(real)
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        self.fs.exists(p)
+    }
+
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        self.fs.read_dir(p)
+    }
+
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        self.fs.canonicalize(p)
+    }
+}
+
 impl OnDemand {
     /// Indexes the path-scoped rules (user rules match against `cwd`, project rules
     /// against the project root) and marks `launched` as loaded.
     pub fn new(paths: &ConfigPaths, launched: &[InstructionFile], fs: &dyn ReadFs) -> Self {
+        Self::for_trust(paths, launched, fs, true)
+    }
+
+    /// A grant for one project stops at a nested repository. A tree grant and a
+    /// sidekick's checkout keep loading through repository boundaries.
+    pub fn for_trust(
+        paths: &ConfigPaths,
+        launched: &[InstructionFile],
+        fs: &dyn ReadFs,
+        nested_repositories: bool,
+    ) -> Self {
         let mut loader = Loader::new(paths);
         for file in launched {
             let real = fs
@@ -150,6 +196,8 @@ impl OnDemand {
         // The launch reported every unreadable rule already; only glob errors are new.
         let mut repeat = ParseReport::default();
         let root = paths.project_root.as_path();
+        let project = OneProject { fs, root };
+        let fs = if nested_repositories { fs } else { &project };
         let sources = [
             (
                 paths.claude_dir.join("rules"),
@@ -191,6 +239,7 @@ impl OnDemand {
         }
         Self {
             cwd: paths.cwd.clone(),
+            nested_repositories,
             loader,
             rules,
         }
@@ -242,6 +291,12 @@ impl OnDemand {
         let touched = normalize(&self.cwd.join(touched));
         let mut out = Vec::new();
         let root = self.loader.project_root.clone();
+        let project = OneProject { fs, root: &root };
+        let fs = if self.nested_repositories {
+            fs
+        } else {
+            &project
+        };
         let rel = touched
             .strip_prefix(&root)
             .ok()
@@ -252,6 +307,10 @@ impl OnDemand {
             let mut dir = root.clone();
             for part in rel.components() {
                 dir.push(part);
+                // A worktree or submodule can have a .git file instead of a directory.
+                if !self.nested_repositories && fs.exists(&dir.join(".git")) {
+                    break;
+                }
                 // The launch walk already settled every file from the root down to `cwd`:
                 // loaded, skipped and reported, or absent.
                 if self.cwd.starts_with(&dir) {

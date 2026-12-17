@@ -479,10 +479,15 @@ async fn prepare_resuming(
     };
     let land = match (kind, args.land) {
         (LaunchMode::Interactive, _) => LandMode::Attended,
-        // Only the supervisor uses this mode, and `--no-delegate` never starts one.
-        (LaunchMode::Print, land) if args.no_delegate => {
+        // Only the supervisor uses this mode. Neither flag starts one.
+        (LaunchMode::Print, land) if args.no_trust || args.no_delegate => {
             if land.is_some() {
-                eprintln!("fusor: --land has no effect with --no-delegate");
+                let flag = if args.no_trust {
+                    "--no-trust"
+                } else {
+                    "--no-delegate"
+                };
+                eprintln!("fusor: --land has no effect with {flag}");
             }
             LandMode::Hold
         }
@@ -497,12 +502,13 @@ async fn prepare_resuming(
 
     let paths = &launch.paths;
     let root = &paths.project_root;
-    let first_run::Folder::With(trusted) = match asker.as_ref() {
+    let folder = match asker.as_ref() {
         Some(a) => a.pre.folder.clone().ok_or(exit::UNTRUSTED)?,
         None => first_run::unattended(&launch, args)?,
     };
-    let state = trusted.view.state_for(root);
-    if state != TrustState::Trusted {
+    let state = folder.state_for(root);
+    let loaded = matches!(folder, first_run::Folder::With(_));
+    if loaded && state != TrustState::Trusted {
         return Err(first_run::refused(root));
     }
 
@@ -549,7 +555,7 @@ async fn prepare_resuming(
         return Err(exit::PAUSED);
     }
     let (instructions, skipped) =
-        load_launch_instructions(paths, &launch.fs, &trusted.view.as_fn());
+        load_launch_instructions(paths, &launch.fs, &|dir| folder.state_for(dir));
     report.merge(skipped);
     if !report.is_empty() {
         eprintln!(
@@ -571,7 +577,10 @@ async fn prepare_resuming(
     // it before considering today's settings or default pairing.
     let resumed = if let Some(id) = resume {
         let store = open_store()?;
-        let meta = resumable(&store, &id, root)?;
+        let meta = resumable(&store, &id, root, loaded).map_err(|reason| {
+            eprintln!("fusor: {reason}");
+            exit::USAGE
+        })?;
         Some((store, id, meta))
     } else {
         None
@@ -579,11 +588,13 @@ async fn prepare_resuming(
     let recorded = resumed.as_ref().map(|(_, _, meta)| meta.model.to_string());
     // Delegation needs a git repository, so outside one no sidekick is chosen, priced, keyed
     // or named as a destination.
-    let discovered = UserRepo::discover(root);
+    let discovered = loaded.then(|| UserRepo::discover(root));
+    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+    let candidate = !args.no_delegate && user_repo.is_some();
     // The supervisor hashes the folder's settings files with a plain read, which a pipe or
     // a device would hold for ever. While one of them is not a regular file within the cap,
     // no supervisor starts, so that read is never asked for.
-    let settings_off = (!args.no_delegate && discovered.is_ok())
+    let settings_off = candidate
         .then(|| folder_settings_not_plain(paths, &launch.fs))
         .flatten()
         .map(|(file, problem)| {
@@ -597,15 +608,15 @@ async fn prepare_resuming(
                 ),
             )
         });
-    let may_delegate = !args.no_delegate && discovered.is_ok() && settings_off.is_none();
+    let may_delegate = candidate && settings_off.is_none();
     // Keep the reason before delegation turns the discovery error into a string.
     let repo_note = match &discovered {
-        Err(fusor_git::GitError::NotAWorkTree(_)) => Some((
+        Some(Err(fusor_git::GitError::NotAWorkTree(_))) => Some((
             "not a git repository",
             "not a git repository, so the lead works alone (no sidekick). \
              git init and a first commit turn delegation on.",
         )),
-        Err(fusor_git::GitError::NoCommits(_)) => Some((
+        Some(Err(fusor_git::GitError::NoCommits(_))) => Some((
             "no commits yet",
             "this repository has no commits yet, so the lead works alone (no sidekick). \
              Make a first commit to turn delegation on.",
@@ -850,13 +861,13 @@ async fn prepare_resuming(
     // `.fusorignore` is read before anything else runs, delegation or not (Ruling S12): one
     // that exists and cannot be read safely stops the run, since a lead without the matcher
     // would read the paths it lists.
-    let user_repo = discovered.as_ref().ok().cloned();
-    let user_root = discovered.as_ref().map_or(root.as_path(), |u| u.root());
+    let user_root = user_repo.as_ref().map_or(root.as_path(), |u| u.root());
     let fusorignore =
         SessionIgnore::load(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
             .map(Arc::new)
             .map_err(|e| {
-                eprintln!("fusor: {e}; fix or remove it");
+                let problem = fusor_tui::shown_safely(&e.to_string());
+                eprintln!("fusor: {problem}; fix or remove it");
                 exit::USAGE
             })?;
     let store = Arc::new(match resumed {
@@ -966,7 +977,8 @@ async fn prepare_resuming(
 
     let sidekick_model = sidekick.clone();
     let mut delegation = match (sidekick, discovered) {
-        (Some(sidekick), Ok(user)) => {
+        (_, None) => Delegation::off("this folder's files are not loaded", None),
+        (Some(sidekick), Some(Ok(user))) => {
             let input = DelegationIn {
                 store: store.clone(),
                 paths: paths.clone(),
@@ -999,8 +1011,8 @@ async fn prepare_resuming(
             };
             start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?
         }
-        (_, Err(e)) if !args.no_delegate => Delegation::off(e, None),
-        (_, Ok(_)) if let Some((reason, _)) = &settings_off => Delegation::off(reason, None),
+        (_, Some(Err(e))) if !args.no_delegate => Delegation::off(e, None),
+        (_, Some(Ok(_))) if let Some((reason, _)) = &settings_off => Delegation::off(reason, None),
         _ => Delegation::off("--no-delegate", None),
     };
     // Delegation can still fall back after discovering a usable repo.
@@ -1029,7 +1041,7 @@ async fn prepare_resuming(
             cfg.model
         );
     }
-    if !args.no_delegate && delegation.on.is_none() {
+    if loaded && !args.no_delegate && delegation.on.is_none() {
         let off_note = repo_note
             .map(|(reason, note)| (reason.to_owned(), note.to_owned()))
             .or(settings_off);
@@ -1069,6 +1081,17 @@ async fn prepare_resuming(
             reopen(&store, &id, &prices, &meter)?
         }
     };
+    if !loaded && resume.is_none() {
+        store
+            .journal_append(
+                lead_session.lock(),
+                &JournalEntry::FolderFiles { loaded: false },
+            )
+            .map_err(|e| {
+                eprintln!("fusor: cannot record folder trust in the journal: {e}");
+                exit::FAILED
+            })?;
+    }
     if let Some(id) = resume {
         // Delegation already resolved the mode under this lock before
         // restarting tasks. Do the same for a lead resuming on its own.
@@ -1098,8 +1121,11 @@ async fn prepare_resuming(
     let cwd_note = resume
         .and_then(|_| fusor_tui::resume::cwd_note(&lead_session.meta().cwd, &paths.cwd, &scanner));
     let tools = delegation.tools();
-    let on_demand = (trusted.view.state_for(root) == TrustState::Trusted)
-        .then(|| OnDemand::new(paths, &instructions, &launch.fs));
+    let on_demand = match &folder {
+        first_run::Folder::With(trusted) => (trusted.view.state_for(root) == TrustState::Trusted)
+            .then(|| OnDemand::for_trust(paths, &instructions, &launch.fs, trusted.tree)),
+        first_run::Folder::Without => None,
+    };
     let mut deps = SessionDeps {
         provider,
         tools,
@@ -1257,7 +1283,7 @@ async fn prepare_resuming(
         resumed: resume.is_some(),
         reconciled,
         first_run: {
-            let mut first_run = trusted.first_run(root);
+            let mut first_run = folder.first_run(root);
             first_run
                 .notes
                 .extend(mode_note.into_iter().chain(cost_lines));
@@ -1306,28 +1332,31 @@ pub(crate) fn reopen(
     Ok(lead)
 }
 
-/// The earlier lead session's metadata, provided it belongs to this project.
+/// Check project and folder trust before discovery, reconciliation or model use.
 fn resumable(
     store: &SessionStore,
     id: &SessionId,
     root: &std::path::Path,
-) -> Result<SessionMeta, u8> {
-    let meta = store.meta(id).map_err(|_| {
-        eprintln!("fusor: there is no session {id}");
-        exit::USAGE
-    })?;
+    loaded: bool,
+) -> Result<SessionMeta, String> {
+    let meta = store
+        .meta(id)
+        .map_err(|_| format!("there is no session {id}"))?;
     if meta.parent.is_some() {
-        eprintln!("fusor: session {id} is a sidekick's; resume its lead session instead");
-        return Err(exit::USAGE);
+        return Err(format!(
+            "session {id} is a sidekick's; resume its lead session instead"
+        ));
     }
     let canonical =
         |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if canonical(&meta.project_root) != canonical(root) {
-        eprintln!(
-            "fusor: session {id} was started in {}; resume it from there",
-            meta.project_root.display()
-        );
-        return Err(exit::USAGE);
+        let path = fusor_tui::shown_safely(&meta.project_root.to_string_lossy());
+        return Err(format!(
+            "session {id} was started in {path}; resume it from there"
+        ));
+    }
+    if let Some(reason) = fusor_tui::resume::folder_files_notice(store, id, loaded) {
+        return Err(reason);
     }
     Ok(meta)
 }
@@ -1799,6 +1828,83 @@ mod tests {
             stop: StopReason::EndTurn,
         };
         Arc::new(FakeProvider::new(vec![Ok(answer); turns]))
+    }
+
+    async fn started(f: &Fixture, flag: &str) -> (SessionId, Arc<SessionStore>) {
+        let flags = args(&[flag, "--no-delegate"]);
+        let mut launch = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        launch.deps.provider = fake_lead(1);
+        let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+        session.run("start".into(), launch.cancel).await;
+        (*session.id(), launch.store)
+    }
+
+    #[tokio::test]
+    async fn a_resume_across_trust_states_is_refused_both_ways_and_says_why() {
+        let f = Fixture::new();
+        let (with, _) = started(&f, "--trust").await;
+        let (without, store) = started(&f, "--no-trust").await;
+        let root = f.repo_path();
+        assert_eq!(
+            resumable(&store, &with, &root, false).unwrap_err(),
+            format!(
+                "session {with} was started with this folder's files, and this launch is \
+                     without them. Trust the folder to resume it, or start a new session."
+            )
+        );
+        assert_eq!(
+            resumable(&store, &without, &root, true).unwrap_err(),
+            format!(
+                "session {without} was started without this folder's files. Answer No at \
+                     the question, or pass --no-trust, to resume it; or start a new session."
+            )
+        );
+        for (id, flag, allowed) in [
+            (with, "--no-trust", false),
+            (without, "--trust", false),
+            (with, "--trust", true),
+            (without, "--no-trust", true),
+        ] {
+            let flags = args(&[flag, "--no-delegate"]);
+            let resumed =
+                prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id)).await;
+            if allowed {
+                let launch = resumed.unwrap();
+                assert_eq!(launch.deps.on_demand.is_some(), id == with);
+            } else {
+                assert!(matches!(resumed, Err(2)), "{id}, {flag}");
+            }
+        }
+        assert_eq!(store.read_journal(&without).unwrap().len(), 1);
+        // An unreadable journal is treated like an older session, with the files.
+        let journal = f
+            .process()
+            .paths
+            .fusor_dir
+            .join("sessions")
+            .join(without.to_string())
+            .join("journal.jsonl");
+        // A final line of invalid JSON would just be dropped as a torn write.
+        fs::write(journal, "{}\n").unwrap();
+        assert!(store.read_journal(&without).is_err());
+        assert!(resumable(&store, &without, &root, true).is_ok());
+        assert!(resumable(&store, &without, &root, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn continue_refuses_a_newest_session_of_the_other_kind_and_never_an_older_one() {
+        let f = Fixture::new();
+        let (older, _) = started(&f, "--trust").await;
+        let (newer, store) = started(&f, "--no-trust").await;
+        let root = f.repo_path();
+        let latest = fusor_tui::resume::latest(&store, &root).unwrap();
+        assert_eq!(latest, Some(newer));
+        assert_ne!(latest, Some(older));
+        let flags = args(&["--trust", "--continue", "--no-delegate"]);
+        let result = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, latest).await;
+        assert!(matches!(result, Err(2)));
     }
 
     #[tokio::test]

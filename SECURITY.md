@@ -48,9 +48,11 @@ root and all subfolders for one run. `fusor trust` saves that grant.
   one of the three is larger or is not a regular file, a trusted launch does
   not delegate. A file swapped for a pipe during a delegating session can still
   stall it.
-- **Yes, for this session only** gives the same access as `--trust`. Fusor
-  reads the settings again after your answer. Rules added while you decide or
-  during the session can take effect without another question.
+- **Yes, for this session only** loads the project's files. On-demand
+  instruction loading stops at nested repositories. With `--trust` or
+  `fusor trust` it continues into them. Fusor reads the settings again
+  after your answer. Rules added while you decide or during the session
+  can take effect without another question.
 - A trusted project's `model`, `effortLevel`, `profile.level`,
   `autoCompactEnabled` and `autoCompactWindow` can raise what a session costs.
   They apply without a question, and Fusor names each one in use at launch and
@@ -60,6 +62,31 @@ root and all subfolders for one run. `fusor trust` saves that grant.
 - Files and tool output can mislead a model through prompt injection. The
   planned sandbox, injection and safety scenario tests are missing, so review
   proposed commands and changes yourself.
+
+### Without the folder's files
+
+**No, start without this folder's files** skips project settings and
+instruction files. `--no-trust` does the same even in a trusted folder.
+A bare `fusor` starts this way in your home directory, its parents and `/`.
+The lead works alone. Fusor skips git discovery and still reads
+`.fusorignore` at the project root. Its patterns can override those in
+`~/.fusor/fusorignore`, including with `!` exceptions.
+
+This keeps the folder from configuring Fusor. It does not make the folder's code safe.
+
+- **The person's own allow rules still apply.** A rule in `~/.fusor/settings.json`
+  or `~/.claude/settings.json` such as `Bash(npm test:*)` approves a command that
+  runs the folder's scripts, with no question.
+- **The lead still reads the folder's files when asked,** and what it reads
+  reaches the model as content. Text in a file can still try to steer it.
+- **A command the lead runs,** once approved, runs in the folder: `git status`
+  there reads the folder's git configuration.
+- **The person's path-scoped rules do not load.** `~/.claude/rules` files with
+  `paths` load on demand, and the on-demand loader is built only for a trusted folder.
+- **A resume across trust states is refused,** both ways. A session with
+  nothing recorded was started with the folder's files. Use `--no-trust` to
+  resume one started without them. `--continue` never falls back to an older
+  session, and the session picker explains why a session cannot be chosen.
 
 ### Permissions
 

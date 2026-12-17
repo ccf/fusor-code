@@ -42,12 +42,31 @@ use crate::landing::{Landings, SettledIntent};
 use crate::machine::{self, Counters, Cx, Event};
 use crate::queue::{MergeQueue, QueueDeps};
 
-/// A lead can journal modes before it ever delegates. Any other record
+/// A lead can journal folder trust and modes without delegating. Any other record
 /// requires the supervisor's history, even if its SessionInit is missing.
 pub fn has_supervisor_records(journal: &[JournalRecord]) -> bool {
-    journal
-        .iter()
-        .any(|r| !matches!(r.entry, JournalEntry::ModeChanged { .. }))
+    journal.iter().any(|r| {
+        !matches!(
+            r.entry,
+            JournalEntry::ModeChanged { .. } | JournalEntry::FolderFiles { .. }
+        )
+    })
+}
+
+#[test]
+fn a_session_that_only_recorded_its_folder_files_has_no_supervisor_records() {
+    let record = |entry| JournalRecord {
+        seq: 1,
+        ts: fusor_protocol::Timestamp::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        entry,
+    };
+    let folder = record(JournalEntry::FolderFiles { loaded: false });
+    assert!(!has_supervisor_records(std::slice::from_ref(&folder)));
+    assert!(has_supervisor_records(&[
+        folder,
+        record(JournalEntry::ReconcileStarted)
+    ]));
 }
 
 /// A process reconcile found, killed or left.

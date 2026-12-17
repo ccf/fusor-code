@@ -71,12 +71,33 @@ pub(crate) fn instruction_text(f: &InstructionFile) -> String {
     )
 }
 
+/// Keep a path from adding tags or lines to the first message.
+fn escaped_path(path: &Path) -> String {
+    let mut escaped = String::new();
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => escaped.push('?'),
+            c if c.is_control() => escaped.push('?'),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 /// Facts about the environment that change between sessions, such as the date. They go in
 /// the first user message, never the system prompt, so the cached prefix survives them.
 pub fn env_facts(cwd: &Path, now: Timestamp) -> String {
     format!(
         "<environment>\nWorking directory: {}\nPlatform: {}\nToday's date: {}\n</environment>",
-        cwd.display(),
+        escaped_path(cwd),
         std::env::consts::OS,
         now.utc_date(),
     )

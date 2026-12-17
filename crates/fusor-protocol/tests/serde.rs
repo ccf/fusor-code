@@ -1027,6 +1027,7 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::FinalRefused { .. } => "final_refused",
             JournalEntry::RouterOverride { .. } => "router_override",
             JournalEntry::ModeChanged { .. } => "mode_changed",
+            JournalEntry::FolderFiles { .. } => "folder_files",
             JournalEntry::PlanAccessStopped { .. } => "plan_access_stopped",
             JournalEntry::PlanAccessAnswer { .. } => "plan_access_answer",
         }
@@ -1264,4 +1265,18 @@ fn undelivered_events_round_trip() {
         r#"{"type":"undelivered_events","events":[{"text":"t1 finished","human":false}]}"#
     );
     assert_eq!(serde_json::from_str::<LogEvent>(&line).unwrap(), ev);
+}
+
+#[test]
+fn the_folder_files_entry_round_trips() {
+    use fusor_protocol::journal::JournalEntry;
+    for loaded in [false, true] {
+        let entry = JournalEntry::FolderFiles { loaded };
+        let value = json!({"type":"folder_files", "loaded":loaded});
+        assert_eq!(serde_json::to_value(&entry).unwrap(), value);
+        assert_eq!(
+            serde_json::from_value::<JournalEntry>(value).unwrap(),
+            entry
+        );
+    }
 }

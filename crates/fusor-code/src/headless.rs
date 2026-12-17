@@ -426,6 +426,9 @@ pub struct RunArgs {
     /// Trust the project for this run only, without recording it.
     #[arg(long)]
     pub(crate) trust: bool,
+    /// Run the lead alone without this folder's settings or instructions, even if trusted.
+    #[arg(long, conflicts_with = "trust")]
+    pub(crate) no_trust: bool,
     /// Continue the most recent session started in this folder.
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub(crate) continue_session: bool,

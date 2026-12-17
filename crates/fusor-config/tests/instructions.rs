@@ -1343,3 +1343,56 @@ fn launch_skips_on_the_cwd_walk_are_not_repeated_on_touch() {
     assert_eq!(count(&big), big_calls);
     assert_eq!(count(&link), link_calls);
 }
+
+#[test]
+fn no_instruction_file_loads_on_demand_from_a_nested_repository() {
+    for git_file in [false, true] {
+        let t = Tree::new();
+        let outer = t.repo.join("vendor/CLAUDE.md");
+        let root = t.repo.join("vendor/lib");
+        let inner = root.join("CLAUDE.md");
+        let child = root.join("src/CLAUDE.md");
+        for path in [&outer, &inner, &child] {
+            write(path, "instructions");
+        }
+        if git_file {
+            write(&root.join(".git"), "gitdir: somewhere");
+        } else {
+            fs::create_dir(root.join(".git")).unwrap();
+        }
+        let (launched, _) = launch(&t, &t.paths());
+        for nested in [false, true] {
+            let fs = RecordingFs::new(std_fs());
+            let mut loader = OnDemand::for_trust(&t.paths(), &launched, &fs, nested);
+            let got = loader.on_touch(&root.join("src/a.rs"), &fs);
+            if nested {
+                assert_eq!(
+                    file_paths(&got),
+                    [outer.clone(), inner.clone(), child.clone()]
+                );
+            } else {
+                assert_eq!(file_paths(&got), std::slice::from_ref(&outer));
+                assert!(loader.on_dir(&root, &fs).is_empty());
+                assert!(!fs.touched().contains(&inner));
+                assert!(!fs.touched().contains(&child));
+            }
+        }
+    }
+}
+
+#[test]
+fn on_demand_links_and_imports_cannot_skip_a_nested_repository_root() {
+    let t = Tree::new();
+    let root = t.repo.join("vendor/lib");
+    write(&root.join(".git"), "gitdir: somewhere");
+    write(&root.join("src/CLAUDE.md"), "NESTED");
+    write(&t.repo.join("vendor/CLAUDE.md"), "outer @lib/src/CLAUDE.md");
+    std::os::unix::fs::symlink("lib/src", t.repo.join("vendor/alias")).unwrap();
+    for tree in [false, true] {
+        let fs = std_fs();
+        let mut loader = OnDemand::for_trust(&t.paths(), &[], &fs, tree);
+        let files = loader.on_touch(Path::new("vendor/alias/a.rs"), &fs);
+        assert_eq!(files[0].text.contains("NESTED"), tree);
+        assert_eq!(files.len(), if tree { 2 } else { 1 });
+    }
+}
