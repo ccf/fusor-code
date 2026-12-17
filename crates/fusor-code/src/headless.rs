@@ -537,7 +537,11 @@ const PLAN_GAVE_UP: &str = "fusor: a ChatGPT sign-in refresh did not finish in t
 /// Lets a ChatGPT sign-in refresh in flight finish before the program exits. Prints
 /// nothing unless it has to wait.
 pub(crate) async fn finish_plan(plan: Option<PlanSource>) {
-    finish_plan_with(plan, |line| eprintln!("{line}")).await;
+    // After a chat the terminal may be gone, and `eprintln!` panics on a failed write.
+    finish_plan_with(plan, |line| {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    })
+    .await;
 }
 
 async fn finish_plan_with(plan: Option<PlanSource>, mut say: impl FnMut(&str)) {
