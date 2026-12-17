@@ -176,4 +176,49 @@ A run whose turn completed keeps `subtype: success` and
 `landed` and `held` (the landings written or held, with their addresses),
 `cost_by_model`, `sidekick_usd`, `profile` and `approve_exec_config`.
 
+## ChatGPT plan access
+
+This applies only to runs whose OpenAI requests use a ChatGPT sign-in, which
+arrives with `fusor login`. Until your release has that command, no run is
+affected. `-p` never asks or switches access during a run.
+
+At a plan limit or when sign-in ends, Fusor writes one line to stderr after
+the cost line. It suggests `--openai-auth` only if it found an OpenAI key.
+
+```text
+fusor: ChatGPT plan limit reached; task t3 is paused and the lead is carrying on without the sidekick. To use the sidekick again: buy usage at https://chatgpt.com/settings/usage, or pass --openai-auth api-key, or set sidekick.model; then fusor --resume <session>.
+```
+
+The line says when the lead itself paused or a task has since been cancelled.
+If both causes occur, it gives a remedy for each, even when the lead and a
+task paused for different reasons. A task left paused stays parked on
+`--resume`. The lead can cancel it and delegate again.
+
+Only a run with such a stop has `fusor.plan_access` in its JSON result.
+`stopped` gives the first cause (`plan_limit` or `sign_in_ended`) and `tasks`
+lists every affected task ID, even those since cancelled. If both causes
+occur, `also` gives `stopped` and `tasks` for the second cause. Only the object
+for the cause that paused the lead has `"lead": true`.
+
+The exit codes stay the same. A lead paused on the plan exits 4. A task left
+paused takes precedence and gives 7. If the lead cancelled it and left nothing
+else for you, the lead's own exit code stands.
+
+`total_cost_usd`, `usage`, `fusor.cost_by_model` and `fusor.model_usage` count
+only metered requests. If the plan paid for every turn, `total_cost_usd` is
+`0.0`, meaning no metered spend. The cost line on stderr says `$0 metered`.
+`num_turns` counts both kinds. For plan requests, `fusor.plan_usage` gives
+`turns`, `failed_attempts`, `input`, `cache_read`, `output` and `cache_writes`
+per `provider:model`. It also gives `edit_calls` and `edit_failures` for models
+with no metered entry. If Fusor cannot read the log, `fusor.plan_usage` is
+`null` for a run with plan requests.
+
+The `stream-json` line for a plan turn has `"billing": "plan"` and a `cost_usd`
+of `0`, a placeholder because Fusor cannot price the turn. Its `request` has
+`"max_tokens": null`.
+
+`--max-budget-usd` skips plan turns. A budget already used up by metered spend
+still stops the run. With the lead on the plan, stderr then says
+`the dollar budget is used up; plan turns are stopped too`.
+
 [Back to the README](../README.md)

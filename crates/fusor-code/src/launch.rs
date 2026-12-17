@@ -338,6 +338,8 @@ fn record_mode(
 /// The approval requests the interactive session answers, each with its answer's sender.
 pub(crate) type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>;
 
+pub(crate) type KeyProvider = Arc<dyn Fn() -> Result<Arc<dyn Provider>, String> + Send + Sync>;
+
 /// Everything decided before the lead session starts.
 pub(crate) struct Launch {
     pub deps: SessionDeps,
@@ -345,6 +347,10 @@ pub(crate) struct Launch {
     pub providers: fusor_tui::LeadProviders,
     /// The ChatGPT token source when OpenAI runs on plan access. Step 5 sets it.
     pub plan: Option<PlanSource>,
+    /// Builds the OpenAI provider on the API key. Present only on a launch with plan
+    /// access and an OpenAI key. Called only if the person chooses the key at the
+    /// plan-limit prompt.
+    pub openai_key: Option<KeyProvider>,
     /// The `-p` prompt; `None` in the interactive session.
     pub prompt: Option<String>,
     pub prices: PriceTable,
@@ -984,7 +990,7 @@ async fn prepare_resuming(
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
     for p in &used {
-        let client = scanned_provider(*p, &keys, &settings, &scanner).map_err(|e| {
+        let client = configured_provider(*p, &keys, &settings, &scanner).map_err(|e| {
             eprintln!("fusor: {e}");
             exit::USAGE
         })?;
@@ -1319,33 +1325,33 @@ async fn prepare_resuming(
         keyed
     };
     let clients = Mutex::new(providers);
-    let providers = fusor_tui::LeadProviders {
-        keyed,
-        build: {
-            let settings = settings.clone();
-            Arc::new(move |id| {
-                let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(client) = clients.get(id) {
-                    return Ok(client);
-                }
-                #[cfg(all(feature = "test-rig", debug_assertions))]
-                if scripted {
-                    if id == ProviderId::Local {
-                        return Err(MissingProvider { provider: id }.to_string());
-                    }
-                    return Err(missing_key(id));
-                }
-                let client = scanned_provider(id, &keys, &settings, &scanner)?;
-                *clients = std::mem::take(&mut *clients).with(client.clone());
-                Ok(client)
-            })
-        },
-    };
     Ok(Launch {
         deps,
         cfg,
-        providers,
         plan: None,
+        openai_key: key_provider(None, &keys, &settings, &scanner),
+        providers: fusor_tui::LeadProviders {
+            keyed,
+            build: {
+                let settings = settings.clone();
+                Arc::new(move |id| {
+                    let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(client) = clients.get(id) {
+                        return Ok(client);
+                    }
+                    #[cfg(all(feature = "test-rig", debug_assertions))]
+                    if scripted {
+                        if id == ProviderId::Local {
+                            return Err(MissingProvider { provider: id }.to_string());
+                        }
+                        return Err(missing_key(id));
+                    }
+                    let client = configured_provider(id, &keys, &settings, &scanner)?;
+                    *clients = std::mem::take(&mut *clients).with(client.clone());
+                    Ok(client)
+                })
+            },
+        },
         prompt,
         prices,
         store,
@@ -1519,21 +1525,48 @@ fn provider_key(provider: ProviderId, keys: &ProviderKeys) -> Result<&str, Strin
     keys.get(provider).ok_or_else(|| missing_key(provider))
 }
 
+/// A launch without plan access must not keep another copy of the key.
+pub(crate) fn key_provider(
+    source: Option<&PlanSource>,
+    keys: &ProviderKeys,
+    settings: &MergedSettings,
+    scanner: &Arc<Scanner>,
+) -> Option<KeyProvider> {
+    source?;
+    let id = ProviderId::OpenAi;
+    let key = SecretString::from(keys.get(id)?.to_owned());
+    let base_url = settings.base_url(id.as_str());
+    let scanner = scanner.clone();
+    Some(Arc::new(move || {
+        scanned_provider(id, base_url.clone(), key.clone(), false, &scanner)
+    }))
+}
+
 /// Launch and a later change use the same keys, user settings and secret scanner.
-fn scanned_provider(
+fn configured_provider(
     provider: ProviderId,
     keys: &ProviderKeys,
     settings: &MergedSettings,
     scanner: &Arc<Scanner>,
 ) -> Result<Arc<dyn Provider>, String> {
     let key = SecretString::from(provider_key(provider, keys)?.to_owned());
-    let inner = build_provider(
+    scanned_provider(
         provider,
         settings.base_url(provider.as_str()),
         key,
         settings.openrouter_zdr(),
+        scanner,
     )
-    .map_err(|e| e.to_string())?;
+}
+
+fn scanned_provider(
+    provider: ProviderId,
+    base_url: Option<Url>,
+    key: SecretString,
+    zdr: bool,
+    scanner: &Arc<Scanner>,
+) -> Result<Arc<dyn Provider>, String> {
+    let inner = build_provider(provider, base_url, key, zdr).map_err(|e| e.to_string())?;
     Ok(Arc::new(ScanningProvider {
         inner,
         scanner: scanner.clone(),
@@ -1696,6 +1729,37 @@ mod tests {
 
     const DEPLOY: &str = "fake-deployment-value-for-the-switch-scan";
     const SWITCH_KEY: &str = "fake-switch-api-key-only-for-tests";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_key_launch_builds_no_key_provider() {
+        for (lead, sidekick) in [
+            ("openai:gpt-6-luna", None),
+            ("anthropic:claude-opus-5-5", Some("openai:gpt-6-luna")),
+        ] {
+            let f = Fixture::new();
+            let mut process = f.process();
+            process
+                .env
+                .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let mut argv = vec!["--trust", "--model", lead];
+            if let Some(model) = sidekick {
+                argv.extend(["--sidekick-model", model]);
+            } else {
+                argv.push("--no-delegate");
+            }
+            let launch = prepare_in(process, &args(&argv), LaunchMode::Interactive)
+                .await
+                .unwrap();
+            assert_eq!(launch.cfg.model.to_string(), lead);
+            assert_eq!(
+                launch.sidekick.as_ref().map(ToString::to_string).as_deref(),
+                sidekick
+            );
+            assert!(launch.openai_key.is_none());
+            let Launch { plan: source, .. } = launch;
+            assert!(source.is_none());
+        }
+    }
 
     /// Only Anthropic is needed at launch, even when another key is available.
     async fn switch_launch(

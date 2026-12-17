@@ -107,6 +107,16 @@ impl PlanSource {
         self.0.status().cause
     }
 
+    pub(crate) fn sign_in_fix(&self) -> crate::output::SignInFix {
+        use crate::output::SignInFix;
+
+        match self.cause() {
+            Some(Cause::PlanUsageWithdrawn) => SignInFix::Reconsent,
+            Some(Cause::OtherAccount) => SignInFix::OtherAccount,
+            _ => SignInFix::Login,
+        }
+    }
+
     async fn get(&self, rejected: Option<SecretString>) -> Result<SecretString, PlanStop> {
         let (answer, answered) = oneshot::channel();
         // Read before the wait for the gate, to see a failure during the wait.
@@ -571,6 +581,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_key_provider_is_built_only_for_a_launch_on_the_plan() {
+        use crate::headless::provider_keys;
+        use crate::launch::key_provider;
+        use fusor_config::{ConfigPaths, StdFs, TrustState, load_settings};
+
+        let r = Rig::start(IN_DATE).await;
+        let env = [
+            ("HOME".into(), r.dir.path().display().to_string()),
+            ("OPENAI_API_KEY".into(), "fake-openai-test-key".into()),
+        ]
+        .into();
+        let fs = StdFs::new(&env);
+        let mut paths = ConfigPaths::from_env(&env, r.dir.path(), &fs);
+        paths.managed_dir = None;
+        let (settings, _) = load_settings(&paths, &fs, TrustState::Untrusted, None);
+        let keys = provider_keys(&env, &Default::default());
+        let empty = provider_keys(&Default::default(), &Default::default());
+        assert!(key_provider(None, &keys, &settings, &r.scanner).is_none());
+        assert!(key_provider(Some(&r.source), &empty, &settings, &r.scanner).is_none());
+
+        // Only the closure holds the scanner until it builds the client.
+        let before = Arc::strong_count(&r.scanner);
+        let build = key_provider(Some(&r.source), &keys, &settings, &r.scanner).unwrap();
+        assert_eq!(Arc::strong_count(&r.scanner), before + 1);
+        let client = build().unwrap();
+        assert_eq!(Arc::strong_count(&r.scanner), before + 2);
+        assert_eq!(client.id(), ProviderId::OpenAi);
+        assert_eq!(client.access(), fusor_provider::Access::Metered);
+        r.no_requests().await;
+    }
+
+    #[tokio::test]
     async fn a_token_in_date_is_handed_out_with_no_request_and_is_learned() {
         let r = Rig::start(IN_DATE).await;
         token(r.source.current().await, OLD_ACCESS);
@@ -926,6 +968,52 @@ mod tests {
         ));
         assert_eq!(r.source.cause(), Some(Cause::Refused));
         assert!(r.record().state == State::Ended);
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_fix_follows_the_sources_cause() {
+        use crate::output::SignInFix::{Login, OtherAccount, Reconsent};
+
+        let r = Rig::start(IN_DATE).await;
+        assert_eq!(r.source.sign_in_fix(), Login);
+        let ended = Record {
+            state: State::Ended,
+            ..signed_out()
+        };
+        let mut dropped = ended.clone();
+        dropped.clients.remove(SUB);
+        for (record, fix) in [
+            (Some(signed_out()), Login),
+            (Some(ended), Login),
+            (Some(dropped), Login),
+            (Some(empty_record()), Login),
+            (None, Login),
+            (Some(other_account()), OtherAccount),
+            (Some(without_plan()), Reconsent),
+        ] {
+            match record {
+                Some(record) => r.write(&record),
+                None => fs::remove_file(store::path(r.dir.path())).unwrap(),
+            }
+            assert!(matches!(
+                r.source.current().await,
+                Err(PlanStop::SignInEnded)
+            ));
+            assert_eq!(r.source.sign_in_fix(), fix);
+        }
+        let path = store::path(r.dir.path());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::SignInEnded)
+        ));
+        assert_eq!(r.source.sign_in_fix(), Login);
+
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        r.write(&signed_in(IN_DATE));
+        token(r.source.current().await, OLD_ACCESS);
+        assert_eq!(r.source.sign_in_fix(), Login);
+        r.no_requests().await;
     }
 
     #[tokio::test]

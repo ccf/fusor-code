@@ -19,13 +19,13 @@ use fusor_config::{ConfigPaths, MergedSettings, StdFs, TrustState};
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
-use fusor_protocol::journal::{HoldReason, LandMode};
+use fusor_protocol::journal::{HoldReason, LandMode, PlanCause};
 use fusor_protocol::{CacheIntent, Effort, ModelRef, ProviderId, SessionMeta, Timestamp};
 use fusor_provider::models::{Chosen, ModelRefError, choose_ref, openrouter_claude, opusplan_note};
 use fusor_provider::pairing::{NoPairing, default_pairing};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::SystemClock;
-use fusor_provider::{Destination, MissingProvider, Providers};
+use fusor_provider::{Access, Destination, MissingProvider, Providers};
 use fusor_secrets::Scanner;
 use fusor_store::{SessionId, SessionStore, StoreError};
 use fusor_supervisor::events::{hold_reason, not_landed};
@@ -49,7 +49,7 @@ use crate::chatgpt::source::{DRAIN_WAIT, PlanSource, drain_plan};
 use crate::config_cmd::report_text;
 use crate::credentials::{self, Keys};
 use crate::launch::{self, Launch, LaunchMode};
-use crate::output::RunInfo;
+use crate::output::{RunInfo, SignInFix};
 use crate::stats::Summary;
 use crate::{exit, first_run, output};
 
@@ -998,10 +998,12 @@ pub(crate) fn reconcile_notes(r: &ReconcileReport) -> Vec<String> {
 }
 
 async fn drive(launch: Launch, format: OutputFormat) -> u8 {
+    let openai_key = launch.openai_key.is_some();
     let Launch {
         deps,
         cfg,
-        plan: _,
+        plan: plan_access_source,
+        openai_key: _,
         providers: _,
         prompt,
         prices,
@@ -1027,6 +1029,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     // `-p` always has its prompt.
     let prompt = prompt.unwrap_or_default();
     let started = Instant::now();
+    let lead_on_plan = deps.provider.access() == Access::Plan;
     let (lead_provider, max_wait) = (cfg.model.provider, cfg.retry.max_wait);
     let lead_model = cfg.model.model.clone();
     // Each rate-limit wait of the lead prints one line (Ruling P12). The printer ends when
@@ -1106,24 +1109,52 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         (Some(_), Some(sup)) => sup.landings().list(),
         _ => Vec::new(),
     };
+    let sign_in = plan_access_source
+        .as_ref()
+        .map_or(SignInFix::Login, PlanSource::sign_in_fix);
+    let stop = output::plan_stop(&outcome, lead_on_plan, report.as_ref(), sign_in);
     let run = RunInfo {
         delegation: &delegation,
         profile: &profile,
         approve_exec_config,
         report: report.as_ref(),
+        plan_stop: stop.as_ref(),
+        openai_key,
         landings: &landings,
         pending: &pending,
     };
     print_result(format, &outcome, &id, duration_ms, &summary, &prices, &run);
     eprintln!("{}", output::cost_line(&summary, &prices));
-    if let TurnOutcome::Paused { class } = &outcome {
+    if let Some(note) = output::budget_note(&outcome, lead_on_plan) {
+        eprintln!("fusor: {note}");
+    }
+    if let Some(view) = &stop {
+        eprintln!("fusor: {}", output::plan_stop_line(view, openai_key, &id));
+    }
+    if let TurnOutcome::Paused { class } = &outcome
+        && PlanCause::of(class).is_none()
+    {
         eprintln!(
             "fusor: {}",
-            output::pause_line(class, lead_provider, &lead_model, max_wait, ended_at)
+            output::pause_line(
+                class,
+                lead_provider,
+                &lead_model,
+                max_wait,
+                ended_at,
+                lead_on_plan
+            )
         );
     }
     if let Some(r) = &report {
-        for line in report_notes(LaunchMode::Print, r, &landings, &id.tag(), &pending) {
+        for line in report_notes(
+            LaunchMode::Print,
+            r,
+            &landings,
+            &id.tag(),
+            &pending,
+            openai_key,
+        ) {
             eprintln!("fusor: {line}");
         }
     }
@@ -1152,6 +1183,7 @@ pub(crate) fn report_notes(
     landings: &[LandingInfo],
     tag: &str,
     pending: &[PendingMerge],
+    key: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     if r.stopped {
@@ -1167,7 +1199,7 @@ pub(crate) fn report_notes(
             .join(", ")
     };
     out.extend(output::parked_line(r));
-    out.extend(output::paused_task_lines(r));
+    out.extend(output::paused_task_lines(r, key, mode == LaunchMode::Print));
     if !r.queued.is_empty() {
         out.push(format!(
             "still in the merge queue, waiting on an approval nobody could give: {}",
@@ -1704,6 +1736,8 @@ mod tests {
             profile: "generic@2/standard",
             approve_exec_config: false,
             report: None,
+            plan_stop: None,
+            openai_key: false,
             landings: &[],
             pending: &[],
         };
@@ -2424,7 +2458,14 @@ mod tests {
                 flags: vec![],
                 landed,
             };
-            report_notes(LaunchMode::Print, &report, &[landing], "abcd1234", &[])
+            report_notes(
+                LaunchMode::Print,
+                &report,
+                &[landing],
+                "abcd1234",
+                &[],
+                false,
+            )
         };
         let written = vec![PathBuf::from("a.txt")];
         for reason in [

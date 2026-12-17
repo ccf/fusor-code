@@ -5,7 +5,8 @@ use std::time::Duration;
 use fusor_agent::TurnOutcome;
 use fusor_agent::live::clock_time;
 pub use fusor_agent::live::wait_line;
-use fusor_protocol::journal::LandingKind;
+use fusor_protocol::journal::{LandingKind, PlanCause};
+use fusor_protocol::task::TaskId;
 use fusor_protocol::{ErrorClass, ProviderId, Timestamp, timestamp};
 use fusor_provider::models::retired_replacement;
 use fusor_provider::pricing::PriceTable;
@@ -92,6 +93,33 @@ pub fn pause_hint(c: &ErrorClass) -> &'static str {
     }
 }
 
+const BUY_USAGE: &str = "buy usage at https://chatgpt.com/settings/usage";
+const KEY_CLAUSE: &str = ", or pass --openai-auth api-key";
+
+/// A plan provider can also return a class shared with metered providers.
+pub fn plan_pause_hint(c: &ErrorClass) -> &'static str {
+    match c {
+        ErrorClass::SpendCap => {
+            "raise the limit you set for Fusor at https://chatgpt.com/settings/usage"
+        }
+        ErrorClass::CreditsExhausted => BUY_USAGE,
+        ErrorClass::RetiredModel => "pick another model with --model or --sidekick-model",
+        ErrorClass::Auth => "run fusor login",
+        _ => pause_hint(c),
+    }
+}
+
+fn hint(c: &ErrorClass, on_plan: bool, key: bool) -> String {
+    if !on_plan {
+        return pause_hint(c).to_owned();
+    }
+    let mut text = plan_pause_hint(c).to_owned();
+    if key && *c == ErrorClass::PlanLimit {
+        text.push_str(KEY_CLAUSE);
+    }
+    text
+}
+
 /// The fix for `c` when `model` paused on it: [`pause_hint`], led for a retired model by
 /// the model to try instead, when one is known.
 pub fn pause_fix(c: &ErrorClass, model: &str) -> String {
@@ -112,8 +140,10 @@ pub fn pause_line(
     model: &str,
     max_wait: Duration,
     ended_at: Timestamp,
+    on_plan: bool,
 ) -> String {
     let name = class_name(c);
+    let hint = if on_plan { plan_pause_hint } else { pause_hint };
     match c {
         ErrorClass::RateLimited {
             retry_after: Some(d),
@@ -125,15 +155,16 @@ pub fn pause_line(
                  the limit resets at {at}; {}",
                 provider.as_str(),
                 max_wait.as_secs() / 60,
-                pause_hint(c)
+                hint(c)
             )
         }
         ErrorClass::RateLimited { retry_after: None } => format!(
             "paused: {name}; the {} rate limit did not lift after retries and its reset time is \
              unknown; {}",
             provider.as_str(),
-            pause_hint(c)
+            hint(c)
         ),
+        _ if on_plan => format!("paused: {name}; {}", hint(c)),
         _ => format!("paused: {name}; {}", pause_fix(c, model)),
     }
 }
@@ -155,12 +186,169 @@ pub fn parked_line(r: &RunReport) -> Option<String> {
     })
 }
 
-/// One line for each task the provider paused or left waiting: its class and the fix.
-pub fn paused_task_lines(r: &RunReport) -> Vec<String> {
+/// In print mode the single plan stop line already names the tasks it covers.
+pub fn paused_task_lines(r: &RunReport, key: bool, print: bool) -> Vec<String> {
     r.paused
         .iter()
-        .map(|(task, c)| format!("task {task} paused: {}; {}", class_name(c), pause_hint(c)))
+        .filter(|(_, c)| !print || PlanCause::of(c).is_none())
+        .map(|(task, c)| {
+            let fix = hint(c, r.plan_paused.contains(task), key);
+            format!("task {task} paused: {}; {fix}", class_name(c))
+        })
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInFix {
+    Login,
+    Reconsent,
+    OtherAccount,
+}
+
+/// All stops in this run, including tasks the lead later cancelled.
+pub struct PlanStopView {
+    cause: PlanCause,
+    /// Task, its cause and whether it is still paused.
+    tasks: Vec<(TaskId, PlanCause, bool)>,
+    lead: Option<PlanCause>,
+    sign_in: SignInFix,
+}
+
+pub fn plan_stop(
+    o: &TurnOutcome,
+    lead_on_plan: bool,
+    r: Option<&RunReport>,
+    sign_in: SignInFix,
+) -> Option<PlanStopView> {
+    let lead = match o {
+        TurnOutcome::Paused { class } if lead_on_plan => PlanCause::of(class),
+        _ => None,
+    };
+    let mut tasks = Vec::new();
+    if let Some(r) = r
+        && let Some(stop) = &r.plan_access
+    {
+        for &(id, cause) in &stop.tasks {
+            tasks.push((id, cause, r.paused.iter().any(|(t, _)| *t == id)));
+        }
+    }
+    // A lead's stop ends the run, so a task's stop always comes first.
+    let cause = tasks.first().map(|t| t.1).or(lead)?;
+    Some(PlanStopView {
+        cause,
+        tasks,
+        lead,
+        sign_in,
+    })
+}
+
+impl PlanStopView {
+    fn also(&self) -> Option<PlanCause> {
+        self.tasks
+            .iter()
+            .map(|t| t.1)
+            .chain(self.lead)
+            .find(|c| *c != self.cause)
+    }
+
+    fn json(&self) -> Value {
+        // The top-level list covers the whole run. Only the second list is filtered.
+        let entry = |cause| {
+            let tasks: Vec<_> = self
+                .tasks
+                .iter()
+                .filter(|t| cause == self.cause || t.1 == cause)
+                .map(|t| t.0)
+                .collect();
+            let mut obj = json!({"stopped": cause, "tasks": tasks});
+            if self.lead == Some(cause) {
+                obj["lead"] = json!(true);
+            }
+            obj
+        };
+        let mut obj = entry(self.cause);
+        if let Some(also) = self.also() {
+            obj["also"] = entry(also);
+        }
+        obj
+    }
+
+    fn subjects(&self, cause: PlanCause) -> String {
+        let tasks: Vec<_> = self.tasks.iter().filter(|t| t.1 == cause).collect();
+        let mut parts = Vec::new();
+        if tasks.len() > 1 && tasks.iter().all(|t| t.2) {
+            let ids: Vec<_> = tasks.iter().map(|t| t.0.to_string()).collect();
+            parts.push(format!("tasks {} are paused", ids.join(" and ")));
+        } else {
+            for (id, _, paused) in tasks {
+                let state = if *paused {
+                    "is paused"
+                } else {
+                    "paused (since cancelled)"
+                };
+                parts.push(format!("task {id} {state}"));
+            }
+        }
+        if self.lead == Some(cause) {
+            parts.push("the lead is paused".into());
+        } else if self.lead.is_none() && cause == self.cause {
+            parts.push("the lead is carrying on without the sidekick".into());
+        }
+        parts.join(" and ")
+    }
+}
+
+/// Each cause names only the tasks and lead that stopped for that reason.
+pub fn plan_stop_line(v: &PlanStopView, key: bool, id: &SessionId) -> String {
+    let clause = |cause| {
+        let lead = v.lead == Some(cause);
+        let action = if cause != v.cause {
+            "For that"
+        } else if lead {
+            "To continue"
+        } else {
+            "To use the sidekick again"
+        };
+        let (why, mut fix) = match cause {
+            PlanCause::PlanLimit => {
+                let mut fix = BUY_USAGE.to_owned();
+                if key {
+                    fix.push_str(KEY_CLAUSE);
+                }
+                if !lead {
+                    fix.push_str(", or set sidekick.model");
+                }
+                ("plan limit reached", fix)
+            }
+            PlanCause::SignInEnded => {
+                let fix = match v.sign_in {
+                    SignInFix::Login => "run fusor login",
+                    SignInFix::Reconsent => "run fusor login --reconsent",
+                    SignInFix::OtherAccount => {
+                        "start a new session to use the account ChatGPT is signed in to now"
+                    }
+                };
+                ("sign-in ended", fix.to_owned())
+            }
+        };
+        if cause == v.cause
+            && !(cause == PlanCause::SignInEnded && v.sign_in == SignInFix::OtherAccount)
+        {
+            fix.push_str(&format!("; then fusor --resume {id}"));
+        }
+        format!("ChatGPT {why}; {}. {action}: {fix}.", v.subjects(cause))
+    };
+    let mut line = clause(v.cause);
+    if let Some(also) = v.also() {
+        line.push_str(" Also: ");
+        line.push_str(&clause(also));
+    }
+    line
+}
+
+pub fn budget_note(o: &TurnOutcome, lead_on_plan: bool) -> Option<&'static str> {
+    (lead_on_plan && matches!(o, TurnOutcome::BudgetReached))
+        .then_some("the dollar budget is used up; plan turns are stopped too")
 }
 
 /// One line saying how a run that did not complete ended.
@@ -247,7 +435,8 @@ fn left_json(r: &RunReport, tag: &str, run: &RunInfo<'_>) -> Value {
         .paused
         .iter()
         .map(|(task, c)| {
-            json!({"task": task.to_string(), "error_class": class_name(c), "fix": pause_hint(c)})
+            let fix = hint(c, r.plan_paused.contains(task), run.openai_key);
+            json!({"task": task.to_string(), "error_class": class_name(c), "fix": fix})
         })
         .collect();
     json!({
@@ -272,6 +461,8 @@ pub struct RunInfo<'a> {
     pub approve_exec_config: bool,
     /// What the run left, when it delegated.
     pub report: Option<&'a RunReport>,
+    pub plan_stop: Option<&'a PlanStopView>,
+    pub openai_key: bool,
     /// The session's landings as the run ended, including successful ones.
     pub landings: &'a [LandingInfo],
     /// The merges the run left with no landing record.
@@ -365,6 +556,9 @@ pub fn result_json(
     if s.has_plan() {
         value["fusor"]["plan_usage"] = known(s.plan_json());
     }
+    if let Some(stop) = run.plan_stop {
+        value["fusor"]["plan_access"] = stop.json();
+    }
     value
 }
 
@@ -416,7 +610,402 @@ pub fn cost_line(s: &Summary, prices: &PriceTable) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fusor_protocol::task::TaskId;
+    use crate::headless::report_notes;
+    use crate::launch::LaunchMode;
+    use fusor_protocol::journal::PlanCause::{PlanLimit, SignInEnded};
+    use fusor_supervisor::PlanStopReport;
+
+    fn id() -> SessionId {
+        "019f1249-592a-7522-8f05-01ca8dd70bf6".parse().unwrap()
+    }
+
+    fn assert_line(view: &PlanStopView, key: bool, expected: &str) {
+        let id = id();
+        assert_eq!(
+            plan_stop_line(view, key, &id),
+            expected.replace("<session>", &id.to_string())
+        );
+    }
+
+    fn completed() -> TurnOutcome {
+        TurnOutcome::Completed {
+            text: "done".into(),
+        }
+    }
+
+    fn stopped(tasks: &[(u32, PlanCause)]) -> RunReport {
+        let mut r = RunReport::default();
+        let mut stops = PlanStopReport {
+            cause: tasks[0].1,
+            tasks: Vec::new(),
+        };
+        for &(n, cause) in tasks {
+            let class = match cause {
+                PlanLimit => ErrorClass::PlanLimit,
+                SignInEnded => ErrorClass::SignInEnded,
+            };
+            r.paused.push((TaskId(n), class));
+            r.plan_paused.push(TaskId(n));
+            stops.tasks.push((TaskId(n), cause));
+        }
+        r.plan_access = Some(stops);
+        r
+    }
+
+    fn printed(
+        o: &TurnOutcome,
+        report: Option<&RunReport>,
+        plan_stop: Option<&PlanStopView>,
+        openai_key: bool,
+    ) -> Value {
+        let prices = fusor_provider::pricing::load_price_table(
+            r#"{"as_of":"2000-02-29","source":"test","models":{}}"#,
+            None,
+        )
+        .unwrap();
+        result_json(
+            OutputFormat::Json,
+            o,
+            &id(),
+            42,
+            &Summary::default(),
+            &prices,
+            &RunInfo {
+                delegation: "on",
+                profile: "test",
+                approve_exec_config: false,
+                report,
+                plan_stop,
+                openai_key,
+                landings: &[],
+                pending: &[],
+            },
+        )
+    }
+
+    #[test]
+    fn a_key_run_has_no_plan_line_and_no_plan_fields() {
+        let report = RunReport {
+            paused: vec![(TaskId(3), ErrorClass::CreditsExhausted)],
+            ..RunReport::default()
+        };
+        let o = completed();
+        let stop = plan_stop(&o, false, Some(&report), SignInFix::Login);
+        assert!(stop.is_none());
+        assert_eq!(budget_note(&TurnOutcome::BudgetReached, false), None);
+        assert_eq!(
+            paused_task_lines(&report, false, true),
+            ["task t3 paused: credits_exhausted; add credits"]
+        );
+        let result = printed(&o, Some(&report), stop.as_ref(), false);
+        let fusor = &result["fusor"];
+        assert!(fusor.get("plan_access").is_none());
+        assert!(fusor.get("plan_usage").is_none());
+        assert_eq!(fusor["outcome"]["left"]["paused"][0]["fix"], "add credits");
+        assert_eq!(exit_code(&o, Some(&report)), 7);
+    }
+
+    #[test]
+    fn an_unattended_run_asks_nothing_says_it_once_and_exits_7_with_a_paused_task() {
+        let o = completed();
+        let r = stopped(&[(3, PlanLimit)]);
+        assert_eq!(exit_code(&o, Some(&r)), 7);
+        let v = plan_stop(&o, false, Some(&r), SignInFix::Login).unwrap();
+        assert_line(
+            &v,
+            true,
+            "ChatGPT plan limit reached; task t3 is paused and the lead is carrying on \
+             without the sidekick. To use the sidekick again: buy usage at \
+             https://chatgpt.com/settings/usage, or pass --openai-auth api-key, or set \
+             sidekick.model; then fusor --resume <session>.",
+        );
+        assert!(!plan_stop_line(&v, false, &id()).contains("--openai-auth"));
+        for (key, clause) in [(false, ""), (true, ", or pass --openai-auth api-key")] {
+            let lines = report_notes(LaunchMode::Print, &r, &[], &id().tag(), &[], key);
+            assert!(lines.is_empty(), "{lines:?}");
+            let result = printed(&o, Some(&r), Some(&v), key);
+            assert_eq!(
+                result["fusor"]["plan_access"],
+                json!({"stopped":"plan_limit","tasks":["t3"]})
+            );
+            let fix = &result["fusor"]["outcome"]["left"]["paused"][0]["fix"];
+            let expected = format!("{}{clause}", pause_hint(&ErrorClass::PlanLimit));
+            assert_eq!(fix, &expected);
+            assert_eq!(
+                paused_task_lines(&r, key, false),
+                [format!("task t3 paused: plan_limit; {expected}")]
+            );
+        }
+
+        let r = stopped(&[(3, SignInEnded)]);
+        assert!(paused_task_lines(&r, true, true).is_empty());
+        for (fix, remedy) in [
+            (
+                SignInFix::Login,
+                "run fusor login; then fusor --resume <session>.",
+            ),
+            (
+                SignInFix::Reconsent,
+                "run fusor login --reconsent; then fusor --resume <session>.",
+            ),
+            (
+                SignInFix::OtherAccount,
+                "start a new session to use the account ChatGPT is signed in to now.",
+            ),
+        ] {
+            let v = plan_stop(&o, false, Some(&r), fix).unwrap();
+            let line = format!(
+                "ChatGPT sign-in ended; task t3 is paused and the lead is carrying on \
+                 without the sidekick. To use the sidekick again: {remedy}"
+            );
+            assert_line(&v, true, &line);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_paused_task_still_shows_in_plan_access_and_the_exit_is_the_leads() {
+        let o = completed();
+        let mut r = stopped(&[(3, PlanLimit)]);
+        r.paused.clear();
+        r.plan_paused.clear();
+        let v = plan_stop(&o, false, Some(&r), SignInFix::Login).unwrap();
+        assert_eq!(exit_code(&o, Some(&r)), 0);
+        assert!(plan_stop_line(&v, false, &id()).contains("task t3 paused (since cancelled)"));
+        assert_eq!(
+            printed(&o, Some(&r), Some(&v), false)["fusor"]["plan_access"],
+            json!({"stopped":"plan_limit","tasks":["t3"]})
+        );
+    }
+
+    #[test]
+    fn a_lead_on_the_plan_exits_4_at_a_plan_limit_with_no_task_left() {
+        let o = TurnOutcome::Paused {
+            class: ErrorClass::PlanLimit,
+        };
+        assert_eq!(exit_code(&o, None), 4);
+        assert!(plan_stop(&o, false, None, SignInFix::Login).is_none());
+        let v = plan_stop(&o, true, None, SignInFix::Login).unwrap();
+        assert_line(
+            &v,
+            true,
+            "ChatGPT plan limit reached; the lead is paused. To continue: buy usage at \
+             https://chatgpt.com/settings/usage, or pass --openai-auth api-key; then \
+             fusor --resume <session>.",
+        );
+        assert_eq!(
+            printed(&o, None, Some(&v), true)["fusor"]["plan_access"],
+            json!({"stopped":"plan_limit","tasks":[],"lead":true})
+        );
+        assert_eq!(exit_code(&o, Some(&stopped(&[(3, PlanLimit)]))), 7);
+    }
+
+    #[test]
+    fn no_hint_under_plan_access_names_api_key_billing() {
+        use ErrorClass::*;
+        for class in [
+            Overloaded,
+            Dropped,
+            RateLimited { retry_after: None },
+            SpendCap,
+            CreditsExhausted,
+            Auth,
+            RetiredModel,
+            ContextOverflow,
+            Invalid,
+            SignInEnded,
+            PlanLimit,
+        ] {
+            let text = plan_pause_hint(&class).to_ascii_lowercase();
+            for word in ["key", "console", "setup", "api", "openai"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
+            for on_plan in [false, true] {
+                for key in [false, true] {
+                    assert_eq!(
+                        hint(&class, on_plan, key).contains("--openai-auth"),
+                        class == PlanLimit && on_plan && key
+                    );
+                }
+            }
+        }
+        let r = RunReport {
+            paused: vec![(TaskId(3), CreditsExhausted), (TaskId(5), CreditsExhausted)],
+            plan_paused: vec![TaskId(3)],
+            ..RunReport::default()
+        };
+        let buy = "buy usage at https://chatgpt.com/settings/usage";
+        assert_eq!(
+            paused_task_lines(&r, true, true),
+            [
+                format!("task t3 paused: credits_exhausted; {buy}"),
+                "task t5 paused: credits_exhausted; add credits".into(),
+            ]
+        );
+        let result = printed(&completed(), Some(&r), None, true);
+        let paused = &result["fusor"]["outcome"]["left"]["paused"];
+        assert_eq!(paused[0]["fix"], buy);
+        assert_eq!(paused[1]["fix"], "add credits");
+    }
+
+    #[test]
+    fn several_stopped_tasks_are_named_once_each() {
+        let mut r = stopped(&[(3, PlanLimit), (5, PlanLimit)]);
+        let line = |r: &RunReport| {
+            let v = plan_stop(&completed(), false, Some(r), SignInFix::Login).unwrap();
+            plan_stop_line(&v, false, &id())
+        };
+        assert!(line(&r).contains("tasks t3 and t5 are paused"));
+        r.paused.pop();
+        r.plan_paused.pop();
+        let text = line(&r);
+        assert!(text.contains("task t3 is paused and task t5 paused (since cancelled)"));
+        for task in ["t3", "t5"] {
+            assert_eq!(text.matches(task).count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_paused_lead_with_a_stopped_task_gets_the_leads_remedy() {
+        let r = stopped(&[(3, PlanLimit)]);
+        let o = TurnOutcome::Paused {
+            class: ErrorClass::PlanLimit,
+        };
+        let v = plan_stop(&o, true, Some(&r), SignInFix::Login).unwrap();
+        assert_eq!(exit_code(&o, Some(&r)), 7);
+        assert_line(
+            &v,
+            true,
+            "ChatGPT plan limit reached; task t3 is paused and the lead is paused. \
+             To continue: buy usage at https://chatgpt.com/settings/usage, or pass \
+             --openai-auth api-key; then fusor --resume <session>.",
+        );
+        assert_eq!(
+            printed(&o, Some(&r), Some(&v), true)["fusor"]["plan_access"],
+            json!({"stopped":"plan_limit","tasks":["t3"],"lead":true})
+        );
+    }
+
+    #[test]
+    fn a_lead_and_a_task_stopped_for_different_causes_each_get_their_own_remedy() {
+        let r = stopped(&[(3, PlanLimit)]);
+        let ended = TurnOutcome::Paused {
+            class: ErrorClass::SignInEnded,
+        };
+        let v = plan_stop(&ended, true, Some(&r), SignInFix::Login).unwrap();
+        assert_eq!(v.cause, PlanLimit);
+        assert_line(
+            &v,
+            true,
+            "ChatGPT plan limit reached; task t3 is paused. To use the sidekick again: \
+             buy usage at https://chatgpt.com/settings/usage, or pass --openai-auth api-key, \
+             or set sidekick.model; then fusor --resume <session>. Also: ChatGPT sign-in ended; \
+             the lead is paused. For that: run fusor login.",
+        );
+        assert_eq!(v.lead, Some(SignInEnded));
+        assert_eq!(exit_code(&ended, Some(&r)), 7);
+        assert_eq!(
+            printed(&ended, Some(&r), Some(&v), true)["fusor"]["plan_access"],
+            json!({"stopped":"plan_limit","tasks":["t3"],
+                   "also":{"stopped":"sign_in_ended","tasks":[],"lead":true}})
+        );
+        for (fix, remedy) in [
+            (
+                SignInFix::Reconsent,
+                "For that: run fusor login --reconsent.",
+            ),
+            (
+                SignInFix::OtherAccount,
+                "For that: start a new session to use the account ChatGPT is signed in to now.",
+            ),
+        ] {
+            let v = plan_stop(&ended, true, Some(&r), fix).unwrap();
+            assert!(plan_stop_line(&v, true, &id()).ends_with(remedy));
+        }
+
+        let r = stopped(&[(3, SignInEnded)]);
+        let limit = TurnOutcome::Paused {
+            class: ErrorClass::PlanLimit,
+        };
+        let v = plan_stop(&limit, true, Some(&r), SignInFix::Login).unwrap();
+        assert_line(
+            &v,
+            true,
+            "ChatGPT sign-in ended; task t3 is paused. To use the sidekick again: run \
+             fusor login; then fusor --resume <session>. Also: ChatGPT plan limit reached; the \
+             lead is paused. For that: buy usage at https://chatgpt.com/settings/usage, \
+             or pass --openai-auth api-key.",
+        );
+        assert_eq!(
+            printed(&limit, Some(&r), Some(&v), true)["fusor"]["plan_access"],
+            json!({"stopped":"sign_in_ended","tasks":["t3"],
+                   "also":{"stopped":"plan_limit","tasks":[],"lead":true}})
+        );
+
+        let r = stopped(&[(3, PlanLimit), (5, SignInEnded)]);
+        let v = plan_stop(&ended, true, Some(&r), SignInFix::Login).unwrap();
+        let line = plan_stop_line(&v, true, &id());
+        assert!(line.ends_with(
+            " Also: ChatGPT sign-in ended; task t5 is paused and the lead is paused. \
+             For that: run fusor login."
+        ));
+    }
+
+    #[test]
+    fn two_causes_each_get_their_own_tasks_and_remedy() {
+        let o = completed();
+        let r = stopped(&[(3, PlanLimit), (5, SignInEnded)]);
+        let v = plan_stop(&o, false, Some(&r), SignInFix::Login).unwrap();
+        assert_line(
+            &v,
+            true,
+            "ChatGPT plan limit reached; task t3 is paused and the lead is carrying on \
+             without the sidekick. To use the sidekick again: buy usage at \
+             https://chatgpt.com/settings/usage, or pass --openai-auth api-key, or set \
+             sidekick.model; then fusor --resume <session>. Also: ChatGPT sign-in ended; \
+             task t5 is paused. For that: run fusor login.",
+        );
+        assert_eq!(
+            printed(&o, Some(&r), Some(&v), true)["fusor"]["plan_access"],
+            json!({"stopped":"plan_limit","tasks":["t3","t5"],
+                   "also":{"stopped":"sign_in_ended","tasks":["t5"]}})
+        );
+        let r = stopped(&[(5, SignInEnded), (3, PlanLimit)]);
+        let v = plan_stop(&o, false, Some(&r), SignInFix::Login).unwrap();
+        assert_line(
+            &v,
+            false,
+            "ChatGPT sign-in ended; task t5 is paused and the lead is carrying on \
+             without the sidekick. To use the sidekick again: run fusor login; then \
+             fusor --resume <session>. Also: ChatGPT plan limit reached; task t3 is paused. \
+             For that: buy usage at https://chatgpt.com/settings/usage, or set sidekick.model.",
+        );
+    }
+
+    #[test]
+    fn a_used_up_dollar_budget_says_plan_turns_stop_too() {
+        use TurnOutcome::*;
+        assert_eq!(
+            budget_note(&BudgetReached, true),
+            Some("the dollar budget is used up; plan turns are stopped too")
+        );
+        assert_eq!(budget_note(&BudgetReached, false), None);
+        for o in [
+            completed(),
+            Truncated,
+            Refused,
+            MaxTurns,
+            Interrupted,
+            Reported { report: json!({}) },
+            Paused {
+                class: ErrorClass::PlanLimit,
+            },
+            Failed {
+                class: ErrorClass::Invalid,
+            },
+        ] {
+            assert_eq!(budget_note(&o, true), None);
+        }
+    }
 
     #[test]
     fn each_new_class_has_a_hint_and_a_panel_text_and_the_static_hint_names_no_key() {
@@ -447,11 +1036,13 @@ mod tests {
                 profile: "test",
                 approve_exec_config: false,
                 report: Some(&report),
+                plan_stop: None,
+                openai_key: false,
                 landings: &[],
                 pending: &[],
             };
             assert_eq!(
-                paused_task_lines(&report),
+                paused_task_lines(&report, false, false),
                 [format!("task t3 paused: {name}; {expected}")]
             );
             assert_eq!(
