@@ -1030,8 +1030,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let prompt = prompt.unwrap_or_default();
     let started = Instant::now();
     let lead_on_plan = deps.provider.access() == Access::Plan;
-    let (lead_provider, max_wait) = (cfg.model.provider, cfg.retry.max_wait);
-    let lead_model = cfg.model.model.clone();
+    let (model, max_wait) = (cfg.model.clone(), cfg.retry.max_wait);
     // Each rate-limit wait of the lead prints one line (Ruling P12). The printer ends when
     // the session, which holds the sender, is dropped.
     let mut deps = deps;
@@ -1065,7 +1064,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
 
     // A signal cancels the run, which then kills the commands still running and logs
     // `SessionEnded`; the run is always awaited to its end, never dropped.
-    let mut outcome = session.run(prompt, cancel.clone()).await;
+    let outcome = session.run(prompt, cancel.clone()).await;
     let ended_at = Timestamp::now();
     // The supervisor ends the run: it parks or cancels what is live, finishes the merge
     // queue and lands or holds the work (Rulings 34, 55 and 64). A signal that came after
@@ -1083,9 +1082,7 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     };
     // A signal during the end of the run, or after the lead finished, interrupted the run:
     // it exits 130 and reports itself interrupted, whatever the lead's own outcome was.
-    if cancel.is_cancelled() {
-        outcome = TurnOutcome::Interrupted;
-    }
+    let interrupted = cancel.is_cancelled();
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if let Some((task, stop)) = tail {
@@ -1112,53 +1109,32 @@ async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let sign_in = plan_access_source
         .as_ref()
         .map_or(SignInFix::Login, PlanSource::sign_in_fix);
-    let stop = output::plan_stop(&outcome, lead_on_plan, report.as_ref(), sign_in);
+    let report = report.as_ref();
+    let (outcome, stop) = output::run_outcome(outcome, interrupted, lead_on_plan, report, sign_in);
     let run = RunInfo {
         delegation: &delegation,
         profile: &profile,
         approve_exec_config,
-        report: report.as_ref(),
+        report,
         plan_stop: stop.as_ref(),
         openai_key,
         landings: &landings,
         pending: &pending,
     };
-    print_result(format, &outcome, &id, duration_ms, &summary, &prices, &run);
-    eprintln!("{}", output::cost_line(&summary, &prices));
-    if let Some(note) = output::budget_note(&outcome, lead_on_plan) {
-        eprintln!("fusor: {note}");
-    }
-    if let Some(view) = &stop {
-        eprintln!("fusor: {}", output::plan_stop_line(view, openai_key, &id));
-    }
-    if let TurnOutcome::Paused { class } = &outcome
-        && PlanCause::of(class).is_none()
-    {
-        eprintln!(
-            "fusor: {}",
-            output::pause_line(
-                class,
-                lead_provider,
-                &lead_model,
-                max_wait,
-                ended_at,
-                lead_on_plan
-            )
-        );
-    }
-    if let Some(r) = &report {
-        for line in report_notes(
-            LaunchMode::Print,
-            r,
-            &landings,
-            &id.tag(),
-            &pending,
-            openai_key,
-        ) {
-            eprintln!("fusor: {line}");
-        }
-    }
-    output::exit_code(&outcome, report.as_ref())
+    let result = FinalOutput {
+        id,
+        duration_ms,
+        summary: &summary,
+        prices: &prices,
+        lead: &model,
+        max_wait,
+        ended_at,
+        lead_on_plan,
+    };
+    let stdout = std::io::stdout().lock();
+    print_result(format, &outcome, result, &run, stdout, |line| {
+        eprintln!("{line}")
+    })
 }
 
 /// The merges the session `id`'s journal records with no landing to cover them, as `fusor
@@ -1274,16 +1250,27 @@ fn summarize(summary: Result<Summary, StoreError>, run: &SpendMeter) -> Summary 
     }
 }
 
+struct FinalOutput<'a> {
+    id: SessionId,
+    duration_ms: u64,
+    summary: &'a Summary,
+    prices: &'a PriceTable,
+    lead: &'a ModelRef,
+    max_wait: Duration,
+    ended_at: Timestamp,
+    lead_on_plan: bool,
+}
+
 fn print_result(
     format: OutputFormat,
     outcome: &TurnOutcome,
-    id: &SessionId,
-    duration_ms: u64,
-    summary: &Summary,
-    prices: &PriceTable,
+    result: FinalOutput<'_>,
     run: &RunInfo<'_>,
-) {
-    let mut stdout = std::io::stdout().lock();
+    mut stdout: impl Write,
+    mut say: impl FnMut(&str),
+) -> u8 {
+    let (id, duration_ms) = (result.id, result.duration_ms);
+    let (summary, prices) = (result.summary, result.prices);
     match format {
         OutputFormat::Text => {
             if let TurnOutcome::Completed { text } = outcome {
@@ -1291,14 +1278,50 @@ fn print_result(
             }
         }
         OutputFormat::Json | OutputFormat::StreamJson => {
-            let v = output::result_json(format, outcome, id, duration_ms, summary, prices, run);
+            let v = output::result_json(format, outcome, &id, duration_ms, summary, prices, run);
             let _ = writeln!(stdout, "{v}");
         }
     }
     let _ = stdout.flush();
     if !matches!(outcome, TurnOutcome::Completed { .. }) {
-        eprintln!("fusor: session {id}: {}", output::describe(outcome));
+        let reason = output::describe(outcome);
+        say(&format!("fusor: session {id}: {reason}"));
     }
+    drop(stdout);
+    say(&output::cost_line(summary, prices));
+    if let Some(note) = output::budget_note(outcome, result.lead_on_plan) {
+        say(&format!("fusor: {note}"));
+    }
+    if let Some(view) = run.plan_stop {
+        let line = output::plan_stop_line(view, run.openai_key, &id);
+        say(&format!("fusor: {line}"));
+    }
+    if let TurnOutcome::Paused { class } = outcome
+        && (!result.lead_on_plan || PlanCause::of(class).is_none())
+    {
+        let line = output::pause_line(
+            class,
+            result.lead.provider,
+            &result.lead.model,
+            result.max_wait,
+            result.ended_at,
+            result.lead_on_plan,
+        );
+        say(&format!("fusor: {line}"));
+    }
+    if let Some(r) = run.report {
+        for line in report_notes(
+            LaunchMode::Print,
+            r,
+            run.landings,
+            &id.tag(),
+            run.pending,
+            run.openai_key,
+        ) {
+            say(&format!("fusor: {line}"));
+        }
+    }
+    output::exit_code(outcome, run.report)
 }
 
 /// Cancels `cancel` on the first SIGINT or SIGTERM, and exits 130 at once on a second.
@@ -1397,6 +1420,190 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    mod final_output {
+        use super::*;
+        use OutputFormat::{Json, StreamJson, Text};
+        use fusor_protocol::{ErrorClass, task::TaskId};
+        use fusor_supervisor::PlanStopReport;
+
+        fn render(
+            format: OutputFormat,
+            lead: TurnOutcome,
+            report: Option<&RunReport>,
+            on_plan: bool,
+            interrupted: bool,
+        ) -> (String, String, u8) {
+            let prices = fusor_provider::pricing::load_price_table(
+                r#"{"as_of":"2000-02-29","source":"test","models":{}}"#,
+                None,
+            )
+            .unwrap();
+            let (outcome, stop) =
+                output::run_outcome(lead, interrupted, on_plan, report, SignInFix::Reconsent);
+            let run = RunInfo {
+                delegation: report.map_or("off: --no-delegate", |_| "on"),
+                profile: "test",
+                approve_exec_config: false,
+                report,
+                plan_stop: stop.as_ref(),
+                openai_key: false,
+                landings: &[],
+                pending: &[],
+            };
+            let result = FinalOutput {
+                id: "019f1249-592a-7522-8f05-01ca8dd70bf6".parse().unwrap(),
+                duration_ms: 42,
+                summary: &Summary::default(),
+                prices: &prices,
+                lead: &ModelRef {
+                    provider: ProviderId::OpenAi,
+                    model: "gpt-6-luna".into(),
+                },
+                max_wait: Duration::ZERO,
+                ended_at: Timestamp::now(),
+                lead_on_plan: on_plan,
+            };
+            let (mut stdout, mut stderr) = (Vec::new(), String::new());
+            let code = print_result(format, &outcome, result, &run, &mut stdout, |line| {
+                stderr.push_str(line);
+                stderr.push('\n');
+            });
+            (String::from_utf8(stdout).unwrap(), stderr, code)
+        }
+
+        // Captured from a27c8ef with the fixed session, prices and duration above.
+        fn check_metered_pause(task: bool) {
+            const COST: &str = "fusor: cost $0; prices as of 2000-02-29 (estimate may be stale)\n";
+            const COMMON: &str = concat!(
+                r#""session_id":"019f1249-592a-7522-8f05-01ca8dd70bf6","num_turns":null,"#,
+                r#""duration_ms":42,"total_cost_usd":0.0,"usage":null,"fusor":{"total_cost_usd":"0","#,
+                r#""model_usage":null,"cost_by_model":null,"prices_as_of":"2000-02-29","#,
+                r#""prices":{"as_of":"2000-02-29","stale":true},"outcome":"#,
+            );
+            for (class, name, fix) in [
+                (ErrorClass::SignInEnded, "sign_in_ended", "run fusor login"),
+                (
+                    ErrorClass::PlanLimit,
+                    "plan_limit",
+                    "buy usage at https://chatgpt.com/settings/usage, or set sidekick.model",
+                ),
+            ] {
+                let report = task.then(|| RunReport {
+                    paused: vec![(TaskId(3), class.clone())],
+                    ..RunReport::default()
+                });
+                let (o, text, err, code, json) = if task {
+                    let json = concat!(
+                        r#"{"type":"result","subtype":"success","is_error":false,"result":"done","#,
+                        r#"<common>{"kind":"completed","exit_code":7,"needs_you":true,"left":{"parked":[],"#,
+                        r#""queued":[],"paused":[{"task":"t3","error_class":"<name>","fix":"<fix>"}],"#,
+                        r#""landings":[],"pending":[],"final_gates_failed":false,"final_refused":null,"#,
+                        r#""stopped":false}},"landed":[],"held":[],"sidekick_usd":null,"delegation":"on","#,
+                        r#""profile":"test","approve_exec_config":false}}"#,
+                        "\n",
+                    );
+                    let done = TurnOutcome::Completed {
+                        text: "done".into(),
+                    };
+                    let err = format!("{COST}fusor: task t3 paused: {name}; {fix}\n");
+                    (done, "done\n", err, 7, json)
+                } else {
+                    let json = concat!(
+                        r#"{"type":"result","subtype":"error_during_execution","is_error":true,"#,
+                        r#""result":"paused until you act (<name>)",<common>{"kind":"paused","exit_code":4,"#,
+                        r#""error_class":"<name>"},"landed":[],"held":[],"sidekick_usd":null,"#,
+                        r#""delegation":"off: --no-delegate","profile":"test","approve_exec_config":false}}"#,
+                        "\n",
+                    );
+                    let err = format!(
+                        "fusor: session 019f1249-592a-7522-8f05-01ca8dd70bf6: \
+                         paused until you act ({name})\n{COST}fusor: paused: {name}; {fix}\n"
+                    );
+                    (TurnOutcome::Paused { class }, "", err, 4, json)
+                };
+                let json = json
+                    .replace("<common>", COMMON)
+                    .replace("<name>", name)
+                    .replace("<fix>", fix);
+                for (format, expected) in [(Text, text), (Json, &json), (StreamJson, &json)] {
+                    let (stdout, stderr, exit) =
+                        render(format, o.clone(), report.as_ref(), false, false);
+                    assert_eq!(exit, code);
+                    assert_eq!(stdout, expected);
+                    assert_eq!(stderr, err);
+                }
+            }
+        }
+
+        #[test]
+        fn metered_lead_with_a_plan_class_keeps_the_base_output_and_exit() {
+            check_metered_pause(false);
+        }
+
+        #[test]
+        fn metered_task_with_a_plan_class_keeps_the_base_output_and_exit() {
+            check_metered_pause(true);
+        }
+
+        fn paused_task() -> RunReport {
+            RunReport {
+                paused: vec![(TaskId(3), ErrorClass::PlanLimit)],
+                plan_paused: vec![TaskId(3)],
+                plan_access: Some(PlanStopReport {
+                    cause: PlanCause::PlanLimit,
+                    tasks: vec![(TaskId(3), PlanCause::PlanLimit)],
+                }),
+                ..RunReport::default()
+            }
+        }
+
+        #[test]
+        fn a_task_stop_keeps_the_leads_budget_or_metered_pause_message() {
+            let r = paused_task();
+            let (_, budget, _) = render(Text, TurnOutcome::BudgetReached, Some(&r), true, false);
+            assert!(budget.contains("the dollar budget is used up; plan turns are stopped too"));
+            assert!(!budget.contains("carrying on"));
+            let lead = TurnOutcome::Paused {
+                class: ErrorClass::SignInEnded,
+            };
+            let (_, pause, _) = render(Text, lead, Some(&r), false, false);
+            assert!(pause.ends_with("fusor: paused: sign_in_ended; run fusor login\n"));
+            assert!(!pause.contains("carrying on"));
+        }
+
+        #[test]
+        fn a_late_interrupt_keeps_the_leads_own_plan_stop_and_exits_130() {
+            let report = paused_task();
+            let lead = TurnOutcome::Paused {
+                class: ErrorClass::SignInEnded,
+            };
+            let (stdout, stderr, code) = render(Json, lead, Some(&report), true, true);
+            let result: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(code, 130);
+            assert_eq!(result["fusor"]["outcome"]["kind"], "interrupted");
+            assert_eq!(result["fusor"]["outcome"]["exit_code"], 130);
+            assert_eq!(
+                result["fusor"]["plan_access"],
+                json!({
+                    "stopped":"plan_limit","tasks":["t3"],
+                    "also":{"stopped":"sign_in_ended","tasks":[],"lead":true}
+                })
+            );
+            assert!(stderr.contains("task t3 is paused."));
+            assert!(stderr.ends_with(
+                " Also: ChatGPT sign-in ended; the lead is paused. For that: run fusor login --reconsent.\n"
+            ));
+            assert!(!stderr.contains("carrying on"));
+
+            let done = TurnOutcome::Completed {
+                text: "done".into(),
+            };
+            let (_, stderr, code) = render(Text, done, Some(&report), true, true);
+            assert_eq!(code, 130);
+            assert!(!stderr.contains("carrying on"));
+        }
+    }
 
     mod choose_models {
         use std::fs;

@@ -190,10 +190,17 @@ pub fn parked_line(r: &RunReport) -> Option<String> {
 pub fn paused_task_lines(r: &RunReport, key: bool, print: bool) -> Vec<String> {
     r.paused
         .iter()
-        .filter(|(_, c)| !print || PlanCause::of(c).is_none())
-        .map(|(task, c)| {
-            let fix = hint(c, r.plan_paused.contains(task), key);
-            format!("task {task} paused: {}; {fix}", class_name(c))
+        .filter_map(|(task, c)| {
+            let on_plan = r.plan_paused.contains(task);
+            if print
+                && on_plan
+                && let (Some(stops), Some(cause)) = (&r.plan_access, PlanCause::of(c))
+                && stops.tasks.contains(&(*task, cause))
+            {
+                return None;
+            }
+            let fix = hint(c, on_plan, key);
+            Some(format!("task {task} paused: {}; {fix}", class_name(c)))
         })
         .collect()
 }
@@ -205,13 +212,44 @@ pub enum SignInFix {
     OtherAccount,
 }
 
+impl SignInFix {
+    fn remedy(self) -> &'static str {
+        match self {
+            Self::Login => "run fusor login",
+            Self::Reconsent => "run fusor login --reconsent",
+            Self::OtherAccount => {
+                "start a new session to use the account ChatGPT is signed in to now"
+            }
+        }
+    }
+}
+
 /// All stops in this run, including tasks the lead later cancelled.
 pub struct PlanStopView {
     cause: PlanCause,
     /// Task, its cause and whether it is still paused.
     tasks: Vec<(TaskId, PlanCause, bool)>,
     lead: Option<PlanCause>,
+    completed: bool,
     sign_in: SignInFix,
+}
+
+/// A signal during shutdown changes the result, but the lead's stop still happened.
+pub fn run_outcome(
+    lead: TurnOutcome,
+    interrupted: bool,
+    lead_on_plan: bool,
+    r: Option<&RunReport>,
+    sign_in: SignInFix,
+) -> (TurnOutcome, Option<PlanStopView>) {
+    let mut stop = plan_stop(&lead, lead_on_plan, r, sign_in);
+    if interrupted {
+        if let Some(view) = &mut stop {
+            view.completed = false;
+        }
+        return (TurnOutcome::Interrupted, stop);
+    }
+    (lead, stop)
 }
 
 pub fn plan_stop(
@@ -238,6 +276,7 @@ pub fn plan_stop(
         cause,
         tasks,
         lead,
+        completed: matches!(o, TurnOutcome::Completed { .. }),
         sign_in,
     })
 }
@@ -291,7 +330,7 @@ impl PlanStopView {
         }
         if self.lead == Some(cause) {
             parts.push("the lead is paused".into());
-        } else if self.lead.is_none() && cause == self.cause {
+        } else if self.completed && cause == self.cause {
             parts.push("the lead is carrying on without the sidekick".into());
         }
         parts.join(" and ")
@@ -320,16 +359,7 @@ pub fn plan_stop_line(v: &PlanStopView, key: bool, id: &SessionId) -> String {
                 }
                 ("plan limit reached", fix)
             }
-            PlanCause::SignInEnded => {
-                let fix = match v.sign_in {
-                    SignInFix::Login => "run fusor login",
-                    SignInFix::Reconsent => "run fusor login --reconsent",
-                    SignInFix::OtherAccount => {
-                        "start a new session to use the account ChatGPT is signed in to now"
-                    }
-                };
-                ("sign-in ended", fix.to_owned())
-            }
+            PlanCause::SignInEnded => ("sign-in ended", v.sign_in.remedy().to_owned()),
         };
         if cause == v.cause
             && !(cause == PlanCause::SignInEnded && v.sign_in == SignInFix::OtherAccount)
@@ -435,7 +465,11 @@ fn left_json(r: &RunReport, tag: &str, run: &RunInfo<'_>) -> Value {
         .paused
         .iter()
         .map(|(task, c)| {
-            let fix = hint(c, r.plan_paused.contains(task), run.openai_key);
+            let on_plan = r.plan_paused.contains(task);
+            let fix = match (c, on_plan, run.plan_stop) {
+                (ErrorClass::SignInEnded, true, Some(v)) => v.sign_in.remedy().to_owned(),
+                _ => hint(c, on_plan, run.openai_key),
+            };
             json!({"task": task.to_string(), "error_class": class_name(c), "fix": fix})
         })
         .collect();
@@ -759,6 +793,66 @@ mod tests {
                  without the sidekick. To use the sidekick again: {remedy}"
             );
             assert_line(&v, true, &line);
+        }
+    }
+
+    #[test]
+    fn an_ended_sign_in_gives_the_same_fix_in_json_and_on_stderr() {
+        let mut r = stopped(&[(3, PlanLimit), (5, SignInEnded)]);
+        // A metered task with the same class must keep its own hint.
+        r.paused.push((TaskId(7), ErrorClass::SignInEnded));
+        assert_eq!(
+            paused_task_lines(&r, true, true),
+            ["task t7 paused: sign_in_ended; run fusor login"]
+        );
+        let o = completed();
+        let fixes = |stop: Option<&PlanStopView>| {
+            let result = printed(&o, Some(&r), stop, true);
+            result["fusor"]["outcome"]["left"]["paused"].clone()
+        };
+        assert_eq!(fixes(None)[1]["fix"], "run fusor login");
+        for (fix, expected) in [
+            (SignInFix::Login, "run fusor login"),
+            (SignInFix::Reconsent, "run fusor login --reconsent"),
+            (
+                SignInFix::OtherAccount,
+                "start a new session to use the account ChatGPT is signed in to now",
+            ),
+        ] {
+            let v = plan_stop(&o, false, Some(&r), fix).unwrap();
+            let paused = fixes(Some(&v));
+            assert_eq!(paused[1]["fix"], expected);
+            assert_eq!(paused[2]["fix"], "run fusor login");
+            assert!(plan_stop_line(&v, true, &id()).ends_with(&format!("For that: {expected}.")));
+        }
+    }
+
+    #[test]
+    fn a_task_stop_says_the_lead_carried_on_only_for_a_completed_turn() {
+        use TurnOutcome::*;
+        let r = stopped(&[(3, PlanLimit)]);
+        for o in [
+            completed(),
+            BudgetReached,
+            Interrupted,
+            Paused {
+                class: ErrorClass::SpendCap,
+            },
+            Failed {
+                class: ErrorClass::Invalid,
+            },
+            MaxTurns,
+            Refused,
+            Truncated,
+            Reported { report: json!({}) },
+        ] {
+            let v = plan_stop(&o, true, Some(&r), SignInFix::Login).unwrap();
+            let line = plan_stop_line(&v, false, &id());
+            assert_eq!(
+                line.contains("the lead is carrying on without the sidekick"),
+                matches!(o, Completed { .. }),
+                "{o:?}: {line}"
+            );
         }
     }
 
