@@ -69,10 +69,26 @@ of the list. Fusor offers your own pair in its place.
 
 Fusor skips the question when no pair can run, with `--model` or
 `--sidekick-model`, on resume, after `/clear`, and in print mode (`-p`).
+It is asked only on a terminal that can draw it: not when the error output
+is redirected, and not when `TERM` is unset, empty or `dumb`. There the chat
+starts with the pair your keys give and saves nothing. On such a terminal the
+question about a model that cannot run is not asked either: Fusor prints the
+reason in one line and exits with code 2.
+
+With only an OpenAI key no pair can run, so this question is not asked.
+The question about a model that cannot run offers GPT-6 Luna alone at each
+launch. To make that your default, set `lead.model` to `openai:gpt-6-luna`
+in `~/.fusor/settings.json`.
 
 The chat and `fusor setup` both keep other settings and the file's existing
-permissions. They follow a link to its target and replace the file in one
-rename. A new file gets mode 0600 in a directory created with mode 0700.
+permissions. They follow a link to its target, whatever file that is, and
+replace the file in one rename. A link that names no file is replaced by a
+new file. A new file gets mode 0600 in a directory created with mode 0700.
+The file is rewritten as plain JSON: its keys keep their values, but not
+their order or spacing, a key written twice is kept once, and a number too
+large to hold exactly is rewritten. If `lead` or `sidekick` is there and is
+not an object, nothing is written and Fusor says the file is not a JSON
+object.
 If saving fails, the chat still uses your choice and tells you why it
 couldn't save it. Set `FUSOR_HOME` to use a directory other than `~/.fusor`.
 
@@ -83,7 +99,16 @@ couldn't save it. Set `FUSOR_HOME` to use a directory other than `~/.fusor`.
 skips it; `--non-interactive` never asks), and tests each key. When a stored key
 is refused, it asks for a replacement (Enter keeps the stored one). It writes
 the pairing to `lead.model` and `sidekick.model` in `~/.fusor/settings.json`
-and prints where code will be sent. Keys you type are saved to
+and prints where code will be sent.
+
+Setup keeps a model you have saved there when it can run: its provider has a
+working key, it has a price, and this build supports its provider. With both
+models kept, setup says `Keeping your saved models` and leaves the file as it
+is. It writes the recommended model only for a role that is missing or cannot
+run, and says which saved model it replaced and why. To change a saved model,
+edit `lead.model` or `sidekick.model` in the file.
+
+Keys you type are saved to
 `credentials.json` with mode 0600; keys from the environment are never saved,
 and Fusor refuses to read the file if group or others can. If setup cannot
 save a key you typed, it says why and exits with code 1.

@@ -10,8 +10,23 @@ Entries are written for people who use Fusor or script against it.
 - A new chat offers to save a lead and sidekick when either default is
   missing. Each pair shows its destinations and list rates. Fusor asks
   again before adding a destination. Press Esc to decide on a later launch.
+  With `TERM` unset, empty or `dumb` Fusor does not ask this, and the chat
+  starts with the pair your keys give. On such a terminal a model that cannot
+  run stops the launch with one line and exit 2, where it used to draw a
+  question.
 - The chat and `fusor setup` create `~/.fusor/settings.json` with mode 0600
-  and keep the permissions of an existing file.
+  and keep the permissions of an existing file. A `lead` or `sidekick` in it
+  that is not an object is no longer replaced: nothing is written, and Fusor
+  says the file is not a JSON object.
+- `fusor setup` keeps a saved `lead.model` and `sidekick.model` that can run
+  with your keys, says so in one line and leaves the file as it is. It writes
+  the recommended model only for a role that is missing or cannot run, and
+  says which saved model it replaced and why. Before, it wrote the recommended
+  pair every time.
+- A hangup during a chat, such as closing the terminal window, now ends the
+  chat as SIGTERM does: the terminal is restored and Fusor exits 130. Before,
+  the signal killed it. Closing the terminal during a turn no longer ends in
+  a panic.
 - When an interactive launch finds no provider key, Fusor asks for one with
   hidden input. You can retry a refused key or press Enter to skip it. A
   named lead can now work alone when your keys give no default sidekick.
