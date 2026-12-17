@@ -1295,3 +1295,132 @@ fn closing_the_terminal_during_a_turn_ends_the_chat_with_130_and_no_panic() {
     // 101 is a panic.
     assert_eq!(status.exit_code(), 130);
 }
+
+/// A launch waiting at the defaults question, or at the question that follows a row with
+/// a new destination, with the settings file's bytes as they were.
+struct AtDefaults {
+    rig: Rig,
+    restored: Box<dyn Fn(&Rig) -> bool>,
+    before: Vec<u8>,
+    mocks: (Mock, Mock),
+    _tty: fs::File,
+}
+
+fn at_defaults(confirm: bool) -> AtDefaults {
+    let mocks = (mock(false), mock(false));
+    let settings = if confirm {
+        json!({"sidekick":{"model":"anthropic:claude-haiku-5-5"}})
+    } else {
+        json!({})
+    };
+    let home = home_with_mocks(settings, &mocks.0, &mocks.1);
+    let cmd = CommandBuilder::new(fusor());
+    let mut env = vec![KEY, NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let first = if confirm {
+        env.push(("OPENAI_API_KEY", "sk-FAKE-openai"));
+        "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 3 move."
+    } else {
+        DEFAULTS_FOOTER_2
+    };
+    let (mut rig, restored, tty) = held_open(home, cmd, &["--trust"], &env, first);
+    let before = settings_bytes(&rig);
+    if confirm {
+        rig.send("1");
+        rig.see("❯ 1. Opus 5.5 ✦ GPT-6 Luna");
+        rig.send("\r");
+        rig.see("Opus 5.5 ✦ GPT-6 Luna sends code to OpenAI as well as Anthropic.");
+        rig.see("No row is marked. Press ↑ ↓ or 1 to 2, then Enter.");
+    }
+    AtDefaults {
+        rig,
+        restored: Box::new(restored),
+        before,
+        mocks,
+        _tty: tty,
+    }
+}
+
+#[test]
+fn a_signal_at_the_defaults_question_restores_the_terminal_saves_nothing_and_exits() {
+    for confirm in [false, true] {
+        for (signal, code) in [("-TERM", 130), ("-HUP", 129)] {
+            let mut at = at_defaults(confirm);
+            assert!(!(at.restored)(&at.rig));
+            at.rig.process.signal(signal);
+            exits(&mut at.rig, code);
+            let rig = &at.rig;
+            assert!((at.restored)(rig), "{signal} {confirm}: {}", stty(rig));
+            assert!(!rig.parser.screen().hide_cursor(), "{signal} {confirm}");
+            assert_eq!(settings_bytes(rig), at.before, "{signal} {confirm}");
+            for said in ["Saved to", "ready (", "No default saved"] {
+                assert!(!rig.output.contains(said), "{signal}: {}", rig.output);
+            }
+            assert!(!rig.home.path().join(".fusor/sessions").exists());
+            assert!(at.mocks.0.got_nothing() && at.mocks.1.got_nothing());
+        }
+    }
+}
+
+// In a window that cannot show the whole question no key answers it. Once the window
+// shows it, the rows get their own quiet second, and then Enter saves.
+#[test]
+fn the_defaults_question_in_a_tiny_window_is_answered_only_once_it_is_whole() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("--trust");
+    let mut rig = Rig::start_command(open_size(30, 5), None, home, project, cmd, &[KEY], "wider");
+    let before = settings_bytes(&rig);
+    assert!(!rig.screen().contains("Opus"), "{}", rig.screen());
+    rig.settle(Duration::from_millis(1200));
+    rig.send("\r");
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("Saved to"), "{}", rig.output);
+    assert_eq!(settings_bytes(&rig), before);
+    rig.resize(100, 24);
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.see("keys active in a moment");
+    rig.wait_for("active keys", |r| {
+        let screen = r.screen();
+        screen.contains(DEFAULTS)
+            && screen.contains("❯ 1. Opus 5.5 ✦ Haiku 5.5")
+            && !screen.contains("keys active in a moment")
+    });
+    rig.send("\r");
+    rig.see("ready (");
+    assert!(rig.output.contains("Saved to ~/.fusor/settings.json: lead"));
+    rig.quit();
+    assert_eq!(
+        settings_value(&rig)["sidekick"]["model"],
+        "anthropic:claude-haiku-5-5"
+    );
+    assert!(!rig.parser.screen().hide_cursor());
+}
+
+// A write that fails on a real terminal: the line names what is wrong, the file is left
+// whole and the chat opens with the pair that was picked.
+#[test]
+fn a_pick_that_cannot_be_saved_says_why_and_the_chat_opens_with_it() {
+    let home = Rig::home(false, vec![]);
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        r#"{"launchBanner":"off","lead":"opus"}"#,
+    )
+    .unwrap();
+    let cmd = CommandBuilder::new(fusor());
+    let env = [KEY, NO_PAUSE];
+    let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, DEFAULTS_FOOTER_2);
+    let before = settings_bytes(&rig);
+    rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+    rig.send("\r");
+    rig.see("ready (");
+    let line = "Not saved: lead in ~/.fusor/settings.json is not an object. Fix or remove it, and \
+                Fusor will ask again next time.";
+    assert_eq!(rig.output.matches(line).count(), 1, "{}", rig.output);
+    assert!(!rig.output.contains("Saved to"), "{}", rig.output);
+    rig.send("/status\r");
+    rig.see("code goes to: anthropic (lead claude-opus-5-5)");
+    leave_chat(&mut rig);
+    assert!(restored(&rig), "{}", stty(&rig));
+    assert_eq!(settings_bytes(&rig), before);
+}
