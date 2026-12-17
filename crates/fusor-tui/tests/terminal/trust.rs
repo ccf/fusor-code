@@ -36,6 +36,60 @@ fn an_interrupt_before_the_chat_restores_the_terminal_and_exits_130() {
     assert_eq!(rig.master.get_termios().unwrap(), original);
 }
 
+/// The flags `Rig::launch` passes, so a bare launch reaches the chat.
+const CHAT: [&str; 4] = [
+    "--trust",
+    "--no-delegate",
+    "--model",
+    "anthropic:claude-opus-5-5",
+];
+
+// After a chat ends its own handler still has the signals: the first one only cancels,
+// so the work after the chat (the summary, the plan's end) runs and the chat's exit
+// code stands. The listener for the time before a chat must not be armed there.
+#[test]
+fn one_interrupt_after_the_last_chat_ends_leaves_its_exit_alone() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &CHAT,
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_HOLD_AFTER_CHAT_MS", "1500"),
+        ],
+        "ready (",
+    );
+    rig.send("\x04");
+    rig.see("[rig after chat]");
+    // The terminal is cooked again, so byte 3 is SIGINT.
+    rig.send("\x03");
+    rig.wait_for_exit(0);
+}
+
+#[test]
+fn an_interrupt_before_the_next_chat_exits_130() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &CHAT,
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_HOLD_BEFORE_CHAT_MS", "2000"),
+        ],
+        "ready (",
+    );
+    rig.send("/clear\r");
+    rig.wait_for("the second launch", |rig| {
+        rig.output.matches("[rig before chat]").count() == 2
+    });
+    rig.send("\x03");
+    rig.wait_for_exit(130);
+}
+
 #[test]
 fn a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);

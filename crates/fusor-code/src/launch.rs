@@ -542,21 +542,24 @@ async fn prepare_resuming(
     // Listening before any session or sidekick exists, so an early signal still ends the
     // run cleanly. Only the handler cancels this token: a normal end never does (Ruling 64).
     let cancel = CancellationToken::new();
-    if let Some(asker) = asker {
-        #[cfg(all(feature = "test-rig", debug_assertions))]
-        if let Some(ms) = launch
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if asker.is_some()
+        && let Some(ms) = launch
             .env
             .get("FUSOR_RIG_HOLD_BEFORE_CHAT_MS")
             .and_then(|s| s.parse().ok())
-        {
-            eprintln!("[rig before chat]");
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-        }
-        asker.pre.hand_over();
+    {
+        eprintln!("[rig before chat]");
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
     }
     if let Err(e) = cancel_on_signals(cancel.clone()) {
         eprintln!("fusor: cannot listen for signals: {e}");
         return Err(exit::FAILED);
+    }
+    // Only once the chat's handler is listening: a failure above still exits under the
+    // pre-chat listener.
+    if let Some(asker) = asker {
+        asker.pre.hand_over();
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
     for p in &used {

@@ -106,7 +106,12 @@ pub fn run(mut args: RunArgs) -> u8 {
         ));
         first_chat = false;
         match next {
-            Some(next) => target = next,
+            Some(next) => {
+                // The ended chat's work is done. The picker and the next launch are
+                // covered by the pre-chat listener again.
+                pre.take_back();
+                target = next;
+            }
             None => break code,
         }
     };
@@ -282,7 +287,17 @@ async fn chat(
         }),
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
-    pre.take_back();
+    // The chat's own handler keeps the signals through everything below, as it did before
+    // the pre-chat listener existed: one signal here only cancels. `run` takes the listener
+    // back, and only when another launch follows.
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if let Some(ms) = std::env::var("FUSOR_RIG_HOLD_AFTER_CHAT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        eprintln!("[rig after chat]");
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
     let next = next(end.clear, end.resume);
     if next.is_some() {
         // The launch flag is spent. Carry the live mode as a floor, so the
