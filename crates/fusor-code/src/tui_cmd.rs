@@ -278,6 +278,7 @@ async fn chat(
     pending: &mut PendingWork,
     first_chat: bool,
 ) -> (u8, Option<Target>) {
+    pre.first_chat = first_chat;
     let prepared = match resume {
         Some(id) => launch::prepare_resumed(args, id, Some(Asker { pre, input })).await,
         None => launch::prepare(args, LaunchMode::Interactive, Some(Asker { pre, input })).await,

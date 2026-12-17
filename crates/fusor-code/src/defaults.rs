@@ -560,6 +560,7 @@ mod tests {
         recorded: Option<ModelRef>,
         delegate: bool,
         first_chat: bool,
+        draws: bool,
     }
 
     impl Chat {
@@ -583,6 +584,7 @@ mod tests {
                 recorded: None,
                 delegate: true,
                 first_chat: true,
+                draws: true,
             }
         }
 
@@ -607,6 +609,7 @@ mod tests {
                 prices: &self.prices,
                 may_delegate: self.delegate,
                 recorded: self.recorded.as_ref(),
+                draws: self.draws,
             };
             self.io.answers = answers.into_iter().collect();
             let settled = with_defaults(
@@ -844,6 +847,12 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
         chat.recorded = None;
         chat.first_chat = false;
         chat.run([]).await.unwrap();
+        // A terminal that cannot draw the question (TERM unset, empty or `dumb`).
+        chat.first_chat = true;
+        chat.draws = false;
+        let models = chat.run([]).await.unwrap();
+        assert_eq!(models.sidekick.unwrap().to_string(), HAIKU);
+        assert!(chat.io.lines.is_empty());
         assert!(chat.io.questions.is_empty());
         assert!(!chat.home.path().join(SETTINGS).exists());
     }

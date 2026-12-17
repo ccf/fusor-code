@@ -100,8 +100,9 @@ fn broad_refusal(folder: &Path, home: &Path, cwd: &Path) -> Option<(u8, String)>
 }
 
 /// A terminal that says it cannot place the cursor is never asked: the question could not
-/// be drawn, and the launch would wait on it for ever.
-fn can_ask(term: Option<&str>) -> bool {
+/// be drawn, and the launch would wait on it for ever. The launch question and the
+/// defaults question keep to this too.
+pub(crate) fn can_ask(term: Option<&str>) -> bool {
     !matches!(term, None | Some("" | "dumb"))
 }
 

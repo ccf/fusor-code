@@ -674,9 +674,9 @@ async fn prepare_resuming(
             prices: &prices,
             may_delegate,
             recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
+            draws: first_run::can_ask(launch.env.get("TERM").map(String::as_str)),
         };
-        // The chat carries a mode floor into every /clear and /resume.
-        let first_chat = args.mode_floor.is_none();
+        let first_chat = asker.pre.first_chat;
         let (models, note) =
             crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
                 .await?;

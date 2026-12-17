@@ -19,6 +19,8 @@ pub(crate) struct Prechat {
     signals: Signals,
     pub folder: Option<crate::first_run::Folder>,
     pub models: Option<crate::launch_plan::Answered>,
+    /// Whether the chat being launched is this process's first. The chat's loop sets it.
+    pub first_chat: bool,
 }
 
 /// An unattended launch has no asker.
@@ -89,6 +91,7 @@ impl Prechat {
             signals,
             folder: None,
             models: None,
+            first_chat: true,
         })
     }
 

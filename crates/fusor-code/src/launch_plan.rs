@@ -279,13 +279,18 @@ pub(crate) async fn with_defaults(
 ) -> Result<(Models, Option<DelegationNote>), u8> {
     let (models, note) = settle(io, ctx, access, plan_for).await?;
     if !first_chat
+        || !ctx.draws
         || ctx.recorded.is_some()
         || ctx.flags != (None, None)
         || (ctx.settings.lead_model().is_some() && ctx.settings.sidekick_model().is_some())
     {
         return Ok((models, note));
     }
-    let prices = ctx.prices.as_ref().map_err(|_| exit::USAGE)?;
+    // Nothing settles without the price table, so it is there. If it were not, there
+    // would be no rates to show and so no question.
+    let Ok(prices) = ctx.prices.as_ref() else {
+        return Ok((models, note));
+    };
     let Some(pair) =
         crate::defaults::ask_defaults(io, &ctx, &models, &access.0.available(), prices).await?
     else {
@@ -358,6 +363,12 @@ async fn settle(
         let only = match planned {
             Plan::Run(models) => return Ok((models, None)),
             Plan::LeadAlone(models) => return Ok((models, Some(LEAD_ALONE))),
+            // The question cannot be drawn here, so the launch stops as one that cannot
+            // ask does, with the same line.
+            Plan::Cannot(c) if !access.0.available().is_empty() && !ctx.draws => {
+                io.say(&format!("fusor: {}", c.today));
+                return Err(exit::USAGE);
+            }
             Plan::Cannot(c) if !access.0.available().is_empty() => {
                 let prices = ctx.prices.as_ref().map_err(|e| {
                     io.say(&format!("fusor: {e}"));
@@ -449,6 +460,10 @@ pub(crate) struct Interactive<'a> {
     pub prices: &'a Result<PriceTable, String>,
     pub may_delegate: bool,
     pub recorded: Option<&'a ModelRef>,
+    /// Whether this terminal can draw a question (`first_run::can_ask`). Where it cannot,
+    /// neither the launch question nor the defaults question is asked. The key step
+    /// draws nothing and is still offered.
+    pub draws: bool,
 }
 
 /// The actual models offered in one row, kept across chats.
@@ -921,6 +936,7 @@ mod tests {
         lead: Option<&'static str>,
         recorded: Option<ModelRef>,
         prices: Result<PriceTable, String>,
+        draws: bool,
     }
 
     impl Chat {
@@ -950,6 +966,7 @@ mod tests {
                 },
                 lead: None,
                 recorded: None,
+                draws: true,
             }
         }
 
@@ -971,6 +988,7 @@ mod tests {
                 prices,
                 may_delegate: true,
                 recorded: self.recorded.as_ref(),
+                draws: self.draws,
             };
             settle(&mut self.io, ctx, &mut self.access, |keys| {
                 plan(
@@ -1019,6 +1037,22 @@ mod tests {
             assert_eq!(chat.access.0.get(Anthropic), Some(KEY));
             assert_eq!(chat.access.1.known_hits(KEY)[0].kind, "ANTHROPIC_API_KEY");
         }
+    }
+
+    // TERM unset, empty or `dumb`: the launch question cannot be drawn, so the launch
+    // stops with the line it prints when it cannot ask. The key step draws nothing.
+    #[tokio::test]
+    async fn a_terminal_that_cannot_draw_is_not_asked_the_launch_question() {
+        let mut chat = Chat::new(&[Anthropic], &[]);
+        chat.file(SAVED, json!({"lead":{"model":"openai:gpt-6-luna"}}));
+        chat.draws = false;
+        chat.stopped("fusor: missing openai").await;
+        assert!(chat.io.questions.is_empty());
+
+        let mut chat = Chat::new(&[], &[KEY, "", ""]);
+        chat.draws = false;
+        assert!(chat.run().await.is_ok());
+        assert_eq!(chat.io.prompts.len(), 3);
     }
 
     #[tokio::test]

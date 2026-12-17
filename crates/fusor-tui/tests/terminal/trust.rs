@@ -469,7 +469,7 @@ fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
 }
 
 /// One commit in the rig's project, so that a launch could delegate.
-fn commit(home: &TempDir) {
+pub(super) fn commit(home: &TempDir) {
     let made = Command::new("git")
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
