@@ -111,9 +111,16 @@ Other flags that matter for an unattended run:
   your home directory, its parents or `/`. A mismatch or missing path
   exits 2. The grant still covers only the project's tree for this run.
 - `fusor trust --list` prints one line per saved path, with its coverage
-  and a `missing` or `new rules` label when applicable. `fusor trust --forget
-  [DIR]` removes the entry for that project, defaulting to the current
-  project. A grant on a parent directory still applies.
+  and a `missing`, `new rules` or `unreadable` label when applicable.
+  `fusor trust --forget [DIR]` removes the entries for DIR and for the
+  project that holds it, defaulting to the working directory, and prints one
+  line for each: `Forgot PATH.` or `PATH was not remembered.` It exits 0
+  either way. A grant on a parent directory still applies, and is named.
+- A `~/.fusor` that group or others can write, and that holds no `trust.json`,
+  no longer stops a run. The run says one `fusor: warning:` line on stderr
+  first, with the directory, its mode and `chmod 700`; exit codes are
+  unchanged. Once the directory holds a `trust.json`, the run stops with
+  exit 3 as before.
 - `fusor -p PROMPT --no-trust` runs the lead alone, even in a trusted project.
   Fusor skips the project's settings and instructions and runs no git command
   at launch. Your own settings and instructions still apply. The lead can

@@ -90,9 +90,10 @@ accept it. That includes a rule you add to your own
 `.claude/settings.local.json` during a session. `fusor trust` trusts the
 project and its subfolders on future runs without checking for new rules.
 Use `fusor trust --list` to see saved paths and what each covers.
-`fusor trust --forget [DIR]` removes trust for the project containing
-DIR (the current project by default). It tells you if a parent directory
-still grants trust. For a missing project, use its original absolute path.
+`fusor trust --forget [DIR]` removes trust for DIR and for the project
+containing it (the current project by default), and prints one line for
+each. It tells you if a parent directory still grants trust. A project
+that no longer exists can be named by its old path.
 
 For one run, `fusor --trust PATH` checks that PATH names this project or
 a parent. Fusor refuses your home directory, its parents and `/`. Even

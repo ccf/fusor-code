@@ -46,6 +46,29 @@ Entries are written for people who use Fusor or script against it.
 - If a model can't run, interactive launch offers alternatives with their
   destinations and list rates. Choose one for this session, enter a missing
   key, or quit. Fusor leaves your saved models unchanged.
+- `fusor trust --list` prints one line for each saved path: the path, whether
+  the trust covers everything below it, and `missing`, `new rules` or
+  `unreadable` when that applies. `fusor trust --forget [DIR]` removes the
+  saved trust for DIR and for the project that holds it (the working directory
+  by default), prints one line for each path it removed or did not find, and
+  says when a directory above is still trusted. A project that no longer
+  exists can be named by its old path, however it is typed. `fusor trust DIR`
+  is unchanged.
+- `--trust` takes an optional path: `fusor -p PROMPT --trust PATH` runs only
+  when PATH is this project or a directory above it, and exits 2 otherwise.
+  The grant is still this project's tree, for one run.
+- Every change to `~/.fusor/trust.json` now holds `~/.fusor/trust.lock`, so
+  two Fusor processes cannot undo each other's changes. A write waits up to
+  5 seconds for the lock and then stops with one line. Fusor makes the lock
+  file with mode 0600, and refuses one that others can read or write. A Fusor
+  build before this one takes no lock: do not change trust with both at once.
+- A `~/.fusor` that group or others can write no longer stops every launch.
+  It is refused only when it holds a `trust.json` or when Fusor is about to
+  write one, as before. With no `trust.json` in it, a launch goes on and says
+  one warning line on error output and when the chat opens, naming the
+  directory, its mode and `chmod 700`. For a script: `-p` in an untrusted
+  project there still exits 3, with the warning and the not-trusted text in
+  place of the old refusal.
 - In an untrusted project, interactive Fusor offers **Yes, for this session only**,
   **No, start without this folder's files** and **Quit**. If the project's
   settings have allow rules or a non-default permission mode, the question
