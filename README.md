@@ -70,9 +70,10 @@ or **Quit**. Wait for the keys to become active, then press Enter to trust the
 project until Fusor exits. Run `fusor trust` to trust the project and its subfolders
 on future runs.
 
-If project settings allow commands or set a non-default permission mode, Fusor
-stops instead. Review the settings before using `--trust` for one run. The
-`-p` command never asks.
+If project settings allow commands or set a non-default permission mode, or a
+project settings file cannot be read, Fusor stops instead. Review the settings
+before using `--trust` for one run. The `-p` command never asks, and neither
+does a terminal whose `TERM` is unset, empty or `dumb`.
 
 ## How it works
 

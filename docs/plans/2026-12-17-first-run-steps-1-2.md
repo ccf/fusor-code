@@ -191,7 +191,7 @@ The spec's list "Proposed with this spec, awaiting the owner" is not answered. E
 **The reader.**
 
 - **D1. The reader lives in `crates/fusor-tui/src/ask.rs`** and draws as `resume::pick` does: an inline viewport on stdout, keys from `Input`. Reason: one terminal owner and one input queue for the process; a second reader of stdin would race the first.
-- **D2. The question's text is printed first, as plain lines, and only the rows and the footer are the live region.** The text stays in the scrollback. The live region is erased at the answer and one line says what was chosen. Reason: a long question must not be cut by a short window, and the rules a person accepted stay readable above.
+- **D2. The question's text is drawn by the reader, above the rows, and counted with them** (changed in 1b-2's fix round; before, it was printed once as plain lines and only the rows and the footer were the live region). At the answer the rows and the footer are erased, the text stays, and one line says what was chosen. Reason: text printed outside the live region was lost when a resize moved or cleared that region, and the rows stayed answerable under a question nobody could read. A window too small for the whole question takes no answer (D5).
 - **D3. A key takes effect only after 50 milliseconds with no other input.** The reader holds each key. Any event that arrives within 50 milliseconds of it voids both. Reason: it is the only way to make "keys that arrive together do nothing" true of the first key of a burst too.
 - **D4. The pause is measured when Fusor receives the key.** A reader that the machine starves for more than a second could hand over a key pressed earlier. More than a second of delay on the line, as over a slow remote shell, does the same: a key pressed before the person saw the question can arrive after the pause. The typed-ahead drain and the burst rule still cover it unless it is one key alone. Reason: the kernel does not stamp keys. Noted, not fixed. **The pause starts again at every key that arrives inside it,** as the chat's prompts do, so it ends only after a second with no key. A held key and a line typed across the draw therefore answer nothing. **A repeat event never answers** and starts the pause again whenever it comes; only a press can be held or applied. **A paste** starts the pause again whenever it comes, as a repeat does. **Rows first shown by a resize** (a window too short or too narrow at the first draw, and grown later) get the pause again, and a key held from before is dropped.
 - **D5. When the window is too short for the rows, no answer is taken.** The live region says `Make the window taller to answer.` Esc and Ctrl+C still work. Reason: a row the person cannot see must not be chosen.
@@ -255,7 +255,8 @@ One component reads every question of these steps: the trust question, the chang
 
 ```rust
 pub struct Question {
-    /// Printed once, as plain lines, before the rows. The caller has made them safe.
+    /// Drawn above the rows, wrapped like them and counted with them. The caller has made
+    /// these lines safe.
     pub text: Vec<String>,
     pub rows: Vec<Row>,
     /// The row the mark starts on. `None`: no row is marked.
@@ -300,13 +301,13 @@ pub async fn ask(question: Question, input: &mut Input) -> std::io::Result<Answe
 **How `ask` runs.**
 
 1. If stdin or stdout is not a terminal it returns `Answer::Interrupt` and reads nothing. No caller reaches it that way: `tui_cmd::run` has already exited 2 (`tui_cmd.rs:41` to `47`).
-2. It prints `question.text` and a blank line to stdout, in cooked mode.
+2. (Removed in 1b-2's fix round: the text is no longer printed before the rows. It is part of what step 5 draws.)
 3. It calls `crate::enter()`: raw mode, bracketed paste on, and the panic hook that restores the terminal.
 4. **It throws away input that was waiting,** before it makes the viewport. While `fusor_tools::poll_input(&stdin, Duration::ZERO)` says there is input, it reads up to 1,024 bytes from file descriptor 0 and drops them. The reader thread is not running then: it starts at the first `input.events()`, and between questions it is paused. A reader that is still leaving a read is waited for, up to `READER_WAIT`, the bound a chat uses when it lets go of input; after that the drain fails and so does `ask`. The drain comes first because making an inline viewport asks the terminal where the cursor is, and that read may take waiting bytes itself.
-5. It makes an inline viewport as tall as the question is when wrapped to the window's width (`Asking::height`), and draws. Each draw asks `Asking::fits` with the size of the area it has. When the window's width changes, the wrapped line count can change with it, and the viewport is made again at the old one's top. A window with too few rows for every wrapped line gets `Make the window taller to answer.` A window under 40 columns gets `Make the window wider to answer.`
+5. It makes an inline viewport as tall as the question is when wrapped to the window's width (`Asking::height`, which counts the text, a blank line, the rows, a blank line and the footer), and draws. Each draw asks `Asking::fits` with the size of the area it has. **On any change of the window's size** the reader trusts nothing it drew before: where a terminal moves or rewraps old lines is its own business. It clears the window, makes the viewport again at the top and draws everything it owns, the text included. A window with too few rows for every wrapped line gets `Make the window taller to answer.` A window under 40 columns gets `Make the window wider to answer.`, wrapped to the window when it is narrower than those words (`Asking::wanted`).
 6. It takes the time of the first draw as the start of the pause. Only then does it call `input.events()`. After every later draw it calls `settle` with the time.
 7. It loops on three things: the next event, a 10 millisecond tick while a key is held or the footer says keys wait, and the 100 millisecond check of the window's size that `pick` makes (`resume.rs:606`, `632`). It redraws on `Step::Redraw`, and when `mark_waiting` says the footer's words changed.
-8. At `Done`, or at an error, or at the end of the stream, it erases the live region as `pick` does (`resume.rs:637` to `642`) and calls `crate::leave(false)`. It leaves on every path out of the function: a guard value made before `enter` calls `leave` when it is dropped. That covers a return, an error, and a caller that drops the future before it ends: raw mode goes off, bracketed paste goes off and the cursor is shown.
+8. At `Done`, or at an error, or at the end of the stream, it erases the rows and the footer (the whole region when the question was not on screen) and calls `crate::leave(false)`. It leaves on every path out of the function: a guard value made before `enter` calls `leave` when it is dropped. That covers a return, an error, and a caller that drops the future before it ends: raw mode goes off, bracketed paste goes off and the cursor is shown.
 
 **The rules `Asking` keeps.** They hold for every question.
 
@@ -716,7 +717,8 @@ Two smaller ones stay as they are, each for a stated reason: git's answer about 
 **What `-p` changes for a script, in full.** Named here because the rule is "as today unless named":
 
 - A trusted folder's `lead.model`, `sidekick.model`, and a `model` at another destination, are not used; and its permission mode is not used where it would loosen the person's own (1a). Each says one line on stderr.
-- A folder's settings file that is not a regular file, or is over 1 MiB, is reported and applies nothing (1b-2).
+- A folder's settings file that is not a regular file, or is over 1 MiB, is reported and applies nothing, and while there is one the run does not delegate: the lead works alone, with one line (1b-2).
+- A trusted folder's `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow` each say one line on stderr when they are the value in force (1b-2).
 - With `--trust`, a rule that the folder's settings gain during the run is not applied, and new delegation stops (1b-4). A folder trusted by `fusor trust` is not affected.
 - The texts of four stops change and their exit codes do not: not trusted (1c-2), no key, a named lead with no sidekick, and the delegation-off line outside a repository or in one with no commit (2a-1).
 - With no key and a named or saved lead that resolves to Anthropic, OpenAI or OpenRouter, the stop is today's text for that provider's missing key, not the general no-key text (2a-1, the spec's line 30).
@@ -1020,13 +1022,15 @@ Any question's words. Any use of the `Asker` but `hand_over`. Any field on `Prec
 
 | File | Change |
 | --- | --- |
-| `crates/fusor-config/src/accepted.rs` (new) | `Rule`, `FolderRules` with `counted` and `shown`, `folder_rules`. |
+| `crates/fusor-config/src/accepted.rs` (new) | `Rule`, `FolderRules` with `counted` and `shown`, `folder_rules`; `folder_settings_not_plain` (fix round). |
 | `crates/fusor-config/src/settings.rs` | `read_object` (`865`) takes the scope and reads a folder's file through `read_bounded`; `sanitise` (`897`) becomes `pub(crate)`. |
 | `crates/fusor-config/src/fs.rs` | `ReadFs::read_bounded`, with a default; `StdFs` overrides it with one non-blocking open and checks on the handle. 3 tests in its module. |
 | `crates/fusor-config/Cargo.toml` | `libc.workspace = true`. |
 | `crates/fusor-config/src/lib.rs` | The exports. |
 | `crates/fusor-config/tests/accepted.rs` (new) | 9 tests. |
-| `crates/fusor-code/src/first_run.rs` (new) | `Folder`, `Trusted`, `How`, `unattended`, `attended`, `trust_question`, `after`. 9 tests. |
+| `crates/fusor-code/src/first_run.rs` (new) | `Folder`, `Trusted`, `How`, `unattended`, `attended`, `trust_question`, `after`; `can_ask` and `check_files` (fix round). 13 tests. |
+| `crates/fusor-tui/src/ask.rs` (fix round) | The text is drawn and counted by the reader; any resize clears and redraws; `Asking::wanted`. 4 tests. |
+| `crates/fusor-code/src/config_cmd.rs` (fix round) | `fusor config report` lists the folder's cost settings. |
 | `crates/fusor-code/src/main.rs` | `mod first_run;`. |
 | `crates/fusor-code/src/prechat.rs` | The field `folder`. |
 | `crates/fusor-code/src/launch.rs` | The trust block (`268` to `281`) takes the decision; the instruction view (`320`) and the on-demand loader (`719` to `720`) read it; `Launch` gains `first_run` as its last field. |
@@ -1052,7 +1056,7 @@ fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> { /* `read`, t
 
 1. The refusal of stored login credentials that `read` makes (`fs.rs:55` to `73`).
 2. One open, for reading, with `O_NONBLOCK | O_NOCTTY | O_CLOEXEC`, through `custom_flags`, as `fusor-git/src/capture.rs:1105` does. An open like this returns at once on a FIFO, and never makes a terminal device the process's own. Nothing about the path is checked first: no `std::fs::metadata`, no `exists`.
-3. `File::metadata` on that handle. Not a regular file is an error, `not a regular file`. A length over the cap is an error, `larger than 1 MiB`.
+3. `File::metadata` on that handle. Not a regular file is an error, `not a regular file`. A length over the cap is an error, `larger than 1 MiB`. Both are a `NotBounded` value inside the `io::Error`, so a caller can tell them from a file that could not be opened, and the second names the cap it was given (`larger than 10 bytes` for a cap of 10).
 4. The read, through the same handle, of at most `cap` bytes and one more. If the extra byte comes, the file grew after step 3, and the error is `larger than 1 MiB`.
 
 The handle is closed on every path. `crates/fusor-config/Cargo.toml` gains `libc.workspace = true` for the three flags. `libc` is a workspace dependency already and is in the lock file, so `Cargo.lock` gains one line, in `fusor-config`'s own list. If it gains more, stop and tell the lead. The other implementations keep the default: `RecordingFs` (`fs.rs:123`), and `BaseTreeFs` (`fusor-supervisor/src/base_fs.rs:79`), which reads a commit's tree and cannot meet a FIFO.
@@ -1078,6 +1082,8 @@ In `fs.rs`'s own test module, since they need a private seam. `StdFs::read_bound
 - `the_rules_shown_are_the_rules_trust_applies`: over a tree with all three files, a refused mode, a file that does not parse and a file over the limit, the allow rules that `load_settings(Trusted)` gives from the folder's layers equal the allow rules of `folder_rules(..).counted(true)`.
 
 Every existing test of `crates/fusor-config/tests/settings.rs` passes unchanged.
+
+**Added in the fix round.** `folder_settings_not_plain(paths, fs)` gives the first of the three files that exists and is not a regular file within the cap, with why, through the same bounded open. A file that cannot be opened at all is not one: a plain read of it fails at once. `launch.rs` calls it before it lets a launch delegate (Task 8). Tests: `a_folder_settings_file_that_is_not_a_regular_file_within_the_cap_is_named` (`tests/accepted.rs`) and `the_error_of_a_bounded_read_names_its_own_cap` (`fs.rs`).
 
 ### Task 7: the question and its answers, as functions
 
@@ -1107,6 +1113,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move.
 
 - The path is the canonical folder, through `shown_safely`. When the working directory is below it, the next line is `You are in src/app/web; trust is decided for the whole project.`, the relative path shown safely.
 - The mark starts on the first row.
+- All of it is `Question.text`, which the reader draws and counts (D2): at 80 columns the question is 12 lines, 13 with the `You are in` line, and a window that cannot show every one of them takes no answer.
 
 **What the answers leave,** copied from the spec:
 
@@ -1130,6 +1137,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move.
 
 `attended`:
 
+0. Before `attended`, `tui_cmd::run` calls `launch::flag_mode`: a `--permission-mode` that names no mode is exit 2 with today's text and no question, as before this part. It is the one flag error that needs nothing from the folder.
 1. `--trust`: as `unattended`.
 2. The folder is too broad (the home directory, `/`, a directory above home): exit 3 with one line, until 1b-3 gives it a session:
 
@@ -1137,9 +1145,16 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move.
 fusor: Fusor never trusts /Users/you itself, since that would cover everything below it. Start it in a project folder.
 ```
 
-   It names no flag, because `--trust` and `-p` are both exit 3 there today.
+   It names no flag, because `--trust` and `-p` are both exit 3 there today. When the launch is below that folder (a home that holds `.git`), the line says so first: `fusor: /Users/you/notes is part of the project at /Users/you, the nearest folder above it that holds .git, and Fusor never trusts /Users/you itself, since that would cover everything below it. Start it in a folder with a .git of its own.`
 3. The stored trust says trusted: `With`, `Remembered`, `tree: true`. A broken `trust.json` is exit 3 with its fix, as today, until 1c-2.
+3a. `TERM` is unset, empty or `dumb`: no question, since it could not be drawn. Exit 3 with today's not-trusted line alone (the spec's line 34).
 4. Else read `folder_rules(paths, fs)`. Nothing has been loaded from the folder: `load_settings` has not been called and no git command has run.
+4a. The read reported a file error (no permission, over 1 MiB, not a regular file, not a JSON object): no question. Exit 3 with today's text and one more line (the spec's line 33):
+
+```
+fusor: .claude/settings.json in this folder could not be read (not a regular file), so Fusor does not ask about it here. Fix or remove that file; --trust starts without its settings for one run.
+```
+
 5. `shown()` is not empty: no question. Exit 3 with today's text and one more line:
 
 ```
@@ -1150,6 +1165,10 @@ fusor: its settings approve commands or set a permission mode, so Fusor does not
 6. Else build the question and ask through `Prechat::ask`.
 
 `tui_cmd::run` calls `attended` after the `Prechat` is made and before the loop, and keeps the result in `Prechat.folder`. `/clear` and `/resume` go round the loop and do not ask again. The lines a question leaves go to stderr and into `FirstRun.notes` (D7). `/status` says `trust: this session` or `trust: remembered`.
+
+**A settings file that is not a regular file turns delegation off** (fix round, the spec's line 32). `fusor-policy`'s `hash_policy_files` reads the three files with a plain read, and only a supervisor calls it (`Supervisor::start`, `ensure_policy`). So in `prepare_resuming`, where a launch could delegate, `folder_settings_not_plain` is asked first. If it names a file, `may_delegate` is false, no sidekick is chosen and no supervisor starts; the launch prints `fusor: .claude/settings.json in this folder is not a regular file, so the lead works alone (no sidekick). Make it an ordinary file of at most 1 MiB, or remove it, to turn delegation on.`, and `/status` and the `-p` JSON say `off: .claude/settings.json is not a regular file`. The lead-alone path never reaches the hash. Not closed: a file swapped for a pipe while a delegating session runs.
+
+**A folder's settings that change the cost are said** (fix round, the spec's line 31). `launch::folder_cost_settings` gives `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow` where a folder's file supplied the value in force. Each prints `fusor: effortLevel high comes from .claude/settings.json in this folder.`, at a first launch and on a resume, and is added to `FirstRun.notes`. `fusor config report` prints `effortLevel: high, from .claude/settings.json in this folder` and lists them as `folder_cost_settings` with `--json`.
 
 **Between the answer and the load.** The folder's settings are read once to decide whether to ask, and again by `load_settings` after the answer. A rule that lands between the two is applied, as it would be with `--trust` today. 1b-4 closes this: from then on the rules accepted are the rules the question drew.
 
@@ -1172,6 +1191,8 @@ In `crates/fusor-tui/tests/terminal/trust.rs`, through `Rig::bare`. Each waits o
 - `a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal`: the project's `.claude/settings.json` holds `Bash(touch *)`. No question is drawn, the output holds both lines, exit 3.
 
 1b-1's pin `a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal` is removed: the first test above replaces it.
+
+Added in the fix round, in the same file: `narrowing_the_window_keeps_the_question_and_the_path_on_screen` (100 to 80 columns), `narrowing_then_widening_the_window_leaves_one_copy_of_the_question` (80, 70, 80), `a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole` (30 by 5, then 80 by 24), `a_hostile_folder_name_reaches_the_terminal_only_as_question_marks`, `a_pipe_as_a_folder_settings_file_opens_the_chat_with_the_lead_alone` (`--trust`), `a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question`, `a_usage_error_exits_2_before_the_trust_question` and `a_dumb_terminal_is_never_asked_and_exits_3`. `clear_does_not_ask_again` counts a word of the first row, since the reader now draws the question a cell at a time. In `first_run.rs`: `below_a_home_that_holds_git_the_line_says_whose_project_this_is`, `a_terminal_that_cannot_draw_the_question_is_never_asked`, `a_settings_file_that_could_not_be_read_whole_is_not_asked_about_and_is_named`. In `fusor-tui/src/ask/tests.rs`: four tests of the text's height, `fits`, wrapping and the wrapped floor. In `fusor-code/tests/delegation.rs`: `a_pipe_as_a_folder_settings_file_turns_delegation_off_and_nothing_hangs`. In `fusor-code/tests/trust_gate.rs` and `launch.rs`: three tests of the cost lines.
 
 In `crates/fusor-code/tests/smoke.rs`:
 
@@ -1207,7 +1228,9 @@ The "No" row and `--no-trust`. The rules shown. The guard. The remembered row an
 - **A folder with an allow rule or a mode is never asked about in this part,** and the text of the question promises nothing about later changes.
 - **A hostile folder's settings cannot pick a model, a provider or a looser mode:** 1a's `trust_gate` tests still pass.
 - `-p` is as today: `trust_gate.rs`'s existing tests, and 1a's pin, pass unedited.
-- The nine rig tests were run, and by whom.
+- The nine rig tests, and the eight the fix round added, were run, and by whom.
+- **A resize redraws the whole question.** In `ask.rs`'s `draw`, any change of size clears the window and makes the viewport again; `fits` counts the text.
+- **No launch that could delegate reaches `hash_policy_files` with a pipe in place:** `folder_settings_not_plain` is asked before `may_delegate` is set.
 
 ## Part 1b-3: the session without the folder's files
 
