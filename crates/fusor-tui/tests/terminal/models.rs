@@ -888,3 +888,28 @@ fn ctrl_z_and_ctrl_backslash_during_a_keys_check_do_nothing_under_a_job_control_
     rig.send("exit\r");
     exits(&mut rig, 0);
 }
+
+#[test]
+fn a_hangup_signal_during_the_chat_ends_it_as_sigterm_does() {
+    let mut codes = Vec::new();
+    for signal in ["-TERM", "-HUP"] {
+        let home = Rig::home(false, vec![]);
+        let env = [("ANTHROPIC_API_KEY", "sk-ant-test-key")];
+        let cmd = CommandBuilder::new(fusor());
+        let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, "ready (");
+        rig.process.signal(signal);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = rig.process.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{signal}:\n{}", rig.screen());
+            let _ = rig.read(Instant::now() + Duration::from_millis(20));
+        };
+        assert!(restored(&rig), "{signal}:\n{}", stty(&rig));
+        assert!(!rig.parser.screen().hide_cursor(), "{signal}");
+        codes.push(status.exit_code());
+    }
+    // The chat's own code for a termination signal, whichever signal asked.
+    assert_eq!(codes, [130, 130]);
+}

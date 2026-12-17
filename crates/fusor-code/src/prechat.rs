@@ -44,8 +44,8 @@ impl Signals {
 impl Prechat {
     /// Register the signals before returning. Tokio keeps its handlers installed,
     /// so there must be a listener even between prompts and during blocking work.
-    /// A hangup while a chat owns the terminal is left to the chat, which ends when
-    /// its terminal closes.
+    /// A hangup while a chat owns the terminal is passed on as the termination signal,
+    /// so the chat ends the way SIGTERM ends it.
     pub(crate) fn new() -> io::Result<Self> {
         let signals = Signals {
             armed: Arc::new(AtomicBool::new(true)),
@@ -76,6 +76,12 @@ impl Prechat {
                     fusor_tui::restore_terminal();
                     let _ = listener.restore();
                     std::process::exit(code);
+                }
+                // Only this listener hears a hangup, and tokio's handler has replaced
+                // the default action for good. The chat's own handler takes SIGTERM.
+                if code == 128 + 1 {
+                    let me = rustix::process::getpid();
+                    let _ = rustix::process::kill_process(me, rustix::process::Signal::TERM);
                 }
             }
         });
