@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fusor_tui::Input;
 use fusor_tui::ask::{Answer, Question, ask};
-use rustix::termios::{OptionalActions, QueueSelector, Termios, tcflush, tcgetattr, tcsetattr};
+use rustix::termios::{
+    LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush, tcgetattr,
+    tcsetattr,
+};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::exit;
@@ -74,6 +77,46 @@ impl Prechat {
             eprintln!("fusor: cannot ask the question: {e}");
             Answer::Interrupt
         })
+    }
+
+    /// Stop the terminal showing what is typed, and stop Ctrl+Z, Ctrl+Y and Ctrl+\ from
+    /// suspending or killing the launch with a key half typed. Ctrl+C still reaches the
+    /// listener. This is called before a question that can lead to a key prompt, so that
+    /// leaving the question's raw mode returns to these settings and echo is never on
+    /// between that answer and the prompt. `cooked`, `show_typing` and the listener each
+    /// put the saved settings back.
+    pub(crate) fn hide_typing(&self) -> io::Result<()> {
+        // What a terminal takes as "no key does this".
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const OFF: u8 = 0;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const OFF: u8 = 0xff;
+        let mut hidden = self.signals.saved.clone();
+        hidden
+            .local_modes
+            .remove(LocalModes::ECHO | LocalModes::ECHONL);
+        hidden.special_codes[SpecialCodeIndex::VSUSP] = OFF;
+        hidden.special_codes[SpecialCodeIndex::VQUIT] = OFF;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            hidden.special_codes[SpecialCodeIndex::VDSUSP] = OFF;
+        }
+        tcsetattr(io::stdin(), OptionalActions::Now, &hidden)?;
+        Ok(())
+    }
+
+    /// Undo `hide_typing` when no key prompt follows.
+    pub(crate) fn show_typing(&self) {
+        if let Err(e) = self.signals.restore() {
+            eprintln!("fusor: cannot restore the terminal: {e}");
+            std::process::exit(i32::from(exit::FAILED));
+        }
     }
 
     /// Discard any extra keystrokes before a cooked prompt. Restore echo even

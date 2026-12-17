@@ -65,21 +65,55 @@ impl Source {
 
 /// Asks for a key: hidden on a terminal, a plain line otherwise (a pipe, a test). Enter, or
 /// the end of input, skips it.
-fn ask(prompt: &str, hidden: bool) -> Option<String> {
-    let line = if !hidden && io::stdin().is_terminal() {
+fn ask(prompt: &str) -> Option<String> {
+    let line = if io::stdin().is_terminal() {
         rpassword::prompt_password(prompt).ok()?
     } else {
         eprint!("{prompt}");
         let _ = io::stderr().flush();
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line).ok()?;
-        if hidden {
-            eprintln!();
-        }
         line
     };
     let key = line.trim();
     (!key.is_empty()).then(|| key.to_owned())
+}
+
+/// Asks for a key at launch: always on the terminal, always hidden, never as a plain line.
+/// Input typed before the prompt is discarded each time, so a line typed during the last
+/// key's check answers nothing. `Err` is the exit code that ends the key step: Ctrl+C, or a
+/// terminal that cannot be opened or read, is not a skipped provider.
+fn ask_at_launch(prompt: &str) -> Result<Option<String>, u8> {
+    use rustix::termios::{QueueSelector, tcflush};
+
+    let cleared = fs::File::open("/dev/tty")
+        .and_then(|tty| tcflush(&tty, QueueSelector::IFlush).map_err(io::Error::from));
+    if let Err(e) = cleared {
+        eprintln!("fusor: cannot open the terminal to ask for a key: {e}");
+        return Err(exit::USAGE);
+    }
+    loop {
+        return match rpassword::prompt_password(prompt) {
+            Ok(line) => {
+                let key = line.trim();
+                Ok((!key.is_empty()).then(|| key.to_owned()))
+            }
+            // A signal cut the read short: the launch was stopped from outside and has been
+            // continued. What was typed before is gone, so ask again, hidden again.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && e.raw_os_error().is_some() => {
+                continue;
+            }
+            // Ctrl+C. The reader has already raised the signal, and the launch's listener
+            // exits on it.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(exit::INTERRUPTED),
+            // Ctrl+D at an empty prompt skips it, as Enter does.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => {
+                eprintln!("fusor: cannot read a key from the terminal: {e}");
+                Err(exit::USAGE)
+            }
+        };
+    }
 }
 
 /// What to do about a key its provider refused, given where it came from.
@@ -110,6 +144,11 @@ pub(crate) type KeyCheck = Result<Option<Vec<String>>, (String, Option<ErrorClas
 pub(crate) trait KeyIo {
     fn ask(&mut self, prompt: &str) -> Option<String>;
     fn check(&mut self, p: ProviderId, key: &str) -> KeyCheck;
+    /// The exit code, once a prompt was interrupted or could not be shown. The key step
+    /// then asks nothing more and stores nothing. Setup never stops this way.
+    fn stopped(&self) -> Option<u8> {
+        None
+    }
 }
 
 pub(crate) struct SetupIo<'a> {
@@ -117,11 +156,26 @@ pub(crate) struct SetupIo<'a> {
     /// is already running and Prechat owns the terminal with echo off.
     pub setup_runtime: Option<&'a tokio::runtime::Runtime>,
     pub settings: &'a MergedSettings,
+    /// Set by a launch's prompt only.
+    pub stopped: Option<u8>,
 }
 
 impl KeyIo for SetupIo<'_> {
     fn ask(&mut self, prompt: &str) -> Option<String> {
-        ask(prompt, self.setup_runtime.is_none())
+        if self.setup_runtime.is_some() {
+            return ask(prompt);
+        }
+        if self.stopped.is_some() {
+            return None;
+        }
+        ask_at_launch(prompt).unwrap_or_else(|code| {
+            self.stopped = Some(code);
+            None
+        })
+    }
+
+    fn stopped(&self) -> Option<u8> {
+        self.stopped
     }
 
     fn check(&mut self, p: ProviderId, key: &str) -> KeyCheck {
@@ -166,6 +220,8 @@ pub(crate) enum KeyStatus {
 pub(crate) struct KeyOutcome {
     pub(crate) providers: BTreeMap<ProviderId, KeyStatus>,
     pub(crate) save_failed: bool,
+    /// A launch's prompt ended the step with this exit code, and nothing was stored.
+    pub(crate) stopped: Option<u8>,
 }
 
 /// Finds or asks for each provider's key and tests it. `only` limits this to one provider.
@@ -195,6 +251,10 @@ pub(crate) fn key_step(
         } else if !non_interactive && let Some(k) = io.ask(&prompt()) {
             (k, Source::Typed)
         } else {
+            if let Some(code) = io.stopped() {
+                outcome.stopped = Some(code);
+                return outcome;
+            }
             println!("  {p}: no key; set {var} or type one in fusor setup");
             outcome.providers.insert(p, KeyStatus::NotGiven);
             continue;
@@ -238,6 +298,10 @@ pub(crate) fn key_step(
             };
             key = another;
             checked = io.check(p, &key);
+        }
+        if let Some(code) = io.stopped() {
+            outcome.stopped = Some(code);
+            return outcome;
         }
         if let Ok(list) = checked {
             let count = list
@@ -347,6 +411,7 @@ pub fn run(non_interactive: bool) -> u8 {
         &mut SetupIo {
             setup_runtime: Some(&rt),
             settings: &settings,
+            stopped: None,
         },
         (&launch.env, &stored),
         None,

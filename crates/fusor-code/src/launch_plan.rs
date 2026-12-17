@@ -176,6 +176,8 @@ pub(crate) trait Prompts {
         settings: &MergedSettings,
         only: Option<ProviderId>,
     ) -> Result<KeyOutcome, u8>;
+    /// Called after a question whose answer leads to no key prompt.
+    fn show_typing(&mut self) {}
     fn say(&mut self, line: &str) {
         eprintln!("{line}");
     }
@@ -183,7 +185,17 @@ pub(crate) trait Prompts {
 
 impl Prompts for crate::prechat::Asker<'_> {
     async fn question(&mut self, question: Question) -> Answer {
+        // One row may ask for a key. Echo goes off before the question's raw mode begins,
+        // so it is still off when that mode ends, with no gap before the key prompt.
+        if let Err(e) = self.pre.hide_typing() {
+            eprintln!("fusor: cannot hide key input: {e}");
+            return Answer::Interrupt;
+        }
         self.pre.ask(question, self.input).await
+    }
+
+    fn show_typing(&mut self) {
+        self.pre.show_typing();
     }
 
     fn models(&mut self) -> &mut Option<Answered> {
@@ -199,26 +211,31 @@ impl Prompts for crate::prechat::Asker<'_> {
         let dir = dir.to_owned();
         // These accessors only honour endpoints and ZDR from the person's Fusor settings.
         let settings = settings.clone();
-        self.pre
+        // The rig waits here, where the launch question has ended and no prompt is up.
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        if let Some(ms) = std::env::var("FUSOR_RIG_HOLD_BEFORE_KEYS_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+        {
+            eprintln!("[rig before keys]");
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        // Echo stays off from here until `cooked` returns: at each prompt, during each
+        // key's check and between one prompt and the next.
+        if let Err(e) = self.pre.hide_typing() {
+            eprintln!("fusor: cannot hide key input: {e}");
+            return Err(exit::FAILED);
+        }
+        let outcome = self
+            .pre
             .cooked(move || {
-                // Use the terminal that Prechat saved, without opening /dev/tty.
-                // Leave ISIG enabled. The listener and cooked both restore echo.
-                use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
-                let stdin = std::io::stdin();
-                if let Err(e) = tcgetattr(&stdin).and_then(|mut tty| {
-                    tty.local_modes
-                        .remove(LocalModes::ECHO | LocalModes::ECHONL);
-                    tcsetattr(&stdin, OptionalActions::Flush, &tty)
-                }) {
-                    eprintln!("fusor: cannot hide key input: {e}");
-                    return Err(exit::FAILED);
-                }
                 let mut io = setup::SetupIo {
                     setup_runtime: None,
                     settings: &settings,
+                    stopped: None,
                 };
                 // Only missing keys reach this prompt. Never retest an existing one.
-                Ok(setup::key_step(
+                setup::key_step(
                     &mut io,
                     (&Default::default(), &Default::default()),
                     only,
@@ -226,11 +243,22 @@ impl Prompts for crate::prechat::Asker<'_> {
                     false,
                     false,
                     true,
-                ))
+                )
             })
-            .await
+            .await;
+        match outcome.stopped {
+            Some(code) => Err(code),
+            None => Ok(outcome),
+        }
     }
 }
+
+/// Why delegation is off when the lead can run and no sidekick can: the short reason for
+/// `/status`, then the line the launch prints.
+pub(crate) const LEAD_ALONE: DelegationNote = (
+    "no sidekick can run with the keys present",
+    "no sidekick can run with the keys present, so the lead works alone. fusor setup adds a key.",
+);
 
 pub(crate) type DelegationNote = (&'static str, &'static str);
 
@@ -264,25 +292,21 @@ pub(crate) async fn settle(
     loop {
         let only = match plan_for(&access.0)? {
             Plan::Run(models) => return Ok((models, None)),
-            Plan::LeadAlone(models) => {
-                return Ok((
-                    models,
-                    Some((
-                        "no sidekick can run with the keys present",
-                        "no sidekick can run with the keys present, so the lead works alone. fusor setup adds a key.",
-                    )),
-                ));
-            }
+            Plan::LeadAlone(models) => return Ok((models, Some(LEAD_ALONE))),
             Plan::Cannot(c) if !access.0.available().is_empty() => {
                 let prices = ctx.prices.as_ref().map_err(|e| {
                     io.say(&format!("fusor: {e}"));
                     exit::USAGE
                 })?;
                 let (q, choices) = launch_question(&ctx, c, &access.0.available(), prices);
-                let Answer::Row(index) = io.question(q).await else {
-                    return Err(exit::USAGE);
+                let choice = match io.question(q).await {
+                    Answer::Row(index) => choices.into_iter().nth(index),
+                    _ => None,
                 };
-                match choices.into_iter().nth(index) {
+                if !matches!(choice, Some(Choice::Key(_))) {
+                    io.show_typing();
+                }
+                match choice {
                     Some(Choice::Run(row)) => {
                         let selected = row.selected(&ctx);
                         if selected.1.is_none() {
@@ -302,6 +326,15 @@ pub(crate) async fn settle(
             // The interactive launch still offers all three keys.
             Plan::NoKey | Plan::Cannot(_) => None,
         };
+        // A file that cannot be read cannot be added to. Say so before asking for a key
+        // or sending one anywhere.
+        if let Err(e) = credentials::load(dir) {
+            io.show_typing();
+            io.say(&format!(
+                "Fusor did not ask for a key, because it could not save one: {e}"
+            ));
+            return Err(exit::FAILED);
+        }
         if only.is_none() {
             let path = shown_path(&credentials::path(dir), &launch.paths.home);
             io.say(&format!(
@@ -511,10 +544,11 @@ fn launch_question(
         });
     }
     for candidate in candidates {
-        // A history cannot be replayed at another provider.
+        // A history cannot be replayed at another destination: `/model` compares the
+        // provider and, on OpenRouter, the upstream vendor, and so does this.
         if ctx
             .recorded
-            .is_some_and(|m| m.provider != candidate.lead.provider)
+            .is_some_and(|m| Destination::of(m) != Destination::of(&candidate.lead))
         {
             continue;
         }
@@ -1165,5 +1199,62 @@ mod tests {
         let q = chat.question().await;
         assert_eq!(q.rows.len(), 2);
         assert_eq!(q.rows[0].label, "Enter an OpenAI key");
+    }
+
+    #[tokio::test]
+    async fn a_resume_is_never_offered_another_upstream_vendor() {
+        let mut chat = Chat::new(&[ProviderId::OpenRouter], &[]);
+        chat.file(SAVED, json!({"sidekick":{"model":LUNA}}));
+        chat.lead = Some("openrouter:openai/gpt-6-luna");
+        chat.recorded = Some(ModelRef {
+            provider: ProviderId::OpenRouter,
+            model: "openai/gpt-6-luna".into(),
+        });
+        let q = chat.question().await;
+        let labels: Vec<_> = q.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Use GPT-6 Luna alone for this session",
+                "Enter an OpenAI key",
+                "Quit"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unusable_credentials_file_stops_before_any_key_is_asked_for() {
+        use std::os::unix::fs::PermissionsExt;
+        for (text, mode, fix) in [
+            ("{}", 0o644, "chmod 600"),
+            ("not json", 0o600, "fusor setup"),
+        ] {
+            let mut chat = Chat::new(&[], &[KEY, "", ""]);
+            let path = credentials::path(&chat.launch.paths.fusor_dir);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(chat.run().await.err(), Some(1));
+            assert!(chat.io.prompts.is_empty(), "{:?}", chat.io.prompts);
+            let [line] = &chat.io.lines[..] else {
+                panic!("one line: {:?}", chat.io.lines);
+            };
+            assert!(
+                line.starts_with("Fusor did not ask for a key, because it could not save one: "),
+                "{line}"
+            );
+            assert!(line.contains(fix), "{line}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+
+            // The key row of the launch question stops the same way.
+            let mut chat = Chat::new(&[Anthropic], &["openai-test-key"]);
+            chat.file(SAVED, json!({"lead":{"model":LUNA}}));
+            let path = credentials::path(&chat.launch.paths.fusor_dir);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            chat.io.answer = Some(Answer::Row(1));
+            assert_eq!(chat.run().await.err(), Some(1));
+            assert!(chat.io.prompts.is_empty(), "{:?}", chat.io.prompts);
+        }
     }
 }

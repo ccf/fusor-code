@@ -578,7 +578,10 @@ async fn prepare_resuming(
     };
     let mut asker = asker;
     let mut solo_note = None;
-    let models = if let Some(asker) = asker.as_mut() {
+    // The chat has stdin and stdout on a terminal. A prompt also needs stderr there:
+    // with it redirected the person would be asked for a key they cannot see asked for.
+    let can_ask = std::io::stderr().is_terminal();
+    let models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
         let ctx = crate::launch_plan::Interactive {
             launch: &launch,
             settings: &settings,
@@ -602,6 +605,11 @@ async fn prepare_resuming(
                     "no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
                  OPENROUTER_API_KEY, or run fusor setup.",
                 ));
+            }
+            // The chat needs no answer to start a lead alone.
+            Plan::LeadAlone(models) if !print => {
+                solo_note = Some(crate::launch_plan::LEAD_ALONE);
+                models
             }
             Plan::LeadAlone(models) => {
                 let error = ModelError::NoSidekick {
