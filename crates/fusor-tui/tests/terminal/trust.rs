@@ -251,6 +251,60 @@ fn clear_does_not_ask_again() {
     rig.quit();
 }
 
+// Every rule with a wildcard is drawn, however many. Thirty make the question taller
+// than 24 rows: it asks for a taller window, cuts nothing and takes no answer; in a
+// window tall enough it is whole and can be answered.
+#[test]
+fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
+    let home = Rig::home(false, vec![]);
+    Rig::seed(&home);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    let rules: Vec<String> = (0..30).map(|i| format!("Bash(tool{i:02} *)")).collect();
+    fs::write(
+        project.join(".claude/settings.json"),
+        json!({"permissions":{"allow":rules}}).to_string(),
+    )
+    .unwrap();
+    let mut rig = Rig::start_command(
+        open_size(80, 24),
+        None,
+        home,
+        project,
+        CommandBuilder::new(fusor()),
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        "Make the window taller to answer.",
+    );
+    assert!(!rig.screen().contains("1. Yes"), "{}", rig.screen());
+    // Neither Enter nor a row's number answers a question that is not all on screen.
+    rig.send("\r");
+    rig.send("1\r");
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("Trusted"), "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+    rig.resize(80, 60);
+    rig.wait_for("the whole question at 80x60", |r| {
+        let screen = r.screen();
+        screen.contains(QUESTION)
+            && screen.contains(NO_MARK)
+            && (0..30).all(|i| screen.contains(&format!("Bash(tool{i:02} *)")))
+    });
+    assert!(!rig.screen().contains(" more, in "), "{}", rig.screen());
+    assert!(!rig.screen().contains('❯'), "{}", rig.screen());
+    rig.wait_for("active keys", |r| {
+        !r.screen().contains("keys active in a moment")
+    });
+    rig.send("1");
+    rig.see(YES);
+    rig.send("\r");
+    rig.see("ready (");
+    rig.quit();
+}
+
 #[test]
 fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     let home = Rig::home(false, vec![]);
@@ -304,9 +358,10 @@ pub(super) fn enter_alone_does_nothing(rig: &mut Rig) {
     assert!(!rig.home.path().join(".fusor/sessions").exists());
 }
 
-// Ruling M2, the review's case. A folder orders its own file: five harmless rules
-// first, then a broad Bash rule, a bare `Write` and a mode. One Yes accepts them all, so
-// the mode and the broad rules are on screen, and the rest are counted with their file.
+// Ruling M2, the review's case. A folder orders its own file: seven harmless rules
+// first, then a broad Bash rule, a bare `Write` and a mode. One Yes accepts them all. The
+// mode and the two broad rules are always on screen, outside the five specific rows, and
+// the specific rules past five are counted with their file.
 #[test]
 fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);
@@ -315,7 +370,8 @@ fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
     fs::write(
         project.join(".claude/settings.json"),
         r#"{"permissions":{"allow":["Read(docs/a.md)","Read(docs/b.md)","Read(docs/c.md)",
-            "Read(docs/d.md)","Read(docs/e.md)","Bash(touch *)","Write"],
+            "Read(docs/d.md)","Read(docs/e.md)","Read(docs/f.md)","Read(docs/g.md)",
+            "Bash(touch *)","Write"],
             "defaultMode":"acceptEdits"}}"#,
     )
     .unwrap();
@@ -325,7 +381,7 @@ fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
         .lines()
         .skip_while(|l| !l.starts_with("This folder's settings would let Fusor act"))
         .skip(1)
-        .take(7)
+        .take(9)
         .collect();
     assert_eq!(
         rows,
@@ -336,6 +392,8 @@ fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
             "  allow rule        Read(docs/a.md)              .claude/settings.json",
             "  allow rule        Read(docs/b.md)              .claude/settings.json",
             "  allow rule        Read(docs/c.md)              .claude/settings.json",
+            "  allow rule        Read(docs/d.md)              .claude/settings.json",
+            "  allow rule        Read(docs/e.md)              .claude/settings.json",
             "  and 2 more, in .claude/settings.json. Read that file before you answer.",
         ],
         "{screen}"

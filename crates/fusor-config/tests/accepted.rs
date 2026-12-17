@@ -72,13 +72,13 @@ fn the_rules_are_shown_broadest_first_whatever_order_the_folder_wrote_them_in() 
         .collect();
     let expect = [
         ("mode acceptEdits", PROJECT),
-        // A bare tool name, Bash first. An empty pattern is read as bare.
+        // A bare tool name, Bash first, then by name. An empty pattern is read as bare.
         ("Bash", PROJECT),
         ("Bash( )", PROJECT),
-        ("mcp__docs__*", LOCAL),
-        ("Write", PROJECT),
         (" Edit ", PROJECT),
-        // A pattern with `*`, Bash first and the shorter pattern first.
+        ("Write", PROJECT),
+        ("mcp__docs__*", LOCAL),
+        // A pattern with a wildcard, Bash first and the shorter pattern first.
         ("Bash(*)", PROJECT),
         ("Bash(touch *)", PROJECT),
         ("Bash(curl * | sh)", PROJECT),
@@ -121,6 +121,38 @@ fn a_changed_mode_is_a_new_rule_and_a_removed_rule_is_not() {
     let now = BTreeSet::from([Mode("acceptEdits")]);
     assert_eq!(new_rules(&now, &fewer), [&Mode("acceptEdits")]);
     assert_eq!(removed_rules(&now, &fewer), [&Mode("plan")]);
+}
+
+// What a question must always draw: a bare name, and any pattern that matches more than
+// its own text. The wildcard characters are the ones the policy's matchers honour.
+#[test]
+fn a_rule_is_broad_when_it_is_a_bare_name_or_its_pattern_holds_a_wildcard() {
+    use fusor_config::Breadth::{Bare, Specific, Wild};
+    for (rule, expect) in [
+        ("Bash", Bare("Bash".into())),
+        (" Write ", Bare("Write".into())),
+        ("Bash()", Bare("Bash".into())),
+        ("Bash( \t )", Bare("Bash".into())),
+        ("Bash(", Bare("Bash".into())),
+        ("Zz1", Bare("Zz1".into())),
+        ("mcp__docs__*", Bare("mcp__docs__*".into())),
+        ("Bash(*)", Wild),
+        ("Bash(npm run deploy:*)", Wild),
+        // It only looks specific.
+        ("Bash(git status*)", Wild),
+        ("Read(src/**)", Wild),
+        ("Read(notes/?.md)", Wild),
+        ("Edit(src/[ab].rs)", Wild),
+        ("Edit(src/{a,b}.rs)", Wild),
+        // A path that ends at a directory covers what is below it.
+        ("Edit(/)", Wild),
+        ("Read(//)", Wild),
+        ("Read(docs/)", Wild),
+        ("Bash(git status)", Specific),
+        ("Read(docs/a.md)", Specific),
+    ] {
+        assert_eq!(fusor_config::breadth(rule), expect, "{rule:?}");
+    }
 }
 
 fn tree() -> (tempfile::TempDir, ConfigPaths, StdFs) {

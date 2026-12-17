@@ -108,24 +108,60 @@ pub fn folder_settings_not_plain(
     })
 }
 
-/// How much an allow rule lets through, for the order a question shows rules in: a bare
-/// tool name first, then a pattern with `*` (the shorter the pattern, the more it
-/// matches), then the rest. `Bash` comes before other tools within each. The text is a
-/// folder's, so nothing here trusts its shape: a rule the policy would refuse is still
-/// placed.
-fn breadth(rule: &str) -> (u8, bool, usize) {
+/// How much an allow rule lets through, as a question must know it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Breadth {
+    /// A bare tool name: every call of the tool. No parentheses, or parentheses that
+    /// hold nothing but whitespace. The name is what a question shows.
+    Bare(String),
+    /// A pattern that holds a wildcard, or a path pattern that names a directory.
+    Wild,
+    /// Anything else: one command, one file.
+    Specific,
+}
+
+/// The characters a pattern can use to match more than its own text. The policy's
+/// matchers (`fusor-policy/src/rule.rs`) honour `*` in a Bash pattern, in a tool name and
+/// in a parameter pattern (`wildcard_match`, with `:*` as a trailing ` *`), and the glob
+/// characters `*`, `?`, `[` and `{` in a `Read` or `Edit` path (`glob_below`, built with
+/// `globset`). A question does not parse a folder's text to tell which matcher a rule
+/// would meet: any of the four in any pattern counts, which can only show more.
+const WILDCARDS: [char; 4] = ['*', '?', '[', '{'];
+
+/// The breadth of one allow entry. The text is a folder's, so nothing here trusts its
+/// shape: a rule the policy would refuse is still placed.
+pub fn breadth(rule: &str) -> Breadth {
     let rule = rule.trim();
-    let (tool, pattern) = match rule.split_once('(') {
-        None => (rule, ""),
-        Some((tool, rest)) => (tool, rest.strip_suffix(')').unwrap_or(rest).trim()),
+    let Some((tool, rest)) = rule.split_once('(') else {
+        return Breadth::Bare(rule.to_owned());
     };
-    let other = tool.trim() != "Bash";
+    let pattern = rest.strip_suffix(')').unwrap_or(rest).trim();
     if pattern.is_empty() {
-        (0, other, 0)
-    } else if pattern.contains('*') {
-        (1, other, pattern.chars().count())
+        Breadth::Bare(tool.trim().to_owned())
+    // A path pattern that ends at a directory covers everything below it: `Edit(/)`.
+    } else if pattern.contains(WILDCARDS) || pattern.ends_with('/') {
+        Breadth::Wild
     } else {
-        (2, other, 0)
+        Breadth::Specific
+    }
+}
+
+fn is_bash(rule: &str) -> bool {
+    rule.trim().split('(').next().unwrap_or("").trim() == "Bash"
+}
+
+/// Where `shown` puts an allow entry: bare names (Bash, then by name), then wildcard
+/// rules (Bash, then the shorter pattern, then by text), then the specific ones (Bash
+/// first, otherwise as the files hold them).
+fn place(rule: &str) -> (u8, bool, usize, String) {
+    let other = !is_bash(rule);
+    match breadth(rule) {
+        Breadth::Bare(name) => (0, other, 0, name),
+        Breadth::Wild => {
+            let pattern = rule.split_once('(').map_or("", |(_, p)| p).trim();
+            (1, other, pattern.chars().count(), rule.to_owned())
+        }
+        Breadth::Specific => (2, other, 0, String::new()),
     }
 }
 
@@ -150,9 +186,10 @@ impl FolderRules {
     }
 
     /// Each rule once, with the highest-precedence file that holds it. The mode is
-    /// first. The allow rules follow, broadest first (`breadth`), and in the files'
-    /// order where two are as broad: a folder chooses the order of its file, and must
-    /// not be able to put a wide rule below what a question has room to show.
+    /// first. The allow rules follow by `place`: every bare name, then every wildcard
+    /// rule, then the specific ones. A question draws all of the first two kinds and
+    /// may count the third (`breadth`), so the order a folder wrote its file in decides
+    /// nothing but which specific rules are drawn.
     pub fn shown(&self) -> Vec<(Rule, &'static str)> {
         let mut seen = BTreeSet::new();
         let mut shown: Vec<_> = self
@@ -160,12 +197,12 @@ impl FolderRules {
             .filter(|(r, _)| seen.insert(*r))
             .map(|(r, file)| (r.clone(), file))
             .collect();
-        // Stable, so file order holds within a key.
-        shown.sort_by_key(|(rule, _)| match rule {
-            Rule::Mode(_) => (0, false, 0),
+        // Stable, so file order holds among the specific rules.
+        shown.sort_by_cached_key(|(rule, _)| match rule {
+            Rule::Mode(_) => (0, false, 0, String::new()),
             Rule::Allow(s) => {
-                let (tier, other, len) = breadth(s);
-                (tier + 1, other, len)
+                let (tier, other, len, text) = place(s);
+                (tier + 1, other, len, text)
             }
         });
         shown

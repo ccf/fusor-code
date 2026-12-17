@@ -11,7 +11,8 @@ mod settings;
 mod trust;
 
 pub use accepted::{
-    FolderRules, Rule, folder_rules, folder_settings_not_plain, new_rules, removed_rules,
+    Breadth, FolderRules, Rule, breadth, folder_rules, folder_settings_not_plain, new_rules,
+    removed_rules,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use fs::RecordingFs;

@@ -3,12 +3,13 @@
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use fusor_config::{
-    ConfigPaths, FolderRules, MergedSettings, OnceFs, PROJECT_SETTINGS_FILES, ParseReport, ReadFs,
-    Rule, TrustState, TrustView, folder_rules, load_settings, new_rules, too_broad,
+    Breadth, ConfigPaths, FolderRules, MergedSettings, OnceFs, PROJECT_SETTINGS_FILES, ParseReport,
+    ReadFs, Rule, TrustState, TrustView, breadth, folder_rules, load_settings, new_rules,
+    too_broad,
 };
 use fusor_policy::PermissionMode;
 use fusor_supervisor::mode_is_stricter;
@@ -31,6 +32,8 @@ pub(crate) struct Accepted {
     /// Set once delegation has started. Until then a refused load is the launch's to
     /// report, in its one line; after, a refused rebuild is told to the person.
     pub started: AtomicBool,
+    /// The last line said about the folder's mode having moved, so it is said once.
+    pub mode_said: Mutex<Option<String>>,
 }
 
 /// After a question, exactly the rules it drew. `--trust` drew nothing, so it reads.
@@ -52,6 +55,7 @@ pub(crate) fn accept(
         rules,
         by_flag: drawn.is_none(),
         started: AtomicBool::new(false),
+        mode_said: Mutex::new(None),
     }
 }
 
@@ -97,23 +101,13 @@ pub(crate) fn told_line(by_flag: bool) -> &'static str {
     }
 }
 
-fn mode_of(rules: &BTreeSet<Rule>) -> PermissionMode {
-    rules
-        .iter()
-        .find_map(|rule| match rule {
-            Rule::Mode(m) => PermissionMode::parse(m),
-            Rule::Allow(_) => None,
-        })
-        .unwrap_or(PermissionMode::Default)
-}
-
 /// The rules in `now` that were not accepted. A mode stricter than the accepted one (no
 /// mode is `default`) lets nothing more through, so it is not one of them. `plan` and
 /// `dontAsk` are not comparable, as in `launch::settings_mode`: each refuses something
 /// the other lets through, so a change between them is new.
 fn gained(now: &BTreeSet<Rule>, accepted: &BTreeSet<Rule>) -> Vec<Rule> {
     use PermissionMode::{DontAsk, Plan};
-    let was = mode_of(accepted);
+    let was = folder_mode(accepted).unwrap_or(PermissionMode::Default);
     new_rules(now, accepted)
         .into_iter()
         .filter(|rule| match rule {
@@ -127,6 +121,78 @@ fn gained(now: &BTreeSet<Rule>, accepted: &BTreeSet<Rule>) -> Vec<Rule> {
         .collect()
 }
 
+/// The folder's own mode as it was accepted and as a checked load found it, where the
+/// two differ and the load was not refused: the folder dropped its mode, or made it
+/// stricter. `None` is no mode.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ModeMoved {
+    pub was: Option<PermissionMode>,
+    pub now: Option<PermissionMode>,
+}
+
+fn folder_mode(rules: &BTreeSet<Rule>) -> Option<PermissionMode> {
+    rules.iter().find_map(|rule| match rule {
+        Rule::Mode(m) => PermissionMode::parse(m),
+        Rule::Allow(_) => None,
+    })
+}
+
+/// The mode a launch runs in when the folder sets `folder` and the person's own settings
+/// name `own`, as `launch::settings_mode` decides it: the folder's, unless the person's
+/// is stricter or the two are `plan` and `dontAsk`.
+fn mode_with(folder: Option<PermissionMode>, own: Option<&str>) -> PermissionMode {
+    use PermissionMode::{DontAsk, Plan};
+    let person = own.map(|o| PermissionMode::parse(o).unwrap_or(PermissionMode::Default));
+    match (folder, person) {
+        (None, person) => person.unwrap_or(PermissionMode::Default),
+        (Some(folder), None) => folder,
+        (Some(folder), Some(person)) => {
+            if mode_is_stricter(person, folder)
+                || matches!((person, folder), (Plan, DontAsk) | (DontAsk, Plan))
+            {
+                person
+            } else {
+                folder
+            }
+        }
+    }
+}
+
+/// The one line a launch says when the folder's mode moved and the mode in force is no
+/// longer what the accepted one gave. Nothing is refused: a dropped mode leaves the
+/// person's own, which is theirs to have and which no folder can loosen, and a stricter
+/// one lets less through. But neither happens unsaid. `own` is the person's own
+/// `defaultMode`, `in_force` the launch's mode, and `from_flag` whether a flag chose it,
+/// in which case the folder's mode was never in force. Said once for each change.
+pub(crate) fn mode_moved_line(
+    moved: Option<&ModeMoved>,
+    accepted: Option<&Accepted>,
+    own: Option<&str>,
+    in_force: PermissionMode,
+    from_flag: bool,
+) -> Option<String> {
+    let (moved, accepted) = (moved?, accepted?);
+    if from_flag || mode_with(moved.was, own) == in_force {
+        return None;
+    }
+    let line = match (moved.was, moved.now) {
+        (_, Some(now)) if now == in_force => {
+            format!("This folder now sets permission mode {}.", now.name())
+        }
+        (Some(was), None) => format!(
+            "This folder no longer sets permission mode {}; your own mode, {}, applies.",
+            was.name(),
+            in_force.name()
+        ),
+        _ => return None,
+    };
+    let mut said = accepted.mode_said.lock().unwrap();
+    (said.as_deref() != Some(&line)).then(|| {
+        *said = Some(line.clone());
+        line
+    })
+}
+
 /// The settings for a launch or a rebuild. With accepted rules, the folder's rules are
 /// counted and the settings are merged from one read of each file, so the rules that
 /// were checked are the rules that are applied.
@@ -137,15 +203,32 @@ pub(crate) fn load_checked(
     flag_file: Option<&Path>,
     accepted: Option<&Accepted>,
 ) -> Result<(MergedSettings, ParseReport), GainedRule> {
+    load_noting(paths, fs, trust, flag_file, accepted)
+        .map(|(settings, report, _)| (settings, report))
+}
+
+/// `load_checked`, and how the folder's mode moved within what was accepted, if it did.
+pub(crate) fn load_noting(
+    paths: &ConfigPaths,
+    fs: &dyn ReadFs,
+    trust: TrustState,
+    flag_file: Option<&Path>,
+    accepted: Option<&Accepted>,
+) -> Result<(MergedSettings, ParseReport, Option<ModeMoved>), GainedRule> {
     let Some(accepted) = accepted else {
-        return Ok(load_settings(paths, fs, trust, flag_file));
+        let (settings, report) = load_settings(paths, fs, trust, flag_file);
+        return Ok((settings, report, None));
     };
     let once = OnceFs::new(fs);
-    let gained = gained(&folder_rules(paths, &once).counted(), &accepted.rules);
+    let now = folder_rules(paths, &once).counted();
+    let gained = gained(&now, &accepted.rules);
     if !gained.is_empty() {
         return Err(GainedRule(gained));
     }
-    Ok(load_settings(paths, &once, trust, flag_file))
+    let (was, now) = (folder_mode(&accepted.rules), folder_mode(&now));
+    let moved = (was != now).then_some(ModeMoved { was, now });
+    let (settings, report) = load_settings(paths, &once, trust, flag_file);
+    Ok((settings, report, moved))
 }
 
 /// Kept for the process, including across /clear and /resume.
@@ -313,7 +396,8 @@ pub(crate) async fn attended(
         .finish(&folder, || accept(paths, &process.fs, Some(&drawn)))
 }
 
-/// How many allow rules the question draws. The rest are counted, with their files.
+/// How many specific allow rules the question draws. The rest of those are counted, with
+/// their files. A bare tool name or a rule with a wildcard is never one of the counted.
 const RULES_SHOWN: usize = 5;
 
 pub(crate) fn trust_question(folder: &Path, cwd: &Path, rules: &FolderRules) -> Question {
@@ -348,25 +432,26 @@ pub(crate) fn trust_question(folder: &Path, cwd: &Path, rules: &FolderRules) -> 
         ]);
     } else {
         text.push("This folder's settings would let Fusor act without asking you:".into());
-        // The mode has its own row, above the rules and outside their count, and the
-        // rules come broadest first (`FolderRules::shown`): a folder orders its own
-        // file, and must not be able to push either below what is drawn.
-        let mode = shown
-            .iter()
-            .take_while(|(rule, _)| matches!(rule, Rule::Mode(_)));
-        let allow = || {
-            shown
-                .iter()
-                .skip_while(|(rule, _)| matches!(rule, Rule::Mode(_)))
-        };
-        for (rule, file) in mode.chain(allow().take(RULES_SHOWN)) {
+        // `shown` gives the mode, then every bare tool name, then every rule with a
+        // wildcard, then the specific rules. All but the last kind are always drawn,
+        // each on its own row, however many there are: a folder orders its own file,
+        // and no cap on what is drawn may hide a rule that lets much through. A
+        // question too tall for the window takes no answer until the window grows.
+        let specific = |(rule, _): &&(Rule, &'static str)| matches!(rule, Rule::Allow(s) if breadth(s) == Breadth::Specific);
+        let broad = shown.iter().take_while(|row| !specific(row));
+        let narrow = || shown.iter().skip_while(|row| !specific(row));
+        for (rule, file) in broad.chain(narrow().take(RULES_SHOWN)) {
             let (label, value) = match rule {
-                Rule::Allow(s) => ("allow rule", shown_rule(s)),
+                Rule::Allow(s) => match breadth(s) {
+                    // `Bash( )` is every Bash command, and is shown as what it is.
+                    Breadth::Bare(name) => ("allow rule", shown_rule(&name)),
+                    _ => ("allow rule", shown_rule(s)),
+                },
                 Rule::Mode(m) => ("permission mode", shown_rule(m)),
             };
             text.push(format!("  {label:<18}{value:<28} {file}"));
         }
-        let rest: Vec<_> = allow().skip(RULES_SHOWN).map(|(_, file)| *file).collect();
+        let rest: Vec<_> = narrow().skip(RULES_SHOWN).map(|(_, file)| *file).collect();
         // The names are Fusor's own, in the files' order; nothing here is the folder's.
         let files: Vec<_> = PROJECT_SETTINGS_FILES
             .iter()
@@ -972,8 +1057,8 @@ Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
     }
 
     // Ruling M2, the review's case: five harmless rules written first, then a broad
-    // Bash rule, a bare `Write` and a mode. One Yes accepts all eight, so the mode and
-    // the broad rules are drawn, and what is not drawn is counted with its file.
+    // Bash rule, a bare `Write` and a mode. One Yes accepts all eight. The mode and the
+    // two broad rules are always drawn, and are outside the five specific rows.
     #[test]
     fn five_harmless_rules_cannot_hide_a_mode_or_a_broad_rule() {
         let allow = serde_json::json!([
@@ -1001,7 +1086,8 @@ This folder's settings would let Fusor act without asking you:
   allow rule        Read(docs/a.md)              .claude/settings.json
   allow rule        Read(docs/b.md)              .claude/settings.json
   allow rule        Read(docs/c.md)              .claude/settings.json
-  and 2 more, in .claude/settings.json. Read that file before you answer.
+  allow rule        Read(docs/d.md)              .claude/settings.json
+  allow rule        Read(docs/e.md)              .claude/settings.json
 
 A command an allow rule approves runs with no question, and can run code
 from this folder. Fusor will also load the folder's instruction files, and
@@ -1045,14 +1131,95 @@ No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
                 "Bash(touch *) .fusor/settings.json",
                 "Bash(curl * | sh) .fusor/settings.json",
                 "Read(docs/a.md) .fusor/settings.json",
+                "Read(docs/b.md) .fusor/settings.json",
+                "Read(docs/c.md) .fusor/settings.json",
+                "Read(docs/d.md) .fusor/settings.json",
+                "Read(docs/e.md) .fusor/settings.json",
             ]
         );
+        assert!(!screen.contains(" more, in "), "{screen}");
+    }
+
+    fn rule_rows(asking: &Asking) -> Vec<String> {
+        drawn_at(asking, 200)
+            .lines()
+            .filter(|l| l.starts_with("  allow rule") || l.starts_with("  permission mode"))
+            .map(|l| l.split_whitespace().skip(2).collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    fn drawn_at(asking: &Asking, rows: u16) -> String {
+        assert!(asking.fits(80, rows));
+        let lines: Vec<String> = asking.lines(true).iter().map(ToString::to_string).collect();
+        lines.join("\n")
+    }
+
+    fn one_file(allow: &[&str]) -> Asking {
+        let json = serde_json::json!({"permissions":{"allow":allow}});
+        in_files(&[(".claude/settings.json", json)], "")
+    }
+
+    // The bot's case on ruling M2: no broad rule is ever behind the count line. Five
+    // rules that parse as bare names, written first, do not push `Write` out of view.
+    #[test]
+    fn no_bare_name_is_ever_behind_the_count_line() {
+        const F: &str = ".claude/settings.json";
+        // Parentheses that hold only whitespace are a bare name, and shown as one.
+        let blank = one_file(&[
+            "Bash( )",
+            "Bash(  )",
+            "Bash(\t)",
+            "Bash(   )",
+            "Bash(    )",
+            "Read(docs/a.md)",
+            "Write",
+        ]);
+        let mut expect = vec![format!("Bash {F}"); 5];
+        expect.push(format!("Write {F}"));
+        expect.push(format!("Read(docs/a.md) {F}"));
+        assert_eq!(rule_rows(&blank), expect);
+        // Five names no tool has, ahead of `Write`.
+        let made_up = one_file(&["Zz1", "Zz2", "Zz3", "Zz4", "Zz5", "Zz6", "Write", "Bash"]);
+        assert_eq!(
+            rule_rows(&made_up),
+            ["Bash", "Write", "Zz1", "Zz2", "Zz3", "Zz4", "Zz5", "Zz6"].map(|r| format!("{r} {F}"))
+        );
+        assert!(!drawn_at(&made_up, 200).contains(" more, in "));
+    }
+
+    // Every wildcard rule is drawn, however many: thirty here, with six specific rules
+    // of which five are drawn and one is counted. The question is then taller than 24
+    // rows, so it asks for a taller window and is whole in one that is tall enough.
+    #[test]
+    fn every_wildcard_rule_is_drawn_and_only_specific_rules_are_counted() {
+        let wild: Vec<String> = (0..30).map(|i| format!("Bash(tool{i:02} *)")).collect();
+        let specific: Vec<String> = (0..6).map(|i| format!("Read(docs/{i}.md)")).collect();
+        let mut allow: Vec<&str> = specific.iter().map(String::as_str).collect();
+        allow.extend(wild.iter().map(String::as_str));
+        // It only looks specific.
+        allow.push("Bash(git status*)");
+        let asking = one_file(&allow);
+        let rows = rule_rows(&asking);
+        assert_eq!(rows.len(), 31 + 5, "{rows:?}");
+        for (i, row) in rows[..30].iter().enumerate() {
+            assert_eq!(row, &format!("Bash(tool{i:02} *) .claude/settings.json"));
+        }
+        assert_eq!(rows[30], "Bash(git status*) .claude/settings.json");
+        assert_eq!(rows[31], "Read(docs/0.md) .claude/settings.json");
+        let screen = drawn_at(&asking, 200);
         assert!(
             screen.contains(
-                "  and 4 more, in .fusor/settings.json. Read that file before you answer."
+                "  and 1 more, in .claude/settings.json. Read that file before you answer."
             ),
             "{screen}"
         );
+        // Nothing is cut to make it fit.
+        assert!(!asking.fits(80, 24));
+        assert_eq!(
+            asking.lines(false)[0].to_string(),
+            "Make the window taller to answer."
+        );
+        assert!(asking.fits(80, asking.height(80)));
     }
 
     // The count line names every file that holds a rule not drawn, in the files' own

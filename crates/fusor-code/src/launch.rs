@@ -522,7 +522,7 @@ async fn prepare_resuming(
         eprintln!("{line}");
         code
     };
-    let (settings, mut report) = first_run::load_checked(
+    let (settings, mut report, mode_moved) = first_run::load_noting(
         paths,
         &launch.fs,
         state,
@@ -834,6 +834,18 @@ async fn prepare_resuming(
     let mut mode_note = None;
     if resume.is_none() {
         mode_note = say_folder_mode(folder_mode_in_force(mode_origin, mode, folder_mode), mode);
+    }
+    // A folder mode that was accepted and then dropped or tightened is not refused, and
+    // is not silent. A resume's mode is the journal's, so nothing is said of it here.
+    let moved_note = first_run::mode_moved_line(
+        mode_moved.as_ref().filter(|_| resume.is_none()),
+        accepted.as_deref(),
+        settings.own_default_mode(),
+        mode,
+        matches!(mode_origin, ModeOrigin::Flag),
+    );
+    if let Some(line) = &moved_note {
+        eprintln!("fusor: {line}");
     }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
@@ -1377,7 +1389,7 @@ async fn prepare_resuming(
             first_run.notes.extend(left_out);
             first_run
                 .notes
-                .extend(mode_note.into_iter().chain(cost_lines));
+                .extend(mode_note.into_iter().chain(moved_note).chain(cost_lines));
             first_run
         },
     })
@@ -2798,6 +2810,98 @@ mod tests {
         let gained = prepare_in(f.process(), &flags, LaunchMode::Print).await;
         assert!(first_run::AFTER_ACCEPT.with(|hook| hook.borrow().is_none()));
         assert_eq!(gained.err(), Some(exit::USAGE));
+    }
+
+    /// A `-p --trust` launch whose folder sets `accepted` when `--trust` reads it and
+    /// `now` (none when empty) by the time the launch loads its settings. Gives the mode in
+    /// force and the launch's first notes.
+    async fn launch_with_mode_moved(
+        own: Option<&str>,
+        flags: &[&str],
+        accepted: &str,
+        now: &str,
+    ) -> (PermissionMode, Vec<String>) {
+        let f = Fixture::new();
+        if let Some(own) = own {
+            fs::create_dir(f.home.path().join(".fusor")).unwrap();
+            fs::write(
+                f.home.path().join(".fusor/settings.json"),
+                json!({"permissions":{"defaultMode":own}}).to_string(),
+            )
+            .unwrap();
+        }
+        let file = f.repo_path().join(".claude/settings.json");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        let mode = |m: &str| match m {
+            "" => "{}".to_owned(),
+            m => json!({"permissions":{"defaultMode":m}}).to_string(),
+        };
+        fs::write(&file, mode(accepted)).unwrap();
+        let now = mode(now);
+        first_run::AFTER_ACCEPT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || fs::write(file, now).unwrap()));
+        });
+        let mut argv = vec!["-p", "hi", "--trust", "--no-delegate"];
+        argv.extend(flags);
+        let launch = prepare_in(f.process(), &args(&argv), LaunchMode::Print)
+            .await
+            .unwrap();
+        assert!(first_run::AFTER_ACCEPT.with(|hook| hook.borrow().is_none()));
+        (launch.deps.policy.mode, launch.first_run.notes.clone())
+    }
+
+    // The bot's finding on the guard: an accepted `plan` that the folder then drops is
+    // not refused, since what is left is the person's own mode, which no folder can
+    // loosen. It is never silent, and the mode in force is exactly the person's own.
+    #[tokio::test]
+    async fn a_folder_mode_dropped_after_it_was_accepted_leaves_the_persons_own_mode_and_says_so() {
+        use PermissionMode::{AcceptEdits, Default, DontAsk, Plan};
+        let (mode, notes) = launch_with_mode_moved(None, &[], "plan", "").await;
+        assert_eq!(mode, Default);
+        assert_eq!(
+            notes,
+            ["This folder no longer sets permission mode plan; your own mode, default, applies."]
+        );
+        // The person's own file names a mode: that one, and no looser.
+        let (mode, notes) = launch_with_mode_moved(Some("acceptEdits"), &[], "plan", "").await;
+        assert_eq!(mode, AcceptEdits);
+        assert_eq!(
+            notes,
+            [
+                "This folder no longer sets permission mode plan; your own mode, acceptEdits, applies."
+            ]
+        );
+        let (mode, notes) = launch_with_mode_moved(Some("dontAsk"), &[], "acceptEdits", "").await;
+        assert_eq!(mode, DontAsk);
+        // The folder's looser mode was never in force, so nothing changed.
+        assert_eq!(notes, Vec::<String>::new());
+        // A flag decides the mode whatever the folder set, so nothing changed either.
+        let flag = ["--permission-mode", "dontAsk"];
+        let (mode, notes) = launch_with_mode_moved(None, &flag, "plan", "").await;
+        assert_eq!(mode, DontAsk);
+        assert_eq!(notes, Vec::<String>::new());
+        // The same mode before and after says nothing.
+        let (mode, notes) = launch_with_mode_moved(None, &[], "plan", "plan").await;
+        assert_eq!(mode, Plan);
+        assert_eq!(notes, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_folder_mode_made_stricter_after_it_was_accepted_applies_and_says_so() {
+        use PermissionMode::Plan;
+        for accepted in ["acceptEdits", ""] {
+            let (mode, notes) = launch_with_mode_moved(None, &[], accepted, "plan").await;
+            assert_eq!(mode, Plan, "{accepted}");
+            assert_eq!(
+                notes,
+                ["This folder now sets permission mode plan."],
+                "{accepted}"
+            );
+        }
+        // The person's own mode is stricter still: the folder's changes nothing.
+        let (mode, notes) = launch_with_mode_moved(Some("plan"), &[], "acceptEdits", "").await;
+        assert_eq!(mode, Plan);
+        assert_eq!(notes, Vec::<String>::new());
     }
 
     #[test]
