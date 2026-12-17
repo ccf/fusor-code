@@ -16,7 +16,7 @@ spend the expensive model's tokens on judgement and the cheap model's tokens on 
 Fusor has not yet measured what this saves.
 
 > [!NOTE]
-> Fusor is at version 0.2, an early release. It runs on macOS and Linux only, and
+> Fusor is at version 0.3, an early release. It runs on macOS and Linux only, and
 > commands, settings and output formats can still change between releases. See
 > [Status](#status).
 
@@ -254,9 +254,9 @@ do and do not protect against, and [SECURITY.md](SECURITY.md) to report a flaw.
 
 ## Status
 
-Version 0.2. Interactive chat, unattended runs, delegation and landings work on macOS on Apple
-silicon and on Linux. A session log written by 0.2 after a model change or a requested
-compaction cannot be read by 0.1.
+Version 0.3. Interactive chat, unattended runs, delegation and landings work on macOS on Apple
+silicon and on Linux. A session log written by 0.3 after a model change or a requested
+compaction cannot be read by 0.1. A bare `fusor` now asks its first-run questions: trust for the folder and the default models.
 Only the Anthropic path has been run against a live key so far; the
 OpenAI and OpenRouter paths are covered only by tests against hand-written responses from a
 mock server. Expect breaking changes between 0.x releases; [CHANGELOG.md](CHANGELOG.md)
