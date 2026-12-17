@@ -1040,6 +1040,8 @@ mod tests {
         assert_eq!(
             lines.iter().map(ToString::to_string).collect::<Vec<_>>(),
             [
+                "Your default lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found.",
+                "",
                 "  1. Use Opus 5.5 ✦ Haiku 5.5 for this session",
                 "     sent to Anthropic · $4/$20 ✦ $0.10/$0.50 per million tokens, list rates",
                 "  2. Enter an OpenAI key",
