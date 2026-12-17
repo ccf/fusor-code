@@ -37,6 +37,10 @@ pub struct Resumed {
 
 /// The same correction for the lead's system prompt and the chat. The original
 /// environment block remains in the conversation after a resume.
+///
+/// Both directory names are the folder's to choose, and the note is a system block of its
+/// own, so they are escaped as the environment block's path is: neither can open or close
+/// a tag there.
 pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
     if was == cwd {
         return None;
@@ -46,7 +50,8 @@ pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
         cwd.display(),
         was.display()
     );
-    Some(crate::shown_safely(&scanner.redact(&note).text))
+    let shown = crate::shown_safely(&scanner.redact(&note).text);
+    Some(fusor_agent::tag_escaped(&shown))
 }
 
 /// Compare the launch model with the last lead the replay would find before this resume.

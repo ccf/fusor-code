@@ -20,7 +20,7 @@ pub use live::{LiveEvent, SwitchDrop};
 pub use meter::SpendMeter;
 pub use prompt::{
     DELEGATION_PROMPT, SIDEKICK_PROMPT, env_facts, lead_system_prompt, sidekick_system,
-    system_prompt,
+    system_prompt, tag_escaped,
 };
 pub use rebuild::{billed_attempts, billed_costs, has_plan_records, rebuild_requests};
 pub use scanning::{InputRefused, ScanningProvider, check_input};
