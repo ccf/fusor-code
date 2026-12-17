@@ -552,7 +552,8 @@ pub struct MergedSettings {
     user_env: BTreeMap<String, String>,
     /// The first non-repo model and its source, even when a repo masks it in `value`.
     own_model: Option<(String, PathBuf)>,
-    /// The highest-precedence mode outside the folder.
+    /// The highest-precedence mode outside the folder; failing a string, the JSON text of
+    /// the first one that is present and is not one.
     own_default_mode: Option<String>,
     cache_pins: BTreeMap<String, CachePin>,
 }
@@ -616,7 +617,10 @@ impl MergedSettings {
         self.folder_file("/model")
     }
 
-    /// The `permissions.defaultMode` that would apply without the folder's settings.
+    /// The `permissions.defaultMode` that would apply without the folder's settings. When
+    /// the person's files hold none that is a string but one that is present all the same (a
+    /// number, an object, `null`, or under a `permissions` that is no object), this is its
+    /// JSON text, which names no mode.
     pub fn own_default_mode(&self) -> Option<&str> {
         self.own_default_mode.as_deref()
     }
@@ -800,6 +804,22 @@ struct Layer {
     file: PathBuf,
     base_dir: PathBuf,
     value: Map<String, Value>,
+    /// The JSON text of the person's own `permissions.defaultMode` when it is present and
+    /// not a string, read before `sanitise`. Never set for a folder's file.
+    bad_mode: Option<String>,
+}
+
+/// The JSON text of a `permissions.defaultMode` that is present and cannot name a mode: a
+/// value that is not a string, `null` included, or a `permissions` that is not an object.
+/// The loader keeps a `null` as a value that stands over lower files, so it is present here.
+fn unreadable_mode(value: &Map<String, Value>) -> Option<String> {
+    match value.get("permissions")? {
+        Value::Object(perms) => perms
+            .get("defaultMode")
+            .filter(|mode| !mode.is_string())
+            .map(Value::to_string),
+        other => Some(other.to_string()),
+    }
 }
 
 /// The settings files a trusted project root contributes, relative to it, in the order
@@ -864,6 +884,9 @@ pub fn load_settings(
         let Some(mut value) = read_object(fs, &file, required, &mut report) else {
             continue;
         };
+        let bad_mode = (!scope.is_repo())
+            .then(|| unreadable_mode(&value))
+            .flatten();
         sanitise(&mut value, scope, &file, &mut report);
         if scope == Scope::FusorUser {
             cache_pins = read_cache_pins(&mut value, &file, &mut report);
@@ -873,6 +896,7 @@ pub fn load_settings(
             file,
             base_dir,
             value,
+            bad_mode,
         });
     }
     (merge(layers, cache_pins), report)
@@ -1456,6 +1480,7 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
     let mut user_env = BTreeMap::new();
     let mut own_model = None;
     let mut own_default_mode = None;
+    let mut own_bad_mode = None;
     for layer in layers {
         let origin = RuleOrigin {
             scope: layer.scope,
@@ -1475,6 +1500,9 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
                     .and_then(|p| p.get("defaultMode"))
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+            }
+            if own_bad_mode.is_none() {
+                own_bad_mode = layer.bad_mode.clone();
             }
         }
         for (name, list) in [
@@ -1515,7 +1543,8 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
         permissions,
         user_env,
         own_model,
-        own_default_mode,
+        // A mode one of the person's files names stands over one that cannot be read.
+        own_default_mode: own_default_mode.or(own_bad_mode),
         cache_pins,
     }
 }
@@ -1627,6 +1656,7 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .clone(),
+            bad_mode: None,
         };
         const FABLE: &str = "ANTHROPIC_DEFAULT_FABLE_MODEL";
         const OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";

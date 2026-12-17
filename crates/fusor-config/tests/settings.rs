@@ -1111,6 +1111,38 @@ fn own_default_mode_leaves_the_folder_out() {
 }
 
 #[test]
+fn an_own_mode_that_is_present_but_not_text_is_kept_as_its_json() {
+    for (permissions, text) in [
+        (json!({"defaultMode": 7}), "7"),
+        (json!({"defaultMode": {"a": 1}}), r#"{"a":1}"#),
+        (json!({"defaultMode": null}), "null"),
+        (json!("plan"), r#""plan""#),
+        (json!(null), "null"),
+    ] {
+        let t = Tree::new();
+        write(&t.fusor_user(), json!({"permissions": permissions}));
+        write(
+            &t.project(),
+            json!({"permissions": {"defaultMode": "acceptEdits"}}),
+        );
+        let (merged, _) = load(&t, None);
+        assert_eq!(merged.own_default_mode(), Some(text), "{permissions}");
+        assert_eq!(merged.folder_mode_file(), Some(".claude/settings.json"));
+        // A valid mode in a lower file of the person's own still stands.
+        write(&t.user(), json!({"permissions": {"defaultMode": "plan"}}));
+        let (merged, _) = load(&t, None);
+        assert_eq!(merged.own_default_mode(), Some("plan"), "{permissions}");
+    }
+    // A folder's own unreadable mode is not the person's.
+    let t = Tree::new();
+    write(&t.project(), json!({"permissions": {"defaultMode": 7}}));
+    assert_eq!(load(&t, None).0.own_default_mode(), None);
+    // An absent mode is absent.
+    write(&t.fusor_user(), json!({"permissions": {"allow": []}}));
+    assert_eq!(load(&t, None).0.own_default_mode(), None);
+}
+
+#[test]
 fn repo_default_mode_that_does_not_escalate_applies() {
     let t = Tree::new();
     write(

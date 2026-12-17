@@ -18,13 +18,15 @@ Entries are written for people who use Fusor or script against it.
   `_MODEL` in folder settings.
 - A trusted folder's `permissions.defaultMode` can tighten a mode you set in your
   settings, but cannot loosen it; Fusor names the file when it refuses one. `plan`
-  and `dontAsk` do not rank against each other, so yours stands. A mistyped mode in
-  your settings counts as `default` here. If you set no mode, the folder's mode
-  still applies, and when it is `acceptEdits` Fusor says at launch which file it
-  comes from. `--permission-mode` still decides the mode over every setting.
-- `fusor config report` shows a mode that comes from a folder, and replaces control
-  characters in the text it prints with `?`. Its JSON writes DEL and the C1
-  controls as `\u` escapes.
+  and `dontAsk` do not rank against each other, so yours stands. A mode in your
+  settings that Fusor cannot read (mistyped, or not text) counts as `default`
+  against a folder's. If you set no mode, the folder's mode still applies, and
+  when it is `acceptEdits` and in force Fusor says, at launch and on resume, which
+  file it comes from. `--permission-mode` still decides the mode over every setting.
+- `fusor config report` shows a folder's mode when it is the one in force and
+  looser than `default`, and its JSON gains a `folder_mode` field (`null` when
+  none). It replaces control characters in the text it prints with `?`, and its
+  JSON writes DEL and the C1 controls as `\u` escapes.
 - `/model` lets you move the lead to another provider or OpenRouter vendor when you
   have a key and the model has a price. The picker lists every provider with a priced
   model and dims those marked `no key`. Even before the first request, Fusor asks

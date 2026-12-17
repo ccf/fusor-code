@@ -348,7 +348,71 @@ fn a_folder_mode_cannot_loosen_the_persons_mode() {
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&flagged.stderr);
-    assert!(!stderr.contains(from_folder), "{stderr}");
+    assert!(!stderr.contains("comes from"), "{stderr}");
+}
+
+#[test]
+fn a_sidekick_error_is_not_blamed_on_a_folders_model_that_was_used() {
+    let folder = r#"{"model":"sonnet"}"#;
+    let env = Env::git(&[(".claude/settings.json", folder)]);
+    let out = env
+        .fusor()
+        .args(["-p", "hi", "--land", "hold", "--trust"])
+        .args(["--sidekick-model", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("bogus"), "{stderr}");
+    assert!(!stderr.contains("is not used"), "{stderr}");
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn an_own_mode_that_is_not_text_does_not_let_a_folder_loosen_it() {
+    let refused = "fusor: permissions.defaultMode in .claude/settings.json is not used: a \
+                   folder's settings cannot loosen your permission mode.";
+    let mode_lines = |stderr: &str| -> Vec<String> {
+        stderr
+            .lines()
+            .filter(|s| s.contains("defaultMode") || s.contains("permission mode"))
+            .map(str::to_owned)
+            .collect()
+    };
+    for (own, shown) in [
+        (json!({"defaultMode": 7}), "7"),
+        (json!({"defaultMode": {"a": 1}}), r#"{\"a\":1}"#),
+        (json!({"defaultMode": null}), "null"),
+        (json!("plan"), r#"\"plan\""#),
+    ] {
+        let env = Env::malicious();
+        env.write_fusor_settings(json!({"permissions": own}));
+        let unknown = format!(r#"fusor: ignoring unknown permissions.defaultMode "{shown}""#);
+        let run = |folder: Option<&str>| {
+            let file = env.repo_path().join(".claude/settings.json");
+            let mut settings = json(&fs::read(&file).unwrap());
+            if let Some(folder) = folder {
+                settings["permissions"]["defaultMode"] = json!(folder);
+            }
+            fs::write(file, settings.to_string()).unwrap();
+            env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+            let out = env
+                .fusor()
+                .args(["-p", PROMPT, "--land", "hold", "--trust"])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            String::from_utf8(out.stderr).unwrap()
+        };
+        // With no folder mode nothing new is said: the lines are the parent commit's, none.
+        let stderr = run(None);
+        assert_eq!(mode_lines(&stderr), Vec::<String>::new(), "{own}");
+        let stderr = run(Some("acceptEdits"));
+        assert_eq!(mode_lines(&stderr), [refused, unknown.as_str()], "{own}");
+        // A folder may still tighten it.
+        let stderr = run(Some("plan"));
+        assert_eq!(mode_lines(&stderr), [unknown.as_str()], "{own}");
+    }
 }
 
 /// Sets `key` in the fixture's copy of the folder file `rel`.

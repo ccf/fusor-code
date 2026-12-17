@@ -89,12 +89,50 @@ pub(crate) fn folder_loosened_mode(
     mode_is_stricter(PermissionMode::Default, mode).then_some((file, mode))
 }
 
+/// The folder file to name when `in_force` is the launch's mode and that mode came from the
+/// folder (`loosened`, from `folder_loosened_mode`), at a first launch and on a resume alike.
+/// A flag or the built-in default is never the folder's.
+fn folder_mode_in_force(
+    origin: ModeOrigin,
+    in_force: PermissionMode,
+    loosened: Option<(&'static str, PermissionMode)>,
+) -> Option<&'static str> {
+    let (file, mode) = loosened?;
+    (matches!(origin, ModeOrigin::Setting) && mode == in_force).then_some(file)
+}
+
+fn say_folder_mode(file: Option<&str>, mode: PermissionMode) {
+    if let Some(file) = file {
+        eprintln!(
+            "fusor: permission mode {} comes from {file} in this folder.",
+            mode.name()
+        );
+    }
+}
+
 /// The person's own mode when it is no mode's name and `setting`, the mode the settings
-/// gave, is a folder's: the launch's own warning names only `setting`.
+/// gave, is a folder's: the launch's own warning names only `setting`. With no folder mode
+/// nothing new is said.
 fn unknown_own_mode<'a>(settings: &'a MergedSettings, setting: Option<&str>) -> Option<&'a str> {
+    settings.folder_mode_file()?;
     settings
         .own_default_mode()
         .filter(|own| PermissionMode::parse(own).is_none() && setting != Some(*own))
+}
+
+/// Whether a launch whose models could not be chosen says the folder's `model` was not
+/// used: only when the lead alone cannot be chosen either, or when it can and the folder's
+/// `model` was refused for it. An error that is the sidekick's own says nothing of a
+/// folder's `model` that leads.
+fn unused_model_on_error(
+    lead_flag: Option<&str>,
+    settings: &MergedSettings,
+    lead_alone: Result<crate::headless::Models, crate::headless::ModelError>,
+) -> Option<&'static str> {
+    match lead_alone {
+        Ok(models) => models.refused_model,
+        Err(_) => unused_folder_model(lead_flag, settings),
+    }
 }
 
 fn say_refused_model(key: &str, file: &str) {
@@ -441,7 +479,18 @@ async fn prepare_resuming(
     )
     .map_err(|e| {
         let lead_flag = args.model.as_deref().or(recorded.as_deref());
-        if let Some(file) = unused_folder_model(lead_flag, &settings) {
+        let available = keys.available();
+        let priced = |m: &ModelRef| has_price(&prices, m);
+        let lead_alone = choose_models(
+            lead_flag,
+            None,
+            false,
+            &settings,
+            &launch.env,
+            &available,
+            &priced,
+        );
+        if let Some(file) = unused_model_on_error(lead_flag, &settings, lead_alone) {
             say_refused_model("model", file);
         }
         eprintln!("fusor: {e}");
@@ -522,15 +571,10 @@ async fn prepare_resuming(
     {
         mode = current;
     }
-    if resume.is_none()
-        && matches!(mode_origin, ModeOrigin::Setting)
-        && let Some((file, from_folder)) = folder_loosened_mode(&settings)
-        && mode == from_folder
-    {
-        eprintln!(
-            "fusor: permission mode {} comes from {file} in this folder.",
-            mode.name()
-        );
+    // A resume says it once the journal has decided the mode in force.
+    let folder_mode = folder_loosened_mode(&settings);
+    if resume.is_none() {
+        say_folder_mode(folder_mode_in_force(mode_origin, mode, folder_mode), mode);
     }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
@@ -819,6 +863,10 @@ async fn prepare_resuming(
             }
         };
         policy.mode = decision.0;
+        say_folder_mode(
+            folder_mode_in_force(mode_origin, decision.0, folder_mode),
+            decision.0,
+        );
         report.resumed_mode = Some(decision);
     } else if flag_mode.is_some() || mode_floor.is_some() {
         record_mode(&store, &lead_session, mode)?;
@@ -2264,6 +2312,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_mode_from_the_folder_is_named_when_it_is_the_mode_in_force() {
+        use PermissionMode::{AcceptEdits, Default, Plan};
+        const FILE: &str = ".claude/settings.json";
+        let loosened = Some((FILE, AcceptEdits));
+        // A first launch, and a resume that recorded no mode or the same one.
+        assert_eq!(
+            folder_mode_in_force(ModeOrigin::Setting, AcceptEdits, loosened),
+            Some(FILE)
+        );
+        // A resume that restored a recorded mode, or a /clear that kept a stricter one.
+        for in_force in [Plan, Default] {
+            assert_eq!(
+                folder_mode_in_force(ModeOrigin::Setting, in_force, loosened),
+                None
+            );
+        }
+        // A flag decides the mode itself, whatever it names.
+        assert_eq!(
+            folder_mode_in_force(ModeOrigin::Flag, AcceptEdits, loosened),
+            None
+        );
+        assert_eq!(
+            folder_mode_in_force(ModeOrigin::BuiltIn, AcceptEdits, loosened),
+            None
+        );
+        // The person set a mode, or the folder's is no looser than the default.
+        assert_eq!(
+            folder_mode_in_force(ModeOrigin::Setting, AcceptEdits, None),
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_with_no_recorded_mode_takes_the_folders_mode_and_names_it() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let dir = f.repo_path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+        )
+        .unwrap();
+        let mode = PermissionMode::AcceptEdits;
+        check_resume_mode(&f, id, &["--trust"], mode, "no mode was recorded").await;
+        let process = f.process();
+        let (settings, _) = load_settings(&process.paths, &process.fs, TrustState::Trusted, None);
+        let loosened = folder_loosened_mode(&settings);
+        assert_eq!(loosened, Some((".claude/settings.json", mode)));
+        assert_eq!(
+            folder_mode_in_force(ModeOrigin::Setting, mode, loosened),
+            Some(".claude/settings.json")
+        );
     }
 
     #[test]
