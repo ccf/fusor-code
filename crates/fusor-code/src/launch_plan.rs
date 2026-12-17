@@ -7,7 +7,7 @@ use fusor_config::MergedSettings;
 use fusor_protocol::{ModelRef, ProviderId};
 use fusor_provider::pricing::PriceTable;
 
-use crate::headless::{ModelError, Models, built, choose_models};
+use crate::headless::{ModelError, Models, built, choose_models, has_price};
 
 pub(crate) enum Plan {
     Run(Models),
@@ -42,20 +42,18 @@ pub(crate) struct Cannot {
     pub today: String,
 }
 
+/// `prices` is the table as it loaded. A table that cannot be read is reported only once
+/// a key is present and a lead is chosen, so no key at all is said first.
 pub(crate) fn plan(
     (lead, sidekick): (Option<&str>, Option<&str>),
     settings: &MergedSettings,
     launch: &crate::Launch,
     available: &BTreeSet<ProviderId>,
-    prices: &PriceTable,
+    prices: &Result<PriceTable, String>,
     may_delegate: bool,
     check_key: impl Fn(ProviderId) -> Result<(), String>,
-) -> Result<Plan, ModelError> {
-    if available.is_empty() {
-        return Ok(Plan::NoKey);
-    }
-
-    let priced = |m: &ModelRef| prices.require_ref(m).is_ok();
+) -> Result<Plan, String> {
+    let priced = |m: &ModelRef| has_price(prices, m);
     let choose = |delegate| {
         choose_models(
             lead,
@@ -67,9 +65,44 @@ pub(crate) fn plan(
             &priced,
         )
     };
+    let cannot = |which, model: &ModelRef, why, today, refused_model: bool| {
+        let file = |key: &str| settings.sources.get(key).map(|(_, path)| path.as_path());
+        let source = match which {
+            Which::Lead if lead.is_some() => None,
+            Which::Lead if settings.lead_model().is_some() => file("/lead/model"),
+            Which::Lead if refused_model => settings.own_model_source(),
+            Which::Lead => settings.model_source(),
+            Which::Sidekick if sidekick.is_none() => file("/sidekick/model"),
+            _ => None,
+        };
+        Plan::Cannot(Cannot {
+            which,
+            model: Some(model.clone()),
+            why,
+            source: source
+                .filter(|p| *p != launch.paths.fusor_dir.join("settings.json"))
+                .map(PathBuf::from),
+            today,
+        })
+    };
     // Resolve the lead on its own first. Even a malformed sidekick must not mask
     // the reason a named lead cannot run.
-    let mut models = match choose(false) {
+    let chosen = choose(false);
+    if available.is_empty() {
+        // With no key only a named lead resolves. Ask for the key that would run it,
+        // when its provider is one a key can open; otherwise say no key was found.
+        if let Ok(models) = &chosen
+            && built(&models.lead.model).is_ok()
+            && let Err(e) = check_key(models.lead.model.provider)
+        {
+            let model = &models.lead.model;
+            let why = Why::NoKey(model.provider);
+            let refused = models.refused_model.is_some();
+            return Ok(cannot(Which::Lead, model, why, e, refused));
+        }
+        return Ok(Plan::NoKey);
+    }
+    let mut models = match chosen {
         Ok(models) => models,
         Err(ModelError::NoPairing(e)) => {
             // The only remaining case without a default pair is an OpenAI key alone.
@@ -81,9 +114,11 @@ pub(crate) fn plan(
                 today: e.to_string(),
             }));
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.to_string()),
     };
+    let prices = prices.as_ref().map_err(String::clone)?;
 
+    let refused = models.refused_model.is_some();
     let check = |which, model: &ModelRef| {
         let (why, today) = if let Err(e) = built(model) {
             (Why::NotBuilt, e.to_string())
@@ -99,24 +134,7 @@ pub(crate) fn plan(
         } else {
             return None;
         };
-        let file = |key: &str| settings.sources.get(key).map(|(_, path)| path.as_path());
-        let source = match which {
-            Which::Lead if lead.is_some() => None,
-            Which::Lead if settings.lead_model().is_some() => file("/lead/model"),
-            Which::Lead if models.refused_model.is_some() => settings.own_model_source(),
-            Which::Lead => settings.model_source(),
-            Which::Sidekick if sidekick.is_none() => file("/sidekick/model"),
-            _ => None,
-        };
-        Some(Plan::Cannot(Cannot {
-            which,
-            model: Some(model.clone()),
-            why,
-            source: source
-                .filter(|p| *p != launch.paths.fusor_dir.join("settings.json"))
-                .map(PathBuf::from),
-            today,
-        }))
+        Some(cannot(which, model, why, today, refused))
     };
     if let Some(stop) = check(Which::Lead, &models.lead.model) {
         return Ok(stop);
@@ -126,7 +144,7 @@ pub(crate) fn plan(
         let pair = match choose(true) {
             Ok(pair) => pair,
             Err(ModelError::NoSidekick { .. }) => return Ok(Plan::LeadAlone(models)),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.to_string()),
         };
         if let Some(m) = &pair.sidekick
             && let Some(stop) = check(Which::Sidekick, m)
@@ -161,7 +179,7 @@ mod tests {
         let mut paths = ConfigPaths::from_env(&env, &home.join("repo"), &fs);
         paths.managed_dir = None;
         let (settings, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
-        let prices = crate::stats::prices(&paths.fusor_dir).unwrap();
+        let prices = crate::stats::prices(&paths.fusor_dir);
         plan(
             (None, None),
             &settings,
@@ -182,9 +200,52 @@ mod tests {
 
     #[test]
     fn no_key_comes_before_every_model_check() {
-        for model in ["unknown:x", "local:llama-3", "claude-unpriced-9", "fable"] {
+        // A lead that names no provider with a key of its own gets the general stop.
+        for model in ["unknown:x", "local:llama-3", "default"] {
             let saved = json!({"lead": {"model": model}, "sidekick": {"model": "unknown:x"}});
             assert!(matches!(with_keys(&[], SAVED, saved, true), Plan::NoKey));
+        }
+        assert!(matches!(
+            with_keys(&[], SAVED, json!({}), true),
+            Plan::NoKey
+        ));
+        // One that does is asked for that key, before its price or the sidekick is looked at.
+        for model in ["claude-unpriced-9", "fable"] {
+            let saved = json!({"lead": {"model": model}, "sidekick": {"model": "unknown:x"}});
+            let Plan::Cannot(c) = with_keys(&[], SAVED, saved, true) else {
+                panic!("{model}: the key of the lead's provider is missing");
+            };
+            assert_eq!((c.which, c.why), (Which::Lead, Why::NoKey(Anthropic)));
+            assert_eq!(c.today, "missing anthropic");
+        }
+    }
+
+    #[test]
+    fn with_no_key_a_named_lead_is_asked_for_its_providers_key() {
+        for delegate in [false, true] {
+            let saved = json!({"lead": {"model": "openai:gpt-6-luna"}});
+            let Plan::Cannot(c) = with_keys(&[], SAVED, saved, delegate) else {
+                panic!("the OpenAI key is missing");
+            };
+            assert_eq!((c.which, c.why), (Which::Lead, Why::NoKey(OpenAi)));
+            assert_eq!(c.model.unwrap().to_string(), "openai:gpt-6-luna");
+            assert_eq!(c.today, "missing openai");
+            assert_eq!(c.source, None);
+
+            let claude = ".claude/settings.json";
+            let Plan::Cannot(c) = with_keys(&[], claude, json!({"model": "fable"}), delegate)
+            else {
+                panic!("the Anthropic key is missing");
+            };
+            assert_eq!((c.which, c.why), (Which::Lead, Why::NoKey(Anthropic)));
+            assert_eq!(c.today, "missing anthropic");
+            assert!(c.source.unwrap().ends_with(claude));
+
+            let saved = json!({"lead": {"model": "unknown:x"}});
+            assert!(matches!(
+                with_keys(&[], SAVED, saved, delegate),
+                Plan::NoKey
+            ));
         }
     }
 

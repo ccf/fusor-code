@@ -69,9 +69,15 @@ impl UserRepo {
         // gets the version message rather than "not a work tree".
         runner::require_git_version()?;
         // A damaged repository or one git refuses to open does not need `git init`.
-        // Even a dangling .git link counts. Only a definite absence gets that advice.
+        // Even a dangling .git link counts. Nor does a repository git finds but that has
+        // no work tree here (a bare one). Only a definite absence gets that advice.
         let no_tree = |reason| match project_root.join(".git").symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => GitError::NotAWorkTree(reason),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && UserGit::discovery(&env, project_root, &["--git-dir"]).is_err() =>
+            {
+                GitError::NotAWorkTree(reason)
+            }
             _ => GitError::Refused(reason),
         };
         let out = UserGit::discovery(
@@ -120,10 +126,19 @@ impl UserRepo {
             .rev_parse(&["--verify", "-q", "HEAD^{commit}"])
             .is_err()
         {
-            return Err(GitError::NoCommits(format!(
+            let reason = format!(
                 "{} has no commits yet; delegation needs a commit to start from",
                 self.root.display()
-            )));
+            );
+            // Only an unborn branch has no `HEAD` to resolve at all. A `HEAD` that
+            // resolves to a commit git cannot read is damage, and a first commit is not
+            // its cure.
+            let unborn = self.git.rev_parse(&["--verify", "-q", "HEAD"]).is_err();
+            return Err(if unborn {
+                GitError::NoCommits(reason)
+            } else {
+                GitError::Refused(reason)
+            });
         }
         let promisor = self
             .git

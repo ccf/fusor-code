@@ -532,6 +532,10 @@ fn p_no_delegate_ignores_an_unpriced_sidekick_model() {
 const OUTSIDE_GIT: &str = "fusor: not a git repository, so the lead works alone (no sidekick). \
                            git init and a first commit turn delegation on.";
 
+fn count_lines(stderr: &str, prefix: &str) -> usize {
+    stderr.lines().filter(|l| l.starts_with(prefix)).count()
+}
+
 fn outside_git() -> Env {
     let env = Env::new();
     // The empty .git in Env::new would look like a damaged repository.
@@ -621,6 +625,48 @@ fn a_repository_git_refuses_keeps_the_delegation_off_line() {
 }
 
 #[test]
+fn a_repository_whose_head_commit_is_missing_keeps_the_delegation_off_line() {
+    let env = Env::git(&[]);
+    let sha = env.git_cmd(&["rev-parse", "HEAD"]);
+    let sha = sha.trim();
+    let object = env.repo_path().join(".git/objects").join(&sha[..2]);
+    fs::remove_file(object.join(&sha[2..])).unwrap();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "hold", &[]);
+    let e = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{e}");
+    let reason = format!(
+        "off: {} has no commits yet; delegation needs a commit to start from",
+        env.repo_path().display()
+    );
+    assert_eq!(
+        e.lines()
+            .filter(|&l| l == format!("fusor: delegation {reason}"))
+            .count(),
+        1,
+        "{e}"
+    );
+    assert!(!e.contains("Make a first commit"), "{e}");
+    assert_eq!(json_out(&out.stdout)["fusor"]["delegation"], reason);
+}
+
+#[test]
+fn a_bare_repository_keeps_the_delegation_off_line() {
+    let env = outside_git();
+    env.git_cmd(&["init", "-q", "--bare"]);
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "hold", &[]);
+    let e = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{e}");
+    assert!(
+        e.lines()
+            .any(|l| l.starts_with("fusor: delegation off: ") && l.contains("rev-parse")),
+        "{e}"
+    );
+    assert!(!e.contains("git init"), "{e}");
+}
+
+#[test]
 fn every_other_reason_keeps_its_line() {
     let env = outside_git();
     let dir = env.repo_path().join("bad\n\x1b[31m\u{202e}name");
@@ -645,11 +691,13 @@ fn every_other_reason_keeps_its_line() {
     let v = json_out(&out.stdout);
     let raw = v["fusor"]["delegation"].as_str().unwrap();
     assert!(raw.contains("bad\n\x1b[31m\u{202e}name"), "{raw:?}");
-    let safe = raw.replace(['\n', '\x1b', '\u{202e}'], "?");
+    // A line break in the reason reads as a space, so git's reason is one sentence.
+    let safe = raw.replace('\n', " ").replace(['\x1b', '\u{202e}'], "?");
     assert!(
         e.lines().any(|l| l == format!("fusor: delegation {safe}")),
         "{e:?}"
     );
+    assert_eq!(count_lines(&e, "fusor: delegation off: "), 1, "{e:?}");
 }
 
 #[test]

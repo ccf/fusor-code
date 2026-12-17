@@ -975,6 +975,37 @@ fn a_repo_with_no_commits_is_refused() {
 }
 
 #[test]
+fn a_repo_whose_head_commit_is_missing_is_refused_and_not_called_empty() {
+    let fx = Fixture::new();
+    let repo = fx.root.join("damaged");
+    fx.git(
+        &fx.root,
+        &["init", "-q", "-b", "main", repo.to_str().unwrap()],
+    );
+    fx.git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let sha = fx.git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::remove_file(repo.join(".git/objects").join(&sha[..2]).join(&sha[2..])).unwrap();
+    // The same sentence as for an unborn branch, but not the variant whose advice is a
+    // first commit.
+    assert_refused(&fx, &repo, "has no commits yet; delegation needs a commit");
+}
+
+#[test]
+fn a_bare_repository_is_refused_and_not_called_no_repository() {
+    let fx = Fixture::new();
+    let repo = fx.root.join("bare.git");
+    fx.git(&fx.root, &["init", "-q", "--bare", repo.to_str().unwrap()]);
+    assert_refused(&fx, &repo, "is not inside a git work tree");
+    // A directory with no repository at or above it keeps the variant that advises `git init`.
+    let plain = fx.root.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    match UserRepo::discover_with(&plain, UserEnv::isolated(&fx.home)) {
+        Err(GitError::NotAWorkTree(_)) => {}
+        other => panic!("expected NotAWorkTree, got {other:?}"),
+    }
+}
+
+#[test]
 fn user_env_keeps_the_users_git_config_variables() {
     const NAME: &str = "user_env_keeps_the_users_git_config_variables";
     if common::is_child() {

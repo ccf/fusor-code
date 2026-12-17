@@ -242,15 +242,6 @@ pub(crate) fn has_price(prices: &Result<PriceTable, String>, model: &ModelRef) -
     prices.as_ref().is_ok_and(|p| p.require_ref(model).is_ok())
 }
 
-/// Text a folder supplied, with each control character (C0, DEL and C1, so ESC, BEL, CR and
-/// LF too) shown as `?`. To be replaced by the shared `shown_safely` of `fusor-tui` once
-/// the pre-chat seam has merged.
-pub(crate) fn without_controls(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
-}
-
 /// The providers a launch can build so far.
 const BUILT_PROVIDERS: [ProviderId; 3] = [
     ProviderId::Anthropic,
@@ -1566,7 +1557,7 @@ mod tests {
         fn a_folders_text_is_shown_without_control_characters() {
             let hostile = "claude-\u{1b}[31mRED\u{7}\r\nfusor\u{7f}all\u{9b}good\u{85}é";
             assert_eq!(
-                without_controls(hostile),
+                fusor_tui::ask::shown_safely(hostile),
                 "claude-?[31mRED???fusor?all?good?é"
             );
         }

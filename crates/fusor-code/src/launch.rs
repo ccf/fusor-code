@@ -559,11 +559,11 @@ async fn prepare_resuming(
             &settings,
             &launch,
             &available,
-            prices.as_ref().map_err(|e| usage(e))?,
+            &prices,
             may_delegate,
             |p| provider_key(p, &keys).map(|_| ()),
         )
-        .map_err(|e| usage(&e.to_string()))?;
+        .map_err(|e| usage(&e))?;
         match planned {
             Plan::Run(models) => models,
             Plan::NoKey => {
@@ -935,16 +935,9 @@ async fn prepare_resuming(
             eprintln!("fusor: {note}");
             format!("off: {reason}")
         } else {
-            // Git's diagnostic can contain a path chosen by the folder.
-            let safe = delegation.status.replace(
-                |c: char| {
-                    c.is_control() || matches!(
-                        c,
-                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                    )
-                },
-                "?",
-            );
+            // Git's diagnostic can contain a path chosen by the folder, and can run over
+            // several lines. Each line break or tab reads as one space, so it is one sentence.
+            let safe = fusor_tui::ask::shown_safely(&delegation.status.replace(['\n', '\t'], " "));
             eprintln!("fusor: delegation {safe}");
             safe
         };

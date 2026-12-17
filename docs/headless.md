@@ -42,11 +42,20 @@ Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
 a tasks root inside or around your repo or its own directories, and exits 2
 naming the setting to change.
 
-Fusor checks for a provider key before choosing models. With no key, even if
-your settings name a lead, `-p` exits 2 and writes this line to stderr.
+Fusor checks for a provider key before choosing models. With no key and no
+lead named, `-p` exits 2 and writes this line to stderr.
 
 ```text
 fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run fusor setup.
+```
+
+With no key and a lead named by `--model` or your settings, the line names
+the key of that lead's provider, since that is the key the run needs. For
+`--model openai:gpt-6-luna` it is this line. A name that resolves to no
+provider gets the line above.
+
+```text
+fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`
 ```
 
 If the lead can run but the keys give no default sidekick, a run that needs
@@ -59,7 +68,8 @@ fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. N
 
 Outside a git repository or before its first commit, the run goes ahead
 without a sidekick. Fusor writes one of these notes to stderr and keeps
-the full reason in the JSON field `fusor.delegation`.
+the full reason in the JSON field `fusor.delegation`. A bare repository, or
+one git cannot read, keeps the `fusor: delegation off: <reason>` line.
 
 ```text
 fusor: not a git repository, so the lead works alone (no sidekick). git init and a first commit turn delegation on.

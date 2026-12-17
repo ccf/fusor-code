@@ -1504,13 +1504,78 @@ fn no_key_is_reported_as_no_key_even_when_a_lead_is_named() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let err = stderr_of(&out);
+    // The named lead is Anthropic's, so the key asked for is the one that runs it.
     assert_eq!(
-        line_starting(&err, "fusor: no provider key"),
-        "fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
-         OPENROUTER_API_KEY, or run fusor setup."
+        line_starting(&err, "fusor: set "),
+        "fusor: set ANTHROPIC_API_KEY to an Anthropic API key, or run `fusor setup`"
     );
     assert!(!err.contains("sidekick"), "{err}");
     assert!(env.requests().is_empty() && env.sessions().is_empty());
+}
+
+const NO_KEY: &str = "fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
+                      OPENROUTER_API_KEY, or run fusor setup.";
+
+#[test]
+fn no_key_names_the_key_of_the_provider_the_named_lead_needs() {
+    let env = Env::git(&[]);
+    let run = |args: &[&str]| {
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .args(["-p", "hi", "--trust"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        stderr_of(&out)
+    };
+    for delegate in [&["--no-delegate"][..], &["--land", "hold"]] {
+        let named = |model| run(&[&["--model", model][..], delegate].concat());
+        assert_eq!(
+            line_starting(&named("openai:gpt-6-luna"), "fusor: set "),
+            "fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`"
+        );
+        assert_eq!(
+            line_starting(
+                &named("openrouter:anthropic/claude-opus-5.5"),
+                "fusor: set "
+            ),
+            "fusor: set OPENROUTER_API_KEY to an OpenRouter API key, or run `fusor setup`"
+        );
+        // Nothing named, and a name that resolves to no provider: the general text.
+        for err in [run(delegate), named("unknown:x")] {
+            assert_eq!(line_starting(&err, "fusor: no provider key"), NO_KEY);
+            assert!(!err.contains("fusor: set "), "{err}");
+        }
+    }
+    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn no_key_is_reported_before_a_price_table_that_cannot_be_read() {
+    let env = Env::git(&[]);
+    fs::create_dir_all(env.fusor_dir()).unwrap();
+    fs::write(env.fusor_dir().join("prices.json"), "{not json").unwrap();
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert_eq!(line_starting(&err, "fusor: no provider key"), NO_KEY);
+    assert!(!err.contains("prices.json"), "{err}");
+    // With a key, the table's error is still what stops the run.
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = stderr_of(&out);
+    assert!(err.contains("prices.json"), "{err}");
+    assert!(!err.contains("no provider key"), "{err}");
+    assert!(env.requests().is_empty());
 }
 
 #[test]

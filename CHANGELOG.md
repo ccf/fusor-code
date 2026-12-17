@@ -8,11 +8,14 @@ Entries are written for people who use Fusor or script against it.
 ### Changed
 
 - With no provider key, `fusor -p` now reports the missing key even when your
-  settings name a lead. If the lead can run but the keys give no default
-  sidekick, the message explains how to run with `--no-delegate`. Both cases
-  still exit 2.
+  settings name a lead. When the lead you named belongs to a provider, the message
+  names that provider's key (for example `OPENAI_API_KEY`); otherwise it names the
+  keys that work. If the lead can run but the keys give no default sidekick, the
+  message explains how to run with `--no-delegate`. Each case still exits 2. A
+  lead that cannot run is now reported before a missing sidekick.
 - Outside a git repository or before its first commit, Fusor explains in one
-  line how to enable delegation. `/status` shows why delegation is off.
+  line how to enable delegation. `/status` shows why delegation is off. Any other
+  reason keeps its `delegation off:` line, now printed as one line.
   The `fusor.delegation` field in `-p` JSON keeps its full diagnostic.
 - A trusted folder can no longer change where Fusor sends your code. Fusor ignores
   its `lead.model` and `sidekick.model`. Its `model` can select another lead only
