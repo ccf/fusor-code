@@ -7,6 +7,12 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- When an interactive launch finds no provider key, Fusor asks for one with
+  hidden input. You can retry a refused key or press Enter to skip it. A
+  named lead can now work alone when your keys give no default sidekick.
+- If a model can't run, interactive launch offers alternatives with their
+  destinations and list rates. Choose one for this session, enter a missing
+  key, or quit. Fusor leaves your saved models unchanged.
 - With no provider key, `fusor -p` now reports the missing key even when your
   settings name a lead. When the lead you named belongs to a provider, the message
   names that provider's key (for example `OPENAI_API_KEY`); otherwise it names the

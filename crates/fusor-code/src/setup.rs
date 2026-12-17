@@ -36,7 +36,7 @@ pub(crate) const NOT_AVAILABLE: [&str; 2] = [
 ];
 
 /// A provider's name as a person reads it.
-fn display_name(p: ProviderId) -> &'static str {
+pub(crate) fn display_name(p: ProviderId) -> &'static str {
     match p {
         ProviderId::Anthropic => "Anthropic",
         ProviderId::OpenAi => "OpenAI",
@@ -65,14 +65,17 @@ impl Source {
 
 /// Asks for a key: hidden on a terminal, a plain line otherwise (a pipe, a test). Enter, or
 /// the end of input, skips it.
-fn ask(prompt: &str) -> Option<String> {
-    let line = if io::stdin().is_terminal() {
+fn ask(prompt: &str, hidden: bool) -> Option<String> {
+    let line = if !hidden && io::stdin().is_terminal() {
         rpassword::prompt_password(prompt).ok()?
     } else {
         eprint!("{prompt}");
         let _ = io::stderr().flush();
         let mut line = String::new();
         io::stdin().lock().read_line(&mut line).ok()?;
+        if hidden {
+            eprintln!();
+        }
         line
     };
     let key = line.trim();
@@ -109,17 +112,26 @@ pub(crate) trait KeyIo {
     fn check(&mut self, p: ProviderId, key: &str) -> KeyCheck;
 }
 
-struct SetupIo<'a> {
-    rt: &'a tokio::runtime::Runtime,
-    settings: &'a MergedSettings,
+pub(crate) struct SetupIo<'a> {
+    /// Setup drives its own single-thread runtime. At launch the chat runtime
+    /// is already running and Prechat owns the terminal with echo off.
+    pub setup_runtime: Option<&'a tokio::runtime::Runtime>,
+    pub settings: &'a MergedSettings,
 }
 
 impl KeyIo for SetupIo<'_> {
     fn ask(&mut self, prompt: &str) -> Option<String> {
-        ask(prompt)
+        ask(prompt, self.setup_runtime.is_none())
     }
 
     fn check(&mut self, p: ProviderId, key: &str) -> KeyCheck {
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        if self.setup_runtime.is_none()
+            && std::env::var_os("FUSOR_FAKE_PROVIDER").is_some()
+            && key.starts_with("sk-ant-test")
+        {
+            return Ok(None);
+        }
         let provider = build_provider(
             p,
             self.settings.base_url(p.as_str()),
@@ -127,7 +139,11 @@ impl KeyIo for SetupIo<'_> {
             self.settings.openrouter_zdr(),
         )
         .map_err(|e| (e.to_string(), None))?;
-        self.rt.block_on(provider.check()).map_err(|e| {
+        let checked = match self.setup_runtime {
+            Some(rt) => rt.block_on(provider.check()),
+            None => tokio::runtime::Handle::current().block_on(provider.check()),
+        };
+        checked.map_err(|e| {
             let status = e.status.map(|s| format!(", HTTP {s}")).unwrap_or_default();
             (
                 format!("{}{status}", output::class_name(&e.class)),
@@ -153,15 +169,16 @@ pub(crate) struct KeyOutcome {
 }
 
 /// Finds or asks for each provider's key and tests it. `only` limits this to one provider.
-/// Only typed keys that pass are stored.
+/// Only typed keys that pass are stored. At launch, `again` lets the person
+/// correct a refused key without starting over.
 pub(crate) fn key_step(
     io: &mut dyn KeyIo,
-    env: &BTreeMap<String, String>,
-    stored: &Keys,
+    (env, stored): (&BTreeMap<String, String>, &Keys),
     only: Option<ProviderId>,
     fusor_dir: &Path,
     non_interactive: bool,
     broken: bool,
+    again: bool,
 ) -> KeyOutcome {
     let mut outcome = KeyOutcome::default();
     let mut to_store = Keys::default();
@@ -170,13 +187,12 @@ pub(crate) fn key_step(
         .filter(|&p| only.is_none_or(|id| p == id))
     {
         let (var, _) = key_var(p);
+        let prompt = || format!("{} API key (Enter to skip): ", display_name(p));
         let (mut key, mut source) = if let Some(k) = env.get(var).filter(|k| !k.is_empty()) {
             (k.clone(), Source::Env(var))
         } else if let Some(k) = stored.0.get(&p) {
             (k.clone(), Source::File)
-        } else if !non_interactive
-            && let Some(k) = io.ask(&format!("{} API key (Enter to skip): ", display_name(p)))
-        {
+        } else if !non_interactive && let Some(k) = io.ask(&prompt()) {
             (k, Source::Typed)
         } else {
             println!("  {p}: no key; set {var} or type one in fusor setup");
@@ -198,36 +214,55 @@ pub(crate) fn key_step(
                 checked = io.check(p, &key);
             }
         }
-        match checked {
-            Ok(list) => {
-                let count = list
-                    .as_ref()
-                    .map(|l| format!(", {} models", l.len()))
-                    .unwrap_or_default();
-                println!("  {p}: ok, key {}{count}", source.describe());
-                outcome.providers.insert(p, KeyStatus::Usable(list));
-                if matches!(source, Source::Typed) {
-                    to_store.0.insert(p, key);
+        while let Err((why, class)) = &checked {
+            let fix = class
+                .as_ref()
+                .map(|c| format!("; {}", check_fix(c, &source, fusor_dir)))
+                .unwrap_or_default();
+            // A check that got no answer says nothing about the key.
+            let (status, description) = match class {
+                Some(ErrorClass::Dropped | ErrorClass::Overloaded) => {
+                    (KeyStatus::Unreachable, "could not be checked")
                 }
+                _ => (KeyStatus::Refused(source), "refused"),
+            };
+            println!("  {p}: key {} {description}: {why}{fix}", source.describe());
+            let retry = again && status == KeyStatus::Refused(Source::Typed);
+            outcome.providers.insert(p, status);
+            // Enter after a refusal keeps the refusal as this provider's outcome.
+            if !retry || non_interactive {
+                break;
             }
-            Err((why, class)) => {
-                let fix = class
-                    .as_ref()
-                    .map(|c| format!("; {}", check_fix(c, &source, fusor_dir)))
-                    .unwrap_or_default();
-                // A check that got no answer says nothing about the key.
-                let (status, description) = match class {
-                    Some(ErrorClass::Dropped | ErrorClass::Overloaded) => {
-                        (KeyStatus::Unreachable, "could not be checked")
-                    }
-                    _ => (KeyStatus::Refused(source), "refused"),
-                };
-                println!("  {p}: key {} {description}: {why}{fix}", source.describe());
-                outcome.providers.insert(p, status);
+            let Some(another) = io.ask(&prompt()) else {
+                break;
+            };
+            key = another;
+            checked = io.check(p, &key);
+        }
+        if let Ok(list) = checked {
+            let count = list
+                .as_ref()
+                .map(|l| format!(", {} models", l.len()))
+                .unwrap_or_default();
+            println!("  {p}: ok, key {}{count}", source.describe());
+            outcome.providers.insert(p, KeyStatus::Usable(list));
+            if matches!(source, Source::Typed) {
+                to_store.0.insert(p, key);
             }
         }
     }
     if !to_store.0.is_empty() {
+        // A first launch can reach this point before the session store exists.
+        if again
+            && let Err(e) = DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(fusor_dir)
+        {
+            eprintln!("fusor: {}: {e}", fusor_dir.display());
+            outcome.save_failed = true;
+            return outcome;
+        }
         let saved = if broken {
             credentials::replace(fusor_dir, &to_store)
         } else {
@@ -310,15 +345,15 @@ pub fn run(non_interactive: bool) -> u8 {
     println!("Keys:");
     let outcome = key_step(
         &mut SetupIo {
-            rt: &rt,
+            setup_runtime: Some(&rt),
             settings: &settings,
         },
-        &launch.env,
-        &stored,
+        (&launch.env, &stored),
         None,
         fusor_dir,
         non_interactive,
         broken,
+        false,
     );
     if outcome.save_failed {
         return exit::FAILED;
@@ -483,10 +518,10 @@ mod tests {
         let stored = Keys::default();
         let result = key_step(
             &mut io,
-            &BTreeMap::new(),
-            &stored,
+            (&BTreeMap::new(), &stored),
             None,
             dir.path(),
+            false,
             false,
             false,
         );
@@ -519,7 +554,15 @@ mod tests {
             answers: ["test-unreachable"].into(),
             ..Script::default()
         };
-        let result = key_step(&mut io, &env, &saved, None, dir.path(), false, false);
+        let result = key_step(
+            &mut io,
+            (&env, &saved),
+            None,
+            dir.path(),
+            false,
+            false,
+            false,
+        );
         assert_eq!(io.prompts, ["OpenRouter API key (Enter to skip): "]);
         assert_eq!(io.checked[&ProviderId::OpenAi], "openai-test-key");
         assert_eq!(
@@ -529,7 +572,15 @@ mod tests {
         assert_eq!(credentials::load(dir.path()).unwrap().0, saved.0);
 
         let env = BTreeMap::from([("OPENAI_API_KEY".into(), "test-refused".into())]);
-        let result = key_step(&mut io, &env, &saved, None, dir.path(), true, false);
+        let result = key_step(
+            &mut io,
+            (&env, &saved),
+            None,
+            dir.path(),
+            true,
+            false,
+            false,
+        );
         assert_eq!(
             result.providers[&ProviderId::OpenAi],
             KeyStatus::Refused(Source::Env("OPENAI_API_KEY"))
@@ -545,10 +596,10 @@ mod tests {
         };
         let result = key_step(
             &mut io,
-            &BTreeMap::new(),
-            &Keys::default(),
+            (&BTreeMap::new(), &Keys::default()),
             Some(ProviderId::OpenAi),
             dir.path(),
+            false,
             false,
             false,
         );

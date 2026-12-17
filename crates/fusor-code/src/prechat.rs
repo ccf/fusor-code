@@ -14,6 +14,7 @@ use crate::exit;
 /// One per interactive process, including across /clear and /resume.
 pub(crate) struct Prechat {
     signals: Signals,
+    pub models: Option<crate::launch_plan::Answered>,
 }
 
 /// An unattended launch has no asker.
@@ -61,7 +62,10 @@ impl Prechat {
                 }
             }
         });
-        Ok(Self { signals })
+        Ok(Self {
+            signals,
+            models: None,
+        })
     }
 
     #[allow(dead_code)] // Part 1b-2 asks the trust question.
@@ -74,7 +78,6 @@ impl Prechat {
 
     /// Discard any extra keystrokes before a cooked prompt. Restore echo even
     /// when the blocking work panics, before propagating the failure.
-    #[allow(dead_code)] // Part 2a-2 runs the key step here.
     pub(crate) async fn cooked<T: Send + 'static>(
         &mut self,
         work: impl FnOnce() -> T + Send + 'static,

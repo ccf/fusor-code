@@ -1,5 +1,33 @@
 # Keys and models
 
+When you start an interactive session in a trusted folder (or pass `--trust`)
+and Fusor finds no key, it asks for Anthropic, OpenAI and OpenRouter keys in
+that order. Input is hidden. Press Enter to skip a provider. An Anthropic key
+alone is enough to start.
+
+Fusor tests each key you type and saves working keys in
+`~/.fusor/credentials.json` with mode 0600. If a provider refuses a key,
+you can try again at the same prompt. If the provider is unreachable, Fusor
+skips that key without saving it. With no working key, Fusor exits with
+code 2. Ctrl+C at a key prompt restores the terminal and exits with code 130.
+
+If your named lead can run but your keys give no default sidekick, the lead
+works alone. Use `/status` to see why delegation is off.
+
+If a model needs a missing key, has no price, or uses a provider this build
+doesn't support, Fusor asks what to run. Each option shows where your code
+goes and the input and output rates per million tokens. With only an OpenAI
+key and no named lead, you can choose GPT-6 Luna alone or enter an Anthropic
+key. No row starts marked. Use ↑ or ↓ or a number to mark a row, then
+press Enter. Esc and Ctrl+C here quit with code 2.
+
+Choosing models here leaves your saved defaults unchanged. The choice lasts
+through `/clear` and `/resume`. A resumed session still needs its original
+provider. The key option asks only for the missing key and saves it if it
+passes the check.
+
+## Running setup
+
 `fusor setup` finds your provider keys in the environment and in
 `~/.fusor/credentials.json`, asks for each missing one with hidden input (Enter
 skips it; `--non-interactive` never asks), and tests each key. When a stored key

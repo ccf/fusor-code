@@ -55,6 +55,7 @@ pub use crate::ask::{shown_rule, shown_safely};
 pub use crate::banner::{Banner, true_colour};
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};
+pub use crate::models::{name as model_name, sent_to};
 use crate::panel::Watcher;
 pub use crate::quit::PendingWork;
 #[cfg(test)]

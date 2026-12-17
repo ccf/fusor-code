@@ -1,13 +1,23 @@
 //! What the keys and the selected models allow at launch. Planning makes no requests.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use fusor_config::MergedSettings;
 use fusor_protocol::{ModelRef, ProviderId};
+use fusor_provider::Destination;
+use fusor_provider::pairing::{SIDEKICK, pairings};
 use fusor_provider::pricing::PriceTable;
+use fusor_tui::ask::{Answer, Question, Row};
+use fusor_tui::{model_name, sent_to};
 
-use crate::headless::{ModelError, Models, built, choose_models, has_price};
+use crate::headless::{
+    LeadModel, ModelError, Models, ProviderKeys, built, choose_models, has_price,
+    unused_folder_model,
+};
+use crate::setup::{self, KeyOutcome, KeyStatus};
+use crate::{credentials, exit, launch};
 
 pub(crate) enum Plan {
     Run(Models),
@@ -31,7 +41,6 @@ pub(crate) enum Why {
     NotBuilt,
 }
 
-#[allow(dead_code)] // Part 2a-2 uses the details to ask the launch question.
 pub(crate) struct Cannot {
     pub which: Which,
     pub model: Option<ModelRef>,
@@ -155,6 +164,391 @@ pub(crate) fn plan(
         models.label = pair.label;
     }
     Ok(Plan::Run(models))
+}
+
+/// The terminal and provider operations that tests script.
+pub(crate) trait Prompts {
+    async fn question(&mut self, question: Question) -> Answer;
+    fn models(&mut self) -> &mut Option<Answered>;
+    async fn keys(
+        &mut self,
+        dir: &Path,
+        settings: &MergedSettings,
+        only: Option<ProviderId>,
+    ) -> Result<KeyOutcome, u8>;
+    fn say(&mut self, line: &str) {
+        eprintln!("{line}");
+    }
+}
+
+impl Prompts for crate::prechat::Asker<'_> {
+    async fn question(&mut self, question: Question) -> Answer {
+        self.pre.ask(question, self.input).await
+    }
+
+    fn models(&mut self) -> &mut Option<Answered> {
+        &mut self.pre.models
+    }
+
+    async fn keys(
+        &mut self,
+        dir: &Path,
+        settings: &MergedSettings,
+        only: Option<ProviderId>,
+    ) -> Result<KeyOutcome, u8> {
+        let dir = dir.to_owned();
+        // These accessors only honour endpoints and ZDR from the person's Fusor settings.
+        let settings = settings.clone();
+        self.pre
+            .cooked(move || {
+                // Use the terminal that Prechat saved, without opening /dev/tty.
+                // Leave ISIG enabled. The listener and cooked both restore echo.
+                use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+                let stdin = std::io::stdin();
+                if let Err(e) = tcgetattr(&stdin).and_then(|mut tty| {
+                    tty.local_modes
+                        .remove(LocalModes::ECHO | LocalModes::ECHONL);
+                    tcsetattr(&stdin, OptionalActions::Flush, &tty)
+                }) {
+                    eprintln!("fusor: cannot hide key input: {e}");
+                    return Err(exit::FAILED);
+                }
+                let mut io = setup::SetupIo {
+                    setup_runtime: None,
+                    settings: &settings,
+                };
+                // Only missing keys reach this prompt. Never retest an existing one.
+                Ok(setup::key_step(
+                    &mut io,
+                    (&Default::default(), &Default::default()),
+                    only,
+                    &dir,
+                    false,
+                    false,
+                    true,
+                ))
+            })
+            .await
+    }
+}
+
+pub(crate) type DelegationNote = (&'static str, &'static str);
+
+fn shown_path(path: &Path, home: &Path) -> String {
+    let path = path
+        .strip_prefix(home)
+        .map_or_else(|_| path.to_owned(), |rest| Path::new("~").join(rest));
+    fusor_tui::shown_safely(&path.to_string_lossy())
+}
+
+/// Settle the interactive launch before any chat client or session is built.
+pub(crate) async fn settle(
+    io: &mut impl Prompts,
+    ctx: Interactive<'_>,
+    access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
+    plan_for: impl Fn(&ProviderKeys) -> Result<Plan, u8>,
+) -> Result<(Models, Option<DelegationNote>), u8> {
+    let launch = ctx.launch;
+    let dir = &launch.paths.fusor_dir;
+    if let Some(previous) = io.models() {
+        let (mut models, note) = previous.selected(&ctx);
+        // A later /resume keeps the chosen sidekick or solo answer. Unless
+        // --model overrides it, the history supplies its own lead.
+        if let Some(recorded) = ctx.recorded
+            && ctx.flags.0 == Some(&recorded.to_string())
+        {
+            models.lead.model.clone_from(recorded);
+        }
+        return Ok((models, note));
+    }
+    loop {
+        let only = match plan_for(&access.0)? {
+            Plan::Run(models) => return Ok((models, None)),
+            Plan::LeadAlone(models) => {
+                return Ok((
+                    models,
+                    Some((
+                        "no sidekick can run with the keys present",
+                        "no sidekick can run with the keys present, so the lead works alone. fusor setup adds a key.",
+                    )),
+                ));
+            }
+            Plan::Cannot(c) if !access.0.available().is_empty() => {
+                let prices = ctx.prices.as_ref().map_err(|e| {
+                    io.say(&format!("fusor: {e}"));
+                    exit::USAGE
+                })?;
+                let (q, choices) = launch_question(&ctx, c, &access.0.available(), prices);
+                let Answer::Row(index) = io.question(q).await else {
+                    return Err(exit::USAGE);
+                };
+                match choices.into_iter().nth(index) {
+                    Some(Choice::Run(row)) => {
+                        let selected = row.selected(&ctx);
+                        if selected.1.is_none() {
+                            io.say(&format!(
+                                "Using {} for this session.",
+                                fusor_tui::shown_safely(&row.name())
+                            ));
+                        }
+                        *io.models() = Some(row);
+                        return Ok(selected);
+                    }
+                    Some(Choice::Key(p)) => Some(p),
+                    _ => return Err(exit::USAGE),
+                }
+            }
+            // With no keys a named lead gives the provider-specific stop for -p.
+            // The interactive launch still offers all three keys.
+            Plan::NoKey | Plan::Cannot(_) => None,
+        };
+        if only.is_none() {
+            let path = shown_path(&credentials::path(dir), &launch.paths.home);
+            io.say(&format!(
+                "Fusor needs a key from a model provider. None was found in the environment\n\
+            or in {path}. An Anthropic key alone is enough to start.\n\
+            Keys you type are saved to {path}, readable only by you."
+            ));
+        }
+        let outcome = io.keys(dir, ctx.settings, only).await?;
+        if outcome.save_failed {
+            return Err(exit::FAILED);
+        }
+        let statuses = outcome.providers.values();
+        if only.is_some() || statuses.clone().any(|s| matches!(s, KeyStatus::Usable(_))) {
+            *access = launch::keys_and_scanner(launch);
+            continue;
+        }
+        io.say(if statuses.clone().any(|s| matches!(s, KeyStatus::Unreachable)) {
+            "The key could not be tested because its provider could not be reached, so Fusor did not start. Nothing was saved. Run fusor again when the network is back."
+        } else if statuses.clone().any(|s| matches!(s, KeyStatus::Refused(_))) {
+            "The key was refused, so Fusor did not start. Nothing was saved. Check the key and run fusor again."
+        } else {
+            "No key entered, so Fusor did not start. Run fusor again when you have one."
+        });
+        return Err(exit::USAGE);
+    }
+}
+
+/// Inputs held fixed while a question or key prompt is on screen.
+pub(crate) struct Interactive<'a> {
+    pub launch: &'a crate::Launch,
+    pub settings: &'a MergedSettings,
+    pub flags: (Option<&'a str>, Option<&'a str>),
+    pub prices: &'a Result<PriceTable, String>,
+    pub may_delegate: bool,
+    pub recorded: Option<&'a ModelRef>,
+}
+
+/// The actual models offered in one row, kept across chats.
+#[derive(PartialEq)]
+pub(crate) struct Answered {
+    lead: ModelRef,
+    sidekick: Option<ModelRef>,
+}
+
+enum Choice {
+    Run(Answered),
+    Key(ProviderId),
+    Quit,
+}
+
+impl Answered {
+    fn name(&self) -> String {
+        let lead = model_name(&self.lead);
+        match &self.sidekick {
+            Some(m) => format!("{lead} ✦ {}", model_name(m)),
+            None => format!("{lead} alone"),
+        }
+    }
+
+    fn selected(&self, ctx: &Interactive<'_>) -> (Models, Option<DelegationNote>) {
+        let sidekick = self.sidekick.clone().filter(|_| ctx.may_delegate);
+        let note = (ctx.may_delegate && sidekick.is_none()).then_some((
+            "lead alone for this session",
+            "the lead works alone for this session.",
+        ));
+        (
+            Models {
+                lead: LeadModel {
+                    model: self.lead.clone(),
+                    one_m: false,
+                    unsupported: None,
+                },
+                sidekick,
+                label: None,
+                refused_model: unused_folder_model(ctx.flags.0, ctx.settings),
+                folder_model: None,
+            },
+            note,
+        )
+    }
+
+    fn detail(&self, prices: &PriceTable) -> Option<String> {
+        fn rate(value: rust_decimal::Decimal) -> String {
+            let value = value.normalize();
+            if value.scale() == 1 {
+                format!("${value:.2}")
+            } else {
+                format!("${value}")
+            }
+        }
+        let mut places = Vec::new();
+        let mut rates = Vec::new();
+        for m in std::iter::once(&self.lead).chain(&self.sidekick) {
+            let place = sent_to(&Destination::of(m));
+            if !places.contains(&place) {
+                places.push(place);
+            }
+            let base = &prices.lookup_ref(m)?.base;
+            rates.push(format!("{}/{}", rate(base.input), rate(base.output)));
+        }
+        Some(format!(
+            "sent to {} · {} per million tokens, list rates",
+            places.join(", "),
+            rates.join(" ✦ ")
+        ))
+    }
+}
+
+fn launch_question(
+    ctx: &Interactive<'_>,
+    mut stop: Cannot,
+    available: &BTreeSet<ProviderId>,
+    prices: &PriceTable,
+) -> (Question, Vec<Choice>) {
+    // Resolve the person's lead without accepting any folder candidate, both for
+    // the solo row and when a same-destination folder model lacks its key.
+    let own = choose_models(
+        ctx.flags.0,
+        None,
+        false,
+        ctx.settings,
+        &ctx.launch.env,
+        available,
+        &|_| false,
+    )
+    .ok()
+    .map(|m| m.lead.model);
+    if stop.which == Which::Lead && unused_folder_model(ctx.flags.0, ctx.settings).is_some() {
+        stop.source = ctx
+            .settings
+            .own_model_source()
+            .filter(|p| *p != ctx.launch.paths.fusor_dir.join("settings.json"))
+            .map(PathBuf::from);
+        stop.model.clone_from(&own);
+        if let Some(model) = &own
+            && built(model).is_ok()
+            && prices.lookup_ref(model).is_none()
+        {
+            stop.why = Why::NoPrice;
+        }
+    }
+    let text = if let Some(model) = &stop.model {
+        let named = if stop.which == Which::Lead {
+            ctx.flags.0
+        } else {
+            ctx.flags.1
+        };
+        let subject = if stop.which == Which::Lead && ctx.recorded == Some(model) {
+            "This session's lead".to_owned()
+        } else if named.is_some() {
+            "The model you named".to_owned()
+        } else if let Some(path) = &stop.source {
+            format!("The model in {}", shown_path(path, &ctx.launch.paths.home))
+        } else if stop.which == Which::Lead {
+            "Your default lead".into()
+        } else {
+            "Your default sidekick".into()
+        };
+        let reason = match stop.why {
+            Why::NoKey(p) => format!("no {} key was found", setup::display_name(p)),
+            Why::NoPrice => "it has no price row, so Fusor cannot price its turns".into(),
+            Why::NotBuilt => "its provider is not in this build".into(),
+        };
+        format!(
+            "{subject} is {} ({model}), but {reason}.",
+            model_name(model)
+        )
+    } else {
+        "With an OpenAI key alone, no default fusion can run.".into()
+    };
+
+    let mut rows = Vec::new();
+    let mut choices = Vec::new();
+    let mut add = |label: String, detail, choice| {
+        rows.push(Row {
+            label: fusor_tui::shown_safely(&label),
+            detail,
+            not_offered: None,
+        });
+        choices.push(choice);
+    };
+    let mut candidates = Vec::new();
+    for pair in pairings(available) {
+        let candidate = Answered {
+            lead: pair.lead,
+            sidekick: ctx.may_delegate.then_some(pair.sidekick),
+        };
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    if stop.which == Which::Sidekick {
+        if let Some(lead) = own {
+            candidates.push(Answered {
+                lead,
+                sidekick: None,
+            });
+        }
+    } else if available.len() == 1 && available.contains(&ProviderId::OpenAi) {
+        candidates.push(Answered {
+            lead: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: SIDEKICK.into(),
+            },
+            sidekick: None,
+        });
+    }
+    for candidate in candidates {
+        // A history cannot be replayed at another provider.
+        if ctx
+            .recorded
+            .is_some_and(|m| m.provider != candidate.lead.provider)
+        {
+            continue;
+        }
+        if let Some(detail) = candidate.detail(prices) {
+            add(
+                format!("Use {} for this session", candidate.name()),
+                Some(fusor_tui::shown_safely(&detail)),
+                Choice::Run(candidate),
+            );
+        }
+    }
+    if let Why::NoKey(p) = stop.why {
+        add(
+            format!("Enter an {} key", setup::display_name(p)),
+            None,
+            Choice::Key(p),
+        );
+    }
+    add("Quit".into(), None, Choice::Quit);
+    let digits = if rows.len() == 1 {
+        "1".to_owned()
+    } else {
+        format!("1 to {}", rows.len())
+    };
+    let footer = format!("No row is marked. Press ↑ ↓ or {digits}, then Enter.");
+    (
+        Question {
+            text: vec![fusor_tui::shown_safely(&text)],
+            rows,
+            marked: None,
+            footer,
+        },
+        choices,
+    )
 }
 
 #[cfg(test)]
@@ -319,5 +713,457 @@ mod tests {
             assert_eq!(models.lead.model.provider, Anthropic);
             assert!(models.sidekick.is_none());
         }
+    }
+
+    use crate::credentials::{self, Keys};
+    use crate::launch::keys_and_scanner;
+    use crate::setup::{self, KeyCheck, KeyIo, KeyOutcome};
+    use fusor_protocol::ErrorClass;
+    use std::path::Path;
+
+    use fusor_tui::ask::{Answer, Asking, Question};
+    use std::time::Instant;
+
+    const KEY: &str = "sk-ant-test-key";
+    const FIRST: &str = "Anthropic API key (Enter to skip): ";
+
+    #[derive(Default)]
+    struct Script {
+        typed: std::collections::VecDeque<&'static str>,
+        prompts: Vec<String>,
+        lines: Vec<String>,
+        questions: Vec<Question>,
+        answer: Option<Answer>,
+        models: Option<Answered>,
+    }
+
+    impl KeyIo for Script {
+        fn ask(&mut self, prompt: &str) -> Option<String> {
+            self.prompts.push(prompt.to_string());
+            self.typed
+                .pop_front()
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned)
+        }
+
+        fn check(&mut self, _: ProviderId, key: &str) -> KeyCheck {
+            match key {
+                "test-refused" => Err(("auth".into(), Some(ErrorClass::Auth))),
+                "test-unreachable" => Err(("dropped".into(), Some(ErrorClass::Dropped))),
+                _ => Ok(None),
+            }
+        }
+    }
+
+    impl Prompts for Script {
+        async fn question(&mut self, q: Question) -> Answer {
+            self.questions.push(q);
+            self.answer.take().expect("unexpected question")
+        }
+        fn models(&mut self) -> &mut Option<Answered> {
+            &mut self.models
+        }
+
+        async fn keys(
+            &mut self,
+            dir: &Path,
+            _: &MergedSettings,
+            only: Option<ProviderId>,
+        ) -> Result<KeyOutcome, u8> {
+            Ok(setup::key_step(
+                self,
+                (&BTreeMap::new(), &Keys::default()),
+                only,
+                dir,
+                false,
+                false,
+                true,
+            ))
+        }
+
+        fn say(&mut self, line: &str) {
+            self.lines.push(line.into());
+        }
+    }
+
+    struct Chat {
+        _home: tempfile::TempDir,
+        launch: crate::Launch,
+        io: Script,
+        access: (ProviderKeys, Arc<fusor_secrets::Scanner>),
+        lead: Option<&'static str>,
+        recorded: Option<ModelRef>,
+        prices: Result<PriceTable, String>,
+    }
+
+    impl Chat {
+        fn new(keys: &[ProviderId], typed: &[&'static str]) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let mut env = BTreeMap::from([("HOME".into(), home.path().display().to_string())]);
+            for &p in keys {
+                env.insert(
+                    crate::headless::key_var(p).0.into(),
+                    format!("{p}-test-key"),
+                );
+            }
+            let fs = StdFs::new(&env);
+            let repo = home.path().join("repo");
+            fs::create_dir(&repo).unwrap();
+            let mut paths = ConfigPaths::from_env(&env, &repo, &fs);
+            paths.managed_dir = None;
+            let launch = crate::Launch { env, fs, paths };
+            Self {
+                _home: home,
+                prices: crate::stats::prices(&launch.paths.fusor_dir),
+                access: keys_and_scanner(&launch),
+                launch,
+                io: Script {
+                    typed: typed.iter().copied().collect(),
+                    ..Script::default()
+                },
+                lead: None,
+                recorded: None,
+            }
+        }
+
+        fn file(&self, name: &str, value: Value) {
+            let path = self.launch.paths.home.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, value.to_string()).unwrap();
+        }
+
+        async fn run(&mut self) -> Result<(Models, Option<DelegationNote>), u8> {
+            let launch = &self.launch;
+            let (settings, _) = load_settings(&launch.paths, &launch.fs, TrustState::Trusted, None);
+            let prices = &self.prices;
+            let flags = (self.lead, None);
+            let ctx = Interactive {
+                launch,
+                settings: &settings,
+                flags,
+                prices,
+                may_delegate: true,
+                recorded: self.recorded.as_ref(),
+            };
+            settle(&mut self.io, ctx, &mut self.access, |keys| {
+                plan(
+                    flags,
+                    &settings,
+                    launch,
+                    &keys.available(),
+                    prices,
+                    true,
+                    |p| {
+                        keys.get(p)
+                            .map(|_| ())
+                            .ok_or_else(|| format!("missing {p}"))
+                    },
+                )
+                .map_err(|_| 2)
+            })
+            .await
+        }
+
+        async fn stopped(&mut self, last: &str) {
+            assert_eq!(self.run().await.err(), Some(2));
+            assert_eq!(self.io.lines.last().unwrap(), last);
+            assert!(!credentials::path(&self.launch.paths.fusor_dir).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_key_the_key_step_runs_and_the_launch_goes_on() {
+        for named in [false, true] {
+            let mut chat = Chat::new(&[], &[KEY, "", ""]);
+            if named {
+                chat.file(".claude/settings.json", json!({"model":"fable"}));
+            }
+            assert!(chat.access.1.known_hits(KEY).is_empty());
+            let (models, _) = chat.run().await.unwrap();
+            assert_eq!(
+                models.lead.model.model,
+                if named {
+                    "claude-fable-5-2"
+                } else {
+                    "claude-opus-5-5"
+                }
+            );
+            assert_eq!(chat.io.prompts.len(), 3);
+            assert_eq!(chat.access.0.get(Anthropic), Some(KEY));
+            assert_eq!(chat.access.1.known_hits(KEY)[0].kind, "ANTHROPIC_API_KEY");
+        }
+    }
+
+    #[tokio::test]
+    async fn declining_every_key_exits_2_with_one_line() {
+        let mut chat = Chat::new(&[], &["", "", ""]);
+        chat.stopped("No key entered, so Fusor did not start. Run fusor again when you have one.")
+            .await;
+        assert_eq!(chat.io.prompts.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_refused_key_is_asked_for_again() {
+        let mut chat = Chat::new(&[], &["test-refused", "test-refused", KEY, "", ""]);
+        assert!(chat.run().await.is_ok());
+        assert_eq!(chat.io.prompts[..3], [FIRST; 3]);
+        let saved = credentials::load(&chat.launch.paths.fusor_dir).unwrap();
+        assert_eq!(saved.0, BTreeMap::from([(Anthropic, KEY.into())]));
+
+        let mut chat = Chat::new(&[], &["test-refused", "", "", ""]);
+        chat.stopped("The key was refused, so Fusor did not start. Nothing was saved. Check the key and run fusor again.").await;
+        assert_eq!(chat.io.prompts[..2], [FIRST; 2]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_provider_says_so_and_saves_nothing() {
+        let mut chat = Chat::new(&[], &["test-unreachable", "test-refused", "", ""]);
+        chat.stopped("The key could not be tested because its provider could not be reached, so Fusor did not start. Nothing was saved. Run fusor again when the network is back.").await;
+        assert_eq!(chat.io.prompts.iter().filter(|p| *p == FIRST).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_named_lead_with_no_sidekick_starts_alone_and_says_so() {
+        let mut chat = Chat::new(&[OpenAi], &[]);
+        chat.lead = Some("openai:gpt-6-luna");
+        let paths = &chat.launch.paths;
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "first",
+            ],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .current_dir(&paths.cwd)
+                    .env_clear()
+                    .env("PATH", std::env::var_os("PATH").unwrap())
+                    .env("HOME", &paths.home)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        assert!(fusor_git::UserRepo::discover(&paths.cwd).is_ok());
+        let (models, note) = chat.run().await.unwrap();
+        assert!(models.sidekick.is_none());
+        assert_eq!(models.lead.model.to_string(), "openai:gpt-6-luna");
+        assert_eq!(
+            note,
+            Some((
+                "no sidekick can run with the keys present",
+                "no sidekick can run with the keys present, so the lead works alone. fusor setup adds a key."
+            ))
+        );
+    }
+
+    #[test]
+    fn setup_never_asks_again() {
+        let mut chat = Chat::new(&[], &["test-refused", "", ""]);
+        setup::key_step(
+            &mut chat.io,
+            (&chat.launch.env, &Keys::default()),
+            None,
+            &chat.launch.paths.fusor_dir,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(chat.io.prompts.len(), 3);
+        assert_eq!(chat.io.prompts[1], "OpenAI API key (Enter to skip): ");
+    }
+
+    const LUNA: &str = "openai:gpt-6-luna";
+
+    impl Chat {
+        async fn question(mut self) -> Question {
+            self.io.answer = Some(Answer::Esc);
+            assert_eq!(self.run().await.err(), Some(2));
+            self.io.questions.pop().expect("a launch question")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_lead_without_its_key_asks_and_never_switches_by_itself() {
+        let mut chat = Chat::new(&[Anthropic], &[]);
+        chat.file(SAVED, json!({"lead":{"model":LUNA}}));
+        chat.io.answer = Some(Answer::Row(2));
+        assert_eq!(chat.run().await.err(), Some(2));
+        let q = chat.io.questions.pop().unwrap();
+        assert_eq!(
+            q.text,
+            ["Your default lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found."]
+        );
+        let lines = Asking::new(q, Instant::now()).lines(true);
+        assert_eq!(
+            lines.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            [
+                "  1. Use Opus 5.5 ✦ Haiku 5.5 for this session",
+                "     sent to Anthropic · $4/$20 ✦ $0.10/$0.50 per million tokens, list rates",
+                "  2. Enter an OpenAI key",
+                "  3. Quit",
+                "",
+                "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_sidekick_without_its_key_asks() {
+        for row in 0..2 {
+            let mut chat = Chat::new(&[Anthropic], &[]);
+            chat.file(SAVED, json!({"sidekick":{"model":LUNA}}));
+            chat.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
+            chat.io.answer = Some(Answer::Row(row));
+            let (models, _) = chat.run().await.unwrap();
+            let q = &chat.io.questions[0];
+            assert!(q.text[0].starts_with("Your default sidekick is GPT-6 Luna"));
+            assert_eq!(q.rows.len(), 4);
+            assert_eq!(q.rows[0].label, "Use Opus 5.5 ✦ Haiku 5.5 for this session");
+            assert_eq!(q.rows[1].label, "Use Opus 5.5 alone for this session");
+            assert_eq!(models.lead.model.model, "claude-opus-5-5");
+            assert_eq!(
+                models.sidekick.map(|m| m.model),
+                (row == 0).then(|| "claude-haiku-5-5".into())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_openai_key_alone_asks_before_luna_leads_alone() {
+        let mut chat = Chat::new(&[OpenAi], &[]);
+        chat.io.answer = Some(Answer::Row(0));
+        let (models, _) = chat.run().await.unwrap();
+        let q = &chat.io.questions[0];
+        assert_eq!(
+            q.text,
+            ["With an OpenAI key alone, no default fusion can run."]
+        );
+        assert_eq!(q.rows[0].label, "Use GPT-6 Luna alone for this session");
+        assert_eq!(q.rows[1].label, "Enter an Anthropic key");
+        assert_eq!(models.lead.model.to_string(), LUNA);
+        assert!(models.sidekick.is_none());
+        assert!(chat.run().await.is_ok());
+        assert_eq!(chat.io.questions.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_launch_question_shows_list_rates_and_marks_no_row() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi], &[]);
+        chat.lead = Some("local:llama-3");
+        let row = chat.prices.as_mut().unwrap().models.get_mut(LUNA).unwrap();
+        row.base.input = "1.200".parse().unwrap();
+        row.base.output = "3.125".parse().unwrap();
+        let q = chat.question().await;
+        assert_eq!(q.marked, None);
+        assert_eq!(
+            q.text,
+            [
+                "The model you named is llama-3 (local:llama-3), but its provider is not in this build."
+            ]
+        );
+        assert_eq!(
+            q.rows[0].detail.as_deref(),
+            Some(
+                "sent to Anthropic, OpenAI · $4/$20 ✦ $1.20/$3.125 per million tokens, list rates"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_launch_question_fits_80_columns_by_24_rows() {
+        let chat = Chat::new(&[Anthropic, OpenAi, ProviderId::OpenRouter], &[]);
+        chat.file(SAVED, json!({"sidekick":{"model":"local:llama-3"}}));
+        let q = chat.question().await;
+        assert_eq!(q.rows.len(), 5);
+        assert!(
+            q.rows[1]
+                .detail
+                .as_ref()
+                .unwrap()
+                .contains("Anthropic through OpenRouter, OpenAI through OpenRouter")
+        );
+        let asking = Asking::new(q, Instant::now());
+        assert!(asking.fits(80, 24));
+        assert!(asking.lines(true).iter().all(|line| line.width() <= 80));
+    }
+
+    #[tokio::test]
+    async fn a_model_from_the_claude_settings_file_is_named_as_such() {
+        let chat = Chat::new(&[OpenAi], &[]);
+        chat.file(".claude/settings.json", json!({"model":"fable"}));
+        chat.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
+        let q = chat.question().await;
+        assert_eq!(
+            q.text,
+            [
+                "The model in ~/.claude/settings.json is Fable 5.2 (anthropic:claude-fable-5-2), but no Anthropic key was found."
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lead_with_no_price_row_offers_no_key_row() {
+        let mut chat = Chat::new(&[Anthropic], &[]);
+        chat.file(SAVED, json!({"lead":{"model":"claude-unpriced-9"}}));
+        chat.prices
+            .as_mut()
+            .unwrap()
+            .models
+            .remove("claude-haiku-5-5");
+        let q = chat.question().await;
+        assert!(q.text[0].ends_with("but it has no price row, so Fusor cannot price its turns."));
+        assert_eq!(q.rows.len(), 1);
+        assert_eq!(q.rows[0].label, "Quit");
+    }
+
+    #[tokio::test]
+    async fn the_key_row_asks_for_one_key_and_plans_again() {
+        let mut chat = Chat::new(&[Anthropic], &["openai-test-key"]);
+        chat.file(SAVED, json!({"lead":{"model":LUNA}}));
+        chat.io.answer = Some(Answer::Row(1));
+        let (models, _) = chat.run().await.unwrap();
+        assert_eq!(chat.io.prompts, ["OpenAI API key (Enter to skip): "]);
+        assert_eq!(models.lead.model.to_string(), LUNA);
+        assert_eq!(
+            chat.access.1.known_hits("openai-test-key")[0].kind,
+            "OPENAI_API_KEY"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_folder_cannot_change_the_launch_questions_reason_or_source() {
+        for model in ["fable", "claude-unpriced-9"] {
+            let plain = Chat::new(&[OpenAi], &[]);
+            let folder = Chat::new(&[OpenAi], &[]);
+            for chat in [&plain, &folder] {
+                chat.file(SAVED, json!({"model":model}));
+            }
+            folder.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
+            let (a, b) = (plain.question().await, folder.question().await);
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.rows.len(), b.rows.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_only_offers_models_at_the_recorded_provider() {
+        let mut chat = Chat::new(&[Anthropic], &[]);
+        chat.lead = Some(LUNA);
+        chat.recorded = Some(ModelRef {
+            provider: OpenAi,
+            model: SIDEKICK.into(),
+        });
+        let q = chat.question().await;
+        assert_eq!(q.rows.len(), 2);
+        assert_eq!(q.rows[0].label, "Enter an OpenAI key");
     }
 }
