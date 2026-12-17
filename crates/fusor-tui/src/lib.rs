@@ -366,8 +366,12 @@ pub async fn run(
         clear: false,
         resume: false,
     };
+    // From here the terminal may be gone: a hangup ends the chat, and `eprintln!` panics
+    // when the error output cannot be written. Each line is written with its failure
+    // ignored instead.
+    let mut err = std::io::stderr();
     if let Err(e) = enter() {
-        eprintln!("fusor: cannot set up the terminal: {e}");
+        let _ = writeln!(err, "fusor: cannot set up the terminal: {e}");
         restore_terminal();
         return failed(1);
     }
@@ -379,7 +383,7 @@ pub async fn run(
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
-            eprintln!("fusor: {msg}");
+            let _ = writeln!(err, "fusor: {msg}");
             return failed(code);
         }
     };
@@ -392,14 +396,14 @@ pub async fn run(
     }
     pending.remember(ended.id, store, ended.report.as_ref());
     for line in ended.landing_outcomes {
-        eprintln!("{line}");
+        let _ = writeln!(err, "{line}");
     }
     if let Some(o) = &ended.outcome
         && !matches!(o, TurnOutcome::Completed { .. })
         && !ended.quit
         && !ended.cleared
     {
-        eprintln!("fusor: session {}: {}", ended.id, (text.describe)(o));
+        let _ = writeln!(err, "fusor: session {}: {}", ended.id, (text.describe)(o));
     }
     ChatEnd {
         code: ended.code,

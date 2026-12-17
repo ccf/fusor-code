@@ -3,6 +3,7 @@
 //! default), Wait, or Cancel the tasks. With nothing live the quit is immediate.
 
 use std::collections::BTreeSet;
+use std::io::Write;
 use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent};
@@ -108,7 +109,8 @@ impl PendingWork {
             match Self::check(store, id) {
                 Ok(work) => needed |= work.report.needs_you(),
                 Err(note) => {
-                    eprintln!("fusor: {note}");
+                    // After the last chat, when the terminal may be gone.
+                    let _ = writeln!(std::io::stderr(), "fusor: {note}");
                     needed = true;
                 }
             }

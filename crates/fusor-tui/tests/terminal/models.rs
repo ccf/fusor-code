@@ -1243,3 +1243,35 @@ fn ctrl_c_at_the_defaults_question_restores_the_terminal_saves_nothing_and_exits
         assert!(anthropic.got_nothing() && others.got_nothing());
     }
 }
+
+// The terminal goes away while a turn is in flight. The hangup ends the chat as SIGTERM
+// does, and what the launch says after the chat has nowhere to go: that must not panic.
+#[test]
+fn closing_the_terminal_during_a_turn_ends_the_chat_with_130_and_no_panic() {
+    let mut rig = Rig::start(100, true, held());
+    rig.send("start\r");
+    rig.see("first stream");
+    let Rig {
+        mut process,
+        master,
+        parser,
+        bytes,
+        home: _home,
+        ..
+    } = rig;
+    // Every handle on the terminal's other end. The reader's thread holds one, and ends
+    // at its next read once nothing takes what it reads: the working line keeps drawing.
+    drop(bytes);
+    drop(parser);
+    drop(master);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = process.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // 101 is a panic.
+    assert_eq!(status.exit_code(), 130);
+}
