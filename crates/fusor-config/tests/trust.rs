@@ -1,11 +1,12 @@
 //! The trust store: directory trust with the descendant rule, run grants, the file's
 //! format and permissions, and failing closed on a bad file.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use fusor_config::{ContentKind, TrustError, TrustState, TrustStore, TrustView, too_broad};
+use fusor_config::{ContentKind, Rule, TrustError, TrustState, TrustStore, TrustView, too_broad};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -235,11 +236,12 @@ fn trust_file_is_private() {
     assert_eq!(mode(&t.trust_file()), 0o600);
     assert_eq!(mode(&t.fusor), 0o700);
     // Written through a temporary file and a rename, which leaves nothing behind.
-    let names: Vec<_> = fs::read_dir(&t.fusor)
+    let mut names: Vec<_> = fs::read_dir(&t.fusor)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(names, ["trust.json"]);
+    names.sort();
+    assert_eq!(names, ["trust.json", "trust.lock"]);
     assert_eq!(
         t.file_json(),
         json!({ "dirs": [t.path("work/proj")], "content": {} })
@@ -523,4 +525,380 @@ fn too_broad_is_the_root_the_home_and_its_ancestors() {
     assert!(too_broad(home, home));
     assert!(!too_broad(Path::new("/home/me/src"), home));
     assert!(!too_broad(Path::new("/home/other"), home));
+}
+
+#[test]
+fn a_missing_file_in_a_writable_home_trusts_nothing_and_writes_are_refused() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    t.write_trust_file("{}");
+    fs::remove_file(t.trust_file()).unwrap();
+    for m in [0o775, 0o707] {
+        fs::set_permissions(&t.fusor, fs::Permissions::from_mode(m)).unwrap();
+        let mut store = t.load();
+        assert_eq!(store.state_for(&dir), TrustState::Untrusted);
+        for result in [
+            store.trust_dir(&dir),
+            store.trust_content(ContentKind::Hook, HASH),
+            store.remember(&dir, &BTreeSet::new()),
+            store.forget(&dir).map(|_| ()),
+            store.narrow(&dir, &BTreeSet::new()),
+        ] {
+            assert!(matches!(result, Err(TrustError::Insecure { path, .. }) if path == t.fusor));
+        }
+        assert!(!t.trust_file().exists());
+        assert!(!t.fusor.join("trust.lock").exists());
+    }
+}
+
+#[test]
+fn a_content_write_starts_from_disk_even_if_the_file_was_removed() {
+    let t = Tree::new();
+    let mut store = t.load();
+    store.trust_dir(&t.path("work/proj")).unwrap();
+    store.trust_content(ContentKind::Hook, HASH).unwrap();
+    fs::remove_file(t.trust_file()).unwrap();
+    store.trust_content(ContentKind::Gate, HASH).unwrap();
+    for s in [store, t.load()] {
+        assert_eq!(s.state_for(&t.path("work/proj")), TrustState::Untrusted);
+        assert!(!s.is_content_trusted(ContentKind::Hook, HASH));
+        assert!(s.is_content_trusted(ContentKind::Gate, HASH));
+    }
+}
+
+#[test]
+fn writers_that_finish_together_all_land() {
+    for _ in 0..20 {
+        let t = Tree::new();
+        let start = std::sync::Barrier::new(8);
+        let dirs: Vec<_> = (0..8).map(|i| t.path(&format!("work/{i}"))).collect();
+        std::thread::scope(|scope| {
+            for dir in &dirs {
+                fs::create_dir(dir).unwrap();
+                let mut store = t.load();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    store.trust_dir(dir).unwrap();
+                });
+            }
+        });
+        let store = t.load();
+        for dir in dirs {
+            assert_eq!(store.state_for(&dir), TrustState::Trusted);
+        }
+    }
+}
+
+#[test]
+fn the_lock_file_is_private_and_empty() {
+    let t = Tree::new();
+    t.load().trust_dir(&t.path("work/proj")).unwrap();
+    let lock = t.fusor.join("trust.lock");
+    assert_eq!(mode(&lock), 0o600);
+    assert_eq!(fs::read(lock).unwrap(), b"");
+}
+
+#[test]
+fn a_bad_folders_key_or_a_record_without_well_formed_rules_makes_the_file_corrupt() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let valid = json!({"rules":[]});
+    let mut cases = vec![
+        json!([]),
+        json!({"relative":valid}),
+        json!({"/a/../b":valid}),
+        json!({(t.home.to_str().unwrap()):valid}),
+    ];
+    for record in [
+        json!({}),
+        json!({"rules":"none"}),
+        json!({"rules":[["allow"]]}),
+        json!({"rules":[["allow", 1]]}),
+        json!({"rules":[["allow", "Bash", "extra"]]}),
+        json!({"rules":[["other","Bash"]]}),
+        json!({"rules":[["mode","default"]]}),
+        json!({"rules":[["mode","unknown"]]}),
+        json!({"rules":[["mode","plan"],["mode","dontAsk"]]}),
+    ] {
+        cases.push(json!({(dir.to_str().unwrap()):record}));
+    }
+    let mut store = t.load();
+    for folders in cases {
+        let body = json!({"dirs":[dir],"folders":folders}).to_string();
+        t.write_trust_file(&body);
+        assert!(
+            matches!(
+                TrustStore::load(&t.fusor, &t.home),
+                Err(TrustError::Corrupt { .. })
+            ),
+            "{body}"
+        );
+        assert!(matches!(
+            store.trust_dir(&dir),
+            Err(TrustError::Corrupt { .. })
+        ));
+        assert_eq!(fs::read_to_string(t.trust_file()).unwrap(), body);
+        assert_eq!(store.state_for(&dir), TrustState::Untrusted);
+    }
+}
+
+fn rules(texts: &[&str]) -> BTreeSet<Rule> {
+    texts.iter().map(|s| Rule::Allow((*s).into())).collect()
+}
+
+#[test]
+fn a_file_without_the_folders_key_still_loads() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    t.write_trust_file(&json!({"dirs":[dir],"content":{"hook":[HASH]}}).to_string());
+    let store = t.load();
+    assert!(store.is_content_trusted(ContentKind::Hook, HASH));
+    assert!(store.lookup(&dir).is_tree());
+    assert_eq!(store.entries().len(), 1);
+}
+
+#[test]
+fn a_remembered_folder_is_found_by_its_path() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let mut store = t.load();
+    for accepted in [rules(&["Bash(git status)"]), rules(&[])] {
+        store.remember(&dir, &accepted).unwrap();
+        for s in [&store, &t.load()] {
+            assert_eq!(s.lookup(&dir).rules(), Some(&accepted));
+            assert_eq!(s.view().state_for(&dir), TrustState::Untrusted);
+            assert_eq!(s.state_for(&dir), TrustState::Untrusted);
+        }
+    }
+}
+
+#[test]
+fn a_symlink_to_a_remembered_folder_is_trusted() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let link = t.path("link");
+    symlink(&dir, &link).unwrap();
+    let accepted = rules(&["Read"]);
+    t.load().remember(&link, &accepted).unwrap();
+    let store = t.load();
+    assert_eq!(store.lookup(&link).rules(), Some(&accepted));
+    assert_eq!(store.lookup(&dir).rules(), Some(&accepted));
+    fs::rename(&dir, t.path("moved")).unwrap();
+    symlink(t.path("work/project"), &dir).unwrap();
+    assert!(t.load().lookup(&link).rules().is_none());
+}
+
+#[test]
+fn a_directory_placed_at_a_remembered_path_is_the_same_folder() {
+    let t = Tree::new();
+    let dir = t.path("work/other");
+    let accepted = rules(&["Edit"]);
+    t.load().remember(&dir, &accepted).unwrap();
+    fs::rename(t.path("work/project"), &dir).unwrap();
+    assert_eq!(t.load().lookup(&dir).rules(), Some(&accepted));
+}
+
+#[test]
+fn a_nested_directory_below_a_remembered_folder_is_not_covered() {
+    let t = Tree::new();
+    t.load()
+        .remember(&t.path("work/proj"), &rules(&[]))
+        .unwrap();
+    let below = t.load().lookup(&t.path("work/proj/sub"));
+    assert!(!below.is_tree() && below.rules().is_none());
+}
+
+#[test]
+fn a_dirs_entry_at_or_above_the_folder_wins_over_its_record() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let mut store = t.load();
+    store.remember(&dir, &rules(&["Write"])).unwrap();
+    store.trust_dir(&t.path("work")).unwrap();
+    assert!(t.load().lookup(&dir).is_tree());
+    store.trust_dir(&dir).unwrap();
+    store.forget(&t.path("work")).unwrap();
+    assert!(t.load().lookup(&dir).is_tree());
+    assert_eq!(store.entries().len(), 1);
+    assert!(t.file_json()["folders"][dir.to_str().unwrap()].is_object());
+}
+
+#[test]
+fn the_stored_rules_are_sorted_and_without_duplicates() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let mut accepted = rules(&["Write", "Bash", "Bash", "Bash\u{200b}", " Bash\n"]);
+    accepted.insert(Rule::Mode("dontAsk"));
+    t.load().remember(&dir, &accepted).unwrap();
+    assert_eq!(
+        t.file_json()["folders"][dir.to_str().unwrap()],
+        json!({"rules":[
+            ["allow"," Bash\n"], ["allow","Bash"], ["allow","Bash\u{200b}"], ["allow","Write"], ["mode","dontAsk"]
+        ]})
+    );
+    assert_eq!(t.load().lookup(&dir).rules(), Some(&accepted));
+}
+
+#[test]
+fn a_folder_past_the_cap_cannot_be_remembered() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let mut store = t.load();
+    let mut accepted: BTreeSet<_> = (0..199).map(|n| Rule::Allow(format!("{n:03}"))).collect();
+    let extra = 16 * 1024 - 199 * 3;
+    accepted.insert(Rule::Allow("x".repeat(extra)));
+    store.remember(&dir, &accepted).unwrap();
+    let before = fs::read(t.trust_file()).unwrap();
+    for n in [201, 200] {
+        let mut too_many = accepted.clone();
+        if n == 200 {
+            too_many.pop_last();
+            too_many.insert(Rule::Allow("é".repeat(extra / 2 + 1)));
+        } else {
+            too_many.insert(Rule::Mode("plan"));
+        }
+        assert!(matches!(
+            store.remember(&dir, &too_many),
+            Err(TrustError::TooManyRules { count, .. }) if count == n
+        ));
+        assert_eq!(fs::read(t.trust_file()).unwrap(), before);
+        assert_eq!(store.lookup(&dir).rules(), Some(&accepted));
+    }
+}
+
+#[test]
+fn remember_refuses_broad_missing_and_non_directory_paths() {
+    let t = Tree::new();
+    t.write_trust_file("{}");
+    let mut store = t.load();
+    for dir in [&t.home, &t.root, &t.path("missing"), &t.trust_file()] {
+        assert!(store.remember(dir, &rules(&[])).is_err());
+    }
+    assert_eq!(t.file_json(), json!({}));
+}
+
+#[test]
+fn a_folder_forgotten_while_a_question_was_up_stays_forgotten() {
+    let t = Tree::new();
+    let (x, y, z) = (
+        t.path("work/proj"),
+        t.path("work/project"),
+        t.path("work/other"),
+    );
+    let mut b = t.load();
+    let more = rules(&["Read", "Write"]);
+    let fewer = rules(&["Read"]);
+    b.remember(&x, &more).unwrap();
+    b.remember(&y, &more).unwrap();
+    let mut a = t.load();
+    b.forget(&x).unwrap();
+    b.remember(&y, &fewer).unwrap();
+    a.remember(&z, &more).unwrap();
+    for s in [a, t.load()] {
+        assert!(s.lookup(&x).rules().is_none());
+        assert_eq!(s.lookup(&y).rules(), Some(&fewer));
+        assert_eq!(s.lookup(&z).rules(), Some(&more));
+    }
+}
+
+#[test]
+fn trust_dir_keeps_the_folders_that_are_on_disk() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let mut a = t.load();
+    let accepted = rules(&["Read"]);
+    t.load().remember(&dir, &accepted).unwrap();
+    a.trust_dir(&t.path("work/project")).unwrap();
+    assert_eq!(t.load().lookup(&dir).rules(), Some(&accepted));
+    assert_eq!(a.lookup(&dir).rules(), Some(&accepted));
+}
+
+#[test]
+fn a_directory_forgotten_by_another_store_is_not_written_back() {
+    let t = Tree::new();
+    let (x, y) = (t.path("work/proj"), t.path("work/other"));
+    t.load().trust_dir(&x).unwrap();
+    let mut a = t.load();
+    t.load().forget(&x).unwrap();
+    a.trust_dir(&y).unwrap();
+    for s in [a, t.load()] {
+        assert_eq!(s.state_for(&x), TrustState::Untrusted);
+        assert_eq!(s.state_for(&y), TrustState::Trusted);
+    }
+}
+
+#[test]
+fn forget_reports_only_what_it_found_under_the_lock() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let mut a = t.load();
+    let mut b = t.load();
+    b.trust_dir(&t.path("work")).unwrap();
+    b.trust_dir(&dir).unwrap();
+    let result = a.forget(&dir).unwrap();
+    assert!(result.removed);
+    assert_eq!(result.parent, Some(t.path("work")));
+    a.forget(&t.path("work")).unwrap();
+    let result = b.forget(&dir).unwrap();
+    assert!(!result.removed);
+    assert_eq!(result.parent, None);
+}
+
+#[test]
+fn a_write_waits_for_the_lock_and_gives_up_with_nothing_written() {
+    use std::time::{Duration, Instant};
+
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let accepted = rules(&["Bash"]);
+    t.load().remember(&dir, &accepted).unwrap();
+    let before = fs::read(t.trust_file()).unwrap();
+    let path = t.fusor.join("trust.lock");
+    let lock = fs::File::open(&path).unwrap();
+    lock.lock().unwrap();
+    let mut store = t.load();
+    assert_eq!(store.lookup(&dir).rules(), Some(&accepted));
+    let wait = Duration::from_millis(100);
+    store.set_lock_wait(wait);
+    let start = Instant::now();
+    for result in [
+        store.remember(&dir, &rules(&[])),
+        store.forget(&dir).map(|_| ()),
+        store.trust_dir(&dir),
+        store.narrow(&dir, &rules(&[])),
+        store.trust_content(ContentKind::Hook, HASH),
+    ] {
+        assert!(
+            matches!(result, Err(TrustError::Busy { path: p, waited }) if p == path && waited == wait)
+        );
+    }
+    assert!(start.elapsed() >= wait * 5);
+    assert_eq!(fs::read(t.trust_file()).unwrap(), before);
+    assert_eq!(store.lookup(&dir).rules(), Some(&accepted));
+    lock.unlock().unwrap();
+    store.remember(&dir, &accepted).unwrap();
+    store.narrow(&dir, &rules(&[])).unwrap();
+    assert!(store.forget(&dir).unwrap().removed);
+    store.trust_dir(&dir).unwrap();
+    store.trust_content(ContentKind::Hook, HASH).unwrap();
+}
+
+#[test]
+fn narrow_only_takes_rules_away() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let mut store = t.load();
+    let now = rules(&["a", "c"]);
+    store.narrow(&dir, &now).unwrap();
+    assert!(!t.trust_file().exists());
+    store.remember(&dir, &rules(&["a", "b"])).unwrap();
+    store.narrow(&dir, &now).unwrap();
+    assert_eq!(t.load().lookup(&dir).rules(), Some(&rules(&["a"])));
+    t.load().forget(&dir).unwrap();
+    let before = fs::read(t.trust_file()).unwrap();
+    store.narrow(&dir, &now).unwrap();
+    assert_eq!(fs::read(t.trust_file()).unwrap(), before);
+    assert!(store.lookup(&dir).rules().is_none());
+    assert!(t.load().lookup(&dir).rules().is_none());
 }

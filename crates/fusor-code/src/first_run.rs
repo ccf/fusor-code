@@ -105,7 +105,7 @@ pub(crate) fn told_line(by_flag: bool) -> &'static str {
 /// mode is `default`) lets nothing more through, so it is not one of them. `plan` and
 /// `dontAsk` are not comparable, as in `launch::settings_mode`: each refuses something
 /// the other lets through, so a change between them is new.
-fn gained(now: &BTreeSet<Rule>, accepted: &BTreeSet<Rule>) -> Vec<Rule> {
+pub(crate) fn gained(now: &BTreeSet<Rule>, accepted: &BTreeSet<Rule>) -> Vec<Rule> {
     use PermissionMode::{DontAsk, Plan};
     let was = folder_mode(accepted).unwrap_or(PermissionMode::Default);
     new_rules(now, accepted)
@@ -295,17 +295,32 @@ pub(crate) fn refused(folder: &Path) -> u8 {
     exit::UNTRUSTED
 }
 
+/// PATH checks which project the script meant. It never widens the grant.
+pub(crate) fn check_trust_path(path: &Path, folder: &Path, home: &Path) -> Result<(), u8> {
+    let shown = |p: &Path| shown_safely(&p.to_string_lossy());
+    let named = path.canonicalize().map_err(|e| {
+        eprintln!("fusor: {}: {e}", shown(path));
+        exit::USAGE
+    })?;
+    if too_broad(&named, home) || !folder.starts_with(&named) {
+        let (name, root) = (shown(&named), shown(folder));
+        eprintln!("fusor: --trust names {name}, but this session runs in {root}.");
+        return Err(exit::USAGE);
+    }
+    Ok(())
+}
+
 fn existing(process: &Process, args: &RunArgs) -> Result<Option<Folder>, u8> {
     let paths = &process.paths;
     if args.no_trust {
         // The launch says so itself, once it is past everything that could refuse it.
         return Ok(Some(Folder::Without));
     }
-    let view = trust_cmd::for_run(paths, args.trust)?;
+    let view = trust_cmd::for_run(paths, args.trust.as_ref())?;
     if view.state_for(&paths.project_root) != TrustState::Trusted {
         return Ok(None);
     }
-    let how = if args.trust {
+    let how = if args.trust.is_some() {
         How::Session
     } else {
         How::Remembered
@@ -316,6 +331,7 @@ fn existing(process: &Process, args: &RunArgs) -> Result<Option<Folder>, u8> {
         tree: true,
         accepted: args
             .trust
+            .is_some()
             .then(|| Arc::new(accept(paths, &process.fs, None))),
     })))
 }
@@ -367,7 +383,7 @@ pub(crate) async fn attended(
     args: &RunArgs,
     asker: Asker<'_>,
 ) -> Result<Folder, u8> {
-    if args.no_trust || args.trust {
+    if args.no_trust || args.trust.is_some() {
         return unattended(process, args);
     }
     let paths = &process.paths;

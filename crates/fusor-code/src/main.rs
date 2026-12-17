@@ -63,7 +63,15 @@ struct Cli {
 enum Command {
     /// Trust a project (its root, found from DIR or the working directory) and everything
     /// below it, so Fusor may load its config and run in it.
-    Trust { dir: Option<PathBuf> },
+    Trust {
+        dir: Option<PathBuf>,
+        /// Show saved paths and what each covers.
+        #[arg(long, conflicts_with_all = ["dir", "forget"])]
+        list: bool,
+        /// Remove the saved trust for this project.
+        #[arg(long)]
+        forget: bool,
+    },
     /// Token usage, cost and cache behaviour of a session.
     Stats {
         /// A session id, or `last` for the most recent lead session.
@@ -128,7 +136,11 @@ fn main() -> ExitCode {
     deny_environment_reads();
     let cli = Cli::parse();
     let code = match cli.command {
-        Some(Command::Trust { dir }) => trust_cmd::run(dir),
+        Some(Command::Trust { list: true, .. }) => trust_cmd::list(),
+        Some(Command::Trust {
+            dir, forget: true, ..
+        }) => trust_cmd::forget(dir),
+        Some(Command::Trust { dir, .. }) => trust_cmd::run(dir),
         Some(Command::Stats { session, json }) => stats::run(&session, json),
         Some(Command::Setup { non_interactive }) => setup::run(non_interactive),
         Some(Command::Config {
