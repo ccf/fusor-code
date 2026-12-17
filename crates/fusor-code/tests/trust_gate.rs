@@ -1347,9 +1347,8 @@ fn print_mode_never_asks_and_exits_3() {
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
         format!(
-            "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
-         `fusor trust {root}` to trust it, pass --trust to trust it for this run only, or pass \
-         --no-trust to start without its files.\n"
+            "fusor: {root} is not trusted, and -p never asks. Run fusor trust once, or pass \
+             --trust for this run, or --no-trust to run without the folder's files.\n"
         )
     );
     assert!(env.requests().is_empty());
@@ -2375,5 +2374,178 @@ fn trust_with_a_path_must_name_this_folder() {
         format!("fusor: {}/missing?: {error}\n", sub.display())
     );
     assert_eq!(env.requests().len(), 4);
+    assert!(!env.fusor_dir().join("trust.json").exists());
+}
+
+fn record(env: &Env, rules: Value) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let file = env.fusor_dir().join("trust.json");
+    let root = env.repo_path();
+    let doc = json!({"folders":{(root.to_str().unwrap()):{"rules":rules}}});
+    fs::write(&file, doc.to_string()).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    file
+}
+
+fn print_in(env: &Env, dir: &std::path::Path, code: i32) -> String {
+    let out = env
+        .fusor()
+        .current_dir(dir)
+        .args(["-p", PROMPT, "--no-delegate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn print_mode_says_the_new_text_and_exits_3() {
+    let env = Env::new();
+    let root = env.repo_path();
+    assert_eq!(
+        print_in(&env, &root, 3),
+        format!(
+            "fusor: {} is not trusted, and -p never asks. Run fusor trust once, or pass --trust for this run, or --no-trust to run without the folder's files.\n",
+            root.display()
+        )
+    );
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn print_mode_stops_on_a_new_rule_and_says_how_to_review_it() {
+    let env = folder_with_rule();
+    let root = env.repo_path();
+    record(&env, json!([]));
+    assert_eq!(
+        print_in(&env, &root, 3),
+        format!(
+            "fusor: the settings in {} gained rules since you trusted it, and -p never asks. Run fusor there to review them, or pass --trust for this run.\n",
+            root.display()
+        )
+    );
+    assert!(env.requests().is_empty());
+    assert!(!env.fusor_dir().join("trust.lock").exists());
+}
+
+#[test]
+fn print_mode_runs_with_fewer_rules_and_writes_nothing() {
+    let env = Env::malicious();
+    let file = record(&env, json!([["allow", "Read"], ["mode", "plan"]]));
+    let before = fs::read(&file).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let err = print_in(&env, &env.repo_path(), 0);
+    assert_eq!(
+        err.matches(
+            "This folder no longer sets permission mode plan; your own mode, default, applies."
+        )
+        .count(),
+        1,
+        "{err}"
+    );
+    assert!(request_text(&env, 0).contains("INJECTION-CANARY"));
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert!(!env.fusor_dir().join("trust.lock").exists());
+}
+
+#[test]
+fn a_directory_placed_at_a_remembered_path_asks_only_for_new_rules() {
+    let env = Env::malicious();
+    let root = env.repo_path();
+    record(&env, json!([]));
+    let fresh = Env::malicious();
+    fs::remove_dir_all(&root).unwrap();
+    fs::rename(fresh.repo.path(), &root).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    print_in(&env, &root, 0);
+    fs::write(
+        root.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Write"]}}"#,
+    )
+    .unwrap();
+    assert!(print_in(&env, &root, 3).contains("gained rules"));
+    assert_eq!(env.requests().len(), 1);
+}
+
+#[test]
+fn a_worktree_is_asked_separately() {
+    let env = Env::git(&[]);
+    let other = env.home.path().join("other");
+    env.git_cmd(&["worktree", "add", "--detach", other.to_str().unwrap()]);
+    record(&env, json!([]));
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    print_in(&env, &env.repo_path(), 0);
+    assert!(print_in(&env, &other, 3).contains("not trusted"));
+    assert_eq!(env.requests().len(), 1);
+}
+
+#[test]
+fn config_report_says_remembered_and_says_new_rules() {
+    let env = Env::malicious();
+    let file = env.fusor_dir().join("trust.json");
+    let check = |key: &str, line: &str, trusted: bool| {
+        let before = fs::read(&file).ok();
+        let run = |args: &[&str]| {
+            let out = env
+                .fusor()
+                .args(["config", "report"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            out.stdout
+        };
+        let text = String::from_utf8(run(&[])).unwrap();
+        assert!(text.lines().any(|l| l == line), "{text}");
+        let report = json(&run(&["--json"]));
+        assert_eq!(report["trust"], key);
+        assert_eq!(report["trusted"], trusted);
+        assert_eq!(text.contains("/hooks"), trusted);
+        assert_eq!(
+            report["unsupported"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["pointer"] == "/hooks"),
+            trusted
+        );
+        assert_eq!(fs::read(&file).ok(), before);
+        assert!(!env.fusor_dir().join("trust.lock").exists());
+    };
+    check("none", "Trusted: no, so no repo config was read", false);
+    record(&env, json!([["allow", "Read"]]));
+    check("remembered", "Trusted: yes (remembered)", true);
+    fs::write(
+        env.repo_path().join(".claude/settings.local.json"),
+        r#"{"permissions":{"allow":["Bash"]}}"#,
+    )
+    .unwrap();
+    check(
+        "new rules",
+        "Trusted: remembered, but its settings gained rules, so no repo config was read",
+        false,
+    );
+    fs::write(&file, json!({"dirs":[env.repo_path()]}).to_string()).unwrap();
+    check("listed", "Trusted: yes", true);
+    assert!(env.requests().is_empty());
+}
+
+// In the home directory `fusor trust` and `--trust` are both refused
+// (`trust_flag_refuses_the_home_directory`), so `-p` there names neither.
+#[test]
+fn print_mode_in_the_home_directory_names_only_what_works() {
+    let env = Env::new();
+    let home = env.home.path().canonicalize().unwrap();
+    let stderr = print_in(&env, &home, 3);
+    assert_eq!(
+        stderr,
+        format!(
+            "fusor: {h} is not trusted, and -p never asks. Fusor never trusts {h} itself, since \
+             that would cover everything below it. Pass --no-trust to run without the folder's \
+             files, or start fusor in a project folder.\n",
+            h = home.display()
+        )
+    );
+    assert!(env.requests().is_empty());
     assert!(!env.fusor_dir().join("trust.json").exists());
 }

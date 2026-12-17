@@ -120,8 +120,8 @@ fn one_interrupt_after_the_resume_picker_is_cancelled_leaves_the_exit_alone() {
 }
 
 const QUESTION: &str = "Do you trust the files in this folder?";
-const YES: &str = "❯ 1. Yes, for this session only";
-const FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.";
+const YES: &str = "❯ 1. Yes, trust this folder (remembered)";
+const FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 4 move.";
 
 fn question(pause: &str, burst: &str) -> Rig {
     let home = Rig::home(false, vec![]);
@@ -144,6 +144,8 @@ fn question(pause: &str, burst: &str) -> Rig {
 
 fn opened_chat() -> Rig {
     let mut rig = question("0", "50");
+    rig.send("2");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
     rig.see("ready (");
     let line = format!("Trusted {} for this session.", rig.project.display());
@@ -221,8 +223,8 @@ fn a_paste_answers_nothing() {
 #[test]
 fn quit_exits_3_and_calls_no_model() {
     let mut rig = question("0", "50");
-    rig.send("3");
-    rig.see("❯ 3. Quit");
+    rig.send("4");
+    rig.see("❯ 4. Quit");
     rig.send("\r");
     assert_quit(&mut rig);
 }
@@ -245,8 +247,8 @@ fn clear_does_not_ask_again() {
             && r.output[start..].contains("ready (")
     });
     // The reader draws the question a cell at a time, so its words reach the terminal
-    // apart. A word of the first row is the mark of one drawing.
-    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    // apart. Each drawing has two Yes rows.
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
     assert!(!rig.screen().contains(QUESTION), "{}", rig.screen());
     rig.quit();
 }
@@ -295,7 +297,11 @@ fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
             && screen.contains("allow rule        Edit(src) ")
             && (0..30).all(|i| screen.contains(&format!("Bash(tool{i:02} *)")))
     });
-    assert!(!rig.screen().contains(" more, in "), "{}", rig.screen());
+    assert!(
+        !rig.screen().contains(" more exact command"),
+        "{}",
+        rig.screen()
+    );
     assert!(!rig.screen().contains('❯'), "{}", rig.screen());
     rig.wait_for("active keys", |r| {
         !r.screen().contains("keys active in a moment")
@@ -326,7 +332,7 @@ fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     rig.quit();
 }
 
-pub(super) const NO_MARK: &str = "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.";
+pub(super) const NO_MARK: &str = "No row is marked. Press ↑ ↓ or 1 to 4, then Enter.";
 const SKIPPED: &str = "Fusor skips it, and will not apply a rule from it if it can be read later.";
 
 /// The question with no row marked, and keys that count at once.
@@ -395,7 +401,7 @@ fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
             "  allow rule        Bash(ls)                     .claude/settings.json",
             "  allow rule        Bash(pwd)                    .claude/settings.json",
             "  allow rule        Bash(date)                   .claude/settings.json",
-            "  and 2 more, in .claude/settings.json. Read that file before you answer.",
+            "  and 2 more exact commands, in .claude/settings.json. Read it first.",
         ],
         "{screen}"
     );
@@ -418,7 +424,7 @@ fn clear_after_the_folder_gained_a_rule_says_to_run_fusor_again() {
     rig.send("/clear\r");
     rig.wait_for_exit(2);
     assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
-    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
 }
 
 // Ruling M1. The local settings file is under the guard, so the model gains nothing by
@@ -474,7 +480,7 @@ fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
     rig.send("/clear\r");
     rig.wait_for_exit(2);
     assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
-    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
     assert!(!project.join("made.txt").exists());
 }
 
@@ -524,12 +530,14 @@ fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
             "No, start without this folder's files"
         };
         screen.contains(QUESTION)
-            && screen.contains(&format!("{YES}\n  2. {no}\n  3. Quit\n\n{footer}"))
+            && screen.contains(&format!(
+                "{YES}\n  2. Yes, for this session only\n  3. {no}\n  4. Quit\n\n{footer}"
+            ))
     };
     rig.wait_for("wide question", |r| whole(r, FOOTER));
     rig.resize(40, 24);
     rig.wait_for("wrapped footer", |r| {
-        whole(r, "Enter chooses the marked row. ↑ ↓ or 1\nto 3 move.")
+        whole(r, "Enter chooses the marked row. ↑ ↓ or 1\nto 4 move.")
     });
     rig.resize(100, 24);
     rig.wait_for("wide again", |r| whole(r, FOOTER));
@@ -538,24 +546,41 @@ fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
     rig.see("keys active in a moment");
     rig.wait_for("active keys", |r| whole(r, FOOTER));
     rig.send("\x1b[B");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\x1b[B");
-    rig.see("❯ 3. Quit");
+    rig.see("❯ 3. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 4. Quit");
     rig.send("\r");
     assert_quit(&mut rig);
+}
+
+/// The folder's path as the question draws it in a window `cols` wide: two spaces, then
+/// the path, broken where the room ends and indented the same on every line it takes. A
+/// temporary directory can be long, and its path has no space to break at.
+fn path_lines(path: &Path, cols: u16) -> String {
+    let path: Vec<char> = path.display().to_string().chars().collect();
+    assert!(!path.contains(&' '), "the rig's path wraps at a space");
+    let lines: Vec<String> = path
+        .chunks(usize::from(cols) - 2)
+        .map(|line| format!("  {}", line.iter().collect::<String>()))
+        .collect();
+    lines.join("\n")
 }
 
 /// The whole question, intro included, once each, in the rig's window.
 fn whole_question(r: &Rig) -> bool {
     let screen = r.trimmed_screen();
-    let path = format!("  {}", r.project.display());
+    let (_, cols) = r.parser.screen().size();
+    let path = format!("\n\n{}\n\n", path_lines(&r.project, cols.get()));
     let once = |text: &str| screen.matches(text).count() == 1;
     once(QUESTION)
-        && screen.lines().filter(|line| *line == path).count() == 1
+        && once(&path)
         && once("command and set no permission mode today.")
-        && once("1. Yes, for this session only")
-        && once("2. No, start without this folder's files")
-        && once("3. Quit")
+        && once("1. Yes, trust this folder (remembered)")
+        && once("2. Yes, for this session only")
+        && once("3. No, start without this folder's files")
+        && once("4. Quit")
         && once("Enter chooses the marked row.")
 }
 
@@ -567,9 +592,11 @@ fn narrowing_the_window_keeps_the_question_and_the_path_on_screen() {
     rig.resize(80, 24);
     // The mark moves only in a draw made after the resize was acted on.
     rig.send("\x1b[B");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\x1b[B");
-    rig.see("❯ 3. Quit");
+    rig.see("❯ 3. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 4. Quit");
     assert!(whole_question(&rig), "{}", rig.screen());
     rig.send("\r");
     assert_quit(&mut rig);
@@ -597,17 +624,19 @@ fn narrowing_then_widening_the_window_leaves_one_copy_of_the_question() {
     rig.wait_for("the question at 70 columns", |r| {
         // The paragraph's lines are longer than 70 columns, so they wrap.
         r.trimmed_screen().contains(
-            "Fusor will load this folder's instruction files, including ones added\nlater,",
+            "Fusor will load this folder's instruction files, including ones added\nor\nchanged later,",
         ) && r.trimmed_screen().matches(QUESTION).count() == 1
     });
     rig.resize(80, 24);
     rig.wait_for("the paragraph unwrapped", |r| {
-        !r.trimmed_screen().contains("added\nlater,")
+        !r.trimmed_screen().contains("added\nor")
     });
     rig.send("\x1b[B");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\x1b[B");
-    rig.see("❯ 3. Quit");
+    rig.see("❯ 3. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 4. Quit");
     assert!(whole_question(&rig), "{}", rig.screen());
     rig.send("\r");
     assert_quit(&mut rig);
@@ -646,6 +675,8 @@ fn a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole() {
     rig.wait_for("active keys", |r| {
         whole_question(r) && !r.screen().contains("keys active in a moment")
     });
+    rig.send("2");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
     rig.see("ready (");
     let line = format!("Trusted {} for this session.", rig.project.display());
@@ -696,8 +727,11 @@ fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
         FOOTER,
     );
     let shown = "a?[31mRED??b?c?d?e";
-    let flat = rig.trimmed_screen().replace('\n', "");
+    // The path takes several lines, each indented like the first, wherever it breaks.
+    let flat = rig.trimmed_screen().replace("\n  ", "");
     assert_eq!(flat.matches(shown).count(), 2, "{}", rig.screen());
+    rig.send("2");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
     rig.see("ready (");
     rig.send("/status\r");
@@ -963,8 +997,8 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
         ],
         FOOTER,
     );
-    rig.send("2");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("3");
+    rig.see("❯ 3. No, start without this folder's files");
     rig.send("\r");
     rig.see("ready (");
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
@@ -983,7 +1017,7 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
     rig.wait_for("second chat", |r| r.output[start..].contains("ready ("));
     rig.assert_mode("default");
     rig.quit();
-    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
     assert!(!rig.output.contains("comes from"));
     assert!(!rig.home.path().join("git-ran").exists());
     assert!(!rig.home.path().join(".fusor/trust.json").exists());
@@ -1016,8 +1050,8 @@ fn check_no(flag: bool) {
         rig
     } else {
         let mut rig = rule_question(home, &project);
-        rig.send("2");
-        rig.see("❯ 2. No, start without this folder's files");
+        rig.send("3");
+        rig.see("❯ 3. No, start without this folder's files");
         rig.send("\r");
         rig.see("ready (");
         rig
@@ -1090,8 +1124,8 @@ fn a_refused_continue_does_not_say_it_started_without_the_folders_files() {
     rig.wait_for_exit(2);
     assert!(!rig.output.contains(WITHOUT), "{}", rig.output);
     let mut rig = Rig::bare(home, &project, &["--continue"], &env, FOOTER);
-    rig.send("2");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("3");
+    rig.see("❯ 3. No, start without this folder's files");
     rig.send("\r");
     rig.see(refused);
     rig.wait_for_exit(2);
@@ -1171,4 +1205,407 @@ fn narrowing_the_resume_picker_keeps_every_row_and_the_refusal_on_screen() {
     assert_eq!(marked, first, "{screen}");
     rig.send("\x1b");
     rig.wait_for_exit(0);
+}
+
+const KEY: (&str, &str) = ("ANTHROPIC_API_KEY", "sk-ant-test-key");
+const ACTIVE: (&str, &str) = ("FUSOR_RIG_ASK_PAUSE_MS", "0");
+
+fn remembered() -> (Arc<TempDir>, PathBuf) {
+    let mut rig = question("0", "50");
+    rig.send("\r");
+    rig.see("ready (");
+    assert!(rig.output.contains(&format!(
+        "Trusted {}. Fusor asks again only if its settings change. fusor trust --forget undoes it.",
+        rig.project.display()
+    )));
+    rig.quit();
+    (rig.home.clone(), rig.project.clone())
+}
+
+#[test]
+fn a_new_allow_rule_in_a_remembered_folder_asks_before_it_applies() {
+    let (home, project) = remembered();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+    )
+    .unwrap();
+    let mut rig = unmarked_question(home.clone(), &project);
+    let title = format!(
+        "The settings in {} gained rules since you trusted it.",
+        project.display()
+    );
+    assert!(rig.trimmed_screen().replace('\n', " ").starts_with(&title));
+    rig.see("new allow rule   Bash(touch *)");
+    assert!(!rig.screen().contains('❯') && !rig.output.contains("ready ("));
+    rig.send("\x03");
+    rig.wait_for_exit(3);
+    assert!(rig.output.contains("Not started:"));
+    let mut dumb = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[KEY, ("TERM", "dumb")],
+        "gained rules",
+    );
+    dumb.wait_for_exit(3);
+    assert!(dumb.output.contains("in a terminal to review them"));
+    assert!(!dumb.output.contains("fusor trust"));
+
+    // A stricter mode alongside the new rule needs no approval, but the launch
+    // must still announce it when it takes effect.
+    fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    let mut again = unmarked_question(dumb.home.clone(), &project);
+    assert!(!again.screen().contains("new mode"));
+    again.send("2");
+    again.see("❯ 2. Use them for this session only");
+    again.send("\r");
+    again.see("ready (");
+    again.assert_mode("plan");
+    assert!(
+        again
+            .screen()
+            .contains("This folder now sets permission mode plan.")
+    );
+    again.quit();
+}
+
+#[test]
+fn one_enter_remembers_an_ordinary_folder_and_the_next_launch_asks_nothing_on_a_real_terminal() {
+    let (home, project) = remembered();
+    let mut again = Rig::bare(home, &project, &[], &[KEY], "ready (");
+    assert!(!again.output.contains("Yes,"));
+    again.send("/status\r");
+    again.see("trust: remembered");
+    again.quit();
+}
+
+#[test]
+fn git_is_not_run_to_draw_the_first_question() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let git = home.path().join("git");
+    fs::write(&git, "#!/bin/sh\n: > git-ran\nexit 128\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.path().display());
+    let mut rig = Rig::bare(home, &project, &[], &[KEY, ("PATH", &path)], FOOTER);
+    assert!(!project.join("git-ran").exists());
+    rig.send("\x03");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn two_enters_start_a_fresh_repository_and_neither_is_asked_again() {
+    // bare_fresh opens the pty internally. Repeat the same launches under a shell
+    // so stty can inspect that very terminal before and after each process.
+    for shell in [false, true] {
+        let home = Rig::home(false, vec![]);
+        commit(&home);
+        let project = home.path().join("project").canonicalize().unwrap();
+        let launch = |first: &str| {
+            let env = [KEY, ACTIVE];
+            if !shell {
+                return Rig::bare_fresh(home.clone(), &project, &[], &env, first);
+            }
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.args([
+                "-c",
+                r#"before=$(stty -a) && "$0" && after=$(stty -a) && test "$before" = "$after""#,
+            ]);
+            cmd.arg(fusor());
+            Rig::start_command(
+                open(100),
+                None,
+                home.clone(),
+                project.clone(),
+                cmd,
+                &env,
+                first,
+            )
+        };
+        let mut rig = launch(FOOTER);
+        rig.see(YES);
+        rig.send("\r");
+        rig.see("Enter saves the marked row to ~/.fusor/settings.json.");
+        rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+        rig.send("\r");
+        rig.see("ready (");
+        assert!(rig.output.contains("Saved to ~/.fusor/settings.json: lead"));
+        rig.quit();
+        let mut again = launch("ready (");
+        for word in ["Yes,", "delegated", "Enter saves", "gained rules"] {
+            assert!(!again.output.contains(word), "{}", again.output);
+        }
+        again.quit();
+    }
+}
+
+// The row that remembers is not offered for a folder anyone can write, on the path the
+// binary takes: the reason is drawn, the mark starts on row 2 and no key moves it to
+// row 1, and Enter trusts for the session and writes no trust file.
+#[test]
+fn a_folder_anyone_can_write_is_not_offered_the_remembered_row_on_a_real_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o777)).unwrap();
+    let env = [KEY, ACTIVE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let mut rig = Rig::bare(home, &project, &[], &env, FOOTER);
+    rig.see("not offered: anyone can write to this folder");
+    rig.see("❯ 2. Yes, for this session only");
+    let rows = |r: &Rig| {
+        let screen = r.trimmed_screen();
+        assert!(
+            screen.contains(
+                "  1. Yes, trust this folder (remembered)\n     not offered: anyone can write to this folder\n❯ 2. Yes, for this session only\n"
+            ),
+            "{screen}"
+        );
+        assert_eq!(screen.matches('❯').count(), 1, "{screen}");
+    };
+    rows(&rig);
+    // Down and back, so the next keys are known to have been read: `1` and Up then
+    // leave the mark where it is.
+    for key in ["1", "\x1b[A", "\x1b[B"] {
+        rig.send(key);
+        rig.settle(Duration::from_millis(150));
+    }
+    rig.see("❯ 3. No, start without this folder's files");
+    for key in ["\x1b[A", "\x1b[A", "1"] {
+        rig.send(key);
+        rig.settle(Duration::from_millis(150));
+        rows(&rig);
+    }
+    rig.send("\r");
+    rig.see("ready (");
+    let line = format!("Trusted {} for this session.", project.display());
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    for never in ["Not remembered", "Fusor asks again only", "Saving"] {
+        assert!(!rig.output.contains(never), "{}", rig.output);
+    }
+    rig.send("/status\r");
+    rig.see("trust: this session");
+    rig.quit();
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+    assert!(!rig.home.path().join(".fusor/trust.lock").exists());
+}
+
+const MOVED: &str = "Not started: this folder changed while the question was up. Run fusor again.";
+
+/// A launch whose folder changed under the question: one line, exit 3, the terminal as
+/// it was, and nothing granted, recorded or started.
+fn assert_stopped_as_moved(rig: &mut Rig) {
+    rig.wait_for_exit(3);
+    assert_eq!(rig.output.matches(MOVED).count(), 1, "{}", rig.output);
+    for never in [
+        "Trusted",
+        "Not remembered",
+        "is not trusted",
+        "ready (",
+        "Saving",
+        "CANARY",
+    ] {
+        assert!(!rig.output.contains(never), "{never}: {}", rig.output);
+    }
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+    assert!(!rig.home.path().join(".fusor/trust.lock").exists());
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+    assert!(!rig.parser.screen().hide_cursor());
+    let flags = rig.master.get_termios().unwrap().local_flags;
+    assert!(flags.iter_names().any(|(name, _)| name == "ECHO"));
+}
+
+// The project is swapped for a link to another folder while the question is up. Either
+// trusting answer stops the launch: nothing is recorded, for the path on screen or for
+// the folder it leads to now, and no session starts in a folder nobody was asked about.
+#[test]
+fn a_project_swapped_for_a_link_while_the_question_is_up_is_not_remembered() {
+    for keys in ["\r", "2\r"] {
+        let home = Rig::home(false, vec![]);
+        let project = home.path().join("project").canonicalize().unwrap();
+        let other = project.with_file_name("other");
+        fs::create_dir(&other).unwrap();
+        let env = [KEY, ACTIVE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+        let mut rig = Rig::bare(home, &project, &[], &env, FOOTER);
+        rig.see(YES);
+        fs::rename(&project, project.with_file_name("moved")).unwrap();
+        std::os::unix::fs::symlink(&other, &project).unwrap();
+        for key in keys.split_inclusive(|_| true) {
+            rig.send(key);
+            rig.settle(Duration::from_millis(150));
+        }
+        assert_stopped_as_moved(&mut rig);
+    }
+}
+
+// The variant: the project is not a repository. It is moved inside another repository,
+// and a link to that repository takes its path. A grant that followed the path would
+// cover the other repository, and its instruction files would reach the model beside the
+// project's. The launch stops before any session, so neither file is sent anywhere.
+#[test]
+fn a_project_moved_inside_another_repository_while_the_question_is_up_starts_nothing() {
+    for keys in ["\r", "2\r"] {
+        let home = Rig::home(false, vec![]);
+        let base = home.path().canonicalize().unwrap();
+        let (project, other) = (base.join("plain"), base.join("other"));
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("CLAUDE.md"), "CANARY-PROJECT").unwrap();
+        // `Rig::home` made a repository at `project`; it serves as the other one.
+        fs::rename(base.join("project"), &other).unwrap();
+        fs::write(other.join("CLAUDE.md"), "CANARY-OTHER").unwrap();
+        let env = [KEY, ACTIVE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+        let mut rig = Rig::bare(home, &project, &[], &env, FOOTER);
+        rig.see(YES);
+        fs::rename(&project, other.join("x")).unwrap();
+        std::os::unix::fs::symlink(&other, &project).unwrap();
+        for key in keys.split_inclusive(|_| true) {
+            rig.send(key);
+            rig.settle(Duration::from_millis(150));
+        }
+        assert_stopped_as_moved(&mut rig);
+    }
+}
+
+// The uid the launch reads for itself decides the row, on the path the binary takes:
+// `/usr` belongs to root, and nobody else can write to it.
+#[test]
+fn another_users_folder_is_not_offered_the_remembered_row_on_a_real_terminal() {
+    use std::os::unix::fs::MetadataExt;
+    let home = Rig::home(false, vec![]);
+    // The rig's own directory is owned by whoever runs the tests.
+    let me = fs::metadata(home.path()).unwrap().uid();
+    let usr = fs::metadata("/usr").unwrap();
+    if me == 0 || usr.uid() != 0 || usr.mode() & 0o002 != 0 || Path::new("/.git").exists() {
+        writeln!(
+            std::io::stderr().lock(),
+            "skipping {}: it needs a user other than root, and a /usr that root owns, that \
+             not everyone can write and that is its own folder (uid {me}, /usr owned by {})",
+            std::thread::current().name().unwrap_or("the /usr test"),
+            usr.uid()
+        )
+        .unwrap();
+        return;
+    }
+    let before: Vec<_> = fs::read_dir("/usr")
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args([
+        "-c",
+        r#"before=$(stty -a); "$0"; code=$?; test "$before" = "$(stty -a)" || exit 99; exit "$code""#,
+    ]);
+    cmd.arg(fusor());
+    Rig::seed(&home);
+    let env = [KEY, ACTIVE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let mut rig = Rig::start_command(open(100), None, home, "/usr".into(), cmd, &env, FOOTER);
+    rig.see("not offered: this folder belongs to another user");
+    let rows = |r: &Rig| {
+        let screen = r.trimmed_screen();
+        assert!(
+            screen.contains(
+                "  /usr\n"
+            ) && screen.contains(
+                "  1. Yes, trust this folder (remembered)\n     not offered: this folder belongs to another user\n❯ 2. Yes, for this session only\n"
+            ),
+            "{screen}"
+        );
+        assert_eq!(screen.matches('❯').count(), 1, "{screen}");
+    };
+    rig.see("❯ 2. Yes, for this session only");
+    rows(&rig);
+    for key in ["1", "\x1b[A"] {
+        rig.send(key);
+        rig.settle(Duration::from_millis(150));
+        rows(&rig);
+    }
+    rig.send("\x03");
+    rig.wait_for_exit(3);
+    assert!(
+        rig.output.contains("Not started: /usr is not trusted."),
+        "{}",
+        rig.output
+    );
+    assert!(!rig.output.contains("Trusted"), "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+    let after: Vec<_> = fs::read_dir("/usr")
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(before, after);
+}
+
+// The write waits for the trust lock, up to five seconds. The screen says so while it
+// waits, and the line is gone when the result is said.
+#[test]
+fn a_remembered_answer_that_waits_for_the_lock_says_saving() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let lock = fs::File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(home.path().join(".fusor/trust.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut rig = Rig::bare(home, &project, &[], &[KEY, ACTIVE], FOOTER);
+    rig.see(YES);
+    rig.send("\r");
+    rig.see("Saving…");
+    rig.settle(Duration::from_millis(400));
+    assert!(rig.screen().contains("Saving…"), "{}", rig.screen());
+    assert!(!rig.output.contains("Trusted"), "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+    lock.unlock().unwrap();
+    rig.see("ready (");
+    // The line is erased before the result is printed.
+    let trusted = format!(
+        "Saving…\r\x1b[2KTrusted {}. Fusor asks again",
+        project.display()
+    );
+    assert!(rig.output.contains(&trusted), "{:?}", rig.output);
+    assert!(!rig.screen().contains("Saving"), "{}", rig.screen());
+    rig.quit();
+    assert!(rig.home.path().join(".fusor/trust.json").exists());
+}
+
+// A launch that cannot ask, with a trust file that cannot be loaded: `fusor trust`
+// cannot write while the file is broken, so it is not what the launch says to run.
+#[test]
+fn a_launch_that_cannot_ask_with_a_broken_trust_file_says_how_to_run_once() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let file = home.path().join(".fusor/trust.json");
+    fs::write(&file, "{bad").unwrap();
+    // Whatever the umask: a file others can write is refused before it is parsed.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut rig = Rig::bare(home, &project, &[], &[KEY, ("TERM", "dumb")], "To run once");
+    rig.wait_for_exit(3);
+    never_asked(&rig);
+    let lines: Vec<_> = rig.output.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", rig.output);
+    assert!(
+        lines[0].starts_with(&format!(
+            "fusor: {} is corrupt, so nothing is trusted",
+            file.display()
+        )),
+        "{}",
+        rig.output
+    );
+    assert!(lines[1].starts_with("Fix the JSON in "), "{}", rig.output);
+    assert_eq!(
+        lines[2],
+        "To run once without it, pass --trust, or pass --no-trust to start without this folder's files."
+    );
+    assert!(!rig.output.contains("is not trusted, so"), "{}", rig.output);
+    assert_eq!(fs::read_to_string(file).unwrap(), "{bad");
 }

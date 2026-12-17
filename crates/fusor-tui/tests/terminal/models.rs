@@ -530,7 +530,7 @@ fn typing_after_the_trust_answer_answers_no_key_prompt() {
     ];
     let cmd = CommandBuilder::new(fusor());
     let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
-    rig.see("❯ 1. Yes, for this session only");
+    rig.see("❯ 1. Yes, trust this folder (remembered)");
     rig.send("\r");
     // The trust question is answered and the key step has not asked yet.
     rig.see("[rig before keys]");
@@ -548,8 +548,8 @@ fn typing_after_the_trust_answer_answers_no_key_prompt() {
 }
 
 fn no(rig: &mut Rig) {
-    rig.send("2");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("3");
+    rig.see("❯ 3. No, start without this folder's files");
     rig.send("\r");
 }
 
@@ -788,10 +788,10 @@ fn without_a_controlling_terminal_the_key_step_says_so_and_exits_2() {
     assert_eq!(stored(&rig), None);
 }
 
-const TRUST_FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.";
+const TRUST_FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 4 move.";
 
 fn yes(rig: &mut Rig) {
-    rig.see("❯ 1. Yes, for this session only");
+    rig.see("❯ 1. Yes, trust this folder (remembered)");
     rig.send("\r");
 }
 
@@ -829,8 +829,8 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
             "the Quit row",
             true,
             |rig, _| {
-                rig.send("3");
-                rig.see("❯ 3. Quit");
+                rig.send("4");
+                rig.see("❯ 4. Quit");
                 rig.send("\r");
             },
             3,
