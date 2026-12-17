@@ -7,6 +7,12 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- In an untrusted project, interactive Fusor offers **Yes, for this session only**
+  or **Quit** unless the project has an allow rule or a non-default permission
+  mode. In that case it stops and tells you how to use `--trust`. Use `/status`
+  to see how the project is trusted.
+- Fusor skips project settings files larger than 1 MiB and files such as pipes
+  and devices, even in trusted projects. `fusor config report` lists the errors.
 - A trusted folder can no longer change where Fusor sends your code. Fusor ignores
   its `lead.model` and `sidekick.model`. Its `model` can select another lead only
   at the same provider and, on OpenRouter, the same upstream vendor. When Fusor

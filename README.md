@@ -65,8 +65,14 @@ fusor --resume                   # pick a session to resume
 fusor -p "fix the failing test" --land in-place   # run one prompt and exit
 ```
 
-Fusor runs only in a project you trust. In an untrusted one it stops and tells you why.
-Run `fusor trust` once to record your trust, or pass `--trust` for a single run.
+In an untrusted project, `fusor` asks you to choose **Yes, for this session only**
+or **Quit**. Wait for the keys to become active, then press Enter to trust the
+project until Fusor exits. Run `fusor trust` to trust the project and its subfolders
+on future runs.
+
+If project settings allow commands or set a non-default permission mode, Fusor
+stops instead. Review the settings before using `--trust` for one run. The
+`-p` command never asks.
 
 ## How it works
 

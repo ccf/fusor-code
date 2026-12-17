@@ -1560,3 +1560,25 @@ fn overwriting_a_file_too_large_to_preview_says_so() {
     let rows = texts(&a.transcript.take_pending()).join("\n");
     assert!(rows.contains(SAYS), "{rows}");
 }
+
+#[tokio::test]
+async fn status_says_how_the_folder_is_trusted() {
+    for trust in ["this session", "remembered"] {
+        let e = env();
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.first_run.trust = trust.into();
+        let mut c = chat(l);
+        c.send("/status");
+        let screen = c.screen();
+        let lines: Vec<_> = screen.lines().collect();
+        let mode = lines
+            .iter()
+            .position(|s| s.contains("mode: default"))
+            .unwrap();
+        assert!(
+            lines[mode + 1].contains(&format!("trust: {trust}")),
+            "{screen}"
+        );
+        c.quit().await;
+    }
+}

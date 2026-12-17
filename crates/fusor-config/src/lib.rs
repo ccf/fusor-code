@@ -1,5 +1,6 @@
 //! Configuration loading, including parsing configs already in Claude Code format.
 
+mod accepted;
 mod fs;
 mod imports;
 mod instructions;
@@ -9,6 +10,7 @@ mod rules;
 mod settings;
 mod trust;
 
+pub use accepted::{FolderRules, Rule, folder_rules};
 #[cfg(any(test, feature = "test-util"))]
 pub use fs::RecordingFs;
 pub use fs::{NEVER_READ, ReadFs, StdFs};

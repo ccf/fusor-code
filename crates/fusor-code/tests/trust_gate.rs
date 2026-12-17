@@ -947,3 +947,30 @@ fn untrusted_run_logs_nothing() {
     assert!(out.stdout.is_empty());
     assert!(env.sessions().is_empty());
 }
+
+#[test]
+fn trust_messages_show_the_folder_path_safely() {
+    let env = Env::new();
+    let root = env.repo_path().join("x\x1b[31m\u{202e}\u{200b}");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let run = |args: &[&str], code| {
+        let out = env.fusor().current_dir(&root).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!text.contains(['\x1b', '\u{202e}', '\u{200b}']), "{text:?}");
+        assert!(text.contains("x?[31m??"), "{text}");
+    };
+    run(&["-p", PROMPT, "--no-delegate"], 3);
+    run(
+        &[
+            "-p",
+            PROMPT,
+            "--no-delegate",
+            "--trust",
+            "--settings",
+            "missing",
+        ],
+        2,
+    );
+    run(&["trust"], 0);
+}

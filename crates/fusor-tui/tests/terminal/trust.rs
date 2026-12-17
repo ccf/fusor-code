@@ -119,10 +119,145 @@ fn one_interrupt_after_the_resume_picker_is_cancelled_leaves_the_exit_alone() {
     rig.wait_for_exit(0);
 }
 
-#[test]
-fn a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal() {
+const QUESTION: &str = "Do you trust the files in this folder?";
+const YES: &str = "❯ 1. Yes, for this session only";
+const FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 2 move.";
+
+fn question(pause: &str, burst: &str) -> Rig {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", pause),
+            ("FUSOR_RIG_ASK_BURST_MS", burst),
+        ],
+        FOOTER,
+    );
+    rig.see(QUESTION);
+    rig.see(YES);
+    rig
+}
+
+fn opened_chat() -> Rig {
+    let mut rig = question("0", "50");
+    rig.send("\r");
+    rig.see("ready (");
+    let line = format!("Trusted {} for this session.", rig.project.display());
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    rig
+}
+
+fn assert_quit(rig: &mut Rig) {
+    rig.wait_for_exit(3);
+    let root = rig.project.canonicalize().unwrap();
+    let line = format!("Not started: {} is not trusted.", root.display());
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    assert!(!rig.output.contains("Trusted"));
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+    assert!(!rig.parser.screen().hide_cursor());
+    let flags = rig.master.get_termios().unwrap().local_flags;
+    assert!(flags.iter_names().any(|(name, _)| name == "ECHO"));
+}
+
+#[test]
+fn a_bare_fusor_in_a_fresh_repository_asks_then_opens_the_chat_on_a_real_terminal() {
+    let mut rig = opened_chat();
+    rig.send("/status\r");
+    rig.see("trust: this session");
+    rig.quit();
+}
+
+// Watch for an unexpected redraw beyond the reader's 50 ms key hold. Ctrl+C
+// works even during a pause or a burst.
+fn still_on_first_row(mut rig: Rig) {
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while rig.read(deadline).is_ok() {
+        assert!(!rig.screen().contains("❯ 2."), "{}", rig.screen());
+    }
+    assert!(rig.screen().contains(YES), "{}", rig.screen());
+    rig.send("\x03");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn keys_typed_before_the_question_answer_nothing() {
+    // Signal Rig::shell before sleeping. Only $1 is the binary, the rest are flags.
+    let mut rig = Rig::shell(
+        r#"echo 'ready (shell)'; sleep 1
+        ANTHROPIC_API_KEY=sk-ant-test-key FUSOR_RIG_ASK_PAUSE_MS=0 exec "$1""#,
+        vec![],
+    );
+    rig.send("\x1b[B");
+    rig.see(FOOTER);
+    still_on_first_row(rig);
+}
+
+#[test]
+fn a_key_in_the_first_second_answers_nothing() {
+    let mut rig = question("30000", "50");
+    rig.see("keys active in a moment");
+    rig.send("\r");
+    still_on_first_row(rig);
+}
+
+#[test]
+fn a_burst_of_keys_answers_nothing() {
+    let mut rig = question("0", "30000");
+    rig.send("2\r");
+    still_on_first_row(rig);
+}
+
+#[test]
+fn a_paste_answers_nothing() {
+    let mut rig = question("0", "50");
+    rig.send("\x1b[200~1\r\x1b[201~");
+    still_on_first_row(rig);
+}
+
+#[test]
+fn quit_exits_3_and_calls_no_model() {
+    let mut rig = question("0", "50");
+    rig.send("2");
+    rig.see("❯ 2. Quit");
+    rig.send("\r");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn session_trust_writes_no_trust_file() {
+    let mut rig = opened_chat();
+    rig.send("/exit\r");
+    rig.wait_for_exit(0);
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+}
+
+#[test]
+fn clear_does_not_ask_again() {
+    let mut rig = opened_chat();
+    let start = rig.output.len();
+    rig.send("/clear\r");
+    rig.wait_for("second chat", |r| {
+        r.output[start..].contains("starting a new session")
+            && r.output[start..].contains("ready (")
+    });
+    assert_eq!(rig.output.matches(QUESTION).count(), 1);
+    rig.quit();
+}
+
+#[test]
+fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+    )
+    .unwrap();
     let mut rig = Rig::bare(
         home,
         &project,
@@ -131,12 +266,42 @@ fn a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal() {
         "is not trusted",
     );
     rig.wait_for_exit(3);
+    assert!(!rig.output.contains(QUESTION));
     assert_eq!(
-        rig.output.trim_end(),
-        format!(
-            "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
+        rig.output.lines().collect::<Vec<_>>(),
+        [
+            format!(
+                "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
              `fusor trust {root}` to trust it, or pass --trust to trust it for this run only.",
-            root = project.display(),
-        )
+                root = project.display()
+            ),
+            "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
+             about it here yet. Read its settings files first; --trust uses them for one run."
+                .into(),
+        ]
     );
+}
+
+#[test]
+fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
+    let mut rig = question("1000", "50");
+    let whole = |r: &Rig, footer: &str| {
+        let screen = r.trimmed_screen();
+        screen.contains(QUESTION) && screen.contains(&format!("{YES}\n  2. Quit\n\n{footer}"))
+    };
+    rig.wait_for("wide question", |r| whole(r, FOOTER));
+    rig.resize(40, 24);
+    rig.wait_for("wrapped footer", |r| {
+        whole(r, "Enter chooses the marked row. ↑ ↓ or 1\nto 2 move.")
+    });
+    rig.resize(100, 24);
+    rig.wait_for("wide again", |r| whole(r, FOOTER));
+    // Restart the real quiet second and let the footer tell us when to answer.
+    rig.send("\x1b[200~x\x1b[201~");
+    rig.see("keys active in a moment");
+    rig.wait_for("active keys", |r| whole(r, FOOTER));
+    rig.send("\x1b[B");
+    rig.see("❯ 2. Quit");
+    rig.send("\r");
+    assert_quit(&mut rig);
 }

@@ -44,7 +44,7 @@ use crate::headless::{
     run_limits, run_profile, start_delegation, stored_keys, unused_folder_model,
 };
 use crate::prechat::Asker;
-use crate::{Launch as Process, exit, stats, trust_cmd};
+use crate::{Launch as Process, exit, first_run, stats};
 
 /// Who the session runs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -319,6 +319,7 @@ pub(crate) struct Launch {
     pub resumed: bool,
     /// What reconcile did before a resumed session was reopened, when it ran.
     pub reconciled: Option<ReconcileReport>,
+    pub first_run: fusor_tui::FirstRun,
 }
 
 /// Checks the arguments, the trust, the config, the prices and the key, in that order, then
@@ -429,15 +430,13 @@ async fn prepare_resuming(
 
     let paths = &launch.paths;
     let root = &paths.project_root;
-    let view = trust_cmd::for_run(paths, args.trust)?;
-    let state = view.state_for(root);
+    let first_run::Folder::With(trusted) = match asker.as_ref() {
+        Some(a) => a.pre.folder.clone().ok_or(exit::UNTRUSTED)?,
+        None => first_run::unattended(&launch, args)?,
+    };
+    let state = trusted.view.state_for(root);
     if state != TrustState::Trusted {
-        eprintln!(
-            "fusor: {r} is not trusted, so Fusor will not load its config or run in it. Run \
-             `fusor trust {r}` to trust it, or pass --trust to trust it for this run only.",
-            r = root.display()
-        );
-        return Err(exit::UNTRUSTED);
+        return Err(first_run::refused(root));
     }
 
     let (settings, mut report) = load_settings(paths, &launch.fs, state, args.settings.as_deref());
@@ -446,7 +445,8 @@ async fn prepare_resuming(
     if let Some(flag) = &args.settings {
         let flag = paths.cwd.join(flag);
         if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
-            eprintln!("fusor: --settings {}: {e}", flag.display());
+            let problem = fusor_tui::shown_safely(&format!("{}: {e}", flag.display()));
+            eprintln!("fusor: --settings {problem}");
             return Err(exit::USAGE);
         }
     }
@@ -481,7 +481,8 @@ async fn prepare_resuming(
         );
         return Err(exit::PAUSED);
     }
-    let (instructions, skipped) = load_launch_instructions(paths, &launch.fs, &view.as_fn());
+    let (instructions, skipped) =
+        load_launch_instructions(paths, &launch.fs, &trusted.view.as_fn());
     report.merge(skipped);
     if !report.is_empty() {
         eprintln!(
@@ -926,7 +927,7 @@ async fn prepare_resuming(
     let cwd_note = resume
         .and_then(|_| fusor_tui::resume::cwd_note(&lead_session.meta().cwd, &paths.cwd, &scanner));
     let tools = delegation.tools();
-    let on_demand = (view.state_for(root) == TrustState::Trusted)
+    let on_demand = (trusted.view.state_for(root) == TrustState::Trusted)
         .then(|| OnDemand::new(paths, &instructions, &launch.fs));
     let mut deps = SessionDeps {
         provider,
@@ -1084,6 +1085,7 @@ async fn prepare_resuming(
         auto_compact,
         resumed: resume.is_some(),
         reconciled,
+        first_run: trusted.first_run(root),
     })
 }
 

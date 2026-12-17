@@ -36,10 +36,16 @@ user settings stops the run.
 
 ### Folder trust
 
-Interactive and `-p` sessions check folder trust before loading project
+Interactive and `-p` sessions check folder trust before applying project
 settings and instructions or calling a model. `--trust` covers the project
 root and all subfolders for one run. `fusor trust` saves that grant.
 
+- Before asking about trust, Fusor checks the project's three settings files
+  for allow rules and a non-default permission mode. Either makes it stop.
+  Only regular files up to 1 MiB count, both before and after trust.
+- **Yes, for this session only** gives the same access as `--trust`. Fusor
+  reads the settings again after your answer. Rules added while you decide or
+  during the session can take effect without another question.
 - Trust survives branch changes. Check project permission rules, instructions
   and scripts before granting trust and after switching branches.
 - Files and tool output can mislead a model through prompt injection. The

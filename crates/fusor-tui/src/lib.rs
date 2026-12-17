@@ -95,6 +95,13 @@ pub struct LeadProviders {
     pub build: BuildProvider,
 }
 
+/// The trust decision for /status and the lines left by the question.
+#[derive(Default)]
+pub struct FirstRun {
+    pub trust: String,
+    pub notes: Vec<String>,
+}
+
 /// Everything the chat needs, built by `fusor-code`'s launch.
 pub struct TuiLaunch {
     pub deps: SessionDeps,
@@ -131,6 +138,7 @@ pub struct TuiLaunch {
     pub banner: Option<Banner>,
     /// Start on a clear screen, at the top: set for the first chat of this process.
     pub fresh_screen: bool,
+    pub first_run: FirstRun,
 }
 
 /// Resolves a model's cache intent from the settings, as launch does.
@@ -579,6 +587,7 @@ impl<B: Backend + Clone> Chat<B> {
             version,
             banner,
             fresh_screen: _,
+            first_run,
         } = launch;
         let (tx, live) = mpsc::unbounded_channel();
         deps.live = Some(tx.clone());
@@ -633,6 +642,11 @@ impl<B: Backend + Clone> Chat<B> {
         app.update_notice = update_notice;
         // A resumed session's earlier conversation goes into the scrollback first.
         let resumed = resume.is_some();
+        let launch_notes = |app: &mut App| {
+            for line in first_run.notes.iter().chain(&cache_note) {
+                app.transcript.note(line);
+            }
+        };
         if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
             let log = deps
@@ -646,9 +660,7 @@ impl<B: Backend + Clone> Chat<B> {
                 .unwrap_or_else(fusor_secrets::Scanner::empty);
             app.transcript
                 .block(resume::transcript_tail(&log, &deps.cwd, &scanner));
-            if let Some(note) = cache_note {
-                app.transcript.note(&note);
-            }
+            launch_notes(&mut app);
             // The status line goes on from where the session was.
             app.status.context = resume::last_context(&log);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
@@ -687,8 +699,8 @@ impl<B: Backend + Clone> Chat<B> {
             if let Some(note) = resume::cwd_note(&created.meta().cwd, &deps.cwd, &scanner) {
                 app.transcript.note(&note);
             }
-        } else if let Some(note) = cache_note {
-            app.transcript.note(&note);
+        } else {
+            launch_notes(&mut app);
         }
         let banner =
             banner.map(|mode| banner::Opening::new(mode, version, &deps.cwd, &deps.policy.home));
@@ -721,6 +733,7 @@ impl<B: Backend + Clone> Chat<B> {
             cache_intent,
             compact_at,
             auto_compact,
+            trust: first_run.trust,
         });
         let c = cancel.clone();
         let session = tokio::spawn(async move {

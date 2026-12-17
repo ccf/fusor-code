@@ -4,8 +4,8 @@
 //! with the first occurrence kept. Objects merge key by key. When two scopes disagree on
 //! a value's type, the higher scope's value stands.
 //!
-//! Repo files (project, local and Fusor project) are not read at all until the repo is
-//! trusted, and even then cannot set endpoints, keys or environment that would redirect
+//! Only the trust question inspects repo settings before trust. Even once trusted,
+//! repo files cannot set endpoints, keys or environment that would redirect
 //! or leak credentials: each such key is reported and dropped.
 
 use std::collections::BTreeMap;
@@ -21,8 +21,7 @@ use crate::fs::ReadFs;
 use crate::paths::ConfigPaths;
 use crate::report::{KeyRef, ParseReport};
 
-/// Whether the user has trusted the directory Fusor runs in. Until then nothing
-/// repo-derived is read.
+/// Until the user trusts the directory, `load_settings` skips all repo files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustState {
     Untrusted,
@@ -136,7 +135,7 @@ const REPO_REFUSED_KEYS: &[&str] = &[
 /// The only `permissions.defaultMode` values a repo file may set, compared exactly but
 /// ignoring ASCII case. Anything else from a repo (`bypassPermissions`, `auto`, a padded
 /// or unknown value) is refused, so it cannot mask the user's mode.
-const REPO_ALLOWED_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk"];
+pub(crate) const REPO_ALLOWED_MODES: &[&str] = &["default", "acceptEdits", "plan", "dontAsk"];
 
 /// `env` names a repo file may not set: they move config, home or temp directories. Names
 /// starting `XDG_` or `OTEL_`, ending `BASE_URL`, `API_BASE` or `_MODEL`, containing `ENDPOINT_URL`,
@@ -880,8 +879,7 @@ pub fn load_settings(
     let mut layers = Vec::new();
     let mut cache_pins = BTreeMap::new();
     for (scope, file, base_dir) in files {
-        let required = scope == Scope::Flag;
-        let Some(mut value) = read_object(fs, &file, required, &mut report) else {
+        let Some(mut value) = read_object(fs, &file, scope, &mut report) else {
             continue;
         };
         let bad_mode = (!scope.is_repo())
@@ -920,16 +918,21 @@ fn managed_drop_ins(fs: &dyn ReadFs, dir: &Path, report: &mut ParseReport) -> Ve
     entries
 }
 
-/// Reads `file` as a JSON object. A missing file is skipped unless `required`.
-fn read_object(
+/// Reads `file` as a JSON object. Only an explicit `--settings` file is required.
+pub(crate) fn read_object(
     fs: &dyn ReadFs,
     file: &Path,
-    required: bool,
+    scope: Scope,
     report: &mut ParseReport,
 ) -> Option<Map<String, Value>> {
-    let bytes = match fs.read(file) {
+    let read = if scope.is_repo() {
+        fs.read_bounded(file, 1 << 20)
+    } else {
+        fs.read(file)
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !required => return None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && scope != Scope::Flag => return None,
         Err(e) => {
             report.file_errors.push((file.to_path_buf(), e.to_string()));
             return None;
@@ -953,7 +956,12 @@ fn read_object(
 }
 
 /// Drops refused, unsupported, unknown and mistyped keys from one file, reporting each.
-fn sanitise(value: &mut Map<String, Value>, scope: Scope, file: &Path, report: &mut ParseReport) {
+pub(crate) fn sanitise(
+    value: &mut Map<String, Value>,
+    scope: Scope,
+    file: &Path,
+    report: &mut ParseReport,
+) {
     let key_ref = |pointer: String| KeyRef {
         file: file.to_path_buf(),
         pointer,

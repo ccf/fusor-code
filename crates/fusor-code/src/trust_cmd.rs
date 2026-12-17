@@ -1,11 +1,16 @@
 //! `fusor trust [DIR]`, and the trust decision every other command shares.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use fusor_config::{ConfigPaths, TrustError, TrustStore, TrustView, too_broad};
+use fusor_tui::shown_safely;
 
 use crate::{Launch, exit};
+
+fn shown(path: &Path) -> String {
+    shown_safely(&path.to_string_lossy())
+}
 
 /// Trusts the project root found from `dir` (or the working directory) and writes it to
 /// `trust.json`.
@@ -21,7 +26,7 @@ pub fn run(dir: Option<PathBuf>) -> u8 {
     let target = match fs::canonicalize(&target) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("fusor: {}: {e}", target.display());
+            eprintln!("fusor: {}: {e}", shown(&target));
             return exit::FAILED;
         }
     };
@@ -30,43 +35,52 @@ pub fn run(dir: Option<PathBuf>) -> u8 {
     if root != &target {
         println!(
             "{} is inside the project at {}; trusting the project.",
-            target.display(),
-            root.display()
+            shown(&target),
+            shown(root)
         );
     }
     let mut store = match TrustStore::load(&paths.fusor_dir, &paths.home) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("fusor: {e}\n{}", fix_hint(&e, &paths));
+            eprintln!(
+                "fusor: {}\n{}",
+                shown_safely(&e.to_string()),
+                fix_hint(&e, &paths)
+            );
             return exit::FAILED;
         }
     };
     if let Err(e) = store.trust_dir(root) {
-        eprintln!("fusor: {e}");
+        eprintln!("fusor: {}", shown_safely(&e.to_string()));
         return exit::FAILED;
     }
-    println!("Trusted {} and everything below it.", root.display());
+    println!("Trusted {} and everything below it.", shown(root));
     exit::OK
 }
 
-/// The trust for a headless run in the project at `paths.project_root`: a one-run grant
+pub(crate) fn canonical_paths(paths: &ConfigPaths) -> Result<(PathBuf, PathBuf), u8> {
+    let root = fs::canonicalize(&paths.project_root).map_err(|e| {
+        eprintln!("fusor: {}: {e}", shown(&paths.project_root));
+        exit::UNTRUSTED
+    })?;
+    let home = fs::canonicalize(&paths.home).unwrap_or_else(|_| paths.home.clone());
+    Ok((root, home))
+}
+
+/// The trust for a run in the project at `paths.project_root`: a one-run grant
 /// with `--trust` (never persisted, and `trust.json` is not read), otherwise the persisted
 /// trust. On error, prints why and returns the exit code.
 pub fn for_run(paths: &ConfigPaths, run_grant: bool) -> Result<TrustView, u8> {
-    let root = &paths.project_root;
     if run_grant {
-        let canonical = fs::canonicalize(root).map_err(|e| {
-            eprintln!("fusor: {}: {e}", root.display());
-            exit::UNTRUSTED
-        })?;
-        let home = fs::canonicalize(&paths.home).unwrap_or_else(|_| paths.home.clone());
+        let (canonical, home) = canonical_paths(paths)?;
         if too_broad(&canonical, &home) {
-            eprintln!("fusor: {}", TrustError::TooBroad { dir: canonical });
+            let error = TrustError::TooBroad { dir: canonical };
+            eprintln!("fusor: {}", shown_safely(&error.to_string()));
             return Err(exit::UNTRUSTED);
         }
         eprintln!(
             "fusor: trusting {} and everything below it for this run only",
-            canonical.display()
+            shown(&canonical)
         );
         return Ok(TrustView::run_grant_only(&canonical));
     }
@@ -74,7 +88,8 @@ pub fn for_run(paths: &ConfigPaths, run_grant: bool) -> Result<TrustView, u8> {
         Ok(store) => Ok(store.view()),
         Err(e) => {
             eprintln!(
-                "fusor: {e}\n{}\nTo run once without it, pass --trust.",
+                "fusor: {}\n{}\nTo run once without it, pass --trust.",
+                shown_safely(&e.to_string()),
                 fix_hint(&e, paths)
             );
             Err(exit::UNTRUSTED)
@@ -86,7 +101,7 @@ pub fn for_run(paths: &ConfigPaths, run_grant: bool) -> Result<TrustView, u8> {
 pub fn persisted(paths: &ConfigPaths) -> Result<TrustView, String> {
     TrustStore::load(&paths.fusor_dir, &paths.home)
         .map(|s| s.view())
-        .map_err(|e| format!("{e}\n{}", fix_hint(&e, paths)))
+        .map_err(|e| format!("{}\n{}", shown_safely(&e.to_string()), fix_hint(&e, paths)))
 }
 
 /// How to repair a `trust.json` that could not be loaded.
@@ -96,14 +111,14 @@ fn fix_hint(e: &TrustError, paths: &ConfigPaths) -> String {
         TrustError::Corrupt { .. } => format!(
             "Fix the JSON in {f}, or delete {f} (which forgets every trusted directory) and \
              run `fusor trust` again.",
-            f = file.display()
+            f = shown(&file)
         ),
         TrustError::Insecure { .. } => format!(
             "Make {} (mode 700) and {} (mode 600) owned by you and writable only by you, and \
              check that no one else added entries.",
-            paths.fusor_dir.display(),
-            file.display(),
+            shown(&paths.fusor_dir),
+            shown(&file),
         ),
-        _ => format!("Check that {} can be read and written.", file.display()),
+        _ => format!("Check that {} can be read and written.", shown(&file)),
     }
 }

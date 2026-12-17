@@ -85,6 +85,18 @@ pub fn run(mut args: RunArgs) -> u8 {
     // launch.
     let mut notices = None;
     let mut input = Input::default();
+    let process = match Process::here() {
+        Ok(process) => process,
+        Err(code) => return code,
+    };
+    let asker = Asker {
+        pre: &mut pre,
+        input: &mut input,
+    };
+    pre.folder = match rt.block_on(crate::first_run::attended(&process, &args, asker)) {
+        Ok(folder) => Some(folder),
+        Err(code) => return code,
+    };
     let mut pending = PendingWork::default();
     let mut first_chat = true;
     let code = loop {
@@ -298,6 +310,7 @@ async fn chat(
         resume: launch.resumed.then_some(Resumed {
             reconciled: launch.reconciled,
         }),
+        first_run: launch.first_run,
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
     // The chat's own handler keeps the signals through everything below, as it did before
