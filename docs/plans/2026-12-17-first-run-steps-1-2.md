@@ -1505,6 +1505,18 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 - `a_folder_allow_rule_does_not_apply_after_no`, now through the "No" row.
 - `clear_after_the_folder_gained_a_rule_says_to_run_fusor_again`: session trust, then a rule written to `.claude/settings.json`, then `/clear`: the guard's line, and exit 2.
 
+### The fix round of 1b-4
+
+After the review of this part, which found two major and six minor problems. The spec's lines 38 and 39 hold the two rulings; where this section and the text above differ, this section is what was built.
+
+- **The local settings file is guarded like the other two** (line 38). `fusor-git/src/tracked.rs` and `tracks` are gone, and so is `Accepted.local`: `FolderRules::counted()` takes no argument and counts all three files, and no git command is run for the trust decision. Parts 1c-1 and 1c-2 therefore reuse no answer of git's: the record, the launch check and the change question count the same three files. Tests: `the_local_settings_file_is_accepted_and_guarded_like_the_other_two` (`first_run.rs`); in `headless.rs`, in place of `an_untracked_local_file_is_outside_the_guard_and_a_tracked_one_is_inside`, the plain case and the review's four (`a_rule_added_to_an_untracked_local_file_is_not_applied`, `a_local_file_that_a_checkout_adds_is_under_the_guard`, `…tracked_under_another_letter_case…`, `…behind_a_tracked_link…`, `…in_a_submodule…`); `a_local_settings_file_the_model_wrote_approves_nothing_after_clear` (`terminal/trust.rs`).
+- **The mode always, the broadest rules first, the files named** (line 39). `FolderRules::shown()` gives the mode first and the allow rules by `breadth`; `trust_question` draws the mode's row outside `RULES_SHOWN`, and the count line names the files. Tests: `the_rules_are_shown_broadest_first_whatever_order_the_folder_wrote_them_in` (`tests/accepted.rs`); `five_harmless_rules_cannot_hide_a_mode_or_a_broad_rule`, `the_broadest_rules_are_drawn_ahead_of_the_narrow_ones`, `the_count_line_names_the_files_the_other_rules_are_in` (`first_run.rs`); `five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal`.
+- **A rule that lands before delegation starts exits 2.** `start_delegation` maps `SupervisorError::Policy` with the guard's reason through `first_run::launch_failure`. Test: `a_rule_that_lands_before_delegation_starts_exits_2`.
+- **A file that could not be read marks no row,** and its line says what a trusted load and the guard do. Tests: `a_file_that_could_not_be_read_leaves_no_row_marked`, `a_file_mended_after_the_question_was_drawn_brings_no_rule_in`.
+- **The launch's own load is pinned at the launch.** `the_launchs_own_load_stops_a_launch_whose_folder_gained_a_mode` (`launch.rs`) changes the folder between `accept` and the load through a test-only hook, `first_run::AFTER_ACCEPT`, and tells the two stops apart by the sandbox refusal (exit 4) that follows the load.
+- **A stricter mode applies.** `first_run::gained` leaves out a mode stricter than the accepted one by `mode_is_stricter`, and keeps the `plan` and `dontAsk` pair as new. Tests: `a_stricter_mode_added_later_applies_and_a_looser_one_is_refused`, `a_stricter_mode_does_not_excuse_a_new_allow_rule`.
+- **Trust from `--trust` is told to run without it.** `Accepted.by_flag`, `launch_failure(reason, by_flag)` and `told_line(by_flag)`. Tests: `the_guards_lines_say_to_run_without_the_flag_when_the_flag_gave_the_trust`, `a_session_trusted_by_the_flag_is_told_to_restart_without_it`.
+
 ### Verifying 1b-4
 
 ```

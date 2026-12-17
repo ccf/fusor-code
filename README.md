@@ -67,19 +67,25 @@ fusor -p "fix the failing test" --land in-place   # run one prompt and exit
 
 In an untrusted project, Fusor asks whether to load the project's files.
 If its settings allow commands or set a non-default permission mode, Fusor
-shows up to five rules and the number left over. **No row is marked.**
-Review the settings files for the full rules, then use ↑ ↓ or 1 to 3 and
-press Enter. Otherwise, Enter chooses **Yes, for this session only** once
-the keys become active.
+shows the mode on its own row, then up to five allow rules, broadest first:
+a bare tool name such as `Bash` or `Write`, then patterns with `*`, then the
+rest. A line counts the others and names the files they are in. Read those
+files before you answer: **Yes** accepts every rule, shown or not. **No row
+is marked** in such a project, or in one with a settings file Fusor could
+not read, so use ↑ ↓ or 1 to 3 and press Enter. Otherwise, Enter chooses
+**Yes, for this session only** once the keys become active.
 
 To skip project settings and instructions, choose **No, start without this
 folder's files** or run `fusor --no-trust`. The lead works alone and can
 still read files and run approved commands. The last choice is **Quit**.
 
-Session trust and `--trust` block [new project rules](SECURITY.md#folder-trust)
-until you restart. An untracked `.claude/settings.local.json` is exempt.
-`fusor trust` trusts the project and its subfolders on future runs without
-checking for new rules.
+Session trust and `--trust` hold the project to the rules they accepted.
+A [new allow rule or a looser mode](SECURITY.md#folder-trust) in any of
+`.claude/settings.local.json`, `.fusor/settings.json` and
+`.claude/settings.json` is not applied until you start Fusor again and
+accept it. That includes a rule you add to your own
+`.claude/settings.local.json` during a session. `fusor trust` trusts the
+project and its subfolders on future runs without checking for new rules.
 
 In your home directory, its parents or `/`, a bare `fusor` automatically
 starts [without the folder's files](SECURITY.md#without-the-folders-files).
