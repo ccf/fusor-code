@@ -1006,6 +1006,30 @@ fn a_bare_repository_is_refused_and_not_called_no_repository() {
 }
 
 #[test]
+fn a_directory_under_any_git_entry_is_refused_and_not_called_no_repository() {
+    let fx = Fixture::new();
+    // A dangling link, a file and an empty directory: each is a `.git` entry git stops at
+    // or refuses, so `git init` is not the advice for a folder below it.
+    for (name, make) in [
+        (
+            "link",
+            &(|p: &Path| std::os::unix::fs::symlink("/nonexistent/x", p).unwrap())
+                as &dyn Fn(&Path),
+        ),
+        ("file", &|p: &Path| {
+            std::fs::write(p, "gitdir: /nonexistent/x\n").unwrap()
+        }),
+        ("dir", &|p: &Path| std::fs::create_dir(p).unwrap()),
+    ] {
+        let parent = fx.root.join(name);
+        let sub = parent.join("a/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        make(&parent.join(".git"));
+        assert_refused(&fx, &sub, "is not inside a git work tree");
+    }
+}
+
+#[test]
 fn user_env_keeps_the_users_git_config_variables() {
     const NAME: &str = "user_env_keeps_the_users_git_config_variables";
     if common::is_child() {

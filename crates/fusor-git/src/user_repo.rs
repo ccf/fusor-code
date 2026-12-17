@@ -69,16 +69,23 @@ impl UserRepo {
         // gets the version message rather than "not a work tree".
         runner::require_git_version()?;
         // A damaged repository or one git refuses to open does not need `git init`.
-        // Even a dangling .git link counts. Nor does a repository git finds but that has
-        // no work tree here (a bare one). Only a definite absence gets that advice.
-        let no_tree = |reason| match project_root.join(".git").symlink_metadata() {
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    && UserGit::discovery(&env, project_root, &["--git-dir"]).is_err() =>
+        // So a `.git` entry in the root or in any directory above it keeps the refusal:
+        // a directory, a file or a link, dangling or not. The walk reads each entry
+        // itself, follows no link and ends at the filesystem root. Nor does a repository
+        // git finds but that has no work tree here (a bare one) need it. Only a definite
+        // absence gets that advice.
+        let no_git_entry = |dir: &Path| {
+            matches!(dir.join(".git").symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        };
+        let no_tree = |reason| {
+            if project_root.ancestors().all(no_git_entry)
+                && UserGit::discovery(&env, project_root, &["--git-dir"]).is_err()
             {
                 GitError::NotAWorkTree(reason)
+            } else {
+                GitError::Refused(reason)
             }
-            _ => GitError::Refused(reason),
         };
         let out = UserGit::discovery(
             &env,

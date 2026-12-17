@@ -721,7 +721,8 @@ Two smaller ones stay as they are, each for a stated reason: git's answer about 
 - The texts of four stops change and their exit codes do not: not trusted (1c-2), no key, a named lead with no sidekick, and the delegation-off line outside a repository or in one with no commit (2a-1).
 - With no key and a named or saved lead that resolves to Anthropic, OpenAI or OpenRouter, the stop is today's text for that provider's missing key, not the general no-key text (2a-1, the spec's line 30).
 - On stderr only, a lead that cannot run (no key, no price row, a provider not built) is reported before a missing sidekick. Before, a named lead with keys that give no sidekick got the sidekick text first (2a-1).
-- On stderr only, notes that used to precede a stop are not printed when the launch now stops earlier: the `opusplan` and 1M-context notes before a stop over the lead's or the sidekick's key or price (2a-1).
+- On stderr only, notes that used to precede a stop are not printed when the launch now stops earlier, over the lead's or the sidekick's key or price. There are five: the `opusplan` note, the 1M-context note, the folder-mode origin line (`permission mode … comes from … in this folder`), the `ignoring unknown permissions.defaultMode` warning and the `ignoring permission rule …` lines (2a-1).
+- A price table that cannot be read can now be reported before a bad sidekick name, a missing default sidekick or a provider that is not built. Before, each of those came first. The exit code is 2 either way (2a-1).
 - The `fusor: delegation off: <reason>` line is one line: a line break or tab in git's reason is shown as a space (2a-1).
 - `--no-trust` and `--trust PATH` are new.
 

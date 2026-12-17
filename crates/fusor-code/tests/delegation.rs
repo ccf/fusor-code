@@ -667,6 +667,26 @@ fn a_bare_repository_keeps_the_delegation_off_line() {
 }
 
 #[test]
+fn a_folder_under_a_dangling_git_link_keeps_the_delegation_off_line() {
+    let env = outside_git();
+    std::os::unix::fs::symlink("/nonexistent/x", env.repo_path().join(".git")).unwrap();
+    let sub = env.repo_path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = env
+        .fusor()
+        .current_dir(&sub)
+        .args(["-p", PROMPT, "--trust", "--land", "hold"])
+        .args(["--output-format", "json"])
+        .output()
+        .unwrap();
+    let e = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{e}");
+    assert_eq!(count_lines(&e, "fusor: delegation off: "), 1, "{e}");
+    assert!(!e.contains("git init"), "{e}");
+}
+
+#[test]
 fn every_other_reason_keeps_its_line() {
     let env = outside_git();
     let dir = env.repo_path().join("bad\n\x1b[31m\u{202e}name");
