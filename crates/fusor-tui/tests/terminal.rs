@@ -5,6 +5,8 @@
 
 #[path = "terminal/models.rs"]
 mod models;
+#[path = "terminal/picture.rs"]
+mod picture;
 #[path = "terminal/trust.rs"]
 mod trust;
 
@@ -701,56 +703,18 @@ fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
     }
 }
 
-/// The wordmark and the tagline as the README's startup picture ends on them: the rows
-/// of `docs/assets/fusor-startup.svg` that stay when its animation ends (class `z`), from
-/// the wordmark's first row to the tagline, with the markup and the indent removed.
+/// The wordmark and the tagline as the README's startup picture ends on them: the first
+/// eight rows of the last frame of `docs/assets/fusor-startup.svg`, read back from what
+/// it draws, with the indent removed.
 fn pictured_logo() -> String {
     let readme = include_str!("../../../README.md");
     assert!(readme.contains(r#"<img src="docs/assets/fusor-startup.svg""#));
-    let mut rows = Vec::new();
-    for line in include_str!("../../../docs/assets/fusor-startup.svg").lines() {
-        let Some(rest) = line.strip_prefix("<text class=\"") else {
-            continue;
-        };
-        let (class, rest) = rest.split_once("\" y=\"").unwrap();
-        if !class.split(' ').any(|name| name == "z") {
-            continue;
-        }
-        let (y, markup) = rest.split_once("\">").unwrap();
-        let mut text = String::new();
-        let mut tag = false;
-        for ch in markup.chars() {
-            match ch {
-                '<' => tag = true,
-                '>' => tag = false,
-                _ if !tag => text.push(ch),
-                _ => {}
-            }
-        }
-        rows.push((y.parse::<u32>().unwrap(), text.trim().to_owned()));
-    }
-    rows.sort();
-    let first = rows.iter().position(|(_, text)| text.starts_with('█'));
-    let first = first.expect("the wordmark in the picture");
-    let last = rows.iter().position(|(_, text)| text == TAGLINE);
-    let last = last.expect("the tagline in the picture");
-    assert_eq!(last - first, 6, "six rows of wordmark, then the tagline");
-    let step = rows[first + 1].0 - rows[first].0;
-    let mut logo = String::new();
-    for (r, (y, text)) in rows[first..=last].iter().enumerate() {
-        // The tagline is two rows below the wordmark's last row.
-        let row = if r == 6 { 7 } else { r as u32 };
-        assert_eq!(*y, rows[first].0 + row * step);
-        logo.push_str(if r == 6 {
-            "\n\n"
-        } else if r > 0 {
-            "\n"
-        } else {
-            ""
-        });
-        logo.push_str(text);
-    }
-    logo
+    let rows = picture::resting_rows(include_str!("../../../docs/assets/fusor-startup.svg"));
+    assert!(rows[0].trim().starts_with('█'), "{}", rows[0]);
+    assert!(rows[6].is_empty(), "{}", rows[6]);
+    assert_eq!(rows[7].trim(), TAGLINE);
+    let rows = rows[..8].iter().map(|row| row.trim());
+    rows.collect::<Vec<_>>().join("\n")
 }
 
 #[test]

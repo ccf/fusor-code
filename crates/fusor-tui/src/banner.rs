@@ -346,6 +346,11 @@ impl Opening {
     }
 }
 
+// The reader of the README's startup picture, shared with the terminal rig.
+#[cfg(test)]
+#[path = "../tests/terminal/picture.rs"]
+mod picture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,36 +595,6 @@ mod tests {
         }
     }
 
-    /// The rows of the startup picture that stay when its animation ends (class `z`),
-    /// top to bottom, as their baseline and their text with the markup removed.
-    fn resting_rows(svg: &str) -> Vec<(u32, String)> {
-        let mut rows = Vec::new();
-        for line in svg.lines() {
-            let Some(rest) = line.strip_prefix("<text class=\"") else {
-                continue;
-            };
-            let (class, rest) = rest.split_once("\" y=\"").unwrap();
-            if !class.split(' ').any(|name| name == "z") {
-                continue;
-            }
-            let (y, markup) = rest.split_once("\">").unwrap();
-            let mut text = String::new();
-            let mut tag = false;
-            for ch in markup.chars() {
-                match ch {
-                    '<' => tag = true,
-                    '>' => tag = false,
-                    _ if !tag => text.push(ch),
-                    _ => {}
-                }
-            }
-            let text = text.replace("&lt;", "<").replace("&gt;", ">");
-            rows.push((y.parse().unwrap(), text.replace("&amp;", "&")));
-        }
-        rows.sort();
-        rows
-    }
-
     // The README opens with a picture of Fusor starting, built from captures of the
     // real program. Its last frame must hold the banner as `frame` draws it at rest.
     #[test]
@@ -646,22 +621,17 @@ mod tests {
         }
         assert!(svg.contains("prefers-reduced-motion"));
 
-        let rows = resting_rows(svg);
-        let top = format!("{INDENT}{}", ROWS[0]);
-        let first = rows.iter().position(|(_, text)| *text == top).unwrap();
-        let (y, _) = rows[first];
-        let step = rows[first + 1].0 - y;
+        // The wordmark is drawn as rectangles and the rest as text. Both are read back
+        // cell by cell, so a banner that drifts from `frame` fails here.
+        let rows = super::picture::resting_rows(svg);
         let banner = frame(None, 80, "test", "~/project");
-        // The six rows of the wordmark and the tagline, on the rows where `frame` puts them.
+        // The six rows of the wordmark, a blank row and the tagline, where `frame` puts them.
         for (r, line) in banner.iter().enumerate().take(8) {
-            let line = line.to_string();
-            let drawn = rows.iter().find(|(at, _)| *at == y + r as u32 * step);
-            assert_eq!(
-                drawn.map(|(_, text)| text.as_str()),
-                (!line.is_empty()).then_some(line.as_str())
-            );
+            assert_eq!(rows[r], line.to_string().trim_end(), "row {r}");
         }
-        let name = rows.iter().find(|(at, _)| *at == y + 9 * step).unwrap();
-        assert!(name.1.starts_with("  Fusor Code v"), "{}", name.1);
+        assert!(rows[8].is_empty(), "{}", rows[8]);
+        // The version is the one part the release changes: one element holds it.
+        assert!(rows[9].starts_with("  Fusor Code v"), "{}", rows[9]);
+        assert_eq!(svg.matches("Fusor Code").count(), 1);
     }
 }

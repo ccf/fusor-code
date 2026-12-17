@@ -56,7 +56,10 @@ help@crates.io to raise the new-crate limit before the first release.
 1. Choose a version such as `0.1.0`. In the root `Cargo.toml`, update
    `workspace.package.version` and every local dependency version to match.
 2. Run `cargo build --workspace --tests` to refresh `Cargo.lock`. Run
-   `node npm/stage.js 0.1.0` to refresh the four manifests. Review the diff
+   `node npm/stage.js 0.1.0` to refresh the four manifests. In
+   `docs/assets/fusor-startup.svg`, the README's startup picture, change the
+   version in the one line that holds `Fusor Code` (its `textLength` is 8.4
+   for each character of the version, the `v` included). Review the diff
    and land the changes through a pull request.
 3. In **Actions → Release → Run workflow**, select the release branch and
    leave **dry-run** checked. A branch can only run a dry run. A tag must
