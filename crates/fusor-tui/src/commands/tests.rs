@@ -1407,6 +1407,28 @@ async fn status_shows_the_profile_and_level() {
 }
 
 #[tokio::test]
+async fn status_says_why_delegation_is_off() {
+    for reason in [
+        "not a git repository",
+        "no commits yet",
+        "--no-delegate",
+        "unsupported repo",
+    ] {
+        let e = env();
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.delegation_off = Some(reason.into());
+        let mut c = chat(l);
+        c.send("/status");
+        let screen = c.screen();
+        assert!(
+            screen.contains(&format!("delegation: off ({reason})")),
+            "{screen}"
+        );
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn status_keeps_the_launch_profile_after_a_model_switch() {
     let e = env();
     let mut l = launch_with_other(&e, Arc::new(FakeProvider::new(vec![])));

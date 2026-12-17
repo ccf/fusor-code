@@ -968,7 +968,65 @@ fn a_repo_with_no_commits_is_refused() {
     let fx = Fixture::new();
     let repo = fx.root.join("empty");
     fx.git(&fx.root, &["init", "-q", repo.to_str().unwrap()]);
-    assert_refused(&fx, &repo, "no commits");
+    match UserRepo::discover_with(&repo, UserEnv::isolated(&fx.home)) {
+        Err(GitError::NoCommits(msg)) => assert!(msg.contains("no commits"), "{msg}"),
+        other => panic!("expected NoCommits, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_repo_whose_head_commit_is_missing_is_refused_and_not_called_empty() {
+    let fx = Fixture::new();
+    let repo = fx.root.join("damaged");
+    fx.git(
+        &fx.root,
+        &["init", "-q", "-b", "main", repo.to_str().unwrap()],
+    );
+    fx.git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    let sha = fx.git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::remove_file(repo.join(".git/objects").join(&sha[..2]).join(&sha[2..])).unwrap();
+    // The same sentence as for an unborn branch, but not the variant whose advice is a
+    // first commit.
+    assert_refused(&fx, &repo, "has no commits yet; delegation needs a commit");
+}
+
+#[test]
+fn a_bare_repository_is_refused_and_not_called_no_repository() {
+    let fx = Fixture::new();
+    let repo = fx.root.join("bare.git");
+    fx.git(&fx.root, &["init", "-q", "--bare", repo.to_str().unwrap()]);
+    assert_refused(&fx, &repo, "is not inside a git work tree");
+    // A directory with no repository at or above it keeps the variant that advises `git init`.
+    let plain = fx.root.join("plain");
+    std::fs::create_dir(&plain).unwrap();
+    match UserRepo::discover_with(&plain, UserEnv::isolated(&fx.home)) {
+        Err(GitError::NotAWorkTree(_)) => {}
+        other => panic!("expected NotAWorkTree, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_directory_under_any_git_entry_is_refused_and_not_called_no_repository() {
+    let fx = Fixture::new();
+    // A dangling link, a file and an empty directory: each is a `.git` entry git stops at
+    // or refuses, so `git init` is not the advice for a folder below it.
+    for (name, make) in [
+        (
+            "link",
+            &(|p: &Path| std::os::unix::fs::symlink("/nonexistent/x", p).unwrap())
+                as &dyn Fn(&Path),
+        ),
+        ("file", &|p: &Path| {
+            std::fs::write(p, "gitdir: /nonexistent/x\n").unwrap()
+        }),
+        ("dir", &|p: &Path| std::fs::create_dir(p).unwrap()),
+    ] {
+        let parent = fx.root.join(name);
+        let sub = parent.join("a/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        make(&parent.join(".git"));
+        assert_refused(&fx, &sub, "is not inside a git work tree");
+    }
 }
 
 #[test]

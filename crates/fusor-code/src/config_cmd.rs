@@ -8,7 +8,6 @@ use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, lo
 use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
-use crate::headless::without_controls;
 use crate::launch::{folder_loosened_mode, settings_mode};
 use crate::{Launch, exit, headless, stats, trust_cmd};
 
@@ -158,7 +157,7 @@ pub fn run(as_json: bool) -> u8 {
 /// A value for the text report. A folder chooses its key names, its rules and its model, so
 /// none of them reaches the terminal with a control character in it.
 fn safe(value: &dyn std::fmt::Display) -> String {
-    without_controls(&value.to_string())
+    fusor_tui::ask::shown_safely(&value.to_string())
 }
 
 /// The report as JSON text. `serde_json` escapes the C0 controls and leaves DEL and the C1

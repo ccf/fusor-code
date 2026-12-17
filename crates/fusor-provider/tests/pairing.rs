@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use fusor_protocol::{ModelRef, ProviderId};
 use fusor_provider::models::{RETIRED, openrouter_claude, retired_replacement};
-use fusor_provider::pairing::{FALLBACK_LABEL, default_pairing};
+use fusor_provider::pairing::{FALLBACK_LABEL, default_pairing, pairings};
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 
 fn keys(ids: &[ProviderId]) -> BTreeSet<ProviderId> {
@@ -62,6 +62,36 @@ fn pairing_prefers_direct_then_openrouter_then_fallback() {
     assert!(e.contains("no provider key"), "{e}");
     for var in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"] {
         assert!(e.contains(var), "{var}: {e}");
+    }
+}
+
+#[test]
+fn pairings_lists_every_pair_the_keys_can_run_and_the_default_first() {
+    use ProviderId::{Anthropic, OpenAi, OpenRouter};
+    let direct = default_pairing(&keys(&[Anthropic, OpenAi])).unwrap();
+    let router = default_pairing(&keys(&[OpenRouter])).unwrap();
+    let fallback = default_pairing(&keys(&[Anthropic])).unwrap();
+    for (set, expected) in [
+        (vec![], vec![]),
+        (vec![OpenAi], vec![]),
+        (vec![Anthropic], vec![&fallback]),
+        (vec![OpenRouter], vec![&router]),
+        (vec![OpenAi, OpenRouter], vec![&router]),
+        (vec![Anthropic, OpenRouter], vec![&router, &fallback]),
+        (vec![Anthropic, OpenAi], vec![&direct, &fallback]),
+        (
+            vec![Anthropic, OpenAi, OpenRouter],
+            vec![&direct, &router, &fallback],
+        ),
+    ] {
+        let available = keys(&set);
+        let all = pairings(&available);
+        assert_eq!(
+            all.first(),
+            default_pairing(&available).ok().as_ref(),
+            "{set:?}"
+        );
+        assert_eq!(all.iter().collect::<Vec<_>>(), expected, "{set:?}");
     }
 }
 
