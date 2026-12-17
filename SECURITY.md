@@ -41,14 +41,21 @@ settings and instructions or calling a model. `--trust` covers the project
 root and all subfolders for one run. `fusor trust DIR` trusts that
 directory and its subfolders on future runs without checking for new rules.
 
-- The question shows the permission mode on a row of its own, then up to five
-  allow rules, then a line that counts the rest and names the files they are
-  in. The rules are ordered by how much they allow, not as the project wrote
-  them: a bare tool name (`Bash`, `Write`, `Edit`), then a rule whose pattern
-  has `*` (the shorter pattern first), then the rest; `Bash` rules come first
-  within each. So a project cannot push its mode or a broad rule out of view
-  behind narrow ones. No row is marked when there are rules. Read the files
-  first: trust accepts the full set, including the rules behind the count.
+- The question shows the permission mode on a row of its own, then every broad
+  allow rule, each on its own row, however many there are. A rule is broad
+  when it is a bare tool name (`Bash`, `Write`, `Edit`; `Bash( )` is shown as
+  `Bash`), or when its pattern has a wildcard (`*`, and in a path `?`, `[` or
+  `{`) or ends at a directory (`Edit(/)`). Bare names come first, then
+  wildcard rules with the shorter pattern first; `Bash` rules lead each
+  group. Only specific rules are capped: five are shown, and a line counts
+  the rest and names the files they are in. So no order a project writes its
+  file in puts its mode or a broad rule out of view. A question taller than
+  the window is not cut: Fusor asks for a taller window and takes no answer
+  until all of it is on screen. One limit: a path rule that names a directory
+  without a trailing slash, such as `Edit(src)`, covers everything below it
+  and counts as specific. No row is marked when there are rules. Read the
+  files first: trust accepts the full set, including the rules behind the
+  count.
   Rules longer than 80 characters end in `… (+N more)`. Equal-length rules
   can look identical when only the hidden part differs.
 - The question names each settings file Fusor could not read, and then marks
@@ -72,6 +79,14 @@ directory and its subfolders on future runs without checking for new rules.
   is `plan`, `dontAsk`, `default`, `acceptEdits`, strictest first, and no
   mode counts as `default`. `plan` and `dontAsk` are not compared: a change
   from one to the other is new.
+- A mode the project drops after you accepted it is not refused: what is left
+  is your own mode (a flag, your settings, or `default`), which no project
+  can loosen. Fusor says so in one line at the launch that meets it, on error
+  output and when the chat opens: `This folder no longer sets permission mode
+  plan; your own mode, default, applies.` A mode made stricter says `This
+  folder now sets permission mode plan.` A project's `deny` and `ask` rules
+  are not part of what you accept: a project that drops one of its own makes
+  later sessions more permissive, back to your own rules, with no line.
 - A delegating session that detects a new rule on rebuild keeps its last good
   policy and tells you in chat or on stderr in `-p`. New and restarted tasks
   wait until the settings match again or you restart Fusor. A session without

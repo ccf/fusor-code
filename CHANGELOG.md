@@ -50,10 +50,12 @@ Entries are written for people who use Fusor or script against it.
   **No, start without this folder's files** and **Quit**. If the project's
   settings have allow rules or a non-default permission mode, the question
   shows them and marks no row, so Enter alone does not trust the project. The
-  mode has a row of its own. Up to five allow rules follow, the broadest first
-  whatever order the project wrote them in (a bare tool name such as `Bash` or
-  `Write`, then patterns with `*`, then the rest), and a line counts the others
-  and names the files they are in. **Yes** accepts all of them, shown or not.
+  mode has a row of its own. Every broad allow rule follows, whatever order the
+  project wrote them in and however many there are: each bare tool name such as
+  `Bash` or `Write`, then each rule whose pattern has a wildcard. Up to five
+  specific rules come last, and a line counts the other specific ones and names
+  the files they are in. **Yes** accepts all of them, shown or not. A question
+  taller than the window asks for a taller window and takes no answer.
   A settings file Fusor could not read is named in the question, and no row is
   marked then either. Use `/status` to see how the project is trusted. A wrong `--permission-mode`, and a
   wrong `--model` with `--resume`, still exit 2 before the question. Fusor does not
@@ -71,6 +73,9 @@ Entries are written for people who use Fusor or script against it.
   stderr, and new delegation waits until the files match again or you restart.
   A removed rule, a rule moved between the three files and a stricter mode
   apply with no question. `fusor trust DIR` still accepts future changes.
+- A permission mode the project drops after you accepted it leaves your own
+  mode in force, and a launch that meets the change says so in one line, as it
+  does when the project makes its mode stricter.
 - This covers your own `.claude/settings.local.json` too, tracked by git or
   not. If you add an allow rule to it during a session, Fusor refuses it with
   the same message until you start Fusor again and accept it. A model that
