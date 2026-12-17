@@ -77,15 +77,49 @@ pub(crate) fn unattended(process: &Process, args: &RunArgs) -> Result<Folder, u8
     existing(process, args)?.ok_or_else(|| refused(&process.paths.project_root))
 }
 
-fn broad_refusal(folder: &Path, home: &Path) -> Option<(u8, String)> {
+/// `cwd` is where the launch is. Below `folder`, the line says how `folder` came to be the
+/// project, since the person is not in it.
+fn broad_refusal(folder: &Path, home: &Path, cwd: &Path) -> Option<(u8, String)> {
     too_broad(folder, home).then(|| {
         let path = shown_safely(&folder.to_string_lossy());
-        let line = format!(
-            "fusor: Fusor never trusts {path} itself, since that would cover \
-            everything below it. Start it in a project folder."
+        let never = format!(
+            "Fusor never trusts {path} itself, since that would cover everything below it."
         );
+        let line = match cwd.strip_prefix(folder) {
+            Ok(below) if !below.as_os_str().is_empty() => {
+                let here = shown_safely(&cwd.to_string_lossy());
+                format!(
+                    "fusor: {here} is part of the project at {path}, the nearest folder above \
+                     it that holds .git, and {never} Start it in a folder with a .git of its own."
+                )
+            }
+            _ => format!("fusor: {never} Start it in a project folder."),
+        };
         (exit::UNTRUSTED, line)
     })
+}
+
+/// A terminal that says it cannot place the cursor is never asked: the question could not
+/// be drawn, and the launch would wait on it for ever.
+fn can_ask(term: Option<&str>) -> bool {
+    !matches!(term, None | Some("" | "dumb"))
+}
+
+/// A settings file of the folder that is there and could not be read whole (no permission,
+/// over the cap, not a regular file, not a JSON object) is a reason not to ask: the
+/// question would say what its settings approve, and Fusor has not seen them.
+fn check_files(rules: &FolderRules, folder: &Path) -> Result<(), String> {
+    let Some((file, error)) = rules.report.file_errors.first() else {
+        return Ok(());
+    };
+    let file = file.strip_prefix(folder).unwrap_or(file);
+    let file = shown_safely(&file.to_string_lossy());
+    let error = shown_safely(error);
+    Err(format!(
+        "fusor: {file} in this folder could not be read ({error}), so Fusor does not ask \
+         about it here. Fix or remove that file; --trust starts without its settings for \
+         one run."
+    ))
 }
 
 fn check_rules(rules: &FolderRules) -> Result<(), &'static str> {
@@ -105,14 +139,21 @@ pub(crate) async fn attended(
     }
     let paths = &process.paths;
     let (folder, home) = trust_cmd::canonical_paths(paths)?;
-    if let Some((code, line)) = broad_refusal(&folder, &home) {
+    let cwd = std::fs::canonicalize(&paths.cwd).unwrap_or_else(|_| paths.cwd.clone());
+    if let Some((code, line)) = broad_refusal(&folder, &home, &cwd) {
         eprintln!("{line}");
         return Err(code);
     }
     if let Some(trust) = existing(process, args)? {
         return Ok(trust);
     }
-    if let Err(line) = check_rules(&folder_rules(paths, &process.fs)) {
+    if !can_ask(process.env.get("TERM").map(String::as_str)) {
+        return Err(refused(&folder));
+    }
+    let rules = folder_rules(paths, &process.fs);
+    let checked = check_files(&rules, &paths.project_root)
+        .and_then(|()| check_rules(&rules).map_err(str::to_owned));
+    if let Err(line) = checked {
         let code = refused(&folder);
         eprintln!("{line}");
         return Err(code);
@@ -344,7 +385,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
         let home = Path::new("/Users/you");
         for folder in ["/Users/you", "/", "/Users"] {
             assert_eq!(
-                broad_refusal(Path::new(folder), home),
+                broad_refusal(Path::new(folder), home, Path::new(folder)),
                 Some((
                     3,
                     format!(
@@ -353,6 +394,100 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
                 ))
             );
         }
-        assert_eq!(broad_refusal(&home.join("project"), home), None);
+        assert_eq!(
+            broad_refusal(&home.join("project"), home, &home.join("project")),
+            None
+        );
+    }
+
+    #[test]
+    fn below_a_home_that_holds_git_the_line_says_whose_project_this_is() {
+        let home = Path::new("/Users/you");
+        assert_eq!(
+            broad_refusal(home, home, &home.join("notes/\x1b[31mtoday")),
+            Some((
+                3,
+                "fusor: /Users/you/notes/?[31mtoday is part of the project at /Users/you, the \
+                 nearest folder above it that holds .git, and Fusor never trusts /Users/you \
+                 itself, since that would cover everything below it. Start it in a folder with \
+                 a .git of its own."
+                    .into()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_terminal_that_cannot_draw_the_question_is_never_asked() {
+        for term in [None, Some(""), Some("dumb")] {
+            assert!(!can_ask(term), "{term:?}");
+        }
+        assert!(can_ask(Some("xterm-256color")));
+        assert!(can_ask(Some("vt100")));
+    }
+
+    /// What `attended` decides from the folder's files once `make` has written one.
+    fn files_checked(name: &str, make: impl FnOnce(&Path)) -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in [".git", ".claude", ".fusor"] {
+            fs::create_dir(root.join(d)).unwrap();
+        }
+        make(&root.join(name));
+        let fs = fusor_config::StdFs::new(&Default::default());
+        let paths = fusor_config::ConfigPaths::from_env(&Default::default(), root, &fs);
+        check_files(&fusor_config::folder_rules(&paths, &fs), root)
+    }
+
+    fn unread(file: &str, error: &str) -> Result<(), String> {
+        Err(format!(
+            "fusor: {file} in this folder could not be read ({error}), so Fusor does not ask \
+             about it here. Fix or remove that file; --trust starts without its settings for \
+             one run."
+        ))
+    }
+
+    #[test]
+    fn a_settings_file_that_could_not_be_read_whole_is_not_asked_about_and_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert_eq!(files_checked(".claude/settings.json", |_| {}), Ok(()));
+        let ok = |file: &Path| fs::write(file, r#"{"env":{"X":"1"}}"#).unwrap();
+        assert_eq!(files_checked(".claude/settings.json", ok), Ok(()));
+
+        let no_permission = |file: &Path| {
+            fs::write(file, "{}").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o000)).unwrap();
+        };
+        assert_eq!(
+            files_checked(".claude/settings.json", no_permission),
+            unread(".claude/settings.json", "Permission denied (os error 13)")
+        );
+        let too_large = |file: &Path| fs::write(file, vec![b' '; (1 << 20) + 1]).unwrap();
+        assert_eq!(
+            files_checked(".fusor/settings.json", too_large),
+            unread(".fusor/settings.json", "larger than 1 MiB")
+        );
+        let pipe = |file: &Path| {
+            let made = std::process::Command::new("mkfifo").arg(file).status();
+            assert!(made.unwrap().success());
+        };
+        assert_eq!(
+            files_checked(".claude/settings.local.json", pipe),
+            unread(".claude/settings.local.json", "not a regular file")
+        );
+        let not_json = |file: &Path| fs::write(file, "{\"permissions\": \x1b[31m").unwrap();
+        let line = files_checked(".claude/settings.json", not_json).unwrap_err();
+        assert!(
+            line.starts_with(
+                "fusor: .claude/settings.json in this folder could not be read (invalid JSON: "
+            ),
+            "{line}"
+        );
+        assert!(!line.contains('\x1b'), "{line}");
+        let not_an_object = |file: &Path| fs::write(file, "[]").unwrap();
+        assert_eq!(
+            files_checked(".claude/settings.json", not_an_object),
+            unread(".claude/settings.json", "not a JSON object")
+        );
     }
 }

@@ -12,6 +12,37 @@ use std::path::{Path, PathBuf};
 /// Codex's. `StdFs` also refuses `$CODEX_HOME/auth.json`.
 pub const NEVER_READ: &[&str] = &[".credentials.json", ".codex/auth.json"];
 
+/// Why a bounded read refused what it opened. It is the inner error of the `io::Error`,
+/// so a caller can tell it from a file that could not be opened at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotBounded {
+    NotRegular,
+    /// Over this cap, in bytes.
+    TooLarge(u64),
+}
+
+impl std::fmt::Display for NotBounded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MIB: u64 = 1 << 20;
+        match *self {
+            Self::NotRegular => f.write_str("not a regular file"),
+            Self::TooLarge(cap) if cap >= MIB && cap % MIB == 0 => {
+                write!(f, "larger than {} MiB", cap / MIB)
+            }
+            Self::TooLarge(cap) => write!(f, "larger than {cap} bytes"),
+        }
+    }
+}
+
+impl std::error::Error for NotBounded {}
+
+impl NotBounded {
+    /// Whether `e` is one of these, and not an error of the open or the read.
+    pub fn is(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
 /// The filesystem operations config loading needs. Nothing here writes.
 pub trait ReadFs {
     fn read(&self, p: &Path) -> io::Result<Vec<u8>>;
@@ -19,7 +50,7 @@ pub trait ReadFs {
     fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> {
         let bytes = self.read(p)?;
         if bytes.len() as u64 > cap {
-            return Err(io::Error::other("larger than 1 MiB"));
+            return Err(io::Error::other(NotBounded::TooLarge(cap)));
         }
         Ok(bytes)
     }
@@ -97,16 +128,16 @@ impl StdFs {
             .open(p)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(io::Error::other("not a regular file"));
+            return Err(io::Error::other(NotBounded::NotRegular));
         }
         if meta.len() > cap {
-            return Err(io::Error::other("larger than 1 MiB"));
+            return Err(io::Error::other(NotBounded::TooLarge(cap)));
         }
         after_check();
         let mut bytes = Vec::new();
         file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > cap {
-            return Err(io::Error::other("larger than 1 MiB"));
+            return Err(io::Error::other(NotBounded::TooLarge(cap)));
         }
         Ok(bytes)
     }
@@ -262,6 +293,28 @@ mod tests {
             let fs = StdFs::new(&BTreeMap::new());
             let err = fs.bounded(file, 1 << 20, || {}, grow).unwrap_err();
             assert_eq!(err.to_string(), "larger than 1 MiB");
+        });
+    }
+
+    #[test]
+    fn the_error_of_a_bounded_read_names_its_own_cap() {
+        within_limit(|file| {
+            fs::write(file, [b' '; 11]).unwrap();
+            let fs = StdFs::new(&BTreeMap::new());
+            let err = fs.bounded(file, 10, || {}, || {}).unwrap_err();
+            assert_eq!(err.to_string(), "larger than 10 bytes");
+            assert!(NotBounded::is(&err));
+            // The trait's own default, which a tree read from a commit uses.
+            let err = RecordingFs::new(fs.clone())
+                .read_bounded(file, 10)
+                .unwrap_err();
+            assert_eq!(err.to_string(), "larger than 10 bytes");
+            assert_eq!(
+                NotBounded::TooLarge(2 << 20).to_string(),
+                "larger than 2 MiB"
+            );
+            let missing = fs.read_bounded(&file.with_extension("none"), 10);
+            assert!(!NotBounded::is(&missing.unwrap_err()));
         });
     }
 

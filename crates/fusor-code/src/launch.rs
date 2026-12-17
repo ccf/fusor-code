@@ -13,7 +13,7 @@ use fusor_agent::{
 };
 use fusor_config::{
     LaunchBanner, MergedSettings, OnDemand, PROJECT_SETTINGS_FILES, ParseReport, TrustState,
-    load_launch_instructions, load_settings,
+    folder_settings_not_plain, load_launch_instructions, load_settings,
 };
 use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
@@ -382,6 +382,21 @@ fn cache_note(settings: &MergedSettings, m: &ModelRef) -> Option<String> {
     ))
 }
 
+/// The mode `--permission-mode` names. One that is no mode's name is a usage error whatever
+/// the folder holds, so the chat checks it before it asks about the folder.
+pub(crate) fn flag_mode(args: &RunArgs) -> Result<Option<PermissionMode>, u8> {
+    let Some(s) = &args.permission_mode else {
+        return Ok(None);
+    };
+    PermissionMode::parse(s).map(Some).ok_or_else(|| {
+        eprintln!(
+            "fusor: unknown permission mode {s:?}: use default, acceptEdits, plan, dontAsk or \
+             bypassPermissions"
+        );
+        exit::USAGE
+    })
+}
+
 /// [`prepare_in`], continuing the session `resume` when it is given.
 async fn prepare_resuming(
     launch: Process,
@@ -414,19 +429,7 @@ async fn prepare_resuming(
             return Err(exit::USAGE);
         }
     };
-    let flag_mode = match &args.permission_mode {
-        None => None,
-        Some(s) => match PermissionMode::parse(s) {
-            Some(m) => Some(m),
-            None => {
-                eprintln!(
-                    "fusor: unknown permission mode {s:?}: use default, acceptEdits, plan, \
-                     dontAsk or bypassPermissions"
-                );
-                return Err(exit::USAGE);
-            }
-        },
-    };
+    let flag_mode = flag_mode(args)?;
 
     let paths = &launch.paths;
     let root = &paths.project_root;
@@ -513,7 +516,24 @@ async fn prepare_resuming(
     // Delegation needs a git repository, so outside one no sidekick is chosen, priced, keyed
     // or named as a destination.
     let discovered = UserRepo::discover(root);
-    let may_delegate = !args.no_delegate && discovered.is_ok();
+    // The supervisor hashes the folder's settings files with a plain read, which a pipe or
+    // a device would hold for ever. While one of them is not a regular file within the cap,
+    // no supervisor starts, so that read is never asked for.
+    let settings_off = (!args.no_delegate && discovered.is_ok())
+        .then(|| folder_settings_not_plain(paths, &launch.fs))
+        .flatten()
+        .map(|(file, problem)| {
+            let problem = fusor_tui::shown_safely(&problem);
+            (
+                format!("{file} is {problem}"),
+                format!(
+                    "{file} in this folder is {problem}, so the lead works alone (no \
+                     sidekick). Make it an ordinary file of at most 1 MiB, or remove it, to \
+                     turn delegation on."
+                ),
+            )
+        });
+    let may_delegate = !args.no_delegate && discovered.is_ok() && settings_off.is_none();
     // Keep the reason before delegation turns the discovery error into a string.
     let repo_note = match &discovered {
         Err(fusor_git::GitError::NotAWorkTree(_)) => Some((
@@ -903,6 +923,7 @@ async fn prepare_resuming(
             start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?
         }
         (_, Err(e)) if !args.no_delegate => Delegation::off(e, None),
+        (_, Ok(_)) if let Some((reason, _)) = &settings_off => Delegation::off(reason, None),
         _ => Delegation::off("--no-delegate", None),
     };
     // Delegation can still fall back after discovering a usable repo.
@@ -932,7 +953,10 @@ async fn prepare_resuming(
         );
     }
     if !args.no_delegate && delegation.on.is_none() {
-        let shown = if let Some((reason, note)) = repo_note {
+        let off_note = repo_note
+            .map(|(reason, note)| (reason.to_owned(), note.to_owned()))
+            .or(settings_off);
+        let shown = if let Some((reason, note)) = off_note {
             eprintln!("fusor: {note}");
             format!("off: {reason}")
         } else {

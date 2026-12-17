@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-use crate::settings::{REPO_ALLOWED_MODES, read_object, sanitise};
+use crate::fs::NotBounded;
+use crate::settings::{FOLDER_SETTINGS_CAP, REPO_ALLOWED_MODES, read_object, sanitise};
 use crate::{ConfigPaths, PROJECT_SETTINGS_FILES, ParseReport, ReadFs, Scope};
 
 /// An allow entry as written, or the effective mode in Fusor's spelling.
@@ -62,6 +63,21 @@ pub fn folder_rules(paths: &ConfigPaths, fs: &dyn ReadFs) -> FolderRules {
         files.push((scope, name, rules));
     }
     FolderRules { files, report }
+}
+
+/// The first of the folder's settings files that exists and is not a regular file within
+/// the cap, with why, through the same one open as a load. Code that reads these files
+/// with a plain read must not be reached while there is one: a pipe would hold it for ever.
+/// A file that cannot be opened at all is not one of these.
+pub fn folder_settings_not_plain(
+    paths: &ConfigPaths,
+    fs: &dyn ReadFs,
+) -> Option<(&'static str, String)> {
+    PROJECT_SETTINGS_FILES.iter().find_map(|(_, name)| {
+        let read = fs.read_bounded(&paths.project_root.join(name), FOLDER_SETTINGS_CAP);
+        let e = read.err().filter(NotBounded::is)?;
+        Some((*name, e.to_string()))
+    })
 }
 
 impl FolderRules {

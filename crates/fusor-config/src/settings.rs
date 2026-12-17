@@ -918,6 +918,9 @@ fn managed_drop_ins(fs: &dyn ReadFs, dir: &Path, report: &mut ParseReport) -> Ve
     entries
 }
 
+/// A folder's settings file over this many bytes is not read.
+pub(crate) const FOLDER_SETTINGS_CAP: u64 = 1 << 20;
+
 /// Reads `file` as a JSON object. Only an explicit `--settings` file is required.
 pub(crate) fn read_object(
     fs: &dyn ReadFs,
@@ -926,7 +929,7 @@ pub(crate) fn read_object(
     report: &mut ParseReport,
 ) -> Option<Map<String, Value>> {
     let read = if scope.is_repo() {
-        fs.read_bounded(file, 1 << 20)
+        fs.read_bounded(file, FOLDER_SETTINGS_CAP)
     } else {
         fs.read(file)
     };

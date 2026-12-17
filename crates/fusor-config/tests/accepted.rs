@@ -8,7 +8,7 @@ use std::path::Path;
 use fusor_config::{
     ConfigPaths,
     Rule::{Allow, Mode},
-    StdFs, TrustState, folder_rules, load_settings,
+    StdFs, TrustState, folder_rules, folder_settings_not_plain, load_settings,
 };
 
 const LOCAL: &str = ".claude/settings.local.json";
@@ -227,4 +227,40 @@ fn the_rules_shown_are_the_rules_trust_applies() {
     fs::write(root.join(FUSOR), "{").unwrap();
     padded(&root.join(PROJECT), (1 << 20) + 1);
     check();
+}
+
+#[test]
+fn a_folder_settings_file_that_is_not_a_regular_file_within_the_cap_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, paths, fs) = tree();
+    let root = paths.project_root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let found = || folder_settings_not_plain(&paths, &fs);
+        // None of these would hold a plain read: absent, ordinary, not JSON, unreadable.
+        assert_eq!(found(), None);
+        fs::write(root.join(LOCAL), "{}").unwrap();
+        fs::write(root.join(FUSOR), "{").unwrap();
+        fs::write(root.join(PROJECT), "{}").unwrap();
+        fs::set_permissions(root.join(PROJECT), fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(found(), None);
+        fs::remove_file(root.join(PROJECT)).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(root.join(PROJECT))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(found(), Some((PROJECT, "not a regular file".into())));
+        fs::remove_file(root.join(PROJECT)).unwrap();
+        symlink("/dev/zero", root.join(PROJECT)).unwrap();
+        assert_eq!(found(), Some((PROJECT, "not a regular file".into())));
+        // The first in the files' own order is the one named.
+        padded(&root.join(FUSOR), (1 << 20) + 1);
+        assert_eq!(found(), Some((FUSOR, "larger than 1 MiB".into())));
+        tx.send(()).unwrap();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
 }

@@ -89,6 +89,10 @@ pub fn run(mut args: RunArgs) -> u8 {
         Ok(process) => process,
         Err(code) => return code,
     };
+    // A flag that is wrong whatever the folder holds is said before anything is asked.
+    if let Err(code) = launch::flag_mode(&args) {
+        return code;
+    }
     let asker = Asker {
         pre: &mut pre,
         input: &mut input,

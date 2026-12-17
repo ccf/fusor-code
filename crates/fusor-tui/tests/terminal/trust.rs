@@ -412,3 +412,200 @@ fn a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole() {
     let flags = rig.master.get_termios().unwrap().local_flags;
     assert!(flags.iter_names().any(|(name, _)| name == "ECHO"));
 }
+
+// A folder's name is the folder's own text. Nothing a launch prints on the way to the
+// chat, the banner included, may carry its controls or its marks that draw nothing.
+#[test]
+fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
+    let home = Rig::home(false, vec![]);
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        r#"{"launchBanner":"static"}"#,
+    )
+    .unwrap();
+    // 360 characters over two directories: one name cannot be that long.
+    let name = format!(
+        "a\x1b[31mRED\r\nb\u{9b}c\u{202e}d\u{200b}e{}",
+        "x".repeat(162)
+    );
+    assert_eq!(name.chars().count(), 180);
+    let project = home.path().canonicalize().unwrap().join(&name).join(&name);
+    fs::create_dir_all(&project).unwrap();
+    assert!(
+        Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home.path())
+            .args(["init", "--quiet"])
+            .arg(&project)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ],
+        FOOTER,
+    );
+    let shown = "a?[31mRED??b?c?d?e";
+    let flat = rig.trimmed_screen().replace('\n', "");
+    assert_eq!(flat.matches(shown).count(), 2, "{}", rig.screen());
+    rig.send("\r");
+    rig.see("ready (");
+    rig.send("/status\r");
+    rig.see("trust: this session");
+    assert!(rig.output.contains("Trusted "), "{}", rig.output);
+    for hostile in ["\u{9b}", "\u{202e}", "\u{200b}", "\x1b[31mRED", "RED\r\nb"] {
+        assert!(!rig.output.contains(hostile), "{hostile:?} in the output");
+    }
+    rig.quit();
+}
+
+/// One commit in the rig's project, so that a launch could delegate.
+fn commit(home: &TempDir) {
+    let made = Command::new("git")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home.path())
+        .arg("-C")
+        .arg(home.path().join("project"))
+        .args([
+            "-c",
+            "user.name=rig",
+            "-c",
+            "user.email=rig@example.invalid",
+        ])
+        .args(["commit", "--quiet", "--allow-empty", "-m", "first"])
+        .status();
+    assert!(made.unwrap().success());
+}
+
+fn mkfifo(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(Command::new("mkfifo").arg(path).status().unwrap().success());
+}
+
+// A pipe as a settings file would hold the supervisor's read of it for ever. The launch
+// reaches the chat with the lead alone, and says why.
+#[test]
+fn a_pipe_as_a_folder_settings_file_opens_the_chat_with_the_lead_alone() {
+    let home = Rig::home(false, vec![]);
+    commit(&home);
+    let project = home.path().join("project").canonicalize().unwrap();
+    mkfifo(&project.join(".claude/settings.json"));
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--trust"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "ready (",
+    );
+    let note = "fusor: .claude/settings.json in this folder is not a regular file, so the lead \
+                works alone (no sidekick).";
+    assert!(
+        rig.output.replace("\r\n", " ").contains(note),
+        "{}",
+        rig.output
+    );
+    rig.send("/status\r");
+    rig.see("delegation: off (.claude/settings.json is not a regular file)");
+    rig.quit();
+}
+
+fn refusal(project: &Path) -> String {
+    format!(
+        "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
+         `fusor trust {root}` to trust it, or pass --trust to trust it for this run only.",
+        root = project.display()
+    )
+}
+
+fn never_asked(rig: &Rig) {
+    assert!(!rig.screen().contains(QUESTION), "{}", rig.screen());
+    assert!(!rig.output.contains("Yes,"), "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+}
+
+// A settings file Fusor could not read whole is not asked about: the question says what
+// the folder's settings approve, and these were not seen.
+#[test]
+fn a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    mkfifo(&project.join(".claude/settings.json"));
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "is not trusted",
+    );
+    rig.wait_for_exit(3);
+    never_asked(&rig);
+    assert_eq!(
+        rig.output.lines().collect::<Vec<_>>(),
+        [
+            refusal(&project),
+            "fusor: .claude/settings.json in this folder could not be read (not a regular file), \
+             so Fusor does not ask about it here. Fix or remove that file; --trust starts \
+             without its settings for one run."
+                .into(),
+        ]
+    );
+}
+
+// A flag that is wrong whatever the folder holds is said before anything is asked.
+#[test]
+fn a_usage_error_exits_2_before_the_trust_question() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--permission-mode", "bogus"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "unknown permission mode",
+    );
+    rig.wait_for_exit(2);
+    never_asked(&rig);
+    assert_eq!(
+        rig.output.lines().collect::<Vec<_>>(),
+        [
+            "fusor: unknown permission mode \"bogus\": use default, acceptEdits, plan, dontAsk or \
+             bypassPermissions"
+        ]
+    );
+}
+
+// TERM unset, empty or `dumb`: the question cannot be drawn, so it is never asked.
+#[test]
+fn a_dumb_terminal_is_never_asked_and_exits_3() {
+    for term in ["TERM=dumb", "TERM=", "unset TERM"] {
+        let home = Rig::home(false, vec![]);
+        let project = home.path().join("project").canonicalize().unwrap();
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", &format!("{term}; export TERM; exec \"$0\"")]);
+        cmd.arg(fusor());
+        let mut rig = Rig::start_command(
+            open(100),
+            None,
+            home,
+            project.clone(),
+            cmd,
+            &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+            "is not trusted",
+        );
+        rig.wait_for_exit(3);
+        never_asked(&rig);
+        assert_eq!(
+            rig.output.lines().collect::<Vec<_>>(),
+            [refusal(&project)],
+            "{term}"
+        );
+    }
+}
