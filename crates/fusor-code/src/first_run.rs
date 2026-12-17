@@ -1,5 +1,6 @@
 //! The folder decision made before a launch applies any project settings.
 
+use std::io::IsTerminal;
 use std::path::Path;
 
 use fusor_config::{FolderRules, TrustState, TrustView, folder_rules, too_broad};
@@ -14,6 +15,7 @@ use crate::{Launch as Process, exit, trust_cmd};
 #[derive(Clone)]
 pub(crate) enum Folder {
     With(Trusted),
+    Without,
 }
 
 #[derive(Clone)]
@@ -29,14 +31,27 @@ pub(crate) enum How {
     Session,
 }
 
-impl Trusted {
+impl Folder {
+    pub fn state_for(&self, dir: &Path) -> TrustState {
+        match self {
+            Self::With(trusted) => trusted.view.state_for(dir),
+            Self::Without => TrustState::Untrusted,
+        }
+    }
+
     pub fn first_run(&self, folder: &Path) -> FirstRun {
-        let trust = match self.how {
+        let Self::With(trusted) = self else {
+            return FirstRun {
+                trust: "none (this folder's files are not loaded)".into(),
+                notes: vec![TrustAnswer::Without.line(folder)],
+            };
+        };
+        let trust = match trusted.how {
             How::Remembered => "remembered",
             How::Session => "this session",
         };
         let mut notes = Vec::new();
-        if !self.tree {
+        if !trusted.tree {
             notes.push(TrustAnswer::Session.line(folder));
         }
         FirstRun {
@@ -50,13 +65,18 @@ pub(crate) fn refused(folder: &Path) -> u8 {
     let r = shown_safely(&folder.to_string_lossy());
     eprintln!(
         "fusor: {r} is not trusted, so Fusor will not load its config or run in it. Run \
-         `fusor trust {r}` to trust it, or pass --trust to trust it for this run only."
+         `fusor trust {r}` to trust it, pass --trust to trust it for this run only, or pass \
+         --no-trust to start without its files."
     );
     exit::UNTRUSTED
 }
 
 fn existing(process: &Process, args: &RunArgs) -> Result<Option<Folder>, u8> {
     let paths = &process.paths;
+    if args.no_trust {
+        // The launch says so itself, once it is past everything that could refuse it.
+        return Ok(Some(Folder::Without));
+    }
     let view = trust_cmd::for_run(paths, args.trust)?;
     if view.state_for(&paths.project_root) != TrustState::Trusted {
         return Ok(None);
@@ -79,24 +99,33 @@ pub(crate) fn unattended(process: &Process, args: &RunArgs) -> Result<Folder, u8
 
 /// `cwd` is where the launch is. Below `folder`, the line says how `folder` came to be the
 /// project, since the person is not in it.
-fn broad_refusal(folder: &Path, home: &Path, cwd: &Path) -> Option<(u8, String)> {
+fn broad_start(folder: &Path, home: &Path, cwd: &Path) -> Option<String> {
     too_broad(folder, home).then(|| {
         let path = shown_safely(&folder.to_string_lossy());
         let never = format!(
-            "Fusor never trusts {path} itself, since that would cover everything below it."
+            "Fusor never trusts {path} itself, since that would cover everything below it. \
+             Your own settings and instructions still apply."
         );
-        let line = match cwd.strip_prefix(folder) {
+        match cwd.strip_prefix(folder) {
             Ok(below) if !below.as_os_str().is_empty() => {
                 let here = shown_safely(&cwd.to_string_lossy());
                 format!(
                     "fusor: {here} is part of the project at {path}, the nearest folder above \
-                     it that holds .git, and {never} Start it in a folder with a .git of its own."
+                     it that holds .git, and {never}"
                 )
             }
-            _ => format!("fusor: {never} Start it in a project folder."),
-        };
-        (exit::UNTRUSTED, line)
+            _ => never,
+        }
     })
+}
+
+/// The line a folder too broad to trust got in place of the question, as a first note of
+/// the chat; none for any other folder.
+pub(crate) fn broad_note(paths: &fusor_config::ConfigPaths) -> Option<String> {
+    let (folder, home) = trust_cmd::canonical_paths(paths).ok()?;
+    let cwd = std::fs::canonicalize(&paths.cwd).unwrap_or_else(|_| paths.cwd.clone());
+    let line = broad_start(&folder, &home, &cwd)?;
+    Some(line.strip_prefix("fusor: ").unwrap_or(&line).to_owned())
 }
 
 /// A terminal that says it cannot place the cursor is never asked: the question could not
@@ -131,7 +160,8 @@ fn refusal_lines(rules: &FolderRules) -> Vec<String> {
 fn check_rules(rules: &FolderRules) -> Result<(), &'static str> {
     rules.shown().is_empty().then_some(()).ok_or(
         "fusor: its settings approve commands or set a permission mode, so Fusor does not \
-         ask about it here yet. Read its settings files first; --trust uses them for one run.",
+         ask about it here yet. Read its settings files first; --trust uses them for one run, \
+         and --no-trust starts without them.",
     )
 }
 
@@ -140,20 +170,20 @@ pub(crate) async fn attended(
     args: &RunArgs,
     asker: Asker<'_>,
 ) -> Result<Folder, u8> {
-    if args.trust {
+    if args.no_trust || args.trust {
         return unattended(process, args);
     }
     let paths = &process.paths;
     let (folder, home) = trust_cmd::canonical_paths(paths)?;
     let cwd = std::fs::canonicalize(&paths.cwd).unwrap_or_else(|_| paths.cwd.clone());
-    if let Some((code, line)) = broad_refusal(&folder, &home, &cwd) {
+    if let Some(line) = broad_start(&folder, &home, &cwd) {
         eprintln!("{line}");
-        return Err(code);
+        return Ok(Folder::Without);
     }
     if let Some(trust) = existing(process, args)? {
         return Ok(trust);
     }
-    if !can_ask(process.env.get("TERM").map(String::as_str)) {
+    if !std::io::stderr().is_terminal() || !can_ask(process.env.get("TERM").map(String::as_str)) {
         return Err(refused(&folder));
     }
     let lines = refusal_lines(&folder_rules(paths, &process.fs));
@@ -197,27 +227,33 @@ pub(crate) fn trust_question(folder: &Path, cwd: &Path) -> Question {
     ]);
     Question {
         text,
-        rows: ["Yes, for this session only", "Quit"]
-            .map(|label| Row {
-                label: label.into(),
-                detail: None,
-                not_offered: None,
-            })
-            .into(),
+        rows: [
+            "Yes, for this session only",
+            "No, start without this folder's files",
+            "Quit",
+        ]
+        .map(|label| Row {
+            label: label.into(),
+            detail: None,
+            not_offered: None,
+        })
+        .into(),
         marked: Some(0),
-        footer: "Enter chooses the marked row. ↑ ↓ or 1 to 2 move.".into(),
+        footer: "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.".into(),
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TrustAnswer {
     Session,
+    Without,
     Quit,
 }
 
 pub(crate) fn after(row: Answer) -> TrustAnswer {
     match row {
         Answer::Row(0) => TrustAnswer::Session,
+        Answer::Row(1) => TrustAnswer::Without,
         Answer::Row(_) | Answer::Esc | Answer::Interrupt => TrustAnswer::Quit,
     }
 }
@@ -227,18 +263,25 @@ impl TrustAnswer {
         let path = shown_safely(&folder.to_string_lossy());
         match self {
             Self::Session => format!("Trusted {path} for this session."),
+            Self::Without => {
+                "Started without this folder's files. The lead works alone here.".into()
+            }
             Self::Quit => format!("Not started: {path} is not trusted."),
         }
     }
 
     fn finish(self, folder: &Path) -> Result<Folder, u8> {
-        eprintln!("{}", self.line(folder));
+        // A session without the folder's files says it started once the launch has.
+        if self != Self::Without {
+            eprintln!("{}", self.line(folder));
+        }
         match self {
             Self::Session => Ok(Folder::With(Trusted {
                 view: TrustView::run_grant_only(folder),
                 how: How::Session,
                 tree: false,
             })),
+            Self::Without => Ok(Folder::Without),
             Self::Quit => Err(exit::UNTRUSTED),
         }
     }
@@ -273,9 +316,10 @@ and the model reads them as your own instructions. Its settings approve no
 command and set no permission mode today.
 
 ❯ 1. Yes, for this session only
-  2. Quit
+  2. No, start without this folder's files
+  3. Quit
 
-Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
+Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
         );
     }
 
@@ -286,7 +330,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
         assert!(q.text.iter().all(|line| line.chars().count() <= 80));
         let asking = Asking::new(q, Instant::now());
         // The height counts the text above the rows too.
-        assert_eq!(asking.height(80), 13);
+        assert_eq!(asking.height(80), 14);
         assert!(asking.fits(80, 24));
         assert!(!asking.fits(80, 12));
     }
@@ -343,7 +387,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
     #[test]
     fn each_row_means_what_it_says() {
         assert_eq!(after(Answer::Row(0)), TrustAnswer::Session);
-        for answer in [Answer::Row(1), Answer::Esc, Answer::Interrupt] {
+        for answer in [Answer::Row(2), Answer::Esc, Answer::Interrupt] {
             let chosen = after(answer);
             assert_eq!(chosen, TrustAnswer::Quit);
             assert!(matches!(chosen.finish(Path::new("/x")), Err(3)));
@@ -354,7 +398,9 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
     fn session_trust_covers_one_folder() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let Folder::With(trusted) = after(Answer::Row(0)).finish(root).unwrap();
+        let Folder::With(trusted) = after(Answer::Row(0)).finish(root).unwrap() else {
+            panic!("the first row must trust this folder");
+        };
         assert!(!trusted.tree);
         assert!(matches!(trusted.how, How::Session));
         assert_eq!(trusted.view, TrustView::run_grant_only(root));
@@ -381,7 +427,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
                 may_ask(json),
                 Err(
                     "fusor: its settings approve commands or set a permission mode, \
-                so Fusor does not ask about it here yet. Read its settings files first; --trust uses them for one run."
+                so Fusor does not ask about it here yet. Read its settings files first; --trust uses them for one run, and --no-trust starts without them."
                 )
             );
         }
@@ -394,21 +440,58 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
     }
 
     #[test]
-    fn the_home_directory_the_root_and_above_home_get_one_line_and_exit_3() {
+    fn the_question_has_three_rows_and_no_means_without() {
+        let root = Path::new("/work");
+        let question = trust_question(root, root);
+        assert_eq!(question.rows.len(), 3);
+        assert_eq!(after(Answer::Row(0)), TrustAnswer::Session);
+        assert_eq!(after(Answer::Row(2)), TrustAnswer::Quit);
+        let answer = after(Answer::Row(1));
+        assert_eq!(answer, TrustAnswer::Without);
+        assert_eq!(
+            answer.line(root),
+            "Started without this folder's files. The lead works alone here."
+        );
+        let folder = answer.finish(root).unwrap();
+        assert!(matches!(folder, Folder::Without));
+        let first = folder.first_run(root);
+        assert_eq!(first.trust, "none (this folder's files are not loaded)");
+        assert_eq!(first.notes, [after(Answer::Row(1)).line(root)]);
+    }
+
+    #[test]
+    fn no_trust_asks_nothing() {
+        use clap::Parser;
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let env =
+            std::collections::BTreeMap::from([("HOME".into(), home.path().display().to_string())]);
+        let fs = fusor_config::StdFs::new(&env);
+        let paths = fusor_config::ConfigPaths::from_env(&env, &root, &fs);
+        fs::create_dir(&paths.fusor_dir).unwrap();
+        fs::write(paths.fusor_dir.join("trust.json"), "broken").unwrap();
+        let process = Process { env, fs, paths };
+        let args = crate::Cli::parse_from(["fusor", "--no-trust"]).run;
+        assert!(matches!(
+            existing(&process, &args),
+            Ok(Some(Folder::Without))
+        ));
+    }
+
+    #[test]
+    fn the_home_directory_the_root_and_above_home_get_no_question() {
         let home = Path::new("/Users/you");
         for folder in ["/Users/you", "/", "/Users"] {
             assert_eq!(
-                broad_refusal(Path::new(folder), home, Path::new(folder)),
-                Some((
-                    3,
-                    format!(
-                        "fusor: Fusor never trusts {folder} itself, since that would cover everything below it. Start it in a project folder."
-                    )
+                broad_start(Path::new(folder), home, Path::new(folder)),
+                Some(format!(
+                    "Fusor never trusts {folder} itself, since that would cover everything below it. Your own settings and instructions still apply."
                 ))
             );
         }
         assert_eq!(
-            broad_refusal(&home.join("project"), home, &home.join("project")),
+            broad_start(&home.join("project"), home, &home.join("project")),
             None
         );
     }
@@ -417,15 +500,14 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
     fn below_a_home_that_holds_git_the_line_says_whose_project_this_is() {
         let home = Path::new("/Users/you");
         assert_eq!(
-            broad_refusal(home, home, &home.join("notes/\x1b[31mtoday")),
-            Some((
-                3,
+            broad_start(home, home, &home.join("notes/\x1b[31mtoday")),
+            Some(
                 "fusor: /Users/you/notes/?[31mtoday is part of the project at /Users/you, the \
                  nearest folder above it that holds .git, and Fusor never trusts /Users/you \
-                 itself, since that would cover everything below it. Start it in a folder with \
-                 a .git of its own."
+                 itself, since that would cover everything below it. Your own settings and \
+                 instructions still apply."
                     .into()
-            ))
+            )
         );
     }
 
@@ -462,7 +544,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
 
     const APPROVES: &str = "fusor: its settings approve commands or set a permission mode, so \
                             Fusor does not ask about it here yet. Read its settings files first; \
-                            --trust uses them for one run.";
+                            --trust uses them for one run, and --no-trust starts without them.";
 
     #[test]
     fn a_settings_file_that_could_not_be_read_whole_is_not_asked_about_and_is_named() {

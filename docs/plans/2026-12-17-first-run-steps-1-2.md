@@ -1323,7 +1323,7 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 
 ### Task 11: the resume, the nested repository
 
-`resumable` reads the session's journal. A `FolderFiles { loaded: false }` entry and a launch with the files, or no entry and a launch without, is exit 2 with the spec's line, the path shown safely. A journal that cannot be read counts as "with the files".
+`resumable` reads the session's journal. A `FolderFiles { loaded: false }` entry and a launch with the files, or no entry and a launch without, is exit 2 with the spec's line, the path shown safely. A journal that cannot be read is refused for both kinds of launch, with a line that says so (changed after the review: it used to count as "with the files"); a session with no journal, or none of these entries, counts as "with the files".
 
 `OnDemand::new` gets `Trusted.tree` as `nested_repositories` (D11): true for `--trust` and for a `dirs` entry, false for session trust.
 
@@ -1336,6 +1336,20 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 - `the_folder_files_entry_round_trips` (`crates/fusor-protocol/tests/serde.rs`).
 - `no_instruction_file_loads_on_demand_from_a_nested_repository` (`crates/fusor-config/tests/instructions.rs`): `vendor/lib/.git` and `vendor/lib/CLAUDE.md` exist. With `nested_repositories` false, a touch of `vendor/lib/src/a.rs` loads nothing from `vendor/lib` or below, and `vendor/CLAUDE.md` still loads. With true, it loads as today.
 - `status_says_the_folders_files_are_not_loaded` (`crates/fusor-tui/src/commands/tests.rs`, at the end of the file).
+
+### The fix round of 1b-3
+
+After the review of this part. The spec's lines 35 and 36 hold the two rulings.
+
+- **A folder's `.fusorignore` can only add** (line 35). `SessionIgnore::load_adding_only` (`fusor-git/src/fusorignore.rs`) compiles the person's file and the folder's apart, the folder's without its `!` lines, and a path is listed when either lists it; `dropped_negations` counts the lines dropped. `prepare_resuming` calls it for `Folder::Without` and `SessionIgnore::load`, unchanged, otherwise. Tests: four in `fusor-git/tests/fusorignore.rs`, and `a_folders_fusorignore_can_only_hide_more_without_the_folders_files` (`trust_gate.rs`).
+- **A person-scope instruction read that resolves inside the folder is skipped** (line 36). While the project root is not trusted, `load_launch_instructions` gives its loader a `Shut` (`fusor-config/src/instructions.rs`): the resolved root, and the person's configuration directories inside it. The loader's `read` and `imports.rs`'s `import` ask it about each resolved path before anything is opened, and a skip is a `FolderSkip` in `ParseReport::folder_skips`. Tests: four in `fusor-config/tests/instructions.rs`, and `a_persons_instruction_files_bring_in_no_folder_file_without_the_folders_files` (`trust_gate.rs`).
+- **What was left out is said.** `fusor-code/src/no_files.rs` (new) builds one line for each skip and one for dropped `!` lines. `prepare_resuming` prints them and adds them to `FirstRun.notes`. Test: `what_a_session_without_the_folders_files_left_out_is_among_the_first_notes` (`launch.rs`).
+- **The resume note is escaped.** `fusor_agent::tag_escaped` is `env_facts`'s escape made public, and `fusor_tui::resume::cwd_note` applies it to both directory names. `env_facts` adds one clause when it wrote an entity, so the model can read the name back; any other path is sent as before.
+- **A new session loads nothing on demand:** `a_new_session_without_the_folders_files_loads_nothing_on_demand` (`trust_gate.rs`), with a `--trust` run of the same fixture as its control.
+- **The home directory's line is a first note of the chat too** (`first_run::broad_note`), and `Started without this folder's files…` is printed only by a launch that started, so a refused `--no-trust --continue` does not say it. Tests: `the_home_directory_starts_without_a_question_and_says_why` and `a_refused_continue_does_not_say_it_started_without_the_folders_files` (`terminal/trust.rs`).
+- **The not-trusted line names `--no-trust`:** `` … Run `fusor trust /path` to trust it, pass --trust to trust it for this run only, or pass --no-trust to start without its files. `` `print_mode_never_asks_and_exits_3` and two terminal tests pin the new text.
+- **After the lead's rulings on the fix round.** `Shut::new` gives none for a root too broad to trust, so the home directory's session loads the person's own files, imports and links as before. A skip is no longer in `file_errors`, so it does not bring the general line; `fusor config report` adds `folder_skips_as_errors` to its list. `cwd_note` is the chat's rendering, with the names as they are, and `cwd_system_note` is the escaped one for the system block. `-p --no-trust` prints its line once the launch is past its checks. Tests: `a_project_too_broad_to_trust_shuts_none_of_the_persons_files`, `a_persons_configuration_directory_inside_an_ordinary_project_is_still_the_persons`, `a_session_in_the_home_directory_loads_the_persons_own_files_wherever_they_are_kept`, `print_mode_says_it_runs_without_the_folders_files_only_past_its_usage_checks`.
+- **After the re-review and the bot's review.** `Shut::holds` walks a person-scope path a link and a component at a time (`ReadFs::read_link`) and holds it when any step is inside the root; the own-directory exception is gone. `folder_files_notice` keeps three states of a journal apart and refuses an unreadable one both ways. The picker's `height` is counted at each width and `frame` asks for a larger window when it does not fit. The resume note for the model carries the first message's clause. The trust-file error names `--no-trust`. The terminal rig makes its Fusor home mode 0700.
 
 ### Verifying 1b-3
 

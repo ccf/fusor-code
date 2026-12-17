@@ -71,12 +71,48 @@ pub(crate) fn instruction_text(f: &InstructionFile) -> String {
     )
 }
 
+/// Keep a path from adding tags or lines to the first message.
+fn escaped_path(path: &Path) -> String {
+    tag_escaped(&path.to_string_lossy())
+}
+
+/// `text` for a prompt block, when a folder could have chosen it (a path, a directory
+/// name): `&`, `"`, `<` and `>` are written as entities, so it can open or close no tag, and
+/// a control character or a direction mark is written `?`, so it adds no line.
+pub fn tag_escaped(text: &str) -> String {
+    let mut escaped = String::new();
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}' => escaped.push('?'),
+            c if c.is_control() => escaped.push('?'),
+            c => escaped.push(c),
+        }
+    }
+    escaped
+}
+
 /// Facts about the environment that change between sessions, such as the date. They go in
 /// the first user message, never the system prompt, so the cached prefix survives them.
+///
+/// The working directory is escaped ([`tag_escaped`]). When that wrote an entity, the line
+/// says so, so the model can read the real name back; any other path is sent as it is.
 pub fn env_facts(cwd: &Path, now: Timestamp) -> String {
+    let dir = escaped_path(cwd);
+    let entities = if cwd.to_string_lossy().contains(['&', '"', '<', '>']) {
+        " (&, \", < and > in this path are written &amp;, &quot;, &lt; and &gt;)"
+    } else {
+        ""
+    };
     format!(
-        "<environment>\nWorking directory: {}\nPlatform: {}\nToday's date: {}\n</environment>",
-        cwd.display(),
+        "<environment>\nWorking directory: {dir}{entities}\nPlatform: {}\nToday's date: {}\n</environment>",
         std::env::consts::OS,
         now.utc_date(),
     )

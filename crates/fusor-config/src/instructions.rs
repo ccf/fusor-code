@@ -13,13 +13,17 @@
 //! root only when that directory is trusted itself. A repo file, or anything it imports,
 //! that resolves outside its boundary (the project root, or for a directory above it that
 //! directory) is reported and never opened.
+//!
+//! While `project_root` is not trusted, the person's own files cannot bring its files in
+//! either ([`Shut`]): a user file, a user rule or anything one of them imports that resolves
+//! inside the project root is reported and never opened.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::fs::ReadFs;
-use crate::imports::{ImportCtx, expand_imports};
+use crate::imports::{ImportCtx, expand_imports_shut};
 use crate::paths::ConfigPaths;
 use crate::report::ParseReport;
 use crate::rules::{RuleGlobs, parse_paths, rule_files, split_frontmatter};
@@ -60,6 +64,11 @@ pub fn load_launch_instructions(
     trust: &dyn Fn(&Path) -> TrustState,
 ) -> (Vec<InstructionFile>, ParseReport) {
     let mut loader = Loader::new(paths);
+    let root = &paths.project_root;
+    let trusted = trust(root) == TrustState::Trusted;
+    if !trusted {
+        loader.shut = Shut::new(paths, fs);
+    }
     let mut files = Vec::new();
     let launch = LoadReason::SessionStart;
 
@@ -82,8 +91,7 @@ pub fn load_launch_instructions(
         files.extend(loader.launch_rule(fs, &rule, Scope::User, None));
     }
 
-    let root = &paths.project_root;
-    if trust(root) == TrustState::Trusted {
+    if trusted {
         let mut walk: Vec<&Path> = paths.cwd.ancestors().collect();
         walk.reverse();
         for dir in walk {
@@ -119,10 +127,10 @@ pub fn load_launch_instructions(
 /// directories between the project root and the touched file, and rules whose `paths`
 /// match it. Each file loads once per session.
 ///
-/// A session only runs in a trusted project (an untrusted directory exits before the
-/// first turn), so this does not ask about trust again.
+/// Only sessions that load the project's files construct this loader.
 pub struct OnDemand {
     cwd: PathBuf,
+    nested_repositories: bool,
     loader: Loader,
     rules: Vec<ScopedRule>,
 }
@@ -136,10 +144,60 @@ struct ScopedRule {
     body: String,
 }
 
+/// An import or symlink can bypass the directory walk. Check the resolved
+/// instruction path that `read_text` is about to open, including for imports.
+struct OneProject<'a> {
+    fs: &'a dyn ReadFs,
+    root: &'a Path,
+}
+
+impl ReadFs for OneProject<'_> {
+    fn read(&self, real: &Path) -> io::Result<Vec<u8>> {
+        let root = self.fs.canonicalize(self.root)?;
+        if real.starts_with(&root)
+            && real
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| *dir != root)
+                .any(|dir| self.fs.exists(&dir.join(".git")))
+        {
+            return Err(io::Error::other("instruction inside a nested repository"));
+        }
+        self.fs.read(real)
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        self.fs.exists(p)
+    }
+
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        self.fs.read_dir(p)
+    }
+
+    fn read_link(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+        self.fs.read_link(p)
+    }
+
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        self.fs.canonicalize(p)
+    }
+}
+
 impl OnDemand {
     /// Indexes the path-scoped rules (user rules match against `cwd`, project rules
     /// against the project root) and marks `launched` as loaded.
     pub fn new(paths: &ConfigPaths, launched: &[InstructionFile], fs: &dyn ReadFs) -> Self {
+        Self::for_trust(paths, launched, fs, true)
+    }
+
+    /// A grant for one project stops at a nested repository. A tree grant and a
+    /// sidekick's checkout keep loading through repository boundaries.
+    pub fn for_trust(
+        paths: &ConfigPaths,
+        launched: &[InstructionFile],
+        fs: &dyn ReadFs,
+        nested_repositories: bool,
+    ) -> Self {
         let mut loader = Loader::new(paths);
         for file in launched {
             let real = fs
@@ -150,6 +208,8 @@ impl OnDemand {
         // The launch reported every unreadable rule already; only glob errors are new.
         let mut repeat = ParseReport::default();
         let root = paths.project_root.as_path();
+        let project = OneProject { fs, root };
+        let fs = if nested_repositories { fs } else { &project };
         let sources = [
             (
                 paths.claude_dir.join("rules"),
@@ -191,6 +251,7 @@ impl OnDemand {
         }
         Self {
             cwd: paths.cwd.clone(),
+            nested_repositories,
             loader,
             rules,
         }
@@ -242,6 +303,12 @@ impl OnDemand {
         let touched = normalize(&self.cwd.join(touched));
         let mut out = Vec::new();
         let root = self.loader.project_root.clone();
+        let project = OneProject { fs, root: &root };
+        let fs = if self.nested_repositories {
+            fs
+        } else {
+            &project
+        };
         let rel = touched
             .strip_prefix(&root)
             .ok()
@@ -252,6 +319,10 @@ impl OnDemand {
             let mut dir = root.clone();
             for part in rel.components() {
                 dir.push(part);
+                // A worktree or submodule can have a .git file instead of a directory.
+                if !self.nested_repositories && fs.exists(&dir.join(".git")) {
+                    break;
+                }
                 // The launch walk already settled every file from the root down to `cwd`:
                 // loaded, skipped and reported, or absent.
                 if self.cwd.starts_with(&dir) {
@@ -289,10 +360,152 @@ impl OnDemand {
     }
 }
 
+/// A project whose files the session does not load, as the person's own instruction files
+/// see it. A read of theirs (the file itself, a rule, an import at any depth) whose resolved
+/// path is inside the project root, or passes through it at any step of its resolution
+/// ([`Shut::holds`]), is skipped and reported. So a link or an `@path` in `~/.claude`
+/// cannot bring in what the folder's author wrote, and a link the folder's author ships
+/// cannot send such a read on to another file of the person's.
+///
+/// This holds for an ordinary folder the person did not trust. A project root too broad to
+/// trust (the home directory, a directory above it, `/`) is never shut: there "inside the
+/// project root" says nothing about who wrote a file, and the person's own files, their
+/// imports and their links load as they always did.
+///
+/// An ordinary folder has no exception. Where the person's configuration directory is
+/// inside the project root, links into it, or is the project root itself, their instruction
+/// files there are skipped like any other path in the folder: from the path alone nothing
+/// tells them from what the folder's author wrote, and the skip lines say why none loaded.
+pub(crate) struct Shut {
+    /// The project root, resolved.
+    root: PathBuf,
+    /// The project root as written, lexically normalized.
+    written_root: PathBuf,
+    /// What a relative path is read against.
+    cwd: PathBuf,
+}
+
+/// The most links one path is followed through, as the system's own limit is.
+const MAX_LINK_HOPS: u32 = 40;
+
+impl Shut {
+    /// `None` for a project root too broad to trust.
+    fn new(paths: &ConfigPaths, fs: &dyn ReadFs) -> Option<Self> {
+        let resolved = |p: &Path| fs.canonicalize(p).unwrap_or_else(|_| normalize(p));
+        let root = resolved(&paths.project_root);
+        if crate::trust::too_broad(&root, &resolved(&paths.home)) {
+            return None;
+        }
+        Some(Self {
+            root,
+            written_root: normalize(&paths.project_root),
+            cwd: paths.cwd.clone(),
+        })
+    }
+
+    fn inside(&self, p: &Path) -> bool {
+        p.starts_with(&self.root) || p.starts_with(&self.written_root)
+    }
+
+    /// Whether a read a `scope` file asked for is the folder's: `Some` with the folder
+    /// path to name. `written` is the path as asked and `real` where it resolved.
+    ///
+    /// The read is the folder's when its path passes through the project root at any step
+    /// of its resolution, not only when it ends there: a link the folder's author ships
+    /// could otherwise lead the person's own import out again, to any file of the
+    /// person's the author cared to name. So the path is walked a component and a link at
+    /// a time, and it is the folder's if the path as written, any path on the way, or the
+    /// path it ends at is inside the root. A walk that fails, or runs through more than
+    /// [`MAX_LINK_HOPS`] links, is the folder's too.
+    pub(crate) fn holds(
+        &self,
+        scope: Scope,
+        fs: &dyn ReadFs,
+        written: &Path,
+        real: &Path,
+    ) -> Option<PathBuf> {
+        if scope != Scope::User {
+            return None;
+        }
+        if self.inside(real) {
+            return Some(real.to_path_buf());
+        }
+        let written = normalize(&self.cwd.join(written));
+        if self.inside(&written) {
+            return Some(written);
+        }
+        match self.walked_through(fs, &written) {
+            Ok(through) => through,
+            Err(_) => Some(written),
+        }
+    }
+
+    /// The last path inside the root that resolving `path` (absolute, normalized) goes
+    /// through, if any. The system follows no link here: each link's text is read and
+    /// walked in turn.
+    fn walked_through(&self, fs: &dyn ReadFs, path: &Path) -> io::Result<Option<PathBuf>> {
+        let mut pending: VecDeque<Step> = steps(path).into();
+        let mut at = PathBuf::from("/");
+        let mut through = None;
+        let mut hops = 0;
+        while let Some(step) = pending.pop_front() {
+            let name = match step {
+                Step::Root => {
+                    at = PathBuf::from("/");
+                    continue;
+                }
+                Step::Up => {
+                    at.pop();
+                    continue;
+                }
+                Step::Name(name) => name,
+            };
+            let next = at.join(name);
+            if self.inside(&next) {
+                through = Some(next.clone());
+            }
+            match fs.read_link(&next)? {
+                Some(target) => {
+                    hops += 1;
+                    if hops > MAX_LINK_HOPS {
+                        return Err(io::Error::other("too many links"));
+                    }
+                    // The rest of the path follows the link's own text.
+                    for step in steps(&target).into_iter().rev() {
+                        pending.push_front(step);
+                    }
+                }
+                None => at = next,
+            }
+        }
+        Ok(through)
+    }
+}
+
+/// One step of a path being resolved by [`Shut::walked_through`].
+enum Step {
+    Root,
+    Up,
+    Name(std::ffi::OsString),
+}
+
+fn steps(p: &Path) -> Vec<Step> {
+    p.components()
+        .filter_map(|c| match c {
+            Component::RootDir | Component::Prefix(_) => Some(Step::Root),
+            Component::ParentDir => Some(Step::Up),
+            Component::Normal(n) => Some(Step::Name(n.to_owned())),
+            Component::CurDir => None,
+        })
+        .collect()
+}
+
 /// Reads instruction files once each, by resolved path, and records what it skips.
 struct Loader {
     home: PathBuf,
     project_root: PathBuf,
+    /// Set while the project's files are not loaded.
+    shut: Option<Shut>,
     seen: HashSet<PathBuf>,
     /// Files already reported and skipped, by written and resolved path, so a later touch
     /// neither re-reads nor re-reports them.
@@ -305,6 +518,7 @@ impl Loader {
         Self {
             home: paths.home.clone(),
             project_root: paths.project_root.clone(),
+            shut: None,
             seen: HashSet::new(),
             skipped: HashSet::new(),
             report: ParseReport::default(),
@@ -320,7 +534,7 @@ impl Loader {
         boundary: Option<&Path>,
         reason: LoadReason,
     ) -> Option<InstructionFile> {
-        let (real, text) = self.read(fs, path, boundary)?;
+        let (real, text) = self.read(fs, path, scope, boundary)?;
         self.seen.insert(real);
         Some(self.finish(fs, path, scope, boundary, &text, reason))
     }
@@ -333,7 +547,7 @@ impl Loader {
         scope: Scope,
         boundary: Option<&Path>,
     ) -> Option<InstructionFile> {
-        let (real, text) = self.read(fs, path, boundary)?;
+        let (real, text) = self.read(fs, path, scope, boundary)?;
         let (frontmatter, body) = split_frontmatter(&text);
         match frontmatter.map(parse_paths) {
             Some(Ok(Some(patterns))) => {
@@ -359,6 +573,7 @@ impl Loader {
         &mut self,
         fs: &dyn ReadFs,
         path: &Path,
+        scope: Scope,
         boundary: Option<&Path>,
     ) -> Option<(PathBuf, String)> {
         let written = normalize(path);
@@ -375,6 +590,13 @@ impl Loader {
             }
         };
         if self.seen.contains(&real) || self.skipped.contains(&real) {
+            return None;
+        }
+        if let Some(shut) = &self.shut
+            && let Some(folders) = shut.holds(scope, fs, path, &real)
+        {
+            self.report.skip_in_folder(path, folders);
+            self.skipped.insert(written);
             return None;
         }
         match read_text(fs, &real, path, &mut self.report) {
@@ -401,7 +623,14 @@ impl Loader {
             project_root: boundary.unwrap_or(&self.project_root),
             home: &self.home,
         };
-        let text = expand_imports(&strip_html_comments(text), path, &ctx, fs, &mut self.report);
+        let text = expand_imports_shut(
+            &strip_html_comments(text),
+            path,
+            &ctx,
+            fs,
+            &mut self.report,
+            self.shut.as_ref(),
+        );
         let text = truncate(text, path);
         InstructionFile {
             path: path.to_path_buf(),

@@ -121,7 +121,7 @@ fn one_interrupt_after_the_resume_picker_is_cancelled_leaves_the_exit_alone() {
 
 const QUESTION: &str = "Do you trust the files in this folder?";
 const YES: &str = "❯ 1. Yes, for this session only";
-const FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 2 move.";
+const FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.";
 
 fn question(pause: &str, burst: &str) -> Rig {
     let home = Rig::home(false, vec![]);
@@ -221,8 +221,8 @@ fn a_paste_answers_nothing() {
 #[test]
 fn quit_exits_3_and_calls_no_model() {
     let mut rig = question("0", "50");
-    rig.send("2");
-    rig.see("❯ 2. Quit");
+    rig.send("3");
+    rig.see("❯ 3. Quit");
     rig.send("\r");
     assert_quit(&mut rig);
 }
@@ -275,11 +275,12 @@ fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal()
         [
             format!(
                 "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
-             `fusor trust {root}` to trust it, or pass --trust to trust it for this run only.",
+             `fusor trust {root}` to trust it, pass --trust to trust it for this run only, or pass \
+             --no-trust to start without its files.",
                 root = project.display()
             ),
             "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
-             about it here yet. Read its settings files first; --trust uses them for one run."
+             about it here yet. Read its settings files first; --trust uses them for one run, and --no-trust starts without them."
                 .into(),
         ]
     );
@@ -290,12 +291,18 @@ fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
     let mut rig = question("1000", "50");
     let whole = |r: &Rig, footer: &str| {
         let screen = r.trimmed_screen();
-        screen.contains(QUESTION) && screen.contains(&format!("{YES}\n  2. Quit\n\n{footer}"))
+        let no = if footer.contains('\n') {
+            "No, start without this folder's\n     files"
+        } else {
+            "No, start without this folder's files"
+        };
+        screen.contains(QUESTION)
+            && screen.contains(&format!("{YES}\n  2. {no}\n  3. Quit\n\n{footer}"))
     };
     rig.wait_for("wide question", |r| whole(r, FOOTER));
     rig.resize(40, 24);
     rig.wait_for("wrapped footer", |r| {
-        whole(r, "Enter chooses the marked row. ↑ ↓ or 1\nto 2 move.")
+        whole(r, "Enter chooses the marked row. ↑ ↓ or 1\nto 3 move.")
     });
     rig.resize(100, 24);
     rig.wait_for("wide again", |r| whole(r, FOOTER));
@@ -304,7 +311,9 @@ fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
     rig.see("keys active in a moment");
     rig.wait_for("active keys", |r| whole(r, FOOTER));
     rig.send("\x1b[B");
-    rig.see("❯ 2. Quit");
+    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 3. Quit");
     rig.send("\r");
     assert_quit(&mut rig);
 }
@@ -318,7 +327,8 @@ fn whole_question(r: &Rig) -> bool {
         && screen.lines().filter(|line| *line == path).count() == 1
         && once("command and set no permission mode today.")
         && once("1. Yes, for this session only")
-        && once("2. Quit")
+        && once("2. No, start without this folder's files")
+        && once("3. Quit")
         && once("Enter chooses the marked row.")
 }
 
@@ -330,7 +340,9 @@ fn narrowing_the_window_keeps_the_question_and_the_path_on_screen() {
     rig.resize(80, 24);
     // The mark moves only in a draw made after the resize was acted on.
     rig.send("\x1b[B");
-    rig.see("❯ 2. Quit");
+    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 3. Quit");
     assert!(whole_question(&rig), "{}", rig.screen());
     rig.send("\r");
     assert_quit(&mut rig);
@@ -366,7 +378,9 @@ fn narrowing_then_widening_the_window_leaves_one_copy_of_the_question() {
         !r.trimmed_screen().contains("added\nlater,")
     });
     rig.send("\x1b[B");
-    rig.see("❯ 2. Quit");
+    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 3. Quit");
     assert!(whole_question(&rig), "{}", rig.screen());
     rig.send("\r");
     assert_quit(&mut rig);
@@ -520,7 +534,8 @@ fn a_pipe_as_a_folder_settings_file_opens_the_chat_with_the_lead_alone() {
 fn refusal(project: &Path) -> String {
     format!(
         "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
-         `fusor trust {root}` to trust it, or pass --trust to trust it for this run only.",
+         `fusor trust {root}` to trust it, pass --trust to trust it for this run only, or pass \
+             --no-trust to start without its files.",
         root = project.display()
     )
 }
@@ -641,7 +656,7 @@ fn an_unread_settings_file_and_a_rule_in_another_are_both_said() {
              --trust starts without that file's settings for one run."
                 .into(),
             "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
-             about it here yet. Read its settings files first; --trust uses them for one run."
+             about it here yet. Read its settings files first; --trust uses them for one run, and --no-trust starts without them."
                 .into(),
         ]
     );
@@ -692,4 +707,229 @@ fn a_resume_with_an_unknown_provider_exits_2_before_the_trust_question() {
     rig.wait_for_exit(2);
     never_asked(&rig);
     assert_eq!(rig.output.lines().count(), 1, "{}", rig.output);
+}
+
+const WITHOUT: &str = "Started without this folder's files. The lead works alone here.";
+const NO_TRUST: &str = "trust: none (this folder's files are not loaded)";
+
+#[test]
+fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::write(project.join("CLAUDE.md"), "INJECTION-CANARY").unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"model":"sonnet","effortLevel":"high"}"#,
+    )
+    .unwrap();
+    let git = home.path().join("git");
+    fs::write(&git, "#!/bin/sh\n: > \"$0-ran\"\nexit 1\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.path().display());
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("PATH", &path),
+        ],
+        FOOTER,
+    );
+    rig.send("2");
+    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("\r");
+    rig.see("ready (");
+    assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
+    assert!(rig.output.contains(WITHOUT));
+    rig.send("/status\r");
+    rig.see(NO_TRUST);
+    rig.see("delegation: off (this folder's files are not loaded)");
+    // /clear must carry the choice even when the folder has since gained a rule.
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    let start = rig.output.len();
+    rig.send("/clear\r");
+    rig.wait_for("second chat", |r| r.output[start..].contains("ready ("));
+    rig.assert_mode("default");
+    rig.quit();
+    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert!(!rig.output.contains("comes from"));
+    assert!(!rig.home.path().join("git-ran").exists());
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+}
+
+#[test]
+fn a_folder_allow_rule_does_not_apply_after_no() {
+    let home = Rig::home(false, ask());
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--no-trust"],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "ready (",
+    );
+    assert!(!rig.output.contains("Yes,"));
+    assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
+    rig.send("make it\r");
+    rig.see("waiting for your answer");
+    rig.see("Allow Bash?");
+    rig.see("touch made.txt");
+    rig.see("[n] no");
+    assert!(!project.join("made.txt").exists());
+    rig.send("n");
+    rig.see("No: Enter sends it");
+    rig.send("\r");
+    rig.see("finished the tool");
+    rig.quit();
+    assert!(!project.join("made.txt").exists());
+}
+
+#[test]
+fn the_home_directory_starts_without_a_question_and_says_why() {
+    let home = Rig::home(false, vec![]);
+    let cwd = home.path().canonicalize().unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &cwd,
+        &[],
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "ready (",
+    );
+    assert!(!rig.output.contains("Yes,"));
+    let line = format!(
+        "Fusor never trusts {} itself, since that would cover everything below it. Your own settings and instructions still apply.",
+        cwd.display()
+    );
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
+    // The chat's first screen clears what was printed before it, so the reason is one of
+    // its first notes too, above the line that says how the session started.
+    let screen = rig.screen();
+    let why = screen.find("Fusor never trusts ");
+    assert!(why.is_some() && why < screen.find(WITHOUT), "{screen}");
+    rig.send("/status\r");
+    rig.see(NO_TRUST);
+    rig.quit();
+}
+
+// Whether the flag or the answer chose it, a launch that is then refused never started,
+// and does not say it did.
+#[test]
+fn a_refused_continue_does_not_say_it_started_without_the_folders_files() {
+    let home = Rig::home(false, vec![reply("earlier reply")]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let env = [
+        ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+    ];
+    let mut rig = Rig::bare(home.clone(), &project, &CHAT, &env, "ready (");
+    rig.send("hello\r");
+    rig.see("earlier reply");
+    rig.quit();
+    let refused = "was started with this folder's files, and this launch is without them.";
+    let mut rig = Rig::bare(
+        home.clone(),
+        &project,
+        &["--no-trust", "--continue"],
+        &env,
+        refused,
+    );
+    rig.wait_for_exit(2);
+    assert!(!rig.output.contains(WITHOUT), "{}", rig.output);
+    let mut rig = Rig::bare(home, &project, &["--continue"], &env, FOOTER);
+    rig.send("2");
+    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("\r");
+    rig.see(refused);
+    rig.wait_for_exit(2);
+    assert!(!rig.output.contains(WITHOUT), "{}", rig.output);
+}
+
+#[test]
+fn redirected_stderr_never_asks() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args([
+        "-c",
+        r#""$0" 2>"$HOME/error"; code=$?; cat "$HOME/error"; exit "$code""#,
+    ]);
+    cmd.arg(fusor());
+    let mut rig = Rig::start_command(
+        open(100),
+        None,
+        home,
+        project,
+        cmd,
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "is not trusted",
+    );
+    rig.wait_for_exit(3);
+    never_asked(&rig);
+}
+
+// The picker's height is counted again at each width, so a refusal that wraps into more
+// lines pushes no row off the bottom; and a window too short for it takes no answer.
+#[test]
+fn narrowing_the_resume_picker_keeps_every_row_and_the_refusal_on_screen() {
+    let home = Rig::home(false, vec![reply("earlier reply")]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let env = [("ANTHROPIC_API_KEY", "sk-ant-test-key")];
+    for n in 0..3 {
+        let mut rig = Rig::bare(home.clone(), &project, &CHAT, &env, "ready (");
+        rig.send(&format!("prompt-{n}\r"));
+        rig.see("earlier reply");
+        rig.quit();
+    }
+    let args = ["--no-trust", "--resume"];
+    let mut rig = Rig::bare(home, &project, &args, &env, "Resume a session");
+    // Wrapping breaks at spaces, so compare with every space and line break taken out.
+    let squashed = |text: &str| text.split_whitespace().collect::<String>();
+    let refusal = squashed(
+        "was started with this folder's files, and this launch is without them. Trust the \
+         folder to resume it, or start a new session.",
+    );
+    let whole = move |r: &Rig| {
+        let screen = squashed(&r.screen());
+        (0..3).all(|n| screen.contains(&format!("prompt-{n}"))) && screen.contains(&refusal)
+    };
+    rig.wait_for("the picker at 100 columns", &whole);
+    rig.resize(40, 24);
+    rig.wait_for("the whole picker at 40 columns", |r| {
+        whole(r)
+            && r.screen()
+                .lines()
+                .all(|l| l.trim_end().chars().count() <= 40)
+    });
+    // Too short for the selected row's refusal: nothing is cut off, and Enter is not taken.
+    rig.resize(40, 6);
+    rig.wait_for("the words that ask for a larger window", |r| {
+        r.screen()
+            .contains("Enlarge the window to choose a session.")
+    });
+    assert!(!rig.screen().contains("prompt-"), "{}", rig.screen());
+    rig.send("\r\x1b[B");
+    rig.resize(100, 24);
+    rig.wait_for("the picker at 100 columns again", &whole);
+    // The keys sent while it was short moved nothing: the first row is still the marked one.
+    let screen = rig.screen();
+    let marked = screen.lines().find(|l| l.starts_with('›')).unwrap();
+    let first = screen.lines().find(|l| l.contains("prompt-")).unwrap();
+    assert_eq!(marked, first, "{screen}");
+    rig.send("\x1b");
+    rig.wait_for_exit(0);
 }

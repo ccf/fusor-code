@@ -108,8 +108,9 @@ pub fn run(mut args: RunArgs) -> u8 {
     };
     let mut pending = PendingWork::default();
     let mut first_chat = true;
+    let loaded = matches!(pre.folder, Some(crate::first_run::Folder::With(_)));
     let code = loop {
-        let resume = match rt.block_on(find(target, args.model.as_deref(), &mut input)) {
+        let resume = match rt.block_on(find(target, args.model.as_deref(), loaded, &mut input)) {
             Ok(Some(id)) => Some(id),
             Ok(None) if matches!(target, Target::New) => None,
             // The picker was cancelled, or offered nothing. No launch follows, so the
@@ -163,6 +164,7 @@ pub fn run(mut args: RunArgs) -> u8 {
 async fn find(
     target: Target,
     model_flag: Option<&str>,
+    loaded: bool,
     input: &mut Input,
 ) -> Result<Option<SessionId>, u8> {
     let (store, process) = match target {
@@ -203,7 +205,7 @@ async fn find(
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
-    let choices = fusor_tui::resume::choices(&store, root, &scanner, &prices, provider);
+    let choices = fusor_tui::resume::choices(&store, root, &scanner, &prices, provider, loaded);
     // Between chats there is no active session to cancel on a signal.
     let listen = |kind| {
         signal(kind).map_err(|e| {

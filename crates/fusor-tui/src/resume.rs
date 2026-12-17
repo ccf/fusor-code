@@ -16,6 +16,7 @@ use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{Supervisor, TaskRow};
 use futures::StreamExt;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::layout::Size;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Terminal, TerminalOptions, Viewport};
@@ -35,8 +36,9 @@ pub struct Resumed {
     pub reconciled: Option<ReconcileReport>,
 }
 
-/// The same correction for the lead's system prompt and the chat. The original
-/// environment block remains in the conversation after a resume.
+/// The chat's line for a session resumed from another directory. The original environment
+/// block remains in the conversation after a resume. The names are drawn as they are, less
+/// what a terminal would act on.
 pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
     if was == cwd {
         return None;
@@ -46,7 +48,22 @@ pub fn cwd_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
         cwd.display(),
         was.display()
     );
-    Some(scanner.redact(&note).text)
+    Some(crate::shown_safely(&scanner.redact(&note).text))
+}
+
+/// [`cwd_note`] for the lead's system prompt, where it is a block of its own. Both
+/// directory names are the folder's to choose, so they are escaped as the environment
+/// block's path is: neither can open or close a tag there.
+pub fn cwd_system_note(was: &Path, cwd: &Path, scanner: &Scanner) -> Option<String> {
+    let shown = cwd_note(was, cwd, scanner)?;
+    let escaped = fusor_agent::tag_escaped(&shown);
+    // As the first message does: said only when an entity was written.
+    let entities = if escaped == shown {
+        ""
+    } else {
+        " (&, \", < and > in these paths are written &amp;, &quot;, &lt; and &gt;)"
+    };
+    Some(format!("{escaped}{entities}"))
 }
 
 /// Compare the launch model with the last lead the replay would find before this resume.
@@ -379,6 +396,40 @@ fn first_prompt(log: &[LogRecord]) -> Option<&str> {
     log.iter().flat_map(|r| user_text(r, legacy_first)).next()
 }
 
+/// Shared by the picker and the launch that rechecks its choice. Only an explicit
+/// false records a session without project files. Old or unreadable journals count
+/// as sessions with the files.
+pub fn folder_files_notice(store: &SessionStore, id: &SessionId, loaded: bool) -> Option<String> {
+    use fusor_protocol::journal::JournalEntry;
+
+    // Three states, kept apart. A journal that reads and holds the entry is a session
+    // without the folder's files. One that reads and holds none, or a session with no
+    // journal, is from before the entry existed, and could only start with them. A
+    // journal that cannot be read proves neither, so neither kind of launch resumes it:
+    // taking it for "with the files" would open a session started without them to a
+    // launch that loads them.
+    let Ok(journal) = store.read_journal(id) else {
+        return Some(format!(
+            "session {id}: its journal could not be read, so Fusor cannot tell whether it \
+             was started with this folder's files. Start a new session."
+        ));
+    };
+    let without = journal
+        .iter()
+        .any(|r| matches!(r.entry, JournalEntry::FolderFiles { loaded: false }));
+    match (without, loaded) {
+        (false, false) => Some(format!(
+            "session {id} was started with this folder's files, and this launch is without \
+             them. Trust the folder to resume it, or start a new session."
+        )),
+        (true, true) => Some(format!(
+            "session {id} was started without this folder's files. Answer No at the question, \
+             or pass --no-trust, to resume it; or start a new session."
+        )),
+        _ => None,
+    }
+}
+
 /// The lead sessions started in the project at `root`, newest first, each with its first
 /// prompt, when it was last active and what the lead spent. Sessions whose log cannot be
 /// read, or that never got a prompt, are left out. Only an explicit `--model` restricts
@@ -389,6 +440,7 @@ pub fn choices(
     scanner: &Scanner,
     prices: &PriceTable,
     model_provider: Option<ProviderId>,
+    loaded: bool,
 ) -> Vec<Choice> {
     let root = canonical(root);
     let Ok(list) = store.sessions() else {
@@ -420,15 +472,17 @@ pub fn choices(
                             .is_ok_and(|log| fusor_agent::has_plan_records(&log))
                 });
             let last = log.last().map_or(meta.created_at, |r| r.ts);
-            let notice = model_provider
-                .filter(|&p| p != meta.model.provider)
-                .map(|_| {
-                    format!(
-                        "(started on {}; resume with --model {})",
-                        meta.model.provider,
-                        scanner.redact(&meta.model.to_string()).text
-                    )
-                });
+            let notice = folder_files_notice(store, id, loaded).or_else(|| {
+                model_provider
+                    .filter(|&p| p != meta.model.provider)
+                    .map(|_| {
+                        format!(
+                            "(started on {}; resume with --model {})",
+                            meta.model.provider,
+                            crate::shown_safely(&scanner.redact(&meta.model.to_string()).text)
+                        )
+                    })
+            });
             Some(Choice {
                 id: *id,
                 prompt,
@@ -486,7 +540,12 @@ pub struct Picker {
     choices: Vec<Choice>,
     selected: usize,
     notice: Option<String>,
+    /// Whether the last frame showed every line. While it did not, no row is chosen.
+    whole: bool,
 }
+
+/// What a window too short for the picker shows in its place.
+const ENLARGE: &str = "Enlarge the window to choose a session.";
 
 /// What a key did to the picker.
 #[derive(Debug, PartialEq, Eq)]
@@ -506,12 +565,47 @@ impl Picker {
             choices,
             selected: 0,
             notice: None,
+            whole: true,
+        }
+    }
+
+    /// How many lines the picker needs in a window `width` columns wide, whichever row is
+    /// selected and wherever its refusal is shown: the heading, the rows, a line under
+    /// each row that cannot be resumed, and the rest of the longest refusal once wrapped.
+    pub fn height(&self, width: u16) -> u16 {
+        let notices = self.choices.iter().filter_map(|c| c.notice.as_ref());
+        let count = notices.clone().count().min(Self::ROWS);
+        let extra = notices
+            .map(|n| crate::render::wrap(&format!("  {n}"), width).len())
+            .max()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        let rows = self.choices.len().min(Self::ROWS);
+        u16::try_from(rows + count + extra + 1).unwrap_or(u16::MAX)
+    }
+
+    /// What to draw in a region of this size: [`Picker::lines`] when every one of them
+    /// fits, and otherwise only the words that ask for a larger window. A refusal cut
+    /// off by the window's edge would leave a row that cannot be resumed looking as if
+    /// it could, so until the whole picker is on screen no key but a cancel is taken.
+    pub fn frame(&mut self, width: u16, height: u16, now: Timestamp) -> Vec<String> {
+        let lines = self.lines(width, now);
+        self.whole = lines.len() <= usize::from(height);
+        if self.whole {
+            lines
+        } else {
+            crate::render::wrap(ENLARGE, width)
         }
     }
 
     /// Up and Down move, Enter chooses, Esc, `q` and Ctrl+C cancel.
     pub fn on_key(&mut self, key: KeyEvent) -> Picked {
         if key.kind == KeyEventKind::Release {
+            return Picked::Open;
+        }
+        let cancels = matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL));
+        if !self.whole && !cancels {
             return Picked::Open;
         }
         self.notice = None;
@@ -572,7 +666,12 @@ impl Picker {
             if let Some(notice) = &c.notice
                 && (i != self.selected || self.notice.is_none())
             {
-                out.push(format!("  {notice}"));
+                let hint = format!("  {notice}");
+                if i == self.selected {
+                    out.extend(crate::render::wrap(&hint, width));
+                } else {
+                    out.push(hint);
+                }
             }
         }
         out
@@ -590,30 +689,45 @@ pub async fn pick(
         return Ok(None);
     }
     let mut picker = Picker::new(choices);
-    let notices = picker.choices.iter().filter(|c| c.notice.is_some()).count();
-    let height =
-        u16::try_from(picker.choices.len().min(Picker::ROWS) + notices.min(Picker::ROWS) + 1)
-            .unwrap_or(1);
-    let picked = async {
-        crate::enter()?;
-        let mut term = Terminal::with_options(
+    // Room for the selected row's full refusal, including on Enter, at this width; and
+    // again at each new width, where the refusal wraps into more or fewer lines.
+    let viewport = |picker: &Picker, size: Size| {
+        let height = picker.height(size.width).min(size.height).max(1);
+        Terminal::with_options(
             CrosstermBackend::new(std::io::stdout()),
             TerminalOptions {
                 viewport: Viewport::Inline(height),
             },
-        )?;
+        )
+    };
+    let picked = async {
+        crate::enter()?;
+        let mut built: Size = crossterm::terminal::size()?.into();
+        let mut term = viewport(&picker, built)?;
         let mut events = input.events();
         let mut resize = tokio::time::interval(Duration::from_millis(100));
         let picked = 'picker: loop {
             let now = Timestamp::now();
             let size = term.size()?;
+            // A window that changed size has moved or rewrapped what was drawn. As the
+            // launch's questions do, clear it and build the region again for the new width.
+            if size != built {
+                crossterm::execute!(
+                    std::io::stdout(),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
+                    crossterm::cursor::MoveTo(0, 0)
+                )?;
+                term = viewport(&picker, size)?;
+                built = size;
+            }
             term.draw(|f| {
+                let area = f.area();
                 let lines: Vec<Line> = picker
-                    .lines(f.area().width, now)
+                    .frame(area.width, area.height, now)
                     .into_iter()
                     .map(Line::from)
                     .collect();
-                f.render_widget(Paragraph::new(lines), f.area());
+                f.render_widget(Paragraph::new(lines), area);
             })?;
             // A stalled reader can miss SIGWINCH. Check the size independently too.
             loop {

@@ -1905,7 +1905,7 @@ impl Supervisor {
         sk_paths.project_root = work.clone();
         let (instructions, _) =
             load_launch_instructions(&sk_paths, base_fs.as_ref(), &|_| TrustState::Trusted);
-        let on_demand = OnDemand::new(&sk_paths, &instructions, base_fs.as_ref());
+        let on_demand = OnDemand::for_trust(&sk_paths, &instructions, base_fs.as_ref(), true);
         let system = sidekick_system(&self.plan().sidekick_prefix(), &instructions);
         let cfg = LeadConfig {
             model: self.sidekick.model.clone(),

@@ -48,9 +48,11 @@ root and all subfolders for one run. `fusor trust` saves that grant.
   one of the three is larger or is not a regular file, a trusted launch does
   not delegate. A file swapped for a pipe during a delegating session can still
   stall it.
-- **Yes, for this session only** gives the same access as `--trust`. Fusor
-  reads the settings again after your answer. Rules added while you decide or
-  during the session can take effect without another question.
+- **Yes, for this session only** loads the project's files. On-demand
+  instruction loading stops at nested repositories. With `--trust` or
+  `fusor trust` it continues into them. Fusor reads the settings again
+  after your answer. Rules added while you decide or during the session
+  can take effect without another question.
 - A trusted project's `model`, `effortLevel`, `profile.level`,
   `autoCompactEnabled` and `autoCompactWindow` can raise what a session costs.
   They apply without a question, and Fusor names each one in use at launch and
@@ -60,6 +62,68 @@ root and all subfolders for one run. `fusor trust` saves that grant.
 - Files and tool output can mislead a model through prompt injection. The
   planned sandbox, injection and safety scenario tests are missing, so review
   proposed commands and changes yourself.
+
+### Without the folder's files
+
+**No, start without this folder's files** skips project settings and
+instruction files. `--no-trust` does the same even in a trusted folder.
+A bare `fusor` starts this way in your home directory, its parents and `/`.
+The lead works alone. Fusor skips git discovery.
+
+- **The folder's `.fusorignore` can only hide more.** Fusor still reads it at the
+  project root, apart from `~/.fusor/fusorignore`: a path is hidden when either
+  file hides it. Lines in the folder's file that start with `!` are not applied,
+  and Fusor says so in one line when it drops any. So the folder's file cannot
+  un-hide what your own file hides. In a session that loads the folder's files,
+  the folder's file is read after yours and can override it, `!` lines included.
+- **Your own instruction files cannot bring the folder's files in.** When
+  `~/.claude/CLAUDE.md`, a file in `~/.claude/rules`, or anything they import at
+  any depth leads to a path inside the project (an `@/path/in/project`
+  import, a symbolic link), Fusor does not read it, and so reads nothing it
+  imports in turn. It names the file that asked and the path that was skipped.
+  A path that passes through the project at any step is skipped, not only one
+  that ends there: Fusor follows the path one link at a time, so a link the
+  folder's author placed in the project cannot send your import on to some
+  other file of yours. A path whose links cannot be followed is skipped too.
+  There is no exception for a configuration directory inside the project: if
+  `~/.claude` links into the project, `CLAUDE_CONFIG_DIR` points into it, or
+  the project is that directory, your instruction files there are skipped like
+  any other file in the folder, and the lines say so. This holds for an ordinary
+  folder you chose not to trust (the **No** answer, `--no-trust`). It does not
+  hold in your home directory, a directory above it or `/`: there, being inside
+  the project says nothing about who wrote a file, so your own instruction
+  files, their imports and their links load as they always did, with no
+  skip. The exposure that remains: in such a session, an import or a link of
+  yours that points into a repository below your home directory still loads
+  that repository's file.
+- **Nothing is asked when it cannot be answered.** `-p`, a launch whose error
+  output is not a terminal (`fusor 2>file`) and a terminal whose `TERM` is
+  unset, empty or `dumb` get no question in an untrusted folder. Fusor prints
+  how to use `fusor trust`, `--trust` or `--no-trust`, and exits 3.
+
+This keeps the folder from configuring Fusor. It is not a sandbox, and it does
+not make the folder's code safe.
+
+- **The person's own allow rules still apply.** A rule in `~/.fusor/settings.json`
+  or `~/.claude/settings.json` such as `Bash(npm test:*)` approves a command that
+  runs the folder's scripts, with no question.
+- **The lead still reads the folder's files when asked,** and what it reads
+  reaches the model as content. Text in a file can still try to steer it.
+- **A command the lead runs,** once approved, runs in the folder: `git status`
+  there reads the folder's git configuration.
+- **The person's path-scoped rules do not load.** `~/.claude/rules` files with
+  `paths` load on demand, and the on-demand loader is built only for a trusted folder.
+- **A resume across trust states is refused,** both ways. A session with
+  nothing recorded was started with the folder's files. Use `--no-trust` to
+  resume one started without them. A session whose journal cannot be read is
+  resumed by neither kind of launch, since Fusor cannot tell which it was.
+  `--continue` never falls back to an older session, and the session picker
+  explains why a session cannot be chosen.
+- **Do not resume such a session with an older build of Fusor.** A build from
+  before this session existed does not understand the journal entry that
+  records it. It reports the session's journal as corrupt and falls back to
+  the launch's permission mode, and with `--trust --continue` it loads the
+  folder's settings and instruction files into the session.
 
 ### Permissions
 
