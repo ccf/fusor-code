@@ -12,13 +12,14 @@ use std::path::Path;
 
 use fusor_config::{MergedSettings, TrustState, load_settings};
 use fusor_protocol::{ErrorClass, ModelRef, ProviderId};
+use fusor_provider::Destination;
 use fusor_provider::models::{Chosen, choose_ref, retired_replacement};
-use fusor_provider::pairing::{Pairing, default_pairing};
+use fusor_provider::pairing::default_pairing;
 use fusor_provider::pricing::PriceTable;
 use secrecy::SecretString;
 
 use crate::credentials::{self, CredentialsError, Keys};
-use crate::defaults::{NotSaved, write_pairing};
+use crate::defaults::{NotSaved, write_models};
 use crate::headless::{built, destinations, key_var};
 use crate::launch::build_provider;
 use crate::{Launch, exit, output, stats};
@@ -439,142 +440,265 @@ pub fn run(non_interactive: bool) -> u8 {
 
     let file = fusor_dir.join("settings.json");
     let prices = stats::prices(fusor_dir);
-    // A model saved in the person's own Fusor settings is kept when it can run with the
-    // keys just checked. The recommended pair fills only what is missing or cannot run.
     let lookup = |var: &str| {
         settings
             .user_env(var)
             .or_else(|| launch.env.get(var).cloned())
     };
-    let saved = |pointer: &str, name: Option<String>| {
+    // Only a model saved in the person's own Fusor settings counts as saved.
+    let saved = |role: &'static str, stored: Option<String>| {
         let own = settings
             .sources
-            .get(pointer)
+            .get(&format!("/{role}/model"))
             .is_some_and(|(_, path)| *path == file);
-        let name = name.filter(|_| own)?;
-        Some(match choose_ref(&name, &lookup) {
-            Ok(Chosen::Model { model, .. }) => match cannot_run(&model, &available, &prices) {
-                None => Ok(model),
-                Some(why) => Err((model.to_string(), why)),
-            },
-            Ok(Chosen::Default | Chosen::OpusPlan) => Err((name, "it names no one model".into())),
-            Err(e) => Err((name, e.to_string())),
+        let stored = stored.filter(|_| own)?;
+        let state = judge(&stored, &lookup, &outcome.providers, &prices);
+        Some(Saved {
+            role,
+            stored,
+            state,
         })
     };
-    let lead = saved("/lead/model", settings.lead_model());
-    let sidekick = saved("/sidekick/model", settings.sidekick_model());
-    let pairing = match (&lead, &sidekick) {
-        (Some(Ok(lead)), Some(Ok(sidekick))) => {
-            println!(
-                "Keeping your saved models: lead {lead}, sidekick {sidekick}. Change them with \
-                 lead.model and sidekick.model in {}.",
-                file.display()
-            );
-            Pairing {
-                lead: lead.clone(),
-                sidekick: sidekick.clone(),
-                label: None,
-            }
+    let roles = [
+        saved("lead", settings.lead_model()),
+        saved("sidekick", settings.sidekick_model()),
+    ];
+
+    // A kept model is checked against its provider's own list, as a recommended one is.
+    let offered = |m: &ModelRef| {
+        let Some(KeyStatus::Usable(Some(list))) = outcome.providers.get(&m.provider) else {
+            return true;
+        };
+        if list.contains(&m.model) {
+            return true;
         }
-        _ => {
-            let recommended = match default_pairing(&available) {
-                Ok(p) => p,
-                Err(e) => {
-                    // The message's last way out is this command.
-                    let e = e.to_string();
-                    println!(
-                        "No pairing: {}",
-                        e.trim_end_matches(", or run `fusor setup`")
-                    );
-                    return exit::FAILED;
+        match retired_replacement(&m.model, list) {
+            Some(new) => println!("model {} is retired; try {new}", m.model),
+            None => println!(
+                "model {} is not offered to this {} key; pick another with --model or \
+                 --sidekick-model",
+                m.model, m.provider
+            ),
+        }
+        false
+    };
+    let not_saved = || {
+        println!(
+            "The pairing was not saved; set lead.model and sidekick.model in {} instead.",
+            file.display()
+        );
+        exit::FAILED
+    };
+    let mut missing = false;
+    for saved in roles.iter().flatten() {
+        if let State::Runs { model, .. } = &saved.state {
+            missing |= !offered(model);
+        }
+    }
+    if missing {
+        return not_saved();
+    }
+
+    // The recommended pair fills a role that is not saved, and stands in for a saved
+    // model that cannot run.
+    let recommended = if roles
+        .iter()
+        .all(|r| matches!(r, Some(s) if matches!(s.state, State::Runs { .. })))
+    {
+        None
+    } else {
+        match default_pairing(&available) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                for saved in roles.iter().flatten() {
+                    if let State::Cannot { why, .. } = &saved.state {
+                        println!(
+                            "Your saved {} {} cannot run: {why}.",
+                            saved.role, saved.stored
+                        );
+                    }
                 }
-            };
-            // Check the models setup is about to save are offered.
-            let mut missing = false;
-            let roles = [
-                (&lead, &recommended.lead),
-                (&sidekick, &recommended.sidekick),
-            ];
-            for (_, m) in roles
-                .iter()
-                .filter(|(saved, _)| !matches!(saved, Some(Ok(_))))
-            {
-                let Some(KeyStatus::Usable(Some(list))) = outcome.providers.get(&m.provider) else {
-                    continue;
-                };
-                if list.contains(&m.model) {
-                    continue;
-                }
-                missing = true;
-                match retired_replacement(&m.model, list) {
-                    Some(new) => println!("model {} is retired; try {new}", m.model),
-                    None => println!(
-                        "model {} is not offered to this {} key; pick another with --model or \
-                         --sidekick-model",
-                        m.model, m.provider
-                    ),
-                }
-            }
-            if missing {
+                // The message's last way out is this command.
+                let e = e.to_string();
                 println!(
-                    "The pairing was not saved; set lead.model and sidekick.model in {} instead.",
-                    file.display()
+                    "No pairing: {}",
+                    e.trim_end_matches(", or run `fusor setup`")
                 );
                 return exit::FAILED;
             }
-            let mut kept = 0;
-            let mut pick = |role: &str,
-                            saved: &Option<Result<ModelRef, (String, String)>>,
-                            new: &ModelRef| match saved {
-                Some(Ok(model)) => {
-                    println!("Keeping your saved {role}: {model}.");
-                    kept += 1;
-                    model.clone()
-                }
-                Some(Err((name, why))) => {
-                    println!("Replacing your saved {role} {name} with {new}: {why}.");
-                    new.clone()
-                }
-                None => new.clone(),
-            };
-            let pairing = Pairing {
-                lead: pick("lead", &lead, &recommended.lead),
-                sidekick: pick("sidekick", &sidekick, &recommended.sidekick),
-                // The label describes the recommended pair, not one with a kept model.
-                label: recommended.label.filter(|_| kept == 0),
-            };
-            if let Err(e) = write_pairing(fusor_dir, &pairing.lead, &pairing.sidekick) {
-                match e {
-                    NotSaved::NotAnObject(file) => println!(
-                        "Could not save the pairing: {} is not a JSON object; fix it and run fusor setup again",
-                        file.display()
-                    ),
-                    NotSaved::Io(file, error) => {
-                        println!("Could not save the pairing: {}: {error}", file.display())
-                    }
-                }
-                return exit::FAILED;
-            }
-            // Say what was chosen.
-            let label = pairing.label.map(|l| format!(" ({l})")).unwrap_or_default();
-            println!(
-                "Pairing: lead {}, sidekick {}{label}",
-                pairing.lead, pairing.sidekick
-            );
-            pairing
         }
     };
-    let wrote = !matches!((&lead, &sidekick), (Some(Ok(_)), Some(Ok(_))));
+    let new_for = |role: &str| {
+        recommended.as_ref().map(|p| match role {
+            "lead" => &p.lead,
+            _ => &p.sidekick,
+        })
+    };
+    // Check the models setup is about to save are offered.
+    for (i, role) in ["lead", "sidekick"].into_iter().enumerate() {
+        let kept = matches!(&roles[i], Some(s) if matches!(s.state, State::Runs { .. }));
+        if !kept && let Some(new) = new_for(role) {
+            missing |= !offered(new);
+        }
+    }
+    if missing {
+        return not_saved();
+    }
+
+    // A replacement that sends code somewhere the saved model did not is the person's to
+    // make. Unattended, setup leaves the saved model and stops.
+    let moves: Vec<(&Saved, &ModelRef)> = roles
+        .iter()
+        .flatten()
+        .filter_map(|saved| {
+            let new = new_for(saved.role)?;
+            match &saved.state {
+                State::Cannot { place, .. } if place.moves_to(new) => Some((saved, new)),
+                _ => None,
+            }
+        })
+        .collect();
+    // The pair as it would stand: each role's model, and whether setup writes it.
+    let resolve = |i: usize, role: &str| match &roles[i] {
+        Some(Saved {
+            state: State::Runs { model, .. },
+            ..
+        }) => (model.clone(), false),
+        _ => (
+            new_for(role).expect("a role not kept has one").clone(),
+            true,
+        ),
+    };
+    let (lead, write_lead) = resolve(0, "lead");
+    let (sidekick, write_sidekick) = resolve(1, "sidekick");
+    if !moves.is_empty() {
+        let agreed = !non_interactive && {
+            for (saved, _) in &moves {
+                let State::Cannot { why, .. } = &saved.state else {
+                    continue;
+                };
+                println!(
+                    "Your saved {} {} cannot run: {why}.",
+                    saved.role, saved.stored
+                );
+            }
+            let changes: Vec<_> = moves
+                .iter()
+                .map(|(saved, new)| format!("the {} with {new}", saved.role))
+                .collect();
+            confirm(&format!(
+                "Replace {}? Code would then go to: {}. [y/N] ",
+                changes.join(" and "),
+                destinations(&lead, Some(&sidekick))
+            ))
+        };
+        if !agreed {
+            for (saved, new) in &moves {
+                let State::Cannot { why, key, .. } = &saved.state else {
+                    continue;
+                };
+                let change = format!("change {}.model in {}", saved.role, file.display());
+                let fix = match key {
+                    Some(var) => format!("Set {var} to a working key, or {change}."),
+                    None => format!("C{}.", &change[1..]),
+                };
+                println!(
+                    "Kept your saved {} {}, which cannot run: {why}. Setup did not replace it \
+                     with {new}, because that sends code somewhere else. {fix}",
+                    saved.role, saved.stored
+                );
+            }
+            return exit::FAILED;
+        }
+    }
+
+    let kept: Vec<&Saved> = roles
+        .iter()
+        .flatten()
+        .filter(|s| matches!(s.state, State::Runs { .. }))
+        .collect();
+    if let [lead, sidekick] = kept[..] {
+        println!(
+            "Keeping your saved models: lead {}, sidekick {}. Change them with lead.model and \
+             sidekick.model in {}.",
+            lead.shown(),
+            sidekick.shown(),
+            file.display()
+        );
+    } else {
+        for saved in roles.iter().flatten() {
+            match &saved.state {
+                State::Runs { .. } => {
+                    println!("Keeping your saved {}: {}.", saved.role, saved.shown());
+                }
+                State::Cannot { why, .. } => {
+                    let new = new_for(saved.role).expect("a role not kept has one");
+                    println!(
+                        "Replacing your saved {} {} with {new}: {why}.",
+                        saved.role, saved.stored
+                    );
+                }
+            }
+        }
+    }
+    for saved in &kept {
+        if let State::Runs {
+            model,
+            unchecked: true,
+        } = &saved.state
+        {
+            println!(
+                "Your saved {} was not checked, because {} could not be reached.",
+                saved.role,
+                display_name(model.provider)
+            );
+        }
+    }
+    // Only a role setup changes is written. A kept one stays as it is stored.
+    let wrote = match (write_lead, write_sidekick) {
+        (true, true) => "lead.model and sidekick.model",
+        (true, false) => "lead.model",
+        (false, true) => "sidekick.model",
+        (false, false) => "",
+    };
+    if !wrote.is_empty() {
+        let written = write_models(
+            fusor_dir,
+            write_lead.then_some(&lead),
+            write_sidekick.then_some(&sidekick),
+        );
+        if let Err(e) = written {
+            match e {
+                NotSaved::NotAnObject(file) => println!(
+                    "Could not save the pairing: {} is not a JSON object; fix it and run fusor setup again",
+                    file.display()
+                ),
+                NotSaved::KeyNotAnObject(file, key) => println!(
+                    "Could not save the pairing: {key} in {} is not an object; fix or remove it \
+                     and run fusor setup again",
+                    file.display()
+                ),
+                NotSaved::Io(file, error) => {
+                    println!("Could not save the pairing: {}: {error}", file.display())
+                }
+            }
+            return exit::FAILED;
+        }
+        // Say what was chosen. The label describes the recommended pair as a whole.
+        let label = recommended
+            .and_then(|p| p.label)
+            .filter(|_| write_lead && write_sidekick)
+            .map(|l| format!(" ({l})"))
+            .unwrap_or_default();
+        println!("Pairing: lead {lead}, sidekick {sidekick}{label}");
+    }
 
     // Say where code goes.
-    println!(
-        "Code goes to: {}",
-        destinations(&pairing.lead, Some(&pairing.sidekick))
-    );
+    println!("Code goes to: {}", destinations(&lead, Some(&sidekick)));
     match prices {
         Ok(prices) => {
             println!("Prices: {}", stats::prices_as_of(&prices));
-            for m in [&pairing.lead, &pairing.sidekick] {
+            for m in [&lead, &sidekick] {
                 if prices.lookup_ref(m).is_none() {
                     println!(
                         "Warning: {m} has no price, so runs refuse it; add it to {}",
@@ -588,32 +712,118 @@ pub fn run(non_interactive: bool) -> u8 {
     for line in NOT_AVAILABLE {
         println!("{line}");
     }
-    if wrote {
-        println!("Saved lead.model and sidekick.model to {}", file.display());
+    if !wrote.is_empty() {
+        println!("Saved {wrote} to {}", file.display());
     }
     exit::OK
 }
 
-/// Why a saved model cannot run with the keys present, as the launch judges it: a provider
-/// in this build, a price row and a working key. A price table that could not be read
-/// says nothing about the model.
-fn cannot_run(
-    model: &ModelRef,
-    available: &BTreeSet<ProviderId>,
-    prices: &Result<PriceTable, String>,
-) -> Option<String> {
-    if built(model).is_err() {
-        Some("its provider is not in this build".into())
-    } else if !available.contains(&model.provider) {
-        Some(format!(
-            "no working {} key was found",
-            display_name(model.provider)
-        ))
-    } else if prices.as_ref().is_ok_and(|p| p.lookup_ref(model).is_none()) {
-        Some("it has no price row, so Fusor cannot price its turns".into())
-    } else {
-        None
+/// A model saved in the person's own settings, and what setup makes of it.
+struct Saved {
+    role: &'static str,
+    /// The text in the file: a full reference or an alias.
+    stored: String,
+    state: State,
+}
+
+enum State {
+    /// Kept. `unchecked` when its provider could not be reached, so its key is unknown.
+    Runs { model: ModelRef, unchecked: bool },
+    Cannot {
+        why: String,
+        place: Place,
+        /// The variable for the key it lacks, when that is the reason.
+        key: Option<&'static str>,
+    },
+}
+
+/// Where a saved model that cannot run would have sent code.
+enum Place {
+    At(Destination),
+    /// `default`: a launch runs the recommended model for it, so writing that one
+    /// changes nothing.
+    AsRecommended,
+    /// The name could not be read as a model.
+    Unknown,
+}
+
+impl Place {
+    fn moves_to(&self, new: &ModelRef) -> bool {
+        match self {
+            Self::At(place) => *place != Destination::of(new),
+            Self::AsRecommended => false,
+            Self::Unknown => true,
+        }
     }
+}
+
+impl Saved {
+    /// The model as it is stored, with what that names today where the two differ.
+    fn shown(&self) -> String {
+        match &self.state {
+            State::Runs { model, .. } if model.to_string() != self.stored => {
+                format!("{} ({model})", self.stored)
+            }
+            _ => self.stored.clone(),
+        }
+    }
+}
+
+/// Whether a saved model can run, as the launch judges it: a provider in this build, a
+/// price row and a working key. A price table that could not be read says nothing about
+/// the model, and neither does a key whose check got no answer.
+fn judge(
+    stored: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    keys: &BTreeMap<ProviderId, KeyStatus>,
+    prices: &Result<PriceTable, String>,
+) -> State {
+    let cannot = |why: String, place, key| State::Cannot { why, place, key };
+    let model = match choose_ref(stored, lookup) {
+        Ok(Chosen::Model { model, .. }) => model,
+        Ok(Chosen::Default | Chosen::OpusPlan) => {
+            return cannot("it names no one model".into(), Place::AsRecommended, None);
+        }
+        Err(e) => return cannot(e.to_string(), Place::Unknown, None),
+    };
+    let place = Place::At(Destination::of(&model));
+    if built(&model).is_err() {
+        return cannot("its provider is not in this build".into(), place, None);
+    }
+    if prices
+        .as_ref()
+        .is_ok_and(|p| p.lookup_ref(&model).is_none())
+    {
+        let why = "it has no price row, so Fusor cannot price its turns";
+        return cannot(why.into(), place, None);
+    }
+    match keys.get(&model.provider) {
+        Some(KeyStatus::Usable(_)) => State::Runs {
+            model,
+            unchecked: false,
+        },
+        Some(KeyStatus::Unreachable) => State::Runs {
+            model,
+            unchecked: true,
+        },
+        _ => cannot(
+            format!("no working {} key was found", display_name(model.provider)),
+            place,
+            Some(key_var(model.provider).0),
+        ),
+    }
+}
+
+/// One visible yes or no, read as a line. Anything but `y` or `yes` is No, as is the end
+/// of the input.
+fn confirm(question: &str) -> bool {
+    eprint!("{question}");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 #[cfg(test)]

@@ -22,6 +22,8 @@ use crate::{credentials, exit};
 #[derive(Debug)]
 pub(crate) enum NotSaved {
     NotAnObject(PathBuf),
+    /// `lead` or `sidekick` is in the file and is not an object.
+    KeyNotAnObject(PathBuf, &'static str),
     Io(PathBuf, io::Error),
 }
 
@@ -30,6 +32,15 @@ pub(crate) fn write_pairing(
     fusor_dir: &Path,
     lead: &ModelRef,
     sidekick: &ModelRef,
+) -> Result<(), NotSaved> {
+    write_models(fusor_dir, Some(lead), Some(sidekick))
+}
+
+/// The one writer of the file. A role given `None` is left exactly as it is stored.
+pub(crate) fn write_models(
+    fusor_dir: &Path,
+    lead: Option<&ModelRef>,
+    sidekick: Option<&ModelRef>,
 ) -> Result<(), NotSaved> {
     let path = fusor_dir.join("settings.json");
     DirBuilder::new()
@@ -62,10 +73,11 @@ pub(crate) fn write_pairing(
         Err(e) => return Err(failed(e)),
     };
     for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
+        let Some(model) = model else { continue };
         let entry = doc.entry(key).or_insert_with(|| json!({}));
         // Something else under that name is the person's own text. It is not replaced.
         if !entry.is_object() {
-            return Err(NotSaved::NotAnObject(file));
+            return Err(NotSaved::KeyNotAnObject(file, key));
         }
         entry["model"] = json!(model.to_string());
     }
@@ -273,6 +285,10 @@ pub(crate) async fn ask_defaults(
         Err(NotSaved::NotAnObject(_)) => format!(
             "Not saved: {path} is not a JSON object. Fix it, and Fusor will ask again next time."
         ),
+        Err(NotSaved::KeyNotAnObject(_, key)) => format!(
+            "Not saved: {key} in {path} is not an object. Fix or remove it, and Fusor will ask \
+             again next time."
+        ),
         Err(NotSaved::Io(_, e)) => {
             format!("Not saved: {path}: {e}. Fusor will ask again next time.")
         }
@@ -410,10 +426,42 @@ mod tests {
         ] {
             fs::write(&file, text).unwrap();
             let error = write_pairing(dir.path(), &pair.lead, &pair.sidekick).unwrap_err();
-            assert!(matches!(error, NotSaved::NotAnObject(_)), "{text}");
+            assert!(matches!(error, NotSaved::KeyNotAnObject(..)), "{text}");
             assert_eq!(fs::read(&file).unwrap(), text.as_bytes());
         }
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let error = write_pairing(dir.path(), &pair.lead, &pair.sidekick).unwrap_err();
+        assert!(matches!(error, NotSaved::KeyNotAnObject(_, "lead")));
+        fs::write(&file, r#"{"sidekick":[]}"#).unwrap();
+        let error = write_pairing(dir.path(), &pair.lead, &pair.sidekick).unwrap_err();
+        assert!(matches!(error, NotSaved::KeyNotAnObject(_, "sidekick")));
+    }
+
+    // A role the caller does not change keeps its stored text, an alias included, and
+    // whatever else is under it. Its shape is not looked at either.
+    #[test]
+    fn a_role_that_is_not_written_is_left_as_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+        fs::write(&file, r#"{"lead":{"model":"opus","x":1},"b":2}"#).unwrap();
+        super::write_models(dir.path(), None, Some(&pair.sidekick)).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "lead": {"model": "opus", "x": 1},
+                "b": 2,
+                "sidekick": {"model": pair.sidekick.to_string()},
+            })
+        );
+        // The file's own order of keys is kept.
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.find("\"lead\"").unwrap() < text.find("\"b\"").unwrap());
+        assert!(text.find("\"b\"").unwrap() < text.find("\"sidekick\"").unwrap());
+        fs::write(&file, r#"{"lead":"opus"}"#).unwrap();
+        super::write_models(dir.path(), None, Some(&pair.sidekick)).unwrap();
+        super::write_models(dir.path(), Some(&pair.lead), None).unwrap_err();
     }
 
     #[test]
@@ -898,7 +946,7 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
         assert_eq!(
             chat.io.lines,
             [
-                "Not saved: ~/.fusor/settings.json is not a JSON object. Fix it, and Fusor will ask again next time."
+                "Not saved: lead in ~/.fusor/settings.json is not an object. Fix or remove it, and Fusor will ask again next time."
             ]
         );
     }
