@@ -244,7 +244,10 @@ fn clear_does_not_ask_again() {
         r.output[start..].contains("starting a new session")
             && r.output[start..].contains("ready (")
     });
-    assert_eq!(rig.output.matches(QUESTION).count(), 1);
+    // The reader draws the question a cell at a time, so its words reach the terminal
+    // apart. A word of the first row is the mark of one drawing.
+    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert!(!rig.screen().contains(QUESTION), "{}", rig.screen());
     rig.quit();
 }
 
@@ -304,4 +307,108 @@ fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
     rig.see("❯ 2. Quit");
     rig.send("\r");
     assert_quit(&mut rig);
+}
+
+/// The whole question, intro included, once each, in the rig's window.
+fn whole_question(r: &Rig) -> bool {
+    let screen = r.trimmed_screen();
+    let path = format!("  {}", r.project.display());
+    let once = |text: &str| screen.matches(text).count() == 1;
+    once(QUESTION)
+        && screen.lines().filter(|line| *line == path).count() == 1
+        && once("command and set no permission mode today.")
+        && once("1. Yes, for this session only")
+        && once("2. Quit")
+        && once("Enter chooses the marked row.")
+}
+
+#[test]
+fn narrowing_the_window_keeps_the_question_and_the_path_on_screen() {
+    // No burst window: a key straight after the resize event still counts.
+    let mut rig = question("0", "0");
+    rig.wait_for("the question at 100 columns", whole_question);
+    rig.resize(80, 24);
+    // The mark moves only in a draw made after the resize was acted on.
+    rig.send("\x1b[B");
+    rig.see("❯ 2. Quit");
+    assert!(whole_question(&rig), "{}", rig.screen());
+    rig.send("\r");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn narrowing_then_widening_the_window_leaves_one_copy_of_the_question() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::start_command(
+        open_size(80, 24),
+        None,
+        home,
+        project,
+        CommandBuilder::new(fusor()),
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        FOOTER,
+    );
+    rig.wait_for("the question at 80 columns", whole_question);
+    rig.resize(70, 24);
+    rig.wait_for("the question at 70 columns", |r| {
+        // The paragraph's lines are longer than 70 columns, so they wrap.
+        r.trimmed_screen().contains(
+            "Fusor will load this folder's instruction files, including ones added\nlater,",
+        ) && r.trimmed_screen().matches(QUESTION).count() == 1
+    });
+    rig.resize(80, 24);
+    rig.wait_for("the paragraph unwrapped", |r| {
+        !r.trimmed_screen().contains("added\nlater,")
+    });
+    rig.send("\x1b[B");
+    rig.see("❯ 2. Quit");
+    assert!(whole_question(&rig), "{}", rig.screen());
+    rig.send("\r");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::start_command(
+        open_size(30, 5),
+        None,
+        home,
+        project,
+        CommandBuilder::new(fusor()),
+        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        "wider",
+    );
+    // The floor's own words wrap in a window narrower than they are.
+    rig.wait_for("the wrapped floor", |r| {
+        r.trimmed_screen()
+            .contains("Make the window wider to\nanswer.")
+    });
+    assert!(!rig.screen().contains("1. Yes"), "{}", rig.screen());
+    // Enter in the tiny window chooses nothing, however long it waits.
+    rig.settle(Duration::from_millis(1200));
+    rig.send("\r");
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("Trusted"), "{}", rig.output);
+    rig.resize(80, 24);
+    rig.wait_for("the whole question at 80x24", whole_question);
+    // The rows are new to the person: their own quiet second runs first.
+    rig.see("keys active in a moment");
+    rig.wait_for("active keys", |r| {
+        whole_question(r) && !r.screen().contains("keys active in a moment")
+    });
+    rig.send("\r");
+    rig.see("ready (");
+    let line = format!("Trusted {} for this session.", rig.project.display());
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    rig.quit();
+    assert!(!rig.parser.screen().hide_cursor());
+    let flags = rig.master.get_termios().unwrap().local_flags;
+    assert!(flags.iter_names().any(|(name, _)| name == "ECHO"));
 }

@@ -200,11 +200,8 @@ mod tests {
     use super::*;
 
     fn screen(folder: &Path, cwd: &Path) -> String {
-        let question = trust_question(folder, cwd);
-        let mut lines = question.text.clone();
-        lines.push(String::new());
-        let asking = Asking::new(question, Instant::now());
-        lines.extend(asking.lines(true).iter().map(ToString::to_string));
+        let asking = Asking::new(trust_question(folder, cwd), Instant::now());
+        let lines: Vec<String> = asking.lines(true).iter().map(ToString::to_string).collect();
         lines.join("\n")
     }
 
@@ -232,11 +229,12 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move."
     fn the_trust_question_fits_80_columns_and_24_rows() {
         let root = Path::new("/Users/you/src/app");
         let q = trust_question(root, &root.join("web"));
-        let intro = q.text.len() + 1;
         assert!(q.text.iter().all(|line| line.chars().count() <= 80));
         let asking = Asking::new(q, Instant::now());
+        // The height counts the text above the rows too.
+        assert_eq!(asking.height(80), 13);
         assert!(asking.fits(80, 24));
-        assert!(intro + usize::from(asking.height(80)) <= 24);
+        assert!(!asking.fits(80, 12));
     }
 
     #[test]
