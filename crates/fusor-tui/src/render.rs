@@ -18,27 +18,81 @@ use crate::transcript::{Kind, Row};
 /// Eight rows for the chat, editor and status, plus the two input rules.
 pub const LIVE_HEIGHT: u16 = 10;
 
-/// Wrap between facts first, then within long hints. Mark a cut even on a full last row.
-fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved: usize) -> Rect {
+fn approval_hint(app: &App, width: u16) -> Option<Line<'static>> {
+    if app.panel.height() == 0 || !app.task_approval_keys() {
+        return None;
+    }
+    let c = app.palette();
+    let label = |text| Span::styled(text, c.label);
+    let sep = Span::styled(crate::status::SEP, c.separator);
+    let mut hint = Line::from(vec![
+        label("Task approvals"),
+        sep.clone(),
+        label("y to allow"),
+        sep.clone(),
+        label("Esc to deny"),
+    ]);
+    if hint.width() > usize::from(width) {
+        hint = Line::from(vec![label("y allow"), sep, label("Esc deny")]);
+    }
+    (hint.width() <= usize::from(width)).then_some(hint)
+}
+
+/// Size the whole footer once. The editor (or approval) and both status
+/// rows take priority over tasks. The optional update comes last.
+fn render_status(
+    app: &App,
+    frame: &mut Frame,
+    input: usize,
+    controls: usize,
+    chat: usize,
+) -> (Rect, u16) {
     let area = frame.area();
-    let limit = usize::from(area.height).saturating_sub(reserved).max(1);
-    let mut rows: Vec<_> = app
-        .status_rows(area.width)
-        .into_iter()
-        .flat_map(|row| wrap(&row, area.width))
-        .collect();
+    let height = usize::from(area.height);
+    let prompt = app.approvals.current().is_some();
+    let border = u16::from(!prompt && area.height >= LIVE_HEIGHT + app.panel.height());
+    let reserved = input + usize::from(2 * border);
+    let limit = height.saturating_sub(reserved + controls).max(1);
+    let mut rows = app.status_lines(area.width);
     if rows.len() > limit {
         rows.truncate(limit);
         let last = &mut rows[limit - 1];
-        while last.width() >= usize::from(area.width) {
-            last.pop();
+        if last.width() < usize::from(area.width)
+            && !last.spans.last().is_some_and(|s| s.content.ends_with('…'))
+        {
+            last.push_span("…");
         }
-        last.push('…');
-    } else if let Some(notice) = &app.update_notice
-        && rows.len() + notice_reserved < usize::from(area.height)
-        && notice.width() + 2 <= usize::from(area.width)
-    {
-        rows.push(format!("  {notice}"));
+    } else {
+        // A selection must keep at least one row, even if other choices scroll.
+        let capacity = panel_capacity(
+            area.height - rows.len() as u16,
+            u16::try_from(reserved + controls.min(1)).unwrap_or(u16::MAX),
+            prompt,
+        );
+        let c = app.palette();
+        // Reserve the answer keys first, even if the list then has to shrink.
+        let hint = approval_hint(app, area.width).filter(|_| capacity > 0);
+        let capacity = capacity - u16::from(hint.is_some());
+        let tasks = app
+            .panel
+            .lines(area.width, capacity, std::time::SystemTime::now(), &c);
+        if !tasks.is_empty()
+            && reserved + controls + chat + rows.len() + tasks.len() + usize::from(hint.is_some())
+                < height
+        {
+            rows.push(Line::default());
+        }
+        rows.extend(hint);
+        rows.extend(tasks);
+        if let Some(notice) = &app.update_notice
+            && rows.len() + reserved + controls + chat + 1 < height
+            && notice.width() + 2 <= usize::from(area.width)
+        {
+            rows.push(Line::styled(
+                format!("  {notice}"),
+                Style::new().add_modifier(Modifier::DIM),
+            ));
+        }
     }
     let height = u16::try_from(rows.len()).unwrap_or(1);
     let status = Rect {
@@ -46,17 +100,8 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved:
         height,
         ..area
     };
-    let lines: Vec<Line> = rows
-        .into_iter()
-        .map(|r| Line::styled(r, Style::new().add_modifier(Modifier::DIM)))
-        .collect();
-    Paragraph::new(lines).render(status, frame.buffer_mut());
-    if app.true_colour && app.shows_spark() {
-        // The spark was packed and wrapped with the text. Only its first cell is bright.
-        frame.buffer_mut()[(status.x, status.y)]
-            .set_style(Style::new().fg(app.spark.1).remove_modifier(Modifier::DIM));
-    }
-    status
+    Paragraph::new(rows).render(status, frame.buffer_mut());
+    (status, border)
 }
 
 const PROMPT: &str = "› ";
@@ -139,7 +184,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     let draft = app.editor.display();
     let text_lines: Vec<&str> = draft.text().split('\n').collect();
     let editor_rows = text_lines.len().min(EDITOR_ROWS);
-    let prompt = prompt_body(app, area.width);
+    let prompt = prompt_body(app, area);
     let dialog = app
         .quit_dialog
         .as_ref()
@@ -152,9 +197,10 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         .row()
         .map_or_else(Vec::new, |r| wrap(&r, area.width));
 
-    // Size the active controls before the status, including the panel when
-    // both fit. Otherwise the panel must still leave the selection visible.
-    let extra = if let Some((_, rows)) = &dialog {
+    // An approval replaces both the editor and its controls.
+    let extra = if prompt.is_some() {
+        0
+    } else if let Some((_, rows)) = &dialog {
         rows.len()
     } else if app.files.open() {
         app.files.paths.len().clamp(1, FILE_ROWS)
@@ -163,32 +209,30 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     } else {
         landing.len()
     };
-    // Drop both rules before cutting into the eight chat rows or the task panel.
-    // Approvals replace the editor and can use the whole height, as in prompt_fits.
-    let panel_height = app.panel.height();
-    let framed = prompt.is_none() && area.height >= LIVE_HEIGHT + panel_height;
-    let border = u16::from(framed);
-    let (mut reserved, mut chat) = match &prompt {
-        Some(body) => (body.rows(app, area), Vec::new()),
-        None => (
-            editor_rows + extra + usize::from(2 * border),
-            chat_lines(app, area.width),
-        ),
+    let (input, mut chat) = match &prompt {
+        Some(body) => (body.rows, Vec::new()),
+        None => (editor_rows, chat_lines(app, area.width)),
     };
-    let panel_height = usize::from(panel_height);
-    // The update notice needs a spare row after all chat lines, the full
-    // panel and the unpacked command list with its landing hint.
-    let mut notice_reserved = reserved + panel_height + chat.len();
+    // Optional rows must leave room for the unpacked list and its landing hint.
+    let mut chat_rows = chat.len();
     if !popup.is_empty() || app.files.open() {
-        notice_reserved += landing.len() + popup.len().saturating_sub(packed.len());
+        chat_rows += landing.len() + popup.len().saturating_sub(packed.len());
     }
-    if reserved + panel_height < usize::from(area.height) {
-        reserved += panel_height;
-    }
-    let status = render_status(app, frame, reserved, notice_reserved);
+    let (status, border) = render_status(app, frame, input, extra, chat_rows);
     let mut available = area.height - status.height - 2 * border;
+    if let Some(body) = prompt {
+        return render_prompt(
+            app,
+            frame,
+            Rect {
+                height: available,
+                ..area
+            },
+            body,
+        );
+    }
     // The selection takes the last row above the status even if it hides the editor.
-    if prompt.is_none() && extra > 0 {
+    if extra > 0 {
         available -= 1;
     }
     let editor_rows = editor_rows.min(usize::from(available));
@@ -197,37 +241,8 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         height: u16::try_from(editor_rows).unwrap_or(1),
         ..area
     };
-    // The task panel, above the input (Ruling T9); never so tall it leaves no room.
-    let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
-    panel.truncate(usize::from(panel_capacity(
-        available,
-        editor.height,
-        prompt.is_some(),
-    )));
-    let panel_rows = u16::try_from(panel.len()).unwrap_or(0);
-    if let Some(body) = prompt {
-        // A prompt takes the input's place, with the panel at the top.
-        Paragraph::new(panel).render(
-            Rect {
-                height: panel_rows,
-                ..area
-            },
-            frame.buffer_mut(),
-        );
-        return render_prompt(
-            app,
-            frame,
-            Rect {
-                y: area.y + panel_rows,
-                height: available - panel_rows,
-                ..area
-            },
-            body,
-        );
-    }
-
     // Keep the visible controls directly above the draft, inside the same frame.
-    let first = area.y + panel_rows + border;
+    let first = area.y + border;
     let content = Rect {
         y: first,
         height: editor.y - first,
@@ -295,7 +310,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         }
     }
     let top = render_bottom(frame, content, lines) - border;
-    if framed {
+    if border > 0 {
         let mut block = Block::new().borders(Borders::TOP | Borders::BOTTOM);
         if app.colour_enabled {
             block = block.border_style(Style::new().add_modifier(Modifier::DIM));
@@ -310,16 +325,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         );
     }
 
-    // The streaming tail follows scrollback directly. The task panel stays
-    // anchored to the editor, with the same priority on a short screen.
-    let top = render_bottom(
-        frame,
-        Rect {
-            height: top - area.y,
-            ..area
-        },
-        panel,
-    );
+    // The streaming tail follows scrollback directly.
     let room = usize::from(top - area.y);
     chat.drain(..chat.len().saturating_sub(room));
     frame.render_widget(
@@ -403,27 +409,17 @@ struct PromptBody {
     lines: Vec<Line<'static>>,
     heading_rows: usize,
     notice: Vec<Line<'static>>,
+    answers: Vec<Line<'static>>,
+    /// Total rows reserved, including the answer choices.
+    rows: usize,
+    /// A compact card points to the full one in scrollback.
+    fits: bool,
 }
 
-impl PromptBody {
-    fn fits(&self, app: &App, area: Rect) -> bool {
-        // The answer and at least one status row must fit too.
-        self.lines.len() + self.notice.len() + 2 + usize::from(app.panel.height())
-            <= usize::from(area.height)
-    }
-
-    fn rows(&self, app: &App, area: Rect) -> usize {
-        if self.fits(app, area) {
-            self.lines.len() + self.notice.len() + 1
-        } else {
-            usize::from(COMPACT_PROMPT_ROWS) + self.notice.len()
-        }
-    }
-}
-
-/// The prompt on screen's lines above its answer line: who asks for what, the command (or
-/// what the tool acts on) in full, why, and where. `None` without a prompt.
-fn prompt_body(app: &App, width: u16) -> Option<PromptBody> {
+/// The prompt and its answer lines, sized together for both drawing and
+/// deciding whether to write the full prompt into scrollback.
+fn prompt_body(app: &App, area: Rect) -> Option<PromptBody> {
+    let width = area.width;
     let req = app.approvals.current()?;
     let (n, m) = app.approvals.position()?;
     let mut out = Vec::new();
@@ -463,16 +459,129 @@ fn prompt_body(app: &App, width: u16) -> Option<PromptBody> {
             &mut out,
         );
     }
+    let notice = notice_lines(app, width);
+    let height = usize::from(area.height);
+    // Reserve one answer line and one status row when deciding whether
+    // the command needs the compact card. Extra choices displace tasks.
+    let full = out.len() + notice.len() + 1;
+    let fits = full + usize::from(app.panel.height()) < height;
+    let input = if fits {
+        full
+    } else {
+        usize::from(COMPACT_PROMPT_ROWS) + notice.len()
+    };
+    let room = height.saturating_sub(input + 1);
+    let answers = answer_choices(app, width, room);
+    let rows = input + answers.len().saturating_sub(1);
     Some(PromptBody {
         lines: out,
         heading_rows,
-        notice: notice_lines(app, width),
+        notice,
+        answers,
+        rows,
+        fits: fits && rows < height,
     })
 }
 
 /// Whether the full prompt fits in the live region. True without a prompt.
 pub fn prompt_fits(app: &App, area: Rect) -> bool {
-    prompt_body(app, area.width).is_none_or(|body| body.fits(app, area))
+    prompt_body(app, area).is_none_or(|body| body.fits)
+}
+
+/// Keep each key with its action. Only a task list needs to give up rows
+/// here; without one, the existing single-line prompt stays as it was.
+fn answer_choices(app: &App, width: u16, room: usize) -> Vec<Line<'static>> {
+    let key = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let bind = |name, label| Line::from(vec![Span::styled(name, key), Span::raw(label)]);
+    let choices = match &app.prompt {
+        PromptInput::Comment(_) => return Vec::new(),
+        PromptInput::Lasting { session } => {
+            let task = app
+                .approvals
+                .current()
+                .map(|r| crate::approvals::asker_task(&r.asker))
+                .unwrap_or_default();
+            let on = Style::new()
+                .fg(Color::Green)
+                .add_modifier(Modifier::REVERSED);
+            let pick = |chosen: bool, text: String| {
+                if chosen {
+                    Span::styled(format!("● {text}"), on)
+                } else {
+                    Span::raw(format!("○ {text}"))
+                }
+            };
+            vec![
+                Line::from(vec![
+                    Span::raw("don't ask again: "),
+                    pick(!*session, format!("in {task}")),
+                ]),
+                Line::from(pick(*session, "all tasks this session".into())),
+                bind("[Tab]", " switch"),
+                bind("[Enter]", " yes"),
+            ]
+        }
+        choice => {
+            let mut choices = vec![bind("[y]", " yes")];
+            if let Some(scope) = app.approvals.current().and_then(lasting_choice) {
+                let again = match scope {
+                    fusor_policy::GrantScope::Session => " yes, don't ask again".to_owned(),
+                    fusor_policy::GrantScope::Task(t) => format!(" yes, don't ask again in {t}"),
+                };
+                choices.push(Line::from(vec![Span::styled("[a]", key), Span::raw(again)]));
+            }
+            let no = if *choice == PromptInput::No {
+                Style::new().fg(Color::Red).add_modifier(Modifier::REVERSED)
+            } else {
+                Style::new()
+            };
+            choices.push(Line::from(vec![
+                Span::styled("[n]", key),
+                Span::styled(" no", no),
+            ]));
+            choices.push(bind("[Tab]", " no, with a comment"));
+            choices
+        }
+    };
+    let limit = if app.panel.height() == 0 {
+        usize::MAX
+    } else {
+        usize::from(width)
+    };
+    let mut lines = Vec::new();
+    let mut row = Line::default();
+    for choice in choices {
+        let len = choice.width();
+        if !row.spans.is_empty() {
+            if row.width() + 2 + len > limit {
+                lines.push(std::mem::take(&mut row));
+            } else {
+                row.push_span("  ");
+            }
+        }
+        if len > limit {
+            lines.extend(wrap_line(&choice, width, ""));
+        } else {
+            row.spans.extend(choice.spans);
+        }
+    }
+    if !row.spans.is_empty() {
+        lines.push(row);
+    }
+    if lines.len() > room.max(1) && !matches!(app.prompt, PromptInput::Lasting { .. }) {
+        // Even with no tasks left a short screen can have just one row.
+        let mut short = vec![Span::styled("[y]", key), Span::raw(" yes ")];
+        if app.approvals.current().and_then(lasting_choice).is_some() {
+            short.extend([Span::styled("[a]", key), Span::raw(" grant ")]);
+        }
+        short.extend([
+            Span::styled("[n]", key),
+            Span::raw(" no "),
+            Span::styled("[Tab]", key),
+        ]);
+        return wrap_line(&Line::from(short), width, "");
+    }
+    lines
 }
 
 /// The prompt on screen in `area`, bottom-aligned, its answer line last. One too tall for it
@@ -483,16 +592,16 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
         mut lines,
         heading_rows,
         mut notice,
+        answers,
+        ..
     } = body;
-    if lines.len() + notice.len() >= usize::from(area.height) {
+    let extra = answers.len().saturating_sub(1);
+    let compact = COMPACT_PROMPT_ROWS + extra as u16;
+    if lines.len() + notice.len() + extra >= usize::from(area.height) {
         // Neither a wrapped heading nor a long notice should displace the command.
-        notice.truncate(usize::from(area.height.saturating_sub(COMPACT_PROMPT_ROWS)));
+        notice.truncate(usize::from(area.height.saturating_sub(compact)));
         lines.drain(1..heading_rows);
-        lines.truncate(if area.height >= COMPACT_PROMPT_ROWS {
-            2
-        } else {
-            1
-        });
+        lines.truncate(if area.height >= compact { 2 } else { 1 });
         lines.push(Line::styled(
             "  (shown in full above)",
             Style::new().add_modifier(Modifier::DIM),
@@ -500,73 +609,17 @@ fn render_prompt(app: &App, frame: &mut Frame, area: Rect, body: PromptBody) -> 
     }
     lines.extend(notice);
     let mut cursor = None;
-    match &app.prompt {
-        PromptInput::Comment(editor) => {
-            let label = "no, because: ";
-            let text: Vec<char> = editor.text().chars().collect();
-            let (visible, before) = scrolled(&text, editor.cursor(), area.width, label.len());
-            cursor = Some(label.len() + before);
-            lines.push(Line::from(vec![
-                Span::styled(label, Style::new().fg(Color::Red)),
-                Span::raw(visible),
-            ]));
-        }
-        PromptInput::Lasting { session } => {
-            let key = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-            let task = app
-                .approvals
-                .current()
-                .map(|r| crate::approvals::asker_task(&r.asker))
-                .unwrap_or_default();
-            let on = Style::new()
-                .fg(Color::Green)
-                .add_modifier(Modifier::REVERSED);
-            // The chosen scope is marked, in words as well as in colour.
-            let pick = |chosen: bool, text: String| {
-                if chosen {
-                    Span::styled(format!("● {text}"), on)
-                } else {
-                    Span::raw(format!("○ {text}"))
-                }
-            };
-            lines.push(Line::from(vec![
-                Span::raw("don't ask again: "),
-                pick(!*session, format!("in {task}")),
-                Span::raw("  "),
-                pick(*session, "all tasks this session".into()),
-                Span::raw("  "),
-                Span::styled("[Tab]", key),
-                Span::raw(" switch  "),
-                Span::styled("[Enter]", key),
-                Span::raw(" yes"),
-            ]));
-        }
-        choice => {
-            let key = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-            let mut spans = vec![Span::styled("[y]", key), Span::raw(" yes  ")];
-            if let Some(scope) = app.approvals.current().and_then(lasting_choice) {
-                let again = match scope {
-                    fusor_policy::GrantScope::Session => " yes, don't ask again  ".to_owned(),
-                    fusor_policy::GrantScope::Task(t) => {
-                        format!(" yes, don't ask again in {t}  ")
-                    }
-                };
-                spans.extend([Span::styled("[a]", key), Span::raw(again)]);
-            }
-            let no = if *choice == PromptInput::No {
-                Style::new().fg(Color::Red).add_modifier(Modifier::REVERSED)
-            } else {
-                Style::new()
-            };
-            spans.extend([
-                Span::styled("[n]", key),
-                Span::styled(" no", no),
-                Span::raw("  "),
-                Span::styled("[Tab]", key),
-                Span::raw(" no, with a comment"),
-            ]);
-            lines.push(Line::from(spans));
-        }
+    if let PromptInput::Comment(editor) = &app.prompt {
+        let label = "no, because: ";
+        let text: Vec<char> = editor.text().chars().collect();
+        let (visible, before) = scrolled(&text, editor.cursor(), area.width, label.len());
+        cursor = Some(label.len() + before);
+        lines.push(Line::from(vec![
+            Span::styled(label, Style::new().fg(Color::Red)),
+            Span::raw(visible),
+        ]));
+    } else {
+        lines.extend(answers);
     }
     render_bottom(frame, area, lines);
     if let Some(x) = cursor {
@@ -596,7 +649,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
                 && mark.content == "●"
             {
                 let blue = if app.true_colour {
-                    Color::Rgb(59, 157, 255)
+                    crate::palette::SKY
                 } else {
                     Color::Blue
                 };
@@ -773,7 +826,7 @@ mod tests {
             assert!(
                 screen[screen.len() - 2..]
                     .iter()
-                    .any(|r| r.starts_with("ready ("))
+                    .any(|r| r.starts_with("Ready · "))
             );
             let cursor = term.backend().cursor_position();
             assert_eq!(screen[usize::from(cursor.y)], "  three");
@@ -801,7 +854,7 @@ mod tests {
         a.editor.set("/sta");
         let screen = rows(draw(&a, 2).backend().buffer());
         assert_eq!(screen[0], "/stats · /status");
-        assert!(screen[1].starts_with("ready ("));
+        assert!(screen[1].starts_with("Ready · "));
 
         a.editor.set("draft");
         a.on_landings(vec![LandingInfo {
@@ -875,6 +928,103 @@ mod tests {
             screen.contains(&format!("{rule}\n› draft\n{rule}")),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn task_approval_reserves_the_hint_and_choices_before_six_task_rows() {
+        use crate::panel::tests::{row, sidekick_req};
+        use fusor_protocol::task::TaskState;
+        use std::path::Path;
+
+        let (mut a, _rx) = app(&env());
+        a.on_tasks(
+            (1..=6).map(|id| row(id, TaskState::Running)).collect(),
+            vec![],
+        );
+        let (tx, _answer) = tokio::sync::oneshot::channel();
+        a.on_request(
+            sidekick_req(
+                Path::new("/repo"),
+                "Bash",
+                serde_json::json!({"command": "one\ntwo\nthree\nfour"}),
+            ),
+            tx,
+        );
+        // The delegating live region takes 16 rows of an 80 by 24 terminal.
+        for width in [80, 41, 40] {
+            let mut term = ratatui::Terminal::new(TestBackend::new(width, 16)).unwrap();
+            term.draw(|f| render(&a, f)).unwrap();
+            let screen = rows(term.backend().buffer());
+            let mode = screen.iter().position(|l| l.starts_with("Mode: ")).unwrap();
+            let hint = if width >= 41 {
+                "Task approvals · y to allow · Esc to deny"
+            } else {
+                "y allow · Esc deny"
+            };
+            assert_eq!(screen[mode + 1], hint, "{screen:?}");
+            for text in [
+                "four",
+                "in: /repo",
+                "[y] yes",
+                "[a] yes, don't ask again in t1",
+                "[n] no",
+                "[Tab] no, with a comment",
+            ] {
+                assert!(
+                    screen[..mode - 1].iter().any(|s| s.contains(text)),
+                    "missing {text} in {screen:?}"
+                );
+            }
+            assert!(screen[mode + 2].starts_with("○ t"), "{screen:?}");
+            if width == 80 {
+                assert_eq!(screen.last().unwrap(), "… 2 more", "{screen:?}");
+            }
+        }
+        // On a short screen the compact card and answer keys use all the
+        // available space, even if that leaves no room for the list.
+        let short = rows(draw(&a, 7).backend().buffer());
+        assert!(short[3].contains("[n] no"), "{short:?}");
+        assert_eq!(short[6], "Task approvals · y to allow · Esc to deny");
+
+        a.prompt = PromptInput::Lasting { session: false };
+        let mut term = ratatui::Terminal::new(TestBackend::new(40, 16)).unwrap();
+        term.draw(|f| render(&a, f)).unwrap();
+        let screen = rows(term.backend().buffer()).join("\n");
+        for text in [
+            "● in t1",
+            "○ all tasks this session",
+            "[Tab] switch",
+            "[Enter] yes",
+        ] {
+            assert!(screen.contains(text), "{screen}");
+        }
+        assert!(!screen.contains("Esc deny"), "{screen}");
+    }
+
+    #[test]
+    fn wrapped_scope_choices_announce_a_command_that_no_longer_fits() {
+        use crate::panel::tests::{row, sidekick_req};
+        use fusor_protocol::task::TaskState;
+        use std::path::Path;
+
+        let (mut a, _rx) = app(&env());
+        a.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+        let (tx, _answer) = tokio::sync::oneshot::channel();
+        let mut req = sidekick_req(
+            Path::new("/repo"),
+            "Bash",
+            serde_json::json!({"command": "make"}),
+        );
+        req.asker = fusor_agent::Asker::Runtime {
+            task: fusor_protocol::task::TaskId(1),
+        };
+        a.on_request(req, tx);
+        a.prompt = PromptInput::Lasting { session: false };
+        let mut term = ratatui::Terminal::new(TestBackend::new(40, 7)).unwrap();
+        term.draw(|f| render(&a, f)).unwrap();
+        let screen = rows(term.backend().buffer()).join("\n");
+        assert!(screen.contains("(shown in full above)"), "{screen}");
+        assert!(!prompt_fits(&a, term.get_frame().area()), "{screen}");
     }
 
     #[test]
@@ -1029,6 +1179,7 @@ mod tests {
             title: "task number 1".into(),
             state: fusor_protocol::task::TaskState::Running,
             model: launch.cfg.model.clone(),
+            usage: None,
             spent: Default::default(),
             since: std::time::SystemTime::now(),
             on_plan: false,
@@ -1058,7 +1209,7 @@ mod tests {
             },
             tx,
         );
-        // The five prompt rows and three status rows fit exactly.
+        // Five prompt rows and two status rows leave no spare line beyond the notice.
         let screen = narrow_screen_with_notice(&mut c.app, 8);
         for text in [
             "Allow Bash?",

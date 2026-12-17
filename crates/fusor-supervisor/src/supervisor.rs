@@ -35,7 +35,7 @@ use fusor_protocol::task::{
     Budget, ClaimedStatus, Flag, GitSha, PlanRef, ReviewPacket, SidekickReport, Status, StepId,
     TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskResult, TaskState, parse_model_input,
 };
-use fusor_protocol::{AgentRole, CacheIntent, Effort, ErrorClass, ModelRef, ParentRef};
+use fusor_protocol::{AgentRole, CacheIntent, Effort, ErrorClass, ModelRef, ParentRef, Usage};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{Clock, RetryPolicy};
 use fusor_provider::{Access, MissingProvider, Provider, Providers};
@@ -247,6 +247,12 @@ pub(crate) struct State {
     /// The hashes a rebuild last failed for, with why: admissions and restarts are refused
     /// until the files change again.
     pub rebuild_failed: Option<(PolicyHashes, String)>,
+    /// Check numbers for the display, including checks that reuse cached hashes.
+    pub policy_checks_started: u64,
+    pub policy_check_shown: u64,
+    /// Display only. The latest check can pass with the last good files
+    /// while `rebuild_failed` still caches a refusal for other hashes.
+    pub policy_blocked: bool,
     /// The merge queue (Task 17).
     pub queue: crate::queue::QueueState,
     rng: fastrand::Rng,
@@ -264,10 +270,12 @@ pub struct TaskRow {
     /// The first line of the brief's goal.
     pub title: String,
     pub state: TaskState,
-    /// The sidekick's model.
+    /// The latest sidekick session's model, or the configured model before it starts.
     pub model: ModelRef,
     /// What the task's step has spent, every attempt included.
     pub spent: Decimal,
+    /// This task's token totals across attempts, absent until a count is positive.
+    pub usage: Option<Usage>,
     /// The step also has requests covered by the ChatGPT plan.
     pub on_plan: bool,
     /// When the task was claimed.
@@ -651,6 +659,9 @@ impl Supervisor {
                 policy_hashes,
                 policy_gen: 0,
                 rebuild_failed: None,
+                policy_checks_started: 0,
+                policy_check_shown: 0,
+                policy_blocked: false,
                 queue: Default::default(),
                 rng: fastrand::Rng::with_seed(deps.rng_seed),
                 end: Default::default(),
@@ -1426,6 +1437,7 @@ impl Supervisor {
                 waiting: false,
                 resume: None,
                 session: None,
+                model: self.sidekick.model.clone(),
                 sessions: Vec::new(),
                 taken_over: false,
                 takeover_captures: 0,
@@ -1949,8 +1961,7 @@ impl Supervisor {
                 .map_err(|e| e.to_string())?;
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.on_plan = provider.access() == Access::Plan;
-                t.session = Some(*created.id());
-                t.sessions.push(*created.id());
+                t.record_session(*created.id(), created.meta().model.clone());
             }
             provider
         };
@@ -3284,18 +3295,25 @@ impl Supervisor {
         let st = lock(&self.state);
         st.tasks
             .values()
-            .map(|t| TaskRow {
-                id: t.id,
-                title: t.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
-                state: t.state,
-                model: self.sidekick.model.clone(),
-                on_plan: st.steps.get(&t.step).is_some_and(|s| s.meter.has_plan()),
-                spent: st
+            .map(|t| {
+                let (spent, on_plan, _) = st
                     .steps
                     .get(&t.step)
-                    .map_or(Decimal::ZERO, |s| s.meter.spent()),
-                since: t.claimed_at,
-                paused: t.paused.clone(),
+                    .map(|s| s.meter.totals())
+                    .unwrap_or_default();
+                // Split siblings share the step's budget, but each has its own attempts.
+                let (_, _, usage) = t.share.totals();
+                TaskRow {
+                    id: t.id,
+                    title: t.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
+                    state: t.state,
+                    model: t.model.clone(),
+                    on_plan,
+                    spent,
+                    usage,
+                    since: t.claimed_at,
+                    paused: t.paused.clone(),
+                }
             })
             .collect()
     }

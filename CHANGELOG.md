@@ -7,6 +7,34 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Delegated tasks now appear below the two status rows in chat. Each row
+  shows the sidekick model, state, elapsed time and reported output tokens
+  across that task's attempts. `Delegation: Off` appears when a journal
+  failure, a loss of plan access or a failed policy check stops the
+  supervisor from taking new tasks.
+  If a session log write fails, the live token count can be higher than
+  the count recovered when you resume.
+
+## [0.3.0] - 2026-12-17
+
+### Notes for this release
+
+- Changing the lead to a model at another provider with `/model` has not yet been run
+  against the live OpenAI or OpenRouter services. Only the Anthropic path has run against
+  a live key.
+- The trust file `~/.fusor/trust.json` now holds a record per remembered folder. Version
+  0.2.0 ignores those records and drops them the next time it writes the file, and it
+  takes no lock, so do not run 0.2.0 and 0.3.0 side by side on one account.
+- A session started without a folder's files (the No answer, `--no-trust`, or the home
+  directory) writes a journal entry that 0.2.0 cannot read. Do not resume such a session
+  with 0.2.0.
+
+### Changed
+
+- Two brighter rows below the chat input show the lead, effort, context and
+  cost above the permission mode, delegation, sandbox and auto reviewer.
+  Narrow windows drop the help hint first, then facts from the right of each
+  row. Use `/status` for the full details.
 - A new chat offers to save a lead and sidekick when either default is
   missing. Each pair shows its destinations and list rates. Fusor asks
   again before adding a destination. Press Esc to decide on a later launch.

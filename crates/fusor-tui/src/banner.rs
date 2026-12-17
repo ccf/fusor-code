@@ -32,6 +32,10 @@ pub fn true_colour() -> bool {
         && colour_enabled()
 }
 
+pub(crate) fn light_background() -> bool {
+    std::env::var("COLORFGBG").is_ok_and(|s| matches!(s.rsplit(';').next(), Some("7" | "15")))
+}
+
 pub(crate) const HEIGHT: u16 = 11;
 pub(crate) const MIN_WIDTH: u16 = 45;
 const STEP_MS: u128 = 30;
@@ -596,9 +600,14 @@ mod tests {
     }
 
     // The README opens with a picture of Fusor starting, built from captures of the
-    // real program. Its last frame must hold the banner as `frame` draws it at rest.
-    #[test]
-    fn the_readme_logo_is_the_launch_banner() {
+    // real program. Its last frame must match the resting banner and both status rows.
+    #[tokio::test]
+    async fn the_readme_logo_is_the_launch_banner() {
+        use super::picture::{WIDTH, resting_rows};
+        use crate::tests::{chat, env, launch};
+        use fusor_agent::FakeProvider;
+        use std::sync::Arc;
+
         let readme = include_str!("../../../README.md");
         assert!(readme.contains(r#"<img src="docs/assets/fusor-startup.svg""#));
         assert!(
@@ -623,15 +632,18 @@ mod tests {
 
         // The wordmark is drawn as rectangles and the rest as text. Both are read back
         // cell by cell, so a banner that drifts from `frame` fails here.
-        let rows = super::picture::resting_rows(svg);
-        let banner = frame(None, 80, "test", "~/project");
-        // The six rows of the wordmark, a blank row and the tagline, where `frame` puts them.
-        for (r, line) in banner.iter().enumerate().take(8) {
+        let rows = resting_rows(svg);
+        let banner = frame(None, WIDTH, env!("CARGO_PKG_VERSION"), "~/src/app");
+        // The wordmark, tagline and version, including the blank rows between them.
+        for (r, line) in banner.iter().enumerate().take(10) {
             assert_eq!(rows[r], line.to_string().trim_end(), "row {r}");
         }
-        assert!(rows[8].is_empty(), "{}", rows[8]);
-        // The version is the one part the release changes: one element holds it.
-        assert!(rows[9].starts_with("  Fusor Code v"), "{}", rows[9]);
         assert_eq!(svg.matches("Fusor Code").count(), 1);
+
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        c.app.status.delegating = true;
+        assert_eq!(rows[19..21], c.app.status_rows(WIDTH));
+        c.quit().await;
     }
 }

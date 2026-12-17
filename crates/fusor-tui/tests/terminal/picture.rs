@@ -5,6 +5,9 @@
 //! here cell by cell: no second copy of the banner sits in the picture to drift from
 //! what is drawn. Shared by the banner's unit test and the terminal rig.
 
+pub const WIDTH: u16 = 76;
+const HEIGHT: usize = 22;
+
 /// The picture's grid: the width and height of one cell, and the top left corner of
 /// row 0, column 0. A row's text sits on a baseline `BASE` below the row's top.
 const CELL: (f64, f64) = (8.4, 17.0);
@@ -39,6 +42,10 @@ fn index(at: f64, origin: f64, step: f64) -> usize {
 }
 
 fn put(rows: &mut Vec<Vec<char>>, row: usize, col: usize, ch: char) {
+    assert!(
+        row < HEIGHT && col < usize::from(WIDTH),
+        "row {row}, column {col} falls outside the picture"
+    );
     if rows.len() <= row {
         rows.resize(row + 1, Vec::new());
     }

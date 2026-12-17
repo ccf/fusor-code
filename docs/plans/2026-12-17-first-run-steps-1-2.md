@@ -115,7 +115,7 @@ The plan departs from the spec's letter here, for the reason given. None changes
 1. **The fixture has no allow rule.** The spec's test `a_folder_allow_rule_does_not_apply_after_no` names the `malicious-repo` fixture. That fixture's settings hold `env`, `apiKeyHelper`, `hooks`, `statusLine` and a refused mode, and no `permissions.allow` (`crates/fusor-code/tests/fixtures/malicious-repo/_claude/settings.json`). The tests write an allow rule into their own copy. The fixture's bytes do not change, so its existing guarantees stay as they are.
 2. **No part asks git about the local settings file.** The spec's first draft had a "tracked-file rule": `.claude/settings.local.json` counted only when git tracked it. The review of 1b-4 bypassed it, and the spec's line 38 removed it: all three settings files count, always, in the question, the accepted rules, the guard, and 1c's record, launch check and change question.
 3. **The file lists are short.** These steps also change: `crates/fusor-git/src/{runner,user_repo}.rs`; `crates/fusor-protocol/src/journal.rs`; `crates/fusor-supervisor/src/{reconcile,redact,supervisor}.rs`; `crates/fusor-agent/src/prompt.rs`; `crates/fusor-tui/src/{lib,resume,models}.rs`; `crates/fusor-tui/tests/terminal.rs` and two files under `tests/terminal/`; `crates/fusor-code/src/config_cmd.rs`; `crates/fusor-config/src/fs.rs` and a new `accepted.rs`; new `crates/fusor-code/src/{prechat,launch_plan}.rs`; `crates/fusor-code/Cargo.toml` (one feature, Task 5); tests in six crates.
-4. **The terminal rig cannot start a bare `fusor`.** `Rig::launch` always passes `--trust`, `--no-delegate` and `--model anthropic:claude-opus-5-5` (`crates/fusor-tui/tests/terminal.rs:2036` to `2041`) and then waits for `ready (` (`2089` to `2093`). A question asked before the chat needs a second way in, `Rig::bare` (1b-1, Task 5).
+4. **The terminal rig cannot start a bare `fusor`.** `Rig::launch` always passes `--trust`, `--no-delegate` and `--model anthropic:claude-opus-5-5` (`crates/fusor-tui/tests/terminal.rs:2036` to `2041`) and then waits for `Ready` (`2089` to `2093`). A question asked before the chat needs a second way in, `Rig::bare` (1b-1, Task 5).
 5. **The question grows a row at a time.** The spec says row 1 is "not yet drawn" in 1b and gives no numbering for that. In 1b-2 the rows are 1 and 2 (this session, Quit). 1b-3 adds No, and they are 1 to 3. 1c-2 adds the remembered row first, and they are the spec's 1 to 4 (decision D6).
 6. **`/resume` in the chat cannot "print the line and change nothing".** Today `/resume` ends the chat and opens the session picker (`tui_cmd.rs:326` to `332`, the loop at `79` to `100`). A session of the other kind is shown in the picker with the refusal as its notice, and cannot be chosen (decision D10).
 7. **"At each resume" records nothing new.** A resume across trust states is refused both ways, so a session's kind never changes. The record is written once, at the start of a session without the folder's files (decision D9).
@@ -1192,14 +1192,14 @@ fusor: its settings approve commands or set a permission mode, so Fusor does not
 
 In `crates/fusor-tui/tests/terminal/trust.rs`, through `Rig::bare`. Each waits on the screen, never on a fixed time, and each test of an answer that counts sets `FUSOR_RIG_ASK_PAUSE_MS=0`:
 
-- `a_bare_fusor_in_a_fresh_repository_asks_then_opens_the_chat_on_a_real_terminal`: the question is seen. Enter. `Trusted … for this session.` is in the output and the chat reaches `ready (`. `/status` says `trust: this session`.
+- `a_bare_fusor_in_a_fresh_repository_asks_then_opens_the_chat_on_a_real_terminal`: the question is seen. Enter. `Trusted … for this session.` is in the output and the chat reaches `Ready`. `/status` says `trust: this session`.
 - `keys_typed_before_the_question_answer_nothing`: through `Rig::shell` with `sleep 1` and the pause at 0, Down written at once, in a question with no row marked. Once the footer is on screen the test asserts that no row carries the mark: the waiting Down moved nothing, so the drain threw it away. A typed-ahead Enter is not used, because it arrives as Ctrl+J and answers nothing with or without the drain. Ctrl+C: exit 3.
 - `a_key_in_the_first_second_answers_nothing`: `FUSOR_RIG_ASK_PAUSE_MS=30000`. Enter, then Ctrl+C. Exit 3 with the `Not started:` line, and the output never holds `Trusted`.
 - `a_burst_of_keys_answers_nothing`: the pause at 0, `FUSOR_RIG_ASK_BURST_MS=30000`. `2` then Enter, then Ctrl+C. Exit 3, and the mark never moved.
 - `a_paste_answers_nothing`: the pause at 0. A bracketed paste of `1\r`, then Ctrl+C. Exit 3, and the output never holds `Trusted`.
 - `quit_exits_3_and_calls_no_model`: the last row. Exit 3, the `Not started:` line, no session directory, the terminal restored (`assert_restored`).
 - `session_trust_writes_no_trust_file`: after "this session" and `/exit`, `~/.fusor/trust.json` does not exist.
-- `clear_does_not_ask_again`: after the chat opens, `/clear`. The second chat reaches `ready (` and the output holds the question once.
+- `clear_does_not_ask_again`: after the chat opens, `/clear`. The second chat reaches `Ready` and the output holds the question once.
 - `a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal`: the project's `.claude/settings.json` holds `Bash(touch *)`. No question is drawn, the output holds both lines, exit 3.
 
 1b-1's pin `a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal` is removed: the first test above replaces it.
@@ -1329,7 +1329,7 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 
 - `no_starts_with_no_folder_setting_or_instruction_and_no_sidekick`: the project holds a `CLAUDE.md`, and `PATH` starts with the git shim. After "No": the spec's line; `/status` says `trust: none (this folder's files are not loaded)` and `delegation: off`; no shim marker (`no_runs_no_git_command_at_launch` is this check).
 - `a_folder_allow_rule_does_not_apply_after_no`: `fusor --no-trust` in a project whose settings hold `Bash(touch *)`. The scripted `Bash` call brings an approval prompt and makes no file. It uses the flag because this part does not ask in such a folder; 1b-4 adds the same check through the "No" row.
-- `the_home_directory_starts_without_a_question_and_says_why`: started in the rig's home directory. No question is drawn. The output holds the spec's line. The chat reaches `ready (`, and `/status` says `trust: none (this folder's files are not loaded)`.
+- `the_home_directory_starts_without_a_question_and_says_why`: started in the rig's home directory. No question is drawn. The output holds the spec's line. The chat reaches `Ready`, and `/status` says `trust: none (this folder's files are not loaded)`.
 
 ### Task 11: the resume, the nested repository
 
@@ -1806,12 +1806,12 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter.
 - `the_change_question_records_the_rules_it_drew` (`first_run.rs`): after the question is built, another rule is written to the folder's file. Row 1's record holds the rules drawn and not that one.
 - `the_change_question_offers_this_session_and_leaves_the_record` (`first_run.rs`): row 2 gives session trust with the rules now, and row 3 gives a session without the files; after each, `trust.json`'s bytes are unchanged. For a folder past the cap, row 1 is not offered and row 2 is.
 - `a_new_allow_rule_in_a_remembered_folder_asks_before_it_applies` (rig): row 1 at the first launch. A rule is written to `.claude/settings.json`. The second launch shows the change question with that rule, and the chat has not opened.
-- `one_enter_remembers_an_ordinary_folder_and_the_next_launch_asks_nothing_on_a_real_terminal` (rig): one Enter; the spec's line; a second launch reaches `ready (` with no question, and `/status` says `trust: remembered`.
+- `one_enter_remembers_an_ordinary_folder_and_the_next_launch_asks_nothing_on_a_real_terminal` (rig): one Enter; the spec's line; a second launch reaches `Ready` with no question, and `/status` says `trust: remembered`.
 - `git_is_not_run_to_draw_the_first_question` (rig): with the git shim on `PATH`, no marker exists while the question is up. Ctrl+C ends it.
 
 If 2b has merged, this part also adds the release unit's check to `crates/fusor-tui/tests/terminal/trust.rs`; if not, 2b adds it:
 
-- `two_enters_start_a_fresh_repository_and_neither_is_asked_again`: a fresh repository, one key, nothing saved: Enter at the trust question, Enter at the defaults question, the chat. A second launch reaches `ready (` with no question.
+- `two_enters_start_a_fresh_repository_and_neither_is_asked_again`: a fresh repository, one key, nothing saved: Enter at the trust question, Enter at the defaults question, the chat. A second launch reaches `Ready` with no question.
 
 ### The fix round of 1c-2
 
@@ -2027,7 +2027,7 @@ The key could not be tested because its provider could not be reached, so Fusor 
 
 In `crates/fusor-tui/tests/terminal/models.rs`, through `Rig::bare` with `--trust` and no key variable:
 
-- `a_bare_fusor_with_no_key_asks_for_one_then_opens_the_chat_on_a_real_terminal`: the three lines; a key typed at the first prompt, Enter at the other two; the chat reaches `ready (`; `credentials.json` is mode 0600 and holds the key; the key is in no output.
+- `a_bare_fusor_with_no_key_asks_for_one_then_opens_the_chat_on_a_real_terminal`: the three lines; a key typed at the first prompt, Enter at the other two; the chat reaches `Ready`; `credentials.json` is mode 0600 and holds the key; the key is in no output.
 - `ctrl_c_at_the_key_prompt_restores_the_terminal_and_exits_130`: at `Anthropic API key (Enter to skip):` the test writes byte 3. Exit 130. The terminal echoes again (`assert_restored`, and a line typed at the shell after it is shown).
 
 ### Task 25: the launch question
@@ -2189,7 +2189,7 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter.
 In `crates/fusor-tui/tests/terminal/models.rs`:
 
 - `a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal`: a folder trusted by `fusor trust`, one Anthropic key, `FUSOR_RIG_ASK_PAUSE_MS=0`. One Enter. The saved line; `settings.json` holds both models and keeps `launchBanner`; its mode is unchanged; the chat opens. A second launch asks nothing.
-- `two_enters_start_a_fresh_repository_and_neither_is_asked_again`: the release unit's promise, added here only if 1c-2 has merged; if not, 1c-2 adds it. A fresh repository, one key, nothing saved: Enter at the trust question, Enter at the defaults question, the chat. A second launch reaches `ready (` with no question.
+- `two_enters_start_a_fresh_repository_and_neither_is_asked_again`: the release unit's promise, added here only if 1c-2 has merged; if not, 1c-2 adds it. A fresh repository, one key, nothing saved: Enter at the trust question, Enter at the defaults question, the chat. A second launch reaches `Ready` with no question.
 
 ### Verifying 2b
 

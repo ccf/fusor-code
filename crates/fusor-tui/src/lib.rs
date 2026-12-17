@@ -16,6 +16,7 @@ mod highlight;
 mod landings;
 mod markdown;
 mod models;
+mod palette;
 mod panel;
 mod quit;
 mod render;
@@ -617,6 +618,8 @@ impl<B: Backend + Clone> Chat<B> {
             &deps.policy.fusor_dir,
             &deps.project_root,
         )));
+        let plan_provider =
+            (deps.provider.access() == fusor_provider::Access::Plan).then_some(cfg.model.provider);
         let status = Status {
             model: cfg.model.model.clone(),
             effort: serde_json::to_value(cfg.effort)
@@ -686,11 +689,12 @@ impl<B: Backend + Clone> Chat<B> {
                 }
                 // Prime the cursor's landing IDs without replaying old notices. The first
                 // frame and even an immediate /land or /quit see the restored state.
-                let (rows, _) = w.poll();
+                let rows = sup.task_rows();
+                app.status.delegating = sup.accepting_tasks();
                 for line in rows.iter().filter_map(|row| resume::task_note(sup, row)) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
-                app.panel.update(rows, std::time::SystemTime::now());
+                app.panel.restore(rows, &mut w.cursor, &log);
                 app.landings.update(sup.landings().list(), None);
                 if let Some(note) = app.landings.resume_note() {
                     app.transcript.note(&note);
@@ -730,6 +734,7 @@ impl<B: Backend + Clone> Chat<B> {
         let id = *session.id();
         app.ctl = Some(commands::Controls {
             model,
+            plan_provider,
             switch: session.model_switch(),
             providers,
             tool_cwd: session.tool_cwd(),
@@ -809,7 +814,8 @@ impl<B: Backend + Clone> Chat<B> {
             self.app.on_landings(list(d));
         }
         if let Some(w) = &mut self.watcher {
-            let (rows, notes) = w.poll();
+            let (rows, notes, accepting) = w.poll();
+            self.app.status.delegating = accepting;
             self.app.on_tasks(rows, notes);
         }
     }

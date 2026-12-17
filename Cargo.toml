@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "Apache-2.0"
@@ -16,19 +16,19 @@ clap = { version = "4.6.7", features = ["derive"] }
 # The TUI's terminal, the same version ratatui's backend uses.
 crossterm = "0.29.0"
 fastrand = "2.5.0"
-fusor-agent = { path = "crates/fusor-agent", version = "0.2.0" }
-fusor-code = { path = "crates/fusor-code", version = "0.2.0" }
-fusor-config = { path = "crates/fusor-config", version = "0.2.0" }
-fusor-git = { path = "crates/fusor-git", version = "0.2.0" }
-fusor-policy = { path = "crates/fusor-policy", version = "0.2.0" }
-fusor-protocol = { path = "crates/fusor-protocol", version = "0.2.0" }
-fusor-provider = { path = "crates/fusor-provider", version = "0.2.0" }
-fusor-sandbox = { path = "crates/fusor-sandbox", version = "0.2.0" }
-fusor-secrets = { path = "crates/fusor-secrets", version = "0.2.0" }
-fusor-store = { path = "crates/fusor-store", version = "0.2.0" }
-fusor-supervisor = { path = "crates/fusor-supervisor", version = "0.2.0" }
-fusor-tools = { path = "crates/fusor-tools", version = "0.2.0" }
-fusor-tui = { path = "crates/fusor-tui", version = "0.2.0" }
+fusor-agent = { path = "crates/fusor-agent", version = "0.3.0" }
+fusor-code = { path = "crates/fusor-code", version = "0.3.0" }
+fusor-config = { path = "crates/fusor-config", version = "0.3.0" }
+fusor-git = { path = "crates/fusor-git", version = "0.3.0" }
+fusor-policy = { path = "crates/fusor-policy", version = "0.3.0" }
+fusor-protocol = { path = "crates/fusor-protocol", version = "0.3.0" }
+fusor-provider = { path = "crates/fusor-provider", version = "0.3.0" }
+fusor-sandbox = { path = "crates/fusor-sandbox", version = "0.3.0" }
+fusor-secrets = { path = "crates/fusor-secrets", version = "0.3.0" }
+fusor-store = { path = "crates/fusor-store", version = "0.3.0" }
+fusor-supervisor = { path = "crates/fusor-supervisor", version = "0.3.0" }
+fusor-tools = { path = "crates/fusor-tools", version = "0.3.0" }
+fusor-tui = { path = "crates/fusor-tui", version = "0.3.0" }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
 # Envelope nonces from the OS CSPRNG.
 getrandom = "0.3.4"

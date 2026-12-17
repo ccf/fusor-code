@@ -446,9 +446,14 @@ async fn tree_moved_landing_can_be_applied_after_a_fresh_snapshot() {
     c.pump_until(|c| {
         c.app
             .panel
-            .lines(80, std::time::SystemTime::now())
+            .lines(
+                80,
+                c.app.panel.height(),
+                std::time::SystemTime::now(),
+                &c.app.palette(),
+            )
             .iter()
-            .any(|l| l.spans.iter().any(|s| s.content.contains("running")))
+            .any(|l| l.spans.iter().any(|s| s.content.contains("Running")))
     })
     .await;
     fs::write(fx.user.join("done.txt"), "mine\n").unwrap();

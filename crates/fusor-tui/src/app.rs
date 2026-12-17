@@ -24,7 +24,7 @@ use crate::commands::{self, Controls};
 use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::models;
-use crate::status::{Status, pack};
+use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
 
@@ -60,6 +60,7 @@ pub struct App {
     pub spark: (char, Color),
     pub true_colour: bool,
     pub colour_enabled: bool,
+    pub light_background: bool,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
     /// it stops; shown in the transcript then, so they never split its answer.
     steer: Arc<Steering>,
@@ -156,6 +157,7 @@ impl App {
             spark: banner::spark(Duration::ZERO),
             true_colour: banner::true_colour(),
             colour_enabled: banner::colour_enabled(),
+            light_background: banner::light_background(),
             steer,
             interrupt,
             interrupting: false,
@@ -362,7 +364,7 @@ impl App {
                 }
             }
             KeyCode::Char('x') if ctrl => self.chord = true,
-            KeyCode::Char('s') if ctrl && chord => self.send_now(),
+            KeyCode::Char('s') if ctrl && chord => self.submit(true),
             // A terminal in raw mode reports Ctrl+J as itself, not as Enter.
             KeyCode::Char('j') if ctrl => self.editor.insert('\n'),
             KeyCode::Char('a') if ctrl => self.editor.home(),
@@ -377,8 +379,7 @@ impl App {
             }
             KeyCode::BackTab => commands::cycle_mode(self),
             // Where the terminal reports it.
-            KeyCode::Enter if ctrl => self.send_now(),
-            KeyCode::Enter => self.submit(),
+            KeyCode::Enter => self.submit(ctrl),
             KeyCode::Esc if self.busy => self.interrupt(),
             KeyCode::Backspace => self.editor.backspace(),
             KeyCode::Delete => self.editor.delete(),
@@ -407,27 +408,6 @@ impl App {
         }
     }
 
-    /// Ctrl+X Ctrl+S: while the lead works, interrupts it and sends the message once it has
-    /// stopped; while it is idle, sends as Enter does.
-    fn send_now(&mut self) {
-        if !self.busy {
-            self.submit();
-            return;
-        }
-        // One replacement at a time: a second would overwrite the first after both left the
-        // editor.
-        if self.send_after.is_some() {
-            self.notice = Some("a message is already waiting for the interrupt".into());
-            return;
-        }
-        let Some(text) = self.checked() else {
-            return;
-        };
-        self.history.push(&text, &mut self.editor);
-        self.send_after = Some(text);
-        self.interrupt();
-    }
-
     /// The messages sent while the lead works that it has not taken yet.
     pub fn queued(&self) -> Vec<String> {
         self.steer.pending()
@@ -435,16 +415,16 @@ impl App {
 
     /// Sends `text` to the idle lead. The first message, the session's prompt, shows at once;
     /// every later one shows when the request that carries it is built.
-    fn send(&mut self, text: String) {
+    fn send(&mut self, text: String) -> bool {
         if self.user.send(UserInput::Message(text.clone())).is_err() {
             self.notice = Some("the session has ended".into());
-            return;
+            return false;
         }
         if !std::mem::replace(&mut self.started, true) {
             self.transcript.user(&text);
         }
         self.busy = true;
-        self.panel.prompt_sent();
+        true
     }
 
     /// The supervisor's task rows and the labelled rows its journal gave since the last
@@ -782,11 +762,9 @@ impl App {
                 self.interrupting = false;
                 self.interrupt.clear();
                 self.steer.resumed();
-                // The messages sent while it worked went to the supervisor's journal as they
-                // were sent (Ruling T7): they reach the lead now, with a send-now's after them.
+                // Keep the replacement after any messages already queued for the lead.
                 if let Some(text) = self.send_after.take() {
                     self.steer.push(text);
-                    self.panel.prompt_sent();
                 }
                 self.busy = self.steer.will_resume();
             }
@@ -931,19 +909,34 @@ impl App {
         }
     }
 
-    /// Enter: sends the message to an idle lead, or queues it for the next tool boundary
-    /// while the lead works (Ruling T7).
-    fn submit(&mut self) {
+    /// Enter queues a prompt while the lead works. Ctrl+Enter or Ctrl+X
+    /// Ctrl+S interrupts first and delivers the replacement after the pause.
+    fn submit(&mut self, interrupt: bool) {
+        if self.busy && interrupt && self.send_after.is_some() {
+            self.notice = Some("a message is already waiting for the interrupt".into());
+            return;
+        }
         let Some(text) = self.checked() else {
             return;
         };
-        self.history.push(&text, &mut self.editor);
-        if self.busy {
-            self.steer.push(text);
-            self.panel.prompt_sent();
-        } else {
-            self.send(text);
+        // Snapshot at submission, before saving history or waiting for the
+        // lead. A later delivery must not dismiss a newly finished task.
+        if let Some(sup) = self.ctl.as_ref().and_then(|ctl| ctl.sup.as_ref()) {
+            self.panel
+                .update(sup.task_rows(), std::time::SystemTime::now());
         }
+        self.history.push(&text, &mut self.editor);
+        if !self.busy {
+            if !self.send(text) {
+                return;
+            }
+        } else if interrupt {
+            self.send_after = Some(text);
+            self.interrupt();
+        } else {
+            self.steer.push(text);
+        }
+        self.panel.prompt_sent();
     }
 
     /// The editor's message, if it can be sent: a `/` command runs instead, nothing is sent
@@ -1038,75 +1031,62 @@ impl App {
         commands::popup(self.editor.text())
     }
 
-    /// The status line's text, on one row.
-    #[cfg(test)]
-    pub fn status_line(&self) -> String {
-        self.status_parts().join(" · ")
+    /// Whether y and Esc answer a task on the current prompt.
+    pub(crate) fn task_approval_keys(&self) -> bool {
+        self.approvals.task_waiting()
+            && matches!(self.prompt, PromptInput::Choosing | PromptInput::No)
+            && !self.guarded(Instant::now())
     }
 
-    /// The status line in rows of at most `width` columns, broken between its parts.
-    pub fn status_rows(&self, width: u16) -> Vec<String> {
-        pack(&self.status_parts(), usize::from(width))
-    }
-
-    /// What the chat is doing, then the session's facts.
-    fn status_parts(&self) -> Vec<String> {
-        let mut parts = vec![self.state()];
-        if let Some(ctl) = &self.ctl {
-            let model = models::name(&ctl.model);
-            let next = ctl
-                .waiting()
-                .map(|m| format!("{} {}", models::name(&m), ctl.change_time(&m)));
-            parts.extend(self.status.facts(&model, next.as_deref()));
-        } else {
-            parts.extend(self.status.facts(&self.status.model, None));
-        }
-        parts
-    }
-
-    /// Prompts and the file picker replace the lead's status, including its spark.
-    fn status_hint(&self) -> Option<&'static str> {
+    /// State and keyboard hints that replace the lead's status and spark.
+    pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {
             return Some(match self.prompt {
-                _ if self.guarded(Instant::now()) => "(keys active in a moment)",
-                PromptInput::Choosing => "waiting for your answer",
-                PromptInput::No => "No: Enter sends it · Tab adds a comment",
-                PromptInput::Comment(_) => "type why, Enter sends · Esc goes back",
-                PromptInput::Lasting { .. } => {
-                    "don't ask again: Enter sends · Tab changes the scope · Esc goes back"
+                _ if self.guarded(Instant::now()) => {
+                    &[("", "(keys active in a moment)"), ("", "Wait")]
                 }
+                PromptInput::Choosing => &[("Waiting for your answer", ""), ("Waiting", "")],
+                PromptInput::No => &[
+                    ("No:", " Enter sends it · Tab adds a comment"),
+                    ("No:", " Enter sends · Tab comment"),
+                    ("", "Enter no · Tab comment"),
+                    ("", "Enter no"),
+                    ("No:", ""),
+                ],
+                PromptInput::Comment(_) => &[
+                    ("", "Type why, Enter sends · Esc goes back"),
+                    ("", "Enter sends · Esc back"),
+                    ("", "Esc back"),
+                ],
+                PromptInput::Lasting { .. } => &[
+                    (
+                        "Don't ask again:",
+                        " Enter sends · Tab changes the scope · Esc goes back",
+                    ),
+                    ("", "Tab scope · Enter yes · Esc back"),
+                    ("", "Tab scope Enter yes Esc back"),
+                    ("", "Enter yes · Esc back"),
+                    ("", "Esc back"),
+                ],
             });
         }
         if let Some(s) = crate::quit::state(self) {
             return Some(s);
         }
         if self.files.open() {
-            return Some("↑↓ select · Tab or Enter inserts · Esc closes");
+            return Some(&[
+                ("", "↑↓ select · Tab or Enter inserts · Esc closes"),
+                ("", "↑↓ pick Tab/Enter add Esc back"),
+                ("", "Tab/Enter insert · Esc close"),
+                ("", "Tab add · Esc close"),
+                ("", "Esc close"),
+            ]);
         }
         None
     }
 
     pub fn shows_spark(&self) -> bool {
-        self.busy && self.status_hint().is_none()
-    }
-
-    /// What the chat is doing, or the keys of the prompt on screen.
-    fn state(&self) -> String {
-        if let Some(hint) = self.status_hint() {
-            return hint.to_owned();
-        }
-        let state = match (self.quitting, self.busy) {
-            (true, true) => "quitting after this turn",
-            (true, false) => "quitting",
-            (false, true) if self.interrupting => "interrupting…",
-            (false, true) => "working (Esc or Ctrl+C interrupts · Enter queues)",
-            (false, false) => "ready (/help for commands)",
-        };
-        if self.busy {
-            format!("{} {state}", self.spark.0)
-        } else {
-            state.to_owned()
-        }
+        self.busy && self.status_hints().is_none()
     }
 }
 

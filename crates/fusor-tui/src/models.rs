@@ -676,7 +676,7 @@ fn separated(n: u64) -> String {
     digits
 }
 
-fn shorten(text: &str, width: usize) -> String {
+pub(crate) fn shorten(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_owned();
     }
@@ -696,7 +696,7 @@ fn shorten(text: &str, width: usize) -> String {
 }
 
 /// `shorten` for a line of spans, which keep their styles.
-fn fit(line: Line<'static>, width: usize) -> Line<'static> {
+pub(crate) fn fit(line: Line<'static>, width: usize) -> Line<'static> {
     if line.width() <= width {
         return line;
     }
@@ -1301,8 +1301,12 @@ pub(crate) fn render(app: &App, frame: &mut Frame) -> Option<u16> {
         p.visible_groups(ctl, waiting.as_ref())
     });
     let height = height.min(area.height);
-    let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
-    panel.truncate(usize::from(area.height - height));
+    let panel = app.panel.lines(
+        area.width,
+        area.height - height,
+        std::time::SystemTime::now(),
+        &app.palette(),
+    );
     draw_lines(&panel, frame.buffer_mut());
     let rect = Rect {
         y: area.y + panel.len() as u16,

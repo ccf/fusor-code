@@ -166,7 +166,7 @@ A record served by a key has `None`, and the field is not written. So a metered 
 | `fusor stats --json` | `models`, `providers`, `total` as today | `plan_models`: per model, `"billing": "plan"`, the tally, no `cost_usd` key |
 | `Sidekick spend`, `Wasted spend`, `Compactions … cost` in `fusor stats` (`stats.rs:924`, `936`, `948`) | Metered records only. With a plan record, each figure is followed by ` metered`: `Sidekick spend: 0.10 metered`, `Wasted spend: 0 metered`, `Compactions: 1, 0 failed, cost 0 USD metered`. `unknown` and `n/a (no delegation)` are not followed by it | Not there. The plan line above names these lines |
 | `spend so far:` in `/cost` and `/status`, and the status line (`status.rs:76` to `80`) | `$0.42` when the meter has seen no plan attempt. Otherwise `$0.42 metered`, and `$0.00 metered` for a session whose plan attempts all failed | The count is on the cost line, which `/cost` prints under it |
-| The task panel's row (`panel.rs:138` to `146`) | `$0.1200` | `plan` when the step spent nothing and sent a request on the plan, failed or not; `$0.1200 + plan` when it did both |
+| The task list's spend when space allows | `$0.1200` | `Plan` when the step spent nothing and sent a request on the plan, failed or not. `$0.1200 + Plan` when it did both |
 | `Delegate status` to the lead (`supervisor.rs:3207` to `3233`) | `step_spend_usd` | Also `"on_plan": true`, only when the step sent a request on the plan |
 | The session picker (`fusor-tui/src/resume.rs:516` to `519`) | `$0.42`. The figure is the lead's own spend: its sidekicks' is not in it, as today | `$0.42 metered` when the run has plan work anywhere: a marked record in the lead's log or in the log of any sidekick session of that lead. So the picker qualifies the figure for the same sessions whose status line and `/cost` say `metered` once resumed. A lead whose costs are too large to add shows `unknown`, as an unpriced one does |
 | The end-of-run notes (`headless.rs:1074` to `1154`) | No dollar figure today | None |
@@ -340,7 +340,7 @@ When it is not offered, `k` is a stray key.
 
 - **The transcript note,** written each time `k` opens the confirmation: `Use your OpenAI API key for the rest of this session? It is metered: OpenAI bills the key per token, and dollar budgets count it. For a lasting change set providers.openai.auth to "apiKey" in ~/.fusor/settings.json.` A note wraps and scrolls with the transcript, so it is whole at any width.
 - **The row,** short enough for one line at 40 columns: `Use your API key, metered?  [y]es [n]o` (38 characters). This row is one line, and it holds the word `metered`.
-- **A short row is not enough.** The live region drops what does not fit from its top (`render_bottom`, `render.rs:368` to `371`). The task panel is sized first and may take every row above the draft but one (`panel_capacity`, lines 70 to 78 and 201 to 206; the control rows get what is left, line 231). With the panel full and a held landing's row wrapped to two lines, a row placed above the landing's is the first one dropped, whatever its length.
+- **A short row is not enough.** The live region drops what does not fit from its top (`render_bottom`). The task list below the status rows can leave just one control row above the draft. With the list full and a held landing's row wrapped to two lines, a row placed above the landing's is the first one dropped, whatever its length.
 - **So room is reserved, and the keys follow the screen** (D30).
   - While the confirmation is open, its lines are counted before the status, the draft, the panel and the other control rows are sized, and they are drawn in rows of their own, directly above the draft. Nothing can push them out but a window too small to hold them.
   - **`y` confirms only while the confirmation's row is drawn.** The chat keeps one flag: the last frame drew every line of the row, and nothing has changed the window since. The draw sets it. Opening the confirmation, a resize and the start of the next draw clear it. A `y` pressed while it is clear is swallowed: it confirms nothing and does not reach the draft.
@@ -1031,11 +1031,11 @@ pub(crate) struct PlanState {
 - `RunReport.plan_access: Option<PlanStopReport>`, from `plan_access.report()`, and `RunReport.plan_paused: Vec<TaskId>`, the tasks in `paused` whose `Task.on_plan` is true. `needs_you` does not read either. `from_journal` (147 to 164) leaves both empty: a session read from its journal alone has no live stop.
 - `TaskRow.on_plan: bool`, true when the step's meter `has_plan()`. `status` adds `"on_plan": true` under the same condition, and no key otherwise. The flag is set by 4e for every plan attempt, failed ones too; until 4e it is set only by the fold below and by tests.
 - The fold (`resume.rs:428` to `433`): when a child session's log `has_plan_records`, the task's share is marked with `mark_plan`.
-- `panel.rs`, `line`: the spend text is `plan` when `on_plan` and the spend is zero, `$0.1200 + plan` when `on_plan` and it is not, and today's otherwise.
+- In `panel.rs` the spend text is `Plan` for a step covered entirely by the plan, `$0.1200 + Plan` for a mix, and just the dollar amount for metered work. A narrow row drops the spend.
 
 **Tests.**
 
-- `a_plan_task_row_shows_plan_not_dollars`, in `panel/tests.rs`, with its `row` helper (line 52): a row with `on_plan` and no spend holds `plan` and no `$`; with spend `0.12` it holds `$0.1200 + plan`; without `on_plan` it is the text of `a_row_shows_id_title_state_model_spend_and_time` (line 72).
+- `a_plan_task_row_shows_plan_not_dollars` in `panel/tests.rs` checks that a row with `on_plan` and no spend holds `Plan` and no `$`. With spend `0.12` it holds `$0.1200 + Plan`. Without `on_plan` it shows only the dollar amount for spend.
 - `a_restored_plan_step_keeps_its_mark`, in `tests/plan_access.rs`: after a restart from the journal, the row of a task whose session log has a marked turn has `on_plan`. The integrator's. **Found while building 4a:** the test also asserts the restored share's dollars, and the marked turn in that log carries a cost that is not zero (`9.99`, central design, 8), so a fold that counts the marked record shows in the share.
 
 **Run:** `cargo test --locked -p fusor-tui --lib -- a_plan_task_row a_row_shows`.
@@ -1791,7 +1791,7 @@ The last command prints nothing.
   - Drawn at 40 columns and ten rows (`LIVE_HEIGHT`, line 19): one drawn row reads `Use your API key, metered?  [y]es [n]o`, whole, and it is the row directly above the draft. `confirm_fits` is true.
   - The same at 40 columns and every height from 3 to 16, the height a delegating chat's live region has (`LIVE_HEIGHT` and `MAX_ROWS`): the row is drawn whole each time.
   - Drawn at 40 columns and ten rows with the row left out of the app, for contrast, nothing holds `[y]es`.
-  - **It fails first.** With the confirmation's lines put above the landing's and nothing reserved, as 4f draws the plain row, the frame at ten rows does not hold `[y]es`: the panel takes all but one row above the draft and the landing's last line takes that one.
+  - **It fails first.** With the confirmation's lines put above the landing's and nothing reserved, as 4f draws the plain row, the frame at ten rows does not hold `[y]es`. The task list below the status rows leaves one row above the draft and the landing's last line takes that one.
   - The transcript holds the full confirmation note, and wrapped at 40 columns every word of it is there.
   - With no drawing: the row's text is at most 40 characters and holds `metered`.
 - `confirm_fits_says_what_the_draw_does`, in `render.rs`'s tests. For each width of 20, 30, 38, 40 and 80, each height from 1 to 16, with no task, three tasks and eight, with and without a held landing, and with a draft of one line and of three: `confirm_fits` is true exactly when the drawn frame holds every line of the wrapped confirmation, whole, in order, on rows that follow one another. The test asserts that both answers occur: at 20 columns the row wraps, and some heights cannot hold it.

@@ -141,33 +141,30 @@ fn status_line_shows_mode_spend_and_sandbox_off() {
     let line = a.status_line();
     for part in [
         "claude-opus-5-5",
-        "medium",
-        "context 25%",
-        "$0.50",
-        "mode: acceptEdits",
-        "delegation: on",
-        "sandbox: off (not in this build)",
+        "Effort: Medium",
+        "Context: 25%",
+        "Cost: $0.50",
+        "Mode: Accept edits",
+        "Delegation: On",
+        "Sandbox: Off",
     ] {
         assert!(line.contains(part), "{part}: {line}");
     }
-    assert!(!line.contains("auto reviewer"), "{line}");
+    assert!(line.contains("Auto reviewer: Off"), "{line}");
     // `auto` has no reviewer in this build (Ruling T1).
     status.mode = PermissionMode::Auto;
     status.delegating = false;
     let (a, _rx) = app(status);
     let line = a.status_line();
-    assert!(
-        line.contains("auto reviewer: not available, asks come to you"),
-        "{line}"
-    );
-    assert!(line.contains("delegation: off"), "{line}");
-    // At 80 columns nothing is cut: the line wraps onto a second row at a separator.
+    assert!(line.contains("Auto reviewer: Off"), "{line}");
+    assert!(line.contains("Delegation: Off"), "{line}");
+    // At 80 columns all the facts fit on two rows.
     let rows = a.status_rows(80);
     assert!(
         rows.len() > 1 && rows.iter().all(|r| r.chars().count() <= 80),
         "{rows:?}"
     );
-    assert!(rows.concat().contains("sandbox: off (not in this build)"));
+    assert!(rows.concat().contains("Sandbox: Off"));
 }
 
 #[tokio::test]
@@ -1064,7 +1061,7 @@ async fn permissions_command_switches_the_leads_mode() {
     let mut c = chat(l);
     c.send("/permissions plan");
     assert_eq!(overlay.apply(&policy, None).mode, PermissionMode::Plan);
-    assert!(c.live_region().contains("mode: plan"), "{}", c.screen());
+    assert!(c.live_region().contains("Mode: Plan"), "{}", c.screen());
     // The modes that skip asking come only from the command line (Ruling T11).
     c.send("/permissions bypassPermissions");
     assert!(
@@ -1227,7 +1224,7 @@ async fn shift_tab_cycles_default_accept_edits_plan() {
     // A journal with only mode changes has no supervisor or landings.
     assert_eq!(crate::landings::journal_lines(&e.store, &c.id), None);
     assert!(
-        c.live_region().contains("mode: acceptEdits"),
+        c.live_region().contains("Mode: Accept edits"),
         "{}",
         c.screen()
     );

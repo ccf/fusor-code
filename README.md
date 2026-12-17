@@ -9,8 +9,8 @@ frontier lead model plans the work, reviews the results and talks to you. A chea
 sidekick model does the legwork: searching, editing and running the tests.
 
 > [!NOTE]
-> Fusor is at version 0.3, an early release for macOS and Linux. Lines marked
-> <sup>soon</sup> describe what is being built now. See [Status](#status).
+> Fusor is at version 0.3.0, an early release for macOS and Linux. Lines marked
+> <sup>soon</sup> describe planned features. See [Status](#status).
 
 ## Install
 
@@ -45,7 +45,7 @@ tar -xzf fusor-*.tar.gz fusor && mkdir -p ~/.local/bin && mv fusor ~/.local/bin/
 ```
 
 Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, with glibc
-2.35 or later. On other platforms, build with Cargo.
+2.35 or later. On other macOS or Linux systems, build with Cargo.
 
 ## Why Fusor
 
@@ -100,8 +100,8 @@ Fusor asks for what it needs: a key if it finds none, and which models to use.
   rather than trusting the sidekick's account, and the lead must accept the result before it
   merges. The lead can override a failed check, but the work then waits for you before it
   lands. The lead can also take a task back and finish it itself.
-- **A landing** is merged work on its way into your tree. In a chat, each accepted merge
-  lands as soon as it merges. In an unattended run, final checks run on everything first.
+- **A landing** is merged work on its way into your tree. In a chat, Fusor queues a landing
+  for each merge. In an unattended run, final checks run on everything first.
   A landing can be held for you to look at, and reverted afterwards.
 
 Why two models rather than one, what stays with you, how cost is counted and how to choose
@@ -175,8 +175,8 @@ With only an OpenAI key, GPT-6 Luna can work alone. Name your own models with `-
 
 <kbd>Enter</kbd> sends, <kbd>Ctrl+J</kbd> starts a new line, <kbd>Esc</kbd> interrupts,
 <kbd>Shift+Tab</kbd> switches the permission mode and <kbd>Ctrl+O</kbd> switches tool output between
-collapsed and full. `fusor --continue` continues the last session started in the folder, and
-`fusor --resume` lets you pick one.
+collapsed and full. `fusor --continue` continues the latest session in this project that
+received a prompt, and `fusor --resume` lets you pick one.
 
 ## Unattended runs
 
@@ -198,7 +198,7 @@ held landing. Every exit code, the flags and the JSON result are in
 ```sh
 fusor land list                  # this repo's landings and their state
 fusor land apply 3f9c2a71b0de/L1 # land one that was held
-fusor land revert                # undo the newest landing not yet reverted
+fusor land revert                # undo the newest unreverted landing if only one session has any
 ```
 
 More in [Landings](docs/landings.md).
@@ -226,18 +226,19 @@ configuration skipped, refused or does not support yet.
 ## Security
 
 This build has no operating-system sandbox. Commands the agent runs start without your
-provider keys in their environment, and `.fusorignore` keeps listed paths out of every
-tool and every task checkout. A project's settings cannot change where your code is sent,
+provider keys in their environment. `.fusorignore` keeps listed paths out of file tools
+and task checkouts, but a shell script can still read them.
+A project's settings cannot change where your code is sent,
 and its allow rules apply only once you trust the project. Read
 [Security notes](docs/security-notes.md) for what these do and do not protect against, and
 [SECURITY.md](SECURITY.md) to report a flaw.
 
 ## Status
 
-The current release is 0.3.0: interactive chat, unattended runs, delegation and landings,
-on macOS on Apple silicon and on Linux. On a first run it asks for a key and default models,
-and it remembers a folder once you trust it. Lines marked <sup>soon</sup> are not in a
-release yet.
+The current release is 0.3.0. It supports interactive chat, unattended runs, delegation
+and landings on macOS on Apple silicon and on Linux. On a first run, Fusor asks for a
+key if it finds none and offers default models when a pair can run. You can choose
+to have it remember a trusted folder. Lines marked <sup>soon</sup> are not in a release yet.
 
 Only the Anthropic path has been run against a live key so far; the OpenAI and OpenRouter
 paths are covered only by tests against a mock server. Expect breaking changes between 0.x
