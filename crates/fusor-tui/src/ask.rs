@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsFd;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -13,29 +14,86 @@ use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::{Terminal, TerminalOptions, Viewport};
+use unicode_width::UnicodeWidthChar;
 
 use crate::Input;
 use crate::approvals::PAUSE;
 
+/// A character that draws nothing, or only moves or reorders what is drawn: Unicode's
+/// Default_Ignorable_Code_Point set (the direction marks are in it), the line and
+/// paragraph separators, the interlinear annotation marks and the blank braille pattern.
+fn invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 fn safe_char(ch: char) -> char {
-    if ch.is_control()
-        || matches!(ch, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    {
+    if ch.is_control() || invisible(ch) {
         '?'
     } else {
         ch
     }
 }
 
-/// Show folder-controlled text without terminal controls or direction marks.
-/// Paths are never shortened.
+/// A combining mark, as the width table has it: a character that takes no column of its
+/// own. The conjoining Hangul vowels and finals take none either, and are letters.
+fn mark(ch: char) -> bool {
+    ch.width() == Some(0) && !matches!(ch, '\u{1160}'..='\u{11ff}' | '\u{d7b0}'..='\u{d7ff}')
+}
+
+/// Show folder-controlled text without terminal controls, direction marks or characters
+/// that draw nothing. Paths are never shortened.
 pub fn shown_safely(text: &str) -> String {
     text.chars().map(safe_char).collect()
 }
 
-/// As for a path, but show at most 80 characters of a rule.
+/// How many characters of a rule are shown before Fusor's own marker.
+const RULE_SHOWN: usize = 80;
+
+/// As for a path, with two more rules, so a rule never looks shorter than it is.
+///
+/// - At most one combining mark shows after a character. A mark that follows another
+///   mark becomes `?`, so a stack of accents takes a column for each.
+/// - At most 80 characters are shown, counted after the replacements above. A longer
+///   rule ends with `… (+N more)`, where N is how many characters are not shown.
+///
+/// Two cut rules of the same length that differ only in the part not shown still draw
+/// the same. Showing the whole rule on request is a later part's work.
 pub fn shown_rule(text: &str) -> String {
-    text.chars().take(80).map(safe_char).collect()
+    let mut after_mark = false;
+    let safe: Vec<char> = text
+        .chars()
+        .map(safe_char)
+        .map(|ch| {
+            let stacked = mark(ch) && after_mark;
+            after_mark = mark(ch);
+            if stacked { '?' } else { ch }
+        })
+        .collect();
+    let mut shown: String = safe.iter().take(RULE_SHOWN).collect();
+    if let Some(more) = safe.len().checked_sub(RULE_SHOWN).filter(|&n| n > 0) {
+        shown.push_str(&format!("… (+{more} more)"));
+    }
+    shown
 }
 
 pub struct Question {
@@ -76,6 +134,11 @@ impl Question {
             .is_some_and(|row| row.not_offered.is_none())
     }
 
+    /// The rows, their detail lines, one blank line and the footer.
+    fn height(&self) -> usize {
+        self.rows.len() + self.rows.iter().filter(|r| r.detail.is_some()).count() + 2
+    }
+
     fn lines(&self, fits: bool) -> Vec<Line<'static>> {
         if !fits {
             return vec![Line::from("Make the window taller to answer.")];
@@ -111,7 +174,9 @@ impl Question {
 /// Key handling with the clock and the events supplied by the caller.
 pub struct Asking {
     question: Question,
-    drawn: Instant,
+    // The pause runs from here: the draw that first showed the rows, or the last key
+    // that arrived inside the pause.
+    quiet: Instant,
     pause: Duration,
     burst: Duration,
     last: Option<Instant>,
@@ -119,6 +184,10 @@ pub struct Asking {
     held: VecDeque<(Instant, KeyCode)>,
     // Answer only while the last draw showed the rows.
     fits: Cell<bool>,
+    // A draw has shown the rows after one that could not. Nobody has read them yet.
+    grown: Cell<bool>,
+    // The rows did not fit because a line is wider than the window.
+    narrow: Cell<bool>,
 }
 
 #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -140,23 +209,39 @@ impl Asking {
         let burst = rig_duration("FUSOR_RIG_ASK_BURST_MS", burst);
         Self {
             question,
-            drawn,
+            quiet: drawn,
             pause,
             burst,
             last: None,
             held: VecDeque::new(),
             fits: Cell::new(true),
+            grown: Cell::new(false),
+            narrow: Cell::new(false),
+        }
+    }
+
+    /// Call after each draw. When that draw showed the rows after one that could not,
+    /// the pause starts again and a key held from before is dropped. `on_event` and
+    /// `on_tick` do the same with their own clock if the caller has not.
+    pub fn settle(&mut self, now: Instant) {
+        if self.grown.take() {
+            self.quiet = now;
+            self.held.clear();
         }
     }
 
     pub fn on_event(&mut self, event: &Event, now: Instant) -> Step {
-        if let Event::Key(key) = event
-            && key.kind != KeyEventKind::Release
-            && key.code == KeyCode::Char('c')
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-        {
-            return Step::Done(Answer::Interrupt);
+        if let Event::Key(key) = event {
+            // A release is not something the person did to the question. It neither
+            // voids the press it follows nor counts as an event before the next one.
+            if key.kind == KeyEventKind::Release {
+                return Step::Wait;
+            }
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return Step::Done(Answer::Interrupt);
+            }
         }
+        self.settle(now);
 
         // Count even a discarded event, so a burst of three cannot leave its last key.
         let close = self
@@ -168,12 +253,16 @@ impl Asking {
         match event {
             Event::Resize(..) => return Step::Redraw,
             Event::Paste(_) => self.held.clear(),
+            // Every key inside the pause restarts it, as the chat's prompts do, so neither
+            // a held key nor a line typed across the draw answers. A repeat is a held
+            // key whenever it comes: it answers nothing and the pause starts again.
             Event::Key(key)
-                if key.kind != KeyEventKind::Release
-                    && now.duration_since(self.drawn) >= self.pause
-                    && !close
-                    && (self.fits.get() || key.code == KeyCode::Esc) =>
+                if key.kind != KeyEventKind::Press
+                    || now.saturating_duration_since(self.quiet) < self.pause =>
             {
+                self.quiet = now;
+            }
+            Event::Key(key) if !close && (self.fits.get() || key.code == KeyCode::Esc) => {
                 self.held.push_back((now, key.code));
             }
             _ => {}
@@ -182,6 +271,7 @@ impl Asking {
     }
 
     pub fn on_tick(&mut self, now: Instant) -> Step {
+        self.settle(now);
         let Some((_, key)) = self
             .held
             .pop_front_if(|(t, _)| now.duration_since(*t) >= self.burst)
@@ -211,21 +301,59 @@ impl Asking {
         }
     }
 
+    /// Whether a window of this size shows every row whole. A line wider than the
+    /// window would be clipped, so it counts as not fitting.
+    pub fn fits(&self, width: u16, height: u16) -> bool {
+        let tall = usize::from(height) >= self.question.height();
+        let wide = self
+            .question
+            .lines(true)
+            .iter()
+            .all(|line| line.width() <= usize::from(width));
+        self.narrow.set(tall && !wide);
+        tall && wide
+    }
+
     /// Draw the live region and remember whether the person can see the rows.
     pub fn lines(&self, fits: bool) -> Vec<Line<'static>> {
-        self.fits.set(fits);
+        if !self.fits.replace(fits) && fits {
+            self.grown.set(true);
+        }
+        if !fits && self.narrow.get() {
+            return vec![Line::from("Make the window wider to answer.")];
+        }
         self.question.lines(fits)
+    }
+}
+
+/// Give the terminal back on every way out of `ask`, a dropped future too.
+struct Leave;
+
+impl Drop for Leave {
+    fn drop(&mut self) {
+        crate::leave(false);
+    }
+}
+
+// Events::drop bounds its wait for the reader. Wait as long here, and never race a
+// previous reader that is still in a read.
+fn lock_reader(reading: &Mutex<()>, wait: Duration) -> io::Result<MutexGuard<'_, ()>> {
+    let start = Instant::now();
+    loop {
+        match reading.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return Err(io::Error::other("terminal reader still busy")),
+        }
     }
 }
 
 // The cursor query that places an inline viewport can itself consume waiting bytes.
 // Drain before the query, with no buffered read-ahead into a later cooked prompt.
 fn drain(input: &Input) -> io::Result<()> {
-    // Events::drop bounds its wait. Don't race a previous reader stuck in a read.
-    let _guard = input
-        .reading
-        .try_lock()
-        .map_err(|_| io::Error::other("terminal reader still busy"))?;
+    let _guard = lock_reader(&input.reading, crate::READER_WAIT)?;
     let stdin = io::stdin();
     let mut fd = std::fs::File::from(stdin.as_fd().try_clone_to_owned()?);
     while fusor_tools::poll_input(&stdin, Duration::ZERO)? {
@@ -236,19 +364,30 @@ fn drain(input: &Input) -> io::Result<()> {
     Ok(())
 }
 
+/// One draw. Returns the window's size as the draw saw it.
+fn draw(
+    term: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    asking: &mut Asking,
+) -> io::Result<ratatui::layout::Size> {
+    let drawn = term.draw(|frame| {
+        let area = frame.area();
+        let fits = asking.fits(area.width, area.height);
+        frame.render_widget(Paragraph::new(asking.lines(fits)), area);
+    })?;
+    let size = drawn.area.as_size();
+    asking.settle(Instant::now());
+    Ok(size)
+}
+
 async fn read_answer(
     term: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    height: u16,
     question: Question,
     input: &mut Input,
 ) -> io::Result<Answer> {
-    let first = term.draw(|frame| {
-        let area = frame.area();
-        frame.render_widget(Paragraph::new(question.lines(area.height >= height)), area);
-    })?;
     let mut asking = Asking::new(question, Instant::now());
-    let mut size = first.area.as_size();
-    asking.fits.set(first.buffer.area.height >= height);
+    let mut size = draw(term, &mut asking)?;
+    // The pause runs from the first draw, whatever it showed.
+    asking.quiet = Instant::now();
     let mut events = input.events();
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -270,13 +409,7 @@ async fn read_answer(
         match step {
             Step::Done(answer) => return Ok(answer),
             Step::Wait => {}
-            Step::Redraw => {
-                let drawn = term.draw(|frame| {
-                    let area = frame.area();
-                    frame.render_widget(Paragraph::new(asking.lines(area.height >= height)), area);
-                })?;
-                size = drawn.area.as_size();
-            }
+            Step::Redraw => size = draw(term, &mut asking)?,
         }
     }
 }
@@ -287,7 +420,9 @@ pub async fn ask(question: Question, input: &mut Input) -> io::Result<Answer> {
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         return Ok(Answer::Interrupt);
     }
-    let answer = async {
+    // Dropped after the block below, or with this future if the caller drops it.
+    let _leave = Leave;
+    async {
         let mut stdout = io::stdout();
         for line in &question.text {
             writeln!(stdout, "{line}")?;
@@ -296,8 +431,7 @@ pub async fn ask(question: Question, input: &mut Input) -> io::Result<Answer> {
         stdout.flush()?;
         crate::enter()?;
         drain(input)?;
-        let details = question.rows.iter().filter(|r| r.detail.is_some()).count();
-        let height = u16::try_from(question.rows.len() + details + 2)
+        let height = u16::try_from(question.height())
             .map_err(|_| io::Error::other("too many rows in question"))?;
         let mut term = Terminal::with_options(
             CrosstermBackend::new(stdout),
@@ -305,7 +439,7 @@ pub async fn ask(question: Question, input: &mut Input) -> io::Result<Answer> {
                 viewport: Viewport::Inline(height),
             },
         )?;
-        let result = read_answer(&mut term, height, question, input).await;
+        let result = read_answer(&mut term, question, input).await;
         // Erase the live region even if reading or drawing failed.
         let top = term.get_frame().area().as_position();
         term.set_cursor_position(top)?;
@@ -314,9 +448,7 @@ pub async fn ask(question: Question, input: &mut Input) -> io::Result<Answer> {
         io::stdout().flush()?;
         result
     }
-    .await;
-    crate::leave(false);
-    answer
+    .await
 }
 
 #[cfg(test)]

