@@ -2063,6 +2063,7 @@ impl Rig {
         } else {
             "ready ("
         };
+        let env = &[env, &[("FUSOR_RIG_SKIP_KEYS", "1")]].concat();
         Self::start_command(pair, socket, home, project, cmd, env, first)
     }
 

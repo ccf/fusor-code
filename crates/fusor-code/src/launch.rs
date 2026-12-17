@@ -560,7 +560,7 @@ async fn prepare_resuming(
 
     // The keys decide the default pairing, so they are found first: the environment's,
     // then the credentials file's (Ruling P8).
-    let (keys, scanner) = keys_and_scanner(&launch);
+    let mut access = keys_and_scanner(&launch);
     let open_store = || {
         SessionStore::open(&paths.fusor_dir).map_err(|e| {
             eprintln!("fusor: {e}");
@@ -616,17 +616,16 @@ async fn prepare_resuming(
     let sidekick_flag = args.sidekick_model.as_deref();
     // Read once: a folder's `model` leads only when it has a price.
     let prices = stats::prices(&paths.fusor_dir);
-    let available = keys.available();
     let priced = |m: &ModelRef| has_price(&prices, m);
     // A launch that stops over its models first names a folder's `model` it did not use.
-    let usage = |e: &str| {
+    let usage = |e: &str, keys: &ProviderKeys| {
         let lead_alone = choose_models(
             lead_flag,
             None,
             false,
             &settings,
             &launch.env,
-            &available,
+            &keys.available(),
             &priced,
         );
         if let Some(file) = unused_model_on_error(lead_flag, &settings, lead_alone) {
@@ -635,27 +634,75 @@ async fn prepare_resuming(
         eprintln!("fusor: {e}");
         exit::USAGE
     };
-    let models = if print {
-        use crate::headless::ModelError;
-        use crate::launch_plan::{Plan, plan};
-
-        let planned = plan(
+    let plan_for = |keys: &ProviderKeys| {
+        let available = keys.available();
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        let skip = !print && launch.env.contains_key("FUSOR_RIG_SKIP_KEYS");
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        let available = if skip {
+            [ProviderId::Anthropic].into()
+        } else {
+            available
+        };
+        crate::launch_plan::plan(
             (lead_flag, sidekick_flag),
             &settings,
             &launch,
             &available,
             &prices,
             may_delegate,
-            |p| provider_key(p, &keys).map(|_| ()),
+            |p| {
+                #[cfg(all(feature = "test-rig", debug_assertions))]
+                if skip {
+                    return Ok(());
+                }
+                provider_key(p, keys).map(|_| ())
+            },
         )
-        .map_err(|e| usage(&e))?;
+        .map_err(|e| usage(&e, keys))
+    };
+    let mut asker = asker;
+    let mut solo_note = None;
+    // The chat has stdin and stdout on a terminal. A prompt also needs stderr there:
+    // with it redirected the person would be asked for a key they cannot see asked for.
+    let can_ask = std::io::stderr().is_terminal();
+    let models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
+        let ctx = crate::launch_plan::Interactive {
+            launch: &launch,
+            settings: &settings,
+            flags: (lead_flag, sidekick_flag),
+            prices: &prices,
+            may_delegate,
+            recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
+        };
+        let (models, note) = crate::launch_plan::settle(asker, ctx, &mut access, plan_for).await?;
+        solo_note = note;
+        models
+    } else {
+        use crate::headless::ModelError;
+        use crate::launch_plan::Plan;
+        let planned = plan_for(&access.0)?;
+        let usage = |e: &str| usage(e, &access.0);
         match planned {
             Plan::Run(models) => models,
-            Plan::NoKey => {
+            Plan::NoKey if print => {
                 return Err(usage(
                     "no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
                  OPENROUTER_API_KEY, or run fusor setup.",
                 ));
+            }
+            // An interactive launch whose error output is redirected.
+            Plan::NoKey => {
+                return Err(usage(
+                    "no provider key found, and this launch cannot ask because its error \
+                     output is not a terminal. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, \
+                     or run fusor setup.",
+                ));
+            }
+            // The chat needs no answer to start a lead alone.
+            Plan::LeadAlone(models) if !print => {
+                solo_note = Some(crate::launch_plan::LEAD_ALONE);
+                models
             }
             Plan::LeadAlone(models) => {
                 let error = ModelError::NoSidekick {
@@ -665,25 +712,8 @@ async fn prepare_resuming(
             }
             Plan::Cannot(c) => return Err(usage(&c.today)),
         }
-    } else {
-        choose_models(
-            lead_flag,
-            sidekick_flag,
-            may_delegate,
-            &settings,
-            &launch.env,
-            &available,
-            &priced,
-        )
-        .map_err(|e| match e {
-            // The chat keeps its existing diagnostic until part 2a-2.
-            crate::headless::ModelError::NoSidekick { lead } => usage(&format!(
-                "{lead} leads, but the keys present give no default sidekick: name one with \
-                 --sidekick-model or the sidekick.model setting"
-            )),
-            other => usage(&other.to_string()),
-        })?
     };
+    let (keys, scanner) = access;
     let folder_model_file = models.folder_model;
     let lead = models.lead;
     if let Some(note) = &lead.unsupported {
@@ -788,7 +818,6 @@ async fn prepare_resuming(
         eprintln!("fusor: ignoring {e}");
     }
 
-    // The chat still reports a price table error only after its model and policy checks.
     let prices = prices.map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
@@ -1032,7 +1061,8 @@ async fn prepare_resuming(
     if !args.no_delegate && delegation.on.is_none() {
         let off_note = repo_note
             .map(|(reason, note)| (reason.to_owned(), note.to_owned()))
-            .or(settings_off);
+            .or(settings_off)
+            .or(solo_note.map(|(reason, note)| (reason.to_owned(), note.to_owned())));
         let shown = if let Some((reason, note)) = off_note {
             eprintln!("fusor: {note}");
             format!("off: {reason}")

@@ -282,6 +282,9 @@ async fn chat(
         Some(id) => launch::prepare_resumed(args, id, Some(Asker { pre, input })).await,
         None => launch::prepare(args, LaunchMode::Interactive, Some(Asker { pre, input })).await,
     };
+    // The launch has asked all it will. The chat must start from, and so leave, a
+    // terminal that echoes.
+    pre.show_typing();
     let launch = match prepared {
         Ok(l) => l,
         Err(code) => return (code, None),
