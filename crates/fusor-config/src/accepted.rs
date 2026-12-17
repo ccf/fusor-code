@@ -114,19 +114,42 @@ pub enum Breadth {
     /// A bare tool name: every call of the tool. No parentheses, or parentheses that
     /// hold nothing but whitespace. The name is what a question shows.
     Bare(String),
-    /// A pattern that holds a wildcard, or a path pattern that names a directory.
+    /// A pattern that holds a wildcard.
     Wild,
-    /// Anything else: one command, one file.
+    /// A path, for a tool that works on files. A path can name a directory, and then
+    /// covers everything below it; only the disk tells which, and a question does not
+    /// ask the disk.
+    Path,
+    /// Exact text with no wildcard: one command.
     Specific,
 }
 
 /// The characters a pattern can use to match more than its own text. The policy's
 /// matchers (`fusor-policy/src/rule.rs`) honour `*` in a Bash pattern, in a tool name and
 /// in a parameter pattern (`wildcard_match`, with `:*` as a trailing ` *`), and the glob
-/// characters `*`, `?`, `[` and `{` in a `Read` or `Edit` path (`glob_below`, built with
-/// `globset`). A question does not parse a folder's text to tell which matcher a rule
-/// would meet: any of the four in any pattern counts, which can only show more.
+/// characters `*`, `?`, `[` and `{` in a path (`glob_below`, built with `globset`). A
+/// question does not parse a folder's text to tell which matcher a rule would meet: any
+/// of the four in any pattern counts, which can only show more.
 const WILDCARDS: [char; 4] = ['*', '?', '[', '{'];
+
+/// The tool names whose pattern is a path. The policy matches a path for a rule named
+/// `Read` or `Edit` (`Rule::matches_path`), and those two names cover the rest of their
+/// families (`family`): `Glob`, `Grep` and `LSP`; `Write` and `NotebookEdit`. A rule
+/// named for one of the others with a path approves nothing today, and is shown all the
+/// same.
+const PATH_TOOLS: [&str; 7] = [
+    "Read",
+    "Glob",
+    "Grep",
+    "LSP",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+];
+
+fn tool_of(rule: &str) -> &str {
+    rule.trim().split('(').next().unwrap_or("").trim()
+}
 
 /// The breadth of one allow entry. The text is a folder's, so nothing here trusts its
 /// shape: a rule the policy would refuse is still placed.
@@ -138,30 +161,29 @@ pub fn breadth(rule: &str) -> Breadth {
     let pattern = rest.strip_suffix(')').unwrap_or(rest).trim();
     if pattern.is_empty() {
         Breadth::Bare(tool.trim().to_owned())
-    // A path pattern that ends at a directory covers everything below it: `Edit(/)`.
-    } else if pattern.contains(WILDCARDS) || pattern.ends_with('/') {
+    } else if pattern.contains(WILDCARDS) {
         Breadth::Wild
+    } else if PATH_TOOLS.contains(&tool.trim()) {
+        Breadth::Path
     } else {
         Breadth::Specific
     }
 }
 
-fn is_bash(rule: &str) -> bool {
-    rule.trim().split('(').next().unwrap_or("").trim() == "Bash"
-}
-
 /// Where `shown` puts an allow entry: bare names (Bash, then by name), then wildcard
-/// rules (Bash, then the shorter pattern, then by text), then the specific ones (Bash
-/// first, otherwise as the files hold them).
+/// rules (Bash, then the shorter pattern, then by text), then path rules (by tool, then
+/// by text), then the specific ones (Bash first, otherwise as the files hold them).
 fn place(rule: &str) -> (u8, bool, usize, String) {
-    let other = !is_bash(rule);
+    let other = tool_of(rule) != "Bash";
     match breadth(rule) {
         Breadth::Bare(name) => (0, other, 0, name),
         Breadth::Wild => {
             let pattern = rule.split_once('(').map_or("", |(_, p)| p).trim();
             (1, other, pattern.chars().count(), rule.to_owned())
         }
-        Breadth::Specific => (2, other, 0, String::new()),
+        // The tool is the start of the text, so one comparison orders by both.
+        Breadth::Path => (2, false, 0, rule.trim().to_owned()),
+        Breadth::Specific => (3, other, 0, String::new()),
     }
 }
 
@@ -186,10 +208,10 @@ impl FolderRules {
     }
 
     /// Each rule once, with the highest-precedence file that holds it. The mode is
-    /// first. The allow rules follow by `place`: every bare name, then every wildcard
-    /// rule, then the specific ones. A question draws all of the first two kinds and
-    /// may count the third (`breadth`), so the order a folder wrote its file in decides
-    /// nothing but which specific rules are drawn.
+    /// first. The allow rules follow by `place`: every bare name, every wildcard rule,
+    /// every path rule, then the specific ones. A question draws all of the first three
+    /// kinds and may count the fourth (`breadth`), so the order a folder wrote its file
+    /// in decides nothing but which specific rules are drawn.
     pub fn shown(&self) -> Vec<(Rule, &'static str)> {
         let mut seen = BTreeSet::new();
         let mut shown: Vec<_> = self

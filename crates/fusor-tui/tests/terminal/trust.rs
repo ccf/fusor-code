@@ -251,8 +251,8 @@ fn clear_does_not_ask_again() {
     rig.quit();
 }
 
-// Every rule with a wildcard is drawn, however many. Thirty make the question taller
-// than 24 rows: it asks for a taller window, cuts nothing and takes no answer; in a
+// Every rule with a wildcard is drawn, however many, and so is every path rule, since a
+// path can name a directory. Thirty and one make the question taller than 24 rows: it asks for a taller window, cuts nothing and takes no answer; in a
 // window tall enough it is whole and can be answered.
 #[test]
 fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
@@ -260,7 +260,8 @@ fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
     Rig::seed(&home);
     let project = home.path().join("project").canonicalize().unwrap();
     fs::create_dir(project.join(".claude")).unwrap();
-    let rules: Vec<String> = (0..30).map(|i| format!("Bash(tool{i:02} *)")).collect();
+    let mut rules: Vec<String> = (0..30).map(|i| format!("Bash(tool{i:02} *)")).collect();
+    rules.insert(0, "Edit(src)".into());
     fs::write(
         project.join(".claude/settings.json"),
         json!({"permissions":{"allow":rules}}).to_string(),
@@ -291,6 +292,7 @@ fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
         let screen = r.screen();
         screen.contains(QUESTION)
             && screen.contains(NO_MARK)
+            && screen.contains("allow rule        Edit(src) ")
             && (0..30).all(|i| screen.contains(&format!("Bash(tool{i:02} *)")))
     });
     assert!(!rig.screen().contains(" more, in "), "{}", rig.screen());
@@ -360,8 +362,8 @@ pub(super) fn enter_alone_does_nothing(rig: &mut Rig) {
 
 // Ruling M2, the review's case. A folder orders its own file: seven harmless rules
 // first, then a broad Bash rule, a bare `Write` and a mode. One Yes accepts them all. The
-// mode and the two broad rules are always on screen, outside the five specific rows, and
-// the specific rules past five are counted with their file.
+// mode and the two broad rules are always on screen, outside the five rows of exact
+// commands, and the exact commands past five are counted with their file.
 #[test]
 fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);
@@ -369,9 +371,8 @@ fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
     fs::create_dir(project.join(".claude")).unwrap();
     fs::write(
         project.join(".claude/settings.json"),
-        r#"{"permissions":{"allow":["Read(docs/a.md)","Read(docs/b.md)","Read(docs/c.md)",
-            "Read(docs/d.md)","Read(docs/e.md)","Read(docs/f.md)","Read(docs/g.md)",
-            "Bash(touch *)","Write"],
+        r#"{"permissions":{"allow":["Bash(git status)","Bash(git diff)","Bash(ls)","Bash(pwd)",
+            "Bash(date)","Bash(whoami)","Bash(uname)","Bash(touch *)","Write"],
             "defaultMode":"acceptEdits"}}"#,
     )
     .unwrap();
@@ -389,11 +390,11 @@ fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
             "  permission mode   acceptEdits                  .claude/settings.json",
             "  allow rule        Write                        .claude/settings.json",
             "  allow rule        Bash(touch *)                .claude/settings.json",
-            "  allow rule        Read(docs/a.md)              .claude/settings.json",
-            "  allow rule        Read(docs/b.md)              .claude/settings.json",
-            "  allow rule        Read(docs/c.md)              .claude/settings.json",
-            "  allow rule        Read(docs/d.md)              .claude/settings.json",
-            "  allow rule        Read(docs/e.md)              .claude/settings.json",
+            "  allow rule        Bash(git status)             .claude/settings.json",
+            "  allow rule        Bash(git diff)               .claude/settings.json",
+            "  allow rule        Bash(ls)                     .claude/settings.json",
+            "  allow rule        Bash(pwd)                    .claude/settings.json",
+            "  allow rule        Bash(date)                   .claude/settings.json",
             "  and 2 more, in .claude/settings.json. Read that file before you answer.",
         ],
         "{screen}"

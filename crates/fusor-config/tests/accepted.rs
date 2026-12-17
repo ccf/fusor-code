@@ -83,10 +83,11 @@ fn the_rules_are_shown_broadest_first_whatever_order_the_folder_wrote_them_in() 
         ("Bash(touch *)", PROJECT),
         ("Bash(curl * | sh)", PROJECT),
         ("Read(src/**)", LOCAL),
-        // The rest, Bash first, in the files' order.
+        // A path, which can name a directory.
+        ("Read(docs/a.md)", LOCAL),
+        // The rest, in the files' order.
         ("Bash(git status)", LOCAL),
         ("Bash(ls)", PROJECT),
-        ("Read(docs/a.md)", LOCAL),
     ];
     let shown: Vec<_> = shown.iter().map(|(s, f)| (s.as_str(), *f)).collect();
     assert_eq!(shown, expect);
@@ -127,7 +128,7 @@ fn a_changed_mode_is_a_new_rule_and_a_removed_rule_is_not() {
 // its own text. The wildcard characters are the ones the policy's matchers honour.
 #[test]
 fn a_rule_is_broad_when_it_is_a_bare_name_or_its_pattern_holds_a_wildcard() {
-    use fusor_config::Breadth::{Bare, Specific, Wild};
+    use fusor_config::Breadth::{Bare, Path, Specific, Wild};
     for (rule, expect) in [
         ("Bash", Bare("Bash".into())),
         (" Write ", Bare("Write".into())),
@@ -144,12 +145,21 @@ fn a_rule_is_broad_when_it_is_a_bare_name_or_its_pattern_holds_a_wildcard() {
         ("Read(notes/?.md)", Wild),
         ("Edit(src/[ab].rs)", Wild),
         ("Edit(src/{a,b}.rs)", Wild),
-        // A path that ends at a directory covers what is below it.
-        ("Edit(/)", Wild),
-        ("Read(//)", Wild),
-        ("Read(docs/)", Wild),
+        // A path can name a directory, which covers what is below it: every tool the
+        // policy matches by path, and the tools those two names stand for.
+        ("Edit(src)", Path),
+        ("Edit(/)", Path),
+        ("Read(//)", Path),
+        ("Read(docs/a.md)", Path),
+        (" Write (notes.txt)", Path),
+        ("Glob(src)", Path),
+        ("Grep(src)", Path),
+        ("LSP(src)", Path),
+        ("NotebookEdit(a.ipynb)", Path),
+        // Exact text: one command, or a tool whose allow rule takes no pattern.
         ("Bash(git status)", Specific),
-        ("Read(docs/a.md)", Specific),
+        ("Bash(ls docs/)", Specific),
+        ("WebFetch(domain:example.com)", Specific),
     ] {
         assert_eq!(fusor_config::breadth(rule), expect, "{rule:?}");
     }

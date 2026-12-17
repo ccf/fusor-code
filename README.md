@@ -68,9 +68,10 @@ fusor -p "fix the failing test" --land in-place   # run one prompt and exit
 In an untrusted project, Fusor asks whether to load the project's files.
 If its settings allow commands or set a non-default permission mode, Fusor
 shows the mode on its own row, then every broad allow rule: each bare tool
-name such as `Bash` or `Write`, then each rule whose pattern has a wildcard,
-however many there are. Up to five specific rules follow, and a line counts
-the other specific ones and names the files they are in. Read those files
+name such as `Bash` or `Write`, each rule whose pattern has a wildcard, and
+each path rule such as `Edit(src)`, however many there are. Up to five exact
+commands such as `Bash(git status)` follow, and a line counts the other
+exact ones and names the files they are in. Read those files
 before you answer: **Yes** accepts every rule, shown or not. If the list is
 taller than the window, Fusor asks for a taller window and takes no answer. **No row
 is marked** in such a project, or in one with a settings file Fusor could

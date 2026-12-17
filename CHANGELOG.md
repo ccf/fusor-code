@@ -52,9 +52,10 @@ Entries are written for people who use Fusor or script against it.
   shows them and marks no row, so Enter alone does not trust the project. The
   mode has a row of its own. Every broad allow rule follows, whatever order the
   project wrote them in and however many there are: each bare tool name such as
-  `Bash` or `Write`, then each rule whose pattern has a wildcard. Up to five
-  specific rules come last, and a line counts the other specific ones and names
-  the files they are in. **Yes** accepts all of them, shown or not. A question
+  `Bash` or `Write`, then each rule whose pattern has a wildcard, then each path
+  rule such as `Edit(src)`, which can name a directory. Up to five exact
+  commands come last, and a line counts the other exact ones and names the
+  files they are in. **Yes** accepts all of them, shown or not. A question
   taller than the window asks for a taller window and takes no answer.
   A settings file Fusor could not read is named in the question, and no row is
   marked then either. Use `/status` to see how the project is trusted. A wrong `--permission-mode`, and a

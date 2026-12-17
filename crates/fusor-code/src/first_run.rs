@@ -397,7 +397,8 @@ pub(crate) async fn attended(
 }
 
 /// How many specific allow rules the question draws. The rest of those are counted, with
-/// their files. A bare tool name or a rule with a wildcard is never one of the counted.
+/// their files. A bare tool name, a rule with a wildcard or a path rule is never one of
+/// the counted.
 const RULES_SHOWN: usize = 5;
 
 pub(crate) fn trust_question(folder: &Path, cwd: &Path, rules: &FolderRules) -> Question {
@@ -432,8 +433,8 @@ pub(crate) fn trust_question(folder: &Path, cwd: &Path, rules: &FolderRules) -> 
         ]);
     } else {
         text.push("This folder's settings would let Fusor act without asking you:".into());
-        // `shown` gives the mode, then every bare tool name, then every rule with a
-        // wildcard, then the specific rules. All but the last kind are always drawn,
+        // `shown` gives the mode, then every bare tool name, every rule with a wildcard
+        // and every path rule (a path can name a directory), then the specific rules. All but the last kind are always drawn,
         // each on its own row, however many there are: a folder orders its own file,
         // and no cap on what is drawn may hide a rule that lets much through. A
         // question too tall for the window takes no answer until the window grows.
@@ -1057,16 +1058,18 @@ Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
     }
 
     // Ruling M2, the review's case: five harmless rules written first, then a broad
-    // Bash rule, a bare `Write` and a mode. One Yes accepts all eight. The mode and the
-    // two broad rules are always drawn, and are outside the five specific rows.
+    // Bash rule, a bare `Write` and a mode. One Yes accepts all ten. The mode and the two
+    // broad rules are always drawn, outside the five rows of exact commands.
     #[test]
     fn five_harmless_rules_cannot_hide_a_mode_or_a_broad_rule() {
         let allow = serde_json::json!([
-            "Read(docs/a.md)",
-            "Read(docs/b.md)",
-            "Read(docs/c.md)",
-            "Read(docs/d.md)",
-            "Read(docs/e.md)",
+            "Bash(git status)",
+            "Bash(git diff)",
+            "Bash(ls)",
+            "Bash(pwd)",
+            "Bash(date)",
+            "Bash(whoami)",
+            "Bash(uname)",
             "Bash(touch *)",
             "Write",
         ]);
@@ -1083,11 +1086,12 @@ This folder's settings would let Fusor act without asking you:
   permission mode   acceptEdits                  .claude/settings.json
   allow rule        Write                        .claude/settings.json
   allow rule        Bash(touch *)                .claude/settings.json
-  allow rule        Read(docs/a.md)              .claude/settings.json
-  allow rule        Read(docs/b.md)              .claude/settings.json
-  allow rule        Read(docs/c.md)              .claude/settings.json
-  allow rule        Read(docs/d.md)              .claude/settings.json
-  allow rule        Read(docs/e.md)              .claude/settings.json
+  allow rule        Bash(git status)             .claude/settings.json
+  allow rule        Bash(git diff)               .claude/settings.json
+  allow rule        Bash(ls)                     .claude/settings.json
+  allow rule        Bash(pwd)                    .claude/settings.json
+  allow rule        Bash(date)                   .claude/settings.json
+  and 2 more, in .claude/settings.json. Read that file before you answer.
 
 A command an allow rule approves runs with no question, and can run code
 from this folder. Fusor will also load the folder's instruction files, and
@@ -1099,6 +1103,43 @@ the model reads them as your own instructions. Trust only code you know.
 
 No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
         );
+    }
+
+    // A path rule can name a directory, which covers everything below it, and only the
+    // disk tells a directory from a file. So every path rule is drawn, however many,
+    // and only exact commands are counted: seven here, of which two are behind the line.
+    #[test]
+    fn every_path_rule_is_drawn_and_only_exact_commands_are_counted() {
+        let paths: Vec<String> = (0..30).map(|i| format!("Read(docs/{i:02}.md)")).collect();
+        let exact: Vec<String> = (0..7).map(|i| format!("Bash(cmd {i})")).collect();
+        let mut allow: Vec<&str> = exact.iter().map(String::as_str).collect();
+        allow.extend(paths.iter().map(String::as_str));
+        allow.push("Edit(src)");
+        let asking = one_file(&allow);
+        let rows = rule_rows(&asking);
+        assert_eq!(rows.len(), 31 + 5, "{rows:?}");
+        // By tool, then by text.
+        assert_eq!(rows[0], "Edit(src) .claude/settings.json");
+        for (i, row) in rows[1..31].iter().enumerate() {
+            assert_eq!(row, &format!("Read(docs/{i:02}.md) .claude/settings.json"));
+        }
+        for (i, row) in rows[31..].iter().enumerate() {
+            assert_eq!(row, &format!("Bash(cmd {i}) .claude/settings.json"));
+        }
+        let screen = drawn_at(&asking, 200);
+        assert!(
+            screen.contains(
+                "  and 2 more, in .claude/settings.json. Read that file before you answer."
+            ),
+            "{screen}"
+        );
+        // Taller than the window: it asks for a taller one, and nothing is cut.
+        assert!(!asking.fits(80, 24));
+        assert_eq!(
+            asking.lines(false)[0].to_string(),
+            "Make the window taller to answer."
+        );
+        assert!(asking.fits(80, asking.height(80)));
     }
 
     #[test]
@@ -1193,7 +1234,7 @@ No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
     #[test]
     fn every_wildcard_rule_is_drawn_and_only_specific_rules_are_counted() {
         let wild: Vec<String> = (0..30).map(|i| format!("Bash(tool{i:02} *)")).collect();
-        let specific: Vec<String> = (0..6).map(|i| format!("Read(docs/{i}.md)")).collect();
+        let specific: Vec<String> = (0..6).map(|i| format!("Bash(cmd {i})")).collect();
         let mut allow: Vec<&str> = specific.iter().map(String::as_str).collect();
         allow.extend(wild.iter().map(String::as_str));
         // It only looks specific.
@@ -1205,7 +1246,7 @@ No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
             assert_eq!(row, &format!("Bash(tool{i:02} *) .claude/settings.json"));
         }
         assert_eq!(rows[30], "Bash(git status*) .claude/settings.json");
-        assert_eq!(rows[31], "Read(docs/0.md) .claude/settings.json");
+        assert_eq!(rows[31], "Bash(cmd 0) .claude/settings.json");
         let screen = drawn_at(&asking, 200);
         assert!(
             screen.contains(
@@ -1227,7 +1268,7 @@ No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
     #[test]
     fn the_count_line_names_the_files_the_other_rules_are_in() {
         let allow = |tag: &str, n: usize| {
-            let rules: Vec<_> = (0..n).map(|i| format!("Read({tag}{i})")).collect();
+            let rules: Vec<_> = (0..n).map(|i| format!("Bash({tag}{i})")).collect();
             serde_json::json!({"permissions":{"allow":rules,"defaultMode":"plan"}})
         };
         let two = in_files(

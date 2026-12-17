@@ -44,18 +44,19 @@ directory and its subfolders on future runs without checking for new rules.
 - The question shows the permission mode on a row of its own, then every broad
   allow rule, each on its own row, however many there are. A rule is broad
   when it is a bare tool name (`Bash`, `Write`, `Edit`; `Bash( )` is shown as
-  `Bash`), or when its pattern has a wildcard (`*`, and in a path `?`, `[` or
-  `{`) or ends at a directory (`Edit(/)`). Bare names come first, then
-  wildcard rules with the shorter pattern first; `Bash` rules lead each
-  group. Only specific rules are capped: five are shown, and a line counts
-  the rest and names the files they are in. So no order a project writes its
-  file in puts its mode or a broad rule out of view. A question taller than
-  the window is not cut: Fusor asks for a taller window and takes no answer
-  until all of it is on screen. One limit: a path rule that names a directory
-  without a trailing slash, such as `Edit(src)`, covers everything below it
-  and counts as specific. No row is marked when there are rules. Read the
-  files first: trust accepts the full set, including the rules behind the
-  count.
+  `Bash`), when its pattern has a wildcard (`*`, and in a path `?`, `[` or
+  `{`), or when it is a path rule for a file tool (`Read`, `Edit`, `Write`,
+  `Glob`, `Grep`, `LSP`, `NotebookEdit`): a path such as `Edit(src)` can name
+  a directory and then covers everything below it, and Fusor does not look
+  at the disk to tell. Bare names come first, then wildcard rules with the
+  shorter pattern first, then path rules. Only exact commands, such as
+  `Bash(git status)`, are capped: five are shown, and a line counts the rest
+  and names the files they are in. So no order a project writes its file in
+  puts its mode or a broad rule out of view. A question taller than the
+  window is not cut: Fusor asks for a taller window and takes no answer
+  until all of it is on screen. No row is marked when there are rules. Read
+  the files first: trust accepts the full set, including the rules behind
+  the count.
   Rules longer than 80 characters end in `… (+N more)`. Equal-length rules
   can look identical when only the hidden part differs.
 - The question names each settings file Fusor could not read, and then marks
