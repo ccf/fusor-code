@@ -2,7 +2,7 @@
 
 **Spec:** `docs/specs/2026-12-17-first-run.md`, on `main` since pull request 196 merged. This plan was first written against the spec's commit `b8f6325`. The pull request that carries this plan also edits the spec; every edit is listed under "Spec edits this plan makes". Read all of the spec before building: sections 1, 2 and 6 in full, the two rows of section 3 that part 2a builds, and "Build order". Where the spec's text and this plan's differ on words shown to a person, the spec wins. Where the spec has moved on from the commit this plan lands in, stop and tell the lead.
 
-**Status:** revised after an independent review, which found six major and four minor problems and some smaller notes. All are applied, with seven rulings by the lead (R1 to R7, below). The revised text has not had a review of its own.
+**Status:** revised after an independent review, which found six major and four minor problems and some smaller notes. All are applied, with seven rulings by the lead (R1 to R7, below). It was revised again after the review bot's three findings on the pull request, which are one family: a check and a use that each read the same thing. All three were real. The rule and the sweep are in "One read for a check and its use". Nothing in that round changes what part 1a or part 1b-1 builds. The revised text has not had a review of its own.
 
 **Base commit:** `4a5acc0` on `main`, the merge of pull request 196. Every file and line reference below was checked against that tree. A part starts on `main` as it stands when the parts it depends on have merged.
 
@@ -22,15 +22,15 @@ The names 1b-2, 1b-3 and 1b-4 do not mean what they meant in this plan's first d
 | **1a** A folder never chooses where code is sent, and never loosens the permission mode | B | nothing | `fusor-config/src/settings.rs`; `fusor-code/src/{headless,launch,config_cmd}.rs`; tests in `fusor-config/tests/settings.rs`, `fusor-code/tests/trust_gate.rs`; `CHANGELOG.md` | about 720 | A trusted folder's `lead.model` and `sidekick.model` are refused, each with a line that names it. Its `model` is used only where the person's own lead already goes. Its permission mode cannot loosen one the person set. A bare `fusor` still exits 3 |
 | **1b-1** The list reader and the pre-chat seam | B | nothing; it shares no line with 1a | new `fusor-tui/src/ask.rs`, `fusor-tui/src/ask/tests.rs`, `fusor-code/src/prechat.rs`, `fusor-tui/tests/terminal/{trust,models}.rs`; `fusor-tui/src/lib.rs`; `fusor-code/src/{main,launch,tui_cmd,headless}.rs` (the seam only); `fusor-code/Cargo.toml`; `fusor-tui/tests/terminal.rs` | about 1,190 | Nothing new. An interrupt before the chat opens still ends the program with exit 130, now through Fusor's own handler |
 | **2a-1** Keys before models in `-p`; the shared key step; the two one-line notes | A | 1a, for one block of `launch.rs` (Task 21 is built last) | new `fusor-code/src/launch_plan.rs`; `fusor-code/src/{main,headless,launch,setup,tui_cmd}.rs`; `fusor-git/src/{runner,user_repo}.rs`; `fusor-provider/src/pairing.rs`; `fusor-tui/src/{lib,commands}.rs`; tests; `docs/headless.md`; `CHANGELOG.md` | about 870 | `-p` with no key says so even when a lead is named. Outside a repository, and in one with no commit, the note is one line, and `/status` gives the reason. `fusor setup` behaves as before |
-| **1b-2** The trust question, in its simplest safe form | B | 1a, 1b-1 | new `fusor-config/src/accepted.rs`, `fusor-config/tests/accepted.rs`, `fusor-code/src/first_run.rs`; `fusor-config/src/{settings,fs,lib}.rs`; `fusor-code/src/{main,prechat,launch,tui_cmd,trust_cmd}.rs`; `fusor-tui/src/{lib,commands}.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 1,150 | **A bare `fusor` asks.** In a folder whose settings carry no allow rule and no mode it offers `Yes, for this session only` and `Quit`, and Enter opens the chat. It asks at every launch; `fusor trust` once still ends the asking, as today. A folder whose settings do carry an allow rule or a mode keeps today's refusal, with one more line that names `--trust`. `-p` and a launch with no terminal are as before |
+| **1b-2** The trust question, in its simplest safe form | B | 1a, 1b-1 | new `fusor-config/src/accepted.rs`, `fusor-config/tests/accepted.rs`, `fusor-code/src/first_run.rs`; `fusor-config/src/{settings,fs,lib}.rs`; `fusor-config/Cargo.toml`; `fusor-code/src/{main,prechat,launch,tui_cmd,trust_cmd}.rs`; `fusor-tui/src/{lib,commands}.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 1,210 | **A bare `fusor` asks.** In a folder whose settings carry no allow rule and no mode it offers `Yes, for this session only` and `Quit`, and Enter opens the chat. It asks at every launch; `fusor trust` once still ends the asking, as today. A folder whose settings do carry an allow rule or a mode keeps today's refusal, with one more line that names `--trust`. `-p` and a launch with no terminal are as before |
 | **2a-2** The key step, the lead alone and the launch question at an interactive launch | A | 2a-1, 1b-1 | `fusor-code/src/{launch_plan,prechat,launch,setup}.rs`; `fusor-tui/src/{lib,models}.rs`; `fusor-tui/tests/terminal.rs` (one line), `fusor-tui/tests/terminal/models.rs`; `docs/setup.md`; `CHANGELOG.md` | about 1,250 | An interactive launch with no key asks for one. A named lead with no possible sidekick starts alone. A model that cannot run gets a question. Until 1b-2 has merged, these are seen only in a trusted folder or with `--trust` |
 | **1b-3** The session without the folder's files | B | 1b-2; and 2a-1 merged first (two shared places in `launch.rs`) | `fusor-code/src/{first_run,headless,launch,tui_cmd}.rs`; `fusor-protocol/src/journal.rs`; `fusor-supervisor/src/{reconcile,redact,supervisor}.rs`; `fusor-config/src/instructions.rs`; `fusor-agent/src/prompt.rs`; `fusor-tui/src/resume.rs`; tests; `docs/headless.md`; `SECURITY.md` | about 1,110 | The question gains `No, start without this folder's files`. `fusor --no-trust` and `fusor -p --no-trust` start a lead alone on the person's own settings. In the home directory a bare `fusor` starts that way and says why. The refusal for a folder with rules names `--no-trust` too |
 | **2b** The shared writer and the defaults question | A | 2a-2 | new `fusor-code/src/defaults.rs`; `fusor-code/src/{main,setup,launch_plan,launch}.rs`; `fusor-tui/tests/terminal/models.rs`; `docs/setup.md`; `README.md`; `CHANGELOG.md` | about 1,150 | A launch with a default not set asks which pair to save |
-| **1b-4** The folder's rules shown, and the refused rebuild | B | 1b-3 | new `fusor-git/src/tracked.rs`; `fusor-git/src/lib.rs`; `fusor-config/src/accepted.rs`; `fusor-code/src/{first_run,headless,launch}.rs`; `fusor-tui/src/lib.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 820 | A folder whose settings carry rules gets the question too: the rules are shown and no row is marked. A rule that a pull or a checkout adds during a session is not applied, and the person is told |
-| **1c-1** The trust file's `folders` key, `fusor trust --list` and `--forget`, `--trust PATH` | B | 1b-4 | `fusor-config/src/trust.rs`; `fusor-code/src/{main,trust_cmd,headless,first_run}.rs`; tests; `README.md`; `docs/headless.md` | about 880 | `fusor trust --list` and `--forget` exist. `--trust PATH` is accepted. Nothing writes a `folders` record yet, so launches are as after 1b-4 |
-| **1c-2** The remembered row, the launch check, the change question, the `-p` texts | B | 1c-1 | `fusor-code/src/{first_run,config_cmd}.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 1,180 | The question's first row remembers one folder, and in an ordinary folder the mark starts on it. A remembered folder is not asked about again until its settings gain a rule. `-p` in an untrusted folder says the new text |
+| **1b-4** The folder's rules shown, and the refused rebuild | B | 1b-3 | new `fusor-git/src/tracked.rs`; `fusor-git/src/lib.rs`; `fusor-config/src/{accepted,fs,lib}.rs`; `fusor-code/src/{first_run,headless,launch}.rs`; `fusor-tui/src/lib.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 950 | A folder whose settings carry rules gets the question too: the rules are shown and no row is marked. A rule that a pull or a checkout adds during a session is not applied, and the person is told |
+| **1c-1** The trust file's `folders` key, `fusor trust --list` and `--forget`, `--trust PATH` | B | 1b-4 | `fusor-config/src/trust.rs`; `fusor-code/src/{main,trust_cmd,headless,first_run}.rs`; tests; `README.md`; `docs/headless.md` | about 1,010 | `fusor trust --list` and `--forget` exist. `--trust PATH` is accepted. Nothing writes a `folders` record yet, so launches are as after 1b-4 |
+| **1c-2** The remembered row, the launch check, the change question, the `-p` texts | B | 1c-1 | `fusor-code/src/{first_run,config_cmd}.rs`; tests; `README.md`; `SECURITY.md`; `CHANGELOG.md` | about 1,230 | The question's first row remembers one folder, and in an ordinary folder the mark starts on it. A remembered folder is not asked about again until its settings gain a rule. `-p` in an untrusted folder says the new text |
 
-These figures already hold 40 per cent over a first count, which is what earlier parts ran over. The sum is about 10,320 changed lines. **The stop:** a builder whose pull request passes 1,300 changed lines stops and reports. The builder does not trim tests to fit. 2a-2 and 1b-1 are the nearest. 2a-2's seam is between Task 24 and Task 25: after Task 24 alone, a model that cannot run still exits 2 with today's text. 1b-1's seam is between Task 4 and Task 5.
+These figures already hold 40 per cent over a first count, which is what earlier parts ran over. The sum is about 10,690 changed lines. Four figures grew with the bot's findings: 1b-2 by 60, 1b-4 by 130, 1c-1 by 130 and 1c-2 by 50. **The stop:** a builder whose pull request passes 1,300 changed lines stops and reports. The builder does not trim tests to fit. 2a-2, 1c-2, 1b-2 and 1b-1 are the nearest. 2a-2's seam is between Task 24 and Task 25: after Task 24 alone, a model that cannot run still exits 2 with today's text. 1c-2's seam is `fusor config report` (the second half of Task 19: `config_cmd.rs` and its three tests), which can follow alone. 1b-2's seam is between Task 6 and Task 7: Task 6 alone changes nothing a person sees but the bounded read. 1b-1's seam is between Task 4 and Task 5.
 
 **Every pull request leaves a program that is safe and says the truth,** in any order the table allows. The last column says what a person sees. Three points need saying:
 
@@ -44,7 +44,7 @@ Two builders can work at once because each shared file is cut by function, and t
 
 | File | Lane A's places | Lane B's places | Collision, and the order that settles it |
 | --- | --- | --- | --- |
-| `fusor-code/src/launch.rs`, all in `prepare_resuming` (`224`) unless named | The keys (`331`). The models (`352` to `363`). The load of the prices (`446` to `449`), which moves up to feed `plan`. The delegation-off line (`670` to `672`) | 1b-1: the four signatures (`187` to `229`) and one line before `cancel_on_signals` (`523`). 1a: one block after the lead's notes (`365` to `372`) and the mode (`402` to `413`). 1b-2: the trust block (`268` to `281`), the instruction view (`320`), the on-demand loader (`719` to `720`). 1b-3: the `--land` check (`238` to `253`), `discover` (`350`), the delegation match (`607` to `643`), the generic line (`670` to `672`), `resumable` (`921`). 1b-4: the `LoadOptions` literal and the first build (`427` to `441`) | **Two, both between 2a-1 and 1b-3:** `discover` at `350` sits beside the models at `352`, and both change `670` to `672`. **2a-1 merges before 1b-3.** If lane A is late, 1b-3 merges and 2a-1 rebases over those two places and keeps both changes. **1a merges before 2a-1's Task 21:** the two hunks are apart (`352` to `363`, and after `372`), but 1a's block reads the `models` value that Task 21 rebinds |
+| `fusor-code/src/launch.rs`, all in `prepare_resuming` (`224`) unless named | The keys (`331`). The models (`352` to `363`). The load of the prices (`446` to `449`), which moves up to feed `plan`. The delegation-off line (`670` to `672`) | 1b-1: the four signatures (`187` to `229`) and one line before `cancel_on_signals` (`523`). 1a: one block after the lead's notes (`365` to `372`) and the mode (`402` to `413`). 1b-2: the trust block (`268` to `281`), the instruction view (`320`), the on-demand loader (`719` to `720`). 1b-3: the `--land` check (`238` to `253`), `discover` (`350`), the delegation match (`607` to `643`), the generic line (`670` to `672`), `resumable` (`921`). 1b-4: the settings load (`281`), the `LoadOptions` literal and the first build (`427` to `441`) | **Two, both between 2a-1 and 1b-3:** `discover` at `350` sits beside the models at `352`, and both change `670` to `672`. **2a-1 merges before 1b-3.** If lane A is late, 1b-3 merges and 2a-1 rebases over those two places and keeps both changes. **1a merges before 2a-1's Task 21:** the two hunks are apart (`352` to `363`, and after `372`), but 1a's block reads the `models` value that Task 21 rebinds |
 | `fusor-code/src/headless.rs` | `impl Display for ModelError` (`87` to `99`) | `Models` (`67` to `75`) and `choose_models` (`122` to `213`) in 1a; `run` (`475` to `499`) in 1b-1; `RunArgs` (`344` to `406`) in 1b-3 and 1c-1; `LoadOptions` and `policy_loader` (`540` to `582`) in 1b-4; the test module | None: no function is shared |
 | `fusor-code/src/tui_cmd.rs` | One field in the `TuiLaunch` literal, after `cache_note` (2a-1) | `run` and the two `prepare` calls in `chat` (`213` to `216`) in 1b-1; `run` again and one field at the end of the literal in 1b-2; `find` in 1b-3 | None |
 | `fusor-code/src/prechat.rs` | One field, last in `Prechat` (2a-2) | The file (1b-1); one field, first after `signals` (1b-2) | None |
@@ -100,10 +100,13 @@ The spec is merged on `main`. The pull request that carries this plan edits it s
 10. **A folder's settings file must be a regular file of at most 1 MiB** to be read, before and after trust (finding 8).
 11. **The working directory in the first message is escaped in step 1,** not step 4, because the session without the folder's files needs it (a smaller note of the review).
 12. **`fusor config report` says how a folder is trusted** (finding 4).
-13. **The rules accepted are the rules the question showed** (finding 7). The folder is not read again between the answer and the first policy build, and a first build that meets a new rule says `fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.` and exits 2.
+13. **The rules accepted are the rules the question showed** (finding 7). The folder is not read again between the answer and the first policy build, and a first build that meets a new rule says `fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.` and exits 2. Edit 18 replaces the first of these two sentences.
 14. **A write to `trust.json` by the remembered row or by `--forget` applies one change to the file as it is on disk** (finding 6), and a record with no well-formed `rules` list makes the file invalid.
 15. **The build order** says that the plan cuts steps 1 and 2 into ten pull requests in two lanes, and names the files and tests that changed with edits 1 to 14. The status line and the count of rules in section 6 follow.
-16. **Seven new lines, 16 to 22, in "Proposed with this spec, awaiting the owner".** Lines 1 to 15 are left as they were; each new line says which it amends.
+16. **Eight new lines, 16 to 23, in "Proposed with this spec, awaiting the owner".** Lines 1 to 15 are left as they were; each new line says which it amends.
+17. **The size and kind of a folder's settings file are checked on the open file** (the bot's third finding). The file is opened without blocking, so a file swapped for a pipe after any check cannot hang the launch.
+18. **A check and the load it guards use one read of each file** (the bot's first finding). The sentence "the folder is not read again between the answer and the first policy build" is replaced: the folder is read again, by the launch's settings load and by each policy build, and each of those reads is checked against the accepted rules from the bytes it then applies. A launch check that finds rules removed takes them out of the record and adds none. The change question's row 1 records the rules the question drew.
+19. **Every write to `trust.json` applies one change to the file as it is on disk, under a lock file, `~/.fusor/trust.lock`** (the bot's second finding). That now includes `fusor trust DIR`. A write that fails remembers nothing, says `Not remembered: <the error>.` and trusts the folder for this session.
 
 ## Corrections to the spec that need no edit to it
 
@@ -137,6 +140,8 @@ Each item is built to the default given. A changed answer touches the tasks name
 8. **From the review, each a small change to the spec:** the key step asks again for a refused key (Task 24); a folder's settings file must be a regular file of at most 1 MiB (Task 6); `not a git repository` is said only where there is no `.git` (Task 23); a refused `lead.model` or `sidekick.model` is named (Task 1); `fusor config report` says `remembered` or `new rules` (Task 19); the working directory in the first message is escaped in 1b-3 (Task 9).
 9. **Before 1a, nothing blocks.** 1a rests on proposal 6. Its default lets a folder's `model` pick another, possibly costlier, model at the same destination with no line said. If the answer is "refuse outright", Task 1 shrinks.
 
+10. **From the bot's findings: `fusor trust DIR` writes under a lock and from the file on disk.** It writes the same `dirs` entry as today. Two things differ. A file `~/.fusor/trust.lock` (mode 0600, empty) now sits beside `trust.json`. And an entry that this process loaded, and another process removed before the write, is no longer written back. Nothing removes an entry today, so no script can see the second. Built: yes to both. The other choice keeps `fusor trust DIR` on today's `update`, and then a `--forget` can be undone by a `fusor trust` that loaded a moment earlier. Task 15. Amends R1 in the letter, not in what a `dirs` entry means.
+
 **Settled by a ruling, no longer open:** the settings writer and a linked file (R4: written through, as the spec says and as `setup.rs:345` does today).
 
 ## Which tasks hang on which proposal
@@ -164,7 +169,7 @@ The spec's list "Proposed with this spec, awaiting the owner" is not answered. E
 
 - **The launch.** `main` sends a bare `fusor` to `tui_cmd::run` and `-p` to `headless::run` (`main.rs:138` to `150`). Both reach one function, `prepare_resuming` (`launch.rs:224`). Its order is: the `-p` prompt and `--land` (`233` to `253`); the permission mode flag (`254` to `266`); trust (`268` to `279`); settings (`281`); the budget (`289` to `301`); the sandbox switch (`305` to `319`); instruction files (`320`); keys (`331`); the session to resume (`340` to `346`); repository discovery (`350`); the models (`352` to `363`); the policy (`427` to `441`); prices (`446` to `454`); the sidekick's checks (`457` to `467`); each used provider's key (`485` to `490`); `.fusorignore` (`507` to `515`); delegation (`607` to `643`); the lead session (`674` to `693`); the on-demand loader (`719` to `720`).
 - **Trust at launch.** `trust_cmd::for_run` (`trust_cmd.rs:55` to `83`) gives a `TrustView`. With `--trust` it is a grant for this run, made without reading `trust.json`; the root, the home directory and anything above home are refused with exit 3 (`62` to `66`). Otherwise it is the stored trust, and a broken file is exit 3 with its fix. An untrusted root is exit 3 (`launch.rs:272` to `279`). `-p` with no `--land` is exit 2 before that (`249` to `252`).
-- **The trust file.** `TrustStore` (`trust.rs:120` to `127`) holds `dirs` and `content`. `parse` (`355` to `398`) reads those two keys and ignores any other top-level key. `save` (`241` to `253`) writes those two keys, so a key it does not know is dropped. `update` (`223` to `239`) starts from the process's own copy and adds what is on disk before it writes. A listed directory trusts everything below it: `state_for` compares with `starts_with` (`292` to `301`). `too_broad` (`308` to `310`) is the root, the home directory or above. The file and its directory must not be writable by others (`324`, `337`) and must be owned by the person (`341` to `344`). `fusor trust [DIR]` is the only writer (`trust_cmd.rs:12` to `50`).
+- **The trust file.** `TrustStore` (`trust.rs:120` to `127`) holds `dirs` and `content`. `parse` (`355` to `398`) reads those two keys and ignores any other top-level key. `save` (`241` to `253`) writes those two keys, so a key it does not know is dropped. `update` (`223` to `239`) starts from the process's own copy and adds what is on disk before it writes. Nothing in `trust.rs` is a lock: `write_atomic` (`418` to `447`) writes a temporary file and renames it, which keeps a reader from seeing half a file and does not keep two writers apart. A listed directory trusts everything below it: `state_for` compares with `starts_with` (`292` to `301`). `too_broad` (`308` to `310`) is the root, the home directory or above. The file and its directory must not be writable by others (`324`, `337`) and must be owned by the person (`341` to `344`). `fusor trust [DIR]` is the only writer (`trust_cmd.rs:12` to `50`).
 - **Settings.** `load_settings` (`settings.rs:780` to `844`) reads the folder's three files only when given `TrustState::Trusted` (`809` to `813`). The three are `PROJECT_SETTINGS_FILES` (`772` to `776`). `sanitise` (`897`) drops what a folder may not set: `REPO_REFUSED_KEYS` (`105` to `129`), a mode outside `REPO_ALLOWED_MODES` (`134`), and the `env` names `is_refused_repo_env` refuses (`1060` to `1076`). `lead.model` and `sidekick.model` are Fusor keys (`72`, `73`) that a folder's `.fusor/settings.json` may set today. `model`, `fallbackModel`, `advisorModel` and `modelOverrides` are known keys for every scope (`316` to `327`). `MergedSettings::model` (`589`) returns the highest layer's value, and a folder's layers are above the person's. No production code reads a settings file's `env` block: `MergedSettings::env` (`568`) is called only by a test, and `user_env` (`580`) holds the person's own entries.
 - **The models.** `choose_models` (`headless.rs:122` to `213`) takes the lead from `--model`, else `lead.model`, else `model`, else the default pairing. When the lead is named and the keys give no pairing it returns `ModelError::NoSidekick` (`191` to `200`), whose text is the misleading one (`92` to `96`). `default_pairing` (`pairing.rs:66` to `91`) knows three pairs. `NoPairing` has two texts (`36` to `52`). `Destination` (`fusor-provider/src/destination.rs:5` to `9`) is a provider and, at OpenRouter, a vendor.
 - **The policy rebuild.** `policy_loader` (`headless.rs:558` to `582`) returns a closure that reads the settings files and builds the policy. Launch builds the first policy with it (`launch.rs:427` to `441`) and gives the same closure to the supervisor. `ensure_policy` (`fusor-supervisor/src/approvals.rs:304` to `338`) calls it again when a policy file's hash changes. When the closure returns an error, every task keeps the last good policy, the lead gets a `policy_rebuild_failed` event with the reason, and nothing is delegated or restarted until the files change again (`324` to `336`, `342` to `351`). A session with no supervisor never calls the closure again.
@@ -177,6 +182,8 @@ The spec's list "Proposed with this spec, awaiting the owner" is not answered. E
 - **The permission mode.** With no `--permission-mode`, launch takes the merged `permissions.defaultMode` (`launch.rs:402` to `413`, `settings.rs:557` to `565`). A folder's layers are above the person's, and for a scalar the higher layer stands (`settings.rs:1494` to `1495`). A folder may set `default`, `acceptEdits`, `plan` or `dontAsk` (`REPO_ALLOWED_MODES`, `134`). So a trusted folder's `default` or `acceptEdits` replaces the person's own `plan` today (Task 2).
 - **Reading a settings file.** `read_object` (`settings.rs:865`) reads the whole file through `ReadFs::read`, which for the real filesystem is `std::fs::read` (`fs.rs:74`): links are followed and there is no limit. Today a folder's files are read only after trust.
 - **Signals before a chat.** Nothing listens for SIGINT or SIGTERM before `cancel_on_signals` (`launch.rs:523`), but the picker's own listener (`tui_cmd.rs:157` to `174`). Setup's hidden prompt is `rpassword::prompt_password` (`setup.rs:67` to `79`).
+- **Locks and safe opens elsewhere.** The sign-in record takes a lock file for a read followed by a write: `lock_within` (`fusor-code/src/chatgpt/store.rs:331` to `368`) creates `chatgpt-auth.lock` with mode 0600 and calls `File::try_lock` every 50 milliseconds until a wait runs out. `fusor-git` opens a file a folder controls with `O_NONBLOCK | O_NOCTTY | O_CLOEXEC` and then checks the open handle (`fusor-git/src/capture.rs:1105`). `fusor-config` has neither today, and it does not depend on `libc`.
+- **How a rebuild already guards its own read.** `rebuild` (`approvals.rs:360`) hashes the policy files before and after it calls the closure, and keeps the policy only when the two agree. The first build of a launch (`launch.rs:427` to `441`) has no such check.
 - **Who watches `trust.json`.** `hash_policy_files` lists it among the policy files (`fusor-policy/src/overlay.rs:319`), so a delegating session rebuilds its policy when the file changes. The rebuild does not read it.
 
 ## Decisions the spec leaves open
@@ -393,7 +400,7 @@ pub(crate) async fn attended(process: &Process, args: &RunArgs, asker: Asker<'_>
 | `--trust` | `TrustView::run_grant_only(folder)`, as today (`trust_cmd.rs:71`) | `Session` | true | the rules at launch (from 1b-4) |
 | A `dirs` entry, the folder's or one above (`fusor trust`) | `store.view()`, as today | `Remembered` | true | `None`: nothing is checked (R1) |
 | The question's "this session" row | `TrustView::run_grant_only(folder)` | `Session` | false | the rules the question drew (from 1b-4) |
-| A `folders` record (the remembered row, 1c-2) | `TrustView::run_grant_only(folder)`. Never `store.view()`: that view holds `dirs` only, and with it no folder instruction file would load (`instructions.rs:86`, `launch.rs:719`) | `Remembered` | false | the record's rules |
+| A `folders` record (the remembered row, 1c-2) | `TrustView::run_grant_only(folder)`. Never `store.view()`: that view holds `dirs` only, and with it no folder instruction file would load (`instructions.rs:86`, `launch.rs:719`) | `Remembered` | false | the rules the launch check counted, each of which the record holds (Task 19) |
 
 **A session without the folder's files** (1b-3). `prepare_resuming` honours `Folder::Without` in every place that reads the folder:
 
@@ -459,7 +466,7 @@ pub fn removed_rules<'a>(now: &BTreeSet<Rule>, accepted: &'a BTreeSet<Rule>) -> 
 
 - **No `env`.** A folder's `env` entries are parsed and kept, and nothing applies them: `MergedSettings::env` (`settings.rs:568`) is called only from tests, and `user_env` (`580`) holds the person's own entries only (`1448` to `1455`). So they are not rules (R6), and `fusor-config` needs no hashing.
 - `folder_rules` uses `read_object` (`settings.rs:865`) and `sanitise` (`897`), which become `pub(crate)`. It builds no `MergedSettings` and applies nothing.
-- **The read is bounded** (Task 6). `read_object` today is `fs.read` (`settings.rs:871`), which is `std::fs::read` (`fusor-config/src/fs.rs:74`): it follows links and has no limit. The question reads these files before the folder is trusted, so a `.claude/settings.json` that links to a FIFO or to `/dev/zero` would hang the launch or exhaust memory. For a folder's scope, `read_object` reads through a new `ReadFs::read_bounded`: the path, links followed, must be a regular file of at most 1 MiB, or the read is an error in the report and the file carries nothing. The bound sits in `read_object`, which `folder_rules` and `load_settings` share, so the rules shown and the rules applied cannot differ.
+- **The read is bounded** (Task 6). `read_object` today is `fs.read` (`settings.rs:871`), which is `std::fs::read` (`fusor-config/src/fs.rs:74`): it follows links and has no limit. The question reads these files before the folder is trusted, so a `.claude/settings.json` that links to a FIFO or to `/dev/zero` would hang the launch or exhaust memory. For a folder's scope, `read_object` reads through a new `ReadFs::read_bounded`: what the path opens, links followed, must be a regular file of at most 1 MiB, or the read is an error in the report and the file carries nothing. The file is opened once, without blocking, and both checks and the read are made on that one open handle (Task 6). The bound sits in `read_object`, which `folder_rules` and `load_settings` share, so the rules shown and the rules applied cannot differ.
 - The mode that would apply is that of the first of the counted files, in the order of `PROJECT_SETTINGS_FILES`, that sets one. A rule the policy would ignore still counts (D16), and so does a mode that Task 2 would refuse: counting more can only ask more.
 - One function builds the canonical form and one compares. The first question, the launch check, the change question, the guard and `fusor trust --list` all call them.
 - **Git's answer about the local file** (1b-4). A new file, `crates/fusor-git/src/tracked.rs`, holds `pub fn tracks(root: &Path, file: &Path) -> bool`. It runs `git ls-files --error-unmatch -- FILE` in `root` with the hardening every runner passes (`runner.rs:25` to `30`). It returns false without running git when `root` holds no `.git`. **Git's exit decides:** 0 is tracked, 1 is untracked, and anything else (128 for a fatal error, a signal, git that cannot be started) counts as tracked, so the file counts and a question can only be asked more often. It is called only after the folder is trusted, once, at launch. The answer is kept for the session.
@@ -475,7 +482,7 @@ pub(crate) struct Accepted {
 pub(crate) fn accept(paths: &ConfigPaths, fs: &dyn ReadFs, drawn: Option<&FolderRules>) -> Accepted;
 ```
 
-**The rules accepted are the rules shown.** After a question, `accept` takes the `FolderRules` that the question drew. It does not read the folder again. It only asks git about the local file and calls `counted`. A rule that lands while the question is up (a pull in another terminal) is therefore not accepted, and the first policy build meets the guard below.
+**The rules accepted are the rules shown.** After a question, `accept` takes the `FolderRules` that the question drew. It does not read the folder again. It only asks git about the local file and calls `counted`. A rule that lands while the question is up (a pull in another terminal) is therefore not accepted, and the launch's next load of the folder's settings meets the guard below.
 
 ### The guard during a session
 
@@ -489,7 +496,33 @@ pub accepted: Option<Arc<Accepted>>,
 pub told: Arc<dyn Fn(&str) + Send + Sync>,
 ```
 
-In `policy_loader`'s closure, before `load_settings` (`headless.rs:566`): when `accepted` is given, read `folder_rules(&paths, &fs).counted(accepted.local)` and call `new_rules`. If any rule is new, call `told` with the spec's line and return `Err("this folder's settings gained a rule you have not accepted".into())`. The supervisor then takes the path it takes today for a failed rebuild (`approvals.rs:324` to `336`): the last good policy stays, the lead is told, and nothing is delegated or restarted until the files change again. When they change back, the closure succeeds and the rebuild goes through.
+**The check and the load use one read of each file.** A check that reads the folder's files, followed by a `load_settings` that reads them again, would be two reads. A checkout or another writer could add an allow rule between them: the check would pass, and the policy would apply a rule the person never accepted. The hashes that `rebuild` takes before and after (`approvals.rs:360`) make that harder during a session and do not cover a launch's first build. So two things are built (1b-4):
+
+```rust
+// fusor-config/src/fs.rs
+/// Reads each path once. Every later read of that path, bounded or not, gets the bytes
+/// or the error the first read gave. The other operations pass through.
+pub struct OnceFs<'a> { /* the inner `ReadFs`, and what each path gave */ }
+impl<'a> OnceFs<'a> { pub fn new(inner: &'a dyn ReadFs) -> Self; }
+
+// fusor-code/src/first_run.rs
+/// The settings for a launch. With accepted rules, the folder's rules are counted and
+/// the settings are merged from one read of each file.
+pub(crate) fn load_checked(
+    paths: &ConfigPaths, fs: &dyn ReadFs, trust: TrustState, flag_file: Option<&Path>,
+    accepted: Option<&Accepted>,
+) -> Result<(MergedSettings, ParseReport), GainedRule>;
+```
+
+`load_checked` makes one `OnceFs` over `fs`. When `accepted` is given it counts `folder_rules(paths, &once).counted(accepted.local)` and calls `new_rules`; any new rule is `Err(GainedRule)`. Then it returns `load_settings(paths, &once, …)`. Both calls read through the same `OnceFs`, and both go through `read_object` and `sanitise`, so the rules that were checked are the rules that are merged. The `OnceFs` lives for one call: the next call reads the files afresh. With `accepted` `None` it is `load_settings` as today.
+
+**From 1b-4 on, a launch that holds accepted rules loads the folder's settings through `load_checked` and no other way.** There are two such loads, and 1c-2 adds a third:
+
+- **The launch's own load** (`launch.rs:281`). The permission mode comes from this load (`402` to `413`), not from the policy build, so it needs the check as much as the allow rules do.
+- **`policy_loader`'s closure,** in place of its `load_settings` call (`headless.rs:566`), at the first build and at every rebuild.
+- **`fusor config report`** for a remembered folder (Task 19).
+
+In the closure, a `GainedRule` calls `told` with the spec's line and returns `Err("this folder's settings gained a rule you have not accepted".into())`. The supervisor then takes the path it takes today for a failed rebuild (`approvals.rs:324` to `336`): the last good policy stays, the lead is told, and nothing is delegated or restarted until the files change again. When they change back, the closure succeeds and the rebuild goes through.
 
 ```
 This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor to review the new ones.
@@ -497,13 +530,14 @@ This folder's settings changed, so Fusor kept the rules you accepted. Restart Fu
 
 - In `-p`, `told` prints it on stderr with the `fusor: ` prefix.
 - In the chat, `told` sends it down a channel. `FirstRun` (below) holds the receiving end, and the chat's loop (`lib.rs:1095`) gains one arm that writes each line as a note.
-- **The first build of a launch can meet the guard,** in two cases: a rule landed while the question was up, or the person ran `/clear` after the folder gained a rule (the answer is kept for the process, D21, so the new launch still holds the old accepted rules). Then `told` is not called. The launch prints this and exits 2, where today it prints the closure's error (`launch.rs:438` to `441`):
+- **A launch can meet the guard,** at its own load or at its first build, in three cases: a rule landed while the question was up; a rule landed between two of the launch's loads; or the person ran `/clear` after the folder gained a rule (the answer is kept for the process, D21, so the new launch still holds the old accepted rules). Then `told` is not called. The launch prints this and exits 2, at either place; at the first build it stands where the closure's error is printed today (`launch.rs:438` to `441`):
 
 ```
 fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.
 ```
 
 - **A folder trusted through a `dirs` entry has no guard** (R1): `accepted` is `None`, and a rebuild applies what the files say, as today.
+- With `--trust` nothing was drawn, so `accept` reads the folder, and the launch's own load reads it again a moment later. A rule that lands between those two is refused with the same line and exit 2. It is not applied.
 - The policy crate is not touched. The check reads files and returns an error from a closure the supervisor already calls.
 
 `TuiLaunch` gains one field for lane B, `first_run: FirstRun`, with `Default` (1b-2):
@@ -542,9 +576,13 @@ pub struct FirstRun {
 - **The cap:** 200 rules and 16 KiB of rule text (the bytes of each allow text). `TrustStore::remember` refuses more with a new `TrustError::TooManyRules { dir, count }`.
 - **This build reads an old file:** no `folders` key gives an empty map. Nothing else changes.
 - **An older build reads a new file:** `parse` ignores `folders`. If that build rewrites the file, the key is dropped, and this build asks again. The spec accepts that.
-- **A write applies one change to what is on disk.** Today `update` (`trust.rs:223` to `239`) starts from this process's copy and adds what is on disk to it. That was safe while the copy was milliseconds old. Now `attended` loads the store and then waits on a person, so the copy can be minutes old: a `fusor trust --forget` run in another terminal would be undone, and a record another launch rewrote to fewer rules would get its removed rule back. So:
-  - `remember` and `forget` read the file again, apply their one change to what they read, write that, and adopt it. For every other entry the disk wins.
-  - `update`, which `trust_dir` and `trust_content` keep using, takes `folders` from the disk as it is. Its handling of `dirs` and `content` does not change.
+- **Every write applies one change to what is on disk, under a lock.** Today `update` (`trust.rs:223` to `239`) starts from this process's copy and adds what is on disk to it, and `trust.rs` has no lock. That was safe while `fusor trust DIR` was the only writer, its copy was milliseconds old, and nothing removed an entry. Now `--forget` removes entries, and `attended` loads the store and then waits on a person. A copy that is minutes old, or one that is milliseconds old beside a `--forget`, would write a forgotten entry back: store A loads a `dirs` entry for X, store B forgets X, A trusts Y and writes X again. And two writers that finish together would each read the old file, and the second rename would drop the first one's change. So `update` changes, for all three collections:
+  - It takes the lock. It reads the file. It starts from what it read: an empty store when there is no file. It applies its one change, writes, releases the lock, and adopts what it wrote. This process's earlier copy of `dirs`, `content` and `folders` is not looked at. On an error nothing is written and the store stays as it was.
+  - Every writer goes through it: `trust_dir`, `trust_content`, `remember`, `forget` and `narrow`. No other code calls `save`.
+  - **The lock** is the sign-in record's pattern (`chatgpt/store.rs:331` to `368`), written again in `trust.rs`, since `fusor-config` cannot call `fusor-code`. The file is `trust.lock` in the Fusor home, made with mode 0600 when missing, after the directory is made with mode 0700. `File::try_lock` is tried every 50 milliseconds for 5 seconds. Then the write fails with a new `TrustError::Busy { path, waited }`, whose text is `waited 5 seconds for the lock on <path>`. The lock is released when the write returns, on every path.
+  - **Readers take no lock.** `load` and `lookup` read a file that a rename replaced whole, as today.
+  - **`narrow`** is the write a launch check makes when rules were removed (Task 19). Under the lock, when the file still holds a record for the folder, it keeps of that record only the rules that are also in the given set. It never adds a rule and never makes a record. So a folder that another terminal forgot stays forgotten, and a rule the person never accepted cannot enter the record this way.
+  - **What the lock does not do.** A command that holds `trust.lock` open and locked makes each write fail after 5 seconds: nothing is remembered and nothing is forgotten, and Fusor says so. Such a command could also write `trust.json` itself (the spec's open question 1). No policy rule is added for the lock file; `crates/fusor-policy` is not touched.
 - **Other sessions see the write.** `hash_policy_files` covers `trust.json` (`fusor-policy/src/overlay.rs:319`). So each remembered answer, and each `--forget`, makes every other delegating session rebuild its policy once (`approvals.rs:304` to `338`). It is harmless: the closure does not read `trust.json` (its trust state is fixed at launch, `headless.rs:541` to `542`, `566`), so the rebuild gives the same policy, and the guard sees the same rules.
 
 ```rust
@@ -560,11 +598,12 @@ impl TrustStore {
     pub fn lookup(&self, folder: &Path) -> Lookup;                  // decision D12
     pub fn remember(&mut self, folder: &Path, rules: &BTreeSet<Rule>) -> Result<(), TrustError>;
     pub fn forget(&mut self, folder: &Path) -> Result<Forgotten, TrustError>;
+    pub fn narrow(&mut self, folder: &Path, rules: &BTreeSet<Rule>) -> Result<(), TrustError>;
     pub fn entries(&self) -> Vec<Entry>;                            // for --list
 }
 ```
 
-`lookup` resolves the queried path and compares stored keys as written, as `state_for` does (`trust.rs:292` to `301`). So a link to a remembered folder is trusted, and a link swapped in later carries no trust. `remember` refuses what `trust_dir` refuses (`159` to `175`): too broad, not a directory, not UTF-8.
+`lookup` resolves the queried path and compares stored keys as written, as `state_for` does (`trust.rs:292` to `301`). So a link to a remembered folder is trusted, and a link swapped in later carries no trust. `remember` refuses what `trust_dir` refuses (`159` to `175`): too broad, not a directory, not UTF-8. `Forgotten` says what `forget` found in the file it read under the lock: whether a `dirs` entry or a record was removed, and the `dirs` entry above that still covers the folder, if any. `fusor trust --forget` prints its line from that value and not from the copy it loaded.
 
 ### Keys before models
 
@@ -594,6 +633,30 @@ pub(crate) fn plan(/* flags, settings, env, keys, prices, may_delegate */) -> Re
 ```
 
 `plan` makes the checks launch makes today, in a new order: any key at all; the lead (`choose_models`, `built`, `require_ref`, `provider_key`); then, when the session can delegate, the sidekick the same way. It needs the prices, so their load (`launch.rs:446` to `449`) moves up to just before it. `-p` turns every result but `Run` into exit 2. The chat asks. The checks at `launch.rs:382` to `385`, `451` to `467` and `485` to `490` stay where they are as a second line: after `plan` they cannot fail.
+
+### One read for a check and its use
+
+The review bot's three findings on this plan were one fault: something is checked, and then the thing is read again to be used, and the two reads can differ. The rule for every part: **what is checked, shown or accepted is the value that is then applied or written. Where a second read cannot be avoided, it is checked again on its own bytes.** Every place in this plan and the spec that checks and then reads, shows and then applies, or loads and then writes after a wait:
+
+| Place | One read for both sides? | Part |
+| --- | --- | --- |
+| A folder's settings file: kind and size, then the read | Yes, after this round: one open, and the checks and the read on that handle (Task 6). Before, the plan checked by path and then opened | 1b-2 |
+| The guard: the folder's rules, then the settings the policy is built from | Yes, after this round: `load_checked` and one `OnceFs` (Task 13). Before, two reads | 1b-4 |
+| The launch's own settings load, which gives the mode | Yes, after this round: the same `load_checked`. Before, it was not checked | 1b-4 |
+| The trust question: the rules drawn, then the rules accepted | Yes: `accept` takes the drawn rules. Until 1b-4 the interim is stated in Task 8 and under "Noted, not fixed" | 1b-4 |
+| `--trust`: the rules `accept` reads, then the launch's load | Two reads. The second is checked against the first, so a rule between them stops the launch and is not applied | 1b-4 |
+| A remembered folder's launch check: the rules compared, the record rewritten, the rules accepted | Yes, after this round: one `FolderRules` serves all three, and the rewrite is `narrow`, which only takes rules away (Task 19). Before, "the rules now" could be read as a second read, and `remember` could have made a forgotten record again | 1c-1, 1c-2 |
+| The change question: the rules shown, then the rules its row 1 records | Yes, after this round: row 1 records the rules the question drew (Task 20). Before, the text said "the rules the folder has now" | 1c-2 |
+| `fusor config report`: how the folder is trusted, then the settings it prints | Yes, after this round: `load_checked` (Task 19). Before, a lookup and then a plain load | 1c-2 |
+| `trust.json`: loaded, then written after a wait or beside another writer | Yes, after this round: every write reads the file under a lock and applies one change (Task 15). Before, `dirs` and `content` started from the process's copy, and nothing kept two writers apart | 1c-1 |
+| `fusor trust --forget`: what it says it removed | Yes, after this round: it prints from what `forget` read under the lock | 1c-1 |
+| The launch question and the defaults question: the pairs and rates shown, then the pair run and saved | Yes: a row holds its two model references, and the answer uses that row's. The rates come from the price table the launch loaded once, which also prices the session. Nothing is worked out again after an answer (Tasks 25, 27) | 2a-2, 2b |
+| The settings writer: `~/.fusor/settings.json` read, merged, written | One read, made when it writes, never the copy the launch loaded. It takes no lock: it is the only code in Fusor that writes the file, and each of its writes sets the same two keys and keeps the rest, so of two Fusor writers the later answer stands and no other key is lost. An editor saving the file in the same instant can still lose its change, as with `fusor setup` today (Task 26) | 2b |
+| The key step: a typed key tested, then stored | One value: the string that was tested is the string stored. `credentials::store` (`credentials.rs:104`) reads the file when it writes and adds to it. It has no lock, as today: two key steps that finish together can lose one typed key, and the person types it again | 2a-1, 2a-2 |
+| After a key is stored, the keys are read again | Two reads, on purpose: the scanner must know every key on disk. A key that another process changed in between is used untested, and its provider refuses it at the first request. Noted, not fixed | 2a-2 |
+| Instruction files named in the banner, then loaded | Not in this plan: the banner's `Instructions:` line is the spec's step 4. That step must print the list the loader returned and not look at the disk again. The lead is told | none |
+
+Two smaller ones stay as they are, each for a stated reason: git's answer about the local file is asked once and kept (the spec's rule), and `row_one_refusal` looks at the folder's owner and mode when the question is built and not again at the answer (R3 is advice about who can write the folder, and R2 already says a path is not a fixed thing).
 
 ## What a launch prints and returns, by state
 
@@ -898,7 +961,8 @@ Any question's words. Any use of the `Asker` but `hand_over`. Any field on `Prec
 | --- | --- |
 | `crates/fusor-config/src/accepted.rs` (new) | `Rule`, `FolderRules` with `counted` and `shown`, `folder_rules`. |
 | `crates/fusor-config/src/settings.rs` | `read_object` (`865`) takes the scope and reads a folder's file through `read_bounded`; `sanitise` (`897`) becomes `pub(crate)`. |
-| `crates/fusor-config/src/fs.rs` | `ReadFs::read_bounded`, with a default; `StdFs` overrides it. |
+| `crates/fusor-config/src/fs.rs` | `ReadFs::read_bounded`, with a default; `StdFs` overrides it with one non-blocking open and checks on the handle. 3 tests in its module. |
+| `crates/fusor-config/Cargo.toml` | `libc.workspace = true`. |
 | `crates/fusor-config/src/lib.rs` | The exports. |
 | `crates/fusor-config/tests/accepted.rs` (new) | 9 tests. |
 | `crates/fusor-code/src/first_run.rs` (new) | `Folder`, `Trusted`, `How`, `unattended`, `attended`, `trust_question`, `after`. 9 tests. |
@@ -919,11 +983,18 @@ Build `Rule`, `FolderRules` and `folder_rules` as "The folder's rules and the ac
 `ReadFs` (`fs.rs:15`) gains:
 
 ```rust
-/// Reads `p` only if, links followed, it is a regular file of at most `cap` bytes.
+/// Reads `p` only if what it opens, links followed, is a regular file of at most `cap` bytes.
 fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> { /* `read`, then the length */ }
 ```
 
-`StdFs` overrides it: the refusal of stored login credentials that `read` makes (`fs.rs:55` to `73`) comes first, then `std::fs::metadata`, which follows links. A path that is not a regular file is an error, `not a regular file`, and nothing is opened, so a FIFO cannot block. A file over the cap is an error, `larger than 1 MiB`. Then at most `cap` bytes are read. The other implementations keep the default: `RecordingFs` (`fs.rs:123`), and `BaseTreeFs` (`fusor-supervisor/src/base_fs.rs:79`), which reads a commit's tree and cannot meet a FIFO.
+`StdFs` overrides it. **The file is opened once, and everything after is done on that open handle.** A check of the path before the open would prove nothing about what the open then gets: a writer can swap the file, or point its link at a FIFO, between the two, and the open would block the launch before the trust question. So, in order:
+
+1. The refusal of stored login credentials that `read` makes (`fs.rs:55` to `73`).
+2. One open, for reading, with `O_NONBLOCK | O_NOCTTY | O_CLOEXEC`, through `custom_flags`, as `fusor-git/src/capture.rs:1105` does. An open like this returns at once on a FIFO, and never makes a terminal device the process's own. Nothing about the path is checked first: no `std::fs::metadata`, no `exists`.
+3. `File::metadata` on that handle. Not a regular file is an error, `not a regular file`. A length over the cap is an error, `larger than 1 MiB`.
+4. The read, through the same handle, of at most `cap` bytes and one more. If the extra byte comes, the file grew after step 3, and the error is `larger than 1 MiB`.
+
+The handle is closed on every path. `crates/fusor-config/Cargo.toml` gains `libc.workspace = true` for the three flags. `libc` is a workspace dependency already and is in the lock file, so `Cargo.lock` gains one line, in `fusor-config`'s own list. If it gains more, stop and tell the lead. The other implementations keep the default: `RecordingFs` (`fs.rs:123`), and `BaseTreeFs` (`fusor-supervisor/src/base_fs.rs:79`), which reads a commit's tree and cannot meet a FIFO.
 
 `read_object` calls `read_bounded` with 1 MiB when the scope is a folder's (`Scope::is_repo`, `settings.rs:46`), and `read` otherwise. So a trusted load and the question read a folder's file the same way.
 
@@ -937,6 +1008,12 @@ fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> { /* `read`, t
 - `a_rule_in_two_files_is_one_rule`.
 - `a_settings_file_that_is_a_fifo_or_a_device_is_not_read`: `.claude/settings.json` is a FIFO, and then a link to `/dev/zero`. Each call returns at once, the report holds a file error, and no rule is counted. The same two files given to `load_settings` with `TrustState::Trusted` give the same error and apply nothing.
 - `a_settings_file_over_the_limit_is_not_read`: 1 MiB and one byte.
+
+In `fs.rs`'s own test module, since they need a private seam. `StdFs::read_bounded` is a thin call of a private function that takes two hooks, one run just before the open and one just after the check of the handle. Production passes two that do nothing. Each test runs the read on a thread and fails if no answer comes in 5 seconds, so a read that blocks is a failure and not a hung run:
+
+- `a_settings_file_swapped_for_a_fifo_before_the_open_cannot_block`: the path is a regular file. The first hook replaces it with a FIFO. The read returns at once with `not a regular file`. Then the same with a link to a regular file that the hook points at a FIFO.
+- `a_settings_file_that_grows_after_the_check_is_still_refused`: the file is at the cap. The second hook adds one byte. The error is `larger than 1 MiB`, and no byte of the file is returned.
+- `a_bounded_read_judges_what_it_opened_and_not_what_was_there_before`: the path is a FIFO. The first hook replaces it with a regular file under the cap. The bytes come back. A read that checks the path before it opens says `not a regular file` here, so this test fails if a path check is put back.
 - `the_rules_shown_are_the_rules_trust_applies`: over a tree with all three files, a refused mode, a file that does not parse and a file over the limit, the allow rules that `load_settings(Trusted)` gives from the folder's layers equal the allow rules of `folder_rules(..).counted(true)`.
 
 Every existing test of `crates/fusor-config/tests/settings.rs` passes unchanged.
@@ -1064,6 +1141,7 @@ The "No" row and `--no-trust`. The rules shown. The guard. The remembered row an
 
 - **Nothing from the folder is printed but its path and the `You are in` line,** each through `shown_safely`.
 - **No git command and no settings load before the answer.** In `attended`, `folder_rules` is the only read of the folder before `Prechat::ask`. It applies nothing.
+- **A folder's settings file is opened once.** In `StdFs::read_bounded` there is one open, with `O_NONBLOCK`; `metadata` is called on the handle and never on the path; the read goes through the same handle. `grep -n 'metadata\|exists' crates/fusor-config/src/fs.rs` shows no path check on the way to that open.
 - **A folder cannot answer.** `ask` reads the terminal only; `tui_cmd::run` exits before it with no terminal; `-p` never calls `attended`.
 - **A folder with an allow rule or a mode is never asked about in this part,** and the text of the question promises nothing about later changes.
 - **A hostile folder's settings cannot pick a model, a provider or a looser mode:** 1a's `trust_gate` tests still pass.
@@ -1212,9 +1290,10 @@ The rules shown. The guard. The remembered row. The rest of the spec's step 4: t
 | --- | --- |
 | `crates/fusor-config/src/accepted.rs` | `new_rules`, `removed_rules`. 3 tests more in `tests/accepted.rs`. |
 | `crates/fusor-git/src/tracked.rs` (new), `src/lib.rs` | `tracks`, and its export. Three tests. |
-| `crates/fusor-code/src/first_run.rs` | `Accepted`, `accept`; the question's second form; the question in a folder with rules. 7 tests. |
-| `crates/fusor-code/src/headless.rs` | `LoadOptions` and the check in `policy_loader`. Six tests in its module. |
-| `crates/fusor-code/src/launch.rs` | Fills the two new options (`427` to `437`); the first build's line (`438` to `441`); the channel for the chat. |
+| `crates/fusor-config/src/fs.rs`, `src/lib.rs` | `OnceFs`, and its export. 2 tests. |
+| `crates/fusor-code/src/first_run.rs` | `Accepted`, `accept`, `load_checked`; the question's second form; the question in a folder with rules. 9 tests. |
+| `crates/fusor-code/src/headless.rs` | `LoadOptions`; `policy_loader` loads through `load_checked`. Six tests in its module. |
+| `crates/fusor-code/src/launch.rs` | The launch's own load goes through `load_checked` (`281`); fills the two new options (`427` to `437`); the guard's line at both places (`281`, `438` to `441`); the channel for the chat. |
 | `crates/fusor-tui/src/lib.rs` | `FirstRun.told`; the loop's arm. One test. |
 | `crates/fusor-tui/tests/terminal/trust.rs` | 3 tests. |
 | `README.md`, `SECURITY.md`, `CHANGELOG.md` | The rules in the question; what a change during a session does. |
@@ -1242,9 +1321,19 @@ In `first_run.rs`'s module:
 
 ### Task 13: the guard
 
-Build "The guard during a session". `accept` is called by `unattended` and `attended` once trust is given: with the drawn rules after a question, and with `None` for `--trust`. A folder trusted through a `dirs` entry gets `accepted: None` and no guard (R1).
+Build "The guard during a session": `OnceFs`, `load_checked`, the two fields of `LoadOptions`, and the two loads that go through `load_checked`. `accept` is called by `unattended` and `attended` once trust is given: with the drawn rules after a question, and with `None` for `--trust`. A folder trusted through a `dirs` entry gets `accepted: None` and no guard (R1).
 
-**Failing tests first,** in `headless.rs`'s module. Each builds the loader for a temporary folder, calls it once, changes a file and calls it again:
+**Failing tests first.** In `fs.rs`'s test module:
+
+- `a_second_read_of_a_path_gets_the_first_reads_bytes`: a file is read through a `OnceFs`, rewritten on disk, and read again through the same `OnceFs`, by `read` and by `read_bounded`: the first bytes both times. A new `OnceFs` gives the new bytes.
+- `a_second_read_of_a_path_gets_the_first_reads_error`: a path that was missing at the first read is still missing at the second, after the file is made.
+
+In `first_run.rs`'s module, with a test `ReadFs` that wraps `StdFs`, counts the reads of each path, and runs a hook after the first read of `.claude/settings.json`:
+
+- `a_rule_written_between_the_check_and_the_load_is_not_applied`: the folder holds one accepted allow rule. The hook writes a second allow rule into the file. `load_checked` returns settings whose allow rules are the accepted one alone, and the inner filesystem saw one read of each of the folder's three files. The next call of `load_checked` is `Err(GainedRule)`. With the `OnceFs` taken out, the first call returns the second rule and the test fails.
+- `the_launchs_own_load_refuses_a_mode_that_was_not_accepted`: nothing accepted but an allow rule; the folder's file gains `acceptEdits`. `load_checked` is an error, so no mode comes from that load.
+
+In `headless.rs`'s module. Each builds the loader for a temporary folder, calls it once, changes a file and calls it again:
 
 - `a_rule_added_during_a_session_is_not_applied_and_the_person_is_told`: the second call is an error, and `told` got the spec's line once. A third call over the same files tells nothing more. After the rule is taken out again the call succeeds.
 - `a_rule_removed_during_a_session_is_applied`: the second policy lacks the rule.
@@ -1253,7 +1342,7 @@ Build "The guard during a session". `accept` is called by `unattended` and `atte
 - `an_untracked_local_file_is_outside_the_guard_and_a_tracked_one_is_inside`: with `local` false a new rule in the local file is applied, as today; with `local` true it is refused.
 - `a_session_with_nothing_accepted_has_no_guard`: `accepted` is `None`, as it is without the folder's files and for a folder trusted by `fusor trust`; a new rule in the folder is not an error.
 
-In `launch.rs`'s test module: `a_first_build_that_meets_the_guard_says_to_run_fusor_again_and_exits_2`.
+In `launch.rs`'s test module: `a_first_build_that_meets_the_guard_says_to_run_fusor_again_and_exits_2`, for the launch's own load and for the first build.
 
 In `crates/fusor-code/tests/trust_gate.rs`: 1a's pin `print_mode_after_fusor_trust_runs_on_a_recloned_folder_and_with_a_new_rule` passes unedited.
 
@@ -1314,7 +1403,7 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 
 - `a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing`: the rules are on screen and no row is marked. Enter: nothing. `1`, a wait for the mark, Enter: the chat opens. It replaces 1b-2's test of the refusal.
 - `a_folder_allow_rule_does_not_apply_after_no`, now through the "No" row.
-- `clear_after_the_folder_gained_a_rule_says_to_run_fusor_again`: session trust, then a rule written to `.claude/settings.json`, then `/clear`: the first build's line, and exit 2.
+- `clear_after_the_folder_gained_a_rule_says_to_run_fusor_again`: session trust, then a rule written to `.claude/settings.json`, then `/clear`: the guard's line, and exit 2.
 
 ### Verifying 1b-4
 
@@ -1342,6 +1431,7 @@ Storing the rules. The remembered row. `fusor-policy`.
 - `folder_rules` returns values and nothing reads them into a `MergedSettings`.
 - `tracks` is called from one place, `accept`, after trust, and not from `policy_loader`.
 - `accept` after a question reads no file of the folder: it is given the rules the question drew.
+- **No load of the folder's settings is unchecked.** `grep -rn 'load_settings(' crates/fusor-code/src` shows it called from `load_checked`, from tests, and from two places that hold no accepted rules: `config_cmd.rs` (until 1c-2) and `setup.rs`, which loads no folder file. `launch.rs` and `headless.rs` no longer call it. In `load_checked` the check and the load read through one `OnceFs`.
 - The loader's error text and the told line hold no text from the folder.
 - **Nothing from the folder is printed but what the spec allows.** Read `trust_question`: every folder string passes `shown_safely` or `shown_rule`, and the file column comes from `PROJECT_SETTINGS_FILES`.
 - With the git shim on `PATH`, no marker exists while the question is up.
@@ -1354,8 +1444,8 @@ Storing the rules. The remembered row. `fusor-policy`.
 
 | File | Change |
 | --- | --- |
-| `crates/fusor-config/src/trust.rs` | `folders`; `FolderRecord`, `Lookup`, `lookup`, `remember`, `forget`, `entries`; `TrustError::TooManyRules`; `parse`, `save`, `update`. |
-| `crates/fusor-config/tests/trust.rs` | 11 tests. |
+| `crates/fusor-config/src/trust.rs` | `folders`; `FolderRecord`, `Lookup`, `lookup`, `remember`, `forget`, `narrow`, `entries`; `TrustError::TooManyRules` and `TrustError::Busy`; the lock; `parse`, `save`, `update`. |
+| `crates/fusor-config/tests/trust.rs` | 16 tests. One existing test gains a file name. |
 | `crates/fusor-code/src/main.rs` | `Trust { dir, list, forget }` (`61`). |
 | `crates/fusor-code/src/trust_cmd.rs` | `list`; `forget`. `run` is not changed: `fusor trust DIR` writes what it writes today (R1). |
 | `crates/fusor-code/src/headless.rs` | `--trust` takes an optional PATH (`396` to `398`). |
@@ -1380,8 +1470,13 @@ Build "The trust file". Nothing calls `remember` in this part but tests.
 - `a_bad_folders_key_or_a_record_without_well_formed_rules_makes_the_file_corrupt`: a relative key; the home directory as a key; a record with no `rules`; `rules` that is a string; a rule of an unknown kind; a mode that is no mode.
 - `a_folder_forgotten_while_a_question_was_up_stays_forgotten`: store A loads. Store B, another value over the same file, forgets folder X and rewrites folder Y's record to fewer rules. Store A then remembers folder Z. The file holds Z, does not hold X, and Y's record holds the fewer rules.
 - `trust_dir_keeps_the_folders_that_are_on_disk`: after `remember` through one store, `trust_dir` through another that loaded earlier leaves the record in the file.
+- `a_directory_forgotten_by_another_store_is_not_written_back`: the file holds a `dirs` entry for X. Store A loads. Store B forgets X. Store A trusts Y with `trust_dir`. The file holds Y and not X, and A's own `state_for(X)` is untrusted. With today's `update` the file holds X again.
+- `a_write_waits_for_the_lock_and_gives_up_with_nothing_written`: the test opens `trust.lock` itself and locks it. `remember`, `forget` and `trust_dir`, each with the wait set to 100 milliseconds through a crate-private function, give `TrustError::Busy`, and the file's bytes are unchanged. After the test unlocks, each succeeds.
+- `writers_that_finish_together_all_land`: eight threads, each with its own store loaded before any writes, start on one barrier and each trust a different directory. The file holds all eight. It is run 20 times in the test.
+- `narrow_only_takes_rules_away`: a record with rules {a, b}. `narrow` with {a, c}: the record is {a}. `narrow` for a folder with no record writes nothing and makes no record. `narrow` through a store that loaded before another store forgot the folder leaves it forgotten.
+- `the_lock_file_is_private_and_empty`: after a write, `trust.lock` is mode 0600 and has no bytes.
 
-The existing `unknown_content_kinds_survive_a_rewrite` (`392`) and `trust_dir_keeps_entries_another_process_wrote` (`258`) must pass unchanged.
+The existing `unknown_content_kinds_survive_a_rewrite` (`392`) and `trust_dir_keeps_entries_another_process_wrote` (`258`) must pass unchanged. One existing test is edited: `trust_file_is_private` (`231`) lists the files in the Fusor home after a write, and its list becomes `trust.json` and `trust.lock`. Every other existing test passes unchanged.
 
 ### Task 16: `fusor trust --list` and `--forget`
 
@@ -1429,9 +1524,12 @@ Reading the records at launch. The question's first row. Any change to what `fus
 
 - **A folder cannot pre-seed the trust file.** `trust.json` is opened only under the Fusor home (`trust.rs:135`). `remember` is called from nowhere in this part, and in 1c-2 only from an answer a person gave. No settings key names the file.
 - A record's key goes through the checks a `dirs` entry does, and a record without well-formed rules makes the file corrupt.
-- `remember` and `forget` read the file again before they write: neither starts from the store's own copy.
+- Every write reads the file again, under the lock, before it writes: `update` does not read `self.dirs`, `self.content` or `self.folders`, and `save` has one caller.
+- The lock is taken before the read and released after the rename, and a write that cannot get it writes nothing.
+- `narrow` cannot add a rule or a record: read it against the file it read under the lock.
+- `fusor trust --forget` prints from `Forgotten`.
 - An older build's rewrite drops `folders` and nothing else: read `save` at the base.
-- `fusor trust DIR` still writes `dirs` and no record, and every existing test of `crates/fusor-config/tests/trust.rs` passes unchanged.
+- `fusor trust DIR` still writes `dirs` and no record, and every existing test of `crates/fusor-config/tests/trust.rs` passes unchanged but `trust_file_is_private`, which gained one file name.
 
 ## Part 1c-2: remembering, the launch check and the change question
 
@@ -1457,6 +1555,8 @@ Trusted /Users/you/src/app. Fusor asks again only if its settings change. fusor 
 
 Row 1 calls `accept` with the rules the question drew, then `remember` with the accepted rules. The result is `how: Remembered`, `tree: false`, and the view is `TrustView::run_grant_only(folder)` ("The views").
 
+**When the write fails** (the lock was not got in 5 seconds, the disk is full, the file broke while the question was up), nothing is remembered. The answer becomes row 2's: the folder is trusted for this session, with the same accepted rules. Fusor says `Not remembered: <the error>.` and then row 2's line. The same holds for row 1 of the change question.
+
 `row_one_refusal(folder, rules, store) -> Option<String>` gives the reason the row is not offered. The mark then starts on row 2 in an ordinary folder. Rows 2 to 4 keep their numbers.
 
 | Cause | Reason shown |
@@ -1477,6 +1577,7 @@ A folder its group can write (mode `775`) is offered the row (R3).
 - `a_folder_past_the_cap_is_not_offered_row_1`.
 - `a_folder_whose_path_is_not_utf8_is_not_offered_row_1`: on Linux only, where such a name can be made.
 - `a_broken_trust_file_still_offers_this_session`: rows 2 and 3 work and the file's bytes are unchanged.
+- `a_remembered_answer_that_cannot_be_written_is_session_trust_and_says_so`: the test holds `trust.lock`. Row 1 gives `how: Session`, the two lines, and no change to the file.
 
 ### Task 19: the check at every trusted launch
 
@@ -1485,11 +1586,13 @@ A folder its group can write (mode `775`) is offered the row (R3).
 | Lookup | The chat | `-p` |
 | --- | --- | --- |
 | `Tree`: a `dirs` entry at the folder or above it | Trusted, as today. Nothing checked, nothing written. `tree: true` | The same |
-| `Folder`, no rule new | Trusted. If rules were removed, the record is rewritten to the rules now | Trusted. Nothing is written |
+| `Folder`, no rule new | Trusted. If rules were removed, `narrow` takes them out of the record | Trusted. Nothing is written |
 | `Folder`, a rule new | The change question | Exit 3 |
 | `None` | The first question | Exit 3 |
 
 Git is asked about the local file only on the `Folder` rows, and after the lookup.
+
+**One read of the folder serves the whole check.** On a `Folder` row the launch reads `folder_rules` once and asks git once. That one value is what is compared with the record, what `narrow` is given, what the change question draws, and what the session holds as its accepted rules. Nothing reads the folder a second time to decide. The launch's later loads go through `load_checked` against that accepted set (1b-4), so a rule that lands after the check is refused and not applied. A `narrow` that fails changes nothing about the launch: the record keeps its extra rule and the next launch tries again.
 
 The `-p` texts:
 
@@ -1498,7 +1601,7 @@ fusor: /Users/you/src/app is not trusted, and -p never asks. Run fusor trust onc
 fusor: the settings in /Users/you/src/app gained rules since you trusted it, and -p never asks. Run fusor there to review them, or pass --trust for this run.
 ```
 
-**`fusor config report`.** Today it takes `trust_cmd::persisted` and `TrustStore::view()`, which holds `dirs` only (`config_cmd.rs:20` to `27`). Left alone, it would print `Trusted: no, so no repo config was read` (`82`) in a folder the launch trusts. So the report uses `lookup`. It never asks and never writes.
+**`fusor config report`.** Today it takes `trust_cmd::persisted` and `TrustStore::view()`, which holds `dirs` only (`config_cmd.rs:20` to `27`). Left alone, it would print `Trusted: no, so no repo config was read` (`82`) in a folder the launch trusts. So the report uses `lookup`. It never asks and never writes. On a `Folder` row it counts the rules and loads the settings through `load_checked`, with the record's rules as the accepted set, so the line it prints and the settings it prints come from one read of each file; a `GainedRule` is the third row.
 
 | Lookup | The report prints | It loads |
 | --- | --- | --- |
@@ -1514,6 +1617,7 @@ fusor: the settings in /Users/you/src/app gained rules since you trusted it, and
 - `a_nested_repository_below_a_remembered_folder_is_asked`.
 - `outside_git_a_subdirectory_of_a_remembered_directory_is_asked`.
 - `a_removed_rule_asks_nothing_and_asks_when_it_comes_back`: the record after the first launch lacks the rule; with the rule back, the check says new.
+- `the_launch_check_reads_the_folder_once`: through a test `ReadFs` that counts reads, the check, the `narrow` and the accepted rules come from one read of each of the three files.
 - `a_rule_moved_to_another_file_asks_nothing`.
 - `a_changed_mode_is_a_new_rule`.
 - `a_remembered_folder_that_grows_past_the_cap_asks`.
@@ -1552,7 +1656,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter.
 
 - It lists the new rules and only those, each with the file it is in now, made safe and cut as in the first question: five rows, then the count.
 - The removed line is left out when none was removed. It reads `2 rules were removed.` for more than one.
-- Row 1 replaces the record with the rules the folder has now. It is not offered, with the cap's reason, when the rules pass the cap.
+- Row 1 replaces the record with the rules the question drew: the ones the launch check read, counted with git's answer. The folder is not read again for it. It is not offered, with the cap's reason, when those rules pass the cap.
 - Row 2 is session trust: `Folder::With`, `how: Session`, `tree: false`, with the rules the question drew as its accepted set. That set is in memory and has no cap, so the row is offered where row 1 is not. It says `Trusted /Users/you/src/app for this session.`
 - Row 3 is `Folder::Without`.
 - Rows 2 and 3 leave the record as it was, so the next launch asks again.
@@ -1561,6 +1665,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter.
 **Failing tests first:**
 
 - `the_change_question_lists_the_new_rules_and_only_those` (`first_run.rs`): the whole text for one new allow rule, one new mode, one removed and two kept.
+- `the_change_question_records_the_rules_it_drew` (`first_run.rs`): after the question is built, another rule is written to the folder's file. Row 1's record holds the rules drawn and not that one.
 - `the_change_question_offers_this_session_and_leaves_the_record` (`first_run.rs`): row 2 gives session trust with the rules now, and row 3 gives a session without the files; after each, `trust.json`'s bytes are unchanged. For a folder past the cap, row 1 is not offered and row 2 is.
 - `a_new_allow_rule_in_a_remembered_folder_asks_before_it_applies` (rig): row 1 at the first launch. A rule is written to `.claude/settings.json`. The second launch shows the change question with that rule, and the chat has not opened.
 - `one_enter_remembers_an_ordinary_folder_and_the_next_launch_asks_nothing_on_a_real_terminal` (rig): one Enter; the spec's line; a second launch reaches `ready (` with no question, and `/status` says `trust: remembered`.
@@ -1576,12 +1681,13 @@ As 1b-4, and `cargo test --locked -p fusor-config --test trust`.
 
 ### Out of scope for 1c-2
 
-A write guard for `trust.json`: the spec's open question 1. Instruction files in the record. Anything about a folder trusted by `fusor trust`.
+A policy rule that keeps a tool call from writing `trust.json` or `trust.lock`: the spec's open question 1. Instruction files in the record. Anything about a folder trusted by `fusor trust`.
 
 ### How the reviewer checks 1c-2
 
 - The comparison is one function, `new_rules`, called by the launch check, the change question, the guard and `--list`.
-- `-p` never writes `trust.json`: `unattended` has no call of `remember`.
+- `-p` never writes `trust.json`: `unattended` has no call of `remember` or `narrow`.
+- The launch check calls `folder_rules` once, and row 1 of each question is given rules a question drew.
 - No row is marked in the change question, and in the first question when there is a rule.
 - `row_one_refusal` is the only place the owner and mode rule lives ("Needs the owner", item 4).
 - A `dirs` entry is looked up first and ends the lookup: 1a's pin passes, and no path from `Lookup::Tree` reaches `new_rules`.
@@ -1730,7 +1836,7 @@ Keys you type are saved to ~/.fusor/credentials.json, readable only by you.
   then `key_step`, with setup's prompts and hidden input, and `again: true`.
 - **`LeadAlone`:** the session starts with no sidekick and delegation off, and says `fusor: no sidekick can run with the keys present, so the lead works alone. fusor setup adds a key.`
 
-**The key step at launch differs from setup's in four ways.** `fusor setup` itself does not change.
+**The key step at launch differs from setup's in five ways.** `fusor setup` itself does not change.
 
 1. **A typed key that its provider refuses is asked for again,** until the person presses Enter alone. Setup's loop prints `…run fusor setup again` and moves to the next provider (`setup.rs:214` to `236`); at a launch that would end the launch over one typo. With `again: true` the step prints setup's refusal line and then the same prompt.
 2. **A provider that could not be reached is not asked again.** A test that got no answer says nothing about the key (`setup.rs:226` to `231`). The key is not stored, the step says setup's `could not be checked` line, and it goes on to the next provider.
@@ -1743,7 +1849,8 @@ The key could not be tested because its provider could not be reached, so Fusor 
 ```
 
    The first is for a person who gave no key. The third is used when any typed key met a provider that could not be reached; else the second, when any was refused.
-4. **After a key is stored, the launch reads the keys again with `keys_and_scanner`** (`launch.rs:205`, called at `331`), so the scanner built with them (`331`) knows the new key as a secret. Then `plan` runs again.
+4. **The key that is stored is the string that was tested.** It is held in memory between the two, and `credentials::store` (`credentials.rs:104`) adds it to the file as that file is when it writes.
+5. **After a key is stored, the launch reads the keys again with `keys_and_scanner`** (`launch.rs:205`, called at `331`), so the scanner built with them (`331`) knows the new key as a secret. Then `plan` runs again.
 
 **Signals and the hidden prompt.** The key step runs inside `Prechat::cooked` ("The pre-chat seam"), on a blocking thread, in cooked mode, after `ask` has left raw mode. So:
 
@@ -1782,6 +1889,7 @@ No row is marked. Press ↑ ↓ or 1 to 3, then Enter.
 - **The key row** runs `key_step` for one provider (D22), inside `Prechat::cooked`, then reads the keys again and runs `plan` again. It is left out when the cause is not a key.
 - **Quit,** Esc and Ctrl+C: exit 2.
 - Names are `fusor_tui::model_name`; the place is `fusor_tui::sent_to`; rates are the price table's (D23). Nothing in it comes from the folder.
+- **The models that run are the row's.** Each row holds the model references it was built from, and the answer uses those. Nothing is worked out again between the answer and the session. The rates shown come from the price table this launch loaded once, the same value that prices the session.
 - The question is asked through `Prechat::ask`. The answer is kept in `Prechat.models` for the process (D21), so `/clear` does not ask again.
 
 **Failing tests first,** in `launch_plan.rs`:
@@ -1849,6 +1957,7 @@ Saving anything. ChatGPT sign-in: when its step 5 lands, the key step and this q
 - **The write:** `credentials::write_whole` (`credentials.rs:144`): a temporary file beside the target, synced, renamed over it.
 - **A link:** a linked file is resolved and the write replaces the file the link names, as today (`setup.rs:345`) and as the spec says (R4).
 - **Never:** a file in the folder, or `~/.claude/settings.json`.
+- **The read:** the writer reads the file when it writes. It is never given the settings the launch loaded, which can be minutes old after a question. It takes no lock, for the reason in "One read for a check and its use": the later of two answers stands, and no other key is lost between two Fusor writers.
 - **When it cannot write:** the file is left as it was. A file that is not a JSON object gives `NotSaved::NotAnObject`; any other failure gives `NotSaved::Io`. The choice still applies to this session.
 
 **Failing tests first,** in `defaults.rs`:
@@ -1891,6 +2000,7 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter.
 
   Back and Esc return to the list.
 - **A pick** is saved, and this session's models become the pick: `Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick openai:gpt-6-luna. /model changes the lead.` In a session with a folder's `model`, the session keeps its lead and the pick is saved only.
+- **The pair saved is the pair the row showed.** `write_pairing` gets the two model references the chosen row holds, and the second question's `sends code to` line is built from the same row. Nothing is worked out again after the answer.
 - **Not now** and Esc: `No default saved. Fusor will ask again next time.`
 - **Ctrl+C:** the terminal is restored, nothing is saved, exit 130.
 - The questions are asked through `Prechat::ask`.
@@ -1941,6 +2051,7 @@ The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion
 - The writer's target is under the Fusor home only.
 - The rows are built from the keys, the price table and `pairings`. `defaults_question` takes no settings value that a folder's file can set.
 - A new destination's question cannot be skipped: there is no path from Enter on such a row to `write_pairing` but through it.
+- `write_pairing` takes model references from a row and reads the file itself: no caller passes it settings loaded earlier.
 - `fusor setup` prints what it printed: its tests were not edited.
 
 ## Safety checks the reviewer can run on the whole unit
@@ -1953,7 +2064,8 @@ The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion
 6. **Trust does not grow.** A clone made below a remembered folder asks. A rule added to a remembered folder asks, whether a checkout added it or another repository was put at the path; it is exit 3 in `-p`. The one thing not caught is another repository at a remembered path with no new rule (R2).
 7. **A script that ran `fusor trust` once still runs.** 1a's pin passes on the finished unit: the folder cloned again at its path, and the folder with a new allow rule, both run in `-p`.
 8. **Ctrl+C always gets the terminal back.** At a question, at the hidden key prompt, and in the wait before the chat: the terminal echoes afterwards.
-9. **`crates/fusor-policy` is untouched:** `git diff --stat 4a5acc0 -- crates/fusor-policy` is empty.
+9. **A check and its use read once.** Replace a folder's `.claude/settings.json` with a FIFO in a loop while `fusor` starts: no launch hangs. Add and remove an allow rule in a loop while a session rebuilds its policy: the rule is never in a decision's log as `allow`. Run `fusor trust --forget X` and `fusor trust Y` together in a loop: X never comes back.
+10. **`crates/fusor-policy` is untouched:** `git diff --stat 4a5acc0 -- crates/fusor-policy` is empty.
 
 ## Parked work, and the order it merges in
 
@@ -1995,6 +2107,8 @@ The first-run screen (the spec's step 5). `/model save`, `fusions` and `--fusion
 - **Another repository put at a remembered path** is asked about only if its settings have a rule that was not accepted. With no new rule its instruction files load with no question (R2).
 - **Between 1b-2 and 1b-4,** session trust is `--trust` as it is today: a rule that a pull adds during the session is applied, and so is one that lands between the question and the load. No release is cut then.
 - **An older build** resumes a session that was started without the folder's files as if it had them, when the folder is trusted there: it cannot read the new journal entry and falls back as it does for any journal it cannot read (`launch.rs:701`).
+- **A link that is pointed at a stored login credentials file between the refusal and the open.** `StdFs::read` checks the path and its resolved form and then opens the path again (`fs.rs:56` to `73`), and `read_bounded` makes the same refusal before its one open. This is today's code for every file Fusor reads, and this plan does not change it. The lead is told.
+- **Two key steps that finish in the same instant** can lose one typed key, and a key that another process changes just after it was stored is used untested. Both are as `fusor setup` is today.
 - **A local settings file that a pull adds during a session** is outside the guard when git said "untracked" at launch, because the spec keeps git's first answer.
 - **`fusor setup` leaves the terminal as it does today** if it is killed while its hidden prompt is up. Only the launch's key step is covered by the listener.
 - **The lines a trust question leaves appear twice:** in the scrollback, and as the chat's first notes (D7).
