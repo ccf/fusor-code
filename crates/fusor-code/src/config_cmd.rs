@@ -30,6 +30,8 @@ pub fn run(as_json: bool) -> u8 {
     let (settings, mut report) = load_settings(paths, &launch.fs, state, None);
     let (_, instructions) = load_launch_instructions(paths, &launch.fs, &trust);
     report.merge(instructions);
+    // A launch says each of these in a line of its own; here they are listed with the rest.
+    report.file_errors.extend(report.folder_skips_as_errors());
     let (mode, refused_mode) = settings_mode(&settings);
     if let Some(file) = refused_mode {
         report.refused_repo_keys.push(KeyRef {

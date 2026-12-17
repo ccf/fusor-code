@@ -65,15 +65,21 @@ fusor --resume                   # pick a session to resume
 fusor -p "fix the failing test" --land in-place   # run one prompt and exit
 ```
 
-In an untrusted project, `fusor` asks you to choose **Yes, for this session only**
-or **Quit**. Wait for the keys to become active, then press Enter to trust the
-project until Fusor exits. Run `fusor trust` to trust the project and its subfolders
-on future runs.
+In an untrusted project, wait for the keys to become active, then press Enter
+for **Yes, for this session only**. To skip the project's settings and instructions,
+choose **No, start without this folder's files** or run `fusor --no-trust`.
+The lead works alone and can still read files and run approved commands.
+The last choice is **Quit**. Run `fusor trust` to trust the project and its
+subfolders on future runs.
 
 If project settings allow commands or set a non-default permission mode, or a
 project settings file cannot be read, Fusor stops instead and says which. Review the settings
-before using `--trust` for one run. The `-p` command never asks, and neither
-does a terminal whose `TERM` is unset, empty or `dumb`.
+before using `--trust` for one run, or pass `--no-trust` to skip them.
+In your home directory, its parents or `/`, a bare `fusor` automatically
+starts [without the folder's files](SECURITY.md#without-the-folders-files).
+The `-p` command never asks. Neither does a launch whose error output is not
+a terminal (`fusor 2>file`) or whose `TERM` is unset, empty or `dumb`: it
+prints how to use `fusor trust`, `--trust` or `--no-trust`, and exits 3.
 
 ## How it works
 

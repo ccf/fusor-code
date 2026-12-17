@@ -58,6 +58,15 @@ pub trait ReadFs {
     fn exists(&self, p: &Path) -> bool;
     fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>>;
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf>;
+    /// Where the link at `p` leads, as its text says, without following it; `None` when
+    /// `p` is not a link. A filesystem that cannot say fails, and a caller that asks
+    /// treats that as a path it may not read.
+    fn read_link(&self, _p: &Path) -> io::Result<Option<PathBuf>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this filesystem cannot say where a link leads",
+        ))
+    }
     /// Whether `p` is a directory, following links.
     fn is_dir(&self, p: &Path) -> bool {
         self.read_dir(p).is_ok()
@@ -167,6 +176,14 @@ impl ReadFs for StdFs {
         std::fs::canonicalize(p)
     }
 
+    fn read_link(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+        if std::fs::symlink_metadata(p)?.file_type().is_symlink() {
+            std::fs::read_link(p).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn is_dir(&self, p: &Path) -> bool {
         p.is_dir()
     }
@@ -219,6 +236,11 @@ impl ReadFs for RecordingFs {
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
         self.log(p);
         self.inner.canonicalize(p)
+    }
+
+    fn read_link(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+        self.log(p);
+        self.inner.read_link(p)
     }
 
     fn is_dir(&self, p: &Path) -> bool {

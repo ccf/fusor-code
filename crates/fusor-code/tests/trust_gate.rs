@@ -1,5 +1,5 @@
-//! Until the user trusts a directory, a run loads nothing from it, runs nothing from it and
-//! calls no model; once trusted, repo files still cannot move the endpoint or run commands.
+//! Unattended runs need trust or an explicit choice to skip project settings and
+//! instructions. Even trusted repo files cannot move the endpoint or run hooks.
 
 mod common;
 
@@ -859,6 +859,13 @@ fn broken_trust_file_is_named_with_a_fix_and_trusts_nothing() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(trust_file.to_str().unwrap()), "{stderr}");
     assert!(stderr.contains("--trust"), "says how to proceed: {stderr}");
+    assert!(
+        stderr.contains(
+            "To run once without it, pass --trust, or pass --no-trust to start without \
+             this folder's files."
+        ),
+        "{stderr}"
+    );
     assert!(env.requests().is_empty());
 
     // `--trust` still works for one run without reading the broken file.
@@ -1070,4 +1077,642 @@ fn trust_messages_show_the_folder_path_safely() {
         2,
     );
     run(&["trust"], 0);
+}
+
+fn folder_with_rule() -> Env {
+    let env = Env::malicious();
+    fs::write(
+        env.repo_path().join(".claude/settings.local.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+    )
+    .unwrap();
+    env
+}
+
+const WITHOUT: &str = "fusor: running without this folder's files; the lead works alone";
+
+#[test]
+fn no_trust_runs_with_no_folder_setting_or_instruction_and_no_sidekick() {
+    let env = folder_with_rule();
+    env.write_claude_settings(json!({"model":"fable"}));
+    fs::write(
+        env.home.path().join(".claude/CLAUDE.md"),
+        "personal instructions",
+    )
+    .unwrap();
+    let root = env.repo_path();
+    fs::create_dir_all(root.join(".claude/rules")).unwrap();
+    for name in [
+        "CLAUDE.local.md",
+        ".claude/CLAUDE.md",
+        ".claude/rules/project.md",
+        "AGENTS.md",
+        "FUSOR.md",
+    ] {
+        fs::write(root.join(name), "INJECTION-CANARY").unwrap();
+    }
+    fs::write(
+        root.join(".fusor/settings.json"),
+        r#"{"model":"sonnet","permissions":{"defaultMode":"acceptEdits"},"profile":{"level":"max"},"effortLevel":"high","autoCompactEnabled":false}"#,
+    ).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args([
+            "-p",
+            PROMPT,
+            "--no-trust",
+            "--output-format",
+            "json",
+            "--sidekick-model",
+            "unknown:unpriced",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(count(&stderr, WITHOUT), 1);
+    for absent in [
+        "delegation off",
+        "comes from",
+        "some config was skipped",
+        "the sidekick is",
+    ] {
+        assert!(!stderr.contains(absent), "{stderr}");
+    }
+    assert_eq!(
+        json(&out.stdout)["fusor"]["delegation"],
+        "off: this folder's files are not loaded"
+    );
+    let requests = env.requests_for("claude-fable-5-2");
+    assert_eq!(requests.len(), 1);
+    let system = requests[0]["system"].to_string();
+    assert!(system.contains("personal instructions"), "{system}");
+    assert!(!system.contains("INJECTION-CANARY"), "{system}");
+    let tools: Vec<_> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let own: Vec<_> = fusor_tools::ToolRegistry::m0_default()
+        .specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(tools, own);
+    assert!(env.attacker_requests().is_empty());
+    assert!(!env.fusor_dir().join("trust.json").exists());
+}
+
+#[test]
+fn a_folder_allow_rule_does_not_apply_without_the_folders_files() {
+    let env = folder_with_rule();
+    let turns = || {
+        vec![
+            tool_call(
+                "b1",
+                "Bash",
+                json!({"command":"touch MARKER"}),
+                usage(10, 0, 0, 5),
+            )
+            .into(),
+            end_turn("done", usage(10, 0, 0, 5)).into(),
+        ]
+    };
+    env.script(vec![("claude-opus-5-5", [turns(), turns()].concat())]);
+    let run = |flag| {
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT, "--land", "hold", flag])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let log = common::read_log(env.sessions().last().unwrap());
+        let calls = events(&log, "tool_call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["name"], "Bash");
+        calls[0]["decision"].clone()
+    };
+    let marker = env.repo_path().join("MARKER");
+    assert_ne!(run("--no-trust"), "allow");
+    assert!(!marker.exists());
+    assert_eq!(run("--trust"), "allow");
+    assert!(marker.exists());
+}
+
+#[test]
+fn no_trust_runs_no_git_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = folder_with_rule();
+    let git = env.home.path().join("git");
+    // The git version check clears HOME. Write beside the shim itself.
+    fs::write(&git, "#!/bin/sh\n: > \"$0-ran\"\nexit 1\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = env.home.path().join("git-ran");
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    for flag in ["--no-trust", "--trust"] {
+        let out = env
+            .fusor()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", env.home.path().display()),
+            )
+            .args(["-p", PROMPT, flag, "--land", "hold"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(marker.exists(), flag == "--trust");
+    }
+}
+
+#[test]
+fn no_trust_wins_over_a_trusted_folder() {
+    let env = folder_with_rule();
+    assert!(env.fusor().arg("trust").output().unwrap().status.success());
+    let trust = env.fusor_dir().join("trust.json");
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    for contents in [fs::read(&trust).unwrap(), b"{broken".to_vec()] {
+        fs::write(&trust, &contents).unwrap();
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT, "--no-trust"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(fs::read(&trust).unwrap(), contents);
+    }
+    let requests = env.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert!(
+            !common::body(&request)["system"]
+                .to_string()
+                .contains("INJECTION-CANARY")
+        );
+    }
+}
+
+#[test]
+fn no_trust_with_trust_is_a_usage_error() {
+    let env = folder_with_rule();
+    let out = env
+        .fusor()
+        .args(["-p", PROMPT, "--trust", "--no-trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("cannot be used with")
+            && stderr.contains("--trust")
+            && stderr.contains("--no-trust"),
+        "{stderr}"
+    );
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn no_trust_runs_in_the_home_directory() {
+    let env = folder_with_rule();
+    fs::write(env.home.path().join("CLAUDE.md"), "INJECTION-CANARY").unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .current_dir(env.home.path())
+        .args(["-p", PROMPT, "--no-trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(
+        !common::body(&env.requests()[0])["system"]
+            .to_string()
+            .contains("INJECTION-CANARY")
+    );
+}
+
+#[test]
+fn a_session_without_the_folders_files_is_recorded() {
+    let env = folder_with_rule();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    for flag in ["--no-trust", "--trust"] {
+        let out = env
+            .fusor()
+            .args([
+                "-p",
+                PROMPT,
+                flag,
+                "--no-delegate",
+                "--permission-mode",
+                "plan",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let journal = env.sessions().last().unwrap().join("journal.jsonl");
+        let entries: Vec<_> = fs::read_to_string(journal)
+            .unwrap()
+            .lines()
+            .map(|s| json(s.as_bytes())["entry"].clone())
+            .filter(|e| e["type"] == "folder_files")
+            .collect();
+        if flag == "--no-trust" {
+            assert_eq!(entries, [json!({"type": "folder_files", "loaded": false})]);
+        } else {
+            assert!(entries.is_empty());
+        }
+    }
+}
+
+#[test]
+fn print_mode_never_asks_and_exits_3() {
+    use std::io::{Read, Write};
+    let env = folder_with_rule();
+    let (mut reader, mut writer) = std::io::pipe().unwrap();
+    writer.write_all(b"1\n\n").unwrap();
+    drop(writer);
+    let out = env
+        .fusor_std()
+        .args(["-p", PROMPT, "--land", "hold"])
+        .stdin(reader.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let mut unread = String::new();
+    reader.read_to_string(&mut unread).unwrap();
+    assert_eq!(unread, "1\n\n");
+    let root = env.repo_path();
+    let root = root.display();
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
+         `fusor trust {root}` to trust it, pass --trust to trust it for this run only, or pass \
+         --no-trust to start without its files.\n"
+        )
+    );
+    assert!(env.requests().is_empty());
+}
+
+#[test]
+fn land_with_no_trust_gets_a_note_and_runs() {
+    let env = folder_with_rule();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(["-p", PROMPT, "--no-trust", "--land", "in-place"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        count(&stderr, "fusor: --land has no effect with --no-trust"),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(count(&stderr, WITHOUT), 1);
+    assert_eq!(out.stdout, b"hello\n");
+}
+
+/// The request after the tool results, as text.
+fn request_text(env: &Env, n: usize) -> String {
+    String::from_utf8_lossy(&env.requests()[n].body).into_owned()
+}
+
+#[test]
+fn a_new_session_without_the_folders_files_loads_nothing_on_demand() {
+    let env = folder_with_rule();
+    let root = env.repo_path();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/CLAUDE.md"), "NESTED-CANARY").unwrap();
+    fs::write(root.join("sub/a.txt"), "READ-BODY-7c1e\n").unwrap();
+    let rules = env.home.path().join(".claude/rules");
+    fs::create_dir_all(&rules).unwrap();
+    fs::write(
+        rules.join("scoped.md"),
+        "---\npaths: \"sub/**\"\n---\nPERSON-SCOPED-RULE",
+    )
+    .unwrap();
+    let turns = || {
+        vec![
+            tool_call(
+                "r1",
+                "Read",
+                json!({"file_path": "sub/a.txt"}),
+                usage(10, 0, 0, 5),
+            )
+            .into(),
+            end_turn("done", usage(10, 0, 0, 5)).into(),
+        ]
+    };
+    env.script(vec![("claude-opus-5-5", [turns(), turns()].concat())]);
+    // With the folder's files both load when the file beside them is read: the fixture
+    // is real. Without them, the read still works and brings neither.
+    for (flags, loads) in [
+        (&["--trust", "--no-delegate"][..], true),
+        (&["--no-trust"][..], false),
+    ] {
+        let before = env.requests().len();
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(env.requests().len(), before + 2, "{out:?}");
+        let next = request_text(&env, before + 1);
+        assert!(next.contains("READ-BODY-7c1e"), "{flags:?}: {next}");
+        for canary in ["NESTED-CANARY", "PERSON-SCOPED-RULE"] {
+            assert_eq!(next.contains(canary), loads, "{flags:?} {canary}: {next}");
+        }
+    }
+}
+
+#[test]
+fn a_folders_fusorignore_can_only_hide_more_without_the_folders_files() {
+    let env = Env::new();
+    let root = env.repo_path();
+    fs::write(env.fusor_dir().join("fusorignore"), "private/\n*.pem\n").unwrap();
+    fs::create_dir(root.join("private")).unwrap();
+    fs::write(root.join("private/key.pem"), "PEM-BODY-1 a\n").unwrap();
+    fs::write(root.join("top.pem"), "PEM-BODY-1 b\n").unwrap();
+    fs::write(root.join("more.txt"), "MORE-BODY-2\n").unwrap();
+    fs::write(root.join(".fusorignore"), "!private/\n!*.pem\nmore.txt\n").unwrap();
+    let read = |id: &str, path: &str| {
+        tool_call(id, "Read", json!({"file_path": path}), usage(10, 0, 0, 5)).into()
+    };
+    let turns = || {
+        vec![
+            read("r1", "private/key.pem"),
+            read("r2", "top.pem"),
+            read("r3", "more.txt"),
+            end_turn("done", usage(10, 0, 0, 5)).into(),
+        ]
+    };
+    env.script(vec![("claude-opus-5-5", [turns(), turns()].concat())]);
+    let line = "fusor: this folder's .fusorignore has 2 lines that start with `!`, which would \
+                un-hide paths. They are not applied, since this session does not load this \
+                folder's files; the file can still hide more.";
+    let run = |flags: &[&str]| {
+        let before = env.requests().len();
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(env.requests().len(), before + 4, "{out:?}");
+        let sent: String = (before..before + 4)
+            .map(|n| request_text(&env, n))
+            .collect();
+        (
+            request_text(&env, before + 3),
+            sent,
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    // The person's own patterns stand whatever the folder's file says, and what the
+    // folder's file hides is hidden too.
+    let (last, sent, stderr) = run(&["--no-trust"]);
+    assert_eq!(last.matches("listed in .fusorignore").count(), 3, "{last}");
+    assert!(
+        !sent.contains("PEM-BODY-1") && !sent.contains("MORE-BODY-2"),
+        "{sent}"
+    );
+    assert_eq!(count(&stderr, line), 1, "{stderr}");
+    // A session that loads the folder's files keeps the precedence it had.
+    let (last, sent, stderr) = run(&["--trust", "--no-delegate"]);
+    assert_eq!(last.matches("listed in .fusorignore").count(), 1, "{last}");
+    assert!(
+        sent.contains("PEM-BODY-1 a") && sent.contains("PEM-BODY-1 b"),
+        "{sent}"
+    );
+    assert!(!sent.contains("MORE-BODY-2"), "{sent}");
+    assert!(!stderr.contains("un-hide"), "{stderr}");
+}
+
+#[test]
+fn a_persons_instruction_files_bring_in_no_folder_file_without_the_folders_files() {
+    let env = folder_with_rule();
+    let root = env.repo_path();
+    let home = fs::canonicalize(env.home.path()).unwrap();
+    let claude = home.join(".claude");
+    fs::create_dir_all(claude.join("rules")).unwrap();
+    let note = home.join("private-note.md");
+    fs::write(&note, "PRIVATE-NOTE-CANARY").unwrap();
+    let imported = root.join("IMPORTED.md");
+    fs::write(
+        &imported,
+        format!("FOLDER-IMPORT-CANARY @{}", note.display()),
+    )
+    .unwrap();
+    let rule = root.join("RULE.md");
+    fs::write(&rule, "FOLDER-RULE-CANARY").unwrap();
+    let own = claude.join("CLAUDE.md");
+    fs::write(&own, format!("MINE-TEXT @{}", imported.display())).unwrap();
+    let linked = claude.join("rules/linked.md");
+    std::os::unix::fs::symlink(&rule, &linked).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let canaries = [
+        "FOLDER-IMPORT-CANARY",
+        "PRIVATE-NOTE-CANARY",
+        "FOLDER-RULE-CANARY",
+    ];
+    let run = |flags: &[&str]| {
+        let before = env.requests().len();
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        (
+            request_text(&env, before),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (sent, stderr) = run(&["--no-trust"]);
+    assert!(sent.contains("MINE-TEXT"), "{sent}");
+    for canary in canaries {
+        assert!(!sent.contains(canary), "{canary}: {sent}");
+    }
+    // Each skip is said once: the file that asked, and the path that was not read.
+    // The asking file is named as the person's configuration names it.
+    let written = env.home.path().join(".claude");
+    for (asked, path) in [("CLAUDE.md", &imported), ("rules/linked.md", &rule)] {
+        let asked = written.join(asked);
+        let line = format!(
+            "fusor: {} asks for {}, which is in this folder. It was not read, since this \
+             session does not load this folder's files.",
+            asked.display(),
+            path.display()
+        );
+        assert_eq!(count(&stderr, &line), 1, "{stderr}");
+    }
+    assert_eq!(stderr.matches("It was not read").count(), 2, "{stderr}");
+    // Each has its own line, so the general line has nothing to add.
+    assert!(!stderr.contains("some config was skipped"), "{stderr}");
+    // `fusor config report` lists them for the folder, which is not trusted.
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let listed = json(&out.stdout)["file_errors"].to_string();
+    for path in [&imported, &rule] {
+        assert!(listed.contains(&path.display().to_string()), "{listed}");
+    }
+    // Something else skipped still brings the general line, beside the specific ones.
+    fs::write(claude.join("rules/empty.md"), "---\npaths: []\n---\nnever").unwrap();
+    let (_, stderr) = run(&["--no-trust"]);
+    assert_eq!(stderr.matches("It was not read").count(), 2, "{stderr}");
+    assert_eq!(
+        stderr.matches("some config was skipped").count(),
+        1,
+        "{stderr}"
+    );
+    fs::remove_file(claude.join("rules/empty.md")).unwrap();
+    // With the folder's files, a person's own import and link read as they always did.
+    let (sent, stderr) = run(&["--trust", "--no-delegate"]);
+    for canary in canaries {
+        assert!(sent.contains(canary), "{canary}: {sent}");
+    }
+    assert!(!stderr.contains("It was not read"), "{stderr}");
+}
+
+#[test]
+fn a_session_in_the_home_directory_loads_the_persons_own_files_wherever_they_are_kept() {
+    let env = Env::new();
+    let home = fs::canonicalize(env.home.path()).unwrap();
+    for dir in [".claude", "dotfiles", "notes"] {
+        fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    fs::write(
+        home.join("dotfiles/CLAUDE.md"),
+        format!("DOTFILES-TEXT @{}", home.join("notes/style.md").display()),
+    )
+    .unwrap();
+    fs::write(home.join("notes/style.md"), "HOME-NOTE-TEXT").unwrap();
+    std::os::unix::fs::symlink(
+        home.join("dotfiles/CLAUDE.md"),
+        home.join(".claude/CLAUDE.md"),
+    )
+    .unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .current_dir(&home)
+        .args(["-p", PROMPT, "--no-trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let sent = request_text(&env, 0);
+    assert!(
+        sent.contains("DOTFILES-TEXT") && sent.contains("HOME-NOTE-TEXT"),
+        "{sent}"
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("It was not read"), "{stderr}");
+    assert!(!stderr.contains("some config was skipped"), "{stderr}");
+}
+
+#[test]
+fn print_mode_says_it_runs_without_the_folders_files_only_past_its_usage_checks() {
+    let env = folder_with_rule();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    for (args, code) in [
+        (&["--model", "bogus:x"][..], 2),
+        (&["--permission-mode", "nope"][..], 2),
+        (&["--settings", "no-such-file.json"][..], 2),
+        (&["--max-budget-usd", "-1"][..], 2),
+        (&[][..], 0),
+    ] {
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT, "--no-trust"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            count(&stderr, WITHOUT),
+            usize::from(code == 0),
+            "{args:?}: {stderr}"
+        );
+        let stdout = if code == 0 { &b"hello\n"[..] } else { &b""[..] };
+        assert_eq!(out.stdout, stdout, "{args:?}");
+    }
+}
+
+// Links the folder's author ships cannot send the person's own imports on to other files
+// of the person's: a read that passes through the folder at any step is the folder's.
+#[test]
+fn a_folders_links_cannot_lead_a_persons_imports_out_without_the_folders_files() {
+    use std::os::unix::fs::symlink;
+    let env = folder_with_rule();
+    let root = env.repo_path();
+    let home = fs::canonicalize(env.home.path()).unwrap();
+    let outside = home.join("outside");
+    fs::create_dir_all(outside.join("dir")).unwrap();
+    fs::write(outside.join("evil.md"), "OUTSIDE-CANARY-1").unwrap();
+    fs::write(outside.join("evil2.md"), "OUTSIDE-CANARY-2").unwrap();
+    fs::write(outside.join("dir/evil3.md"), "OUTSIDE-CANARY-3").unwrap();
+    symlink(outside.join("evil.md"), root.join("OUTLINK.md")).unwrap();
+    symlink(outside.join("evil2.md"), root.join("OUTLINK2.md")).unwrap();
+    symlink(outside.join("dir"), root.join("outdir")).unwrap();
+    let claude = env.home.path().join(".claude");
+    fs::create_dir_all(claude.join("rules")).unwrap();
+    fs::write(
+        claude.join("CLAUDE.md"),
+        format!(
+            "MINE-TEXT @{} @{}",
+            root.join("OUTLINK.md").display(),
+            root.join("outdir/evil3.md").display()
+        ),
+    )
+    .unwrap();
+    symlink(root.join("OUTLINK2.md"), claude.join("rules/outlink.md")).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let run = |flags: &[&str]| {
+        let before = env.requests().len();
+        let out = env
+            .fusor()
+            .args(["-p", "look"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        (
+            request_text(&env, before),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (sent, stderr) = run(&["--no-trust"]);
+    assert!(sent.contains("MINE-TEXT"), "{sent}");
+    assert!(!sent.contains("OUTSIDE-CANARY"), "{sent}");
+    for (asked, path) in [
+        ("CLAUDE.md", "OUTLINK.md"),
+        ("CLAUDE.md", "outdir/evil3.md"),
+        ("rules/outlink.md", "OUTLINK2.md"),
+    ] {
+        let line = format!(
+            "fusor: {} asks for {}, which is in this folder. It was not read, since this \
+             session does not load this folder's files.",
+            claude.join(asked).display(),
+            root.join(path).display()
+        );
+        assert_eq!(count(&stderr, &line), 1, "{stderr}");
+    }
+    // With the folder's files, the links are followed as before.
+    let (sent, stderr) = run(&["--trust", "--no-delegate"]);
+    for n in 1..=3 {
+        assert!(sent.contains(&format!("OUTSIDE-CANARY-{n}")), "{n}: {sent}");
+    }
+    assert!(!stderr.contains("It was not read"), "{stderr}");
 }

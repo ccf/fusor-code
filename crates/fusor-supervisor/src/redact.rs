@@ -265,6 +265,7 @@ mod tests {
                 source: Some(with()),
             },
             JournalEntry::ModeChanged { mode: with() },
+            JournalEntry::FolderFiles { loaded: false },
             JournalEntry::StepRaised {
                 step: StepId(1),
                 usd: rust_decimal::Decimal::new(125, 2),

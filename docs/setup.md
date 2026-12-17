@@ -1,8 +1,10 @@
 # Keys and models
 
-When you start an interactive session in a trusted folder, pass `--trust`, or
-answer Yes at the trust question, and Fusor finds no key, it asks for Anthropic, OpenAI and OpenRouter keys in
-that order. Input is hidden. Press Enter to skip a provider. An Anthropic key
+When you start an interactive session in a trusted folder, pass `--trust` or
+`--no-trust`, answer Yes or No at the trust question, or start in your home
+directory (where Fusor asks no trust question), and Fusor finds no key, it asks
+for Anthropic, OpenAI and OpenRouter keys in that order. A session without the
+folder's files takes no key and no model from the folder. Input is hidden. Press Enter to skip a provider. An Anthropic key
 alone is enough to start.
 
 Fusor tests each key you type and saves working keys in

@@ -529,13 +529,7 @@ fn typing_after_the_trust_answer_answers_no_key_prompt() {
         ("FUSOR_RIG_HOLD_BEFORE_KEYS_MS", "600"),
     ];
     let cmd = CommandBuilder::new(fusor());
-    let (mut rig, restored, _tty) = held_open(
-        home,
-        cmd,
-        &[],
-        &env,
-        "Enter chooses the marked row. ↑ ↓ or 1 to 2 move.",
-    );
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
     rig.see("❯ 1. Yes, for this session only");
     rig.send("\r");
     // The trust question is answered and the key step has not asked yet.
@@ -551,6 +545,142 @@ fn typing_after_the_trust_answer_answers_no_key_prompt() {
     exits(&mut rig, 130);
     assert!(restored(&rig));
     assert_eq!(stored(&rig), None);
+}
+
+fn no(rig: &mut Rig) {
+    rig.send("2");
+    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("\r");
+}
+
+#[test]
+fn typing_after_the_no_answer_is_never_shown_and_answers_no_key_prompt() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let env = [
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ("FUSOR_RIG_HOLD_BEFORE_KEYS_MS", "600"),
+    ];
+    let cmd = CommandBuilder::new(fusor());
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
+    no(&mut rig);
+    rig.see("[rig before keys]");
+    rig.send("\rsk-ant-FAKE-early\r");
+    rig.see(FIRST_KEY);
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
+    assert!(!rig.screen().contains("OpenAI API key"));
+    assert!(anthropic.got_nothing() && others.got_nothing());
+    rig.send("\x03");
+    exits(&mut rig, 130);
+    assert!(restored(&rig));
+    assert_eq!(stored(&rig), None);
+}
+
+/// What a folder would like a launch to take from it: a lead, and a key.
+fn folder_that_names_a_lead_and_a_key(home: &TempDir) {
+    let claude = home.path().join("project/.claude");
+    fs::create_dir_all(&claude).unwrap();
+    fs::write(
+        claude.join("settings.json"),
+        json!({"model":"haiku", "env":{"OPENAI_API_KEY":"sk-FOLDER-FAKE-key"}}).to_string(),
+    )
+    .unwrap();
+}
+
+const LUNA_HAS_NO_KEY: &str =
+    "Your default lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found.";
+
+// The order is the trust question, the key step, the launch question, then the defaults
+// question, and a session without the folder's files gets all four from the person's own
+// settings alone.
+#[test]
+fn after_no_the_key_step_and_the_launch_question_follow_and_use_nothing_of_the_folders() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let luna = json!({"lead":{"model":"openai:gpt-6-luna"}});
+    let home = home_with_mocks(luna, &anthropic, &others);
+    folder_that_names_a_lead_and_a_key(&home);
+    let env = [
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ("FUSOR_RIG_ASK_BURST_MS", "0"),
+    ];
+    let cmd = CommandBuilder::new(fusor());
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
+    assert!(!rig.output.contains("API key"), "{}", rig.output);
+    no(&mut rig);
+    // No key of the person's own: the folder's `env` supplies none.
+    rig.see(FIRST_KEY);
+    assert!(!rig.output.contains("No row is marked."), "{}", rig.output);
+    rig.send("sk-ant-FAKE-typed\r");
+    anthropic.request();
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    // The person's saved lead still has no key, and the folder's `model` is no answer.
+    rig.see("No row is marked.");
+    let screen = rig.screen();
+    assert!(screen.contains(LUNA_HAS_NO_KEY), "{screen}");
+    assert!(
+        screen.contains("1. Use Opus 5.5 alone for this session"),
+        "{screen}"
+    );
+    assert!(
+        !rig.output.to_lowercase().contains("haiku"),
+        "{}",
+        rig.output
+    );
+    rig.send("1");
+    rig.see("❯ 1. Use Opus 5.5");
+    rig.send("\r");
+    // No sidekick is saved, so the defaults question comes last, with the pair the
+    // person's own key gives. The folder's `model` is Haiku and leads no row.
+    rig.see(DEFAULTS_FOOTER_2);
+    let screen = rig.screen();
+    assert!(screen.contains("❯ 1. Opus 5.5 ✦ Haiku 5.5"), "{screen}");
+    assert!(!screen.contains("Haiku 5.5 ✦"), "{screen}");
+    assert!(
+        !rig.output.contains("This folder's model"),
+        "{}",
+        rig.output
+    );
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.send("\x1b");
+    rig.see("ready (");
+    rig.send("/status\r");
+    rig.see("trust: none (this folder's files are not loaded)");
+    leave_chat(&mut rig);
+    assert!(restored(&rig));
+    assert!(others.got_nothing());
+    assert!(!rig.output.contains("sk-ant-FAKE") && !rig.output.contains("sk-FOLDER"));
+    assert_eq!(stored(&rig), Some(json!({"anthropic":"sk-ant-FAKE-typed"})));
+}
+
+// The flag, and a root too broad to trust, ask no trust question and still ask for a key.
+#[test]
+fn without_the_folders_files_a_missing_key_is_still_asked_for() {
+    for broad in [false, true] {
+        let (anthropic, others) = (mock(false), mock(false));
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        folder_that_names_a_lead_and_a_key(&home);
+        let (cwd, args): (_, &[&str]) = if broad {
+            (home.path().canonicalize().unwrap(), &[])
+        } else {
+            (home.path().join("project"), &["--no-trust"])
+        };
+        let mut rig = Rig::bare(home, &cwd, args, &[], FIRST_KEY);
+        assert!(!rig.output.contains("Do you trust"), "{}", rig.output);
+        for prompt in ["OpenAI API key", "OpenRouter API key"] {
+            rig.send("\r");
+            rig.see(prompt);
+        }
+        rig.send("\r");
+        rig.see("No key entered, so Fusor did not start.");
+        rig.wait_for_exit(2);
+        assert!(!rig.output.contains("Started without this folder's files"));
+        assert!(anthropic.got_nothing() && others.got_nothing());
+    }
 }
 
 fn missing_lead_with(
@@ -658,7 +788,7 @@ fn without_a_controlling_terminal_the_key_step_says_so_and_exits_2() {
     assert_eq!(stored(&rig), None);
 }
 
-const TRUST_FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 2 move.";
+const TRUST_FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.";
 
 fn yes(rig: &mut Rig) {
     rig.see("❯ 1. Yes, for this session only");
@@ -699,8 +829,8 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
             "the Quit row",
             true,
             |rig, _| {
-                rig.send("2");
-                rig.see("❯ 2. Quit");
+                rig.send("3");
+                rig.see("❯ 3. Quit");
                 rig.send("\r");
             },
             3,
@@ -826,6 +956,64 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
                 true,
                 |rig, _| yes(rig),
                 0,
+            )
+        },
+        Way::new(
+            "No, the chat, then Ctrl+D",
+            true,
+            |rig, _| {
+                no(rig);
+                rig.see("ready (");
+                let chat = stty(rig);
+                assert!(
+                    chat.contains("susp = ^Z") && chat.contains("quit = ^\\"),
+                    "{chat}"
+                );
+                rig.send("\x04");
+            },
+            0,
+        ),
+        Way::new(
+            "No, no key, then Enter three times",
+            false,
+            |rig, _| {
+                no(rig);
+                for prompt in [FIRST_KEY, "OpenAI API key", "OpenRouter API key"] {
+                    rig.see(prompt);
+                    rig.send("\r");
+                }
+            },
+            2,
+        ),
+        Way::new(
+            "No, no key, then SIGHUP at the key prompt",
+            false,
+            |rig, _| {
+                no(rig);
+                rig.see(FIRST_KEY);
+                rig.send("sk-ant-FAKE-half");
+                rig.process.signal("-HUP");
+            },
+            129,
+        ),
+        Way {
+            args: &["--no-trust"],
+            first: "ready (",
+            ..Way::new(
+                "--no-trust, the chat, then Ctrl+D",
+                true,
+                |rig, _| rig.send("\x04"),
+                0,
+            )
+        },
+        Way {
+            args: &["--no-trust", "--model", "unknown:x"],
+            first: "unknown provider",
+            ..Way::new(
+                "--no-trust, then a --model that is wrong",
+                true,
+                |_, _| {},
+                2,
             )
         },
         Way::new(
@@ -1423,4 +1611,58 @@ fn a_pick_that_cannot_be_saved_says_why_and_the_chat_opens_with_it() {
     leave_chat(&mut rig);
     assert!(restored(&rig), "{}", stty(&rig));
     assert_eq!(settings_bytes(&rig), before);
+}
+
+// A session without the folder's files is still asked for defaults, from the person's own
+// keys and settings alone, and the answer is saved where it always is.
+#[test]
+fn without_the_folders_files_the_defaults_question_is_asked_and_enter_saves() {
+    for way in ["the No row", "--no-trust", "the home directory"] {
+        let (anthropic, others) = (mock(false), mock(false));
+        let home = home_with_mocks(json!({}), &anthropic, &others);
+        let project = home.path().join("project");
+        // The folder would like its own lead, and has settings of the Fusor kind too.
+        folder_that_names_a_lead_and_a_key(&home);
+        fs::create_dir_all(project.join(".fusor")).unwrap();
+        let folders = project.join(".fusor/settings.json");
+        let theirs = r#"{"lead":{"model":"anthropic:claude-haiku-5-5"}}"#;
+        fs::write(&folders, theirs).unwrap();
+        let (cwd, args, first): (_, &[&str], _) = match way {
+            "the No row" => (project.clone(), &[], TRUST_FOOTER),
+            "--no-trust" => (project.clone(), &["--no-trust"], DEFAULTS_FOOTER_2),
+            _ => (home.path().canonicalize().unwrap(), &[], DEFAULTS_FOOTER_2),
+        };
+        let env = [KEY, NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+        let mut rig = Rig::bare_fresh(home, &cwd, args, &env, first);
+        let before = settings_value(&rig);
+        if way == "the No row" {
+            no(&mut rig);
+            rig.see(DEFAULTS_FOOTER_2);
+        }
+        let screen = rig.screen();
+        assert!(
+            screen.contains("❯ 1. Opus 5.5 ✦ Haiku 5.5"),
+            "{way}: {screen}"
+        );
+        assert!(screen.contains("  2. Not now"), "{way}: {screen}");
+        assert!(!screen.contains("Haiku 5.5 ✦"), "{way}: {screen}");
+        assert!(!rig.output.contains("This folder's model"), "{way}");
+        assert!(!rig.output.contains("ready ("), "{way}: {}", rig.output);
+        rig.send("\r");
+        rig.see("ready (");
+        let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick \
+                     anthropic:claude-haiku-5-5. /model changes the lead.";
+        assert!(rig.output.contains(saved), "{way}: {}", rig.output);
+        rig.send("/status\r");
+        rig.see("trust: none (this folder's files are not loaded)");
+        rig.see("code goes to: anthropic (lead claude-opus-5-5)");
+        rig.quit();
+        let mut expected = before;
+        expected["lead"] = json!({"model": "anthropic:claude-opus-5-5"});
+        expected["sidekick"] = json!({"model": "anthropic:claude-haiku-5-5"});
+        assert_eq!(settings_value(&rig), expected, "{way}");
+        assert_eq!(fs::read_to_string(&folders).unwrap(), theirs, "{way}");
+        assert!(anthropic.got_nothing() && others.got_nothing(), "{way}");
+        assert!(!rig.output.contains("sk-FOLDER"), "{way}");
+    }
 }

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::fs::ReadFs;
 use crate::instructions::{
-    Located, fence_marker, locate, normalize, read_text, strip_html_comments,
+    Located, Shut, fence_marker, locate, normalize, read_text, strip_html_comments,
 };
 use crate::report::ParseReport;
 use crate::settings::Scope;
@@ -46,19 +46,40 @@ pub fn expand_imports(
     fs: &dyn ReadFs,
     report: &mut ParseReport,
 ) -> String {
+    expand_imports_shut(text, importing_file, ctx, fs, report, None)
+}
+
+/// [`expand_imports`] for a session that may not be loading the project's files: with
+/// `shut`, an import the person's own file makes, at any depth, that resolves inside the
+/// project is reported and never opened, so nothing it imports in turn is read either.
+pub(crate) fn expand_imports_shut(
+    text: &str,
+    importing_file: &Path,
+    ctx: &ImportCtx,
+    fs: &dyn ReadFs,
+    report: &mut ParseReport,
+    shut: Option<&Shut>,
+) -> String {
     let start = fs
         .canonicalize(importing_file)
         .unwrap_or_else(|_| normalize(importing_file));
     let mut stack = vec![start];
-    expand(text, importing_file, ctx, fs, report, &mut stack)
+    let to = Reader { ctx, fs, shut };
+    expand(text, importing_file, &to, report, &mut stack)
+}
+
+/// What every import of one instruction file is resolved and read with.
+struct Reader<'a> {
+    ctx: &'a ImportCtx<'a>,
+    fs: &'a dyn ReadFs,
+    shut: Option<&'a Shut>,
 }
 
 /// `stack` holds the resolved paths from the instruction file down to `file`.
 fn expand(
     text: &str,
     file: &Path,
-    ctx: &ImportCtx,
-    fs: &dyn ReadFs,
+    to: &Reader,
     report: &mut ParseReport,
     stack: &mut Vec<PathBuf>,
 ) -> String {
@@ -67,7 +88,7 @@ fn expand(
     for (range, raw) in find_imports(text) {
         out.push_str(&text[last..range.start]);
         let token = &text[range.clone()];
-        match import(&raw, token, file, ctx, fs, report, stack) {
+        match import(&raw, token, file, to, report, stack) {
             Some(imported) => out.push_str(&imported),
             None => out.push_str(token),
         }
@@ -81,11 +102,11 @@ fn import(
     raw: &str,
     token: &str,
     file: &Path,
-    ctx: &ImportCtx,
-    fs: &dyn ReadFs,
+    to: &Reader,
     report: &mut ParseReport,
     stack: &mut Vec<PathBuf>,
 ) -> Option<String> {
+    let Reader { ctx, fs, shut } = *to;
     // `locate` sees the joined path before normalizing, so it can refuse `//host` paths.
     let joined = match raw.strip_prefix("~/") {
         Some(rest) => ctx.home.join(rest),
@@ -104,6 +125,10 @@ fn import(
         Located::Missing => return None,
         Located::Skipped(why) => return skip(why),
     };
+    if let Some(folders) = shut.and_then(|s| s.holds(ctx.scope, fs, &joined, &real)) {
+        report.skip_in_folder(file, folders);
+        return None;
+    }
     if stack.len() > MAX_IMPORT_HOPS {
         return skip(format!(
             "is more than {MAX_IMPORT_HOPS} hops from the instruction file; skipped"
@@ -114,7 +139,7 @@ fn import(
     }
     let text = strip_html_comments(&read_text(fs, &real, &target, report)?);
     stack.push(real);
-    let expanded = expand(&text, &target, ctx, fs, report, stack);
+    let expanded = expand(&text, &target, to, report, stack);
     stack.pop();
     Some(expanded)
 }

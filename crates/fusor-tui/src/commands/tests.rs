@@ -1604,3 +1604,23 @@ async fn status_says_how_the_folder_is_trusted() {
         c.quit().await;
     }
 }
+
+#[tokio::test]
+async fn status_says_the_folders_files_are_not_loaded() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.first_run.trust = "none (this folder's files are not loaded)".into();
+    l.delegation_off = Some("this folder's files are not loaded".into());
+    let mut c = chat(l);
+    c.send("/status");
+    let screen = c.screen();
+    assert!(
+        screen.contains("trust: none (this folder's files are not loaded)"),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("delegation: off (this folder's files are not loaded)"),
+        "{screen}"
+    );
+    c.quit().await;
+}
