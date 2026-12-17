@@ -35,6 +35,7 @@ use fusor_supervisor::{Limits, ReloadPolicy, SidekickConfig, SupervisorDeps};
 use fusor_tools::envelope::Nonces;
 use fusor_tools::{LocalExec, ProcessGroups, StoredBlobs, ToolRegistry};
 use futures::stream::BoxStream;
+use ratatui::style::{Color, Style};
 use rust_decimal::Decimal;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
@@ -49,12 +50,17 @@ const SIDEKICK: &str = "claude-haiku-5-5";
 
 // ---- the panel on its own ----
 
+fn colours() -> Palette {
+    Palette::new(true, true, false, Color::Reset)
+}
+
 fn row(id: u32, state: TaskState) -> TaskRow {
     TaskRow {
         id: TaskId(id),
         title: format!("task number {id}"),
         state,
         model: model(SIDEKICK),
+        usage: None,
         spent: Decimal::new(123, 4),
         since: SystemTime::now() - Duration::from_secs(65),
         on_plan: false,
@@ -62,8 +68,433 @@ fn row(id: u32, state: TaskState) -> TaskRow {
     }
 }
 
+#[test]
+fn task_list_height_and_position_follow_the_status_rows() {
+    let (mut app, _rx) = bare_app(&env(), true);
+    let mut screen = layout(80, 24);
+    for count in [0, 1, 3, MAX_ROWS + 2] {
+        let tasks = (1..=count)
+            .map(|i| row(i as u32, TaskState::Running))
+            .collect();
+        app.on_tasks(tasks, vec![]);
+        let rows = screen(&app);
+        let top = rows.iter().position(|r| r.starts_with("Ready")).unwrap();
+        let height = if count == 0 {
+            2
+        } else {
+            3 + count.min(MAX_ROWS)
+        };
+        assert_eq!(rows.len() - top, height, "{rows:?}");
+        assert_eq!(rows[top..top + 2], app.status_rows(80));
+        if count > 0 {
+            assert_eq!(rows[top + 2], "");
+            assert!(rows[top + 3].starts_with("○ t"));
+            assert!(!has(&rows, "Task approvals"));
+        }
+        if count > MAX_ROWS {
+            assert_eq!(rows.last().unwrap(), "… 3 more");
+        }
+    }
+}
+
+#[test]
+fn three_tasks_preserve_eight_streaming_rows_at_80_by_24() {
+    let (mut app, _rx) = bare_app(&env(), true);
+    app.on_tasks(
+        (1..=3).map(|i| row(i, TaskState::Running)).collect(),
+        vec![],
+    );
+    let lines: Vec<_> = (1..=9).map(|i| i.to_string().repeat(78)).collect();
+    app.transcript.delta(&lines.concat());
+    let screen = layout(80, 24)(&app);
+    for line in &lines[1..] {
+        assert!(has(&screen, line), "{screen:?}");
+    }
+    assert_eq!(screen[9], "›");
+    assert!(screen[11].starts_with("Ready"));
+    assert!(screen[12].starts_with("Mode: "));
+    assert!(!has(&screen, "Task approvals"));
+    assert!(screen[15].starts_with("○ t3"));
+}
+
+#[test]
+fn approval_hint_only_appears_for_a_task_taking_answer_keys() {
+    let (mut app, _rx) = bare_app(&env(), true);
+    let mut screen = layout(80, 24);
+    let mut hint = |a: &crate::app::App| {
+        screen(a)
+            .iter()
+            .any(|s| s == "Task approvals · y to allow · Esc to deny")
+    };
+    let task = || sidekick_req(Path::new("/repo"), "Bash", json!({"command": "make"}));
+    let ask = |a: &mut crate::app::App, req| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        a.on_request(req, tx);
+        rx
+    };
+    let key = |a: &mut crate::app::App, code| a.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    let rx = ask(&mut app, task());
+    assert!(!hint(&app), "no task on show");
+    drop(rx);
+    app.withdraw();
+    app.on_tasks(vec![row(1, TaskState::Running)], vec![]);
+    assert!(!hint(&app), "no approval");
+
+    let mut lead = task();
+    lead.asker = fusor_agent::Asker::Lead;
+    let _lead = ask(&mut app, lead);
+    assert!(!hint(&app), "only the lead is asking");
+    let joined = ask(&mut app, task());
+    assert!(hint(&app), "a task joined the same prompt");
+    drop(joined);
+    app.withdraw();
+    assert!(!hint(&app), "the task stopped waiting");
+    key(&mut app, KeyCode::Esc);
+
+    let _side = ask(&mut app, task());
+    assert!(!hint(&app), "still protected against accidental answers");
+    app.pause();
+    assert!(hint(&app));
+    key(&mut app, KeyCode::Tab);
+    assert!(!hint(&app), "typing a comment");
+    key(&mut app, KeyCode::Esc);
+    assert!(hint(&app));
+    key(&mut app, KeyCode::Char('a'));
+    assert!(!hint(&app), "choosing the grant scope");
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('y'));
+    assert!(!hint(&app), "already answered");
+}
+
+#[test]
+fn a_small_viewport_sacrifices_tasks_before_status_or_input() {
+    let (mut app, _rx) = bare_app(&env(), true);
+    app.editor.set("draft");
+    app.on_tasks(
+        (1..=8).map(|i| row(i, TaskState::Running)).collect(),
+        vec![],
+    );
+    for width in 1..=200 {
+        for height in 1..=17 {
+            let screen = layout(width, height)(&app);
+            if width < 4 || height < 2 {
+                continue;
+            }
+            let editor = screen.iter().position(|s| s.starts_with('›')).unwrap();
+            let status = editor + 1 + usize::from(screen[editor + 1].starts_with('─'));
+            assert!(screen[status].starts_with('R'), "{screen:?}");
+            if height >= 3 {
+                assert_eq!(screen[status + 1], app.status_rows(width)[1], "{screen:?}");
+            }
+            if width >= 8 && (4..=9).contains(&height) {
+                let hidden = 8 - (height - 4);
+                assert_eq!(screen.last().unwrap(), &format!("… {hidden} more"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_next_task_poll_shows_a_stopped_supervisor_without_changing_routing() {
+    let fx = fixture();
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, sup) = delegating(&fx, fake.clone(), fake, None).await;
+    let mut c = chat(launch);
+    assert!(c.app.status_line().contains("Delegation: On"));
+    sup.stop_for_tests("journal failed");
+    c.poll_tasks();
+    assert!(c.app.delegating);
+    assert!(c.app.status_line().contains("Delegation: Off"));
+    c.quit().await;
+}
+
+#[test]
+fn show_no_figure_until_the_step_reports_usage() {
+    use fusor_protocol::Usage;
+    let step = SpendMeter::new(None, None);
+    let mut task = row(1, TaskState::Running);
+    let mut panel = Panel::default();
+    for (usage, expected) in [
+        (None, None),
+        (Some(Usage::default()), None),
+        (
+            Some(Usage {
+                input: 10,
+                ..Usage::default()
+            }),
+            Some("↓ 0 tokens"),
+        ),
+        (
+            Some(Usage {
+                output: 12,
+                ..Usage::default()
+            }),
+            Some("↓ 12 tokens"),
+        ),
+        (Some(Usage::default()), Some("↓ 12 tokens")),
+    ] {
+        step.charge_with_usage(Decimal::ZERO, usage.as_ref());
+        task.usage = step.totals().2;
+        panel.update(vec![task.clone()], SystemTime::now());
+        let line = &texts(&panel, 120)[0];
+        match expected {
+            Some(count) => assert!(line.contains(count), "{line}"),
+            None => assert!(!line.contains('↓') && !line.contains("tokens"), "{line}"),
+        }
+    }
+}
+
+#[test]
+fn task_tokens_and_elapsed_time_use_the_step_output_only() {
+    for (output, expected) in [
+        (0, "0"),
+        (999, "999"),
+        (1000, "1.0k"),
+        (1234, "1.2k"),
+        (120_000, "120.0k"),
+        (1_200_000, "1.2M"),
+    ] {
+        let mut t = row(1, TaskState::Running);
+        t.usage = Some(fusor_protocol::Usage {
+            input: 8123,
+            output,
+            ..Default::default()
+        });
+        let now = t.since + Duration::from_secs(372);
+        let s = line(
+            &Row {
+                task: t,
+                ended: None,
+            },
+            120,
+            now,
+            &colours(),
+        )
+        .to_string();
+        assert!(
+            s.contains(&format!(
+                "Sidekick: Haiku 5.5 · Running · 6m 12s · ↓ {expected} tokens · $0.0123"
+            )),
+            "{s}"
+        );
+    }
+    assert_eq!(clock(Duration::from_secs(42)), "42s");
+    assert_eq!(clock(Duration::from_secs(3880)), "1h 04m");
+}
+
+#[test]
+fn long_titles_keep_24_cells_before_facts_are_dropped() {
+    let mut task = row(3, TaskState::Running);
+    task.title = "a".repeat(120);
+    task.usage = Some(fusor_protocol::Usage {
+        output: 120_000,
+        ..Default::default()
+    });
+    let now = task.since + Duration::from_secs(372);
+    let r = Row { task, ended: None };
+    for (width, right) in [
+        (
+            98,
+            "Sidekick: Haiku 5.5 · Running · 6m 12s · ↓ 120.0k tokens · $0.0123",
+        ),
+        (
+            97,
+            "Sidekick: Haiku 5.5 · Running · 6m 12s · ↓ 120.0k · $0.0123",
+        ),
+        (90, "Sidekick: Haiku 5.5 · Running · 6m 12s · ↓ 120.0k"),
+        (80, "Sidekick: Haiku 5.5 · Run · 6m 12s · ↓ 120.0k"),
+        (76, "Running · 6m 12s · ↓ 120.0k"),
+    ] {
+        let title = "a".repeat(usize::from(width) - right.width() - 9);
+        assert_eq!(
+            line(&r, width, now, &colours()).to_string(),
+            format!("○ t3  {title}…  {right}")
+        );
+    }
+}
+
+#[test]
+fn every_task_state_fits_beside_a_long_title() {
+    use TaskState::*;
+    for (state, marker, words, short) in [
+        (Queued, "○", "Queued", "Queued"),
+        (Setup, "○", "Setup", "Setup"),
+        (Running, "○", "Running", "Run"),
+        (Gates, "○", "Gates", "Gates"),
+        (CitationCheck, "○", "Citation check", "Check"),
+        (LeadDecision, "●", "Lead decision", "Decide"),
+        (Review, "●", "Review", "Review"),
+        (MergeQueue, "○", "Merge queue", "Merge"),
+        (Merged, "✓", "Merged", "Merged"),
+        (Takeover, "●", "Takeover", "Lead"),
+        (TakeoverGates, "○", "Takeover gates", "Gates"),
+        (Waiting, "◷", "Waiting", "Wait"),
+        (Parked, "◆", "Parked", "Parked"),
+        (Cancelled, "×", "Cancelled", "Canc…"),
+        (Abandoned, "×", "Abandoned", "Aband…"),
+        (Delivered, "✓", "Delivered", "Done"),
+    ] {
+        let mut task = row(3, state);
+        task.title = "Wire the shared reader into banner.rs ".repeat(4);
+        task.usage = Some(fusor_protocol::Usage {
+            output: 120_000,
+            ..Default::default()
+        });
+        let now = task.since + Duration::from_secs(372);
+        let r = Row { task, ended: None };
+        for width in [120, 100, 80, 60] {
+            let s = line(&r, width, now, &colours()).to_string();
+            assert_eq!(s.width(), usize::from(width), "{s}");
+            assert!(s.starts_with(&format!("{marker} t3  Wire ")), "{s}");
+            assert!(s.contains("…  "), "{s}");
+            let state = match width {
+                80 if words.width() > 6 => short,
+                60 if words.width() > 8 => short,
+                _ => words,
+            };
+            let mut tail = format!("{state} · 6m 12s · ↓ 120.0k");
+            if width >= 80 {
+                tail = format!("Sidekick: Haiku 5.5 · {tail}");
+            }
+            if width == 120 || (width == 100 && words.width() <= 9) {
+                tail.push_str(" tokens");
+            }
+            if width >= 100 {
+                tail.push_str(" · $0.0123");
+            }
+            let left = s.strip_suffix(&tail).unwrap_or_else(|| panic!("{s}"));
+            assert!(left.width() >= 8 + 24, "{s}");
+        }
+    }
+}
+
+#[test]
+fn long_models_pause_reasons_and_unknown_usage_shrink_in_order() {
+    let mut task = row(7, TaskState::Running);
+    task.model = ModelRef {
+        provider: ProviderId::OpenRouter,
+        model: "vendor/an-unusually-long-model-for-coding".into(),
+    };
+    task.title = "Fix the reader for wide text 漢字".repeat(3);
+    task.paused = Some(ErrorClass::Auth);
+    task.on_plan = true;
+    task.spent = Decimal::ZERO;
+    let now = task.since + Duration::from_secs(42);
+    let r = Row { task, ended: None };
+    for width in 1..=200 {
+        let s = line(&r, width, now, &colours()).to_string();
+        assert!(s.width() <= usize::from(width), "{width}: {s}");
+        if width >= 3 {
+            assert!(s.contains("42s"), "{s}");
+        }
+        if width >= 60 {
+            assert!(s.starts_with("‖ t7  Fix "), "{s}");
+            assert!(!s.contains('↓') && !s.contains('$'), "{s}");
+        }
+        match width {
+            120 | 100 => assert!(
+                s.ends_with("Sidekick: vendor/an-unusually-long-model-for-coding · Paused · 42s"),
+                "{s}"
+            ),
+            80 => assert!(
+                !s.contains("Sidekick:")
+                    && s.ends_with("Running, paused: the key was refused · 42s"),
+                "{s}"
+            ),
+            60 => assert!(
+                !s.contains("Sidekick:") && s.ends_with("Paused · 42s"),
+                "{s}"
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn the_session_list_uses_status_colours_and_dims_ended_rows() {
+    use ratatui::backend::TestBackend;
+    let (mut app, _rx) = bare_app(&env(), true);
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    app.on_request(
+        sidekick_req(Path::new("/repo"), "Bash", json!({"command": "make"})),
+        tx,
+    );
+    let mut running = row(1, TaskState::Running);
+    running.usage = Some(fusor_protocol::Usage {
+        output: 1200,
+        ..Default::default()
+    });
+    let mut paused = row(5, TaskState::Running);
+    paused.paused = Some(ErrorClass::Auth);
+    app.on_tasks(
+        vec![
+            running,
+            row(2, TaskState::Review),
+            row(3, TaskState::Parked),
+            row(4, TaskState::Waiting),
+            paused,
+            row(6, TaskState::Delivered),
+        ],
+        vec![],
+    );
+    for (enabled, true_colour, light) in [
+        (true, true, false),
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        app.colour_enabled = enabled;
+        app.true_colour = true_colour;
+        app.light_background = light;
+        let colours = crate::palette::Palette::new(enabled, true_colour, light, app.spark.1);
+        let mut term = ratatui::Terminal::new(TestBackend::new(120, 24)).unwrap();
+        term.draw(|frame| crate::render(&app, frame)).unwrap();
+        let buf = term.backend().buffer();
+        let screen = crate::tests::rows(buf);
+        let check = |y: u16, text: &str, style: Style| {
+            let s = &screen[usize::from(y)];
+            let x = s[..s
+                .find(text)
+                .unwrap_or_else(|| panic!("{text} missing in {s}"))]
+                .width() as u16;
+            let cell = &buf[(x, y)];
+            assert_eq!(cell.fg, style.fg.unwrap_or(Color::Reset), "{s}");
+            assert_eq!(cell.modifier, style.add_modifier, "{s}");
+        };
+        check(17, "Task approvals", colours.label);
+        check(17, "·", colours.separator);
+        for text in [
+            "○",
+            "t1",
+            "task number 1",
+            "Haiku",
+            "Running",
+            "1m",
+            "↓ 1.2k tokens",
+            "$",
+        ] {
+            check(18, text, colours.value);
+        }
+        for y in 18..=23 {
+            let dim = if y == 23 {
+                Modifier::DIM
+            } else {
+                Modifier::empty()
+            };
+            check(y, "Sidekick:", colours.label.add_modifier(dim));
+            check(y, "·", colours.separator.add_modifier(dim));
+        }
+        for y in 19..=22 {
+            check(y, "task number", colours.attention);
+            check(y, "Haiku", colours.attention);
+        }
+        check(23, "Delivered", colours.value.add_modifier(Modifier::DIM));
+    }
+}
+
 fn texts(p: &Panel, width: u16) -> Vec<String> {
-    p.lines(width, SystemTime::now())
+    p.lines(width, p.height(), SystemTime::now(), &colours())
         .iter()
         .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
         .collect()
@@ -78,24 +509,27 @@ fn a_row_shows_id_title_state_model_spend_and_time() {
     for part in [
         "t1",
         "task number 1",
-        "running",
-        SIDEKICK,
+        "Running",
+        "Sidekick: Haiku 5.5",
         "$0.0123",
-        "1m05s",
+        "1m 05s",
     ] {
         assert!(t[0].contains(part), "{part} in {t:?}");
     }
-    // A narrow panel cuts the title, never the rest.
+    // Even on a narrow panel the clock stays when a long title is cut.
+    let mut long = row(1, TaskState::Running);
+    long.title = long.title.repeat(4);
+    p.update(vec![long], SystemTime::now());
     let t = texts(&p, 50);
-    assert!(t[0].contains('…') && t[0].contains("1m05s"), "{t:?}");
+    assert!(t[0].contains('…') && t[0].contains("1m 05s"), "{t:?}");
 }
 
 #[test]
 fn a_plan_task_row_shows_plan_not_dollars() {
     let mut panel = Panel::default();
     for (spent, on_plan, want) in [
-        (Decimal::ZERO, true, "plan"),
-        (Decimal::new(12, 2), true, "$0.1200 + plan"),
+        (Decimal::ZERO, true, "Plan"),
+        (Decimal::new(12, 2), true, "$0.1200 + Plan"),
         (Decimal::new(123, 4), false, "$0.0123"),
     ] {
         let mut t = row(1, TaskState::Running);
@@ -104,7 +538,7 @@ fn a_plan_task_row_shows_plan_not_dollars() {
         panel.update(vec![t], SystemTime::now());
         let line = &texts(&panel, 100)[0];
         assert!(
-            line.contains(&format!("{SIDEKICK}  {want}  1m05s")),
+            line.contains(&format!("Sidekick: Haiku 5.5 · Running · 1m 05s · {want}")),
             "{line}"
         );
         assert_eq!(line.contains('$'), !spent.is_zero());
@@ -120,8 +554,8 @@ fn provider_waits_and_pauses_show_with_their_reason() {
     paused.paused = Some(fusor_protocol::ErrorClass::CreditsExhausted);
     p.update(vec![waiting, paused], SystemTime::now());
     let t = texts(&p, 120);
-    assert!(t[0].contains("waiting: rate limit"), "{t:?}");
-    assert!(t[1].contains("running, paused: out of credits"), "{t:?}");
+    assert!(t[0].contains("Waiting: rate limit"), "{t:?}");
+    assert!(t[1].contains("Running, paused: out of credits"), "{t:?}");
 }
 
 #[test]
@@ -134,11 +568,11 @@ fn each_new_class_has_a_hint_and_a_panel_text_and_the_static_hint_names_no_key()
     p.update(vec![ended, limited], SystemTime::now());
     let t = texts(&p, 120);
     assert!(
-        t[0].contains("running, paused: ChatGPT sign-in ended"),
+        t[0].contains("Running, paused: ChatGPT sign-in ended"),
         "{t:?}"
     );
     assert!(
-        t[1].contains("running, paused: ChatGPT plan limit reached"),
+        t[1].contains("Running, paused: ChatGPT plan limit reached"),
         "{t:?}"
     );
 }
@@ -163,7 +597,7 @@ fn ended_tasks_drop_off_after_the_next_prompt_and_the_bell_marks_each_stop() {
     );
     let t = texts(&p, 100);
     assert_eq!(t.len(), 1, "{t:?}");
-    assert!(t[0].starts_with("t2"), "{t:?}");
+    assert!(t[0].starts_with("◆ t2"), "{t:?}");
 }
 
 #[test]
@@ -174,9 +608,12 @@ fn over_six_rows_it_shows_the_five_newest_live_and_a_count() {
     p.update(rows, SystemTime::now());
     let t = texts(&p, 100);
     assert_eq!(t.len(), 6, "{t:?}");
-    let ids: Vec<&str> = t[..5].iter().map(|l| &l[..2]).collect();
+    let ids: Vec<&str> = t[..5]
+        .iter()
+        .map(|l| l.split_whitespace().nth(1).unwrap())
+        .collect();
     assert_eq!(ids, ["t3", "t4", "t5", "t6", "t7"], "{t:?}");
-    assert!(t[5].contains("+3 more"), "{t:?}");
+    assert!(t[5].contains("… 3 more"), "{t:?}");
     assert_eq!(p.height(), 6);
 }
 
@@ -741,7 +1178,10 @@ fn panel_row(c: &mut crate::Chat<ratatui::backend::TestBackend>, task: &str) -> 
     let prefix = format!("{task}  ");
     c.live_region()
         .lines()
-        .find(|l| l.starts_with(&prefix))
+        .find(|l| {
+            l.split_once(' ')
+                .is_some_and(|(_, body)| body.starts_with(&prefix))
+        })
         .map(str::to_owned)
 }
 
@@ -771,10 +1211,10 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     assert!(c.live_region().contains("Delegation: On"), "{}", c.screen());
     c.send("where is the readme?");
     // The sidekick is held mid-request: its task runs.
-    c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("running")))
+    c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("Running")))
         .await;
     let r = panel_row(&mut c, "t1").unwrap();
-    for part in ["find the readme", SIDEKICK, "$"] {
+    for part in ["find the readme", "Sidekick: Haiku 5.5", "$"] {
         assert!(r.contains(part), "{part} in {r}");
     }
     assert!(!r.contains("more detail"), "{r}");
@@ -782,7 +1222,7 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     // Its result resumes the lead, which works on it while the person waits.
     c.pump_until(|c| c.app.busy).await;
     c.pump_until(|c| {
-        panel_row(c, "t1").is_some_and(|r| r.contains("delivered"))
+        panel_row(c, "t1").is_some_and(|r| r.contains("Delivered"))
             && has(&c.committed(), "t1 found it")
             && !c.app.busy
     })
@@ -812,7 +1252,7 @@ async fn typed_message_mid_run_is_journalled_and_reaches_the_lead() {
     c.pump_until(|c| {
         has(&c.committed(), "t1 is looking")
             && !c.app.busy
-            && panel_row(c, "t1").is_some_and(|r| r.contains("running"))
+            && panel_row(c, "t1").is_some_and(|r| r.contains("Running"))
     })
     .await;
     let before = lead.requests().len();
@@ -898,7 +1338,7 @@ async fn attended_landing_applies_while_the_lead_waits() {
         c.screen()
     );
     let r = panel_row(&mut c, "t1").unwrap();
-    assert!(r.contains("merged"), "{r}");
+    assert!(r.contains("Merged"), "{r}");
     assert!(
         journal(&fx, &sup)
             .iter()
@@ -926,13 +1366,13 @@ async fn bell_rings_when_a_task_finishes() {
     .await;
     let mut c = chat(l);
     c.send("find the readme");
-    c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("running")))
+    c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("Running")))
         .await;
     assert!(!c.app.bell);
     // The person has been away from the keys.
     c.app.away();
     sidekick.release();
-    c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("delivered")))
+    c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("Delivered")))
         .await;
     assert!(c.app.bell, "{}", c.screen());
     c.idle().await;
@@ -1267,7 +1707,7 @@ fn a_wrapped_sidekick_heading_leaves_the_command_in_view() {
         ),
         tx,
     );
-    // Six prompt rows, one task and one status row fit exactly. One row
+    // Six prompt rows and two status rows fit exactly. One row
     // shorter, the compact version must still include the command.
     for (height, detail) in [(8, "in: /repo"), (7, "shown in full above")] {
         let s = layout(30, height)(&a);
@@ -1300,7 +1740,7 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
         for choice in labels {
             let s = screen(&a);
             let all = s.join("\n");
-            assert!(has(&s, "+3 more"), "{all}");
+            assert!(has(&s, "… 3 more"), "{all}");
             assert!(has(&s, &format!("› {choice}")), "{all}");
             assert_eq!(has(&s, "8 tasks are still running"), room >= 4, "{all}");
             if room >= 3 {
@@ -1395,15 +1835,16 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let s = screen(&a);
     let all = s.join("\n");
     assert!(has(&s, "⋅ Bash(cargo test --workspace)"), "{all}");
-    assert!(has(&s, "+3 more"), "{all}");
+    assert!(has(&s, "… 3 more"), "{all}");
     assert!(has(&s, "L1 held: "), "{all}");
     // The editor scrolls to its cursor's line, above the lower rule and two status rows.
     assert_eq!(a.status_rows(80).len(), 2, "{all}");
+    let n = s.iter().position(|row| row.starts_with("Mode: ")).unwrap() - 1;
     assert!(
-        s[s.len() - 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        s[n + 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
         "{all}"
     );
-    let n = s.len() - a.status_rows(80).len();
+    assert!(s[n + 2].starts_with("○ t"), "{all}");
     assert_eq!(s[n - 1], "─".repeat(80), "{all}");
     assert_eq!(s[n - 6], "─".repeat(80), "{all}");
     assert!(s[n - 5].starts_with("L1 held: "), "{all}");
@@ -1416,7 +1857,7 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(!has(&short, "─"), "{short:?}");
     for text in [
         "⋅ Bash(cargo test --workspace)",
-        "+3 more",
+        "… 3 more",
         "L1 held: ",
         "four",
     ] {
@@ -1429,10 +1870,11 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     let s = screen(&a);
     let all = s.join("\n");
     assert!(has(&s, "/quit"), "{all}");
-    assert!(has(&s, "+3 more"), "{all}");
+    assert!(has(&s, "… 3 more"), "{all}");
     assert_eq!(s[n - 2], "› /", "{all}");
+    let n = s.iter().position(|row| row.starts_with("Mode: ")).unwrap() - 1;
     assert!(
-        s[s.len() - 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        s[n + 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
         "{all}"
     );
     a.editor.set(&draft);
@@ -1445,15 +1887,16 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     a.on_request(sidekick_req(Path::new("/repo"), "Edit", edit), tx);
     let s = screen(&a);
     let all = s.join("\n");
-    assert!(has(&s, "+3 more"), "{all}");
+    assert!(has(&s, "… 3 more"), "{all}");
     // Its card and diff are written above, but a long diff scrolls the card away: the
     // command stays in the live region too.
     assert!(has(&s, "Allow Edit? · t1"), "{all}");
     assert!(has(&s, "  nestednested"), "{all}");
     assert!(has(&s, "(shown in full above)"), "{all}");
     assert!(has(&s, "[y] yes"), "{all}");
+    let n = s.iter().position(|row| row.starts_with("Mode: ")).unwrap() - 1;
     assert!(
-        s[s.len() - 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        s[n + 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
         "{all}"
     );
 }

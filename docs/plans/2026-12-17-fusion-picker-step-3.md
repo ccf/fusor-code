@@ -85,7 +85,7 @@
 - **A rate limit.** A sidekick's rate limit goes to its inbox (`session.rs:1345` to `1354`). `wait_out_limit` (`supervisor.rs:2107` to `2171`) moves the task to Waiting, waits for the reset, the task's cancel or the end of the run, moves it back and lets the same session send the same request again.
 - **A pause.** A sidekick session that ends `Paused` moves the task by `ProviderPause`, which keeps its state, records the class in `Task.paused` and tells the lead (`supervisor.rs:2041` to `2078`). For a task on a ChatGPT plan that stopped for a plan cause, the same arm records a plan stop, which closes new delegation until the person acts (`plan_access.rs`). Nothing restarts a paused task.
 - **The machine.** `Event` (`machine.rs:21` to `121`) and `transition` (lines 291 to 444). A move is journalled with the event's name as text (`supervisor.rs:1108` to `1121`).
-- **The task row.** `TaskRow.model` (`supervisor.rs:268`) is the supervisor's one sidekick for every task (line 3291). The panel prints its id (`panel.rs:149`).
+- **The task row.** `TaskRow.model` (`supervisor.rs:268`) is the supervisor's one sidekick for every task (line 3291). The list shows its display name after `Sidekick:`.
 - **The record.** `LogEvent::ModelSwitch` has a role (`event.rs:359` to `373`). The session writes it for the lead (`session.rs:1012` to `1021`). Nothing writes it for the sidekick.
 - **The meter.** Launch makes the session's top meter (`launch.rs:587`). Every sidekick's meter chains up to it (`supervisor.rs:1989`). The chat holds it (`Status.meter`, `status.rs:20`). `mark_plan` walks the chain (`meter.rs:44` to `49`).
 - **What the chat knows of the sidekick.** `Controls.sidekick` (`commands.rs:39`) and `Controls.profile` (line 40) are copies made at launch (`lib.rs:706` to `722`). `/status` reads them (`commands.rs:477` and `490` to `499`), and so do `/cost` (line 442) and the lead's change (line 313).
@@ -745,7 +745,7 @@ The closure calls `profile::for_pairing` and reads the level `run_profile` chose
 
 - **Every figure is from list prices and metered tokens.** The bookends are list rates. The blended rate is list cost over tokens. Both say so where they are explained: `at list rates` on the detail line and in `/status`.
 - **No new dollar sum.** Step 3 prints no amount of money spent. The lead's estimate in a fusion's question is today's.
-- **A turn or a task paid by a ChatGPT plan.** The sign-in track's display table rules every dollar figure, and has one row for this step: "The model picker's estimate and the blended rate: list rates, as today. Not changed by this step." Step 3 agrees with it. A plan request counts in the blended rate at list rates and in no sum. The task row's spend text is that track's (`plan`, or `$0.1200 + plan`); step 3 changes only which model the row names. `spend so far` and the status line's spend are not touched.
+- **A turn or a task paid by a ChatGPT plan.** The sign-in track's display table rules every dollar figure, and has one row for this step: "The model picker's estimate and the blended rate: list rates, as today. Not changed by this step." Step 3 agrees with it. A plan request counts in the blended rate at list rates and in no sum. The task row shows `Plan` or `$0.1200 + Plan` when there is room. Step 3 changes only which model the row names. `spend so far` and the status line's spend are not touched.
 - **Where the two tracks meet.** The session's tally line, on both sides of 4e's branch ("Merge order"). The replay, which prices a marked record by `turn_cost` (3b). No launch can select plan access until sign-in step 5, so until then every live request is metered.
 - **A plan model with no price row** has no line and no blended rate. Sign-in step 5 may open a session on one; the tally then takes `None` for its cost.
 
@@ -1042,7 +1042,7 @@ The seven commands, with `cargo build -p fusor-supervisor --tests` in place of t
 
 - `the_task_panel_shows_each_tasks_own_model` (spec), in `tests/sidekick.rs`: a first task finishes on the launch's sidekick; after a change a second runs on the new one. `task_rows()` gives each its own model. A third task, queued behind the second, shows the new one.
 - `a_resumed_task_shows_its_last_attempts_model`, in `tests/resume.rs`: a session whose task ran one attempt on each of two models is resumed. The row shows the second.
-- `a_task_row_names_its_own_model`, in `crates/fusor-tui/src/panel/tests.rs`: two rows with different models draw different ids.
+- `a_task_row_names_its_own_model` in `crates/fusor-tui/src/panel/tests.rs` checks that two rows with different models show their respective display names.
 
 ### Task 9: the record, effort and the counts
 

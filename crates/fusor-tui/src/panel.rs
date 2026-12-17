@@ -1,4 +1,4 @@
-//! The task panel: one row per delegated task, always above the input, and the labelled
+//! The task panel: one row per delegated task, below the status rows, and the labelled
 //! transcript rows the supervisor's journal gives (Ruling T9).
 //!
 //! The rows come from [`Supervisor::task_rows`], polled beside a cursor over the lead
@@ -15,9 +15,13 @@ use fusor_protocol::task::{TaskId, TaskState};
 use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::events::state_name;
 use fusor_supervisor::{Supervisor, TaskRow};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
+
+use crate::models;
+use crate::palette::Palette;
+use crate::status::{SEP, capitalized};
 
 /// The most rows the panel takes.
 pub const MAX_ROWS: usize = 6;
@@ -89,13 +93,23 @@ impl Panel {
         u16::try_from(self.rows.len().min(MAX_ROWS)).unwrap_or(0)
     }
 
-    /// The panel's lines at `width`: a row per task, oldest first, or over [`MAX_ROWS`] the
-    /// newest five live ones (then the newest ended) and "+n more".
-    pub fn lines(&self, width: u16, now: SystemTime) -> Vec<Line<'static>> {
-        let shown: Vec<&Row> = if self.rows.len() <= MAX_ROWS {
+    /// Keep the newest live tasks first, filling any spare places with ended
+    /// ones. Leave a count in the last row whenever the list overflows.
+    pub fn lines(
+        &self,
+        width: u16,
+        capacity: u16,
+        now: SystemTime,
+        c: &Palette,
+    ) -> Vec<Line<'static>> {
+        let limit = usize::from(capacity.min(self.height()));
+        if limit == 0 {
+            return Vec::new();
+        }
+        let shown: Vec<&Row> = if self.rows.len() <= limit {
             self.rows.iter().collect()
         } else {
-            let keep = MAX_ROWS - 1;
+            let keep = limit - 1;
             let mut pick: Vec<&Row> = self
                 .rows
                 .iter()
@@ -114,11 +128,12 @@ impl Panel {
             pick.sort_by_key(|r| r.task.id);
             pick
         };
-        let mut out: Vec<Line<'static>> = shown.iter().map(|r| line(r, width, now)).collect();
+        let mut out: Vec<Line<'static>> = shown.iter().map(|r| line(r, width, now, c)).collect();
         if shown.len() < self.rows.len() {
-            out.push(Line::styled(
-                format!("  +{} more", self.rows.len() - shown.len()),
-                Style::new().add_modifier(Modifier::DIM),
+            let count = format!("… {} more", self.rows.len() - shown.len());
+            out.push(models::fit(
+                Line::styled(count, c.separator),
+                usize::from(width),
             ));
         }
         out
@@ -134,38 +149,133 @@ fn elapsed(task: &TaskRow, now: SystemTime) -> Duration {
     now.duration_since(task.since).unwrap_or_default()
 }
 
-/// One task's row: id and title on the left, then state, model, spend and time.
-fn line(r: &Row, width: u16, now: SystemTime) -> Line<'static> {
-    let t = &r.task;
-    let took = r.ended.unwrap_or_else(|| elapsed(t, now));
+/// The marker carries the distinction even with colour off or the state cut.
+fn marker(t: &TaskRow) -> &'static str {
+    match t.state {
+        TaskState::Delivered | TaskState::Merged => "✓",
+        TaskState::Cancelled | TaskState::Abandoned => "×",
+        TaskState::Parked => "◆",
+        TaskState::Waiting => "◷",
+        _ if t.paused.is_some() => "‖",
+        s if s.awaits_lead() => "●",
+        _ => "○",
+    }
+}
+
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1_000.0),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
+fn short_state<'a>(t: &TaskRow, full: &'a str) -> &'a str {
+    match t.state {
+        TaskState::Waiting => "Wait",
+        _ if t.paused.is_some() => "Paused",
+        TaskState::Running => "Run",
+        TaskState::CitationCheck => "Check",
+        TaskState::LeadDecision => "Decide",
+        TaskState::MergeQueue => "Merge",
+        TaskState::Takeover => "Lead",
+        TaskState::TakeoverGates => "Gates",
+        TaskState::Cancelled => "Canc…",
+        TaskState::Abandoned => "Aband…",
+        TaskState::Delivered => "Done",
+        _ => full,
+    }
+}
+
+/// Fit the right side in priority order. The clock alone survives even
+/// when the terminal is too narrow for any of the other facts.
+fn facts(t: &TaskRow, time: String, room: usize, c: &Palette) -> Vec<Span<'static>> {
+    const LABEL: &str = "Sidekick: ";
+    let sep = SEP.width();
     let spend = match (t.on_plan, t.spent.is_zero()) {
-        (true, true) => "plan".to_owned(),
-        (true, false) => format!("${:.4} + plan", t.spent.round_dp(4)),
-        (false, _) => format!("${}", t.spent.round_dp(4)),
+        (true, true) => "Plan".to_owned(),
+        (true, false) => format!("${:.4} + Plan", t.spent.round_dp(4)),
+        (false, _) => format!("${:.4}", t.spent.round_dp(4)),
     };
-    let right = format!(
-        "{}  {}  {spend}  {}",
-        state_text(t.state, t.paused.as_ref()),
-        t.model.model,
-        clock(took)
-    );
-    let id = t.id.to_string();
-    let room = usize::from(width)
-        .saturating_sub(id.width() + 2 + 2 + right.width())
-        .max(1);
-    let title = fit(&t.title, room);
-    let pad = room.saturating_sub(title.width());
-    let text = format!("{id}  {title}{}  {right}", " ".repeat(pad));
+    let mut model = models::name(&t.model);
+    model.retain(|ch| !ch.is_control());
+    let full = capitalized(&state_text(t.state, t.paused.as_ref()));
+    let model_width = LABEL.width() + model.width() + sep;
+    let mut left = room.saturating_sub(time.width());
+    let mut count = t.usage.map(|u| format!("↓ {}", tokens(u.output)));
+    // The unit goes before spend, which goes before any change to the state.
+    let needed = model_width + full.width() + sep + spend.width() + sep;
+    if let Some(s) = &mut count {
+        if needed + sep + s.width() + " tokens".width() <= left {
+            s.push_str(" tokens");
+        }
+        if s.width() + sep <= left {
+            left -= s.width() + sep;
+        } else {
+            count = None;
+        }
+    }
+    let show_spend = needed <= left;
+    let mut state = full.as_str();
+    if model_width + state.width() + sep > left {
+        state = short_state(t, &full);
+        if model_width + state.width() + sep > left {
+            model.clear();
+            // Without a model there may be room for the full state again.
+            if full.width() + sep <= left {
+                state = &full;
+            }
+        }
+    }
+    let mut spans = Vec::new();
+    if !model.is_empty() {
+        spans.push(Span::styled(LABEL, c.label));
+        spans.push(Span::raw(model));
+        spans.push(Span::styled(SEP, c.separator));
+    }
+    if state.width() + sep <= left {
+        spans.push(Span::raw(state.to_owned()));
+        spans.push(Span::styled(SEP, c.separator));
+    }
+    spans.push(Span::raw(time));
+    for value in [count, show_spend.then_some(spend)].into_iter().flatten() {
+        spans.push(Span::styled(SEP, c.separator));
+        spans.push(Span::raw(value));
+    }
+    spans
+}
+
+fn line(r: &Row, width: u16, now: SystemTime, c: &Palette) -> Line<'static> {
+    let width = usize::from(width);
+    let t = &r.task;
     let style = if t.state.is_terminal() {
-        Style::new().add_modifier(Modifier::DIM)
-    } else if t.state == TaskState::Parked || t.state == TaskState::Waiting || t.paused.is_some() {
-        Style::new().fg(Color::Yellow)
-    } else if t.state.awaits_lead() {
-        Style::new().fg(Color::Cyan)
+        c.value.add_modifier(Modifier::DIM)
+    } else if t.state.awaits_lead()
+        || matches!(t.state, TaskState::Parked | TaskState::Waiting)
+        || t.paused.is_some()
+    {
+        c.attention
     } else {
-        Style::new()
+        c.value
     };
-    Line::styled(text, style)
+    let time = clock(r.ended.unwrap_or_else(|| elapsed(t, now)));
+    let prefix = format!("{} {}  ", marker(t), t.id);
+    let title: String = t.title.chars().filter(|ch| !ch.is_control()).collect();
+    // Shrink a long title to 24 cells before giving up any facts.
+    let room = width.saturating_sub(prefix.width() + title.width().min(24) + 2);
+    let right = facts(t, time, room, c);
+    let right_width = right.iter().map(Span::width).sum::<usize>();
+    if right_width >= width {
+        return models::fit(Line::from(right).style(style), width);
+    }
+    let left = width - right_width;
+    let mut row = models::fit(Line::styled(prefix, style), left);
+    if left > row.width() + 2 {
+        row.push_span(models::shorten(&title, left - row.width() - 2));
+    }
+    row.push_span(" ".repeat(left - row.width()));
+    row.spans.extend(right);
+    row
 }
 
 /// A state as the panel names it, with the provider's pause when there is one.
@@ -195,33 +305,14 @@ fn pause_text(c: &ErrorClass) -> &'static str {
     }
 }
 
-/// `d` as "42s", "3m05s" or "1h02m".
+/// `d` as "42s", "3m 05s" or "1h 02m".
 fn clock(d: Duration) -> String {
     let s = d.as_secs();
     match s {
         0..60 => format!("{s}s"),
-        60..3600 => format!("{}m{:02}s", s / 60, s % 60),
-        _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+        60..3600 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
     }
-}
-
-/// `s` cut to `cols` columns, with an ellipsis when cut.
-fn fit(s: &str, cols: usize) -> String {
-    if s.width() <= cols {
-        return s.to_owned();
-    }
-    let mut out = String::new();
-    let mut used = 0;
-    for c in s.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if used + w + 1 > cols {
-            break;
-        }
-        out.push(c);
-        used += w;
-    }
-    out.push('…');
-    out
 }
 
 /// The supervisor's task rows, and its journal read through a cursor.
@@ -239,10 +330,10 @@ impl Watcher {
     }
 
     /// The task rows now, and the labelled rows for the journal entries written since the
-    /// last poll.
-    pub fn poll(&mut self) -> (Vec<TaskRow>, Vec<String>) {
+    /// last poll, and whether the supervisor is accepting new tasks.
+    pub fn poll(&mut self) -> (Vec<TaskRow>, Vec<String>, bool) {
         let notes = self.cursor.poll();
-        (self.sup.task_rows(), notes)
+        (self.sup.task_rows(), notes, self.sup.accepting_tasks())
     }
 }
 

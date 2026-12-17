@@ -243,6 +243,83 @@ fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
 }
 
 #[test]
+fn a_sidekick_runs_below_the_status_rows_and_leaves_on_the_next_prompt() {
+    // Switch only the lead so concurrent requests draw from independent scripts.
+    // The sidekick waits for our answer to Bash, keeping the running row observable.
+    let home = Rig::home(
+        false,
+        vec![
+            json!({"type":"tool_use", "id":"b1", "name":"Bash", "input":{"command":"make --version"}}),
+            json!({"type":"tool_use", "id":"r1", "name":"Report", "input":{
+                "claimed_status":"done", "findings":[], "open_questions":[], "notes":"checked"
+            }}),
+        ],
+    );
+    trust::commit(&home);
+    let lead = vec![
+        json!({"type":"tool_use", "id":"p1", "name":"Plan", "input":{"action":"add","text":"check"}}),
+        json!({"type":"tool_use", "id":"d1", "name":"Delegate", "input":{
+            "action":"start", "step":"s1", "brief":{
+                "kind":"query", "goal":"check make", "files":[], "constraints":[],
+                "acceptance":[], "may_edit_tests":false, "capabilities":{},
+                "budget":{"usd_cents":100, "wall_clock_s":600}
+            }
+        }}),
+        reply("checking now"),
+        reply("check complete"),
+        reply("you're welcome"),
+    ];
+    let script = home.path().join("lead.json");
+    fs::write(&script, serde_json::to_vec(&(false, lead)).unwrap()).unwrap();
+    let project = home.path().join("project");
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["--trust"],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_FAKE_PROVIDER_OPENAI", script.to_str().unwrap()),
+        ],
+        READY,
+    );
+    rig.send("/model openai:gpt-6-luna\r");
+    rig.see("enter change");
+    rig.send("\r");
+    rig.see(ASKED);
+    rig.send("check the environment\r");
+    rig.see("Waiting for your answer");
+    rig.see("Sidekick: Haiku 5.5 · Running · ");
+    let screen = rig.screen();
+    let rows: Vec<_> = screen.trim_end().lines().map(str::trim_end).collect();
+    let [.., state, mode, "", hint, task] = rows.as_slice() else {
+        panic!("{screen}");
+    };
+    assert!(state.starts_with("Waiting for your answer"), "{screen}");
+    assert!(mode.contains("Delegation: On"), "{screen}");
+    assert_eq!(
+        *hint, "Task approvals · y to allow · Esc to deny",
+        "{screen}"
+    );
+    assert!(task.starts_with("○ t1  check make"), "{screen}");
+    assert!(
+        task.contains("Sidekick: Haiku 5.5 · Running · "),
+        "{screen}"
+    );
+    rig.send("y");
+    rig.see("check complete");
+    rig.see(READY);
+    rig.see("Sidekick: Haiku 5.5 · Delivered");
+    assert!(!rig.screen().contains("Task approvals"), "{}", rig.screen());
+    rig.send("thanks\r");
+    rig.see("you're welcome");
+    rig.see(READY);
+    let screen = rig.screen();
+    assert!(screen.trim_end().ends_with(mode), "{screen}");
+    assert!(!screen.contains("Sidekick: Haiku 5.5"), "{screen}");
+    rig.quit();
+}
+
+#[test]
 fn only_the_last_colorfgbg_field_selects_light_background_accents() {
     for (fgbg, label, state) in [
         ("0;7", (0, 85, 170), (140, 72, 0)),

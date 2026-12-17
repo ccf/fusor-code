@@ -1040,6 +1040,13 @@ impl App {
         commands::popup(self.editor.text())
     }
 
+    /// Whether y and Esc answer a task on the current prompt.
+    pub(crate) fn task_approval_keys(&self) -> bool {
+        self.approvals.task_waiting()
+            && matches!(self.prompt, PromptInput::Choosing | PromptInput::No)
+            && !self.guarded(Instant::now())
+    }
+
     /// State and keyboard hints that replace the lead's status and spark.
     pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {

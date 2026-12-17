@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use fusor_protocol::Usage;
 use rust_decimal::Decimal;
 
 /// Spend in USD against an optional limit. A charge counts on every meter up the chain, and
@@ -18,6 +19,7 @@ struct State {
     spent: Decimal,
     limit: Option<Decimal>,
     has_plan: bool,
+    usage: Usage,
 }
 
 impl SpendMeter {
@@ -27,6 +29,7 @@ impl SpendMeter {
                 spent: Decimal::ZERO,
                 limit,
                 has_plan: false,
+                usage: Usage::default(),
             }),
             parent,
         }
@@ -34,10 +37,31 @@ impl SpendMeter {
 
     /// Adds `usd` to this meter and every meter above it.
     pub fn charge(&self, usd: Decimal) {
-        self.lock().spent += usd;
-        if let Some(p) = &self.parent {
-            p.charge(usd);
+        self.charge_with_usage(usd, None);
+    }
+
+    /// Count reported tokens along the same chain as dollars, even for a zero
+    /// charge. A checkpoint with only a dollar amount supplies no token count.
+    pub fn charge_with_usage(&self, usd: Decimal, usage: Option<&Usage>) {
+        {
+            let mut state = self.lock();
+            state.spent += usd;
+            if let Some(usage) = usage {
+                state.usage.add(usage);
+            }
         }
+        if let Some(p) = &self.parent {
+            p.charge_with_usage(usd, usage);
+        }
+    }
+
+    /// Dollars, plan coverage and reported token totals from one reading.
+    /// Providers can return all zeros when no counts are available.
+    pub fn totals(&self) -> (Decimal, bool, Option<Usage>) {
+        let state = self.lock();
+        let u = state.usage;
+        let known = u.prompt_tokens() > 0 || u.output > 0 || u.thinking.unwrap_or_default() > 0;
+        (state.spent, state.has_plan, known.then_some(u))
     }
 
     /// Record plan usage here and on every meter above, without charging anything.
@@ -95,6 +119,42 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn token_totals_are_unknown_until_any_count_is_positive() {
+        let empty = Usage::default();
+        for usage in [
+            Usage { input: 1, ..empty },
+            Usage { output: 1, ..empty },
+            Usage {
+                cache_read: 1,
+                ..empty
+            },
+            Usage::with_write(fusor_protocol::CacheTier::M5, 1),
+            Usage {
+                thinking: Some(1),
+                ..empty
+            },
+        ] {
+            let step = Arc::new(SpendMeter::new(None, None));
+            let attempt = SpendMeter::new(None, Some(step.clone()));
+            attempt.charge(Decimal::ONE);
+            assert_eq!(step.totals().2, None);
+            attempt.charge_with_usage(Decimal::ZERO, Some(&empty));
+            assert_eq!(step.totals().2, None);
+            let zero = Usage {
+                thinking: Some(0),
+                ..empty
+            };
+            attempt.charge_with_usage(Decimal::ZERO, Some(&zero));
+            assert_eq!(step.totals().2, None);
+            attempt.charge_with_usage(Decimal::ZERO, Some(&usage));
+            attempt.charge_with_usage(Decimal::ZERO, Some(&empty));
+            let mut expected = zero;
+            expected.add(&usage);
+            assert_eq!(step.totals(), (Decimal::ONE, false, Some(expected)));
+        }
     }
 
     #[test]

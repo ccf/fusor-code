@@ -35,7 +35,7 @@ use fusor_protocol::task::{
     Budget, ClaimedStatus, Flag, GitSha, PlanRef, ReviewPacket, SidekickReport, Status, StepId,
     TaskBrief, TaskEnvelope, TaskId, TaskKind, TaskResult, TaskState, parse_model_input,
 };
-use fusor_protocol::{AgentRole, CacheIntent, Effort, ErrorClass, ModelRef, ParentRef};
+use fusor_protocol::{AgentRole, CacheIntent, Effort, ErrorClass, ModelRef, ParentRef, Usage};
 use fusor_provider::pricing::PriceTable;
 use fusor_provider::retry::{Clock, RetryPolicy};
 use fusor_provider::{Access, MissingProvider, Provider, Providers};
@@ -268,6 +268,8 @@ pub struct TaskRow {
     pub model: ModelRef,
     /// What the task's step has spent, every attempt included.
     pub spent: Decimal,
+    /// The step's token totals across attempts, absent until a count is positive.
+    pub usage: Option<Usage>,
     /// The step also has requests covered by the ChatGPT plan.
     pub on_plan: bool,
     /// When the task was claimed.
@@ -3284,18 +3286,23 @@ impl Supervisor {
         let st = lock(&self.state);
         st.tasks
             .values()
-            .map(|t| TaskRow {
-                id: t.id,
-                title: t.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
-                state: t.state,
-                model: self.sidekick.model.clone(),
-                on_plan: st.steps.get(&t.step).is_some_and(|s| s.meter.has_plan()),
-                spent: st
+            .map(|t| {
+                let (spent, on_plan, usage) = st
                     .steps
                     .get(&t.step)
-                    .map_or(Decimal::ZERO, |s| s.meter.spent()),
-                since: t.claimed_at,
-                paused: t.paused.clone(),
+                    .map(|s| s.meter.totals())
+                    .unwrap_or_default();
+                TaskRow {
+                    id: t.id,
+                    title: t.brief.goal.lines().next().unwrap_or("").trim().to_owned(),
+                    state: t.state,
+                    model: self.sidekick.model.clone(),
+                    on_plan,
+                    spent,
+                    usage,
+                    since: t.claimed_at,
+                    paused: t.paused.clone(),
+                }
             })
             .collect()
     }

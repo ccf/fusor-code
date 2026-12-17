@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::models;
 use crate::palette::Palette;
 
-const SEP: &str = " · ";
+pub(crate) const SEP: &str = " · ";
 const LEAD: &str = "Lead: ";
 
 /// A state followed by its key help, including any space between them.
@@ -86,7 +86,7 @@ impl Status {
     }
 }
 
-fn capitalized(text: &str) -> String {
+pub(crate) fn capitalized(text: &str) -> String {
     let mut text = text.to_owned();
     if let Some(first) = text.get_mut(..1) {
         first.make_ascii_uppercase();
@@ -204,14 +204,18 @@ impl App {
         (line, lead, ready)
     }
 
-    pub fn status_lines(&self, width: u16) -> Vec<Line<'static>> {
-        let width = usize::from(width);
-        let c = Palette::new(
+    pub(crate) fn palette(&self) -> Palette {
+        Palette::new(
             self.colour_enabled,
             self.true_colour,
             self.light_background,
             self.spark.1,
-        );
+        )
+    }
+
+    pub fn status_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let width = usize::from(width);
+        let c = self.palette();
         let s = &self.status;
         let exhausted = s.meter.as_ref().is_some_and(|m| m.exhausted());
         let (state, lead, ready) = self.state_and_lead(width, exhausted, &c);

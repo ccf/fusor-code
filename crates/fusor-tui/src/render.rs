@@ -18,12 +18,21 @@ use crate::transcript::{Kind, Row};
 /// Eight rows for the chat, editor and status, plus the two input rules.
 pub const LIVE_HEIGHT: u16 = 10;
 
-/// Size the status area once, after reserving the editor or prompt and panel.
-/// A short screen can take just the state row. An update needs a spare line
-/// beyond its own, so it never crowds a prompt or a wrapped chat notice.
-fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved: usize) -> Rect {
+/// Size the whole footer once. The editor (or approval) and both status
+/// rows take priority over tasks. The optional update comes last.
+fn render_status(
+    app: &App,
+    frame: &mut Frame,
+    input: usize,
+    controls: usize,
+    chat: usize,
+) -> (Rect, u16) {
     let area = frame.area();
-    let limit = usize::from(area.height).saturating_sub(reserved).max(1);
+    let height = usize::from(area.height);
+    let prompt = app.approvals.current().is_some();
+    let border = u16::from(!prompt && area.height >= LIVE_HEIGHT + app.panel.height());
+    let reserved = input + usize::from(2 * border);
+    let limit = height.saturating_sub(reserved + controls).max(1);
     let mut rows = app.status_lines(area.width);
     if rows.len() > limit {
         rows.truncate(limit);
@@ -33,14 +42,51 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved:
         {
             last.push_span("…");
         }
-    } else if let Some(notice) = &app.update_notice
-        && rows.len() + notice_reserved + 1 < usize::from(area.height)
-        && notice.width() + 2 <= usize::from(area.width)
-    {
-        rows.push(Line::styled(
-            format!("  {notice}"),
-            Style::new().add_modifier(Modifier::DIM),
-        ));
+    } else {
+        // A selection must keep at least one row, even if other choices scroll.
+        let capacity = panel_capacity(
+            area.height - rows.len() as u16,
+            u16::try_from(reserved + controls.min(1)).unwrap_or(u16::MAX),
+            prompt,
+        );
+        let c = app.palette();
+        let tasks = app
+            .panel
+            .lines(area.width, capacity, std::time::SystemTime::now(), &c);
+        if !tasks.is_empty() {
+            let spare =
+                height.saturating_sub(reserved + controls + chat + rows.len() + tasks.len());
+            let hint = app
+                .task_approval_keys()
+                .then(|| {
+                    Line::from(vec![
+                        Span::styled("Task approvals", c.label),
+                        Span::styled(crate::status::SEP, c.separator),
+                        Span::styled("y to allow", c.label),
+                        Span::styled(crate::status::SEP, c.separator),
+                        Span::styled("Esc to deny", c.label),
+                    ])
+                })
+                .filter(|line| line.width() <= usize::from(area.width));
+            if spare > usize::from(hint.is_some()) {
+                rows.push(Line::default());
+            }
+            if spare > 0
+                && let Some(hint) = hint
+            {
+                rows.push(hint);
+            }
+            rows.extend(tasks);
+        }
+        if let Some(notice) = &app.update_notice
+            && rows.len() + reserved + controls + chat + 1 < height
+            && notice.width() + 2 <= usize::from(area.width)
+        {
+            rows.push(Line::styled(
+                format!("  {notice}"),
+                Style::new().add_modifier(Modifier::DIM),
+            ));
+        }
     }
     let height = u16::try_from(rows.len()).unwrap_or(1);
     let status = Rect {
@@ -49,7 +95,7 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved:
         ..area
     };
     Paragraph::new(rows).render(status, frame.buffer_mut());
-    status
+    (status, border)
 }
 
 const PROMPT: &str = "› ";
@@ -145,9 +191,10 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         .row()
         .map_or_else(Vec::new, |r| wrap(&r, area.width));
 
-    // Size the active controls before the status, including the panel when
-    // both fit. Otherwise the panel must still leave the selection visible.
-    let extra = if let Some((_, rows)) = &dialog {
+    // An approval replaces both the editor and its controls.
+    let extra = if prompt.is_some() {
+        0
+    } else if let Some((_, rows)) = &dialog {
         rows.len()
     } else if app.files.open() {
         app.files.paths.len().clamp(1, FILE_ROWS)
@@ -156,32 +203,30 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     } else {
         landing.len()
     };
-    // Drop both rules before cutting into the eight chat rows or the task panel.
-    // Approvals replace the editor and can use the whole height, as in prompt_fits.
-    let panel_height = app.panel.height();
-    let framed = prompt.is_none() && area.height >= LIVE_HEIGHT + panel_height;
-    let border = u16::from(framed);
-    let (mut reserved, mut chat) = match &prompt {
+    let (input, mut chat) = match &prompt {
         Some(body) => (body.rows(app, area), Vec::new()),
-        None => (
-            editor_rows + extra + usize::from(2 * border),
-            chat_lines(app, area.width),
-        ),
+        None => (editor_rows, chat_lines(app, area.width)),
     };
-    let panel_height = usize::from(panel_height);
-    // The update notice needs a spare row after all chat lines, the full
-    // panel and the unpacked command list with its landing hint.
-    let mut notice_reserved = reserved + panel_height + chat.len();
+    // Optional rows must leave room for the unpacked list and its landing hint.
+    let mut chat_rows = chat.len();
     if !popup.is_empty() || app.files.open() {
-        notice_reserved += landing.len() + popup.len().saturating_sub(packed.len());
+        chat_rows += landing.len() + popup.len().saturating_sub(packed.len());
     }
-    if reserved + panel_height < usize::from(area.height) {
-        reserved += panel_height;
-    }
-    let status = render_status(app, frame, reserved, notice_reserved);
+    let (status, border) = render_status(app, frame, input, extra, chat_rows);
     let mut available = area.height - status.height - 2 * border;
+    if let Some(body) = prompt {
+        return render_prompt(
+            app,
+            frame,
+            Rect {
+                height: available,
+                ..area
+            },
+            body,
+        );
+    }
     // The selection takes the last row above the status even if it hides the editor.
-    if prompt.is_none() && extra > 0 {
+    if extra > 0 {
         available -= 1;
     }
     let editor_rows = editor_rows.min(usize::from(available));
@@ -190,37 +235,8 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         height: u16::try_from(editor_rows).unwrap_or(1),
         ..area
     };
-    // The task panel, above the input (Ruling T9); never so tall it leaves no room.
-    let mut panel = app.panel.lines(area.width, std::time::SystemTime::now());
-    panel.truncate(usize::from(panel_capacity(
-        available,
-        editor.height,
-        prompt.is_some(),
-    )));
-    let panel_rows = u16::try_from(panel.len()).unwrap_or(0);
-    if let Some(body) = prompt {
-        // A prompt takes the input's place, with the panel at the top.
-        Paragraph::new(panel).render(
-            Rect {
-                height: panel_rows,
-                ..area
-            },
-            frame.buffer_mut(),
-        );
-        return render_prompt(
-            app,
-            frame,
-            Rect {
-                y: area.y + panel_rows,
-                height: available - panel_rows,
-                ..area
-            },
-            body,
-        );
-    }
-
     // Keep the visible controls directly above the draft, inside the same frame.
-    let first = area.y + panel_rows + border;
+    let first = area.y + border;
     let content = Rect {
         y: first,
         height: editor.y - first,
@@ -288,7 +304,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         }
     }
     let top = render_bottom(frame, content, lines) - border;
-    if framed {
+    if border > 0 {
         let mut block = Block::new().borders(Borders::TOP | Borders::BOTTOM);
         if app.colour_enabled {
             block = block.border_style(Style::new().add_modifier(Modifier::DIM));
@@ -303,16 +319,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         );
     }
 
-    // The streaming tail follows scrollback directly. The task panel stays
-    // anchored to the editor, with the same priority on a short screen.
-    let top = render_bottom(
-        frame,
-        Rect {
-            height: top - area.y,
-            ..area
-        },
-        panel,
-    );
+    // The streaming tail follows scrollback directly.
     let room = usize::from(top - area.y);
     chat.drain(..chat.len().saturating_sub(room));
     frame.render_widget(
@@ -1022,6 +1029,7 @@ mod tests {
             title: "task number 1".into(),
             state: fusor_protocol::task::TaskState::Running,
             model: launch.cfg.model.clone(),
+            usage: None,
             spent: Default::default(),
             since: std::time::SystemTime::now(),
             on_plan: false,

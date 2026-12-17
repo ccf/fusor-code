@@ -1229,7 +1229,7 @@ impl Session {
                     if let Some(u) = &e.usage {
                         let cost = turn_cost(price, u);
                         *spend += cost;
-                        meter.charge(cost);
+                        meter.charge_with_usage(cost, Some(u));
                     }
                     let ev = LogEvent::ProviderError {
                         class: e.class.clone(),
@@ -1332,7 +1332,7 @@ impl Session {
                 (Ok((_, usage, _)), Some(Halt::Log(e))) => {
                     // Unreachable while a log failure breaks the retries, but a paid
                     // response is charged before the error ends the run.
-                    self.charge(turn_cost(&self.price, &usage));
+                    self.charge(&usage);
                     return Err(e);
                 }
                 (_, Some(Halt::Log(e))) => return Err(e),
@@ -1401,8 +1401,7 @@ impl Session {
             let duration_ms = millis(self.clock.now(), started);
 
             // Charged before anything below can fail, so a paid turn always counts.
-            let cost = turn_cost(&self.price, &usage);
-            self.charge(cost);
+            let cost = self.charge(&usage);
             self.turns += 1;
             self.prompt_tokens = usage.prompt_tokens();
             self.last_ok = req.messages.len();
@@ -1604,10 +1603,12 @@ impl Session {
         Ok(())
     }
 
-    /// Charges `usd` to this session's spend and its meter.
-    fn charge(&mut self, usd: Decimal) {
+    /// Charges a request to this session's spend and its meter.
+    fn charge(&mut self, usage: &Usage) -> Decimal {
+        let usd = turn_cost(&self.price, usage);
         self.spend += usd;
-        self.meter.charge(usd);
+        self.meter.charge_with_usage(usd, Some(usage));
+        usd
     }
 
     /// Summarizes the first `n` history messages in one model turn on the session's own
@@ -1678,7 +1679,7 @@ impl Session {
                     RetryAction::Backoff | RetryAction::WaitFor(_)
                 );
                 if let Some(u) = &e.usage {
-                    self.charge(turn_cost(&self.price, u));
+                    self.charge(u);
                 }
                 self.log(&LogEvent::ProviderError {
                     class: e.class.clone(),
@@ -1698,8 +1699,7 @@ impl Session {
                 None
             }
             Ok((stop, usage, message)) => {
-                let cost = turn_cost(&self.price, &usage);
-                self.charge(cost);
+                let cost = self.charge(&usage);
                 self.log(&LogEvent::ModelTurn {
                     model: req.model.clone(),
                     request: self.request_meta(&req)?,

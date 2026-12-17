@@ -393,7 +393,10 @@ async fn lead_after_answer(h: &H, opens: bool) {
 #[tokio::test]
 async fn after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again() {
     let (h, router) = stopped().await;
+    assert!(!h.sup.accepting_tasks());
+    assert_eq!(h.sup.task_rows()[0].usage, None);
     h.sup.reopen_plan_delegation(PlanLimit, TryAgain).unwrap();
+    assert!(h.sup.accepting_tasks());
     assert_answer(&h, TryAgain);
     lead_after_answer(&h, true).await;
     router.sidekick("t2", vec![pause(ErrorClass::PlanLimit)]);
@@ -402,6 +405,7 @@ async fn after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again(
     let view = h.sup.plan_stops();
     assert_eq!(view.seq, 2);
     assert_eq!(view.closed, [PlanLimit]);
+    assert!(!h.sup.accepting_tasks());
     assert_eq!(h.sup.task_rows()[0].paused, Some(ErrorClass::PlanLimit));
     assert_eq!(router.sidekick_requests("t1").len(), 1);
 }
@@ -778,6 +782,9 @@ async fn a_restored_plan_step_keeps_its_mark() {
     let row = &h.sup.task_rows()[0];
     assert_eq!(row.spent, paid);
     assert!(row.on_plan);
+    // Both plan records (including the failure) and the metered turn count.
+    let usage = row.usage.unwrap();
+    assert_eq!((usage.input, usage.output), (300, 30));
     assert_eq!(h.sup.run_report().plan_paused, [TaskId(1)]);
     let out = h.tool("Delegate", json!({"action":"status"})).await;
     let rows: serde_json::Value = serde_json::from_str(&out.content).unwrap();

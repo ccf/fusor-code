@@ -1182,6 +1182,36 @@ async fn task_rows_follow_each_task_with_its_title_model_and_spend() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn task_rows_count_usage_across_provider_and_gate_retries_on_the_same_step() {
+    use fusor_protocol::{ErrorClass, Usage};
+
+    let h = H::new(Opts::default()).await;
+    let mut script = vec![
+        Err(fusor_provider::ProviderError {
+            class: ErrorClass::Overloaded,
+            status: None,
+            message: "try again".into(),
+            usage: Some(Usage {
+                input: 17,
+                output: 3,
+                ..Usage::default()
+            }),
+        }),
+        // The first report fails its gate. The next attempt has a fresh session.
+        call("r0", "Report", report("first try")),
+    ];
+    script.extend(writes_done("second try"));
+    h.router.sidekick("t1", script);
+    run_one(&h, &done_brief()).await;
+    assert_eq!(h.router.sidekick_requests("t1").len(), 4);
+    let rows = h.sup.task_rows();
+    assert_eq!(rows[0].state, TaskState::Review);
+    // Each successful request used 100 input and 10 output tokens.
+    let usage = rows[0].usage.unwrap();
+    assert_eq!((usage.input, usage.output), (317, 33));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_processes_and_keeps_task_dir() {
     let h = H::new(Opts::default()).await;
     let (tx, rx) = mpsc::channel::<()>();
@@ -1315,6 +1345,7 @@ async fn wait_blocks_while_a_task_is_running() {
 #[tokio::test(flavor = "multi_thread")]
 async fn journal_write_failure_stops_side_effects() {
     let h = H::new(Opts::default()).await;
+    assert!(h.sup.accepting_tasks());
     let s = h.add_step("x").await;
     // Make the journal unwritable: a torn byte makes the store reopen it, and it is
     // read-only now.
@@ -1336,6 +1367,7 @@ async fn journal_write_failure_stops_side_effects() {
         out.content
     );
     assert!(!h.task_dir(1).exists());
+    assert!(!h.sup.accepting_tasks());
     let ev = h.next_events().await.unwrap();
     assert!(
         ev.iter().any(|e| e.text.contains("supervisor_stopped")),
