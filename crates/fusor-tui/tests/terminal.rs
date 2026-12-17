@@ -3,6 +3,11 @@
 
 #![cfg(unix)]
 
+#[path = "terminal/models.rs"]
+mod models;
+#[path = "terminal/trust.rs"]
+mod trust;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -2002,6 +2007,19 @@ impl Rig {
         Self::launch(pair, tmux, home, args, None, &[])
     }
 
+    /// A launch with only the supplied flags, which can stop before the chat.
+    fn bare(
+        home: Arc<TempDir>,
+        cwd: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        first: &str,
+    ) -> Self {
+        let mut cmd = CommandBuilder::new(fusor());
+        cmd.args(args);
+        Self::start_command(open(100), None, home, cwd.to_owned(), cmd, env, first)
+    }
+
     fn launch(
         pair: PtyPair,
         tmux: bool,
@@ -2040,6 +2058,23 @@ impl Rig {
             "anthropic:claude-opus-5-5",
         ]);
         cmd.args(args);
+        let first = if args == ["--resume"] {
+            "Resume a session"
+        } else {
+            "ready ("
+        };
+        Self::start_command(pair, socket, home, project, cmd, env, first)
+    }
+
+    fn start_command(
+        pair: PtyPair,
+        socket: Option<String>,
+        home: Arc<TempDir>,
+        project: PathBuf,
+        mut cmd: CommandBuilder,
+        env: &[(&str, &str)],
+        first: &str,
+    ) -> Self {
         cmd.cwd(&project);
         cmd.env_clear();
         cmd.env("PATH", std::env::var_os("PATH").unwrap());
@@ -2086,11 +2121,7 @@ impl Rig {
             ),
             output: String::new(),
         };
-        rig.see(if args == ["--resume"] {
-            "Resume a session"
-        } else {
-            "ready ("
-        });
+        rig.see(first);
         rig
     }
 

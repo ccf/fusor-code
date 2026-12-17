@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use crate::headless::{self, RunArgs};
 use crate::launch::{self, LaunchMode};
+use crate::prechat::{Asker, Prechat};
 use crate::stats::Summary;
 use crate::{Launch as Process, exit, output, stats, update};
 
@@ -70,6 +71,16 @@ pub fn run(mut args: RunArgs) -> u8 {
             return exit::FAILED;
         }
     };
+    let mut pre = {
+        let _entered = rt.enter();
+        match Prechat::new() {
+            Ok(pre) => pre,
+            Err(e) => {
+                eprintln!("fusor: cannot set up the terminal or listen for signals: {e}");
+                return exit::FAILED;
+            }
+        }
+    };
     // `/clear` and `/resume` end a session and start the next one here, each with a fresh
     // launch.
     let mut notices = None;
@@ -80,24 +91,43 @@ pub fn run(mut args: RunArgs) -> u8 {
         let resume = match rt.block_on(find(target, args.model.as_deref(), &mut input)) {
             Ok(Some(id)) => Some(id),
             Ok(None) if matches!(target, Target::New) => None,
-            // The picker was cancelled, or offered nothing.
-            Ok(None) => break exit::OK,
+            // The picker was cancelled, or offered nothing. No launch follows, so the
+            // listener stands down: a signal during the exit below does what it did
+            // before the listener existed, and the exit code stands.
+            Ok(None) => {
+                pre.hand_over();
+                break exit::OK;
+            }
             Err(code) => break code,
         };
         let (code, next) = rt.block_on(chat(
             &mut args,
             resume,
             &mut notices,
+            &mut pre,
             &mut input,
             &mut pending,
             first_chat,
         ));
         first_chat = false;
         match next {
-            Some(next) => target = next,
+            Some(next) => {
+                // The ended chat's work is done. The picker and the next launch are
+                // covered by the pre-chat listener again.
+                pre.take_back();
+                target = next;
+            }
             None => break code,
         }
     };
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if let Some(ms) = std::env::var("FUSOR_RIG_HOLD_AT_EXIT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        eprintln!("[rig at exit]");
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     drop(input);
     rt.shutdown_timeout(Duration::from_secs(5));
     // Report every unreadable session even when the last chat already exits 7.
@@ -206,13 +236,14 @@ async fn chat(
     args: &mut RunArgs,
     resume: Option<SessionId>,
     notices: &mut Option<watch::Receiver<Option<String>>>,
+    pre: &mut Prechat,
     input: &mut Input,
     pending: &mut PendingWork,
     first_chat: bool,
 ) -> (u8, Option<Target>) {
     let prepared = match resume {
-        Some(id) => launch::prepare_resumed(args, id).await,
-        None => launch::prepare(args, LaunchMode::Interactive).await,
+        Some(id) => launch::prepare_resumed(args, id, Some(Asker { pre, input })).await,
+        None => launch::prepare(args, LaunchMode::Interactive, Some(Asker { pre, input })).await,
     };
     let launch = match prepared {
         Ok(l) => l,
@@ -269,6 +300,17 @@ async fn chat(
         }),
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
+    // The chat's own handler keeps the signals through everything below, as it did before
+    // the pre-chat listener existed: one signal here only cancels. `run` takes the listener
+    // back, and only when another launch follows.
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if let Some(ms) = std::env::var("FUSOR_RIG_HOLD_AFTER_CHAT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        eprintln!("[rig after chat]");
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
     let next = next(end.clear, end.resume);
     if next.is_some() {
         // The launch flag is spent. Carry the live mode as a floor, so the
