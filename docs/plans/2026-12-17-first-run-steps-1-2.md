@@ -1137,7 +1137,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 2 move.
 
 `attended`:
 
-0. Before `attended`, `tui_cmd::run` calls `launch::flag_mode`: a `--permission-mode` that names no mode is exit 2 with today's text and no question, as before this part. It is the one flag error that needs nothing from the folder.
+0. Before `attended`, `tui_cmd::run` calls `launch::flag_mode`: a `--permission-mode` that names no mode is exit 2 with today's text and no question, as before this part. With `--resume` and no id it also calls `picker_usage`: a `--model` that names no provider, and a price table that cannot be read, are exit 2 before the question, as they were before the trust check.
 1. `--trust`: as `unattended`.
 2. The folder is too broad (the home directory, `/`, a directory above home): exit 3 with one line, until 1b-3 gives it a session:
 
@@ -1149,11 +1149,13 @@ fusor: Fusor never trusts /Users/you itself, since that would cover everything b
 3. The stored trust says trusted: `With`, `Remembered`, `tree: true`. A broken `trust.json` is exit 3 with its fix, as today, until 1c-2.
 3a. `TERM` is unset, empty or `dumb`: no question, since it could not be drawn. Exit 3 with today's not-trusted line alone (the spec's line 34).
 4. Else read `folder_rules(paths, fs)`. Nothing has been loaded from the folder: `load_settings` has not been called and no git command has run.
-4a. The read reported a file error (no permission, over 1 MiB, not a regular file, not a JSON object): no question. Exit 3 with today's text and one more line (the spec's line 33):
+4a. A file was not read at all (`FolderRules.unread`: no permission, over 1 MiB, not a regular file, invalid JSON, no object at the top): no question. Exit 3 with today's text and one more line for each such file (the spec's line 33):
 
 ```
-fusor: .claude/settings.json in this folder could not be read (not a regular file), so Fusor does not ask about it here. Fix or remove that file; --trust starts without its settings for one run.
+fusor: .claude/settings.json in this folder could not be read (not a regular file), so Fusor does not ask about this folder here. Fix or remove that file; --trust starts without that file's settings for one run.
 ```
+
+   An entry that `sanitise` skipped in a file that was read is not this: that file is judged by step 5. Step 5 always runs too, so a folder with an unread file and a rule in another file gets both lines (`first_run::refusal_lines`).
 
 5. `shown()` is not empty: no question. Exit 3 with today's text and one more line:
 
@@ -1168,7 +1170,7 @@ fusor: its settings approve commands or set a permission mode, so Fusor does not
 
 **A settings file that is not a regular file turns delegation off** (fix round, the spec's line 32). `fusor-policy`'s `hash_policy_files` reads the three files with a plain read, and only a supervisor calls it (`Supervisor::start`, `ensure_policy`). So in `prepare_resuming`, where a launch could delegate, `folder_settings_not_plain` is asked first. If it names a file, `may_delegate` is false, no sidekick is chosen and no supervisor starts; the launch prints `fusor: .claude/settings.json in this folder is not a regular file, so the lead works alone (no sidekick). Make it an ordinary file of at most 1 MiB, or remove it, to turn delegation on.`, and `/status` and the `-p` JSON say `off: .claude/settings.json is not a regular file`. The lead-alone path never reaches the hash. Not closed: a file swapped for a pipe while a delegating session runs.
 
-**A folder's settings that change the cost are said** (fix round, the spec's line 31). `launch::folder_cost_settings` gives `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow` where a folder's file supplied the value in force. Each prints `fusor: effortLevel high comes from .claude/settings.json in this folder.`, at a first launch and on a resume, and is added to `FirstRun.notes`. `fusor config report` prints `effortLevel: high, from .claude/settings.json in this folder` and lists them as `folder_cost_settings` with `--json`.
+**A folder's settings that change the cost are said** (fix round, the spec's line 31). `launch::folder_cost_settings` gives `model` (from `Models::folder_model`, so only where the folder's leads), `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow` where a folder's file supplied the value in force. Part 1a's `permission mode … comes from …` line joins the same first notes, once, at a first launch and on a resume. A folder's `autoCompactEnabled` or `autoCompactWindow` of the wrong type is dropped and reported (`settings::check_folder_compaction`); the person's own files are not checked, since that would change what a mistyped value of theirs does today. Each prints `fusor: effortLevel high comes from .claude/settings.json in this folder.`, at a first launch and on a resume, and is added to `FirstRun.notes`. `fusor config report` prints `effortLevel: high, from .claude/settings.json in this folder` and lists them as `folder_cost_settings` with `--json`.
 
 **Between the answer and the load.** The folder's settings are read once to decide whether to ask, and again by `load_settings` after the answer. A rule that lands between the two is applied, as it would be with `--trust` today. 1b-4 closes this: from then on the rules accepted are the rules the question drew.
 

@@ -10,19 +10,26 @@ Entries are written for people who use Fusor or script against it.
 - In an untrusted project, interactive Fusor offers **Yes, for this session only**
   or **Quit** unless the project has an allow rule or a non-default permission
   mode, or a settings file Fusor could not read. In that case it stops and tells
-  you how to use `--trust`. Use `/status` to see how the project is trusted. A
-  wrong `--permission-mode` still exits 2 before the question, and with `TERM`
-  unset, empty or `dumb` Fusor does not ask and exits 3 as before.
+  you how to use `--trust`; when both are true it says both, and names the file it
+  could not read. Use `/status` to see how the project is trusted. A wrong
+  `--permission-mode`, and a wrong `--model` with `--resume`, still exit 2 before
+  the question, and with `TERM` unset, empty or `dumb` Fusor does not ask and
+  exits 3 as before.
 - Fusor does not load a project settings file that is larger than 1 MiB or is
   not a regular file, such as a pipe or a device, even in a trusted project.
   `fusor config report` lists the errors. While one of the three project settings
   files is like that, the lead works alone: Fusor says so in one line and
   `/status` gives the reason. A file that turns into a pipe while a delegating
   session runs can still stall that session.
-- When a trusted project's settings set `effortLevel`, `profile.level`,
+- When a trusted project's settings set `model`, `effortLevel`, `profile.level`,
   `autoCompactEnabled` or `autoCompactWindow` and that value is the one in use,
-  Fusor names the setting, its value and the file at launch and on resume.
-  `fusor config report` lists them too, as `folder_cost_settings` with `--json`.
+  Fusor names the setting, its value and the file at launch and on resume, and
+  the chat shows the line when it opens. `fusor config report` lists them too, as
+  `folder_cost_settings` with `--json`. The chat now also shows the line that
+  names a permission mode taken from the project.
+- A project's `autoCompactEnabled` that is not true or false, or
+  `autoCompactWindow` that is not a positive whole number, is skipped and listed
+  by `fusor config report`, so your own setting stays in use.
 - With no provider key, `fusor -p` now reports the missing key even when your
   settings name a lead. When the lead you named belongs to a provider, the message
   names that provider's key (for example `OPENAI_API_KEY`); otherwise it names the

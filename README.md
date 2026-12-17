@@ -71,7 +71,7 @@ project until Fusor exits. Run `fusor trust` to trust the project and its subfol
 on future runs.
 
 If project settings allow commands or set a non-default permission mode, or a
-project settings file cannot be read, Fusor stops instead. Review the settings
+project settings file cannot be read, Fusor stops instead and says which. Review the settings
 before using `--trust` for one run. The `-p` command never asks, and neither
 does a terminal whose `TERM` is unset, empty or `dumb`.
 
