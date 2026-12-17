@@ -57,6 +57,12 @@ impl Tree {
         fs::set_permissions(self.trust_file(), fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    /// A refused file is left as it is.
+    fn load_err_keeps(&self, body: &str) -> bool {
+        TrustStore::load(&self.fusor, &self.home).is_err()
+            && fs::read_to_string(self.trust_file()).unwrap() == body
+    }
+
     fn file_json(&self) -> Value {
         serde_json::from_slice(&fs::read(self.trust_file()).unwrap()).unwrap()
     }
@@ -901,4 +907,186 @@ fn narrow_only_takes_rules_away() {
     assert_eq!(fs::read(t.trust_file()).unwrap(), before);
     assert!(store.lookup(&dir).rules().is_none());
     assert!(t.load().lookup(&dir).rules().is_none());
+}
+
+#[test]
+fn a_trust_file_that_is_a_pipe_is_an_error_and_is_never_waited_on() {
+    use std::time::Duration;
+
+    let t = Tree::new();
+    t.write_trust_file("{}");
+    fs::remove_file(t.trust_file()).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(t.trust_file())
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (fusor, home) = (t.fusor.clone(), t.home.clone());
+    std::thread::spawn(move || tx.send(TrustStore::load(&fusor, &home).err()));
+    let loaded = rx.recv_timeout(Duration::from_secs(10));
+    if loaded.is_err() {
+        // Let the reader go, so a regression fails here and does not hang the run.
+        let _ = fs::OpenOptions::new().write(true).open(t.trust_file());
+    }
+    let err = loaded.expect("opening a pipe must not wait for a writer");
+    // Not `Corrupt`: a pipe with no writer reads as empty, and it is never read.
+    assert!(matches!(err, Some(TrustError::Io { .. })), "{err:?}");
+    let mut store = TrustStore::load(&t.fusor, &t.home);
+    assert!(store.is_err());
+    fs::remove_file(t.trust_file()).unwrap();
+    store = TrustStore::load(&t.fusor, &t.home);
+    assert!(store.is_ok());
+}
+
+#[test]
+fn a_record_past_the_cap_makes_the_file_corrupt() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let name = dir.to_str().unwrap();
+    let many: Vec<_> = (0..201)
+        .map(|n| json!(["allow", format!("{n:03}")]))
+        .collect();
+    let long = vec![json!(["allow", "x".repeat(16 * 1024 + 1)])];
+    for rules in [many, long] {
+        // One rule fewer, or one byte fewer, loads.
+        let mut fits = rules.clone();
+        if fits.len() > 1 {
+            fits.pop();
+        } else {
+            fits = vec![json!(["allow", "x".repeat(16 * 1024)])];
+        }
+        t.write_trust_file(&json!({"folders":{name:{"rules":fits}}}).to_string());
+        assert!(t.load().lookup(&dir).rules().is_some());
+        let body = json!({"dirs":[dir],"folders":{name:{"rules":rules}}}).to_string();
+        t.write_trust_file(&body);
+        let err = TrustStore::load(&t.fusor, &t.home).err();
+        assert!(matches!(err, Some(TrustError::Corrupt { .. })), "{err:?}");
+        assert_eq!(fs::read_to_string(t.trust_file()).unwrap(), body);
+    }
+}
+
+#[test]
+fn a_lock_file_that_is_a_link_is_not_followed() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    t.write_trust_file("{}");
+    let lock = t.fusor.join("trust.lock");
+    // A link to nothing: following it would make the file it names.
+    let missing = t.path("work/made-through-the-link");
+    let there = t.path("work/there");
+    fs::write(&there, "kept").unwrap();
+    fs::set_permissions(&there, fs::Permissions::from_mode(0o600)).unwrap();
+    for target in [&missing, &there] {
+        symlink(target, &lock).unwrap();
+        let mut store = t.load();
+        for result in [
+            store.trust_dir(&dir),
+            store.remember(&dir, &rules(&[])),
+            store.forget(&dir).map(|_| ()),
+        ] {
+            assert!(
+                matches!(&result, Err(TrustError::Io { path, .. }) if *path == lock),
+                "{result:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(t.trust_file()).unwrap(), "{}");
+        fs::remove_file(&lock).unwrap();
+    }
+    assert!(!missing.exists());
+    assert_eq!(fs::read_to_string(&there).unwrap(), "kept");
+}
+
+#[test]
+fn a_lock_file_others_can_read_or_write_is_refused_with_its_fix() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    t.write_trust_file("{}");
+    let lock = t.fusor.join("trust.lock");
+    fs::write(&lock, "").unwrap();
+    let mut store = t.load();
+    for m in [0o644, 0o640, 0o604, 0o660, 0o606, 0o610] {
+        fs::set_permissions(&lock, fs::Permissions::from_mode(m)).unwrap();
+        for result in [
+            store.trust_dir(&dir),
+            store.trust_content(ContentKind::Hook, HASH),
+            store.remember(&dir, &rules(&[])),
+            store.forget(&dir).map(|_| ()),
+            store.narrow(&dir, &rules(&[])),
+        ] {
+            let err = result.expect_err("a lock others can open was used");
+            assert!(
+                matches!(&err, TrustError::InsecureLock { path, .. } if *path == lock),
+                "mode {m:o}: {err:?}"
+            );
+            let text = err.to_string();
+            assert_eq!(text.lines().count(), 1, "{text}");
+            for part in [
+                format!("{} has mode {m:o}", lock.display()),
+                "nothing was written".to_owned(),
+                format!("chmod 600 {}", lock.display()),
+            ] {
+                assert!(text.contains(&part), "{text}");
+            }
+        }
+        assert_eq!(fs::read_to_string(t.trust_file()).unwrap(), "{}");
+        assert_eq!(mode(&lock), m, "the lock's mode is the person's to change");
+    }
+    for m in [0o600, 0o700] {
+        fs::set_permissions(&lock, fs::Permissions::from_mode(m)).unwrap();
+        store.trust_dir(&dir).unwrap();
+    }
+}
+
+#[test]
+fn a_busy_lock_names_a_next_step() {
+    let t = Tree::new();
+    t.load().trust_dir(&t.path("work/proj")).unwrap();
+    let path = t.fusor.join("trust.lock");
+    let lock = fs::File::open(&path).unwrap();
+    lock.lock().unwrap();
+    let mut store = t.load();
+    store.set_lock_wait(std::time::Duration::from_millis(50));
+    let text = store
+        .trust_dir(&t.path("work/other"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        text,
+        format!(
+            "waited 0.05 seconds for the lock on {p}: another fusor may be writing, so try \
+             again; if none is running, remove {p}",
+            p = path.display()
+        )
+    );
+}
+
+#[test]
+fn a_folder_recorded_twice_makes_the_file_corrupt() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let name = dir.to_str().unwrap();
+    let other = t.path("work/other");
+    let one = json!({"rules":[["allow","Bash"]]});
+    let two = json!({"rules":[]});
+    // The same folder under two spellings that are one path.
+    for second in [
+        format!("{name}/"),
+        format!("{name}//"),
+        name.replace("/work/", "/work//"),
+        name.replace("/work/", "/work/./"),
+    ] {
+        let body = json!({"dirs":[other],"folders":{name:one,(second.as_str()):two}}).to_string();
+        t.write_trust_file(&body);
+        let err = TrustStore::load(&t.fusor, &t.home).err();
+        assert!(
+            matches!(&err, Some(TrustError::Corrupt { reason, .. }) if reason.contains("twice")),
+            "{second}: {err:?}"
+        );
+        assert!(t.load_err_keeps(&body));
+    }
+    // One spelling alone still loads, whichever it is.
+    t.write_trust_file(&json!({"folders":{(format!("{name}/")):one}}).to_string());
+    assert!(t.load().lookup(&dir).rules().is_some());
 }

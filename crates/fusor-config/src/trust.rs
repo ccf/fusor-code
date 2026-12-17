@@ -60,6 +60,9 @@ pub enum TrustError {
     TooManyRules { dir: PathBuf, count: usize },
     /// Another writer held the lock for the whole wait.
     Busy { path: PathBuf, waited: Duration },
+    /// `trust.lock` (`path`) is not the current user's, or others can open it, so anyone
+    /// could hold it and stop every write. Nothing was written.
+    InsecureLock { path: PathBuf, reason: String },
 }
 
 impl fmt::Display for TrustError {
@@ -82,9 +85,16 @@ impl fmt::Display for TrustError {
             ),
             Self::Busy { path, waited } => write!(
                 f,
-                "waited {} seconds for the lock on {}",
+                "waited {} seconds for the lock on {p}: another fusor may be writing, so try \
+                 again; if none is running, remove {p}",
                 waited.as_secs_f64(),
-                path.display()
+                p = path.display()
+            ),
+            Self::InsecureLock { path, reason } => write!(
+                f,
+                "{p} {reason}, so nothing was written. Make it yours alone (`chmod 600 {p}`), \
+                 or remove it if no fusor is running.",
+                p = path.display()
             ),
             Self::TooBroad { dir } => write!(
                 f,
@@ -170,6 +180,17 @@ pub struct Entry {
     pub trust: Lookup,
 }
 
+/// A Fusor home that someone else could change: see [`TrustStore::open_home`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct OpenHome {
+    /// The permission bits.
+    pub mode: u32,
+    /// Whether group or others can write it.
+    pub writable: bool,
+    /// Its owner, when that is not the current user.
+    pub owner: Option<u32>,
+}
+
 /// What the locked read found and what still covers the folder.
 pub struct Forgotten {
     pub removed: bool,
@@ -202,13 +223,22 @@ impl TrustStore {
     pub fn load(fusor_dir: &Path, home: &Path) -> Result<Self, TrustError> {
         let file = fusor_dir.join(TRUST_FILE);
         let home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
-        let contents = read_file(&file, &home)?.unwrap_or_default();
+        let euid = rustix::process::geteuid().as_raw();
+        let contents = read_file(&file, &home, euid)?.unwrap_or_default();
         Ok(Self {
             file,
             home,
             contents,
             lock_wait: Duration::from_secs(5),
         })
+    }
+
+    /// What lets someone else change `fusor_dir`, if anything does: the mode bits for
+    /// group or others, or another owner. ACLs are not read. A launch is not stopped for
+    /// it while the directory holds no trust file, since settings are read from it all the
+    /// same; the caller warns. A directory that is missing or cannot be read gives `None`.
+    pub fn open_home(fusor_dir: &Path) -> Option<OpenHome> {
+        open_home_as(fusor_dir, rustix::process::geteuid().as_raw())
     }
 
     /// Whether `dir` is trusted: its canonical path is a listed directory or lies under
@@ -392,12 +422,13 @@ impl TrustStore {
         change: impl FnOnce(&mut Contents) -> (T, bool),
     ) -> Result<T, TrustError> {
         let dir = self.file.parent().expect("trust.json has a parent");
-        let lock = lock_within(dir, self.lock_wait)?;
-        let mut next = read_file(&self.file, &self.home)?.unwrap_or_default();
+        let euid = rustix::process::geteuid().as_raw();
+        let lock = lock_within(dir, self.lock_wait, euid)?;
+        let mut next = read_file(&self.file, &self.home, euid)?.unwrap_or_default();
         let (answer, write) = change(&mut next);
         if write {
             // The mode may have changed while we waited, even on the first write.
-            check_directory(dir)?;
+            check_directory(dir, euid)?;
             self.save(&next)?;
         }
         drop(lock);
@@ -488,13 +519,42 @@ impl Drop for Lock {
     }
 }
 
-fn lock_within(dir: &Path, wait: Duration) -> Result<Lock, TrustError> {
+fn open_home_as(dir: &Path, euid: u32) -> Option<OpenHome> {
+    let meta = fs::metadata(dir).ok()?;
+    let found = OpenHome {
+        mode: meta.mode() & 0o777,
+        writable: meta.mode() & 0o022 != 0,
+        owner: (meta.uid() != euid).then(|| meta.uid()),
+    };
+    (found.writable || found.owner.is_some()).then_some(found)
+}
+
+/// An existing lock file is used only when it is `euid`'s and no one else can open it:
+/// whoever can open it can hold the lock, and every write would then give up.
+fn check_lock(path: &Path, meta: &fs::Metadata, euid: u32) -> Result<(), TrustError> {
+    let reason = if meta.uid() != euid {
+        format!("is owned by uid {}, not the current uid {euid}", meta.uid())
+    } else if meta.mode() & 0o077 != 0 {
+        format!(
+            "has mode {:o}, which others can read or write",
+            meta.mode() & 0o777
+        )
+    } else {
+        return Ok(());
+    };
+    Err(TrustError::InsecureLock {
+        path: path.to_owned(),
+        reason,
+    })
+}
+
+fn lock_within(dir: &Path, wait: Duration, euid: u32) -> Result<Lock, TrustError> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)
         .map_err(io_err(dir))?;
-    check_directory(dir)?;
+    check_directory(dir, euid)?;
     let path = dir.join("trust.lock");
     let file = File::options()
         .create(true)
@@ -504,6 +564,8 @@ fn lock_within(dir: &Path, wait: Duration) -> Result<Lock, TrustError> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(&path)
         .map_err(io_err(&path))?;
+    // On the handle, so it is the file that gets locked.
+    check_lock(&path, &file.metadata().map_err(io_err(&path))?, euid)?;
     let start = Instant::now();
     loop {
         match file.try_lock() {
@@ -530,10 +592,9 @@ fn check_mode(path: &Path, meta: &fs::Metadata) -> Result<(), TrustError> {
     Ok(())
 }
 
-fn check_directory(dir: &Path) -> Result<(), TrustError> {
+fn check_directory(dir: &Path, euid: u32) -> Result<(), TrustError> {
     let meta = fs::metadata(dir).map_err(io_err(dir))?;
     check_mode(dir, &meta)?;
-    let euid = rustix::process::geteuid().as_raw();
     if let Some(reason) = owner_problem(meta.uid(), euid, euid) {
         return Err(TrustError::Insecure {
             path: dir.join(TRUST_FILE),
@@ -543,13 +604,25 @@ fn check_directory(dir: &Path) -> Result<(), TrustError> {
     Ok(())
 }
 
+/// The file's own mode and owner, once its directory has passed [`check_directory`].
+fn check_file(path: &Path, meta: &fs::Metadata, euid: u32) -> Result<(), TrustError> {
+    check_mode(path, meta)?;
+    if let Some(reason) = owner_problem(euid, meta.uid(), euid) {
+        return Err(TrustError::Insecure {
+            path: path.to_owned(),
+            reason,
+        });
+    }
+    Ok(())
+}
+
 /// A missing file grants nothing, even in a group-writable home. Check the directory
 /// before opening any existing file, and independently before creating the lock.
-fn read_file(path: &Path, home: &Path) -> Result<Option<Contents>, TrustError> {
+fn read_file(path: &Path, home: &Path, euid: u32) -> Result<Option<Contents>, TrustError> {
     if !path.try_exists().map_err(io_err(path))? {
         return Ok(None);
     }
-    check_directory(path.parent().expect("trust.json has a parent"))?;
+    check_directory(path.parent().expect("trust.json has a parent"), euid)?;
     let mut file = match File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -560,14 +633,7 @@ fn read_file(path: &Path, home: &Path) -> Result<Option<Contents>, TrustError> {
         Err(e) => return Err(io_err(path)(e)),
     };
     let meta = file.metadata().map_err(io_err(path))?;
-    check_mode(path, &meta)?;
-    let euid = rustix::process::geteuid().as_raw();
-    if let Some(reason) = owner_problem(euid, meta.uid(), euid) {
-        return Err(TrustError::Insecure {
-            path: path.to_owned(),
-            reason,
-        });
-    }
+    check_file(path, &meta, euid)?;
     if !meta.is_file() {
         return Err(io_err(path)(io::Error::other("not a regular file")));
     }
@@ -663,7 +729,12 @@ fn parse(bytes: &[u8], home: &Path) -> Result<Contents, String> {
     let mut folders = BTreeMap::new();
     if let Some(records) = doc.get("folders") {
         for (path, record) in records.as_object().ok_or("folders is not an object")? {
-            folders.insert(stored_path("folders", path)?, parse_record(record)?);
+            // Two spellings of one path (`/a/b` and `/a/b/`) are one folder with two
+            // records: neither is taken, since which one a person meant is not known.
+            let folder = stored_path("folders", path)?;
+            if folders.insert(folder, parse_record(record)?).is_some() {
+                return Err(format!("folders entry {path:?} names a folder twice"));
+            }
         }
     }
 
@@ -758,12 +829,84 @@ fn owner_problem(dir_uid: u32, file_uid: u32, euid: u32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::owner_problem;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::{TrustError, check_directory, check_file, check_lock, open_home_as, owner_problem};
+
+    /// A private Fusor home holding a private `trust.json` and `trust.lock`, and the uid
+    /// that owns them.
+    fn private_home() -> (tempfile::TempDir, std::path::PathBuf, u32) {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".fusor");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for name in ["trust.json", "trust.lock"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        (home, dir, uid)
+    }
+
+    #[test]
+    fn a_directory_a_file_or_a_lock_owned_by_someone_else_is_refused() {
+        let (home, dir, uid) = private_home();
+        let (file, lock) = (dir.join("trust.json"), dir.join("trust.lock"));
+        let other = uid + 1;
+        let meta = |p: &std::path::Path| std::fs::metadata(p).unwrap();
+
+        check_directory(&dir, uid).unwrap();
+        let err = check_directory(&dir, other).unwrap_err();
+        assert!(matches!(&err, TrustError::Insecure { reason, .. }
+            if *reason == format!("is in a directory owned by uid {uid}, not the current uid {other}")));
+
+        check_file(&file, &meta(&file), uid).unwrap();
+        let err = check_file(&file, &meta(&file), other).unwrap_err();
+        assert!(matches!(&err, TrustError::Insecure { path, reason }
+            if *path == file && *reason == format!("is owned by uid {uid}, not the current uid {other}")));
+
+        check_lock(&lock, &meta(&lock), uid).unwrap();
+        let err = check_lock(&lock, &meta(&lock), other).unwrap_err();
+        assert!(matches!(&err, TrustError::InsecureLock { path, reason }
+            if *path == lock && *reason == format!("is owned by uid {uid}, not the current uid {other}")));
+
+        // Every read and every write makes these checks with the uid it is given.
+        assert!(matches!(
+            super::read_file(&file, home.path(), other),
+            Err(TrustError::Insecure { .. })
+        ));
+        assert!(super::read_file(&file, home.path(), uid).unwrap().is_some());
+        let wait = std::time::Duration::from_millis(10);
+        assert!(matches!(
+            super::lock_within(&dir, wait, other),
+            Err(TrustError::Insecure { .. })
+        ));
+        assert!(super::lock_within(&dir, wait, uid).is_ok());
+    }
+
+    #[test]
+    fn a_home_others_can_write_or_that_someone_else_owns_is_open() {
+        let (_home, dir, uid) = private_home();
+        assert_eq!(open_home_as(&dir, uid), None);
+        assert_eq!(open_home_as(&dir.join("missing"), uid), None);
+        let open = open_home_as(&dir, uid + 1).unwrap();
+        assert_eq!(
+            (open.mode, open.writable, open.owner),
+            (0o700, false, Some(uid))
+        );
+        for (mode, writable) in [(0o755, false), (0o750, false), (0o770, true), (0o702, true)] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            let open = open_home_as(&dir, uid);
+            assert_eq!(open.is_some(), writable, "{mode:o}");
+            if let Some(open) = open {
+                assert_eq!((open.mode, open.writable, open.owner), (mode, true, None));
+            }
+        }
+    }
 
     #[test]
     fn the_first_save_rechecks_the_directory_under_the_lock() {
-        use std::os::unix::fs::PermissionsExt;
-
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join(".fusor");
         let mut store = super::TrustStore::load(&dir, home.path()).unwrap();
