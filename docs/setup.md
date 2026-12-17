@@ -1,7 +1,7 @@
 # Keys and models
 
-When you start an interactive session in a trusted folder (or pass `--trust`)
-and Fusor finds no key, it asks for Anthropic, OpenAI and OpenRouter keys in
+When you start an interactive session in a trusted folder, pass `--trust`, or
+answer Yes at the trust question, and Fusor finds no key, it asks for Anthropic, OpenAI and OpenRouter keys in
 that order. Input is hidden. Press Enter to skip a provider. An Anthropic key
 alone is enough to start.
 
@@ -12,8 +12,11 @@ skips that key without saving it. With no working key, Fusor exits with
 code 2. If a key passes its test but cannot be saved, Fusor exits with code 1.
 
 At a key prompt, and while a key is tested, nothing you type is shown, and
-what you type before a prompt appears answers nothing. Ctrl+C restores the
-terminal and exits with code 130. Ctrl+Z, Ctrl+Y and Ctrl+\ do nothing there.
+what you type before a prompt appears answers nothing. This starts at the
+trust question, so a key typed straight after answering it is not shown either.
+Ctrl+C restores the terminal and exits with code 130. Ctrl+Z, Ctrl+Y and
+Ctrl+\ do nothing there. If the terminal hangs up before the chat starts,
+Fusor restores it and exits with code 129.
 
 Fusor asks only when its input, output and error output are all a terminal.
 With input or output redirected there is no interactive session at all: Fusor
@@ -22,8 +25,10 @@ only the error output redirected (for example `fusor 2>log.txt`) and no key,
 Fusor does not ask: it writes one line to the error output saying no key was
 found and that this launch cannot ask, and exits with code 2. A lead that can
 run alone still starts. If `~/.fusor/credentials.json` cannot be used (group or others can
-read it, or it is not a JSON object of keys), Fusor says how to fix it and
-exits with code 1 before asking for a key or sending one anywhere. If the
+read it, or it is not a JSON object of keys), Fusor says how to fix it when it
+starts and exits with code 1 before asking for a key or sending one anywhere.
+When a key in the environment lets Fusor start, the question about a model
+that cannot run offers no row to enter a key until the file is fixed. If the
 terminal cannot be opened to ask, Fusor says so and exits with code 2.
 
 If your named lead can run but your keys give no default sidekick, the lead

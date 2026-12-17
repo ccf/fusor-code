@@ -325,7 +325,10 @@ pub(crate) async fn settle(
                     io.say(&format!("fusor: {e}"));
                     exit::USAGE
                 })?;
-                let (q, choices) = launch_question(&ctx, c, &access.0.available(), prices);
+                // A key that could not be saved is not asked for, so its row is not offered.
+                let can_save = credentials::load(dir).is_ok();
+                let (q, choices) =
+                    launch_question(&ctx, c, &access.0.available(), prices, can_save);
                 let choice = match io.question(q).await {
                     Answer::Row(index) => choices.into_iter().nth(index),
                     _ => None,
@@ -355,10 +358,13 @@ pub(crate) async fn settle(
         };
         // A file that cannot be read cannot be added to. Say so before asking for a key
         // or sending one anywhere.
-        if let Err(e) = credentials::load(dir) {
+        // The launch said what is wrong with the file, and its fix, when it read the keys.
+        if credentials::load(dir).is_err() {
             io.show_typing();
             io.say(&format!(
-                "Fusor did not ask for a key, because it could not save one: {e}"
+                "Fusor did not ask for a key, because it could not save one in {}. Fix \
+                 that file as said above, then run fusor again.",
+                shown_path(&credentials::path(dir), &launch.paths.home)
             ));
             return Err(exit::FAILED);
         }
@@ -482,6 +488,7 @@ fn launch_question(
     mut stop: Cannot,
     available: &BTreeSet<ProviderId>,
     prices: &PriceTable,
+    can_save: bool,
 ) -> (Question, Vec<Choice>) {
     // Resolve the person's lead without accepting any folder candidate, both for
     // the solo row and when a same-destination folder model lacks its key.
@@ -593,7 +600,17 @@ fn launch_question(
             );
         }
     }
-    if let Why::NoKey(p) = stop.why {
+    let mut text = vec![fusor_tui::shown_safely(&text)];
+    if let Why::NoKey(_) = stop.why
+        && !can_save
+    {
+        let path = credentials::path(&ctx.launch.paths.fusor_dir);
+        text.push(fusor_tui::shown_safely(&format!(
+            "No key can be entered now, because it could not be saved in {}. That file's \
+             fix is said above.",
+            shown_path(&path, &ctx.launch.paths.home)
+        )));
+    } else if let Why::NoKey(p) = stop.why {
         add(
             format!("Enter an {} key", setup::display_name(p)),
             None,
@@ -609,7 +626,7 @@ fn launch_question(
     let footer = format!("No row is marked. Press ↑ ↓ or {digits}, then Enter.");
     (
         Question {
-            text: vec![fusor_tui::shown_safely(&text)],
+            text,
             rows,
             marked: None,
             footer,
@@ -1260,10 +1277,7 @@ mod tests {
     #[tokio::test]
     async fn an_unusable_credentials_file_stops_before_any_key_is_asked_for() {
         use std::os::unix::fs::PermissionsExt;
-        for (text, mode, fix) in [
-            ("{}", 0o644, "chmod 600"),
-            ("not json", 0o600, "fusor setup"),
-        ] {
+        for (text, mode) in [("{}", 0o644), ("not json", 0o600)] {
             let mut chat = Chat::new(&[], &[KEY, "", ""]);
             let path = credentials::path(&chat.launch.paths.fusor_dir);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1271,26 +1285,68 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
             assert_eq!(chat.run().await.err(), Some(1));
             assert!(chat.io.prompts.is_empty(), "{:?}", chat.io.prompts);
-            let [line] = &chat.io.lines[..] else {
-                panic!("one line: {:?}", chat.io.lines);
-            };
-            assert!(
-                line.starts_with("Fusor did not ask for a key, because it could not save one: "),
-                "{line}"
+            // The file's error and its fix were said once, when the keys were read.
+            assert_eq!(
+                chat.io.lines,
+                [
+                    "Fusor did not ask for a key, because it could not save one in \
+                  ~/.fusor/credentials.json. Fix that file as said above, then run fusor again."
+                ]
             );
-            assert!(line.contains(fix), "{line}");
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
 
-            // The key row of the launch question stops the same way.
-            let mut chat = Chat::new(&[Anthropic], &["openai-test-key"]);
+            // With a key in the environment the launch question offers no key row.
+            let chat = Chat::new(&[Anthropic], &["openai-test-key"]);
             chat.file(SAVED, json!({"lead":{"model":LUNA}}));
             let path = credentials::path(&chat.launch.paths.fusor_dir);
             fs::write(&path, text).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-            chat.io.answer = Some(Answer::Row(1));
-            assert_eq!(chat.run().await.err(), Some(1));
-            assert!(chat.io.prompts.is_empty(), "{:?}", chat.io.prompts);
+            let q = chat.question().await;
+            assert_eq!(
+                q.text,
+                [
+                    "Your default lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found.",
+                    "No key can be entered now, because it could not be saved in \
+                     ~/.fusor/credentials.json. That file's fix is said above.",
+                ]
+            );
+            let labels: Vec<_> = q.rows.iter().map(|r| r.label.as_str()).collect();
+            assert_eq!(
+                labels,
+                ["Use Opus 5.5 ✦ Haiku 5.5 for this session", "Quit"]
+            );
+            assert_eq!(
+                q.footer,
+                "No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
+            );
+            assert!(Asking::new(q, Instant::now()).fits(80, 24));
         }
+    }
+
+    #[test]
+    fn a_read_cut_short_by_a_signal_is_asked_again_and_ctrl_c_is_not_a_skip() {
+        use std::io::{Error, ErrorKind};
+        let eintr = || Error::from_raw_os_error(4);
+        assert_eq!(eintr().kind(), ErrorKind::Interrupted);
+        // Stopped from outside and continued, twice: the third read is the answer.
+        let mut reads = vec![
+            Ok(" sk-ant-test-key \n".to_owned()),
+            Err(eintr()),
+            Err(eintr()),
+        ];
+        assert_eq!(
+            setup::read_at_launch(|| reads.pop().unwrap()),
+            Ok(Some("sk-ant-test-key".into()))
+        );
+        assert!(reads.is_empty());
+        // The hidden reader's own Ctrl+C carries no system error.
+        let ctrl_c = || Err(Error::new(ErrorKind::Interrupted, "interrupted"));
+        assert_eq!(setup::read_at_launch(ctrl_c), Err(130));
+        let end = || Err(Error::new(ErrorKind::UnexpectedEof, "end"));
+        assert_eq!(setup::read_at_launch(end), Ok(None));
+        assert_eq!(setup::read_at_launch(|| Ok("\n".into())), Ok(None));
+        let broken = || Err(Error::from_raw_os_error(5));
+        assert_eq!(setup::read_at_launch(broken), Err(2));
     }
 
     fn luna() -> ModelRef {

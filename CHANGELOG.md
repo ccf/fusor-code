@@ -12,7 +12,8 @@ Entries are written for people who use Fusor or script against it.
   named lead can now work alone when your keys give no default sidekick.
   Fusor asks only when its input, output and error output are all a terminal.
   With only the error output redirected it exits 2 with one line saying that no
-  key was found and that the launch cannot ask. A credentials
+  key was found and that the launch cannot ask. A hangup before the chat starts
+  restores the terminal and exits 129. A credentials
   file that cannot be used stops the launch with code 1 before any key is asked for.
 - If a model can't run, interactive launch offers alternatives with their
   destinations and list rates. Choose one for this session, enter a missing
