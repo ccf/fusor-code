@@ -89,6 +89,9 @@ The lead works alone. Fusor skips git discovery.
   skip. The exposure that remains: in such a session, an import or a link of
   yours that points into a repository below your home directory still loads
   that repository's file.
+  A configuration directory you placed inside the project yourself
+  (`CLAUDE_CONFIG_DIR` or `FUSOR_HOME` set to a path in it) is yours by your
+  own choice, and what resolves inside it still loads.
 - **Nothing is asked when it cannot be answered.** `-p`, a launch whose error
   output is not a terminal (`fusor 2>file`) and a terminal whose `TERM` is
   unset, empty or `dumb` get no question in an untrusted folder. Fusor prints
