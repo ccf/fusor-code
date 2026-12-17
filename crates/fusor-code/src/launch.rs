@@ -42,6 +42,7 @@ use crate::headless::{
     choose_models, destinations, key_var, parse_budget, policy_loader, provider_keys, run_limits,
     run_profile, start_delegation, stored_keys,
 };
+use crate::prechat::Asker;
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
 /// Who the session runs for.
@@ -184,20 +185,40 @@ pub(crate) struct Launch {
 /// starts delegation (or falls back from it) and creates the lead session, for the process's
 /// working directory and environment. No request is sent and no session is created before all
 /// the checks pass.
-pub(crate) async fn prepare(args: &RunArgs, kind: LaunchMode) -> Result<Launch, u8> {
-    prepare_in(Process::here()?, args, kind).await
+pub(crate) async fn prepare(
+    args: &RunArgs,
+    kind: LaunchMode,
+    asker: Option<Asker<'_>>,
+) -> Result<Launch, u8> {
+    prepare_in(Process::here()?, args, kind, asker).await
 }
 
 /// [`prepare`] for the interactive session that continues the lead session `id`, which must
 /// have been started in this folder. Once reconcile has settled it, its supervisor can
 /// pick up the tasks and landings recorded in its journal.
-pub(crate) async fn prepare_resumed(args: &RunArgs, id: SessionId) -> Result<Launch, u8> {
-    prepare_resuming(Process::here()?, args, LaunchMode::Interactive, Some(id)).await
+pub(crate) async fn prepare_resumed(
+    args: &RunArgs,
+    id: SessionId,
+    asker: Option<Asker<'_>>,
+) -> Result<Launch, u8> {
+    prepare_resuming(
+        Process::here()?,
+        args,
+        LaunchMode::Interactive,
+        Some(id),
+        asker,
+    )
+    .await
 }
 
 /// [`prepare`] for the working directory and environment `launch` holds.
-async fn prepare_in(launch: Process, args: &RunArgs, kind: LaunchMode) -> Result<Launch, u8> {
-    prepare_resuming(launch, args, kind, None).await
+async fn prepare_in(
+    launch: Process,
+    args: &RunArgs,
+    kind: LaunchMode,
+    asker: Option<Asker<'_>>,
+) -> Result<Launch, u8> {
+    prepare_resuming(launch, args, kind, None, asker).await
 }
 
 /// The picker runs before the session is chosen. Give it the same scanner as
@@ -226,6 +247,7 @@ async fn prepare_resuming(
     args: &RunArgs,
     kind: LaunchMode,
     resume: Option<SessionId>,
+    asker: Option<Asker<'_>>,
 ) -> Result<Launch, u8> {
     let print = kind == LaunchMode::Print;
     // `-p` takes its prompt from the command line or stdin; the interactive session from the
@@ -520,6 +542,18 @@ async fn prepare_resuming(
     // Listening before any session or sidekick exists, so an early signal still ends the
     // run cleanly. Only the handler cancels this token: a normal end never does (Ruling 64).
     let cancel = CancellationToken::new();
+    if let Some(asker) = asker {
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        if let Some(ms) = launch
+            .env
+            .get("FUSOR_RIG_HOLD_BEFORE_CHAT_MS")
+            .and_then(|s| s.parse().ok())
+        {
+            eprintln!("[rig before chat]");
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        asker.pre.hand_over();
+    }
     if let Err(e) = cancel_on_signals(cancel.clone()) {
         eprintln!("fusor: cannot listen for signals: {e}");
         return Err(exit::FAILED);
@@ -1081,6 +1115,20 @@ mod tests {
     use wiremock::MockServer;
 
     use super::*;
+
+    // The launch fixtures have no terminal, even when testing interactive mode.
+    async fn prepare_in(process: Process, args: &RunArgs, kind: LaunchMode) -> Result<Launch, u8> {
+        super::prepare_in(process, args, kind, None).await
+    }
+
+    async fn prepare_resuming(
+        process: Process,
+        args: &RunArgs,
+        kind: LaunchMode,
+        resume: Option<SessionId>,
+    ) -> Result<Launch, u8> {
+        super::prepare_resuming(process, args, kind, resume, None).await
+    }
 
     #[derive(Parser)]
     struct Cli {

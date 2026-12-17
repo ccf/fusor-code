@@ -5,6 +5,7 @@
 
 mod app;
 mod approvals;
+pub mod ask;
 mod banner;
 mod chat_inbox;
 mod commands;
@@ -50,6 +51,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::App;
+pub use crate::ask::{shown_rule, shown_safely};
 pub use crate::banner::{Banner, true_colour};
 pub use crate::chat_inbox::{ChatInbox, Steering, UserInput};
 use crate::editor::{History, history_path};

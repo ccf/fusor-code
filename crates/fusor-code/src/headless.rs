@@ -484,7 +484,7 @@ pub fn run(args: RunArgs) -> u8 {
         }
     };
     let code = rt.block_on(async {
-        match launch::prepare(&args, LaunchMode::Print).await {
+        match launch::prepare(&args, LaunchMode::Print, None).await {
             Ok(launch) => {
                 let plan = launch.plan.clone();
                 let code = drive(launch, args.output_format).await;

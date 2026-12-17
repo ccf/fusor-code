@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use crate::headless::{self, RunArgs};
 use crate::launch::{self, LaunchMode};
+use crate::prechat::{Asker, Prechat};
 use crate::stats::Summary;
 use crate::{Launch as Process, exit, output, stats, update};
 
@@ -70,6 +71,16 @@ pub fn run(mut args: RunArgs) -> u8 {
             return exit::FAILED;
         }
     };
+    let mut pre = {
+        let _entered = rt.enter();
+        match Prechat::new() {
+            Ok(pre) => pre,
+            Err(e) => {
+                eprintln!("fusor: cannot set up the terminal or listen for signals: {e}");
+                return exit::FAILED;
+            }
+        }
+    };
     // `/clear` and `/resume` end a session and start the next one here, each with a fresh
     // launch.
     let mut notices = None;
@@ -88,6 +99,7 @@ pub fn run(mut args: RunArgs) -> u8 {
             &mut args,
             resume,
             &mut notices,
+            &mut pre,
             &mut input,
             &mut pending,
             first_chat,
@@ -206,13 +218,14 @@ async fn chat(
     args: &mut RunArgs,
     resume: Option<SessionId>,
     notices: &mut Option<watch::Receiver<Option<String>>>,
+    pre: &mut Prechat,
     input: &mut Input,
     pending: &mut PendingWork,
     first_chat: bool,
 ) -> (u8, Option<Target>) {
     let prepared = match resume {
-        Some(id) => launch::prepare_resumed(args, id).await,
-        None => launch::prepare(args, LaunchMode::Interactive).await,
+        Some(id) => launch::prepare_resumed(args, id, Some(Asker { pre, input })).await,
+        None => launch::prepare(args, LaunchMode::Interactive, Some(Asker { pre, input })).await,
     };
     let launch = match prepared {
         Ok(l) => l,
@@ -269,6 +282,7 @@ async fn chat(
         }),
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
+    pre.take_back();
     let next = next(end.clear, end.resume);
     if next.is_some() {
         // The launch flag is spent. Carry the live mode as a floor, so the
