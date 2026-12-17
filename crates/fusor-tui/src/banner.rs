@@ -32,6 +32,10 @@ pub fn true_colour() -> bool {
         && colour_enabled()
 }
 
+pub(crate) fn light_background() -> bool {
+    std::env::var("COLORFGBG").is_ok_and(|s| matches!(s.rsplit(';').next(), Some("7" | "15")))
+}
+
 pub(crate) const HEIGHT: u16 = 11;
 pub(crate) const MIN_WIDTH: u16 = 45;
 const STEP_MS: u128 = 30;

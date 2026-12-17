@@ -14,6 +14,7 @@ use fusor_supervisor::{RunEnd, RunReport};
 
 use crate::app::App;
 use crate::landings::{Outstanding, outstanding};
+use crate::status::Hint;
 
 /// Chats that left work behind in this process. Keep no supervisor or session lock.
 #[derive(Default)]
@@ -294,20 +295,48 @@ pub(crate) fn cancel_instead(app: &mut App) -> bool {
 }
 
 /// The status line's state and keys while the session or the run ends.
-pub(crate) fn state(app: &App) -> Option<(&'static str, &'static str)> {
+pub(crate) fn state(app: &App) -> Option<&'static [Hint]> {
     if app.quit_dialog.is_some() {
-        return Some(("Quit?", "p park · w wait · c cancel"));
+        return Some(&[
+            ("Quit?", " p park · w wait · c cancel"),
+            ("Quit?", " p park w wait c cancel"),
+            ("", "p park w wait c cancel"),
+            ("Quit?", ""),
+        ]);
+    }
+    // Ctrl+C changes meaning as soon as Park is chosen, even while the
+    // lead finishes its turn. The transcript also explains the merge.
+    if app.end_choice == Some(RunEnd::Quit) {
+        if !app.ending && app.busy {
+            return Some(&[
+                ("Quitting after this turn", " · Ctrl+C cancels tasks"),
+                ("Quitting", " · Ctrl+C cancels tasks"),
+                ("Quitting", " Ctrl+C cancels tasks"),
+                ("Quitting", " Ctrl+C cancels"),
+                ("Quitting", ""),
+            ]);
+        }
+        return Some(&[
+            (
+                "Parking the tasks; a merge in progress finishes first…",
+                " (Ctrl+C cancels the tasks)",
+            ),
+            ("Parking", " · Ctrl+C cancels tasks"),
+            ("Parking", " Ctrl+C cancels tasks"),
+            ("Parking", " Ctrl+C cancels"),
+            ("Parking", ""),
+        ]);
     }
     if !app.ending {
         return None;
     }
     Some(match app.end_choice {
-        Some(RunEnd::Quit) => (
-            "Parking the tasks; a merge in progress finishes first…",
-            "(Ctrl+C cancels the tasks)",
-        ),
-        Some(RunEnd::Interrupted) => ("Cancelling the tasks…", ""),
-        _ => ("The session ended; stopping its tasks…", ""),
+        Some(RunEnd::Interrupted) => &[("Cancelling the tasks…", ""), ("Cancelling", "")],
+        _ => &[
+            ("The session ended; stopping its tasks…", ""),
+            ("Stopping tasks", ""),
+            ("Stopping", ""),
+        ],
     })
 }
 

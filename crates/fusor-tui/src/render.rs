@@ -28,8 +28,11 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved:
     if rows.len() > limit {
         rows.truncate(limit);
         let last = &mut rows[limit - 1];
-        last.push_span("…");
-        *last = crate::models::fit(std::mem::take(last), usize::from(area.width));
+        if last.width() < usize::from(area.width)
+            && !last.spans.last().is_some_and(|s| s.content.ends_with('…'))
+        {
+            last.push_span("…");
+        }
     } else if let Some(notice) = &app.update_notice
         && rows.len() + notice_reserved + 1 < usize::from(area.height)
         && notice.width() + 2 <= usize::from(area.width)

@@ -39,8 +39,72 @@ fn ask() -> Vec<Value> {
     ]
 }
 
-// One span, so the same marker also works in raw output with colour escapes.
-const READY: &str = "Ready";
+// Look for the status on a parsed screen. Raw output has colour escapes between
+// the spans, and even the trust question can contain "Ready" in a folder name.
+const READY: &str = "Ready · Lead: ";
+const MODES: [(&str, &str); 6] = [
+    ("default", "Default"),
+    ("acceptEdits", "Accept edits"),
+    ("plan", "Plan"),
+    ("auto", "Auto"),
+    ("dontAsk", "Don't ask"),
+    ("bypassPermissions", "Bypass permissions"),
+];
+
+fn ready(screen: &str) -> bool {
+    let rows: Vec<_> = screen.lines().collect();
+    let Some(editor) = rows.iter().rposition(|row| row.starts_with('›')) else {
+        return false;
+    };
+    // A draft can continue below the cursor and short screens lose the rules.
+    let mut status = rows[editor + 1..]
+        .iter()
+        .skip_while(|row| row.trim().is_empty() || row.starts_with("  ") || row.starts_with('─'));
+    let Some(state) = status.next() else {
+        return false;
+    };
+    // Very narrow windows drop the lead. With just two rows the editor and
+    // state take the whole screen and there is no mode row to wait for.
+    if !state.starts_with(READY) && !matches!(state.trim_end(), "Ready" | "Ready…") {
+        return false;
+    }
+    if rows.len() == 2 {
+        return true;
+    }
+    let Some(mode) = status.next() else {
+        return false;
+    };
+    // When even the label won't fit, only the mode value is shown.
+    let mode = mode.trim_end();
+    mode.starts_with("Mode: ")
+        || MODES.iter().any(|&(_, name)| {
+            mode == name
+                || name.split_whitespace().next() == Some(mode)
+                || mode
+                    .strip_suffix('…')
+                    .is_some_and(|s| !s.is_empty() && name.starts_with(s))
+        })
+}
+
+#[test]
+fn only_the_chat_status_signals_readiness() {
+    assert!(!ready(
+        "Do you trust the files in this folder?\n/tmp/Ready/project"
+    ));
+    assert!(!ready("Trusted /tmp/Ready/project for this session."));
+    assert!(!ready(
+        "Ready · Lead: Opus 5.5\nMode: Default\n›\n⋅ Working"
+    ));
+    assert!(!ready("›\nReady · Lead: Opus 5.5\nStill drawing"));
+    assert!(ready("›\n─────\nReady · Lead: Opus 5.5\nMode: Default"));
+    assert!(ready("›\nReady · Lead: Opus 5.5…"));
+    assert!(ready("›\nReady\nDefault…"));
+    assert!(ready("›\nReady\nAccept"));
+    assert!(ready("›\nReady\nDefa…"));
+    assert!(!ready("›\nReady\nStill drawing"));
+    assert!(ready("›\nReady"));
+}
+
 const TAGLINE: &str = "a lead plans  ·  sidekicks do the legwork";
 const LAST_LINE: &str = "╚═╝      ╚═════╝ ╚══════╝ ╚═════╝ ╚═╝  ╚═╝";
 const TAG_COLOUR: vt100::Color = vt100::Color::Rgb(140, 140, 148);
@@ -170,12 +234,42 @@ fn the_first_frame_at_80_by_24_has_two_status_rows_below_the_editor() {
     assert_eq!(
         &rows[editor + 2..],
         [
-            format!("{READY} · Lead: Opus 5.5 · Effort: Medium · Context: 0% · Cost: $0.00"),
+            "Ready · Lead: Opus 5.5 · Effort: Medium · Context: 0% · Cost: $0.00".to_owned(),
             "Mode: Default · Delegation: On · Sandbox: Off · Auto reviewer: Off".to_owned(),
         ],
         "{first}"
     );
     rig.quit();
+}
+
+#[test]
+fn only_the_last_colorfgbg_field_selects_light_background_accents() {
+    for (fgbg, label, state) in [
+        ("0;7", (0, 85, 170), (140, 72, 0)),
+        ("8;0;15", (0, 85, 170), (140, 72, 0)),
+        ("15;0", (59, 157, 255), (255, 209, 102)),
+        ("0;17", (59, 157, 255), (255, 209, 102)),
+    ] {
+        let mut rig = Rig::launch(
+            open(100),
+            false,
+            Rig::home(false, vec![]),
+            &[],
+            None,
+            &[("COLORFGBG", fgbg)],
+        );
+        let screen = rig.parser.screen();
+        let y = screen.cursor_position().0 + 2;
+        let rgb = |(r, g, b)| vt100::Color::Rgb(r, g, b);
+        let cell = |x| screen.cell(y, x).unwrap();
+        assert_eq!(cell(0).fgcolor(), rgb(state), "{fgbg}");
+        assert!(cell(0).bold());
+        assert!(cell(6).dim());
+        assert_eq!(cell(8).fgcolor(), rgb(label), "{fgbg}");
+        assert_eq!(cell(14).fgcolor(), vt100::Color::Default);
+        assert!(!cell(14).dim());
+        rig.quit();
+    }
 }
 
 #[test]
@@ -270,7 +364,7 @@ fn the_picker_opens_and_closes_on_a_real_terminal() {
     let before = rig.trimmed_screen();
     rig.send("/model\r");
     rig.see("Select lead");
-    assert!(!rig.screen().contains(READY), "{}", rig.screen());
+    assert!(!ready(&rig.screen()), "{}", rig.screen());
     rig.send("\x1b");
     rig.see(READY);
     assert_eq!(rig.trimmed_screen(), before);
@@ -1585,9 +1679,7 @@ fn long_reply() -> String {
 fn picker_over_a_long_reply_in_tmux() -> Option<(Rig, String, String)> {
     let mut rig = Rig::tmux_sized(120, 24, vec![reply(&long_reply())])?;
     rig.send("start\r");
-    rig.pane_shows("the reply", |pane| {
-        pane.contains("line-30.") && pane.contains(READY)
-    });
+    rig.pane_shows("the reply", |pane| pane.contains("line-30.") && ready(pane));
     let before = rig.pane();
     rig.send("/model\r");
     rig.pane_shows("the picker", |pane| pane.contains("❯   2. Opus 5.5"));
@@ -1638,7 +1730,7 @@ fn a_picker_closed_over_a_full_screen_gives_its_rows_back_below_in_tmux() {
     };
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        pane.contains(READY) && !pane.contains("Select lead")
+        ready(pane) && !pane.contains("Select lead")
     });
     assert_one_copy_in_tmux(&rig, "close");
     assert_eq!(rig.pane(), closed_over(&before, &open));
@@ -1661,7 +1753,7 @@ fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
     assert_eq!(picker, 14, "{open}");
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        pane.contains(READY) && !pane.contains("Select lead")
+        ready(pane) && !pane.contains("Select lead")
     });
     let pane = rig.pane();
     let blank = pane.lines().rev().take_while(|row| row.is_empty()).count();
@@ -1703,7 +1795,7 @@ fn a_picker_shrunk_then_grown_then_closed_leaves_one_transcript_in_tmux() {
     });
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        pane.contains(READY) && !pane.contains("Select lead")
+        ready(pane) && !pane.contains("Select lead")
     });
     assert_one_copy_in_tmux(&rig, "shrink, grow, close");
     // The live area is under the end of the reply again, where closing the picker leaves
@@ -1724,7 +1816,7 @@ fn a_picker_shrunk_then_closed_then_grown_leaves_one_transcript_in_tmux() {
     });
     rig.send("\x1b");
     rig.pane_shows("the chat", |pane| {
-        pane.contains(READY) && !pane.contains("Select lead")
+        ready(pane) && !pane.contains("Select lead")
     });
     assert_one_copy_in_tmux(&rig, "shrink, close");
     rig.resize_pane(120, 24);
@@ -1748,7 +1840,7 @@ fn narrow_status_keeps_delegation_and_drops_the_sandbox() {
     rig.send("start\r");
     rig.see("first stream");
     let working = rig.screen();
-    assert!(working.contains("Enter queues)"), "{working}");
+    assert!(working.contains("Lead: Opus 5.5"), "{working}");
     assert!(working.contains(mode), "{working}");
     assert!(!working.contains("Sandbox:"), "{working}");
     rig.interrupt_and_quit();
@@ -1781,7 +1873,14 @@ fn a_narrow_terminal_keeps_the_file_list_in_view() {
     rig.send("@");
     rig.see("› a.rs");
     let screen = rig.screen();
-    for part in ["b.rs", "c.rs", "d.rs", "› @", "↑↓ select", "…"] {
+    for part in [
+        "b.rs",
+        "c.rs",
+        "d.rs",
+        "› @",
+        "↑↓ pick Tab/Enter add Esc back",
+        "…",
+    ] {
         assert!(screen.contains(part), "{part} missing in {screen}");
     }
     rig.send("\t");
@@ -1951,6 +2050,7 @@ struct Terminal {
     answer_cursor: bool,
     drawing: bool,
     first_frame: Option<String>,
+    saw_chat: bool,
 }
 
 impl vt100::Callbacks for Terminal {
@@ -1972,6 +2072,9 @@ impl vt100::Callbacks for Terminal {
                 self.drawing = false;
                 // A single PTY read can contain several synchronized frames.
                 self.first_frame.get_or_insert_with(|| screen.contents());
+                if !self.saw_chat {
+                    self.saw_chat = ready(&screen.contents());
+                }
             }
             _ => {}
         }
@@ -2203,6 +2306,7 @@ impl Rig {
             answer_cursor: true,
             drawing: false,
             first_frame: None,
+            saw_chat: false,
         };
         let mut reader = pair.master.try_clone_reader().unwrap();
         // A blocking PTY read must never prevent a test from timing out.
@@ -2387,8 +2491,7 @@ impl Rig {
         let mut lines = screen.lines().rev();
         let status = lines.find(|line| line.starts_with("Mode: ")).unwrap();
         assert!(lines.next().unwrap().starts_with(READY), "{screen}");
-        let mut name = mode.to_owned();
-        name[..1].make_ascii_uppercase();
+        let (_, name) = MODES.iter().find(|(key, _)| *key == mode).unwrap();
         assert!(status.starts_with(&format!("Mode: {name} · ")), "{screen}");
     }
 
@@ -2457,7 +2560,23 @@ impl Rig {
     }
 
     fn see(&mut self, text: &str) {
-        self.wait_for(text, |rig| rig.screen().contains(text));
+        if text == READY {
+            self.wait_for(text, |rig| ready(&rig.screen()));
+        } else {
+            self.wait_for(text, |rig| rig.screen().contains(text));
+        }
+    }
+
+    fn assert_no_chat(&self) {
+        assert!(!self.parser.callbacks().saw_chat, "{}", self.output);
+    }
+
+    fn clear_chat(&mut self) {
+        let start = self.output.len();
+        self.send("/clear\r");
+        self.wait_for("the second chat", |rig| {
+            rig.output[start..].contains("cleared; starting a new session") && ready(&rig.screen())
+        });
     }
 
     fn interrupt_and_quit(&mut self) {

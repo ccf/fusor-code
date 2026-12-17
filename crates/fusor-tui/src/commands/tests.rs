@@ -144,7 +144,7 @@ fn status_line_shows_mode_spend_and_sandbox_off() {
         "Effort: Medium",
         "Context: 25%",
         "Cost: $0.50",
-        "Mode: AcceptEdits",
+        "Mode: Accept edits",
         "Delegation: On",
         "Sandbox: Off",
     ] {
@@ -1224,7 +1224,7 @@ async fn shift_tab_cycles_default_accept_edits_plan() {
     // A journal with only mode changes has no supervisor or landings.
     assert_eq!(crate::landings::journal_lines(&e.store, &c.id), None);
     assert!(
-        c.live_region().contains("Mode: AcceptEdits"),
+        c.live_region().contains("Mode: Accept edits"),
         "{}",
         c.screen()
     );

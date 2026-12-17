@@ -187,13 +187,19 @@ fn still_on_first_row(mut rig: Rig) {
 
 #[test]
 fn keys_typed_before_the_question_answer_nothing() {
-    // Signal Rig::shell before sleeping. Only $1 is the binary, the rest are flags.
-    let mut rig = Rig::shell(
-        &format!(
-            r#"echo '{READY} (shell)'; sleep 1
-        ANTHROPIC_API_KEY=sk-ant-test-key FUSOR_RIG_ASK_PAUSE_MS=0 exec "$1""#
-        ),
-        vec![],
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args(["-c", r#"echo '[rig shell]'; sleep 1; exec "$0""#]);
+    cmd.arg(fusor());
+    let mut rig = Rig::start_command(
+        open(100),
+        None,
+        home,
+        project,
+        cmd,
+        &[KEY, ACTIVE],
+        "[rig shell]",
     );
     rig.send("\x1b[B");
     rig.see(FOOTER);
@@ -242,11 +248,7 @@ fn session_trust_writes_no_trust_file() {
 #[test]
 fn clear_does_not_ask_again() {
     let mut rig = opened_chat();
-    let start = rig.output.len();
-    rig.send("/clear\r");
-    rig.wait_for("second chat", |r| {
-        r.output[start..].contains("starting a new session") && r.output[start..].contains(READY)
-    });
+    rig.clear_chat();
     // The reader draws the question a cell at a time, so its words reach the terminal
     // apart. Each drawing has two Yes rows.
     assert_eq!(rig.output.matches("Yes,").count(), 2);
@@ -1013,9 +1015,7 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
         r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
     )
     .unwrap();
-    let start = rig.output.len();
-    rig.send("/clear\r");
-    rig.wait_for("second chat", |r| r.output[start..].contains(READY));
+    rig.clear_chat();
     rig.assert_mode("default");
     rig.quit();
     assert_eq!(rig.output.matches("Yes,").count(), 2);
@@ -1239,7 +1239,8 @@ fn a_new_allow_rule_in_a_remembered_folder_asks_before_it_applies() {
     );
     assert!(rig.trimmed_screen().replace('\n', " ").starts_with(&title));
     rig.see("new allow rule   Bash(touch *)");
-    assert!(!rig.screen().contains('❯') && !rig.output.contains(READY));
+    assert!(!rig.screen().contains('❯'));
+    rig.assert_no_chat();
     rig.send("\x03");
     rig.wait_for_exit(3);
     assert!(rig.output.contains("Not started:"));
@@ -1404,11 +1405,11 @@ const MOVED: &str = "Not started: this folder changed while the question was up.
 fn assert_stopped_as_moved(rig: &mut Rig) {
     rig.wait_for_exit(3);
     assert_eq!(rig.output.matches(MOVED).count(), 1, "{}", rig.output);
+    rig.assert_no_chat();
     for never in [
         "Trusted",
         "Not remembered",
         "is not trusted",
-        READY,
         "Saving",
         "CANARY",
     ] {

@@ -1638,6 +1638,7 @@ fn only_the_spark_pulses_beside_the_orange_state() {
     let (mut a, _rx) = app(&e);
     a.colour_enabled = true;
     a.true_colour = true;
+    a.light_background = false;
     a.on_live(LiveEvent::Resumed);
     let mut term = Terminal::new(TestBackend::new(160, 8)).unwrap();
     for ms in [0, 220, 440, 660] {

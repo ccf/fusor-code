@@ -10,9 +10,9 @@ use ratatui::style::{Color, Modifier};
 use rust_decimal::Decimal;
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::App;
+use crate::app::{App, PromptInput};
 use crate::render::{LIVE_HEIGHT, render};
-use crate::tests::{chat, env, launch, rows};
+use crate::tests::{app, chat, env, launch, rows};
 
 fn drawn_status(app: &App, width: u16) -> [String; 2] {
     let mut term = ratatui::Terminal::new(TestBackend::new(width, LIVE_HEIGHT)).unwrap();
@@ -21,6 +21,150 @@ fn drawn_status(app: &App, width: u16) -> [String; 2] {
     let editor = usize::from(term.backend().cursor_position().y);
     assert_eq!(screen[editor + 1], "─".repeat(usize::from(width)));
     screen[editor + 2..].to_vec().try_into().unwrap()
+}
+
+#[test]
+fn a_whole_state_takes_priority_over_the_spark_and_the_missing_row_marker() {
+    let (mut a, _rx) = app(&env());
+    let draw = |a: &App, width, height| {
+        let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|frame| render(a, frame)).unwrap();
+        let screen = rows(term.backend().buffer());
+        screen[if height == 2 { 1 } else { screen.len() - 2 }].clone()
+    };
+    assert_eq!(draw(&a, 5, 2), "Ready");
+    assert_eq!(draw(&a, 6, 2), "Ready…");
+    a.busy = true;
+    for height in [2, LIVE_HEIGHT] {
+        assert_eq!(draw(&a, 7, height), "Working");
+        assert_eq!(draw(&a, 9, height), "⋅ Working");
+    }
+    a.interrupting = true;
+    assert_eq!(draw(&a, 12, 2), "Interrupting");
+    a.quitting = true;
+    assert_eq!(draw(&a, 8, 2), "Quitting");
+    a.ending = true;
+    a.end_choice = Some(fusor_supervisor::RunEnd::Interrupted);
+    assert_eq!(draw(&a, 10, 2), "Cancelling");
+    a.end_choice = Some(fusor_supervisor::RunEnd::Quit);
+    assert_eq!(draw(&a, 7, 2), "Parking");
+}
+
+#[test]
+fn approval_hints_keep_the_actions_with_the_keys() {
+    let (mut a, _rx) = app(&env());
+    let (tx, _answer) = tokio::sync::oneshot::channel();
+    a.on_request(
+        fusor_agent::ApprovalRequest {
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "cargo test"}),
+            cwd: "/repo".into(),
+            reason: "check".into(),
+            asker: fusor_agent::Asker::Sidekick {
+                task: fusor_protocol::task::TaskId(2),
+                model: "claude-haiku-5-5".into(),
+            },
+            class: fusor_protocol::AskClass::Person,
+        },
+        tx,
+    );
+    for (prompt, compact, full) in [
+        (
+            PromptInput::Lasting { session: true },
+            "Tab scope · Enter yes · Esc back",
+            "Don't ask again: Enter sends · Tab changes the scope · Esc goes back",
+        ),
+        (
+            PromptInput::No,
+            "No: Enter sends · Tab comment",
+            "No: Enter sends it · Tab adds a comment",
+        ),
+        (
+            PromptInput::Comment(Default::default()),
+            "Enter sends · Esc back",
+            "Type why, Enter sends · Esc goes back",
+        ),
+    ] {
+        a.prompt = prompt;
+        let mut term = ratatui::Terminal::new(TestBackend::new(32, 24)).unwrap();
+        term.draw(|frame| render(&a, frame)).unwrap();
+        assert_eq!(rows(term.backend().buffer())[22], compact);
+        assert_eq!(a.status_rows(full.width() as u16)[0], full);
+    }
+    a.prompt = PromptInput::Choosing;
+    assert_eq!(a.status_rows(7)[0], "Waiting");
+}
+
+#[test]
+fn file_picker_keys_fit_together_on_a_narrow_terminal() {
+    let (mut a, _rx) = app(&env());
+    a.files.paths.push("src/main.rs".into());
+    assert_eq!(a.status_rows(30)[0], "↑↓ pick Tab/Enter add Esc back");
+    assert!(
+        a.status_line()
+            .starts_with("↑↓ select · Tab or Enter inserts · Esc closes")
+    );
+}
+
+#[test]
+fn mode_names_are_readable_even_when_only_the_value_fits() {
+    let (mut a, _rx) = app(&env());
+    for (name, display) in [
+        ("default", "Default"),
+        ("manual", "Default"),
+        ("acceptEdits", "Accept edits"),
+        ("plan", "Plan"),
+        ("auto", "Auto"),
+        ("dontAsk", "Don't ask"),
+        ("bypassPermissions", "Bypass permissions"),
+    ] {
+        a.status.mode = PermissionMode::parse(name).unwrap();
+        assert!(a.status_rows(100)[1].starts_with(&format!("Mode: {display} · ")));
+        assert_eq!(a.status_rows(display.width() as u16)[1], display);
+        if let Some((word, _)) = display.split_once(' ') {
+            assert_eq!(a.status_rows(word.width() as u16)[1], word);
+        }
+    }
+}
+
+#[test]
+fn an_exhausted_budget_replaces_only_the_idle_state_even_when_cost_is_hidden() {
+    let (mut a, _rx) = app(&env());
+    a.status.model = "Opus 5.5".into();
+    a.status.effort = "medium".into();
+    for limit in [Decimal::ZERO, Decimal::ONE] {
+        let meter = Arc::new(SpendMeter::new(Some(limit), None));
+        meter.charge(limit);
+        a.status.meter = Some(meter);
+        let [first, _] = drawn_status(&a, 60);
+        assert!(
+            first.starts_with("Budget reached · Lead: Opus 5.5"),
+            "{first}"
+        );
+        assert!(!first.contains("Cost:"), "{first}");
+        assert_eq!(a.status_rows(14)[0], "Budget reached");
+        assert_eq!(a.status_rows(6)[0], "Budget");
+        a.busy = true;
+        assert!(a.status_line().starts_with("⋅ Working"));
+        a.busy = false;
+    }
+}
+
+#[test]
+fn the_working_hint_uses_only_the_space_left_after_the_lead() {
+    let (mut a, _rx) = app(&env());
+    a.status.model = "Opus 5.5".into();
+    a.busy = true;
+    for width in 26..=100 {
+        let first = &a.status_rows(width)[0];
+        assert!(first.contains("Lead: Opus 5.5"), "{width}: {first}");
+        assert_eq!(
+            first.contains("Enter queues"),
+            width >= 53,
+            "{width}: {first}"
+        );
+        assert_eq!(first.contains("Ctrl+C"), width >= 68, "{width}: {first}");
+    }
 }
 
 #[tokio::test]
@@ -183,6 +327,15 @@ async fn plan_access_follows_the_current_lead_not_the_spend_history() {
             KeyModifiers::NONE,
         )));
         assert_eq!(c.app.status_line().contains("Using ChatGPT plan"), !on_plan);
+        if !on_plan {
+            let [first, _] = drawn_status(&c.app, 60);
+            assert!(
+                first.starts_with("Ready · Lead: GPT-6 Luna Using ChatGPT plan"),
+                "{first}"
+            );
+            assert!(!first.contains("Opus"), "{first}");
+            assert!(c.app.status_line().contains("(Opus 5.5 next turn)"));
+        }
         c.send("reply");
         c.idle().await;
         let line = c.app.status_line();
@@ -225,6 +378,7 @@ async fn status_colours_distinguish_labels_values_and_attention() {
     let app = &mut c.app;
     app.colour_enabled = true;
     app.true_colour = true;
+    app.light_background = false;
     app.status.delegating = true;
     let meter = Arc::new(SpendMeter::new(Some(Decimal::ONE), None));
     app.status.meter = Some(meter.clone());
@@ -243,35 +397,42 @@ async fn status_colours_distinguish_labels_values_and_attention() {
                 })
                 .unwrap_or_else(|| panic!("missing {part} in {screen:?}"));
             for x in x..x + part.width() as u16 {
-                assert_eq!(buf[(x, y)].fg, colour, "{part}, {x}");
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.fg, colour, "{part}, {x}");
+                if matches!(part, "Ready" | "Working" | "Budget reached") {
+                    assert!(cell.modifier.contains(Modifier::BOLD), "{part}, {x}");
+                }
             }
         }
         for y in LIVE_HEIGHT - 2..LIVE_HEIGHT {
             for x in 0..100 {
                 let cell = &buf[(x, y)];
-                assert!(!cell.modifier.contains(Modifier::DIM));
+                if cell.symbol() == "·" && app.colour_enabled {
+                    assert!(cell.modifier.contains(Modifier::DIM));
+                } else if cell.symbol() != " " {
+                    assert!(!cell.modifier.contains(Modifier::DIM));
+                }
                 if !app.colour_enabled {
                     assert_eq!((cell.fg, cell.bg), (Color::Reset, Color::Reset));
                 }
             }
         }
     };
-    let soft = Color::Rgb(177, 216, 255);
-    let text = Color::Rgb(230, 234, 240);
+    let sky = Color::Rgb(59, 157, 255);
+    let text = Color::Reset;
     let deep = Color::Rgb(255, 154, 60);
-    let pale = Color::Rgb(255, 243, 176);
     app.status.context = Some(849_999);
     check(
         app,
         &[
             ("Ready", Color::Rgb(255, 209, 102)),
-            ("·", Color::Rgb(59, 157, 255)),
-            ("Lead:", soft),
+            ("·", sky),
+            ("Lead:", sky),
             ("Opus 5.5", text),
-            ("/help for commands", soft),
+            ("/help for commands", sky),
             ("84%", text),
             ("$0.00", text),
-            ("Mode:", soft),
+            ("Mode:", sky),
             ("Default", text),
             ("On", text),
             ("Off", text),
@@ -286,14 +447,29 @@ async fn status_colours_distinguish_labels_values_and_attention() {
         &[
             ("85%", deep),
             ("$1.00", deep),
-            ("Plan", pale),
-            ("Off", pale),
+            ("Budget reached", deep),
+            ("Plan", deep),
+            ("Off", deep),
         ],
     );
     meter.charge(Decimal::ONE);
     check(app, &[("$2.00", deep)]);
     app.busy = true;
     check(app, &[("Working", deep)]);
+    app.light_background = true;
+    let amber = Color::Rgb(140, 72, 0);
+    check(
+        app,
+        &[
+            ("⋅", amber),
+            ("Working", amber),
+            ("Plan", amber),
+            ("85%", amber),
+            ("Opus 5.5", text),
+            ("Lead:", Color::Rgb(0, 85, 170)),
+        ],
+    );
+    app.light_background = false;
     let (tx, _rx) = tokio::sync::oneshot::channel();
     app.on_request(
         fusor_agent::ApprovalRequest {
@@ -308,15 +484,15 @@ async fn status_colours_distinguish_labels_values_and_attention() {
     );
     check(app, &[("Waiting for your answer", deep)]);
     app.prompt = crate::app::PromptInput::No;
-    check(app, &[("Tab adds a comment", soft)]);
+    check(app, &[("Tab adds a comment", sky)]);
     app.approvals.clear();
     app.true_colour = false;
     check(
         app,
         &[
             ("Working", Color::Yellow),
-            ("Lead:", Color::LightCyan),
-            ("Opus 5.5", Color::Gray),
+            ("Lead:", Color::Blue),
+            ("Opus 5.5", Color::Reset),
             ("·", Color::Blue),
         ],
     );

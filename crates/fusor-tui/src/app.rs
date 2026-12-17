@@ -24,7 +24,7 @@ use crate::commands::{self, Controls};
 use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::models;
-use crate::status::Status;
+use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
 
@@ -60,6 +60,7 @@ pub struct App {
     pub spark: (char, Color),
     pub true_colour: bool,
     pub colour_enabled: bool,
+    pub light_background: bool,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
     /// it stops; shown in the transcript then, so they never split its answer.
     steer: Arc<Steering>,
@@ -156,6 +157,7 @@ impl App {
             spark: banner::spark(Duration::ZERO),
             true_colour: banner::true_colour(),
             colour_enabled: banner::colour_enabled(),
+            light_background: banner::light_background(),
             steer,
             interrupt,
             interrupting: false,
@@ -1039,30 +1041,54 @@ impl App {
     }
 
     /// State and keyboard hints that replace the lead's status and spark.
-    pub(crate) fn status_hint(&self) -> Option<(&'static str, &'static str)> {
+    pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {
             return Some(match self.prompt {
-                _ if self.guarded(Instant::now()) => ("", "(keys active in a moment)"),
-                PromptInput::Choosing => ("Waiting for your answer", ""),
-                PromptInput::No => ("No:", "Enter sends it · Tab adds a comment"),
-                PromptInput::Comment(_) => ("", "Type why, Enter sends · Esc goes back"),
-                PromptInput::Lasting { .. } => (
-                    "Don't ask again:",
-                    "Enter sends · Tab changes the scope · Esc goes back",
-                ),
+                _ if self.guarded(Instant::now()) => {
+                    &[("", "(keys active in a moment)"), ("", "Wait")]
+                }
+                PromptInput::Choosing => &[("Waiting for your answer", ""), ("Waiting", "")],
+                PromptInput::No => &[
+                    ("No:", " Enter sends it · Tab adds a comment"),
+                    ("No:", " Enter sends · Tab comment"),
+                    ("", "Enter no · Tab comment"),
+                    ("", "Enter no"),
+                    ("No:", ""),
+                ],
+                PromptInput::Comment(_) => &[
+                    ("", "Type why, Enter sends · Esc goes back"),
+                    ("", "Enter sends · Esc back"),
+                    ("", "Esc back"),
+                ],
+                PromptInput::Lasting { .. } => &[
+                    (
+                        "Don't ask again:",
+                        " Enter sends · Tab changes the scope · Esc goes back",
+                    ),
+                    ("", "Tab scope · Enter yes · Esc back"),
+                    ("", "Tab scope Enter yes Esc back"),
+                    ("", "Enter yes · Esc back"),
+                    ("", "Esc back"),
+                ],
             });
         }
         if let Some(s) = crate::quit::state(self) {
             return Some(s);
         }
         if self.files.open() {
-            return Some(("", "↑↓ select · Tab or Enter inserts · Esc closes"));
+            return Some(&[
+                ("", "↑↓ select · Tab or Enter inserts · Esc closes"),
+                ("", "↑↓ pick Tab/Enter add Esc back"),
+                ("", "Tab/Enter insert · Esc close"),
+                ("", "Tab add · Esc close"),
+                ("", "Esc close"),
+            ]);
         }
         None
     }
 
     pub fn shows_spark(&self) -> bool {
-        self.busy && self.status_hint().is_none()
+        self.busy && self.status_hints().is_none()
     }
 }
 
