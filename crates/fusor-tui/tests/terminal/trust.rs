@@ -252,7 +252,7 @@ fn clear_does_not_ask_again() {
 }
 
 #[test]
-fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal() {
+fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project").canonicalize().unwrap();
     fs::create_dir(project.join(".claude")).unwrap();
@@ -261,29 +261,82 @@ fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal()
         r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
     )
     .unwrap();
+    let mut rig = rule_question(home, &project);
+    assert!(!rig.screen().contains('❯'));
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+    rig.send("\r");
+    rig.send("1");
+    rig.see(YES);
+    rig.send("\r");
+    rig.see("ready (");
+    rig.quit();
+}
+
+fn rule_question(home: Arc<TempDir>, project: &Path) -> Rig {
+    let mut rig = Rig::bare(
+        home,
+        project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.",
+    );
+    rig.see("allow rule        Bash(touch *)                .claude/settings.json");
+    rig
+}
+
+const GAINED: &str = "fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.";
+
+#[test]
+fn clear_after_the_folder_gained_a_rule_says_to_run_fusor_again() {
+    let mut rig = opened_chat();
+    fs::create_dir(rig.project.join(".claude")).unwrap();
+    fs::write(
+        rig.project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash"]}}"#,
+    )
+    .unwrap();
+    rig.send("/clear\r");
+    rig.wait_for_exit(2);
+    assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
+    assert_eq!(rig.output.matches("Yes,").count(), 1);
+}
+
+#[test]
+fn a_rule_added_while_the_question_is_up_stops_the_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let git = home.path().join("git");
+    fs::write(&git, "#!/bin/sh\n: > git-ran\nexit 128\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.path().display());
     let mut rig = Rig::bare(
         home,
         &project,
         &[],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "is not trusted",
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("PATH", &path),
+        ],
+        FOOTER,
     );
-    rig.wait_for_exit(3);
-    never_asked(&rig);
-    assert_eq!(
-        rig.output.lines().collect::<Vec<_>>(),
-        [
-            format!(
-                "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
-             `fusor trust {root}` to trust it, pass --trust to trust it for this run only, or pass \
-             --no-trust to start without its files.",
-                root = project.display()
-            ),
-            "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
-             about it here yet. Read its settings files first; --trust uses them for one run, and --no-trust starts without them."
-                .into(),
-        ]
-    );
+    assert!(!project.join("git-ran").exists());
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    rig.send("\r");
+    rig.wait_for_exit(2);
+    assert!(project.join("git-ran").exists());
+    assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
 }
 
 #[test]
@@ -546,10 +599,8 @@ fn never_asked(rig: &Rig) {
     assert!(!rig.home.path().join(".fusor/sessions").exists());
 }
 
-// A settings file Fusor could not read whole is not asked about: the question says what
-// the folder's settings approve, and these were not seen.
 #[test]
-fn a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question() {
+fn a_pipe_as_a_folder_settings_file_is_named_in_the_question() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project").canonicalize().unwrap();
     mkfifo(&project.join(".claude/settings.json"));
@@ -558,20 +609,16 @@ fn a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question() {
         &project,
         &[],
         &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "is not trusted",
+        FOOTER,
     );
-    rig.wait_for_exit(3);
-    never_asked(&rig);
-    assert_eq!(
-        rig.output.lines().collect::<Vec<_>>(),
-        [
-            refusal(&project),
-            "fusor: .claude/settings.json in this folder could not be read (not a regular file), \
-             so Fusor does not ask about this folder here. Fix or remove that file; --trust \
-             starts without that file's settings for one run."
-                .into(),
-        ]
+    rig.see("fusor: .claude/settings.json in this folder could not be read (not a regular file).");
+    assert!(
+        rig.trimmed_screen()
+            .replace('\n', " ")
+            .contains("It contributes no rules.")
     );
+    rig.send("\x03");
+    assert_quit(&mut rig);
 }
 
 // A flag that is wrong whatever the folder holds is said before anything is asked.
@@ -625,8 +672,7 @@ fn a_dumb_terminal_is_never_asked_and_exits_3() {
     }
 }
 
-// One file was not read and another approves a command: each is said, and neither line
-// says more of `--trust` than a trusted load does.
+// One file was not read and another approves a command. Both appear in the question.
 #[test]
 fn an_unread_settings_file_and_a_rule_in_another_are_both_said() {
     let home = Rig::home(false, vec![]);
@@ -638,28 +684,17 @@ fn an_unread_settings_file_and_a_rule_in_another_are_both_said() {
         r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
     )
     .unwrap();
-    let mut rig = Rig::bare(
-        home,
-        &project,
-        &[],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "is not trusted",
+    let mut rig = rule_question(home, &project);
+    rig.see(
+        "fusor: .claude/settings.local.json in this folder could not be read (not a JSON object).",
     );
-    rig.wait_for_exit(3);
-    never_asked(&rig);
-    assert_eq!(
-        rig.output.lines().collect::<Vec<_>>(),
-        [
-            refusal(&project),
-            "fusor: .claude/settings.local.json in this folder could not be read (not a JSON \
-             object), so Fusor does not ask about this folder here. Fix or remove that file; \
-             --trust starts without that file's settings for one run."
-                .into(),
-            "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
-             about it here yet. Read its settings files first; --trust uses them for one run, and --no-trust starts without them."
-                .into(),
-        ]
+    assert!(
+        rig.trimmed_screen()
+            .replace('\n', " ")
+            .contains("It contributes no rules.")
     );
+    rig.send("\x03");
+    assert_quit(&mut rig);
 }
 
 // The chat's first screen clears what the launch printed, so a mode the folder set is
@@ -767,6 +802,11 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
 
 #[test]
 fn a_folder_allow_rule_does_not_apply_after_no() {
+    check_no(false);
+    check_no(true);
+}
+
+fn check_no(flag: bool) {
     let home = Rig::home(false, ask());
     let project = home.path().join("project").canonicalize().unwrap();
     fs::create_dir(project.join(".claude")).unwrap();
@@ -775,14 +815,24 @@ fn a_folder_allow_rule_does_not_apply_after_no() {
         r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
     )
     .unwrap();
-    let mut rig = Rig::bare(
-        home,
-        &project,
-        &["--no-trust"],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "ready (",
-    );
-    assert!(!rig.output.contains("Yes,"));
+    let mut rig = if flag {
+        let rig = Rig::bare(
+            home,
+            &project,
+            &["--no-trust"],
+            &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+            "ready (",
+        );
+        assert!(!rig.output.contains("Yes,"));
+        rig
+    } else {
+        let mut rig = rule_question(home, &project);
+        rig.send("2");
+        rig.see("❯ 2. No, start without this folder's files");
+        rig.send("\r");
+        rig.see("ready (");
+        rig
+    };
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
     rig.send("make it\r");
     rig.see("waiting for your answer");

@@ -13,7 +13,7 @@ use fusor_agent::{
 };
 use fusor_config::{
     LaunchBanner, MergedSettings, OnDemand, PROJECT_SETTINGS_FILES, ParseReport, TrustState,
-    folder_settings_not_plain, load_launch_instructions, load_settings,
+    folder_settings_not_plain, load_launch_instructions,
 };
 use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
@@ -512,7 +512,23 @@ async fn prepare_resuming(
         return Err(first_run::refused(root));
     }
 
-    let (settings, mut report) = load_settings(paths, &launch.fs, state, args.settings.as_deref());
+    let accepted = match &folder {
+        first_run::Folder::With(t) => t.accepted.clone(),
+        first_run::Folder::Without => None,
+    };
+    let fail = |reason: String| {
+        let (code, line) = first_run::launch_failure(&reason);
+        eprintln!("{line}");
+        code
+    };
+    let (settings, mut report) = first_run::load_checked(
+        paths,
+        &launch.fs,
+        state,
+        args.settings.as_deref(),
+        accepted.as_deref(),
+    )
+    .map_err(|e| fail(e.to_string()))?;
     let (setting, said_unknown_mode) =
         say_folder_refusals(&report, root, &settings, flag_mode.is_some());
     if let Some(flag) = &args.settings {
@@ -816,6 +832,7 @@ async fn prepare_resuming(
     }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
+    let mut first_run = folder.first_run(root);
     let reload = policy_loader(
         paths,
         root,
@@ -825,12 +842,19 @@ async fn prepare_resuming(
             mode,
             env: launch.env.clone(),
             unattended: print,
+            accepted,
+            told: if print {
+                Arc::new(|line| eprintln!("fusor: {line}"))
+            } else {
+                let (tx, rx) = mpsc::unbounded_channel();
+                first_run.told = Some(rx);
+                Arc::new(move |line| {
+                    let _ = tx.send(line.to_owned());
+                })
+            },
         },
     );
-    let mut policy = reload().map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::USAGE
-    })?;
+    let mut policy = reload().map_err(fail)?;
     for e in &policy.invalid_rules {
         eprintln!("fusor: ignoring {e}");
     }
@@ -1330,7 +1354,6 @@ async fn prepare_resuming(
         resumed: resume.is_some(),
         reconciled,
         first_run: {
-            let mut first_run = folder.first_run(root);
             if !loaded && print {
                 eprintln!("fusor: running without this folder's files; the lead works alone");
             }
@@ -1553,7 +1576,7 @@ mod tests {
 
     use clap::Parser;
     use fusor_agent::{FakeProvider, ScriptedTurn, Session};
-    use fusor_config::{ConfigPaths, StdFs};
+    use fusor_config::{ConfigPaths, StdFs, load_settings};
     use fusor_protocol::{CacheIntent, ContentBlock, ErrorClass, Message, ProviderId, Role};
     use fusor_provider::ModelRequest;
     use serde_json::json;
@@ -2692,6 +2715,54 @@ mod tests {
             load_settings(&process.paths, &process.fs, TrustState::Trusted, None);
         assert!(report.is_empty(), "{report:?}");
         settings_mode(&settings)
+    }
+
+    #[test]
+    fn a_first_build_that_meets_the_guard_says_to_run_fusor_again_and_exits_2() {
+        let f = Fixture::new();
+        let process = f.process();
+        let paths = &process.paths;
+        let root = &paths.project_root;
+        let first_run::Folder::With(trusted) =
+            first_run::unattended(&process, &args(&["--trust"])).unwrap()
+        else {
+            panic!()
+        };
+        let accepted = trusted.accepted.unwrap();
+        let load = || {
+            first_run::load_checked(
+                paths,
+                &process.fs,
+                TrustState::Trusted,
+                None,
+                Some(&accepted),
+            )
+        };
+        assert!(load().is_ok());
+        let build = policy_loader(
+            paths,
+            root,
+            LoadOptions {
+                trust: TrustState::Trusted,
+                flag_file: None,
+                mode: PermissionMode::Default,
+                env: process.env.clone(),
+                unattended: true,
+                accepted: Some(accepted.clone()),
+                told: Arc::new(|_| panic!("a failed launch has no session to notify")),
+            },
+        );
+        fs::create_dir(root.join(".claude")).unwrap();
+        fs::write(
+            root.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":["Bash"]}}"#,
+        )
+        .unwrap();
+        let own = load().err().unwrap();
+        for reason in [own.to_string(), build().unwrap_err()] {
+            assert_eq!(first_run::launch_failure(&reason),
+                (2, "fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.".into()));
+        }
     }
 
     #[test]

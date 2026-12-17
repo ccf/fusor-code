@@ -19,15 +19,19 @@ Entries are written for people who use Fusor or script against it.
   destinations and list rates. Choose one for this session, enter a missing
   key, or quit. Fusor leaves your saved models unchanged.
 - In an untrusted project, interactive Fusor offers **Yes, for this session only**,
-  **No, start without this folder's files** or **Quit**, unless the project has an
-  allow rule or a non-default permission mode, or a settings file Fusor could not
-  read. In that case it stops and tells you how to use `--trust` or `--no-trust`;
-  when both are true it says both, and names the file it could not read. Use
+  **No, start without this folder's files** and **Quit**. It names unreadable
+  settings files. If the project has allow rules or a non-default permission
+  mode, it shows up to five rules, counts the rest and marks no row. Use
   `/status` to see how the project is trusted. A wrong `--permission-mode`, and a
   wrong `--model` with `--resume`, still exit 2 before the question. Fusor does not
   ask, and exits 3 as before, when `TERM` is unset, empty or `dumb`, or when error
   output is not a terminal (`fusor 2>file`). The message it prints when a project
   is not trusted now names `--no-trust` as well as `--trust`.
+- Session trust and `--trust` now block new project allow rules and modes.
+  A change during launch can stop it with exit 2. A failed policy rebuild
+  keeps the previous policy, reports the change and pauses new delegation.
+  This includes `-p --trust`. An untracked `.claude/settings.local.json`
+  stays exempt for the run. `fusor trust DIR` still accepts future changes.
 - `fusor --no-trust` and `fusor -p PROMPT --no-trust` start a session without the
   folder's files, as the **No** answer does, even in a trusted project. Fusor
   loads none of the project's settings or instruction files and runs no git

@@ -15,6 +15,18 @@ pub enum Rule {
     Mode(&'static str),
 }
 
+/// A move between files does not change a rule. Compare whole, unescaped values.
+pub fn new_rules<'a>(now: &'a BTreeSet<Rule>, accepted: &BTreeSet<Rule>) -> Vec<&'a Rule> {
+    now.iter()
+        .filter(|rule| !accepted.contains(*rule))
+        .collect()
+}
+
+/// Rules that the folder no longer has.
+pub fn removed_rules<'a>(now: &BTreeSet<Rule>, accepted: &'a BTreeSet<Rule>) -> Vec<&'a Rule> {
+    new_rules(accepted, now)
+}
+
 /// In settings precedence order, so leaving out the local file can reveal another mode.
 pub struct FolderRules {
     files: Vec<(Scope, &'static str, Vec<Rule>)>,
@@ -123,6 +135,13 @@ impl FolderRules {
             .filter(|(r, _)| seen.insert(*r))
             .map(|(r, file)| (r.clone(), file))
             .collect();
+        // Git cannot run before trust. Show the mode that will count if the local
+        // file is untracked too, even when a local default masks it.
+        if let Some((mode, file)) = self.rules(false).find(|(r, _)| matches!(r, Rule::Mode(_)))
+            && seen.insert(mode)
+        {
+            shown.insert(0, (mode.clone(), file));
+        }
         shown.sort_by_key(|(rule, _)| match rule {
             Rule::Allow(s) if s == "Bash" || s.starts_with("Bash(") => 0,
             Rule::Allow(_) => 1,

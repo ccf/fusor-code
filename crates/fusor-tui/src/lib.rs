@@ -101,6 +101,8 @@ pub struct LeadProviders {
 pub struct FirstRun {
     pub trust: String,
     pub notes: Vec<String>,
+    /// Notices from a policy rebuild after the chat opens.
+    pub told: Option<mpsc::UnboundedReceiver<String>>,
 }
 
 /// Everything the chat needs, built by `fusor-code`'s launch.
@@ -550,6 +552,7 @@ struct Chat<B: Backend> {
     /// The person's resolves of held landings, when the session delegates.
     landings: Option<landings::Driver>,
     live: mpsc::UnboundedReceiver<LiveEvent>,
+    told: Option<mpsc::UnboundedReceiver<String>>,
     /// Replaces the initial notice if the release check finishes during chat.
     updates: watch::Receiver<Option<String>>,
     /// The approval requests, shown as prompts.
@@ -776,6 +779,7 @@ impl<B: Backend + Clone> Chat<B> {
             sup,
             cancelling: None,
             live,
+            told: first_run.told,
             updates,
             requests,
             session,
@@ -1122,6 +1126,7 @@ impl<B: Backend + Clone> Chat<B> {
                     self.on_live(ev);
                     dirty = true;
                 }
+                () = receive_note(&mut self.told, &mut self.app.transcript) => dirty = true,
                 Some((req, tx)) = recv(&mut self.requests) => {
                     self.on_request(req, tx);
                     dirty = true;
@@ -1238,6 +1243,11 @@ impl<B: Backend + Clone> Chat<B> {
         while let Ok(ev) = self.live.try_recv() {
             self.app.on_live(ev);
         }
+        if let Some(told) = &mut self.told {
+            while let Ok(line) = told.try_recv() {
+                self.app.transcript.note(&line);
+            }
+        }
         if let Some(cancelling) = &mut self.cancelling {
             let _ = cancelling.await;
         }
@@ -1342,6 +1352,20 @@ async fn next_resolved(d: &mut Option<landings::Driver>) -> Option<landings::Res
         Some(d) => d.next().await,
         None => std::future::pending().await,
     }
+}
+
+async fn receive_note(
+    told: &mut Option<mpsc::UnboundedReceiver<String>>,
+    transcript: &mut transcript::Transcript,
+) {
+    if let Some(rx) = told {
+        if let Some(line) = rx.recv().await {
+            transcript.note(&line);
+            return;
+        }
+        *told = None;
+    }
+    std::future::pending().await
 }
 
 /// The next approval request, or never when there are none to come.

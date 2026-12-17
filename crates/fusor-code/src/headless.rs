@@ -15,7 +15,7 @@ use clap::{Args, ValueEnum};
 use fusor_agent::{
     Approver, CreatedSession, Inbox, LiveEvent, Session, SessionError, SpendMeter, TurnOutcome,
 };
-use fusor_config::{ConfigPaths, MergedSettings, StdFs, TrustState, load_settings};
+use fusor_config::{ConfigPaths, MergedSettings, StdFs, TrustState};
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
@@ -51,7 +51,7 @@ use crate::credentials::{self, Keys};
 use crate::launch::{self, Launch, LaunchMode};
 use crate::output::RunInfo;
 use crate::stats::Summary;
-use crate::{exit, output};
+use crate::{exit, first_run, output};
 
 /// The lead model a run uses.
 pub struct LeadModel {
@@ -582,6 +582,8 @@ pub(crate) struct LoadOptions {
     /// Whether the policy is `-p`'s, which turns every Ask into a Deny, or the interactive
     /// session's, which asks the person.
     pub unattended: bool,
+    pub accepted: Option<Arc<first_run::Accepted>>,
+    pub told: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 /// Reads the settings files and builds the lead policy each time it is called (Ruling 87):
@@ -594,15 +596,28 @@ pub(crate) fn policy_loader(
     o: LoadOptions,
 ) -> ReloadPolicy {
     let (paths, root) = (paths.clone(), project_root.to_path_buf());
+    // The first build reports failures to launch itself. Only a successful build
+    // can be handed to the supervisor, which may retry the same change.
+    let notified = std::sync::OnceLock::<std::sync::Mutex<BTreeSet<_>>>::new();
     Arc::new(move || {
         let fs = StdFs::new(&o.env);
-        let (settings, report) = load_settings(&paths, &fs, o.trust, o.flag_file.as_deref());
+        let (settings, report) = first_run::load_checked(&paths, &fs, o.trust, o.flag_file.as_deref(), o.accepted.as_deref())
+            .map_err(|e| {
+                let reason = e.to_string();
+                if let Some(seen) = notified.get()
+                    && seen.lock().unwrap().insert(e.0)
+                {
+                    (o.told)("This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor to review the new ones.");
+                }
+                reason
+            })?;
         if let Some(flag) = &o.flag_file {
             let flag = paths.cwd.join(flag);
             if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
                 return Err(format!("--settings {}: {e}", flag.display()));
             }
         }
+        notified.get_or_init(Default::default);
         Ok(Policy::from_settings(
             &settings.permissions(),
             o.mode,
@@ -1310,6 +1325,7 @@ fn print_new_lines(path: &Path, offset: u64) -> std::io::Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    use fusor_config::load_settings;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use fusor_agent::{ChannelApprover, LeadConfig};
@@ -1763,6 +1779,8 @@ mod tests {
                     mode: PermissionMode::Default,
                     env: BTreeMap::new(),
                     unattended: true,
+                    accepted: None,
+                    told: Arc::new(|_| {}),
                 },
             )
         }
@@ -2061,6 +2079,130 @@ mod tests {
         }
     }
 
+    mod during_a_session {
+        use super::*;
+        use crate::first_run::accept;
+        use std::fs;
+        use std::sync::mpsc;
+
+        const PROJECT: &str = ".claude/settings.json";
+        const LOCAL: &str = ".claude/settings.local.json";
+        const ALLOW: &str = r#"{"permissions":{"allow":["Bash(ls)"]}}"#;
+
+        fn loader(fx: &Fixture, guarded: bool) -> (ReloadPolicy, mpsc::Receiver<String>) {
+            let (tx, rx) = mpsc::channel();
+            let fs = StdFs::new(&BTreeMap::new());
+            let load = policy_loader(
+                &fx.paths,
+                &fx.repo,
+                LoadOptions {
+                    trust: TrustState::Trusted,
+                    flag_file: None,
+                    mode: PermissionMode::Default,
+                    env: BTreeMap::new(),
+                    unattended: true,
+                    accepted: guarded.then(|| Arc::new(accept(&fx.paths, &fs, None))),
+                    told: Arc::new(move |s| tx.send(s.to_owned()).unwrap()),
+                },
+            );
+            (load, rx)
+        }
+
+        fn fixture() -> Fixture {
+            let fx = Fixture::new();
+            fs::create_dir(fx.repo.join(".claude")).unwrap();
+            fx
+        }
+
+        #[test]
+        fn a_rule_added_during_a_session_is_not_applied_and_the_person_is_told() {
+            let fx = fixture();
+            let (load, rx) = loader(&fx, true);
+            assert!(load().unwrap().allow.is_empty());
+            let file = fx.repo.join(PROJECT);
+            let line = "This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor to review the new ones.";
+            fs::write(&file, ALLOW).unwrap();
+            assert_eq!(
+                load().unwrap_err(),
+                "this folder's settings gained a rule you have not accepted"
+            );
+            assert!(load().is_err());
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [line]);
+            fs::write(&file, r#"{"permissions":{"allow":["Read"]}}"#).unwrap();
+            assert!(load().is_err());
+            fs::write(&file, ALLOW).unwrap();
+            assert!(load().is_err());
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), [line]);
+            fs::remove_file(file).unwrap();
+            assert!(load().unwrap().allow.is_empty());
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn a_rule_removed_during_a_session_is_applied() {
+            let fx = fixture();
+            let file = fx.repo.join(PROJECT);
+            fs::write(&file, ALLOW).unwrap();
+            let (load, rx) = loader(&fx, true);
+            assert_eq!(load().unwrap().allow.len(), 1);
+            fs::remove_file(file).unwrap();
+            assert!(load().unwrap().allow.is_empty());
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn a_mode_changed_during_a_session_is_not_applied() {
+            let fx = fixture();
+            let file = fx.repo.join(PROJECT);
+            fs::write(&file, r#"{"permissions":{"defaultMode":"plan"}}"#).unwrap();
+            let (load, rx) = loader(&fx, true);
+            load().unwrap();
+            fs::write(file, r#"{"permissions":{"defaultMode":"acceptEdits"}}"#).unwrap();
+            assert!(load().is_err());
+            assert_eq!(rx.try_iter().count(), 1);
+        }
+
+        #[test]
+        fn a_rule_moved_to_another_file_during_a_session_is_applied() {
+            let fx = fixture();
+            let file = fx.repo.join(PROJECT);
+            fs::write(&file, ALLOW).unwrap();
+            let (load, rx) = loader(&fx, true);
+            assert_eq!(load().unwrap().allow.len(), 1);
+            fs::create_dir(fx.repo.join(".fusor")).unwrap();
+            fs::rename(file, fx.repo.join(".fusor/settings.json")).unwrap();
+            assert_eq!(load().unwrap().allow[0].spec.as_deref(), Some("ls"));
+            assert!(rx.try_recv().is_err());
+        }
+
+        #[test]
+        fn an_untracked_local_file_is_outside_the_guard_and_a_tracked_one_is_inside() {
+            let fx = fixture();
+            let file = fx.repo.join(LOCAL);
+            fs::write(&file, "{}").unwrap();
+            let (local, quiet) = loader(&fx, true);
+            assert!(local().unwrap().allow.is_empty());
+            fx.git(&["add", LOCAL]);
+            let (tracked, rx) = loader(&fx, true);
+            assert!(tracked().unwrap().allow.is_empty());
+            fs::write(file, ALLOW).unwrap();
+            assert_eq!(local().unwrap().allow.len(), 1);
+            assert!(quiet.try_recv().is_err());
+            assert!(tracked().is_err());
+            assert_eq!(rx.try_iter().count(), 1);
+        }
+
+        #[test]
+        fn a_session_with_nothing_accepted_has_no_guard() {
+            let fx = fixture();
+            let (load, rx) = loader(&fx, false);
+            assert!(load().unwrap().allow.is_empty());
+            fs::write(fx.repo.join(PROJECT), ALLOW).unwrap();
+            assert_eq!(load().unwrap().allow.len(), 1);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn an_unreadable_settings_flag_file_fails_the_rebuild() {
         // A rebuild never drops the `--settings` file's rules: it fails, and the supervisor
@@ -2074,6 +2216,8 @@ mod tests {
             LoadOptions {
                 trust: TrustState::Trusted,
                 flag_file: Some(PathBuf::from("flag.json")),
+                accepted: None,
+                told: Arc::new(|_| {}),
                 mode: PermissionMode::Default,
                 env: BTreeMap::new(),
                 unattended: true,

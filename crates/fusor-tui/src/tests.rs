@@ -2348,6 +2348,23 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
 mod conversation;
 
 #[tokio::test]
+async fn a_line_the_launch_says_later_becomes_a_note() {
+    let e = env();
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    let (tx, rx) = mpsc::unbounded_channel();
+    l.first_run.told = Some(rx);
+    let mut c = chat(l);
+    let note = "Restart Fusor to review the new ones.";
+    c.draw().unwrap();
+    assert!(!has(&c.committed(), note));
+    tx.send(note.into()).unwrap();
+    receive_note(&mut c.told, &mut c.app.transcript).await;
+    c.draw().unwrap();
+    assert!(has(&c.committed(), note));
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn the_launchs_notes_open_the_chat() {
     let e = env();
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);

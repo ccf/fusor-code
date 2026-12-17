@@ -10,10 +10,12 @@ mod rules;
 mod settings;
 mod trust;
 
-pub use accepted::{FolderRules, Rule, folder_rules, folder_settings_not_plain};
+pub use accepted::{
+    FolderRules, Rule, folder_rules, folder_settings_not_plain, new_rules, removed_rules,
+};
 #[cfg(any(test, feature = "test-util"))]
 pub use fs::RecordingFs;
-pub use fs::{NEVER_READ, NotBounded, ReadFs, StdFs};
+pub use fs::{NEVER_READ, NotBounded, OnceFs, ReadFs, StdFs};
 pub use imports::{ImportCtx, MAX_IMPORT_HOPS, expand_imports};
 pub use instructions::{
     InstructionFile, LoadReason, MAX_INSTRUCTION_BYTES, MAX_INSTRUCTION_CHARS, OnDemand,

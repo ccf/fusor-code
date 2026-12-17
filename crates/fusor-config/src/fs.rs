@@ -1,5 +1,6 @@
 //! Read-only filesystem access for config loading, with the stored-credential guard.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -70,6 +71,66 @@ pub trait ReadFs {
     /// Whether `p` is a directory, following links.
     fn is_dir(&self, p: &Path) -> bool {
         self.read_dir(p).is_ok()
+    }
+}
+
+/// One settings load. The first read of a path decides its bytes or error for both
+/// read methods. Read the folder's files with their usual bound first.
+pub struct OnceFs<'a> {
+    inner: &'a dyn ReadFs,
+    reads: RefCell<BTreeMap<PathBuf, io::Result<Vec<u8>>>>,
+}
+
+impl<'a> OnceFs<'a> {
+    pub fn new(inner: &'a dyn ReadFs) -> Self {
+        Self {
+            inner,
+            reads: RefCell::default(),
+        }
+    }
+
+    fn capture(&self, p: &Path, read: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+        let mut reads = self.reads.borrow_mut();
+        match reads.entry(p.to_owned()).or_insert_with(read) {
+            Ok(bytes) => Ok(bytes.clone()),
+            Err(e) => {
+                // io::Error isn't Clone. Preserve OS errors and the typed bounded-read
+                // refusal as well as the kind and message used by the parser.
+                if let Some(code) = e.raw_os_error() {
+                    return Err(io::Error::from_raw_os_error(code));
+                }
+                if let Some(why) = e.get_ref().and_then(|e| e.downcast_ref::<NotBounded>()) {
+                    return Err(io::Error::new(e.kind(), *why));
+                }
+                Err(io::Error::new(e.kind(), e.to_string()))
+            }
+        }
+    }
+}
+
+impl ReadFs for OnceFs<'_> {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.capture(p, || self.inner.read(p))
+    }
+
+    fn read_bounded(&self, p: &Path, cap: u64) -> io::Result<Vec<u8>> {
+        self.capture(p, || self.inner.read_bounded(p, cap))
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        self.inner.exists(p)
+    }
+
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        self.inner.read_dir(p)
+    }
+
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        self.inner.canonicalize(p)
+    }
+
+    fn is_dir(&self, p: &Path) -> bool {
+        self.inner.is_dir(p)
     }
 }
 
@@ -265,6 +326,39 @@ mod tests {
                 .unwrap()
                 .success()
         );
+    }
+
+    #[test]
+    fn a_second_read_of_a_path_gets_the_first_reads_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let fs = StdFs::new(&BTreeMap::new());
+        let once = OnceFs::new(&fs);
+        fs::write(&file, b"old").unwrap();
+        assert_eq!(once.read_bounded(&file, 10).unwrap(), b"old");
+        fs::write(&file, b"new").unwrap();
+        assert_eq!(once.read(&file).unwrap(), b"old");
+        assert_eq!(once.read_bounded(&file, 10).unwrap(), b"old");
+        assert_eq!(OnceFs::new(&fs).read(&file).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_second_read_of_a_path_gets_the_first_reads_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let fs = StdFs::new(&BTreeMap::new());
+        let once = OnceFs::new(&fs);
+        let missing = once.read(&file).unwrap_err();
+        fs::write(&file, b"data").unwrap();
+        let again = once.read_bounded(&file, 10).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::NotFound);
+        assert_eq!(again.to_string(), missing.to_string());
+        let once = OnceFs::new(&fs);
+        assert!(NotBounded::is(&once.read_bounded(&file, 2).unwrap_err()));
+        fs::write(&file, b"").unwrap();
+        let err = once.read(&file).unwrap_err();
+        assert!(NotBounded::is(&err));
+        assert_eq!(err.to_string(), "larger than 2 bytes");
     }
 
     fn within_limit(check: impl FnOnce(&Path) + Send + 'static) {

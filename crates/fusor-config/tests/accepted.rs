@@ -8,12 +8,64 @@ use std::path::Path;
 use fusor_config::{
     ConfigPaths,
     Rule::{Allow, Mode},
-    StdFs, TrustState, folder_rules, folder_settings_not_plain, load_settings,
+    StdFs, TrustState, folder_rules, folder_settings_not_plain, load_settings, new_rules,
+    removed_rules,
 };
 
 const LOCAL: &str = ".claude/settings.local.json";
 const FUSOR: &str = ".fusor/settings.json";
 const PROJECT: &str = ".claude/settings.json";
+
+#[test]
+fn a_local_default_cannot_hide_the_mode_accepted_if_untracked() {
+    let (_dir, paths, fs) = tree();
+    let root = &paths.project_root;
+    fs::write(
+        root.join(LOCAL),
+        r#"{"permissions":{"defaultMode":"default"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(PROJECT),
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    let rules = folder_rules(&paths, &fs);
+    assert!(rules.counted(true).is_empty());
+    assert_eq!(rules.counted(false), BTreeSet::from([Mode("acceptEdits")]));
+    assert_eq!(rules.shown(), [(Mode("acceptEdits"), PROJECT)]);
+}
+
+#[test]
+fn a_rule_moved_to_another_file_is_the_same_rule() {
+    let (_dir, paths, fs) = tree();
+    let root = &paths.project_root;
+    fs::write(root.join(PROJECT), r#"{"permissions":{"allow":["Read"]}}"#).unwrap();
+    let before = folder_rules(&paths, &fs).counted(true);
+    fs::rename(root.join(PROJECT), root.join(FUSOR)).unwrap();
+    let now = folder_rules(&paths, &fs).counted(true);
+    assert!(new_rules(&now, &before).is_empty());
+    assert!(removed_rules(&now, &before).is_empty());
+}
+
+#[test]
+fn two_rules_that_differ_in_a_hidden_character_are_two_rules() {
+    let before = BTreeSet::from([Allow("Bash(ls)".into())]);
+    let changed = Allow("Bash(l\u{200b}s)".into());
+    let now = BTreeSet::from([changed.clone()]);
+    assert_eq!(new_rules(&now, &before), [&changed]);
+}
+
+#[test]
+fn a_changed_mode_is_a_new_rule_and_a_removed_rule_is_not() {
+    let before = BTreeSet::from([Allow("Read".into()), Mode("plan")]);
+    let fewer = BTreeSet::from([Mode("plan")]);
+    assert!(new_rules(&fewer, &before).is_empty());
+    assert_eq!(removed_rules(&fewer, &before), [&Allow("Read".into())]);
+    let now = BTreeSet::from([Mode("acceptEdits")]);
+    assert_eq!(new_rules(&now, &fewer), [&Mode("acceptEdits")]);
+    assert_eq!(removed_rules(&now, &fewer), [&Mode("plan")]);
+}
 
 fn tree() -> (tempfile::TempDir, ConfigPaths, StdFs) {
     let dir = tempfile::tempdir().unwrap();

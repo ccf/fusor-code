@@ -37,22 +37,36 @@ user settings stops the run.
 ### Folder trust
 
 Interactive and `-p` sessions check folder trust before applying project
-settings and instructions or calling a model. `--trust` covers the project
-root and all subfolders for one run. `fusor trust` saves that grant.
+settings and instructions or calling a model. `fusor trust DIR` trusts that
+directory and its subfolders on future runs without checking for new rules.
 
-- Before asking about trust, Fusor checks the project's three settings files
-  for allow rules and a non-default permission mode. Either makes it stop, and
-  so does a settings file it could not read at all. With `--trust`, Fusor skips
-  such a file and still applies the rules in the others.
+- The question lists up to five allow rules and permission modes, then counts
+  the rest. No row is marked when there are rules. Review the files first.
+  Rules longer than 80 characters end in `… (+N more)`. Equal-length rules
+  can look identical when only the hidden part differs. Trust accepts the full
+  set, including the rules behind the count.
+- The question names unreadable files. Fusor skips their settings.
   Only regular files up to 1 MiB are loaded, both before and after trust. While
   one of the three is larger or is not a regular file, a trusted launch does
   not delegate. A file swapped for a pipe during a delegating session can still
   stall it.
 - **Yes, for this session only** loads the project's files. On-demand
   instruction loading stops at nested repositories. With `--trust` or
-  `fusor trust` it continues into them. Fusor reads the settings again
-  after your answer. Rules added while you decide or during the session
-  can take effect without another question.
+  `fusor trust` it continues into them.
+- A session answer accepts the rules read for the question. `--trust` takes
+  the rules at launch without asking. Each later load checks the same bytes
+  it applies against that set. A new allow rule or non-default mode stops
+  launch with exit 2, including on `/clear` or `/resume`. Removing a rule
+  or moving it between checked files needs no approval.
+- A delegating session that detects a new rule on rebuild keeps its last good
+  policy and tells you in chat or on stderr in `-p`. New and restarted tasks
+  wait until the settings match again or you restart Fusor. A session without
+  delegation never rebuilds its policy.
+- The check covers `.fusor/settings.json` and `.claude/settings.json`.
+  The question includes `.claude/settings.local.json` and any project mode
+  it masks, since Git only runs after you trust the project. If Git
+  reports it untracked at launch, or there is no repository, changes to that
+  file can take effect without review even if Git starts tracking it later.
 - A trusted project's `model`, `effortLevel`, `profile.level`,
   `autoCompactEnabled` and `autoCompactWindow` can raise what a session costs.
   They apply without a question, and Fusor names each one in use at launch and
