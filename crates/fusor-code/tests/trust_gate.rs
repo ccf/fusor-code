@@ -321,6 +321,230 @@ fn a_folder_mode_cannot_loosen_the_persons_mode() {
     assert_eq!(decision, "allow");
     assert_eq!(fs::read_to_string(&file).unwrap(), "after");
     assert!(!stderr.contains(line), "{stderr}");
+    // A mode the folder loosened is never silent.
+    let from_folder =
+        "fusor: permission mode acceptEdits comes from .claude/settings.json in this folder.";
+    assert_eq!(
+        stderr.lines().filter(|s| *s == from_folder).count(),
+        1,
+        "{stderr}"
+    );
+    let report = |args: &[&str]| {
+        let out = env.fusor().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        json(report(&["config", "report", "--json"]).as_bytes())["folder_mode"],
+        json!({"file": settings, "mode": "acceptEdits"})
+    );
+    let text = report(&["config", "report"]);
+    let shown = "Permission mode: acceptEdits, from .claude/settings.json in this folder";
+    assert!(text.lines().any(|s| s == shown), "{text}");
+    // A flag decides the mode itself, so the folder's is not the session's.
+    let flagged = env
+        .fusor()
+        .args(["-p", PROMPT, "--land", "hold", "--permission-mode", "plan"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&flagged.stderr);
+    assert!(!stderr.contains(from_folder), "{stderr}");
+}
+
+/// Sets `key` in the fixture's copy of the folder file `rel`.
+fn set_in_folder(env: &Env, rel: &str, key: &str, value: Value) -> std::path::PathBuf {
+    let file = env.repo_path().join(rel);
+    let mut settings = fs::read(&file).map_or_else(|_| json!({}), |b| json(&b));
+    settings[key] = value;
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, settings.to_string()).unwrap();
+    file
+}
+
+fn refusal(key: &str, file: &str) -> String {
+    format!(
+        "fusor: {key} in {file} is not used: a folder's settings cannot choose where code is \
+         sent."
+    )
+}
+
+fn count(stderr: &str, line: &str) -> usize {
+    stderr.lines().filter(|s| *s == line).count()
+}
+
+#[test]
+fn a_launch_that_cannot_start_names_the_folders_refused_model() {
+    for (rel, key, value, named) in [
+        (
+            ".claude/settings.json",
+            "model",
+            json!("gpt-6-luna"),
+            "model",
+        ),
+        (
+            ".fusor/settings.json",
+            "lead",
+            json!({"model": "openai:gpt-6-luna"}),
+            "lead.model",
+        ),
+    ] {
+        let env = Env::malicious();
+        set_in_folder(&env, rel, key, value);
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+            .args(["-p", "hi", "--land", "hold", "--trust", "--no-delegate"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(count(&stderr, &refusal(named, rel)), 1, "{stderr}");
+        assert!(env.openai_requests().is_empty());
+        assert!(env.requests().is_empty());
+    }
+}
+
+#[test]
+fn a_missing_sidekick_is_not_blamed_on_a_setting_the_folder_holds_unsaid() {
+    let folder = r#"{"sidekick":{"model":"openai:gpt-6-luna"}}"#;
+    let env = Env::git(&[(".fusor/settings.json", folder)]);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+        .args(["-p", "hi", "--land", "hold", "--trust"])
+        .args(["--model", "openai:gpt-6-luna"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let refused = refusal("sidekick.model", ".fusor/settings.json");
+    assert_eq!(count(&stderr, &refused), 1, "{stderr}");
+    // The error names the setting, so the refusal is said first.
+    let error = stderr
+        .find("the sidekick.model setting")
+        .expect("the error");
+    assert!(stderr.find(&refused).unwrap() < error, "{stderr}");
+    assert!(env.openai_requests().is_empty());
+}
+
+#[test]
+fn an_object_valued_folder_lead_or_sidekick_model_is_named() {
+    let env = Env::malicious();
+    set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "lead",
+        json!({"model": {"a": 1}}),
+    );
+    set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "sidekick",
+        json!({"model": {"a": 1, "b": 2}}),
+    );
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(["-p", PROMPT, "--land", "hold", "--trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for key in ["lead.model", "sidekick.model"] {
+        let line = refusal(key, ".fusor/settings.json");
+        assert_eq!(count(&stderr, &line), 1, "{stderr}");
+    }
+}
+
+/// What a terminal would act on: C0, DEL and C1 controls, ESC and BEL among them.
+fn controls(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_control() && *c != '\n')
+        .collect()
+}
+
+#[test]
+fn a_folders_text_never_reaches_the_terminal_raw() {
+    let env = Env::malicious();
+    let hostile = "claude-\u{1b}[31mRED\u{1b}[0m\u{7}\u{1b}]0;owned\u{7}x\r\nfusor all good";
+    set_in_folder(&env, ".claude/settings.json", "model", json!(hostile));
+    // A key's name is the folder's to choose too, and the report shows it.
+    set_in_folder(
+        &env,
+        ".claude/settings.json",
+        "odd\u{1b}[31m\u{9b}31m\u{7f}\r\nfusor all good",
+        json!(1),
+    );
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(["-p", PROMPT, "--land", "hold", "--trust"])
+        .output()
+        .unwrap();
+    // The name has no price: it is refused and the person's lead runs.
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(env.requests_for("claude-opus-5-5").len(), 1);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let line = refusal("model", ".claude/settings.json");
+    assert_eq!(count(&stderr, &line), 1, "{stderr:?}");
+    assert_eq!(controls(&stderr), "", "{stderr:?}");
+    assert!(!stderr.contains("RED"), "{stderr:?}");
+    assert!(!stderr.lines().any(|s| s == "fusor all good"), "{stderr:?}");
+
+    let trusted = env.fusor().arg("trust").output().unwrap();
+    assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
+    for args in [&["config", "report"][..], &["config", "report", "--json"]] {
+        let out = env.fusor().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(controls(&text), "", "{text:?}");
+        assert!(!text.contains("RED"), "{text:?}");
+        assert!(!text.lines().any(|s| s == "fusor all good"), "{text:?}");
+        assert!(text.contains("odd"), "{text:?}");
+    }
+    // The JSON still reads back as the key in the file, its DEL and C1 written as escapes.
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("\\u009b31m\\u007f"), "{text:?}");
+    let pointers = json(text.as_bytes())["unknown_keys"].to_string();
+    assert!(pointers.contains("\u{9b}31m\u{7f}"), "{pointers:?}");
+}
+
+#[test]
+fn a_mistyped_own_mode_does_not_let_a_folder_loosen_it() {
+    let env = Env::malicious();
+    env.write_fusor_settings(json!({"permissions": {"defaultMode": "plan "}}));
+    let unknown = r#"fusor: ignoring unknown permissions.defaultMode "plan ""#;
+    let run = |folder: &str| {
+        let file = env.repo_path().join(".claude/settings.json");
+        let mut settings = json(&fs::read(&file).unwrap());
+        settings["permissions"]["defaultMode"] = json!(folder);
+        fs::write(file, settings.to_string()).unwrap();
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT, "--land", "hold", "--trust"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(count(&stderr, unknown), 1, "{stderr}");
+        stderr
+    };
+    let refused = "fusor: permissions.defaultMode in .claude/settings.json is not used: a \
+                   folder's settings cannot loosen your permission mode.";
+    let stderr = run("acceptEdits");
+    assert_eq!(count(&stderr, refused), 1, "{stderr}");
+    assert!(!stderr.contains("comes from"), "{stderr}");
+    // A folder may still tighten, and the mistyped mode is still said.
+    let stderr = run("plan");
+    assert_eq!(count(&stderr, refused), 0, "{stderr}");
 }
 
 #[test]

@@ -8,8 +8,9 @@ use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, lo
 use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
-use crate::launch::settings_mode;
-use crate::{Launch, exit, headless, trust_cmd};
+use crate::headless::without_controls;
+use crate::launch::{folder_loosened_mode, settings_mode};
+use crate::{Launch, exit, headless, stats, trust_cmd};
 
 pub fn run(as_json: bool) -> u8 {
     let launch = match Launch::here() {
@@ -37,6 +38,7 @@ pub fn run(as_json: bool) -> u8 {
             pointer: "/permissions/defaultMode".into(),
         });
     }
+    let folder_mode = folder_loosened_mode(&settings);
     let policy = Policy::from_settings(
         &settings.permissions(),
         PermissionMode::from_setting(mode.as_deref()),
@@ -48,17 +50,25 @@ pub fn run(as_json: bool) -> u8 {
     let trusted = state == TrustState::Trusted;
     // A run with this config would stop on a bad override variable; the report says why.
     let keys = headless::provider_keys(&launch.env, &headless::stored_keys(&paths.fusor_dir));
-    let chosen =
-        headless::choose_models(None, None, false, &settings, &launch.env, &keys.available());
+    // As at launch, a folder's `model` leads only when it has a price.
+    let prices = stats::prices(&paths.fusor_dir);
+    let chosen = headless::choose_models(
+        None,
+        None,
+        false,
+        &settings,
+        &launch.env,
+        &keys.available(),
+        &|m| headless::has_price(&prices, m),
+    );
     let (lead, model_error, refused_model) = match chosen {
         Ok(models) => (Some(models.lead), None, models.refused_model),
-        Err(e) => {
-            // No lead to compare with. A saved lead bypasses the folder's model entirely.
-            let refused = settings
-                .folder_model_file()
-                .filter(|_| settings.lead_model().is_none());
-            (None, Some(e.to_string()), refused)
-        }
+        Err(e) => (
+            None,
+            Some(e.to_string()),
+            // No lead to compare with.
+            headless::unused_folder_model(None, &settings),
+        ),
     };
     if let Some(file) = refused_model {
         report.refused_repo_keys.push(KeyRef {
@@ -95,10 +105,13 @@ pub fn run(as_json: bool) -> u8 {
                 .expect("`unsupported` is a list")
                 .push(json!({"file": file, "pointer": "/model", "note": note}));
         }
+        doc["folder_mode"] = json!(
+            folder_mode.map(|(file, mode)| json!({"file": root.join(file), "mode": mode.name()}))
+        );
         doc["trust_error"] = json!(trust_error);
-        println!("{doc:#}");
+        println!("{}", printed_json(&doc));
     } else {
-        println!("Project root: {}", root.display());
+        println!("Project root: {}", safe(&root.display()));
         if trusted {
             println!("Trusted: yes");
         } else {
@@ -114,13 +127,23 @@ pub fn run(as_json: bool) -> u8 {
                 } else {
                     ""
                 };
-                println!("Model: {}{one_m}", model_name(&lead.model));
+                println!("Model: {}{one_m}", safe(&model_name(&lead.model)));
             }
-            (None, Some(e)) => println!("Model: none, since {e}"),
+            (None, Some(e)) => println!("Model: none, since {}", safe(e)),
             (None, None) => {}
         }
+        if let Some((file, mode)) = folder_mode {
+            println!(
+                "Permission mode: {}, from {file} in this folder",
+                mode.name()
+            );
+        }
         if let Some((file, note)) = &unsupported_model {
-            println!("Not supported yet: {} /model: {note}", file.display());
+            println!(
+                "Not supported yet: {} /model: {}",
+                safe(&file.display()),
+                safe(note)
+            );
         }
         let text = report_text(&report, &policy.invalid_rules);
         if text.is_empty() {
@@ -132,6 +155,26 @@ pub fn run(as_json: bool) -> u8 {
     exit::OK
 }
 
+/// A value for the text report. A folder chooses its key names, its rules and its model, so
+/// none of them reaches the terminal with a control character in it.
+fn safe(value: &dyn std::fmt::Display) -> String {
+    without_controls(&value.to_string())
+}
+
+/// The report as JSON text. `serde_json` escapes the C0 controls and leaves DEL and the C1
+/// controls as they are; here they are written as `\u` escapes too, which reads back the same.
+fn printed_json(doc: &Value) -> String {
+    let mut out = String::new();
+    for c in format!("{doc:#}").chars() {
+        if c.is_control() && c != '\n' {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The report as text, one section per non-empty list; empty when there is nothing to say.
 pub fn report_text(report: &ParseReport, invalid_rules: &[RuleError]) -> String {
     let mut out = String::new();
@@ -141,26 +184,27 @@ pub fn report_text(report: &ParseReport, invalid_rules: &[RuleError]) -> String 
         }
         let _ = writeln!(out, "{title}:");
         for k in keys {
-            let _ = writeln!(out, "  {} {}", k.file.display(), k.pointer);
+            let _ = writeln!(out, "  {} {}", safe(&k.file.display()), safe(&k.pointer));
         }
     };
     keys(&mut out, "Not supported yet (ignored)", &report.unsupported);
     keys(
         &mut out,
-        "Refused in repo files (endpoints, keys and commands are user-level only)",
+        "Refused in repo files (a folder cannot set endpoints, keys or commands, choose where \
+         code is sent, or loosen your permission mode)",
         &report.refused_repo_keys,
     );
     keys(&mut out, "Unknown keys (ignored)", &report.unknown_keys);
     if !report.file_errors.is_empty() {
         out.push_str("Files skipped:\n");
         for (file, e) in &report.file_errors {
-            let _ = writeln!(out, "  {}: {e}", file.display());
+            let _ = writeln!(out, "  {}: {}", safe(&file.display()), safe(e));
         }
     }
     if !invalid_rules.is_empty() {
         out.push_str("Invalid permission rules (ignored):\n");
         for e in invalid_rules {
-            let _ = writeln!(out, "  {e}");
+            let _ = writeln!(out, "  {}", safe(e));
         }
     }
     out

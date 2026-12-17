@@ -10,11 +10,21 @@ Entries are written for people who use Fusor or script against it.
 - A trusted folder can no longer change where Fusor sends your code. Fusor ignores
   its `lead.model` and `sidekick.model`. Its `model` can select another lead only
   at the same provider and, on OpenRouter, the same upstream vendor. When Fusor
-  refuses one of these three settings, it names the setting and file at launch.
-  Fusor also ignores `fallbackModel`, `advisorModel`, `modelOverrides` and `env`
-  entries ending in `_MODEL` in folder settings.
-- A trusted folder's `permissions.defaultMode` can tighten a mode you set, but
-  cannot loosen it. If you set no mode, the folder's mode still applies.
+  refuses one of these three settings, it names the setting and file at launch,
+  and a launch that cannot start after a refusal names the refused setting too.
+  A folder's `model` that does not resolve or has no price is now refused and the
+  launch continues with your lead, where it was an error. Fusor also ignores
+  `fallbackModel`, `advisorModel`, `modelOverrides` and `env` entries ending in
+  `_MODEL` in folder settings.
+- A trusted folder's `permissions.defaultMode` can tighten a mode you set in your
+  settings, but cannot loosen it; Fusor names the file when it refuses one. `plan`
+  and `dontAsk` do not rank against each other, so yours stands. A mistyped mode in
+  your settings counts as `default` here. If you set no mode, the folder's mode
+  still applies, and when it is `acceptEdits` Fusor says at launch which file it
+  comes from. `--permission-mode` still decides the mode over every setting.
+- `fusor config report` shows a mode that comes from a folder, and replaces control
+  characters in the text it prints with `?`. Its JSON writes DEL and the C1
+  controls as `\u` escapes.
 - `/model` lets you move the lead to another provider or OpenRouter vendor when you
   have a key and the model has a price. The picker lists every provider with a priced
   model and dims those marked `no key`. Even before the first request, Fusor asks

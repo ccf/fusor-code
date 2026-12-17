@@ -1073,6 +1073,19 @@ fn repo_default_mode_auto_is_refused() {
 }
 
 #[test]
+fn own_model_is_the_highest_layer_that_is_not_a_folders() {
+    let t = Tree::new();
+    write(&t.user(), json!({"model": "opus"}));
+    write(&t.fusor_user(), json!({"model": "sonnet"}));
+    write(&t.project(), json!({"model": "openai:gpt-6-luna"}));
+    let (merged, _) = load(&t, None);
+    assert_eq!(merged.own_model(), Some("sonnet"));
+    assert_eq!(merged.own_model_source(), Some(t.fusor_user().as_path()));
+    assert_eq!(merged.folder_model_file(), Some(".claude/settings.json"));
+    assert_eq!(merged.model().as_deref(), Some("openai:gpt-6-luna"));
+}
+
+#[test]
 fn own_default_mode_leaves_the_folder_out() {
     let t = Tree::new();
     let mode = |name| json!({"permissions": {"defaultMode": name}});

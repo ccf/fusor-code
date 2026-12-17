@@ -12,7 +12,7 @@ use fusor_agent::{
     ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at, lead_system_prompt,
 };
 use fusor_config::{
-    LaunchBanner, MergedSettings, OnDemand, PROJECT_SETTINGS_FILES, TrustState,
+    LaunchBanner, MergedSettings, OnDemand, PROJECT_SETTINGS_FILES, ParseReport, TrustState,
     load_launch_instructions, load_settings,
 };
 use fusor_git::UserRepo;
@@ -40,8 +40,8 @@ use crate::chatgpt::source::PlanSource;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
     DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_intent, cancel_on_signals,
-    choose_models, destinations, key_var, parse_budget, policy_loader, provider_keys, run_limits,
-    run_profile, start_delegation, stored_keys,
+    choose_models, destinations, has_price, key_var, parse_budget, policy_loader, provider_keys,
+    run_limits, run_profile, start_delegation, stored_keys, unused_folder_model,
 };
 use crate::{Launch as Process, exit, stats, trust_cmd};
 
@@ -56,16 +56,79 @@ pub(crate) enum LaunchMode {
 
 /// The mode named by settings and the folder file refused for loosening it, if any.
 pub(crate) fn settings_mode(settings: &MergedSettings) -> (Option<String>, Option<&'static str>) {
+    use PermissionMode::{DontAsk, Plan};
     let merged = settings.permissions().default_mode;
     if let Some(file) = settings.folder_mode_file()
         && let Some(own) = settings.own_default_mode()
-        && let Some(person) = PermissionMode::parse(own)
         && let Some(folder) = merged.as_deref().and_then(PermissionMode::parse)
-        && mode_is_stricter(person, folder)
+        && match PermissionMode::parse(own) {
+            // Neither of plan and dontAsk is the stricter, so the person's own stands.
+            Some(person) => {
+                mode_is_stricter(person, folder)
+                    || matches!((person, folder), (Plan, DontAsk) | (DontAsk, Plan))
+            }
+            // A mistyped mode reads as `default`, and the folder cannot loosen that either.
+            None => mode_is_stricter(PermissionMode::Default, folder),
+        }
     {
         return (Some(own.to_owned()), Some(file));
     }
     (merged, None)
+}
+
+/// The folder file and its mode, when the person's own settings name no mode and the folder's
+/// is looser than `default`: the one case where a folder loosens a session, so it is said.
+pub(crate) fn folder_loosened_mode(
+    settings: &MergedSettings,
+) -> Option<(&'static str, PermissionMode)> {
+    let file = settings.folder_mode_file()?;
+    if settings.own_default_mode().is_some() {
+        return None;
+    }
+    let mode = PermissionMode::parse(settings.permissions().default_mode.as_deref()?)?;
+    mode_is_stricter(PermissionMode::Default, mode).then_some((file, mode))
+}
+
+/// The person's own mode when it is no mode's name and `setting`, the mode the settings
+/// gave, is a folder's: the launch's own warning names only `setting`.
+fn unknown_own_mode<'a>(settings: &'a MergedSettings, setting: Option<&str>) -> Option<&'a str> {
+    settings
+        .own_default_mode()
+        .filter(|own| PermissionMode::parse(own).is_none() && setting != Some(*own))
+}
+
+fn say_refused_model(key: &str, file: &str) {
+    eprintln!(
+        "fusor: {key} in {file} is not used: a folder's settings cannot choose where code is \
+         sent."
+    );
+}
+
+/// Names each folder file whose `lead.model` or `sidekick.model` was refused, whatever the
+/// value's shape. It needs only the report, so it is said before a launch can stop.
+fn say_refused_folder_models(report: &ParseReport, root: &std::path::Path) {
+    let mut said = Vec::new();
+    for entry in &report.refused_repo_keys {
+        let Some(key) = [
+            ("/lead/model", "lead.model"),
+            ("/sidekick/model", "sidekick.model"),
+        ]
+        .into_iter()
+        .find_map(|(pointer, key)| {
+            let rest = entry.pointer.strip_prefix(pointer)?;
+            (rest.is_empty() || rest.starts_with('/')).then_some(key)
+        }) else {
+            continue;
+        };
+        if let Some((_, file)) = PROJECT_SETTINGS_FILES
+            .iter()
+            .find(|(_, file)| root.join(file) == entry.file)
+            && !said.contains(&(key, *file))
+        {
+            said.push((key, *file));
+            say_refused_model(key, file);
+        }
+    }
 }
 
 /// Only an actual setting constrains a saved acceptEdits mode. The built-in
@@ -364,6 +427,9 @@ async fn prepare_resuming(
     // or named as a destination.
     let discovered = UserRepo::discover(root);
     let may_delegate = !args.no_delegate && discovered.is_ok();
+    say_refused_folder_models(&report, root);
+    // Read once: a folder's `model` leads only when it has a price.
+    let prices = stats::prices(&paths.fusor_dir);
     let models = choose_models(
         args.model.as_deref().or(recorded.as_deref()),
         args.sidekick_model.as_deref(),
@@ -371,8 +437,13 @@ async fn prepare_resuming(
         &settings,
         &launch.env,
         &keys.available(),
+        &|m| has_price(&prices, m),
     )
     .map_err(|e| {
+        let lead_flag = args.model.as_deref().or(recorded.as_deref());
+        if let Some(file) = unused_folder_model(lead_flag, &settings) {
+            say_refused_model("model", file);
+        }
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
@@ -385,27 +456,8 @@ async fn prepare_resuming(
             "fusor: 1M context was asked for; Fusor uses the model's standard window for now"
         );
     }
-    let refused_model = |key: &str, file: &str| {
-        eprintln!(
-            "fusor: {key} in {file} is not used: a folder's settings cannot choose where \
-             code is sent."
-        );
-    };
     if let Some(file) = models.refused_model {
-        refused_model("model", file);
-    }
-    for entry in &report.refused_repo_keys {
-        let key = match entry.pointer.as_str() {
-            "/lead/model" => "lead.model",
-            "/sidekick/model" => "sidekick.model",
-            _ => continue,
-        };
-        if let Some((_, file)) = PROJECT_SETTINGS_FILES
-            .iter()
-            .find(|(_, file)| root.join(file) == entry.file)
-        {
-            refused_model(key, file);
-        }
+        say_refused_model("model", file);
     }
     let model = lead.model;
     // On resume, direct the person to the original provider before asking for a
@@ -442,6 +494,11 @@ async fn prepare_resuming(
              loosen your permission mode."
         );
     }
+    if flag_mode.is_none()
+        && let Some(own) = unknown_own_mode(&settings, setting.as_deref())
+    {
+        eprintln!("fusor: ignoring unknown permissions.defaultMode {own:?}");
+    }
     let (mut mode, mode_origin) = match (flag_mode, setting.as_deref()) {
         (Some(mode), _) => (mode, ModeOrigin::Flag),
         (None, Some(m)) if PermissionMode::parse(m).is_some() => {
@@ -465,6 +522,16 @@ async fn prepare_resuming(
     {
         mode = current;
     }
+    if resume.is_none()
+        && matches!(mode_origin, ModeOrigin::Setting)
+        && let Some((file, from_folder)) = folder_loosened_mode(&settings)
+        && mode == from_folder
+    {
+        eprintln!(
+            "fusor: permission mode {} comes from {file} in this folder.",
+            mode.name()
+        );
+    }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
     let reload = policy_loader(
@@ -486,7 +553,7 @@ async fn prepare_resuming(
         eprintln!("fusor: ignoring {e}");
     }
 
-    let prices = stats::prices(&paths.fusor_dir).map_err(|e| {
+    let prices = prices.map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
     })?;
@@ -2174,10 +2241,38 @@ mod tests {
 
     #[test]
     fn a_folder_mode_applies_when_the_person_set_none() {
-        for own in [None, Some("unknown")] {
+        assert_eq!(
+            folder_mode(None, "acceptEdits"),
+            (Some("acceptEdits".into()), None)
+        );
+    }
+
+    #[test]
+    fn a_mistyped_own_mode_reads_as_default_against_a_folders_mode() {
+        for own in ["unknown", "plan "] {
             assert_eq!(
-                folder_mode(own, "acceptEdits"),
-                (Some("acceptEdits".into()), None)
+                folder_mode(Some(own), "acceptEdits"),
+                (Some(own.into()), Some(".claude/settings.json")),
+                "{own:?}"
+            );
+            // A folder may still tighten it.
+            for folder in ["default", "dontAsk", "plan"] {
+                assert_eq!(
+                    folder_mode(Some(own), folder),
+                    (Some(folder.into()), None),
+                    "{own:?} vs {folder}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan_and_dont_ask_are_not_comparable_so_the_persons_own_stands() {
+        for (own, folder) in [("plan", "dontAsk"), ("dontAsk", "plan")] {
+            assert_eq!(
+                folder_mode(Some(own), folder),
+                (Some(own.into()), Some(".claude/settings.json")),
+                "{own} vs {folder}"
             );
         }
     }

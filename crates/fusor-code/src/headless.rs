@@ -118,7 +118,8 @@ impl From<NoPairing> for ModelError {
 /// The run's models (Ruling P9), each name resolved once with its provider named (Ruling
 /// P1). The lead is `--model`, else the Fusor setting `lead.model`, else Claude Code's
 /// `model` setting, else the default pairing's lead (Ruling P10). A folder's `model`
-/// may change the lead only at that same destination. `default` and `opusplan`
+/// may change the lead only at that same destination, and only to a model `priced` accepts,
+/// so a launch never stops on a name the folder chose. `default` and `opusplan`
 /// fall back to the pairing's lead too. A bare Claude model from `model` goes through
 /// OpenRouter when only an OpenRouter key (of Anthropic's and OpenRouter's) is present.
 /// The sidekick, resolved only when `delegate`, is `--sidekick-model`, else
@@ -132,6 +133,7 @@ pub(crate) fn choose_models(
     settings: &MergedSettings,
     env: &BTreeMap<String, String>,
     available: &BTreeSet<ProviderId>,
+    priced: &dyn Fn(&ModelRef) -> bool,
 ) -> Result<Models, ModelError> {
     let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
     let pairing = || default_pairing(available);
@@ -181,6 +183,7 @@ pub(crate) fn choose_models(
     {
         if let Ok(candidate) = resolve(Some(&name))
             && Destination::of(&candidate.model) == Destination::of(&lead.model)
+            && priced(&candidate.model)
         {
             lead = candidate;
             folder_model = Some(file);
@@ -219,6 +222,33 @@ pub(crate) fn choose_models(
         refused_model,
         folder_model,
     })
+}
+
+/// The folder file whose `model` a launch that found no models did not use: any such file,
+/// unless `lead_flag` (`--model` or a resumed session's model) or `lead.model` named the
+/// lead, which leaves the folder's `model` unread.
+pub(crate) fn unused_folder_model(
+    lead_flag: Option<&str>,
+    settings: &MergedSettings,
+) -> Option<&'static str> {
+    settings
+        .folder_model_file()
+        .filter(|_| lead_flag.is_none() && settings.lead_model().is_none())
+}
+
+/// Whether the price table loaded and holds a row for `model`: what `choose_models` asks of
+/// a folder's `model`.
+pub(crate) fn has_price(prices: &Result<PriceTable, String>, model: &ModelRef) -> bool {
+    prices.as_ref().is_ok_and(|p| p.require_ref(model).is_ok())
+}
+
+/// Text a folder supplied, with each control character (C0, DEL and C1, so ESC, BEL, CR and
+/// LF too) shown as `?`. To be replaced by the shared `shown_safely` of `fusor-tui` once
+/// the pre-chat seam has merged.
+pub(crate) fn without_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 /// The providers a launch can build so far.
@@ -1335,6 +1365,8 @@ mod tests {
                 &settings,
                 &env,
                 &keys.iter().copied().collect(),
+                // Only a name holding `unpriced` has no price.
+                &|m| !m.model.contains("unpriced"),
             )
         }
 
@@ -1460,6 +1492,83 @@ mod tests {
                     Some(PROJECT),
                 );
             }
+        }
+
+        #[test]
+        fn a_repository_model_with_no_price_is_refused_and_the_launch_goes_on() {
+            check(
+                with_folder_model("fable", "claude-unpriced-9", &[Anthropic]),
+                "anthropic:claude-fable-5-2",
+                None,
+                Some(PROJECT),
+            );
+            // The person's own unpriced model is theirs to be told about.
+            let own = choose(
+                &[(
+                    "home/.claude/settings.json",
+                    json!({"model": "claude-unpriced-9"}),
+                )],
+                None,
+                &[Anthropic],
+            )
+            .unwrap();
+            check(own, "anthropic:claude-unpriced-9", None, None);
+        }
+
+        #[test]
+        fn the_persons_fusor_file_wins_over_their_claude_file_and_the_folder_is_refused() {
+            let models = choose(
+                &[
+                    ("home/.claude/settings.json", json!({"model": "opus"})),
+                    ("home/.fusor/settings.json", json!({"model": "sonnet"})),
+                    (
+                        "repo/.claude/settings.json",
+                        json!({"model": "openai:gpt-6-luna"}),
+                    ),
+                ],
+                None,
+                &[Anthropic, OpenAi],
+            )
+            .unwrap();
+            check(models, "anthropic:claude-sonnet-5-5", None, Some(PROJECT));
+        }
+
+        #[test]
+        fn a_folder_model_is_unused_unless_a_flag_or_a_saved_lead_left_it_unread() {
+            let unused = |files: &[(&str, Value)], flag| {
+                let tmp = tempfile::tempdir().unwrap();
+                let (home, repo) = (tmp.path().join("home"), tmp.path().join("repo"));
+                fs::create_dir_all(repo.join(".git")).unwrap();
+                for (file, settings) in files {
+                    let file = tmp.path().join(file);
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, settings.to_string()).unwrap();
+                }
+                let env = BTreeMap::from([("HOME".into(), home.display().to_string())]);
+                let fs = StdFs::new(&env);
+                let mut paths = ConfigPaths::from_env(&env, &repo, &fs);
+                paths.managed_dir = None;
+                let (settings, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
+                unused_folder_model(flag, &settings)
+            };
+            let folder = ("repo/.claude/settings.json", json!({"model": "sonnet"}));
+            let saved = (
+                "home/.fusor/settings.json",
+                json!({"lead": {"model": "haiku"}}),
+            );
+            assert_eq!(unused(std::slice::from_ref(&folder), None), Some(PROJECT));
+            assert_eq!(unused(std::slice::from_ref(&folder), Some("opus")), None);
+            assert_eq!(unused(&[folder, saved.clone()], None), None);
+            assert_eq!(unused(&[saved], None), None);
+        }
+
+        #[test]
+        fn a_folders_text_is_shown_without_control_characters() {
+            let hostile = "claude-\u{1b}[31mRED\u{7}\r\nfusor\u{7f}all\u{9b}good\u{85}é";
+            assert_eq!(
+                without_controls(hostile),
+                "claude-?[31mRED???fusor?all?good?é"
+            );
         }
 
         #[test]
