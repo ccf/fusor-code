@@ -9,7 +9,19 @@ Fusor tests each key you type and saves working keys in
 `~/.fusor/credentials.json` with mode 0600. If a provider refuses a key,
 you can try again at the same prompt. If the provider is unreachable, Fusor
 skips that key without saving it. With no working key, Fusor exits with
-code 2. Ctrl+C at a key prompt restores the terminal and exits with code 130.
+code 2. If a key passes its test but cannot be saved, Fusor exits with code 1.
+
+At a key prompt, and while a key is tested, nothing you type is shown, and
+what you type before a prompt appears answers nothing. Ctrl+C restores the
+terminal and exits with code 130. Ctrl+Z, Ctrl+Y and Ctrl+\ do nothing there.
+
+Fusor asks only when its input, output and error stream are all a terminal.
+With one of them redirected (for example `fusor 2>log.txt`) it does not ask:
+it prints the missing-key message that `fusor -p` prints and exits with
+code 2. If `~/.fusor/credentials.json` cannot be used (group or others can
+read it, or it is not a JSON object of keys), Fusor says how to fix it and
+exits with code 1 before asking for a key or sending one anywhere. If the
+terminal cannot be opened to ask, Fusor says so and exits with code 2.
 
 If your named lead can run but your keys give no default sidekick, the lead
 works alone. Use `/status` to see why delegation is off.
@@ -22,9 +34,9 @@ key. No row starts marked. Use ↑ or ↓ or a number to mark a row, then
 press Enter. Esc and Ctrl+C here quit with code 2.
 
 Choosing models here leaves your saved defaults unchanged. The choice lasts
-through `/clear` and `/resume`. A resumed session still needs its original
-provider. The key option asks only for the missing key and saves it if it
-passes the check.
+through `/clear` and `/resume`. A resumed session is offered only models at
+its original provider and, on OpenRouter, at the same upstream vendor. The
+key option asks only for the missing key and saves it if it passes the check.
 
 ## Running setup
 
@@ -35,7 +47,8 @@ is refused, it asks for a replacement (Enter keeps the stored one). It writes
 the pairing to `lead.model` and `sidekick.model` in `~/.fusor/settings.json`
 and prints where code will be sent. Keys you type are saved to
 `credentials.json` with mode 0600; keys from the environment are never saved,
-and Fusor refuses to read the file if group or others can.
+and Fusor refuses to read the file if group or others can. If setup cannot
+save a key you typed, it says why and exits with code 1.
 
 ## Update check
 

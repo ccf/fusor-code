@@ -10,6 +10,9 @@ Entries are written for people who use Fusor or script against it.
 - When an interactive launch finds no provider key, Fusor asks for one with
   hidden input. You can retry a refused key or press Enter to skip it. A
   named lead can now work alone when your keys give no default sidekick.
+  Fusor asks only when its input, output and error stream are all a terminal;
+  otherwise it exits 2 with the missing-key message, as before. A credentials
+  file that cannot be used stops the launch with code 1 before any key is asked for.
 - If a model can't run, interactive launch offers alternatives with their
   destinations and list rates. Choose one for this session, enter a missing
   key, or quit. Fusor leaves your saved models unchanged.
