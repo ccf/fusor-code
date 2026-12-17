@@ -779,9 +779,11 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
             |rig, _| rig.process.signal("-HUP"),
             129,
         ),
+        // A folder with rules is asked about now, so the launch that stops before the
+        // question is the one whose terminal cannot draw it.
         Way {
             first: "is not trusted",
-            ..Way::new("a folder that is refused", true, |_, _| {}, 3)
+            ..Way::new("a terminal that cannot be asked", true, |_, _| {}, 3)
         },
         Way {
             args: &["--model", "unknown:x"],
@@ -970,16 +972,13 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
     for way in ways {
         let (anthropic, others) = (mock(true), mock(false));
         let home = home_with_mocks(way.settings, &anthropic, &others);
-        if way.first == "is not trusted" {
-            let claude = home.path().join("project/.claude");
-            fs::create_dir(&claude).unwrap();
-            let rule = r#"{"permissions":{"allow":["Bash(touch *)"]}}"#;
-            fs::write(claude.join("settings.json"), rule).unwrap();
-        }
         let mut env = vec![
             ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
             ("FUSOR_RIG_ASK_BURST_MS", "0"),
         ];
+        if way.first == "is not trusted" {
+            env.push(("TERM", "dumb"));
+        }
         if way.key {
             env.push(("ANTHROPIC_API_KEY", "sk-ant-test-key"));
         }
