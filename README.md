@@ -1,7 +1,7 @@
 # Fusor
 
 <p align="center">
-  <img src="docs/assets/fusor-startup.svg" width="720" alt="A terminal: the command fusor is typed, Fusor asks whether to trust the files in the folder, draws its launch banner and opens a chat ready for a prompt.">
+  <img src="docs/assets/fusor-startup.svg" width="720" alt="A terminal: the command fusor is typed, Fusor draws its launch banner and opens a chat ready for a prompt.">
 </p>
 
 **Fusor** is an open-source coding agent for your terminal that pairs two models. A
@@ -9,7 +9,7 @@ frontier lead model plans the work, reviews the results and talks to you. A chea
 sidekick model does the legwork: searching, editing and running the tests.
 
 > [!NOTE]
-> Fusor is at version 0.2, an early release for macOS and Linux. Lines marked
+> Fusor is at version 0.3, an early release for macOS and Linux. Lines marked
 > <sup>soon</sup> describe what is being built now. See [Status](#status).
 
 ## Install
@@ -38,36 +38,33 @@ curl -fsSL https://raw.githubusercontent.com/ccf/fusor-code/main/install.sh | sh
 cargo install fusor-code --locked
 ```
 
-**Prebuilt archive** (download the one for your machine from the [latest release](https://github.com/ccf/fusor-code/releases/latest), then unpack it)
+**Prebuilt archive** (download the one for your machine from the [latest release](https://github.com/ccf/fusor-code/releases/latest), then unpack it into a folder on your `PATH`, such as `~/.local/bin`)
 
 ```sh
-tar -xzf fusor-*.tar.gz fusor && mv fusor ~/.local/bin/
+tar -xzf fusor-*.tar.gz fusor && mkdir -p ~/.local/bin && mv fusor ~/.local/bin/
 ```
 
 Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, with glibc
-2.35 or later. On other platforms, build with Cargo; see the
-[platform notes](docs/platform-support.md).
+2.35 or later. On other platforms, build with Cargo.
 
 ## Why Fusor
 
-- **Two models working as one.** A frontier lead plans, reviews and talks to you, and a
-  cheaper sidekick explores, edits and runs the tests.
-- **Done means the checks passed.** Each edit comes with commands that must pass, and
-  Fusor runs them itself in a fresh checkout instead of taking the sidekick's word.
-- **The lead reviews before anything merges.** It gets the sidekick's report, the check
-  results and the diff, and it can send the work back or take the task over.
-- **Changes you can hold and undo.** The sidekick works in its own checkout outside your
-  repo, and its merged work reaches your tree as a landing you can hold, apply or revert.
-- **Cost per model, waste included.** `fusor stats last` shows what each model cost and
-  what was spent on attempts that were thrown away.
-- **One command to start.** `fusor` asks whether to trust the folder, asks for a key if it
-  finds none, and offers a lead and a sidekick with their prices and where each sends code.
-- **Sign in with ChatGPT.** <sup>soon</sup> Use your ChatGPT plan through a native browser
-  login, with no API key.
-- **Your Claude Code setup works as it is.** Fusor reads your `CLAUDE.md` files, settings
-  and rules, so there is nothing to migrate.
-- **Pairs by name, and a new sidekick mid-session.** <sup>soon</sup> Pick a named pair such
-  as `opus+luna`, save your own, and change either model without leaving the chat.
+- **Two models working as one.** A frontier lead plans and reviews; a cheaper sidekick does
+  the legwork.
+- **Checks, not claims.** Fusor re-runs each edit's commands itself, in a fresh checkout,
+  then the lead reviews the diff.
+- **Changes you can hold and undo.** The sidekick works outside your repo; you can hold or
+  revert what lands.
+- **One command to start.** `fusor` finds or asks for your key and offers a lead and a
+  sidekick with their prices.
+- **Your Claude Code setup carries over.** Fusor reads your `CLAUDE.md` files, settings and
+  rules as they are.
+- **Cost per model, waste included.** `fusor stats last` shows each model's cost and what
+  discarded attempts cost.
+- **Continue with ChatGPT.** <sup>soon</sup> A native login that uses your ChatGPT plan,
+  with no API key.
+- **Named pairs, and a new sidekick mid-session.** <sup>soon</sup> Pick `opus+luna`, or
+  change either model in the chat.
 
 ## Quick start
 
@@ -77,9 +74,7 @@ cd your-project
 fusor
 ```
 
-That is all: Fusor asks what it needs to know. On the 0.2.0 release, run `fusor trust` and
-`fusor setup` first (see [Status](#status)). What the trust question covers, and how to
-trust a project for future runs, is in [SECURITY.md](SECURITY.md#folder-trust).
+Fusor asks for what it needs: a key if it finds none, and which models to use.
 
 ## How it works
 
@@ -130,9 +125,9 @@ independent open-source implementation and is not affiliated with it.
     <td>lead, sidekick</td>
   </tr>
   <tr>
-    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/chatgpt-dark.svg"><img src="docs/assets/providers/chatgpt.svg" width="24" height="24" alt="ChatGPT"></picture></td>
+    <td></td>
     <td><b>ChatGPT</b><br>OpenAI</td>
-    <td><b>Sign in with ChatGPT</b> <sup>soon</sup><br>native login: <code>fusor login</code> uses your ChatGPT plan<br>or <code>OPENAI_API_KEY</code></td>
+    <td><b>Continue with ChatGPT</b> <sup>soon</sup><br>native login: <code>fusor login</code> uses your ChatGPT plan<br>or <code>OPENAI_API_KEY</code></td>
     <td>lead, sidekick</td>
   </tr>
   <tr>
@@ -239,11 +234,10 @@ and its allow rules apply only once you trust the project. Read
 
 ## Status
 
-The current release is 0.2.0: interactive chat, unattended runs, delegation and landings,
-on macOS on Apple silicon and on Linux. The first-run questions (trust, key and default
-models) are on `main` and ship in the next release; on 0.2.0, run `fusor trust` and
-`fusor setup` in your project first. Lines marked <sup>soon</sup> are not in a release yet
-and land after that.
+The current release is 0.3.0: interactive chat, unattended runs, delegation and landings,
+on macOS on Apple silicon and on Linux. On a first run it asks for a key and default models,
+and it remembers a folder once you trust it. Lines marked <sup>soon</sup> are not in a
+release yet.
 
 Only the Anthropic path has been run against a live key so far; the OpenAI and OpenRouter
 paths are covered only by tests against a mock server. Expect breaking changes between 0.x
