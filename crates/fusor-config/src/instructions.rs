@@ -13,13 +13,17 @@
 //! root only when that directory is trusted itself. A repo file, or anything it imports,
 //! that resolves outside its boundary (the project root, or for a directory above it that
 //! directory) is reported and never opened.
+//!
+//! While `project_root` is not trusted, the person's own files cannot bring its files in
+//! either ([`Shut`]): a user file, a user rule or anything one of them imports that resolves
+//! inside the project root is reported and never opened.
 
 use std::collections::HashSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::fs::ReadFs;
-use crate::imports::{ImportCtx, expand_imports};
+use crate::imports::{ImportCtx, expand_imports_shut};
 use crate::paths::ConfigPaths;
 use crate::report::ParseReport;
 use crate::rules::{RuleGlobs, parse_paths, rule_files, split_frontmatter};
@@ -60,6 +64,11 @@ pub fn load_launch_instructions(
     trust: &dyn Fn(&Path) -> TrustState,
 ) -> (Vec<InstructionFile>, ParseReport) {
     let mut loader = Loader::new(paths);
+    let root = &paths.project_root;
+    let trusted = trust(root) == TrustState::Trusted;
+    if !trusted {
+        loader.shut = Some(Shut::new(paths, fs));
+    }
     let mut files = Vec::new();
     let launch = LoadReason::SessionStart;
 
@@ -82,8 +91,7 @@ pub fn load_launch_instructions(
         files.extend(loader.launch_rule(fs, &rule, Scope::User, None));
     }
 
-    let root = &paths.project_root;
-    if trust(root) == TrustState::Trusted {
+    if trusted {
         let mut walk: Vec<&Path> = paths.cwd.ancestors().collect();
         walk.reverse();
         for dir in walk {
@@ -348,10 +356,49 @@ impl OnDemand {
     }
 }
 
+/// A project whose files the session does not load, as the person's own instruction files
+/// see it. A read of theirs (the file itself, a rule, an import at any depth) whose resolved
+/// path is inside the project root is skipped and reported, so a link or an `@path` in
+/// `~/.claude` cannot bring in what the folder's author wrote. Only the resolved path is
+/// asked: the path as written says nothing.
+///
+/// One exception. When the project root holds the person's own configuration directories
+/// (the home directory, or a directory above it), a path that resolves inside one of them
+/// (`~/.claude`, the Fusor home) is still the person's own and loads. A project that is
+/// itself inside one of those directories gets no such exception.
+pub(crate) struct Shut {
+    /// The project root, resolved.
+    root: PathBuf,
+    /// The person's configuration directories that are inside `root`, resolved.
+    own: Vec<PathBuf>,
+}
+
+impl Shut {
+    fn new(paths: &ConfigPaths, fs: &dyn ReadFs) -> Self {
+        let resolved = |p: &Path| fs.canonicalize(p).unwrap_or_else(|_| normalize(p));
+        let root = resolved(&paths.project_root);
+        let own = [&paths.claude_dir, &paths.fusor_dir]
+            .into_iter()
+            .map(|dir| resolved(dir))
+            .filter(|dir| dir.starts_with(&root))
+            .collect();
+        Self { root, own }
+    }
+
+    /// Whether `real`, a resolved path a `scope` file asked for, is the folder's.
+    pub(crate) fn holds(&self, scope: Scope, real: &Path) -> bool {
+        scope == Scope::User
+            && real.starts_with(&self.root)
+            && !self.own.iter().any(|dir| real.starts_with(dir))
+    }
+}
+
 /// Reads instruction files once each, by resolved path, and records what it skips.
 struct Loader {
     home: PathBuf,
     project_root: PathBuf,
+    /// Set while the project's files are not loaded.
+    shut: Option<Shut>,
     seen: HashSet<PathBuf>,
     /// Files already reported and skipped, by written and resolved path, so a later touch
     /// neither re-reads nor re-reports them.
@@ -364,6 +411,7 @@ impl Loader {
         Self {
             home: paths.home.clone(),
             project_root: paths.project_root.clone(),
+            shut: None,
             seen: HashSet::new(),
             skipped: HashSet::new(),
             report: ParseReport::default(),
@@ -379,7 +427,7 @@ impl Loader {
         boundary: Option<&Path>,
         reason: LoadReason,
     ) -> Option<InstructionFile> {
-        let (real, text) = self.read(fs, path, boundary)?;
+        let (real, text) = self.read(fs, path, scope, boundary)?;
         self.seen.insert(real);
         Some(self.finish(fs, path, scope, boundary, &text, reason))
     }
@@ -392,7 +440,7 @@ impl Loader {
         scope: Scope,
         boundary: Option<&Path>,
     ) -> Option<InstructionFile> {
-        let (real, text) = self.read(fs, path, boundary)?;
+        let (real, text) = self.read(fs, path, scope, boundary)?;
         let (frontmatter, body) = split_frontmatter(&text);
         match frontmatter.map(parse_paths) {
             Some(Ok(Some(patterns))) => {
@@ -418,6 +466,7 @@ impl Loader {
         &mut self,
         fs: &dyn ReadFs,
         path: &Path,
+        scope: Scope,
         boundary: Option<&Path>,
     ) -> Option<(PathBuf, String)> {
         let written = normalize(path);
@@ -434,6 +483,11 @@ impl Loader {
             }
         };
         if self.seen.contains(&real) || self.skipped.contains(&real) {
+            return None;
+        }
+        if self.shut.as_ref().is_some_and(|s| s.holds(scope, &real)) {
+            self.report.skip_in_folder(path, "", real);
+            self.skipped.insert(written);
             return None;
         }
         match read_text(fs, &real, path, &mut self.report) {
@@ -460,7 +514,14 @@ impl Loader {
             project_root: boundary.unwrap_or(&self.project_root),
             home: &self.home,
         };
-        let text = expand_imports(&strip_html_comments(text), path, &ctx, fs, &mut self.report);
+        let text = expand_imports_shut(
+            &strip_html_comments(text),
+            path,
+            &ctx,
+            fs,
+            &mut self.report,
+            self.shut.as_ref(),
+        );
         let text = truncate(text, path);
         InstructionFile {
             path: path.to_path_buf(),

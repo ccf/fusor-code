@@ -20,7 +20,7 @@ pub use instructions::{
     load_launch_instructions,
 };
 pub use paths::{ConfigPaths, TasksDirError};
-pub use report::{KeyRef, ParseReport};
+pub use report::{FolderSkip, KeyRef, ParseReport};
 pub use settings::{
     DEFAULT_CAP_CHARS, DEFAULT_MAX_WAIT_MINUTES, FUSOR_KEYS, LaunchBanner, MergedSettings,
     PROJECT_SETTINGS_FILES, PermissionSettings, RuleOrigin, SandboxSettings, Scope, TrustState,

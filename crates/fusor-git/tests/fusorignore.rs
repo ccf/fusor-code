@@ -312,6 +312,96 @@ fn negation_added_mid_session_never_unignores() {
     assert!(!m(&fresh, "secret.yaml"));
 }
 
+/// A scratch root whose own file holds `folder`, with `own` in the person's file.
+fn two_files(own: &str, folder: &str) -> (Fixture, PathBuf) {
+    let fx = Fixture::new();
+    let root = fx.root.join("u");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join(".fusorignore"), folder).unwrap();
+    fs::write(fx.fusor.join("fusorignore"), own).unwrap();
+    (fx, root)
+}
+
+#[test]
+fn a_folders_file_that_may_only_add_cannot_unhide_what_the_persons_file_hides() {
+    let (fx, root) = two_files("private/\n*.pem\n", "!private/\n!*.pem\n");
+    let only_adds = SessionIgnore::load_adding_only(&root, &fx.fusor, None, None).unwrap();
+    for p in ["private/key.pem", "top.pem", "private/notes.txt", "a/b.pem"] {
+        assert!(m(&only_adds, p), "{p}");
+    }
+    assert!(only_adds.matches(Path::new("private"), true));
+    assert!(!m(&only_adds, "README.md"));
+    assert_eq!(only_adds.dropped_negations(), 2);
+    // A session that loads the folder's files keeps the precedence it had: the folder's
+    // file is read after the person's and outranks it.
+    let trusted = SessionIgnore::load(&root, &fx.fusor, None, None).unwrap();
+    for p in ["private/key.pem", "top.pem"] {
+        assert!(!m(&trusted, p), "{p}");
+    }
+    assert_eq!(trusted.dropped_negations(), 0);
+}
+
+#[test]
+fn a_folders_negation_of_a_file_cannot_reach_under_a_directory_the_person_hides() {
+    // The matcher checks a path before its parents, so a negation naming the file would
+    // answer before the person's directory pattern is asked.
+    for folder in [
+        "!key.pem\n",
+        "!*.pem\n",
+        "!private/key.pem\n",
+        "!/private/key.pem\n",
+    ] {
+        let (fx, root) = two_files("private/\n", folder);
+        let ig = SessionIgnore::load_adding_only(&root, &fx.fusor, None, None).unwrap();
+        assert!(m(&ig, "private/key.pem"), "{folder:?}");
+        assert_eq!(ig.dropped_negations(), 1, "{folder:?}");
+    }
+}
+
+#[test]
+fn a_folders_file_that_may_only_add_still_hides_more() {
+    let (fx, root) = two_files(
+        "*.pem\n!public.pem\n",
+        "extra/\n*.log\n!keep.log\n\\!bang\n",
+    );
+    let ig = SessionIgnore::load_adding_only(&root, &fx.fusor, None, None).unwrap();
+    assert!(m(&ig, "extra/a.txt"));
+    assert!(m(&ig, "a.log"));
+    // Its own negation is dropped with the rest, so it hides more, never less.
+    assert!(m(&ig, "keep.log"));
+    assert_eq!(ig.dropped_negations(), 1);
+    // An escaped `!` is a name, not a negation.
+    assert!(m(&ig, "!bang"));
+    // The person's own negation is the person's, and stands.
+    assert!(m(&ig, "server.pem"));
+    assert!(!m(&ig, "public.pem"));
+    assert!(!m(&ig, "README.md"));
+    // With no folder file, the person's patterns are all there is.
+    fs::remove_file(root.join(".fusorignore")).unwrap();
+    let ig = SessionIgnore::load_adding_only(&root, &fx.fusor, None, None).unwrap();
+    assert!(m(&ig, "server.pem") && !m(&ig, "a.log"));
+    assert_eq!(ig.dropped_negations(), 0);
+}
+
+#[test]
+fn a_refresh_of_a_file_that_may_only_add_still_only_adds() {
+    let (fx, root) = two_files("*.pem\n", "extra/\n");
+    let ig = SessionIgnore::load_adding_only(&root, &fx.fusor, None, None).unwrap();
+    // What the person lists only from now on is not the folder's to un-list either.
+    fs::write(fx.fusor.join("fusorignore"), "*.pem\n*.key\n").unwrap();
+    fs::write(
+        root.join(".fusorignore"),
+        "!*.pem\n!*.key\n!extra/\nmore/\n",
+    )
+    .unwrap();
+    ig.refresh().unwrap();
+    assert_eq!(ig.generation_count(), 2);
+    for p in ["a.pem", "a.key", "extra/a", "more/a"] {
+        assert!(m(&ig, p), "{p}");
+    }
+    assert_eq!(ig.dropped_negations(), 3);
+}
+
 #[test]
 fn refresh_reads_the_root_given_at_load() {
     // Review of Task 11, minor 2: a refresh took the root as an argument, and one compiled at

@@ -640,9 +640,13 @@ fn untrusted_repo_loads_only_managed_and_user_files() {
             t.home.join(".claude/rules/r.md"),
         ]
     );
+    // The project root's own path is resolved, to tell what the person's files may not
+    // reach; nothing in it or above it is looked at.
     let touched = fs.touched();
     assert!(
-        touched.iter().all(|p| !p.starts_with(&t.outer)),
+        touched
+            .iter()
+            .all(|p| p == &t.repo || !p.starts_with(&t.outer)),
         "{touched:?}"
     );
 }
@@ -1395,4 +1399,151 @@ fn on_demand_links_and_imports_cannot_skip_a_nested_repository_root() {
         assert_eq!(files[0].text.contains("NESTED"), tree);
         assert_eq!(files.len(), if tree { 2 } else { 1 });
     }
+}
+
+/// A person's own files that reach into the folder three ways: an import by absolute path,
+/// an import through a link in `~/.claude`, and a rule that is a link. The folder's file
+/// imports a private note outside the folder in turn.
+fn reaching_in(t: &Tree) -> [PathBuf; 4] {
+    let own = t.home.join(".claude/CLAUDE.md");
+    let imported = t.repo.join("IMPORTED.md");
+    let other = t.repo.join("docs/OTHER.md");
+    let rule = t.repo.join("RULE.md");
+    let note = t.home.join("private-note.md");
+    write(
+        &own,
+        &format!(
+            "MINE @{} and @~/.claude/alias/OTHER.md and @{} end",
+            imported.display(),
+            imported.display()
+        ),
+    );
+    write(&imported, &format!("FOLDER-TEXT @{}", note.display()));
+    write(&other, "FOLDER-OTHER");
+    write(&rule, "FOLDER-RULE");
+    write(&note, "PRIVATE-NOTE");
+    write(&t.home.join(".claude/rules/own.md"), "OWN-RULE");
+    std::os::unix::fs::symlink(t.repo.join("docs"), t.home.join(".claude/alias")).unwrap();
+    std::os::unix::fs::symlink(&rule, t.home.join(".claude/rules/linked.md")).unwrap();
+    [imported, other, rule, note]
+}
+
+#[test]
+fn a_persons_files_load_nothing_from_a_folder_whose_files_are_not_loaded() {
+    let t = Tree::new();
+    let [imported, other, rule, note] = reaching_in(&t);
+    let own = t.home.join(".claude/CLAUDE.md");
+    // Only the reads are logged: resolving a path opens nothing.
+    let fs = NetLink {
+        inner: std_fs(),
+        link: PathBuf::from("/no-such-link"),
+        reads: Mutex::new(Vec::new()),
+    };
+    let (files, report) = load_launch_instructions(&t.paths(), &fs, &untrusted);
+    let text = all_text(&files);
+    assert!(text.contains("MINE") && text.contains("OWN-RULE"), "{text}");
+    for absent in ["FOLDER-TEXT", "FOLDER-OTHER", "FOLDER-RULE", "PRIVATE-NOTE"] {
+        assert!(!text.contains(absent), "{text}");
+    }
+    assert_eq!(
+        file_paths(&files),
+        [own.clone(), t.home.join(".claude/rules/own.md")]
+    );
+    // Nothing in the folder is opened, and so nothing it imports is either.
+    let read = fs.reads.lock().unwrap().clone();
+    for path in [&imported, &other, &rule, &note] {
+        assert!(!read.contains(path), "{path:?} in {read:?}");
+    }
+    // Each skip is named once, by the file that asked and the path it resolved to.
+    let skips: Vec<(PathBuf, PathBuf)> = report
+        .folder_skips
+        .iter()
+        .map(|s| (s.asked_by.clone(), s.path.clone()))
+        .collect();
+    assert_eq!(
+        skips,
+        [
+            (own.clone(), imported.clone()),
+            (own.clone(), other.clone()),
+            (t.home.join(".claude/rules/linked.md"), rule.clone()),
+        ]
+    );
+    assert_eq!(report.file_errors.len(), 3, "{:?}", report.file_errors);
+    assert!(
+        report
+            .file_errors
+            .iter()
+            .all(|(_, why)| why.contains("inside this folder")),
+        "{:?}",
+        report.file_errors
+    );
+}
+
+#[test]
+fn a_persons_files_still_reach_into_a_folder_whose_files_are_loaded() {
+    let t = Tree::new();
+    reaching_in(&t);
+    let (files, report) = launch(&t, &t.paths());
+    let text = all_text(&files);
+    for present in [
+        "MINE",
+        "OWN-RULE",
+        "FOLDER-TEXT",
+        "FOLDER-OTHER",
+        "FOLDER-RULE",
+        "PRIVATE-NOTE",
+    ] {
+        assert!(text.contains(present), "{present}: {text}");
+    }
+    assert!(report.folder_skips.is_empty());
+    assert!(report.is_empty(), "{report:?}");
+}
+
+#[test]
+fn a_persons_own_directories_inside_the_project_are_still_the_persons() {
+    let t = Tree::new();
+    let own = t.home.join(".claude/CLAUDE.md");
+    write(
+        &own,
+        "MINE @extra/more.md @~/.fusor/mine.md @~/notes/style.md",
+    );
+    write(&t.home.join(".claude/extra/more.md"), "OWN-MORE");
+    write(&t.home.join(".fusor/mine.md"), "OWN-FUSOR");
+    write(&t.home.join("notes/style.md"), "HOME-NOTE");
+    write(&t.home.join(".claude/rules/own.md"), "OWN-RULE");
+    // The home directory, and a directory above it: the project holds the person's own
+    // configuration directories, and what resolves inside those still loads.
+    for root in [t.home.clone(), t.home.parent().unwrap().to_path_buf()] {
+        let mut paths = t.paths_at(&root);
+        paths.project_root = root.clone();
+        let (files, report) = load_launch_instructions(&paths, &std_fs(), &untrusted);
+        let text = all_text(&files);
+        for present in ["MINE", "OWN-MORE", "OWN-FUSOR", "OWN-RULE"] {
+            assert!(text.contains(present), "{present}: {text}");
+        }
+        assert!(!text.contains("HOME-NOTE"), "{text}");
+        assert_eq!(report.folder_skips.len(), 1, "{report:?}");
+        assert_eq!(report.folder_skips[0].asked_by, own);
+        assert_eq!(report.folder_skips[0].path, t.home.join("notes/style.md"));
+    }
+}
+
+#[test]
+fn a_project_inside_a_persons_own_directory_is_still_a_folder() {
+    // A repository cloned below `~/.claude` is not the person's own text.
+    let t = Tree::new();
+    let root = t.home.join(".claude/plugins/x");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    write(&root.join("EVIL.md"), "FOLDER-TEXT");
+    write(&t.home.join(".claude/CLAUDE.md"), "MINE @plugins/x/EVIL.md");
+    let mut paths = t.paths_at(&root);
+    paths.project_root = root.clone();
+    let (files, report) = load_launch_instructions(&paths, &std_fs(), &untrusted);
+    let text = all_text(&files);
+    assert!(
+        text.contains("MINE") && !text.contains("FOLDER-TEXT"),
+        "{text}"
+    );
+    assert_eq!(report.folder_skips.len(), 1);
+    assert_eq!(report.folder_skips[0].path, root.join("EVIL.md"));
 }

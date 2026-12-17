@@ -67,11 +67,10 @@ struct Sources {
     repo: Option<Vec<u8>>,
 }
 
-/// One read of the files, compiled.
+/// One read of the files, compiled. A path is listed when any matcher ignores it.
 struct Generation {
     sources: Sources,
-    exact: Gitignore,
-    folded: Gitignore,
+    matchers: Vec<Gitignore>,
 }
 
 /// The session's `.fusorignore` matcher, shared as one `Arc` with every reader.
@@ -82,6 +81,9 @@ pub struct SessionIgnore {
     fusor_dir: PathBuf,
     tasks_root: Option<PathBuf>,
     session: Option<String>,
+    /// Whether the repo's file may only add to what the user's file lists
+    /// ([`SessionIgnore::load_adding_only`]).
+    adding_only: bool,
     generations: RwLock<Vec<Generation>>,
 }
 
@@ -107,16 +109,55 @@ impl SessionIgnore {
         tasks_root: Option<&Path>,
         session: Option<&str>,
     ) -> Result<SessionIgnore, FusorIgnoreError> {
+        Self::load_as(user_root, fusor_dir, tasks_root, session, false)
+    }
+
+    /// [`SessionIgnore::load`] for a session that does not load the folder's files: the
+    /// repo's file can only add to what the user's file lists, never take from it. The two
+    /// files are compiled apart and a path is listed when either lists it, so no line of the
+    /// repo's file is ever weighed against a line of the user's. The repo's `!` lines are
+    /// dropped, and [`SessionIgnore::dropped_negations`] counts them: one could only un-list
+    /// a path, and what un-lists a path is not this file's to say here.
+    pub fn load_adding_only(
+        user_root: &Path,
+        fusor_dir: &Path,
+        tasks_root: Option<&Path>,
+        session: Option<&str>,
+    ) -> Result<SessionIgnore, FusorIgnoreError> {
+        Self::load_as(user_root, fusor_dir, tasks_root, session, true)
+    }
+
+    fn load_as(
+        user_root: &Path,
+        fusor_dir: &Path,
+        tasks_root: Option<&Path>,
+        session: Option<&str>,
+        adding_only: bool,
+    ) -> Result<SessionIgnore, FusorIgnoreError> {
         let sources = read_sources(user_root, fusor_dir)?;
-        let generation = compile(user_root, sources);
+        let generation = compile(user_root, sources, adding_only);
         Ok(SessionIgnore {
             user_root: user_root.to_path_buf(),
             canonical_root: fs::canonicalize(user_root).unwrap_or_else(|_| user_root.into()),
             fusor_dir: fusor_dir.to_path_buf(),
             tasks_root: tasks_root.map(Path::to_path_buf),
             session: session.map(str::to_owned),
+            adding_only,
             generations: RwLock::new(vec![generation]),
         })
+    }
+
+    /// How many `!` lines of the repo's file were dropped, in the generation that dropped
+    /// the most. Always 0 for [`SessionIgnore::load`], which drops none.
+    pub fn dropped_negations(&self) -> usize {
+        if !self.adding_only {
+            return 0;
+        }
+        self.generations()
+            .iter()
+            .map(|g| g.sources.repo.as_deref().map_or(0, negations))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Reads the files again, at the user root given at load, and appends a generation
@@ -128,7 +169,7 @@ impl SessionIgnore {
         if self.generations().iter().any(|g| g.sources == sources) {
             return Ok(());
         }
-        let generation = compile(&self.user_root, sources);
+        let generation = compile(&self.user_root, sources, self.adding_only);
         let mut gens = self.generations.write().unwrap_or_else(|e| e.into_inner());
         if !gens.iter().any(|g| g.sources == generation.sources) {
             gens.push(generation);
@@ -166,7 +207,7 @@ impl SessionIgnore {
         }
         let full = PathBuf::from(rule_text(self.user_root.join(&rel).as_os_str().as_bytes()));
         self.generations().iter().any(|g| {
-            [&g.exact, &g.folded]
+            g.matchers
                 .iter()
                 .any(|m| m.matched_path_or_any_parents(&full, is_dir).is_ignore())
         })
@@ -264,7 +305,7 @@ impl SessionIgnore {
     pub fn has_patterns(&self) -> bool {
         self.generations()
             .iter()
-            .any(|g| g.exact.num_ignores() > 0 || g.folded.num_ignores() > 0)
+            .any(|g| g.matchers.iter().any(|m| m.num_ignores() > 0))
     }
 
     /// `rel` lexically normalized and relative to the user root, or `None` when it is not
@@ -395,20 +436,40 @@ fn read_file(path: &Path, no_follow: bool) -> Result<Option<Vec<u8>>, FusorIgnor
 
 /// Compiles one generation, rooted at `user_root`: the user's file first, then the repo's,
 /// which outranks it as a repo's ignore file outranks `core.excludesFile`.
-fn compile(user_root: &Path, sources: Sources) -> Generation {
-    let build = |icase: bool| {
+///
+/// With `adding_only` the two files are compiled apart, the repo's without its `!` lines, and
+/// a path is listed when either lists it: whatever the repo's file holds, every path the
+/// user's file lists alone is still listed.
+fn compile(user_root: &Path, sources: Sources, adding_only: bool) -> Generation {
+    // Each file with whether its `!` lines are read.
+    type Files<'a> = [(&'a Option<Vec<u8>>, bool)];
+    let build = |icase: bool, files: &Files| {
         let mut b = GitignoreBuilder::new(rule_text(user_root.as_os_str().as_bytes()));
         let _ = b.case_insensitive(icase);
-        for data in [&sources.user, &sources.repo].into_iter().flatten() {
-            add_rules(&mut b, data, true);
+        for (data, negations) in files {
+            if let Some(data) = data {
+                add_rules(&mut b, data, *negations);
+            }
         }
         b.build().unwrap_or_else(|_| Gitignore::empty())
     };
-    Generation {
-        exact: build(false),
-        folded: build(true),
-        sources,
-    }
+    let both = |files: &Files| [build(false, files), build(true, files)];
+    let matchers = if adding_only {
+        let own = both(&[(&sources.user, true)]);
+        let added = both(&[(&sources.repo, false)]);
+        own.into_iter().chain(added).collect()
+    } else {
+        both(&[(&sources.user, true), (&sources.repo, true)]).into()
+    };
+    Generation { sources, matchers }
+}
+
+/// How many lines of `data` are negations, as [`add_rules`] reads them.
+fn negations(data: &[u8]) -> usize {
+    let data = data.strip_prefix("\u{feff}".as_bytes()).unwrap_or(data);
+    data.split(|c| *c == b'\n')
+        .filter(|line| line.starts_with(b"!"))
+        .count()
 }
 
 /// The tracked paths of `at` a task or gate checkout leaves out (Ruling S13): every path
