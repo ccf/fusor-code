@@ -4,29 +4,29 @@
 
 **Base commit:** `503264b` on `main` (the merge of pull request 194, the sign-in track's part 4c). The plan was first written at `cb13457`, before 4c merged, and re-based after its review. Every reference into a file 4c changed was read again at `503264b`; the others were read at `cb13457`, and 4c did not touch them.
 
-**Reviewed once.** An independent review asked for changes: six larger findings and four smaller ones. All ten are folded in below, and the rulings are under "Decided with this plan, shown to the owner". The text they changed has not had a review of its own.
+**Reviewed once.** An independent review asked for changes: six larger findings and four smaller ones. All ten are folded in below, and the rulings are under "Decided with this plan, shown to the owner". The text they changed has not had a review of its own. The review bot then left three findings on the pull request. All three were real, each named a class, and each class was swept through every part: D30 to D32, "What a choice cancels" and "What is true after a failure" hold the results, and rulings 23 to 25 the reasons.
 
 **What step 3 is.** Until now only the lead can change in a running session. Step 3 lets a person change the sidekick, and choose a fusion, which sets both. It adds the list of fusions with a range bar for each, the count of tokens the bar is drawn from, the screen that lists sidekicks, the question asked before the sidekick's work is sent somewhere new, and the rules for tasks that are running, waiting or paused when the sidekick changes.
 
-**Step 3 is split in eleven parts.** An honest count is about 8,800 changed lines, tests included, before the usual overrun, and about 12,300 with it. About 2,350 of the 8,800 are code and about 6,400 are tests. The review's fixes added about 1,000 of them. Each part is one pull request, but 3f, which is two: its Task 12 first, then its Task 13. Each builds and passes alone, on the merge commit of the part before it.
+**Step 3 is split in eleven parts.** An honest count is about 9,250 changed lines, tests included, before the usual overrun, and about 12,950 with it. About 2,420 of the 9,250 are code and about 6,830 are tests. The review's fixes added about 1,000 of them, and the bot's three findings about 480 more. Each part is one pull request, but 3e, 3f and 3g, which are two each: the part's first task, then its second. Each builds and passes alone, on the merge commit of the part before it.
 
 | Part | What | Code | Tests | Total | With the usual overrun |
 | --- | --- | --- | --- | --- | --- |
-| 3a | The table of fusions. The usage tally, fed by every session. One paragraph in the sign-in plan | about 290 | about 510 | about 800 | about 1,120 |
+| 3a | The table of fusions. The usage tally, fed by every session. One paragraph in the sign-in plan | about 295 | about 555 | about 850 | about 1,190 |
 | 3b | The starting sidekick's record, and its one new line in a `stream-json` run. The tally rebuilt at a resume | about 165 | about 690 | about 855 | about 1,195 |
-| 3c | The supervisor's sidekick can be replaced; the destination guard; the client; delegation reopened by a change | about 185 | about 580 | about 765 | about 1,070 |
-| 3d | Each task's own model; the record; effort and its re-tuning; the counts of tasks | about 125 | about 620 | about 745 | about 1,045 |
-| 3e | Waiting and paused tasks restart on the new sidekick, and the lead is told | about 155 | about 795 | about 950 | about 1,330 |
+| 3c | The supervisor's sidekick can be replaced; the destination guard; the client; delegation reopened by a change | about 195 | about 580 | about 775 | about 1,085 |
+| 3d | Each task's own model; the record; effort and its re-tuning; the counts of tasks | about 125 | about 740 | about 865 | about 1,210 |
+| 3e | Waiting and paused tasks restart on the new sidekick, and the lead is told | about 180 | about 855 | about 1,035 | about 1,450, as two pull requests: about 210 and about 1,240 |
 | 3f | The bar as functions (Task 12). The pair on the status line and in `/status`; the sidekick's effort follows the lead (Task 13) | about 345 | about 665 | about 1,010 | about 1,415, as two pull requests: about 530 and about 880 |
-| 3g | `/model sidekick NAME`, its question, its note with the rates, the note at a resume | about 300 | about 610 | about 910 | about 1,275 |
-| 3h | Select sidekick, opened by `/model sidekick`; the allowance marks | about 130 | about 350 | about 480 | about 670 |
-| 3i | Choosing a fusion by typing; the question for two models, in its own area | about 245 | about 600 | about 845 | about 1,185 |
-| 3j | Select fusion and its rows; the three screens joined | about 220 | about 560 | about 780 | about 1,090 |
+| 3g | `/model sidekick NAME`, its question, its note with the rates, the note at a resume | about 315 | about 685 | about 1,000 | about 1,400, as two pull requests: about 460 and about 940 |
+| 3h | Select sidekick, opened by `/model sidekick`; the allowance marks | about 130 | about 360 | about 490 | about 685 |
+| 3i | Choosing a fusion by typing; the question for two models, in its own area | about 260 | about 670 | about 930 | about 1,300 |
+| 3j | Select fusion and its rows; the three screens joined | about 220 | about 600 | about 820 | about 1,150 |
 | 3k | The range bar in the rows; the narrow layouts; a real terminal | about 190 | about 440 | about 630 | about 880 |
 
-- **How tests are counted.** A test of a pure function takes 15 to 30 lines here. A test that runs a scripted session takes 35 to 50. A test that starts a supervisor takes 45 to 70. A chat test takes 30 to 50. The test columns use those sizes and the lists below: 147 new tests in all, and one existing test changed. The review's fixes added 17 and took one out.
+- **How tests are counted.** A test of a pure function takes 15 to 30 lines here. A test that runs a scripted session takes 35 to 50. A test that starts a supervisor takes 45 to 70. A chat test takes 30 to 50. The test columns use those sizes and the lists below: 155 new tests in all, and one existing test changed. The review's fixes added 17 and took one out. The bot's three findings added 8, and new cases in four tests that were already listed.
 - **The last column** adds 40 per cent. Earlier parts of this work came in 30 to 50 per cent over.
-- **The stop.** No pull request should pass about 1,300 changed lines. A builder whose part passes it stops and reports. The builder does not trim tests to fit. 3f would pass it as one pull request, so it is two from the start: Task 12, then Task 13. 3e reaches it with the usual overrun, and 3g is near. 3e's seam is between Task 10 and Task 11: the machine's new event alone is sent by nothing, so Task 10 can merge first, and the builder of 3e splits there as soon as its count nears the stop. 3g's is between Task 14 and Task 15: after Task 14 the question can be about a sidekick and nothing opens it.
+- **The stop.** No pull request should pass about 1,300 changed lines. A builder whose part passes it stops and reports. The builder does not trim tests to fit. Three parts would pass it as one pull request, so each is two from the start. 3f: Task 12, then Task 13. 3e: Task 10, then Task 11; the machine's new event alone is sent by nothing, so Task 10 merges first. 3g: Task 14, then Task 15; after Task 14 the question can be about a sidekick and nothing opens it. 3i reaches the stop with the usual overrun. Its seam is inside Task 19: the pair's rows, its area and its short form in `models.rs`, with their tests on the row function and on `layout`, can merge first, with nothing that opens them. The builder of 3i splits there as soon as its count nears the stop.
 - **What can be built ahead.** Task 12 of 3f, the bar's functions, reads nothing of the supervisor or the chat. It can be built and merged at any time after 3a, while 3b to 3e are built. It was marked so when 3c to 3k all waited for the sign-in track's 4c; 4c has merged since, and Task 12 still need not wait for the supervisor's parts.
 
 **Between the parts.** Every part leaves a session that works and says the truth.
@@ -138,8 +138,8 @@ Each part's reviewer checks are worded against "this part's base": the commit of
 - **D2. A pair with no slug is still a fusion on screen.** It is shown as its two names joined by the spark, with the note `custom`. Its typed form is two model names joined by `+`. Reason: a person can reach any pair by changing one model at a time, and the pair in use must have a row for its mark.
 - **D3. What Select fusion lists.** A bundled fusion, when: neither model is in `SUPERSEDED` (`models.rs:74` to `77`); both have a price row; and both providers are usable (`Controls::usable`, `commands.rs:56`). Then the pair in use, first, when no listed row is it. Nothing else. A fusion left out can still be typed, and the refusal says what it lacks. Reason: correction 1.
 - **D4. The usage tally is keyed by the pair.** A key is the lead's full reference and the sidekick's, or none. Each entry holds two sides, lead and sidekick. A side holds tokens and their cost at list prices. Reason: the spec's "a fusion's usage is its own entry".
-- **D5. The tally hangs on the session's top meter.** `SpendMeter::with_tally` makes that meter. `SpendMeter::tally` walks up the chain to it, as `mark_plan` walks. Reason: correction 10.
-- **D6. Who tells the tally which pair is in effect.** The lead's session sets the lead: when it opens and at each change of model. Launch sets the sidekick when delegation starts, and the supervisor sets it at each change. A lead request is filed under the lead's own model and the sidekick set then. A sidekick request is filed under the lead set then and its own model. Reason: each side knows only its own model.
+- **D5. The tally hangs on the session's top meter.** `SpendMeter::with_tally` makes that meter. `SpendMeter::tally` walks up the chain to it, as `mark_plan` walks. A tally is made with its lead, so there is no tally with no lead (D32). Reason: correction 10.
+- **D6. Who tells the tally which pair is in effect.** Launch names the lead when it makes the tally, before anything can run. The lead's session sets the lead again when it opens, and after the record of each change of model is written. Launch sets the sidekick when delegation starts, and the supervisor sets it at each change. A lead request is filed under the lead's own model and the sidekick set then. A sidekick request is filed under the lead set then and its own model. Reason: each side knows only its own model.
 - **D7. The sidekick's model lives in the supervisor, behind a lock.** `Supervisor.sidekick` becomes `Mutex<SidekickConfig>`. `keep_remote` moves to a field of its own, so every read of the old field stops compiling and is looked at. An attempt reads the model, the effort and the cache intent once, under the state lock, in the block that marks its session live, and writes `Task.model` there. Its client is taken later, for that model's provider. Reason: an attempt that has started must finish on what it started with, and a task counted as in progress must already hold the model it will run on.
 - **D8. A new destination for the sidekick is any destination other than the sidekick's now.** It is so even when the lead is already sent there. The question for it is never skipped. Reason: a sidekick sends task briefs and the files they name, which is other data than the lead's conversation; and the supervisor can hold this rule alone, without knowing where the lead is.
 - **D9. The supervisor refuses what was not confirmed.** `SidekickChange.confirmed` is the person's answer to the chat's question. A change whose destination is not the sidekick's now, and which is not confirmed, is refused and nothing changes. Reason: the rule the session holds for the lead (`session.rs:883`).
@@ -163,11 +163,14 @@ Each part's reviewer checks are worded against "this part's base": the commit of
 - **D22. A restart by a sidekick change resets the "once more" counters and the count of limit waits, and uses no attempt.** Reason: the spec's "a new attempt that uses none of the attempt limit"; each needs a person's change, so the count stays bounded.
 - **D23. Which pauses a change removes.** `rate_limited` and `retired_model`: when the new sidekick is another model than the task's. `spend_cap`, `credits_exhausted`, `auth`, `sign_in_ended` and `plan_limit`: when it is at another provider. Any other class: never. Reason: the spec's two lists; a class outside them is not a property of the model or the account.
 - **D24. The fusion's note column.** `via OpenRouter` when both models run there and another listed row has the same two names; `custom` for a pair with no slug. The spec's `default` note is not drawn in step 3. Reason: the pair a new session starts with comes from `lead.model` and `sidekick.model` when the settings name them, and from `default_pairing` only when they do not, so a mark on `default_pairing`'s pair can be false. Step 4 owns those settings and adds the mark with them. The person's own slugs are step 4's too.
-- **D25. One answer applies the sidekick first, then the lead.** For a fusion both clients are built before either change is asked for. Reason: the supervisor can refuse; the lead's handle, once the price and the client are known, cannot. So a refusal leaves nothing half done.
+- **D25. One answer applies the sidekick first, then the lead.** For a fusion both clients are built before either change is asked for. Reason: the supervisor can refuse; the lead's handle, once the price and the client are known, cannot. So a refusal leaves nothing half done. A sidekick's half that is refused, or that stops the supervisor, ends the pick: the lead's half is not asked for (D31).
 - **D26. The lead is told what a change does to its tasks.** One runtime event for each task a change restarts, so the lead does not also do that work itself. One `delegation` event when a change makes the plan-stop refusal pass, in the words the sign-in track's part 4c uses. Reason: the lead was told that a paused task keeps its state and that new tasks are refused; a change that makes either untrue must say so.
 - **D27. A resume says when the sidekick's destination is not the log's last.** One note, as the lead's `moved_note` (`fusor-tui/src/resume.rs:53`). Reason: until step 4 a resume starts on the launch's sidekick, and restored tasks start there at once.
 - **D28. The note of a sidekick's change gives both models' list rates.** Reason: a change inside a destination with no task is not asked about, and it can be to a model at 80 times the rate.
 - **D29. The question for two models has its own area, of up to 14 rows.** Reason: in the lead's 10 rows it fits only with every blank row dropped, and one wrapped row sends it to its short form.
+- **D30. A choice names the whole state the person wants, for the models it names.** Anything waiting that disagrees with it is cancelled, and the person is told. A shortcut that finds those models already in use still does this. One thing can wait: a change of the lead that the session has yet to make. So a pick of two models cancels a waiting change to any other lead, also when the pick's lead is the lead in use. A choice of the sidekick alone names no lead, and leaves a waiting change of the lead waiting. "What a choice cancels" has each case. Reason: after `/model opus+haiku` a person expects Opus 5.5 and Haiku 5.5, not a change to Fable 5.2 at the next turn.
+- **D31. A change in several steps says what is true after each failure.** A refusal changes nothing. One failure is not a refusal: the sidekick is changed, and then a restart's journal write fails and stops the supervisor. `change` then returns that the change was made and the supervisor stopped. No task is restarted, no event tells the lead of a restart or of open delegation, and the person's note says the supervisor stopped. "What is true after a failure" has every multi-step change of this plan. Reason: each move appends to the journal (`move_locked`, `supervisor.rs:1085` to `1123`), and a failed append stops the supervisor (`append`, lines 995 to 1013).
+- **D32. A tally always has a lead.** `Tally::new` takes it, and launch passes the launch's lead where it makes the meter, before delegation starts. Reason: a resume starts the restored tasks' drivers inside `Supervisor::resume` (`fusor-supervisor/src/resume.rs:226` to `229`), which launch calls before the lead's session exists (`headless.rs:817` to `821`; the chat opens the session later, `fusor-tui/src/lib.rs:694`). A sidekick request is filed under the lead set then, so a tally that waited for the lead's session would drop a restored task's first requests.
 
 ## Decided with this plan, shown to the owner
 
@@ -203,6 +206,12 @@ Twenty-two points went to the lead with this plan: the planner's eight, and four
 20. **The question for two models has an area of up to 14 rows** (D29). Its short forms keep both destination rows to the last, and where they cannot both be shown with the title and the answer row, Enter and `c` are not taken. Reason: the merged rule for the lead's warning, applied to two destinations.
 21. **Task 12 of 3f can be built ahead**, before the sign-in track's 4c merged and before 3c to 3e. Reason: nine pull requests were serial behind 4c, and this one need not be. 4c has merged since; the task still does not wait for the supervisor's parts.
 22. **Parts 3c to 3e say plainly who runs the supervisor's tests.** The builder cannot run them; the integrator does. The builder keeps each such test small and lists them. Reason: about 2,000 lines of concurrency tests are written by a builder who cannot run them, and a small test that fails is cheap to put right.
+
+**From the review bot's three findings on the pull request.** All three were real. The fixes are the planner's, and the owner sees them with this revision.
+
+23. **A choice cancels what waits and disagrees with it** (D30). A pick of two models goes through `request_change` whenever its lead is not the lead on screen or another lead's change waits, and `fusion: already NAME` is said only when nothing waits. The class was every shortcut that answers `already` or does nothing: "What a choice cancels" lists each and what it cancels. Reason: both shortcuts left a different lead's change queued.
+24. **The tally is made with its lead** (D32), and the lead's own change sets the tally after its record is written. The class was every moment usage can arrive with no lead or no sidekick in effect: "When usage arrives" under "The usage tally" lists each. Reason: a restored task could finish a request before the lead's session opened, and `add` dropped it.
+25. **A change that fails part way says what is true** (D31). Step 8 of the sidekick's change moves every task first and wakes none until every move is journalled. A failed move leaves the sidekick changed and the supervisor stopped, and `change` returns exactly that. The class was every change in several steps: "What is true after a failure" lists each. Reason: the plan promised that steps 7 and 8 could not fail, and a journal write can.
 
 ## The design the parts share
 
@@ -274,8 +283,10 @@ pub fn tokens(usage: &Usage) -> u64;
 pub struct Tally { /* a mutex over the two models in effect and a map */ }
 
 impl Tally {
-    pub fn new() -> Self;
+    /// A tally is made with its lead: there is none without one.
+    pub fn new(lead: &ModelRef) -> Self;
     pub fn set_lead(&self, model: &ModelRef);
+    pub fn lead(&self) -> ModelRef;
     pub fn set_sidekick(&self, model: Option<&ModelRef>);
     pub fn sidekick(&self) -> Option<ModelRef>;
     pub fn add(&self, role: AgentRole, model: &ModelRef, usage: &Usage, list_usd: Option<Decimal>);
@@ -293,7 +304,7 @@ impl Tally {
 - The **share** is `sidekick.tokens` over the same total.
 - It follows that the blended rate is the mean of the two sides' own rates (cost over tokens), weighted by tokens. A test holds it.
 
-**How a request is filed.** `add` for a lead's request uses the key (that model, the sidekick set now) and adds to the entry's lead side. For a sidekick's request it uses the key (the lead set now, that model) and the sidekick side; with no lead set it adds nothing. `list_usd` of `None` sets `unpriced`. `pair` returns the entry for one lead and one sidekick. A lead with no sidekick has entries of its own, which no fusion reads.
+**How a request is filed.** `add` for a lead's request uses the key (that model, the sidekick set now) and adds to the entry's lead side. For a sidekick's request it uses the key (the lead set now, that model) and the sidekick side. The model is the request's own, the one its session runs on, and never the sidekick in effect. A lead is always set (D32). `list_usd` of `None` sets `unpriced`. `pair` returns the entry for one lead and one sidekick. A lead with no sidekick has entries of its own, which no fusion reads.
 
 **The meter.** `SpendMeter` (`meter.rs:11` to `14`) gains `tally: Option<Arc<Tally>>`, `with_tally(limit, tally)` for a top meter, and `tally(&self) -> Option<&Arc<Tally>>`, which returns its own or its parent's. `new` sets none. `charge`, `spent`, `exhausted`, `limit` and `raise` never read it.
 
@@ -302,13 +313,26 @@ impl Tally {
 - `fn tally(&self, usage: &Usage, list: Decimal)`: when the meter has a tally, `add(self.cfg.role, &self.cfg.model, usage, Some(list))`.
 - A call beside each charge, with the `turn_cost` already computed there: lines 1230, 1335, 1404, 1681 and 1701. At line 1230 the code is inside a closure that holds `meter` and reads `self.cfg`; it calls the meter's tally directly.
 - In `open`, after the price is found (line 614): a session whose role is lead calls `set_lead(&cfg.model)`.
-- In `switch_model`, after the model is replaced (line 990): the same.
+- In `switch_model`, after the record of the change is written (lines 1012 to 1021) and before the event is shown: the same. It is not set where the model is replaced (line 990): a record that cannot be written returns the store's error from there, and the tally must not name a lead the log does not.
 
 A session whose meter has no tally does nothing new.
 
-**Launch.** `launch.rs:587` becomes `SpendMeter::with_tally(budget, Arc::new(Tally::new()))`. Where launch knows whether the sidekick is active (line 651), it calls `set_sidekick` with the launch's sidekick when delegation is on, and with none when it is off. `Launch.meter` is the same meter as before, so `-p` and the chat reach the tally through it.
+**Launch.** `launch.rs:587` becomes `SpendMeter::with_tally(budget, Arc::new(Tally::new(&cfg.model)))`. `cfg.model` is the launch's lead, and nothing assigns it after that line. So the tally names the lead before `start_delegation` runs (line 639), and so before a resume starts a restored task's driver (D32). Where launch knows whether the sidekick is active (line 651), it calls `set_sidekick` with the launch's sidekick when delegation is on, and with none when it is off. `Launch.meter` is the same meter as before, so `-p` and the chat reach the tally through it.
 
 **The chat.** It reads `app.status.meter` at each draw and asks its tally for the pair it is drawing. It stores no figure.
+
+**When usage arrives.** Every moment a request can report usage, and what the tally then holds:
+
+| When | The lead in effect | The sidekick in effect | Where the request is filed |
+| --- | --- | --- | --- |
+| A restored task's request, before the lead's session opens | The launch's, from `Tally::new` | None yet: launch sets it at line 651, after delegation has started | (the launch's lead, the task's own model). A sidekick's request never reads the sidekick in effect |
+| A resume that does not delegate | The launch's | None, for the whole run | No supervisor starts, so no sidekick's request arrives. A lead's request is filed under the lead alone |
+| A task still running on the old sidekick after a change | The lead set then | The new sidekick | (the lead set then, the task's own model): the old pair. The lead's requests go to the new pair meanwhile |
+| Between a sidekick change's record and its effect | The lead set then | The old one, until step 7 | Both are done under the supervisor's state lock, which no session's request takes. A lead's request that finishes in between is filed under the old pair ("Noted, not fixed") |
+| Between a lead change's effect and its record | The old one, until the record is written | The sidekick set then | The lead's session sends no request in between. A sidekick's request that finishes in between is filed under the old lead, as the log has it then |
+| A lead's request with delegation off, or after the supervisor stopped | The lead in use | None with delegation off; the last one set after a stop | Under the lead alone, or the pair in use |
+
+No request is dropped in any row. What can differ between the live tally and one rebuilt from the logs is under "Noted, not fixed".
 
 ### The starting record, and a resume
 
@@ -321,7 +345,7 @@ It is written by a new session and by every resume that delegates, whatever the 
 **The rebuild.** `Tally::replay(&self, lead: &[LogRecord], children: &[Vec<LogRecord>], prices: &PriceTable)` in `tally.rs` fills an empty tally:
 
 - It walks the lead's log in order, with two models of its own: the lead and the sidekick at that point of the log. `SessionStarted`, `SessionResumed` and a lead `model_switch` set the lead. A sidekick `model_switch` sets the sidekick, and `SessionResumed` clears it. A `ModelTurn`, and a `ProviderError` with usage, is added as a lead request under the two set then.
-- It never sets the tally's own lead or sidekick in effect. They are as it found them: none, in a tally just made. So nothing the log's last run used stays in effect after a replay.
+- It never sets the tally's own lead or sidekick in effect. They are as it found them: the launch's lead and no sidekick, in a tally just made. So nothing the log's last run used stays in effect after a replay.
 - It keeps the times of the lead's changes: each record's `ts` (`fusor-store/src/log.rs:16`).
 - It walks each child log. The child's own model is its `SessionStarted` meta's. Each of its `ModelTurn` and usage-bearing `ProviderError` records is added as a sidekick request, under the lead that was set at the record's `ts`.
 - **The cost of a record.** A metered `ModelTurn` counts its logged `cost_usd`. A failed attempt with usage counts `turn_cost` at its model's row. A record marked `billing: plan` counts `turn_cost` at its model's row, never its logged 0. A record whose model has no row counts as unpriced.
@@ -366,8 +390,19 @@ pub struct TaskCounts {
     pub stays: u32,
 }
 
+/// A refusal: nothing changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeRefused { Unconfirmed, NoClient, WrongClient, NoPrice(String), Stopped(String), Ending, Journal(String) }
+
+/// A change that was made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// What the change found. With `stopped` set, no task was restarted.
+    pub tasks: TaskCounts,
+    /// The supervisor stopped while the change restarted tasks: its reason. The sidekick
+    /// is changed all the same.
+    pub stopped: Option<String>,
+}
 
 /// What the chat changes the sidekick through.
 pub trait Sidekicks: Send + Sync {
@@ -376,8 +411,9 @@ pub trait Sidekicks: Send + Sync {
     fn effort(&self) -> Effort;
     /// What a change to `next` would find.
     fn tasks(&self, next: &ModelRef) -> TaskCounts;
-    /// Changes the sidekick for attempts that start from now. Returns what it found.
-    fn change(&self, change: SidekickChange) -> Result<TaskCounts, ChangeRefused>;
+    /// Changes the sidekick for attempts that start from now. Returns what it found, and
+    /// whether the supervisor stopped while restarting tasks.
+    fn change(&self, change: SidekickChange) -> Result<Changed, ChangeRefused>;
     /// Sets the effort of attempts that start from now, for a lead that changed under the
     /// same sidekick. It changes nothing else, writes no record and restarts nothing.
     fn tune(&self, effort: Effort);
@@ -386,24 +422,29 @@ pub trait Sidekicks: Send + Sync {
 impl Sidekicks for Supervisor { .. }
 ```
 
-`ChangeRefused` has a `Display` that is the sentence to show. `lib.rs` exports the four names.
+`ChangeRefused` has a `Display` that is the sentence to show. `lib.rs` exports the five names.
 
-**`change`, in this order, all under the state lock.** Steps 1 to 6 can refuse, and change nothing. Steps 7 and 8 cannot fail.
+**`change`, in this order, all under the state lock.** Steps 1 to 6 can refuse, and a refusal changes nothing. Step 7 cannot fail: it writes to memory only. Step 8 can fail, after the change is made, and that is not a refusal: `change` then returns `Ok` with `stopped` set (D31).
 
 1. The supervisor has stopped (`State.stopped`): `Stopped`. The run is ending (`st.end.ending`): `Ending`.
-2. The model is the sidekick now: return the counts; nothing changes.
+2. The model is the sidekick now: return the counts, with nothing stopped; nothing changes. Nothing of the sidekick ever waits in the supervisor, so this shortcut has nothing to cancel (D30).
 3. The model has no price row in the supervisor's table: `NoPrice`.
 4. `Destination::of(&change.model)` is not `Destination::of` the sidekick now, and `confirmed` is false: `Unconfirmed`.
 5. The client is checked, and not yet installed. The map has one for the model's provider: it will be used, whatever was given (D11). Else a client was given and its `id()` is the model's provider: it will be installed. Else none was given: `NoClient`. Else: `WrongClient`.
 6. The record is appended to the lead's log, with the lead's lock the supervisor holds (`Supervisor.lead`, `supervisor.rs:282`): `model_switch { role: sidekick, from, to, fusion, profile, prompt_tokens: 0, confirmed }`. A failed write is `Journal`, and nothing has changed: not the map, not the config. The store serialises appends from any thread (`fusor-store/src/log.rs:37` to `41`).
-7. The changes. A client to install is wrapped in the secret scan, as every client is (`supervisor.rs:601` to `609`), and put in the map. The config is replaced: model, effort, cache intent. The tally's sidekick is set. Then the lead is told when delegation has opened (below).
-8. The restarts of part 3e, with one event for the lead for each.
+7. The changes, all in memory. A client to install is wrapped in the secret scan, as every client is (`supervisor.rs:601` to `609`), and put in the map. The config is replaced: model, effort, cache intent. The tally's sidekick is set. Whether delegation has opened is worked out here (below), and its event is not queued yet.
+8. The restarts of part 3e, in two passes.
+   - **The moves.** Each task to restart is moved by `SidekickChanged`, which appends its `TaskMoved` to the journal. Nothing else is done to any task in this pass: no pause is cleared, no note is set, no task is woken and no driver is started.
+   - **A move fails.** A failed append has already stopped the supervisor (`append`, `supervisor.rs:995` to `1013`): every live task is cancelled and parked, and the lead has the supervisor's own `supervisor_stopped` event (`stop_locked`, lines 1018 to 1047). `change` moves no further task, runs no second pass, queues no event of its own, and returns `Ok(Changed { stopped: Some(reason), .. })`, with `waiting` and `restarts` at 0. A move that fails for another reason, which the checks under the same lock rule out, leaves that one task as it was and the pass goes on.
+   - **Every move is journalled.** Only then the second pass: for each moved task, the rest of its restart as 3e has it. Then the lead's events are queued: the `delegation` event of step 7 when delegation opened, then one event for each restarted task.
+
+So the lead is never told that a task runs again, or that new tasks are accepted, by a change that stopped the supervisor. "What is true after a failure" says what stands then.
 
 **`tune`** takes the state lock, then the sidekick's. It sets the effort and nothing else. It does nothing once the supervisor has stopped. It appends no record: the lead's own record, written when the lead's change takes effect, carries the new pair's profile.
 
 **What the lead is told** (D26). The sign-in track's part 4c sends the lead two texts this step must agree with (`supervisor.rs:2062` to `2072`, `plan_access.rs:214` to `218`). When a provider pauses a task: `the sidekick's provider paused the run (CLASS), an error only a person can fix; the task keeps its state`, with `. New tasks are refused until the person acts: Delegate start, and TaskReview rebrief and split. You may cancel this task and do the work yourself.` after it when a plan stop closed delegation. When the person acts: `<fusor_event kind="delegation" status="open">`, `the person acted: new tasks are accepted again`, and a note after it. A change of the sidekick can make both untrue, so it says so, in the same forms.
 
-- **Delegation opened by a change.** 4c refuses a new task while a plan stop stands and the sidekick's provider is on the plan (`plan_refusal`, `plan_access.rs:107`). A change to a model at a provider that is not on the plan makes that check pass. So `change` calls `plan_refusal` before step 7's replacement and after it. When it refused before and passes after, `change` queues 4c's event through `delegation_open`, with the note `, on the sidekick REF.` and REF the new model's `provider:model`. In part 3c a task paused by a plan cause stays paused, so the note then ends as 4c's own does: ` A paused task stays paused; cancel it and delegate again to redo its work.` Part 3e restarts such a task and takes that sentence out. `delegation_open` (`plan_access.rs:214`) is private to its file today; 3c makes it visible to the crate.
+- **Delegation opened by a change.** 4c refuses a new task while a plan stop stands and the sidekick's provider is on the plan (`plan_refusal`, `plan_access.rs:107`). A change to a model at a provider that is not on the plan makes that check pass. So `change` calls `plan_refusal` before step 7's replacement and after it. When it refused before and passes after, `change` queues 4c's event through `delegation_open`, at the end of step 8 and only when no move failed, with the note `, on the sidekick REF.` and REF the new model's `provider:model`. In part 3c a task paused by a plan cause stays paused, so the note then ends as 4c's own does: ` A paused task stays paused; cancel it and delegate again to redo its work.` Part 3e restarts such a task and takes that sentence out. `delegation_open` (`plan_access.rs:214`) is private to its file today; 3c makes it visible to the crate.
 - **What the change does not touch.** The plan stop itself. `PlanState.closed` still lists the cause, and so does `plan_stops()`, because the cause still stands for the plan's provider. A change back to a model there makes the refusal stand again. No event says so: the refusal's own text tells the lead when it next delegates, as it tells any lead.
 - **A restarted task** (3e). One event for each: `<fusor_event kind="task" task="ID" state="running" status="restarted">`, then `the person changed the sidekick's model: the task runs again, as a new attempt on REF. Do not do its work yourself; its result comes as usual`, then the closing tag. The state is `events::state_name`'s. `restarted` is a new value of `status`; nothing in the workspace reads that attribute but the lead. A task that stays paused gets no event: what the lead was told of it is still so.
 
@@ -429,6 +470,52 @@ Three things hold it, as three hold the lead's.
 
 `as now` is said of the sidekick only when its destination is the sidekick's now.
 
+### What a choice cancels
+
+**The rule** (D30). A choice names the whole state the person wants, for the models it names. Anything waiting that disagrees with it is cancelled, and the person is told. A shortcut that finds those models already in use still does this.
+
+**What can wait.** One thing: a change of the lead that the session has yet to make, read by `Controls::waiting` (`commands.rs:51`). It is never the lead on screen: `waiting` leaves that out. A change of the sidekick is made at the answer or refused, so nothing of the sidekick ever waits.
+
+**How a waiting change is cancelled.** Today's way, and no other: `request_change` asks for the lead on screen (`commands.rs:285`). The session drops a request for the model it is on (`session.rs:873` to `876`), and the note reads `model: staying on anthropic:claude-opus-5-5; the change to anthropic:claude-fable-5-2 is cancelled` (`commands.rs:354` to `355`). A cancel is passed `Change::Skipped`: it sends nothing anywhere, so it needs no answer. From 3f that place also tunes the sidekick for the lead that stays.
+
+| The choice | What it names | Its shortcut | What it cancels |
+| --- | --- | --- | --- |
+| `/model NAME`, and Enter on a row of Select lead | The lead | The lead on screen: `change_model` goes straight to `request_change` (`commands.rs:254` to `256`) | A waiting change to another lead, as today. With none, `model: already REF`. The sidekick is not named and stays |
+| `/model sidekick NAME`, and Enter on a row of Select sidekick | The sidekick | The sidekick in use: `sidekick: already REF` | Nothing. It names no lead, so a waiting change of the lead still waits, and the status line still shows it. The same holds when the sidekick does change |
+| `/model SLUG`, `/model A+B`, and Enter on a row of Select fusion | Both | Both in use | A waiting change to any lead but the pick's. Both in use and a change waits: the cancel above, and its note; `fusion: already NAME` is not said. Both in use and nothing waits: `fusion: already NAME` |
+| The same, with the pick's lead in use and another sidekick | Both | The lead's half has nothing to change | The same waiting change, after the sidekick's half is made. The lead's half goes through `request_change` whenever the pick's lead is not the lead on screen, or a change waits |
+| Enter on the row marked `→` | Both | None | It asks for the waiting lead again, which replaces the waiting change with one for the same model, as typing the name twice does today |
+| `Sidekicks::change` to the sidekick in use | The sidekick | Returns the counts | Nothing: nothing waits in the supervisor, and a change to the model in use restarts no task (D23) |
+| `Sidekicks::tune` on a stopped supervisor | An effort | Does nothing | Nothing: no attempt will start |
+
+**When the cancel happens.** At the answer, not when the question opens. `apply_pair` reads `Controls::waiting` then, after the chat has drained the session's events (`lib.rs:824` to `833`). Esc on the question cancels nothing. A sidekick's half that is refused ends the pick before the lead's half, so the waiting change then still waits, and the status line shows it.
+
+**What the question shows.** Its title names the pair the person will have. A lead's half that only cancels has no rows, as a side that does not change has none. The cancel is said in the note at the answer.
+
+### What is true after a failure
+
+Every change of this plan that is made in more than one step, each point where it can fail, and what stands then (D31).
+
+| The change | Where it fails | What is true after | The person is told | The lead is told |
+| --- | --- | --- | --- | --- |
+| The sidekick: `change` | Steps 1 to 5 refuse | Nothing changed | `not switched: ` and the sentence | Nothing |
+| | Step 6: the record cannot be written | Nothing changed: not the map, the config or the tally | `not switched: ` and `Journal`'s sentence | Nothing |
+| | Step 7 | It cannot fail. It writes to memory, under the state lock that step 6 was written under. No attempt can take its snapshot between the record and the effect: the snapshot needs that lock | | |
+| | Step 8: a task's move cannot be journalled | The sidekick is changed: the record, the config, the tally and the client agree. The supervisor has stopped. No task was restarted: none was woken and no driver was started. Live tasks are parked by the stop. A move journalled before the failed one stays in the journal, and a resume replays it as it replays any Running task | `sidekick: changed to REF. Then the supervisor stopped (REASON); nothing more is delegated in this session. No task was restarted.` No `sidekick: now` note | The supervisor's `supervisor_stopped` event. No `restarted` event and no `delegation` event |
+| | The process ends between the record and the effect | The log names the new sidekick, and nothing else was kept. A resume starts on the launch's sidekick and writes its starting record, so the log is right for what follows | The note at a resume, when the destinations differ (D27) | Nothing |
+| A pick of two models: `apply_pair` | A check before either half: `Local`, the price, a client | Nothing changed. A waiting change of the lead still waits | `not switched: ` and the sentence | Nothing |
+| | The sidekick's half is refused | The same | The same | Nothing |
+| | The sidekick's half stops the supervisor | The sidekick is changed, as in the row above. The lead's half is not asked for, and a waiting change of the lead still waits | The note of that row, and `The lead stays on NAME.` after it | As in that row |
+| | The lead's half is refused by the session's handle | It can refuse only a model with no price (`queue`, `session.rs:444` to `452`), and the price and the client were checked before either half. If it refuses all the same: the sidekick's change stands | The sidekick's note, then `not switched: ` and the sentence | What the sidekick's half told it |
+| | The lead's half waits, and is then dropped or undone | The sidekick's change stands. The sidekick is tuned again for the lead that was kept | The sidekick's note said `It stays so if the lead's change is dropped.`; then the session's own note of the drop | What the sidekick's half told it |
+| A change of the lead: `switch_model` | Its record cannot be written | As today: the session has replaced the model, and the store's error ends the turn (`session.rs:1012` to `1021`). No event is shown, so the chat shows the old lead and tunes nothing. The tally still names the old lead, as the log does | The turn's error, as today | Nothing |
+| The tune after a lead's change | The supervisor has stopped | Nothing is set, and `effort` answers what it answered. `tune` writes no record, so it has no step to fail at | `/status` shows the effort in use | Nothing |
+| | The chat ends before it handles the session's event | The effort was in memory only. The next launch sets its own | Nothing | Nothing |
+| The starting record: `open` | It cannot be written | `open` returns the store's error, as it does when the start record cannot be written. No lead's session runs | Launch's error | Nothing |
+| A restart (3e) | See step 8 above | | | |
+
+`REASON` is the supervisor's own (`Stopped::message`, `supervisor.rs:204` to `209`).
+
 ### What the person is told
 
 | When | Where | Text |
@@ -439,7 +526,8 @@ Three things hold it, as three hold the lead's.
 | A fusion's question | The warning | The lead's rows as today, then `  Sidekick   Sonnet 5.5, sent to Anthropic from the next task`, or `  Sidekick   GPT-6 Luna, sent to OpenAI as now` |
 | The tasks, in either question | The warning's `Tasks` row | `2 in progress finish on GPT-6 Luna · 1 waiting restarts`. Also `1 paused restarts` and `1 stays paused`. `finish on their own models` when `TaskCounts.models` holds more than one. The title names the model they restart on. No row with no such task |
 | At the answer, a sidekick | A note | `sidekick: now anthropic:claude-haiku-5-5 for new tasks. List rates per million tokens: $0.10 in / $0.50 out; openai:gpt-6-luna was $0.10 in / $0.50 out. From the next task, task briefs and the files they name are sent to Anthropic.` Then the tasks, as sentences: `2 tasks in progress finish on GPT-6 Luna. 1 waiting task restarts on Haiku 5.5.` Inside the destination the sentence about where briefs are sent is left out. The rates are always there, asked or not (D28): from Haiku 5.5 to Fable 5.2 the note reads `$8 in / $40 out; anthropic:claude-haiku-5-5 was $0.10 in / $0.50 out`. They are `rates` of each price row (`models.rs:653`) |
-| At the answer, a fusion | Two notes | The sidekick's note, ending `It stays so if the lead's change is dropped.` when the lead's change waits; then the lead's note as today |
+| At the answer, a fusion | Two notes | The sidekick's note, ending `It stays so if the lead's change is dropped.` when the lead's change waits; then the lead's note as today. When the pick's lead is in use and another lead's change waited, the lead's note is `model: staying on REF; the change to OTHER is cancelled` (D30) |
+| A change that stopped the supervisor | A note | `sidekick: changed to anthropic:claude-haiku-5-5. Then the supervisor stopped (REASON); nothing more is delegated in this session. No task was restarted.` For a pick of two models, `The lead stays on Opus 5.5.` after it (D31) |
 | After | The status line | `Opus 5.5 ✦ Haiku 5.5`; with a lead waiting, `Opus 5.5 (Sonnet 5.5 next turn) ✦ Haiku 5.5`; `Opus 5.5 ✦ GPT-6 Luna via OpenRouter` when both run there; the lead's name alone with no sidekick |
 | After | `/status` | `fusion: Opus 5.5 ✦ Haiku 5.5 (opus+haiku)`, `sidekick: anthropic:claude-haiku-5-5 · effort high`, the profile, the blended rate, and `code goes to:` for the pair in use. While a task in progress runs on a model whose destination is not the sidekick's now, one more line: `tasks in progress still send code to: OpenAI` |
 | At a resume | A note | `this session's tasks were last sent to OpenAI (openai:gpt-6-luna). This launch sends them to Anthropic (anthropic:claude-haiku-5-5).` Only when the two destinations differ (D27) |
@@ -503,7 +591,7 @@ In fewer rows the question first drops its blank rows, as the lead's does (`mode
 
 A side that does not change has no rows: a fusion with the lead in use is the sidekick's question under the fusion's title, and one with the sidekick in use is the lead's question under it.
 
-**When it is asked.** The lead's half asks by today's rule: the change crosses, or the session has answered a request and the size is 20,000 or more (`commands.rs:266` to `267`). The sidekick's half asks when its destination is new (D8) or `tasks` finds any task. A sidekick alone asks by its half. A fusion asks when either half asks, once, with one answer. With neither, the change is made at once and the notes say so.
+**When it is asked.** The lead's half asks by today's rule: the change crosses, or the session has answered a request and the size is 20,000 or more (`commands.rs:266` to `267`). The sidekick's half asks when its destination is new (D8) or `tasks` finds any task. A sidekick alone asks by its half. A fusion asks when either half asks, once, with one answer. With neither, the change is made at once and the notes say so. A waiting change that the pick cancels asks nothing by itself: the cancel sends nothing anywhere ("What a choice cancels").
 
 **Too large.** A fusion whose lead is too large has the answer row `c compact first, then change · esc keep`, as today. The sidekick changes at the answer. The lead changes after the compaction, or is dropped, and the note at the answer has already said the sidekick stays.
 
@@ -683,7 +771,7 @@ The closure calls `profile::for_pairing` and reads the level `run_profile` chose
 | `crates/fusor-agent/src/meter.rs` | The tally on the top meter. |
 | `crates/fusor-agent/src/session.rs` | The helper and the seven lines. |
 | `crates/fusor-agent/tests/tally.rs` (new), `tests/compact.rs` | Tests. |
-| `crates/fusor-code/src/launch.rs` | The meter's tally; the sidekick set when delegation starts; one test. |
+| `crates/fusor-code/src/launch.rs` | The meter's tally, made with the launch's lead; the sidekick set when delegation starts; two tests. |
 | `docs/plans/2026-12-17-chatgpt-sign-in-step-4.md` | One paragraph, copied from Task 3. |
 
 ### Task 1: the table of fusions
@@ -709,7 +797,7 @@ The closure calls `profile::for_pairing` and reads the level `run_profile` chose
 - `tokens_are_input_every_write_tier_cached_reads_and_output`: a usage with writes in two tiers and a `thinking` count; `tokens` is the sum without `thinking`.
 - `a_request_is_filed_under_the_pair_in_effect`: with the lead A and the sidekick X set, a lead request and a sidekick request land in (A, X). After `set_lead(B)`, a sidekick request by X lands in (B, X) and (A, X) is as it was.
 - `a_sidekick_change_starts_the_new_pair_with_no_usage` (spec): after `set_sidekick(Y)`, `pair(A, Y)` is `None`, and `pair(A, X)` still holds its tokens. A request then lands in (A, Y).
-- `a_lead_with_no_sidekick_is_filed_alone`: with no sidekick set, a lead request is in no pair `pair` returns. A sidekick request with no lead set adds nothing.
+- `a_lead_with_no_sidekick_is_filed_alone`: with no sidekick set, a lead request is in no pair `pair` returns. A tally just made with the lead A answers A from `lead()`, and a sidekick request by X then lands in (A, X): no `set_lead` was called and no sidekick was set (D32).
 - `an_unpriced_request_counts_its_tokens_and_gives_no_rate` (D19): the entry is marked `unpriced`, `tokens` counts the request, and `blended` is `None`.
 - `the_tally_is_found_from_any_meter_of_the_chain`: a meter two below a top meter made `with_tally` returns that tally. A chain made with `new` returns none. `charge` and `exhausted` are as before on both.
 
@@ -730,6 +818,7 @@ The closure calls `profile::for_pairing` and reads the level `run_profile` chose
 In the test module of `crates/fusor-code/src/launch.rs`, on its `Fixture`:
 
 - `the_launch_meter_has_a_tally_and_names_the_sidekick_only_when_it_delegates`: an interactive launch in a repository: `launch.meter.tally()` is there and its `sidekick()` is the launch's sidekick. With `--no-delegate` the tally is there and has no sidekick.
+- `the_launch_names_the_tallys_lead_before_the_lead_session_opens` (D32): the lead's startup is held, which here means the test never calls `Session::new` or `Session::resume` on what launch returned. A new launch, a launch with `--no-delegate`, and a resumed launch of a session that delegated (`delegated_session`, line 1941, and `prepare_resuming`, as `a_resume_applies_the_current_mode_before_restarting_tasks` uses them, line 2022): in each, `launch.meter.tally()` answers the launch's lead from `lead()`. In the resumed one the supervisor is there, so its resume has already run. A sidekick request added to that tally then, as a restored task's session would add it, lands on the sidekick side of (the launch's lead, its model). The same request on a restored task's own session is 3d's test, where the supervisor's harness has a tally.
 
 **The paragraph for the sign-in plan.** That plan's section "Merge order with the model picker's track" covers step 2's parts only. Copy the paragraph below to the end of that section, after its line that begins `**Each part's reviewer checks are worded against "this part's base":**` and before the heading `## Decisions the spec leaves open`. Change no other line of that file.
 
@@ -764,8 +853,8 @@ The first two are the pre-commit hook (`.githooks/pre-commit`). The third is CI'
 ### How the reviewer checks 3a
 
 1. `default_pairing` and every constant of `pairing.rs` are as they were.
-2. In `session.rs` the diff is one helper and seven call lines. Each of the five sits beside a `turn_cost` that was already there, and passes that value.
-3. The tally is never read by `charge`, `exhausted` or any budget check.
+2. In `session.rs` the diff is one helper and seven call lines. Each of the five sits beside a `turn_cost` that was already there, and passes that value. The call in `switch_model` stands after the record is written.
+3. The tally is never read by `charge`, `exhausted` or any budget check. `Tally::new` takes the lead, and nothing makes a tally without one. In `launch.rs` the tally is made on the meter's own line, before `start_delegation` is called.
 4. No `SessionDeps`, `LeadConfig` or `SupervisorDeps` gained a field. No file under `crates/fusor-supervisor` is in the diff.
 5. The sign-in plan's diff is the one paragraph of Task 3, word for word, at the end of its merge-order section.
 6. Reproduce one claim: remove the tally line at `session.rs:1681` and see `every_request_that_reports_usage_is_tallied_once` fail on the failed summary's tokens.
@@ -865,13 +954,13 @@ The seven commands, with `cargo test -p fusor-agent --test tally --test resume -
 | File | Change |
 | --- | --- |
 | `crates/fusor-supervisor/tests/sidekick.rs` (new) | The pin, then this part's tests. |
-| `crates/fusor-supervisor/src/sidekick.rs` (new) | `SidekickChange`, `TaskCounts`, `ChangeRefused`, `Sidekicks`, and its `impl` for `Supervisor`. |
+| `crates/fusor-supervisor/src/sidekick.rs` (new) | `SidekickChange`, `TaskCounts`, `ChangeRefused`, `Changed`, `Sidekicks`, and its `impl` for `Supervisor`. |
 | `crates/fusor-supervisor/src/lib.rs` | The module and its exports. |
 | `crates/fusor-supervisor/src/supervisor.rs` | `sidekick: Mutex<SidekickConfig>`; `keep_remote: bool`; the reads; the snapshot in `run_sidekick`. |
 | `crates/fusor-supervisor/src/end_run.rs` | Line 514 reads the new `keep_remote`. |
 | `crates/fusor-supervisor/src/plan_access.rs` | 4c's two reads of the model go through the lock. `delegation_open` becomes `pub(crate)`. |
 
-`SidekickConfig` and `SupervisorDeps` are not changed, so none of their literals is. In this part `change` does steps 1 to 5 and 7 of "The supervisor's sidekick", less the tally. Step 7's event for delegation is in this part. Step 6, the tally, `tune` and `tasks` are 3d's. Step 8 is 3e's. Until 3d, `tasks` returns the default and `tune` does nothing; `effort` is built here.
+`SidekickConfig` and `SupervisorDeps` are not changed, so none of their literals is. In this part `change` does steps 1 to 5 and 7 of "The supervisor's sidekick", less the tally. Step 7's event for delegation is in this part. Step 6, the tally, `tune` and `tasks` are 3d's. Step 8 is 3e's. Until 3d, `tasks` returns the default and `tune` does nothing; `effort` is built here. `Changed.stopped` is always none until 3e: nothing in `change` writes to the journal before then. The `delegation` event is queued at the end of `change`, where 3e will put its restarts before it can be reached.
 
 ### Task 6: pin what an attempt runs on
 
@@ -934,7 +1023,7 @@ The seven commands, with `cargo build -p fusor-supervisor --tests` in place of t
 | `crates/fusor-supervisor/src/supervisor.rs` | The claim's literal (line 1424 region); `run_sidekick` sets it; `task_rows` reads it. |
 | `crates/fusor-supervisor/src/resume.rs` | A restored task takes its last session's model (lines 421 to 427). |
 | `crates/fusor-supervisor/src/sidekick.rs` | The record; the tally; `tasks`; `tune`. |
-| `crates/fusor-supervisor/tests/sidekick.rs`, `tests/resume.rs` | Tests. |
+| `crates/fusor-supervisor/tests/sidekick.rs`, `tests/resume.rs`, `tests/common/mod.rs` | Tests; the harness can be given a session meter made `with_tally`. |
 | `crates/fusor-tui/src/panel/tests.rs` | One test. |
 | `crates/fusor-code/src/stats.rs` | One test in its test module. No other change. |
 
@@ -966,7 +1055,12 @@ The seven commands, with `cargo build -p fusor-supervisor --tests` in place of t
 - `limits_and_routing_stay_as_launched_after_a_switch` (spec): after a change, a brief the launch's routing keeps on the lead is still advised against, and the attempt limit is still the launch's: the task goes to Takeover after the same number of failed attempts.
 - `the_counts_name_the_tasks_a_change_finds`: one task held mid-request, one waiting on a rate limit, one paused with `credits_exhausted`. For a model at another provider: 1 in progress, `models` the launch model alone, 1 waiting, 1 restarts, 0 stays. For another model at the same provider: 1 stays and 0 restarts.
 - `a_task_counted_in_progress_runs_on_the_model_the_count_named` (D7; the review's finding 5): a task is started, and a confirmed change to a second provider's model is made as soon as the task is Running, without waiting for its first request. Whenever the counts that `change` returned have one task in progress, their `models` is the launch model alone, that attempt's `meta.json` names the launch model, and its requests reached the first fake. Whenever they have none, the attempt ran on the new model. The test runs the pair twenty times on a runtime of several threads, so that some runs make the change between the block that marks the session live and the block that takes the client. Either outcome is right in any run; what must never happen is a task counted in progress on one model that runs on the other.
-- `a_change_tells_the_tally`: on a harness whose session meter was made `with_tally`, the tally's `sidekick()` is the new model after a change, and a turn of the next attempt lands in the new pair.
+- `a_change_tells_the_tally`: on a harness whose session meter was made `with_tally`, with a tally made for a lead L as launch makes it. The harness opens no lead's session, so nothing else sets the lead. The tally's `sidekick()` is the new model after a change, and a turn of the next attempt lands in (L, the new model).
+- `a_task_still_running_on_the_old_sidekick_is_filed_under_its_own_model` (the bot's finding 2): on the same harness, a task is held mid-request on the launch's sidekick X. A confirmed change to Y is made, so the tally's `sidekick()` is Y. The held request is released and reports usage. It lands on the sidekick side of (L, X). (L, Y) has no sidekick tokens until a task runs on Y.
+
+In `tests/resume.rs`:
+
+- `a_restored_task_is_tallied_though_no_lead_session_has_opened` (D32; the bot's finding 2): on the tallied harness, a task is parked while Running and the supervisor is reopened, as `park_and_quit_then_continue_restarts_tasks` does it (line 823). The reopened harness makes a new tally for L, as a launch does, and opens no lead's session: the lead's startup is held for the whole test. The restored task's driver starts inside `Supervisor::resume`, and its session answers one request. That request's tokens are on the sidekick side of (L, the task's model). The tally's `sidekick()` is none throughout, as it is in a launch until delegation has started.
 
 In the test module of `crates/fusor-code/src/stats.rs`:
 
@@ -992,6 +1086,8 @@ As 3c. **Integrator only:** as 3c.
 ## Part 3e: waiting and paused tasks restart
 
 **Base:** 3d's merge commit.
+
+**Two pull requests.** Task 10 is the first: the spec's two rows, `machine.rs` and `tests/machine.rs`. Task 11 is the second, on Task 10's merge commit, and holds every other file below.
 
 ### Files
 
@@ -1030,11 +1126,11 @@ As 3c. **Integrator only:** as 3c.
   - **The timer, and no note.** Today's path.
 
   So a permit that is left over can cost one empty turn of the loop, and can never end a wait. The session then ends as a paused one: its inbox returned nothing (`session.rs:1503`).
-- **Step 8 of `change`,** for each task, under the same lock:
-  - **Waiting with the saved state Running.** Move it by `SidekickChanged`; clear the pause; set the count of limit waits to 0; set `Task.restart` to the note; wake its `Notify`. The task's own driver is still alive inside the wait, and it makes the restart.
-  - **Running with a pause recorded that D23 says is removed.** Move it by `SidekickChanged`; clear the pause; mark it busy; raise its driver generation; and start a driver with `rerun` (`supervisor.rs:1491`), as the lead's decision does (`review.rs:224` to `244`). The note goes to `rerun` and nowhere else. This path does not set `Task.restart`: the task has no driver in a wait to read it, and a note left there would be found by `run_loop` after the new session ends, which would throw away that session's Report and run the task once more.
+- **Step 8 of `change`,** under the same lock, in the two passes of "The supervisor's sidekick" (D31). The first pass moves every task below by `SidekickChanged` and does nothing else. A move whose journal write fails has stopped the supervisor: `change` returns `Changed` with `stopped` set, and the second pass does not run. The second pass, for each task the first moved:
+  - **It was Waiting with the saved state Running.** Clear the pause; set the count of limit waits to 0; set `Task.restart` to the note; wake its `Notify`. The task's own driver is still alive inside the wait, and it makes the restart.
+  - **It was Running with a pause recorded that D23 says is removed.** Clear the pause; mark it busy; raise its driver generation; and start a driver with `rerun` (`supervisor.rs:1491`), as the lead's decision does (`review.rs:224` to `244`). The note goes to `rerun` and nowhere else. This path does not set `Task.restart`: the task has no driver in a wait to read it, and a note left there would be found by `run_loop` after the new session ends, which would throw away that session's Report and run the task once more.
   - **Any other task.** Untouched. A task at Lead decision, in Review or in Takeover is not restarted, whatever its session's provider did. No pause is ever recorded on such a task: `Task.paused` is set only on a Running task (line 2048) and for the limit wait (line 2129).
-  - **The lead is told.** One event is queued for each task moved, in the words of "What the lead is told". The `delegation` event of step 7 no longer says a paused task stays paused: a change that opens delegation is to another provider, and D23 restarts a task paused by a plan cause then.
+  - **The lead is told.** After the second pass, and so only when every move was journalled: the `delegation` event of step 7 when delegation opened, then one event for each task restarted, in the words of "What the lead is told". A change that stopped the supervisor queues neither; the lead has the supervisor's own `supervisor_stopped` event. The `delegation` event of step 7 no longer says a paused task stays paused: a change that opens delegation is to another provider, and D23 restarts a task paused by a plan cause then.
 - **The loop.** In `run_loop` (`supervisor.rs:1656`), after a session ends and after the check for a cancel (lines 1687 to 1700), before `after_run` (line 1701): take `Task.restart` under the state lock. When there was a note, use it as the next session's note and go round again. The old session is never resumed. A cancelled task returns before this, and its note is dropped with it.
 - **The note** is `The sidekick's model was changed. An earlier attempt on another model may have left changes in the working directory. Continue the task.`
 - A change made while the run ends is refused before this step (D21), so nothing restarts then.
@@ -1051,6 +1147,7 @@ As 3c. **Integrator only:** as 3c.
 - `a_restarted_tasks_brief_says_an_earlier_attempt_may_have_left_changes`: the new session's first message holds the note. A file the first attempt wrote is still in the working directory.
 - `a_restart_starts_the_count_of_limit_waits_again`: after two waits and a restart, the next wait with no reset time is the first backoff, 60 seconds (`limit_backoff`, `supervisor.rs:380`).
 - `a_waiting_task_whose_change_is_refused_goes_on_waiting`: an unconfirmed change to a new destination. The task is still Waiting, and when the limit lifts the same session sends again.
+- `a_failed_task_move_leaves_the_sidekick_changed_and_restarts_nothing` (D31; the bot's finding 3): one task waits on a rate limit and one is paused with `credits_exhausted`. The journal is made unwritable as 4c's `a_failed_answer_write_leaves_plan_delegation_closed` makes it (`tests/plan_access.rs:634`): `journal.jsonl` alone, so the lead's log can still be written. A confirmed change to a model at another provider returns `Ok`, with `stopped` holding the journal's reason and `waiting` and `restarts` at 0. The lead's log has the sidekick record. `current()` is the new model and the tally's `sidekick()` is too. The journal holds no `SidekickChanged` move. No session started: the second fake received nothing, and each task has the sessions it had. Both tasks are Parked. The lead's events hold one `supervisor_stopped`, no `restarted` event and no `delegation` event; a second case, with a plan stop standing, holds no `delegation` event either. A further change is `Err(Stopped)`.
 
 In `tests/resume.rs`:
 
@@ -1070,7 +1167,7 @@ As 3c, with `cargo test -p fusor-supervisor --test machine`, which needs no git.
 4. `Task.restart` is set in one place, the waiting path of step 8, and taken in two: the wait and `run_loop`. The paused path never sets it.
 5. A restart uses no attempt: the attempt in the new session's `ParentRef` is the old one.
 6. Nothing restarts without a person's change: `change` is still called only by tests.
-7. One event is queued for each task moved, and none for a task left as it was.
+7. One event is queued for each task restarted, and none for a task left as it was. Step 8 is two passes: nothing but the moves happens before the last move is journalled. After a failed move there is no wake, no `rerun`, no `restarted` event and no `delegation` event, and `change` returns `stopped`.
 8. The hand-back lists the tests the builder could not run.
 9. Reproduce one claim: let the woken wait fall through to `LimitLifted`, and see `a_waiting_task_is_retried_on_the_new_sidekick_without_using_an_attempt` fail because the first fake receives the request again.
 
@@ -1142,7 +1239,7 @@ pub(crate) enum Look { Full, Dimmed, Plain }
 - `cost` (`commands.rs:442`) takes `profile_now`'s label. The lead's change (line 313) takes `profile_for` of the model it changes to: the record of a change names the pair it makes, not the pair it leaves.
 - `CHANGELOG.md`, under `[Unreleased]`, `Added`: the status line shows the lead and the sidekick as a pair; `/status` shows the sidekick, its effort, the pair's profile and its blended rate at list prices. `Changed`: when the lead changes, the sidekick's effort becomes the new pair's profile's, as soon as the change takes effect.
 
-**Tests.** A stand-in in `crates/fusor-tui/src/tests.rs`, `FakeSidekicks`: it holds a model, an effort and a `TaskCounts`, and records each change and each `tune` it is given; a `tune` sets its effort. `with_sidekick(c, model)` puts one in a chat's `Controls`. Its meter is made `with_tally`.
+**Tests.** A stand-in in `crates/fusor-tui/src/tests.rs`, `FakeSidekicks`: it holds a model, an effort and a `TaskCounts`, and records each change and each `tune` it is given; a `tune` sets its effort. Its answer to a change is the counts with nothing stopped, unless a test gives it a refusal or a stop to answer with. `with_sidekick(c, model)` puts one in a chat's `Controls`. Its meter is made `with_tally`.
 
 In `commands/tests.rs`:
 
@@ -1183,6 +1280,8 @@ For Task 12's pull request: the seven commands, with `cargo test -p fusor-tui --
 
 **Base:** 3f's merge commit.
 
+**Two pull requests.** Task 14 is the first: the question can be about a sidekick, and nothing opens it. Task 15 is the second, on Task 14's merge commit. A name of Task 14 that nothing but a test calls until Task 15 carries `#[allow(dead_code)]` with a comment that names Task 15, and Task 15 removes each.
+
 ### Files
 
 | File | Change |
@@ -1221,13 +1320,13 @@ For Task 12's pull request: the seven commands, with `cargo test -p fusor-tui --
 - `commands::model` (`commands.rs:198`): `sidekick NAME` parses `NAME` with `parse_model_ref` and calls `choose(app, Pick::Sidekick(model))`. `save`, `sidekick` alone and a pair still answer `not available in this build` in this part.
 - `choose` for a sidekick, in this order:
   1. no `sidekicks`: refuse with `this session does not delegate, so it has no sidekick` (D12);
-  2. the model is the sidekick in use: the note `sidekick: already REF`, and nothing else;
+  2. the model is the sidekick in use: the note `sidekick: already REF`, and nothing else. Nothing is cancelled: the choice names no lead, so a waiting change of the lead still waits (D30);
   3. the provider is `Local`: refuse with `MissingProvider`'s words (`fusor-provider/src/providers.rs:18` to `22`);
   4. no price row: refuse with the price error's words;
   5. the client: `ctl.client(provider)`; on `Err`, refuse with its sentence. Nothing is asked and nothing changes;
   6. the destination is new, or `tasks(&model)` finds a task: `open_warning`;
   7. else `apply_sidekick` with `confirmed` false.
-- `apply_sidekick(app, lead, model, confirmed, slug)`: builds a `SidekickChange` with the client of step 5, the effort and the label of `pair.profile` for `lead` and the model, and launch's cache intent for the model (`Controls.cache_intent`). `lead` is the caller's: a change of the sidekick alone passes the lead on screen, and a pick of two models passes the pick's lead (3i). The function never reads the lead on screen itself. It calls `sidekicks.change`. On `Err` it refuses with the error's sentence and closes the question. On `Ok` it writes the note of "What the person is told" from the counts returned, with the list rates of the new model and of the one it replaces (D28), and closes the overlay.
+- `apply_sidekick(app, lead, model, confirmed, slug)`: builds a `SidekickChange` with the client of step 5, the effort and the label of `pair.profile` for `lead` and the model, and launch's cache intent for the model (`Controls.cache_intent`). `lead` is the caller's: a change of the sidekick alone passes the lead on screen, and a pick of two models passes the pick's lead (3i). The function never reads the lead on screen itself. It calls `sidekicks.change`. On `Err` it refuses with the error's sentence and closes the question. On `Ok` with nothing stopped it writes the note of "What the person is told" from the counts returned, with the list rates of the new model and of the one it replaces (D28), and closes the overlay. On `Ok` with `stopped` set it writes the other note, `sidekick: changed to REF. Then the supervisor stopped (REASON); nothing more is delegated in this session. No task was restarted.`, and no `sidekick: now` note: no task will run on the new model, so its rates are not said (D31). It returns which of the three happened, so `apply_pair` can end the pick (3i). It never touches the lead's handle (D30).
 - **The note at a resume** (D27). `resume::sidekick_moved_note(records: &[LogRecord], sidekick: &ModelRef) -> Option<String>` in `crates/fusor-tui/src/resume.rs`, beside `moved_note` (line 53). It finds the log's last `model_switch` whose role is sidekick. When that record's `to` has another destination than `sidekick`, it gives `this session's tasks were last sent to OpenAI (openai:gpt-6-luna). This launch sends them to Anthropic (anthropic:claude-haiku-5-5).`, the names being `sent_to` of each destination. It gives nothing when the destinations are equal or the log has no such record. `Chat::start` calls it after `moved_note` (`lib.rs:682`), with the log as read before the session resumes and the supervisor's sidekick, only when the session delegates, and writes the note through the scanner as it writes the lead's. Until step 4 restores the last sidekick, this is the only word a person gets that restored tasks now run somewhere else.
 - `refuse` (`commands.rs:237`) is used as it is: an open picker shows the sentence on its detail line.
 - `COMMANDS` (`commands.rs:78` to `82`): `/model` is `[name] choose the lead's model from a list, or switch to NAME: at once inside its destination, from the next turn at another. /model sidekick NAME changes the sidekick for new tasks`.
@@ -1246,6 +1345,8 @@ For Task 12's pull request: the seven commands, with `cargo test -p fusor-tui --
 - `a_sidekick_whose_client_cannot_be_built_is_refused_before_the_question`: no key for the provider. The notice is launch's sentence; no question; the stand-in received nothing.
 - `the_supervisors_refusal_is_shown_and_nothing_is_said_to_have_changed`: the stand-in answers `Err(Unconfirmed)`. The notice is `not switched: ` and its sentence; no `sidekick: now` note.
 - `the_note_says_what_each_task_does`: counts of 2, 1, 1 and 1 give the four sentences.
+- `a_sidekick_choice_leaves_a_waiting_lead_change_waiting` (D30; the bot's finding 1): on Opus 5.5 with a change to Fable 5.2 waiting. `/model sidekick luna` with the sidekick GPT-6 Luna gives `sidekick: already openai:gpt-6-luna`; the session's handle still has Fable 5.2 waiting, and the status line still shows it. Then `/model sidekick sonnet`, answered: the stand-in received its change, tuned for Opus 5.5, the lead on screen, and Fable 5.2 still waits.
+- `a_change_that_stopped_the_supervisor_says_so` (D31; the bot's finding 3): the stand-in answers `Ok` with `stopped` set. The note is the stopped note, word for word, with the reason. No note holds `sidekick: now`, `restarts` or a rate. The overlay is closed.
 - `forms_of_later_steps_answer_not_available_in_this_build` (line 971) changes: `/model sidekick haiku` leaves its list. The reason: the form is built.
 
 In `crates/fusor-tui/src/resume/tests.rs`, beside the tests of `moved_note` (line 297 on):
@@ -1266,7 +1367,7 @@ As 3f. **Integrator only:** as 3f, and one test on a real supervisor in `crates/
 4. The rule for asking is one expression: the destination is new, or a task was found. No path to a new destination goes round it.
 5. For `Pick::Lead` no row and no layout changed: no existing warning test was edited.
 6. The chat stores nothing new: the counts and the sidekick are read at each draw and key.
-7. Every note of a sidekick's change holds both models' list rates, asked or not.
+7. Every `sidekick: now` note holds both models' list rates, asked or not. A change that stopped the supervisor gets the stopped note alone.
 8. The note at a resume compares destinations, as `moved_note` does, and reads the log as it was before this resume wrote to it.
 9. Reproduce one claim: take the destination out of the rule for asking, and see `a_new_destination_for_the_sidekick_is_always_asked_about` fail with a change of `confirmed` false. On the real supervisor the same change is refused.
 
@@ -1298,7 +1399,7 @@ As 3f. **Integrator only:** as 3f, and one test on a real supervisor in `crates/
 
 - `select_sidekick_lists_the_same_models_and_marks_the_one_in_use`: keys for Anthropic and OpenAI, the sidekick GPT-6 Luna. The area's 14 rows equal those of `select_lead_lists_every_provider_with_a_priced_model` (line 1070) but for the title, the `✓`, which is on GPT-6 Luna, the cursor, which opens there, and the detail line.
 - `a_sidekick_row_says_where_tasks_would_be_sent`: the two detail forms; and for a target at the lead's destination that is not the sidekick's, `from the next task`.
-- `enter_on_a_sidekick_row_asks_or_changes`: Enter on Sonnet 5.5 with the sidekick Haiku 5.5 changes at once and closes the picker. Enter on Haiku 5.5 with the sidekick GPT-6 Luna opens the question over the picker; Esc returns to the picker on the same row.
+- `enter_on_a_sidekick_row_asks_or_changes`: Enter on Sonnet 5.5 with the sidekick Haiku 5.5 changes at once and closes the picker. Enter on Haiku 5.5 with the sidekick GPT-6 Luna opens the question over the picker; Esc returns to the picker on the same row. Enter on GPT-6 Luna, the sidekick in use, with a change of the lead waiting: `sidekick: already …`, and the lead's change still waits (D30).
 - `a_superseded_sidekick_in_use_keeps_its_row`.
 - `no_sidekick_row_is_too_large`: with a conversation over a model's window, its row in Select sidekick has no tag and its Enter needs no compaction.
 - `esc_on_select_sidekick_opened_alone_closes_the_picker`.
@@ -1369,11 +1470,12 @@ As 3f. **Integrator only:** as 3f.
 
 - `choose` for a pair:
   1. no `sidekicks`: refuse (D12);
-  2. both models are in use: the note `fusion: already NAME`;
+  2. both models are in use. A change of the lead waits: it is cancelled through `request_change` for the lead on screen, with `Change::Skipped`, whose note says so (D30). Nothing waits: the note `fusion: already NAME`. Either way nothing else is done;
   3. each half that changes is checked as its own pick is: `Local`, the price, the client. Any refusal refuses the whole pick;
   4. either half asks ("When it is asked"): `open_warning`;
   5. else `apply_pair` with neither confirmed.
-- `apply_pair(app, pick, answer)`, by D25: the sidekick's half first, through `apply_sidekick` with the pick's lead and the slug, when the sidekick changes; on its refusal, stop. Then the lead's half through `request_change` (`commands.rs:285`), with the slug in `SwitchRequest.fusion`, when the lead changes. `confirmed` on each half is whether the question was answered.
+- `apply_pair(app, pick, answer)`, by D25: the sidekick's half first, through `apply_sidekick` with the pick's lead and the slug, when the sidekick changes. On its refusal, stop: nothing changed, and a waiting change of the lead still waits. When it stopped the supervisor, stop too: write `The lead stays on NAME.` after its note, and leave the lead's handle alone (D31). Then the lead's half through `request_change` (`commands.rs:285`), with the slug in `SwitchRequest.fusion`, when the pick's lead is not the lead on screen, or when a change of the lead waits. Both are read at the answer, never kept from when the question opened. `confirmed` on each half is whether the question was answered.
+- **The lead's half that only cancels** (D30). The pick's lead is the lead on screen and a change to another lead waits. `request_change` is called for the lead on screen with `Change::Skipped`, as `change_model` calls it today (`commands.rs:254` to `256`). The session drops that request and the waiting change with it, and the note is today's `model: staying on REF; the change to OTHER is cancelled`. So `/model opus+haiku` on Opus 5.5, with a change to Fable 5.2 waiting, ends on Opus 5.5 and Haiku 5.5 with nothing waiting.
 - **The pair's profile on both halves** (D10). The sidekick's half is tuned and labelled for the pick's lead, not the lead on screen, which the pick is about to replace. The lead's half is labelled by `profile_for` of the pick's lead (3f); the sidekick in use is by then the pick's, so the label is the pick's pair's. So `/model opus+luna` at the Max level gives the sidekick `xhigh` and both records `opus-luna@2/max`, whatever pair it was typed from. A pick whose sidekick is already in use changes the lead alone, and the sidekick is tuned when that change takes effect (3f). If the lead's half is dropped, the session's event tunes the sidekick again for the lead that was kept (3f).
 - The rows, the area and the short form for a pair, as in "The question". `App::overlay_rows` (`app.rs:201`) gives `PICKER_CAP` for a warning whose pick is a pair, when no picker is open. `on_key`: Enter and `c` answer a pair as they answer a lead; `c` is offered when the lead's half offers it.
 - The notes of "What the person is told". When the lead's half waits, the sidekick's note ends `It stays so if the lead's change is dropped.`
@@ -1389,7 +1491,8 @@ As 3f. **Integrator only:** as 3f.
 - `a_fusion_pick_tunes_the_sidekick_for_the_picks_lead_and_labels_both_records` (D10), at the Max level, with the closure of 3f's tests: on Fable 5.2 and Sonnet 5.5, whose profile is `generic@2/max` with the sidekick at `high`, `/model opus+luna` is answered. The change the stand-in received has the effort `xhigh` and the profile `opus-luna@2/max`. The `SwitchRequest` the lead's handle was given has the profile `opus-luna@2/max`. Then the session's event says the lead's change was dropped: the stand-in received `tune(high)`, the effort of Fable 5.2 with GPT-6 Luna.
 - `a_short_window_keeps_both_destinations_to_the_last`: at 5 rows the title, `Sent to`, `Sidekick` and the answers are there. At 3 rows the layout is not answerable, Enter and `c` change nothing, and Esc declines. The same holds for a pick that changes both models and sends only one of them somewhere new: both rows are kept, and both must be shown.
 - `a_fusion_with_nothing_to_ask_changes_at_once`: before any request, inside both destinations, with no task. No question; both changes made; two notes.
-- `a_refused_sidekick_half_leaves_the_lead_alone` (D25): the stand-in refuses. Nothing waits on the lead's handle, and the notice is the refusal.
+- `a_refused_sidekick_half_leaves_the_lead_alone` (D25): the stand-in refuses. Nothing waits on the lead's handle, and the notice is the refusal. With a change to another lead waiting before the pick, that change still waits. A second case (D31): the stand-in answers `Ok` with `stopped` set. The lead's handle was given nothing, and the notes are the stopped note and `The lead stays on Fable 5.2.`
+- `a_pick_of_two_models_cancels_another_lead_that_waits` (D30; the bot's finding 1), for both shortcuts. On Opus 5.5 and GPT-6 Luna with a change to Fable 5.2 waiting, `/model opus+haiku` is typed and answered: the stand-in received the change to Haiku 5.5, the session's handle has nothing waiting once the session has taken the request for Opus 5.5, `Controls::waiting` is none at once, the note is `model: staying on anthropic:claude-opus-5-5; the change to anthropic:claude-fable-5-2 is cancelled`, and the status line is `Opus 5.5 ✦ Haiku 5.5`. Then the other shortcut: on Opus 5.5 and Haiku 5.5 with a change to Fable 5.2 waiting, `/model opus+haiku` opens no question, writes the same cancel note and no `fusion: already`, and the stand-in received nothing. With nothing waiting it writes `fusion: already Opus 5.5 ✦ Haiku 5.5`. Esc on the first case's question cancels nothing: Fable 5.2 still waits.
 - `a_fusion_whose_lead_is_too_large_offers_compaction_only`: the answer row is `c compact first, then change · esc keep`. After `c` the stand-in received its change, the lead's change waits with its compaction, and the sidekick's note ends `It stays so if the lead's change is dropped.`
 - `a_second_enter_does_not_confirm_a_fusion`.
 
@@ -1405,7 +1508,7 @@ As 3f. **Integrator only:** as 3f.
 2. A pair asks when either half would ask alone. The lead's half uses today's expression, not a copy of it.
 3. Both rows that say where a model is sent are kept to the last by the short form, and a window that cannot show both with the title and the answer row cannot confirm.
 4. Both clients are built before either change is asked for.
-5. `apply_pair` passes the pick's lead to `apply_sidekick`. No effort and no label is looked up for the lead on screen when a pick replaces it.
+5. `apply_pair` passes the pick's lead to `apply_sidekick`. No effort and no label is looked up for the lead on screen when a pick replaces it. It reads the lead on screen and the waiting change at the answer, and calls `request_change` whenever either disagrees with the pick's lead. `fusion: already` is written only when nothing waits. After a sidekick's half that was refused or that stopped the supervisor, the lead's handle is given nothing.
 6. A pair's question has one height while it is open: 14 rows, or the terminal's, or the picker's when one is open under it.
 7. Reproduce one claim: let a pair skip the question when only its sidekick's destination is new, and see `both_new_destinations_are_named_before_one_answer` fail in its sidekick-only case.
 
@@ -1470,6 +1573,7 @@ opus+luna · sent to Anthropic and OpenAI, as now · claude-opus-5-5, gpt-6-luna
 - `the_lead_and_sidekick_rows_open_their_screens_and_esc_comes_back`: Enter on `▸ Lead` shows `Select lead` with the cursor on the lead in use and the hint `esc back`. Esc shows Select fusion with the cursor on `▸ Lead`. The same for the sidekick. A second Esc closes the picker. On the two rows the hint is `enter open`.
 - `the_pickers_area_keeps_one_height_across_its_screens` (D15): the area's height is equal on all three screens, and `c.committed()` gains no row while moving between them.
 - `enter_on_a_fusion_asks_once_and_changes_both`: Enter on `fable+sonnet` opens the question over the picker. After a pause and Enter both changes are made and the picker closes. Enter on the fusion in use writes `fusion: already …` and closes it.
+- `enter_on_the_pair_in_use_cancels_a_waiting_lead` (D30; the bot's finding 1): on Opus 5.5 and GPT-6 Luna with a change to Fable 5.2 waiting, row 1 has `✓` and the row of Fable 5.2 with GPT-6 Luna has `→`. Enter on row 1 writes the cancel note and no `fusion: already`, and closes the picker. Opened again, no row has `→`. Then, with the change waiting again, Enter on the `→` row goes the way `/model fable` goes, question or none, and Fable 5.2 still waits after it.
 - `a_digit_moves_among_fusions_and_the_filter_matches_a_slug`: `2` moves to row 2 and chooses nothing. `/haiku` leaves `opus+haiku`, and the title's right reads `1 match`. `/opus+l` leaves the Opus and Luna pairs. The Lead and Sidekick rows are not listed while a filter is on.
 - `select_fusion_fits_the_ten_row_floor`: at 80 by 10 with five fusions listed: the title with `1-6 of 7`, the subtitle, six rows, the detail line and the hints. Down past the sixth scrolls.
 - `with_no_supervisor_the_picker_opens_on_select_lead` (D12): the screen equals what `the_picker_shows_every_row_at_30_rows_by_100_columns` (line 1001) asserts, and Esc closes it. That test, and every test of the file that opens the picker with no sidekick, passes unchanged.
@@ -1610,6 +1714,10 @@ No test in this plan makes a live call. These are run by a person with keys, by 
 ## Noted, not fixed
 
 - A lead request is filed under the sidekick in use when the request finished. A sidekick changed in the middle of a long lead request moves that one request to the new pair.
+- A lead request that finishes between the record of a sidekick's change and step 7 of that change is filed live under the old pair. If its own record lands in the log after the sidekick's, a rebuilt tally files it under the new pair. It is one request, and no token is lost.
+- A restored task's request that finishes before the lead's session has written its resume record is filed live under the launch's lead. A rebuilt tally places it by its time, under the lead the log named last before the resume. The two differ only when a resume starts on another lead than the log's last. Step 4, which restores the last lead, ends that.
+- A move journalled by a sidekick change before a later move of the same change failed stays in the journal, though the supervisor stopped and the task never ran again. A resume restarts it as it restarts any task journalled Running, on the launch's sidekick.
+- A question for a pick of two models does not say that a waiting change of the lead will be cancelled. Its title names the pair the person will have, and the note at the answer says what was cancelled.
 - A sidekick request is placed in a rebuilt tally by its log time against the lead's change times. A lead change in the instant between a sidekick's reply and its log record can file that one request under the other lead than the live tally did.
 - A pair that is not in use and has no slug is not listed, though the session may have run on it (D3). Its usage stays in the tally and shows again if the pair is chosen again.
 - A fusion that cannot be chosen is not shown at all, so a person does not learn from the picker that a key or a price row would add one. The README names the bundled slugs.
