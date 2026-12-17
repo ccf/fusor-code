@@ -91,8 +91,13 @@ pub fn run(mut args: RunArgs) -> u8 {
         let resume = match rt.block_on(find(target, args.model.as_deref(), &mut input)) {
             Ok(Some(id)) => Some(id),
             Ok(None) if matches!(target, Target::New) => None,
-            // The picker was cancelled, or offered nothing.
-            Ok(None) => break exit::OK,
+            // The picker was cancelled, or offered nothing. No launch follows, so the
+            // listener stands down: a signal during the exit below does what it did
+            // before the listener existed, and the exit code stands.
+            Ok(None) => {
+                pre.hand_over();
+                break exit::OK;
+            }
             Err(code) => break code,
         };
         let (code, next) = rt.block_on(chat(
@@ -115,6 +120,14 @@ pub fn run(mut args: RunArgs) -> u8 {
             None => break code,
         }
     };
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if let Some(ms) = std::env::var("FUSOR_RIG_HOLD_AT_EXIT_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
+        eprintln!("[rig at exit]");
+        std::thread::sleep(Duration::from_millis(ms));
+    }
     drop(input);
     rt.shutdown_timeout(Duration::from_secs(5));
     // Report every unreadable session even when the last chat already exits 7.

@@ -90,6 +90,35 @@ fn an_interrupt_before_the_next_chat_exits_130() {
     rig.wait_for_exit(130);
 }
 
+// A picker that is cancelled after `/resume` ends the program. No launch follows, so the
+// listener that was armed for one must not turn a signal during the exit into 130.
+#[test]
+fn one_interrupt_after_the_resume_picker_is_cancelled_leaves_the_exit_alone() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &CHAT,
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_HOLD_AT_EXIT_MS", "1500"),
+        ],
+        "ready (",
+    );
+    rig.send("/resume\r");
+    rig.wait_for(
+        "the picker, or the exit when it has nothing to offer",
+        |rig| rig.screen().contains("Resume a session") || rig.output.contains("[rig at exit]"),
+    );
+    if !rig.output.contains("[rig at exit]") {
+        rig.send("\x1b");
+        rig.wait_for("the exit", |rig| rig.output.contains("[rig at exit]"));
+    }
+    rig.send("\x03");
+    rig.wait_for_exit(0);
+}
+
 #[test]
 fn a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);
