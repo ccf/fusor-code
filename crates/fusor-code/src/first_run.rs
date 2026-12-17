@@ -65,7 +65,8 @@ pub(crate) fn refused(folder: &Path) -> u8 {
     let r = shown_safely(&folder.to_string_lossy());
     eprintln!(
         "fusor: {r} is not trusted, so Fusor will not load its config or run in it. Run \
-         `fusor trust {r}` to trust it, or pass --trust to trust it for this run only."
+         `fusor trust {r}` to trust it, pass --trust to trust it for this run only, or pass \
+         --no-trust to start without its files."
     );
     exit::UNTRUSTED
 }
@@ -73,10 +74,9 @@ pub(crate) fn refused(folder: &Path) -> u8 {
 fn existing(process: &Process, args: &RunArgs) -> Result<Option<Folder>, u8> {
     let paths = &process.paths;
     if args.no_trust {
+        // The chat's line is the launch's to say, once it has started.
         if args.print.is_some() {
             eprintln!("fusor: running without this folder's files; the lead works alone");
-        } else {
-            eprintln!("{}", TrustAnswer::Without.line(&paths.project_root));
         }
         return Ok(Some(Folder::Without));
     }
@@ -120,6 +120,15 @@ fn broad_start(folder: &Path, home: &Path, cwd: &Path) -> Option<String> {
             _ => never,
         }
     })
+}
+
+/// The line a folder too broad to trust got in place of the question, as a first note of
+/// the chat; none for any other folder.
+pub(crate) fn broad_note(paths: &fusor_config::ConfigPaths) -> Option<String> {
+    let (folder, home) = trust_cmd::canonical_paths(paths).ok()?;
+    let cwd = std::fs::canonicalize(&paths.cwd).unwrap_or_else(|_| paths.cwd.clone());
+    let line = broad_start(&folder, &home, &cwd)?;
+    Some(line.strip_prefix("fusor: ").unwrap_or(&line).to_owned())
 }
 
 /// A terminal that says it cannot place the cursor is never asked: the question could not
@@ -258,7 +267,10 @@ impl TrustAnswer {
     }
 
     fn finish(self, folder: &Path) -> Result<Folder, u8> {
-        eprintln!("{}", self.line(folder));
+        // A session without the folder's files says it started once the launch has.
+        if self != Self::Without {
+            eprintln!("{}", self.line(folder));
+        }
         match self {
             Self::Session => Ok(Folder::With(Trusted {
                 view: TrustView::run_grant_only(folder),

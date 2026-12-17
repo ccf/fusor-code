@@ -556,6 +556,12 @@ async fn prepare_resuming(
     }
     let (instructions, skipped) =
         load_launch_instructions(paths, &launch.fs, &|dir| folder.state_for(dir));
+    // What a session without the folder's files left out of the person's own instruction
+    // files and of the folder's `.fusorignore`: said here and in the chat's first notes.
+    let mut left_out = crate::no_files::skip_lines(&skipped);
+    for line in &left_out {
+        eprintln!("fusor: {line}");
+    }
     report.merge(skipped);
     if !report.is_empty() {
         eprintln!(
@@ -862,14 +868,24 @@ async fn prepare_resuming(
     // that exists and cannot be read safely stops the run, since a lead without the matcher
     // would read the paths it lists.
     let user_root = user_repo.as_ref().map_or(root.as_path(), |u| u.root());
-    let fusorignore =
-        SessionIgnore::load(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
-            .map(Arc::new)
-            .map_err(|e| {
-                let problem = fusor_tui::shown_safely(&e.to_string());
-                eprintln!("fusor: {problem}; fix or remove it");
-                exit::USAGE
-            })?;
+    // Without the folder's files, the folder's own `.fusorignore` may hide more and may
+    // never un-hide what the person's `~/.fusor/fusorignore` hides.
+    let load_ignore = if loaded {
+        SessionIgnore::load
+    } else {
+        SessionIgnore::load_adding_only
+    };
+    let fusorignore = load_ignore(user_root, &paths.fusor_dir, Some(&paths.tasks_dir), None)
+        .map(Arc::new)
+        .map_err(|e| {
+            let problem = fusor_tui::shown_safely(&e.to_string());
+            eprintln!("fusor: {problem}; fix or remove it");
+            exit::USAGE
+        })?;
+    if let Some(line) = crate::no_files::ignore_line(fusorignore.dropped_negations()) {
+        eprintln!("fusor: {line}");
+        left_out.push(line);
+    }
     let store = Arc::new(match resumed {
         Some((store, _, _)) => store,
         None => open_store()?,
@@ -1284,6 +1300,18 @@ async fn prepare_resuming(
         reconciled,
         first_run: {
             let mut first_run = folder.first_run(root);
+            if !loaded && !print {
+                // Said only by a launch that got this far: one refused above never started.
+                for line in &first_run.notes {
+                    eprintln!("{line}");
+                }
+                // A folder too broad to trust was told why before the chat's first screen
+                // cleared it.
+                if !args.no_trust {
+                    first_run.notes.splice(0..0, first_run::broad_note(paths));
+                }
+            }
+            first_run.notes.extend(left_out);
             first_run
                 .notes
                 .extend(mode_note.into_iter().chain(cost_lines));
@@ -2872,6 +2900,38 @@ mod tests {
         // A flag decides the mode, so the folder's is not the session's.
         let flagged = ["--trust", "--permission-mode", "plan"];
         assert_eq!(first_notes(&f, &flagged, None).await, lines[1..]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_session_without_the_folders_files_left_out_is_among_the_first_notes() {
+        let f = Fixture::new();
+        let (repo, paths) = (f.repo_path(), f.process().paths);
+        fs::create_dir_all(&paths.claude_dir).unwrap();
+        fs::create_dir_all(&paths.fusor_dir).unwrap();
+        let imported = repo.join("IMPORTED.md");
+        fs::write(&imported, "FOLDER-TEXT").unwrap();
+        let own = paths.claude_dir.join("CLAUDE.md");
+        fs::write(&own, format!("mine @{}", imported.display())).unwrap();
+        fs::write(repo.join(".fusorignore"), "!*.pem\n").unwrap();
+        let started = "Started without this folder's files. The lead works alone here.";
+        assert_eq!(
+            first_notes(&f, &["--no-trust"], None).await,
+            [
+                started.to_owned(),
+                format!(
+                    "{} asks for {}, which is in this folder. It was not read, since this \
+                     session does not load this folder's files.",
+                    own.display(),
+                    imported.display()
+                ),
+                "this folder's .fusorignore has 1 line that starts with `!`, which would \
+                 un-hide paths. It is not applied, since this session does not load this \
+                 folder's files; the file can still hide more."
+                    .to_owned(),
+            ]
+        );
+        // A session that loads them left nothing out, and says nothing of it.
+        assert!(first_notes(&f, &["--trust"], None).await.is_empty());
     }
 
     #[test]

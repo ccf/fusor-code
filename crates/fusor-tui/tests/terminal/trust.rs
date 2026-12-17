@@ -275,7 +275,8 @@ fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal()
         [
             format!(
                 "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
-             `fusor trust {root}` to trust it, or pass --trust to trust it for this run only.",
+             `fusor trust {root}` to trust it, pass --trust to trust it for this run only, or pass \
+             --no-trust to start without its files.",
                 root = project.display()
             ),
             "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
@@ -533,7 +534,8 @@ fn a_pipe_as_a_folder_settings_file_opens_the_chat_with_the_lead_alone() {
 fn refusal(project: &Path) -> String {
     format!(
         "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
-         `fusor trust {root}` to trust it, or pass --trust to trust it for this run only.",
+         `fusor trust {root}` to trust it, pass --trust to trust it for this run only, or pass \
+             --no-trust to start without its files.",
         root = project.display()
     )
 }
@@ -814,9 +816,47 @@ fn the_home_directory_starts_without_a_question_and_says_why() {
     );
     assert!(rig.output.contains(&line), "{}", rig.output);
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
+    // The chat's first screen clears what was printed before it, so the reason is one of
+    // its first notes too, above the line that says how the session started.
+    let screen = rig.screen();
+    let why = screen.find("Fusor never trusts ");
+    assert!(why.is_some() && why < screen.find(WITHOUT), "{screen}");
     rig.send("/status\r");
     rig.see(NO_TRUST);
     rig.quit();
+}
+
+// Whether the flag or the answer chose it, a launch that is then refused never started,
+// and does not say it did.
+#[test]
+fn a_refused_continue_does_not_say_it_started_without_the_folders_files() {
+    let home = Rig::home(false, vec![reply("earlier reply")]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let env = [
+        ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+    ];
+    let mut rig = Rig::bare(home.clone(), &project, &CHAT, &env, "ready (");
+    rig.send("hello\r");
+    rig.see("earlier reply");
+    rig.quit();
+    let refused = "was started with this folder's files, and this launch is without them.";
+    let mut rig = Rig::bare(
+        home.clone(),
+        &project,
+        &["--no-trust", "--continue"],
+        &env,
+        refused,
+    );
+    rig.wait_for_exit(2);
+    assert!(!rig.output.contains(WITHOUT), "{}", rig.output);
+    let mut rig = Rig::bare(home, &project, &["--continue"], &env, FOOTER);
+    rig.send("2");
+    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("\r");
+    rig.see(refused);
+    rig.wait_for_exit(2);
+    assert!(!rig.output.contains(WITHOUT), "{}", rig.output);
 }
 
 #[test]
