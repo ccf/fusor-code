@@ -929,6 +929,7 @@ dependencies = [
  "fusor-config",
  "fusor-protocol",
  "globset",
+ "libc",
  "rustix",
  "serde_json",
  "tempfile",

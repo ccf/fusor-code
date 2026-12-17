@@ -17,13 +17,13 @@ use crate::exit;
 /// One per interactive process, including across /clear and /resume.
 pub(crate) struct Prechat {
     signals: Signals,
+    pub folder: Option<crate::first_run::Folder>,
     pub models: Option<crate::launch_plan::Answered>,
 }
 
 /// An unattended launch has no asker.
 pub(crate) struct Asker<'a> {
     pub pre: &'a mut Prechat,
-    #[allow(dead_code)] // Part 1b-2 passes this to the trust question.
     pub input: &'a mut Input,
 }
 
@@ -67,11 +67,11 @@ impl Prechat {
         });
         Ok(Self {
             signals,
+            folder: None,
             models: None,
         })
     }
 
-    #[allow(dead_code)] // Part 1b-2 asks the trust question.
     pub(crate) async fn ask(&mut self, question: Question, input: &mut Input) -> Answer {
         ask(question, input).await.unwrap_or_else(|e| {
             eprintln!("fusor: cannot ask the question: {e}");

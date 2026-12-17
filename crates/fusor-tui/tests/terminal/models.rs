@@ -110,7 +110,9 @@ fn a_saved_lead_without_its_key_asks_on_a_real_terminal() {
             .is_some_and(|(_, after)| after.contains("ready ("))
     });
     rig.quit();
-    assert_eq!(rig.output.matches("Your default lead").count(), 1);
+    // The reader draws the question a cell at a time, so its words reach the terminal
+    // apart. One word of its text is the mark of one drawing.
+    assert_eq!(rig.output.matches("(openai:gpt-6-luna),").count(), 1);
 }
 
 #[test]
@@ -399,6 +401,38 @@ fn a_launch_stopped_and_continued_at_the_key_prompt_still_hides_the_key() {
     assert!(restored(&rig));
     assert_eq!(stored(&rig), Some(json!({"anthropic": "sk-ant-test-key"})));
     assert!(!rig.output.contains("sk-ant-test"), "{}", rig.output);
+}
+
+#[test]
+fn typing_after_the_trust_answer_answers_no_key_prompt() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let env = [
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ("FUSOR_RIG_HOLD_BEFORE_KEYS_MS", "600"),
+    ];
+    let cmd = CommandBuilder::new(fusor());
+    let (mut rig, restored, _tty) = held_open(
+        home,
+        cmd,
+        &[],
+        &env,
+        "Enter chooses the marked row. ↑ ↓ or 1 to 2 move.",
+    );
+    rig.see("❯ 1. Yes, for this session only");
+    rig.send("\r");
+    // The trust question is answered and the key step has not asked yet.
+    rig.see("[rig before keys]");
+    rig.send("\rsk-ant-FAKE-early\r");
+    rig.see(FIRST_KEY);
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.screen().contains("OpenAI API key"));
+    assert!(anthropic.got_nothing() && others.got_nothing());
+    rig.send("\x03");
+    rig.wait_for_exit(130);
+    assert!(restored(&rig));
+    assert_eq!(stored(&rig), None);
 }
 
 fn missing_lead_with(

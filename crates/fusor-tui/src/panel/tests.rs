@@ -700,6 +700,7 @@ pub(crate) async fn delegating_at(
         version: "test",
         banner: None,
         fresh_screen: false,
+        first_run: Default::default(),
     };
     (l, sup)
 }

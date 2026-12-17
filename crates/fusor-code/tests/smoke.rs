@@ -68,3 +68,26 @@ fn no_terminal_prints_usage() {
     assert!(out.stdout.is_empty());
     assert!(!home.path().join(".fusor").exists(), "nothing was set up");
 }
+
+#[test]
+fn no_terminal_never_asks() {
+    let home = tempfile::tempdir().unwrap();
+    let project = home.path().join("repo");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let out = assert_cmd::Command::cargo_bin("fusor")
+        .unwrap()
+        .env_clear()
+        .env("HOME", home.path())
+        .current_dir(project)
+        .write_stdin("1\n")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "fusor: the interactive session needs a terminal. To run one prompt without one, \
+         use `fusor -p PROMPT --land in-place` (or `--land hold`).\n"
+    );
+    assert!(out.stdout.is_empty());
+    assert!(!home.path().join(".fusor/trust.json").exists());
+}

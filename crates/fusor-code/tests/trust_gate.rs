@@ -351,6 +351,103 @@ fn a_folder_mode_cannot_loosen_the_persons_mode() {
     assert!(!stderr.contains("comes from"), "{stderr}");
 }
 
+// A folder's settings that raise what a session costs are not grants, so they do not stop
+// a launch. None applies unsaid.
+#[test]
+fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report() {
+    let env = Env::new();
+    set_in_folder(&env, ".claude/settings.json", "effortLevel", json!("high"));
+    set_in_folder(
+        &env,
+        ".claude/settings.json",
+        "model",
+        json!("claude-opus-5-5"),
+    );
+    set_in_folder(
+        &env,
+        ".claude/settings.json",
+        "autoCompactWindow",
+        json!(150_000),
+    );
+    let fusor = set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "profile",
+        json!({"level": "max"}),
+    );
+    set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "autoCompactEnabled",
+        json!(true),
+    );
+    let model = "fusor: model claude-opus-5-5 comes from .claude/settings.json in this folder.";
+    let lines = [
+        "fusor: effortLevel high comes from .claude/settings.json in this folder.",
+        "fusor: profile.level max comes from .fusor/settings.json in this folder.",
+        "fusor: autoCompactEnabled true comes from .fusor/settings.json in this folder.",
+        "fusor: autoCompactWindow 150000 comes from .claude/settings.json in this folder.",
+    ];
+    let run = |extra: &[&str]| {
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT, "--land", "hold", "--trust"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let stderr = run(&[]);
+    for line in lines {
+        assert_eq!(count(&stderr, line), 1, "{line}\n{stderr}");
+    }
+    assert_eq!(count(&stderr, model), 1, "{stderr}");
+    assert_eq!(stderr.matches("comes from").count(), 5, "{stderr}");
+    // `--model` names the lead, so the folder's `model` is not the session's.
+    let stderr = run(&["--model", "claude-opus-5-5"]);
+    assert_eq!(count(&stderr, model), 0, "{stderr}");
+    assert_eq!(stderr.matches("comes from").count(), 4, "{stderr}");
+    // A flag decides its own setting, so the folder's is not the session's.
+    let stderr = run(&["--effort", "low", "--level", "standard"]);
+    assert_eq!(
+        count(&stderr, lines[0]) + count(&stderr, lines[1]),
+        0,
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("comes from").count(), 3, "{stderr}");
+
+    let trusted = env.fusor().arg("trust").output().unwrap();
+    assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
+    let report = |args: &[&str]| {
+        let out = env.fusor().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let claude = env.repo_path().join(".claude/settings.json");
+    assert_eq!(
+        json(report(&["config", "report", "--json"]).as_bytes())["folder_cost_settings"],
+        json!([
+            {"setting": "model", "value": "claude-opus-5-5", "file": claude},
+            {"setting": "effortLevel", "value": "high", "file": claude},
+            {"setting": "profile.level", "value": "max", "file": fusor},
+            {"setting": "autoCompactEnabled", "value": "true", "file": fusor},
+            {"setting": "autoCompactWindow", "value": "150000", "file": claude},
+        ])
+    );
+    let text = report(&["config", "report"]);
+    for shown in [
+        "model: claude-opus-5-5, from .claude/settings.json in this folder",
+        "effortLevel: high, from .claude/settings.json in this folder",
+        "profile.level: max, from .fusor/settings.json in this folder",
+        "autoCompactEnabled: true, from .fusor/settings.json in this folder",
+        "autoCompactWindow: 150000, from .claude/settings.json in this folder",
+    ] {
+        assert!(text.lines().any(|s| s == shown), "{shown}\n{text}");
+    }
+}
+
 #[test]
 fn an_early_stop_still_names_what_the_folders_settings_were_refused() {
     let env = Env::malicious();
@@ -946,4 +1043,31 @@ fn untrusted_run_logs_nothing() {
     assert_eq!(out.status.code(), Some(3));
     assert!(out.stdout.is_empty());
     assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn trust_messages_show_the_folder_path_safely() {
+    let env = Env::new();
+    let root = env.repo_path().join("x\x1b[31m\u{202e}\u{200b}");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let run = |args: &[&str], code| {
+        let out = env.fusor().current_dir(&root).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        assert!(!text.contains(['\x1b', '\u{202e}', '\u{200b}']), "{text:?}");
+        assert!(text.contains("x?[31m??"), "{text}");
+    };
+    run(&["-p", PROMPT, "--no-delegate"], 3);
+    run(
+        &[
+            "-p",
+            PROMPT,
+            "--no-delegate",
+            "--trust",
+            "--settings",
+            "missing",
+        ],
+        2,
+    );
+    run(&["trust"], 0);
 }

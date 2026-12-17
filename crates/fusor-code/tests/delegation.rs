@@ -607,6 +607,53 @@ fn a_repository_with_no_commit_says_how_to_turn_delegation_on() {
     );
 }
 
+fn mkfifo(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(path).status();
+    assert!(made.unwrap().success());
+}
+
+// The supervisor hashes the folder's settings files with a plain read, which a pipe holds
+// for ever. A launch never starts one while such a file is there.
+#[test]
+fn a_pipe_as_a_folder_settings_file_turns_delegation_off_and_nothing_hangs() {
+    for (file, problem) in [
+        (".claude/settings.json", "not a regular file"),
+        (".fusor/settings.json", "not a regular file"),
+        (".claude/settings.local.json", "larger than 1 MiB"),
+    ] {
+        let env = fix_repo();
+        let path = env.repo_path().join(file);
+        if problem == "not a regular file" {
+            mkfifo(&path);
+        } else {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, vec![b' '; (1 << 20) + 1]).unwrap();
+        }
+        env.script(vec![(LEAD, vec![end("hello")])]);
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT, "--land", "hold", "--trust"])
+            .args(["--output-format", "json"])
+            .timeout(Duration::from_secs(30))
+            .output()
+            .unwrap();
+        let e = stderr(&out);
+        assert_eq!(out.status.code(), Some(0), "{file}: {e}");
+        let note = format!(
+            "fusor: {file} in this folder is {problem}, so the lead works alone (no sidekick). \
+             Make it an ordinary file of at most 1 MiB, or remove it, to turn delegation on."
+        );
+        assert_eq!(e.lines().filter(|&line| line == note).count(), 1, "{e}");
+        assert!(!e.contains("delegation off:"), "{e}");
+        assert_eq!(tool_names(&env.requests_for(LEAD)[0]), m0_tool_names());
+        assert_eq!(
+            json_out(&out.stdout)["fusor"]["delegation"],
+            format!("off: {file} is {problem}")
+        );
+    }
+}
+
 #[test]
 fn a_repository_git_refuses_keeps_the_delegation_off_line() {
     let env = Env::git(&[]);

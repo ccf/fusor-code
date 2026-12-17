@@ -44,6 +44,7 @@ pub struct Controls {
     pub compact_at: crate::CompactAt,
     /// Whether the session compacts at a threshold when the model's window is known.
     pub auto_compact: bool,
+    pub trust: String,
 }
 
 impl Controls {
@@ -479,6 +480,7 @@ fn status(app: &mut App) {
         format!("{}{window}", s.context_use()),
         format!("spend so far: {}", s.spend()),
         format!("mode: {}", s.mode.name()),
+        format!("trust: {}", ctl.trust),
     ]);
     if s.mode == PermissionMode::Auto {
         lines.push("auto reviewer: not available, asks come to you".into());
