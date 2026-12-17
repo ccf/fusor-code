@@ -391,9 +391,41 @@ async fn lead_after_answer(h: &H, opens: bool) {
 }
 
 #[tokio::test]
+async fn reopening_plan_access_keeps_delegation_off_until_the_policy_passes() {
+    let router = Router::on_plan();
+    router.sidekick("t1", vec![pause(ErrorClass::PlanLimit)]);
+    let repo = Repo::new();
+    let mut opts = options(&router);
+    let base = repo.policy(opts.attended, &opts.allow);
+    let path = repo.fusor.join("settings.json");
+    opts.reload_policy = Some(Arc::new(move || {
+        if path.exists() {
+            return Err("invalid settings".into());
+        }
+        Ok(base.clone())
+    }));
+    let h = H::try_new(repo, opts).await.unwrap();
+    start(&h).await;
+    h.next_events().await.unwrap();
+    assert_eq!(h.sup.plan_stops().closed, [PlanLimit]);
+    let path = h.repo.fusor.join("settings.json");
+    fs::write(&path, "not json").unwrap();
+    h.inbox.at_safe_point().await;
+    h.sup.reopen_plan_delegation(PlanLimit, TryAgain).unwrap();
+    assert!(h.sup.plan_stops().closed.is_empty());
+    assert!(!h.sup.accepting_tasks());
+    fs::remove_file(path).unwrap();
+    h.inbox.at_safe_point().await;
+    assert!(h.sup.accepting_tasks());
+}
+
+#[tokio::test]
 async fn after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again() {
     let (h, router) = stopped().await;
+    assert!(!h.sup.accepting_tasks());
+    assert_eq!(h.sup.task_rows()[0].usage, None);
     h.sup.reopen_plan_delegation(PlanLimit, TryAgain).unwrap();
+    assert!(h.sup.accepting_tasks());
     assert_answer(&h, TryAgain);
     lead_after_answer(&h, true).await;
     router.sidekick("t2", vec![pause(ErrorClass::PlanLimit)]);
@@ -402,6 +434,7 @@ async fn after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again(
     let view = h.sup.plan_stops();
     assert_eq!(view.seq, 2);
     assert_eq!(view.closed, [PlanLimit]);
+    assert!(!h.sup.accepting_tasks());
     assert_eq!(h.sup.task_rows()[0].paused, Some(ErrorClass::PlanLimit));
     assert_eq!(router.sidekick_requests("t1").len(), 1);
 }
@@ -778,6 +811,9 @@ async fn a_restored_plan_step_keeps_its_mark() {
     let row = &h.sup.task_rows()[0];
     assert_eq!(row.spent, paid);
     assert!(row.on_plan);
+    // Both plan records (including the failure) and the metered turn count.
+    let usage = row.usage.unwrap();
+    assert_eq!((usage.input, usage.output), (300, 30));
     assert_eq!(h.sup.run_report().plan_paused, [TaskId(1)]);
     let out = h.tool("Delegate", json!({"action":"status"})).await;
     let rows: serde_json::Value = serde_json::from_str(&out.content).unwrap();

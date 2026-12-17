@@ -73,6 +73,15 @@ impl ApprovalQueue {
         self.items.front().map(|p| &p.req)
     }
 
+    /// A task can join a prompt first raised by the lead, or leave it again.
+    pub fn task_waiting(&self) -> bool {
+        self.items.front().is_some_and(|p| {
+            p.waiters
+                .iter()
+                .any(|(asker, tx)| *asker != Asker::Lead && !tx.is_closed())
+        })
+    }
+
     /// The prompt on screen's place, as "n of m".
     pub fn position(&self) -> Option<(usize, usize)> {
         (!self.items.is_empty()).then(|| (self.answered + 1, self.answered + self.items.len()))

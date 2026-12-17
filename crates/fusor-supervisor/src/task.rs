@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint, SpendMeter};
+use fusor_protocol::ModelRef;
 use fusor_protocol::task::{
     Budget, CheckOutcome, Finding, GitSha, StepId, TaskBrief, TaskEnvelope, TaskId, TaskKind,
     TaskState,
@@ -71,6 +72,8 @@ pub(crate) struct Task {
     pub resume: Option<String>,
     /// The task's last sidekick session, whose transcript a retry's notes point at.
     pub session: Option<SessionId>,
+    /// The last child session's model, or the configured one before the first attempt.
+    pub model: ModelRef,
     /// Every sidekick session the task ran, in order, whose transcripts a takeover stores
     /// for the lead (Ruling 42).
     pub sessions: Vec<SessionId>,
@@ -146,6 +149,13 @@ pub(crate) struct Task {
 }
 
 impl Task {
+    /// Child sessions arrive in creation order, including on resume.
+    pub fn record_session(&mut self, session: SessionId, model: ModelRef) {
+        self.sessions.push(session);
+        self.session = Some(session);
+        self.model = model;
+    }
+
     /// Whether the runtime advances the task without the lead (Ruling 51).
     pub fn runtime_advances(&self) -> bool {
         if self.unreconciled {

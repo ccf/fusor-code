@@ -536,6 +536,7 @@ async fn the_task_panel_stays_above_the_open_picker() {
         title: title.into(),
         state: fusor_protocol::task::TaskState::Running,
         model: model.clone(),
+        usage: None,
         spent: Default::default(),
         since: std::time::SystemTime::now(),
         on_plan: false,

@@ -6,13 +6,13 @@ use std::time::{Duration, SystemTime};
 
 use fusor_agent::Inbox;
 use fusor_git::task_fs::create_private_dir;
-use fusor_protocol::LogEvent;
 use fusor_protocol::journal::{BranchState, JournalEntry as J, RecordedAnswer};
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{
     CheckOutcome, ClaimedStatus, Flag, GitSha, SidekickReport, StepId, TaskId, TaskState as S,
     parse_model_input,
 };
+use fusor_protocol::{LogEvent, Usage};
 use fusor_store::JournalRecord;
 use fusor_tools::reap::TaskMark;
 use rust_decimal::Decimal;
@@ -423,16 +423,27 @@ impl Supervisor {
                     && parent.session == self.session
                     && let Some(t) = st.tasks.get_mut(&parent.task)
                 {
-                    t.sessions.push(session);
-                    t.session = Some(session);
+                    t.record_session(session, meta.model);
                     if let Ok(log) = self.store.read_log(&session) {
                         if fusor_agent::has_plan_records(&log) {
                             t.share.mark_plan();
                         }
-                        t.share.charge(
+                        // Unlike billed_costs, token counts include plan requests.
+                        let mut usage: Option<Usage> = None;
+                        for record in &log {
+                            match &record.event {
+                                LogEvent::ModelTurn { usage: u, .. }
+                                | LogEvent::ProviderError { usage: Some(u), .. } => {
+                                    usage.get_or_insert_default().add(u);
+                                }
+                                _ => {}
+                            }
+                        }
+                        t.share.charge_with_usage(
                             fusor_agent::billed_costs(&log, &self.prices)
                                 .flatten()
                                 .sum(),
+                            usage.as_ref(),
                         );
                     }
                 }

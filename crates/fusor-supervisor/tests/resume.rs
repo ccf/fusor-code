@@ -462,6 +462,43 @@ mod resume {
         accept(&h).await;
     }
 
+    #[tokio::test]
+    async fn task_rows_keep_the_last_child_model_until_a_new_attempt_starts() {
+        use fusor_agent::FakeProvider;
+        use fusor_protocol::{ModelRef, ProviderId};
+
+        let original = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: LUNA.into(),
+        };
+        let provider = FakeProvider::new(patches_done("ready")).with_id(original.provider);
+        let h = H::new(Opts {
+            sidekick_model: Some(original.clone()),
+            providers: vec![Arc::new(provider)],
+            ..Opts::default()
+        })
+        .await;
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        h.until_state_within(1, S::Review, 60).await;
+
+        // Reopening configures the default Anthropic model. The task is still
+        // under review for the work its OpenAI sidekick performed.
+        let h = reopen(h).await;
+        assert_eq!(h.sup.task_rows()[0].model, original);
+        h.router.sidekick("t1", vec![pause()]);
+        let out = h
+            .tool(
+                "TaskReview",
+                json!({"action":"reject","task":"t1","hints":["try again"]}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        until(|| h.sup.task_rows()[0].paused.is_some()).await;
+        assert_eq!(h.router.sidekick_requests("t1")[0].model, model().model);
+        assert_eq!(h.sup.task_rows()[0].model, model());
+    }
+
     async fn accept(h: &H) {
         let out = h
             .tool("TaskReview", json!({"action": "accept", "task": "t1"}))
@@ -558,6 +595,48 @@ mod resume {
             None,
             "a rebrief has no separate share"
         );
+    }
+
+    #[tokio::test]
+    async fn task_rows_count_only_each_split_tasks_tokens_before_and_after_resume() {
+        let h = H::new(Opts::default()).await;
+        let blocked = call(
+            "r",
+            "Report",
+            json!({"claimed_status":"blocked","findings":[],"open_questions":["split?"],"notes":"too big"}),
+        );
+        h.router.sidekick("t1", vec![blocked]);
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        assert!(h.next_events().await.is_some());
+        h.router.sidekick("t2", writes_done("first half"));
+        let mut second = writes_done("other half");
+        let usage = &mut second[0].as_mut().unwrap().usage;
+        usage.input = 200;
+        usage.output = 20;
+        h.router.sidekick("t3", second);
+        let out = h
+            .tool(
+                "TaskReview",
+                json!({"action":"split","task":"t1","briefs":[done_brief(), done_brief()]}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        for n in [2, 3] {
+            h.until_state_within(n, S::Review, 60).await;
+        }
+        let check = |h: &H| {
+            let rows = h.sup.task_rows();
+            assert_eq!(rows.len(), 3);
+            for row in rows {
+                let usage = row.usage.unwrap();
+                let n = u64::from(row.id.0);
+                assert_eq!((usage.input, usage.output), (100 * n, 10 * n));
+                assert_eq!(row.spent, Decimal::new(45, 4));
+            }
+        };
+        check(&h);
+        check(&reopen(h).await);
     }
 
     fn billed_pause(

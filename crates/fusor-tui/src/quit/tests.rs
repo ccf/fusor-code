@@ -29,6 +29,7 @@ fn row(id: u32, state: TaskState) -> TaskRow {
             provider: fusor_protocol::ProviderId::Anthropic,
             model: "claude-haiku-5-5".into(),
         },
+        usage: None,
         spent: rust_decimal::Decimal::ZERO,
         since: std::time::SystemTime::now(),
         on_plan: false,
@@ -378,7 +379,7 @@ async fn a_waiting_task_left_by_park_is_remembered_after_clear() {
     sup.set_limit_wait_for_tests(Some(Box::new(|_| Box::pin(std::future::pending()))));
     let mut c = chat(l);
     c.send("where is the readme?");
-    c.pump_until(|c| !c.app.busy && c.live_region().contains("waiting: rate limit"))
+    c.pump_until(|c| !c.app.busy && c.live_region().contains("Waiting: rate limit"))
         .await;
     c.send("/clear");
     assert!(c.app.quit_dialog.is_some());
@@ -754,7 +755,7 @@ async fn ctrl_c_as_park_finishes_waits_for_cancellation() {
     assert!(ended.report.unwrap().parked.is_empty());
 }
 
-/// The dialog draws in the live region with the panel's row above the editor.
+/// The dialog draws in the live region with the task below the status rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dialog_shows_in_the_live_region() {
     let fx = fixture();

@@ -201,6 +201,21 @@ raises both models' effort and the delegation limits. More in [Keys and models](
 <kbd>Shift+Tab</kbd> switches the permission mode and <kbd>Ctrl+O</kbd> switches tool output between
 collapsed and full.
 
+Delegated tasks appear below the two status rows, with a blank line in between
+when space allows. Each row shows the task ID, title, sidekick model, state and
+elapsed time. A key hint appears above the list only when a task asks for
+approval. Press <kbd>y</kbd> to allow the action or <kbd>Esc</kbd> to deny it.
+Finished tasks dim and disappear when you send your next message.
+
+`↓ 120.0k tokens` means the sidekick produced about 120,000 output tokens
+across all attempts at that task, including retries and requests covered by
+a plan. Each task has its own count, even when several tasks share a step.
+Fusor hides the count if usage is missing or all counts are zero.
+When space allows, the row also shows the step's cost, `Plan`, or both.
+In a narrow window, the word `tokens` goes first, then the cost. Fusor
+shortens the title and can hide the model to keep the state and elapsed
+time readable.
+
 ## Unattended runs
 
 `-p` runs one prompt, prints the result and exits, for scripts and CI.
