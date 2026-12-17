@@ -600,9 +600,9 @@ pub(crate) fn policy_loader(
     o: LoadOptions,
 ) -> ReloadPolicy {
     let (paths, root) = (paths.clone(), project_root.to_path_buf());
-    // The first build reports failures to launch itself. Only a successful build
-    // can be handed to the supervisor, which may retry the same change.
-    let notified = std::sync::OnceLock::<std::sync::Mutex<BTreeSet<_>>>::new();
+    // Each distinct set of new rules is told once, and only once delegation has started
+    // (`Accepted::started`): before that the launch reports the failure itself.
+    let notified = std::sync::Mutex::new(BTreeSet::new());
     Arc::new(move || {
         let fs = StdFs::new(&o.env);
         let accepted = o.accepted.as_deref();
@@ -610,10 +610,11 @@ pub(crate) fn policy_loader(
             first_run::load_checked(&paths, &fs, o.trust, o.flag_file.as_deref(), accepted)
                 .map_err(|e| {
                     let reason = e.to_string();
-                    if let Some(seen) = notified.get()
-                        && seen.lock().unwrap().insert(e.0)
+                    if let Some(a) = accepted
+                        && a.started.load(std::sync::atomic::Ordering::Acquire)
+                        && notified.lock().unwrap().insert(e.0)
                     {
-                        (o.told)(first_run::told_line(accepted.is_some_and(|a| a.by_flag)));
+                        (o.told)(first_run::told_line(a.by_flag));
                     }
                     reason
                 })?;
@@ -623,7 +624,6 @@ pub(crate) fn policy_loader(
                 return Err(format!("--settings {}: {e}", flag.display()));
             }
         }
-        notified.get_or_init(Default::default);
         Ok(Policy::from_settings(
             &settings.permissions(),
             o.mode,
@@ -668,8 +668,9 @@ pub(crate) struct DelegationIn {
     pub(crate) fusorignore: Arc<SessionIgnore>,
     /// The lead session to reopen and continue, in place of a new one.
     pub(crate) resume: Option<SessionId>,
-    /// Whether `--trust` accepted the folder's rules, for the guard's line.
-    pub(crate) by_trust_flag: bool,
+    /// The rules the launch holds the folder to, for the guard's line and to mark the
+    /// session started. `None` where `LoadOptions.accepted` is.
+    pub(crate) accepted: Option<Arc<first_run::Accepted>>,
 }
 
 /// The supervisor's side of the lead session, when the run delegates.
@@ -875,6 +876,14 @@ pub(crate) async fn start_delegation(
     } else {
         Supervisor::start(deps).await
     };
+    // From here a refused rebuild is the session's to tell, not the launch's.
+    if started.is_ok()
+        && let Some(accepted) = &d.accepted
+    {
+        accepted
+            .started
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     match started {
         Ok((sup, inbox)) => Ok(Delegation {
             status: "on".into(),
@@ -898,7 +907,8 @@ pub(crate) async fn start_delegation(
         // A rule that landed after the launch's first build stops the launch as one that
         // landed before it does: nothing is delegated, resumed or run under it.
         Err(SupervisorError::Policy(reason)) if reason == first_run::GAINED_RULE => {
-            let (code, line) = first_run::launch_failure(&reason, d.by_trust_flag);
+            let by_flag = d.accepted.as_ref().is_some_and(|a| a.by_flag);
+            let (code, line) = first_run::launch_failure(&reason, by_flag);
             eprintln!("{line}");
             Err(code)
         }
@@ -1871,7 +1881,7 @@ mod tests {
                     SessionIgnore::load(&self.repo, &self.paths.fusor_dir, None, None).unwrap(),
                 ),
                 resume: None,
-                by_trust_flag: false,
+                accepted: None,
             }
         }
     }
@@ -2110,8 +2120,16 @@ mod tests {
         fn loader(fx: &Fixture, guarded: bool) -> (ReloadPolicy, mpsc::Receiver<String>) {
             let fs = StdFs::new(&BTreeMap::new());
             let drawn = fusor_config::folder_rules(&fx.paths, &fs);
-            let accepted = guarded.then(|| Arc::new(accept(&fx.paths, &fs, Some(&drawn))));
+            let accepted = guarded.then(|| started(accept(&fx.paths, &fs, Some(&drawn))));
             loader_with(fx, accepted)
+        }
+
+        /// As `start_delegation` leaves the accepted rules once delegation is on.
+        fn started(accepted: first_run::Accepted) -> Arc<first_run::Accepted> {
+            accepted
+                .started
+                .store(true, std::sync::atomic::Ordering::Release);
+            Arc::new(accepted)
         }
 
         fn loader_with(
@@ -2287,7 +2305,7 @@ mod tests {
         fn a_session_trusted_by_the_flag_is_told_to_restart_without_it() {
             let fx = fixture();
             let fs = StdFs::new(&BTreeMap::new());
-            let (load, rx) = loader_with(&fx, Some(Arc::new(accept(&fx.paths, &fs, None))));
+            let (load, rx) = loader_with(&fx, Some(started(accept(&fx.paths, &fs, None))));
             load().unwrap();
             std::fs::write(fx.repo.join(PROJECT), ALLOW).unwrap();
             assert_eq!(load().unwrap_err(), GAINED);
@@ -2305,17 +2323,45 @@ mod tests {
         async fn a_rule_that_lands_before_delegation_starts_exits_2() {
             let fx = fixture();
             let mut input = fx.input();
-            let (reload, _rx) = loader(&fx, true);
+            let fs = StdFs::new(&BTreeMap::new());
+            let accepted = Arc::new(accept(&fx.paths, &fs, None));
+            let (reload, rx) = loader_with(&fx, Some(accepted.clone()));
             input.policy = reload().unwrap();
             input.reload = reload;
+            input.accepted = Some(accepted.clone());
             fs::write(fx.repo.join(PROJECT), ALLOW).unwrap();
             let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
             let stopped = start_delegation(&input, user, Limits::default()).await;
             assert_eq!(stopped.err(), Some(exit::USAGE));
+            // The launch says its one line. The line a session is told is not said: no
+            // session started.
+            assert!(rx.try_recv().is_err());
+            assert!(!accepted.started.load(std::sync::atomic::Ordering::Acquire));
             assert_eq!(
-                first_run::launch_failure(first_run::GAINED_RULE, input.by_trust_flag),
-                (exit::USAGE, "fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.".into())
+                first_run::launch_failure(first_run::GAINED_RULE, accepted.by_flag),
+                (exit::USAGE, "fusor: this folder's settings gained a rule you have not accepted. Run fusor without --trust to review it.".into())
             );
+        }
+
+        // Once delegation is on, the same loader tells the person of a refused rebuild.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_rule_that_lands_after_delegation_started_is_told_to_the_person() {
+            let fx = fixture();
+            let mut input = fx.input();
+            let fs = StdFs::new(&BTreeMap::new());
+            let accepted = Arc::new(accept(&fx.paths, &fs, None));
+            let (reload, rx) = loader_with(&fx, Some(accepted.clone()));
+            input.policy = reload().unwrap();
+            input.reload = reload.clone();
+            input.accepted = Some(accepted);
+            let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+            let d = start_delegation(&input, user, Limits::default())
+                .await
+                .unwrap();
+            assert!(d.on.is_some(), "{}", d.status);
+            fs::write(fx.repo.join(PROJECT), ALLOW).unwrap();
+            assert_eq!(reload().unwrap_err(), GAINED);
+            assert_eq!(rx.try_iter().count(), 1);
         }
 
         #[test]

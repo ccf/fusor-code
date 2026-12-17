@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use fusor_config::{
     ConfigPaths, FolderRules, MergedSettings, OnceFs, PROJECT_SETTINGS_FILES, ParseReport, ReadFs,
@@ -27,6 +28,9 @@ pub(crate) struct Accepted {
     /// `--trust` accepted them with no question. Running the same command again would
     /// accept a new rule unseen, so the guard's lines say to run without the flag.
     pub by_flag: bool,
+    /// Set once delegation has started. Until then a refused load is the launch's to
+    /// report, in its one line; after, a refused rebuild is told to the person.
+    pub started: AtomicBool,
 }
 
 /// After a question, exactly the rules it drew. `--trust` drew nothing, so it reads.
@@ -47,6 +51,7 @@ pub(crate) fn accept(
     Accepted {
         rules,
         by_flag: drawn.is_none(),
+        started: AtomicBool::new(false),
     }
 }
 

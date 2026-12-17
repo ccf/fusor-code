@@ -847,7 +847,7 @@ async fn prepare_resuming(
             mode,
             env: launch.env.clone(),
             unattended: print,
-            accepted,
+            accepted: accepted.clone(),
             told: if print {
                 Arc::new(|line| eprintln!("fusor: {line}"))
             } else {
@@ -1082,7 +1082,7 @@ async fn prepare_resuming(
                 scanner: scanner.clone(),
                 fusorignore,
                 resume,
-                by_trust_flag,
+                accepted: accepted.clone(),
             };
             start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?
         }
