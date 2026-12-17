@@ -36,7 +36,6 @@ mod runner;
 pub mod secret;
 pub mod snapshot;
 pub mod task_fs;
-mod tracked;
 mod user_repo;
 mod walk;
 
@@ -57,5 +56,4 @@ pub use harness::{HARNESS_IDENT, HarnessRepo, MergeTree, ObjectFormat, TreeChang
 pub use lock::LandingLock;
 pub use runner::{AttrChecker, GitError, HarnessGit, MIN_GIT_VERSION, UserEnv, UserGit};
 pub use task_fs::TasksRoot;
-pub use tracked::tracks;
 pub use user_repo::{ConversionChecker, IgnoreSources, UserRepo};

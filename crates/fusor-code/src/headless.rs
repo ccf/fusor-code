@@ -601,16 +601,18 @@ pub(crate) fn policy_loader(
     let notified = std::sync::OnceLock::<std::sync::Mutex<BTreeSet<_>>>::new();
     Arc::new(move || {
         let fs = StdFs::new(&o.env);
-        let (settings, report) = first_run::load_checked(&paths, &fs, o.trust, o.flag_file.as_deref(), o.accepted.as_deref())
-            .map_err(|e| {
-                let reason = e.to_string();
-                if let Some(seen) = notified.get()
-                    && seen.lock().unwrap().insert(e.0)
-                {
-                    (o.told)("This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor to review the new ones.");
-                }
-                reason
-            })?;
+        let accepted = o.accepted.as_deref();
+        let (settings, report) =
+            first_run::load_checked(&paths, &fs, o.trust, o.flag_file.as_deref(), accepted)
+                .map_err(|e| {
+                    let reason = e.to_string();
+                    if let Some(seen) = notified.get()
+                        && seen.lock().unwrap().insert(e.0)
+                    {
+                        (o.told)(first_run::told_line(accepted.is_some_and(|a| a.by_flag)));
+                    }
+                    reason
+                })?;
         if let Some(flag) = &o.flag_file {
             let flag = paths.cwd.join(flag);
             if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
@@ -662,6 +664,8 @@ pub(crate) struct DelegationIn {
     pub(crate) fusorignore: Arc<SessionIgnore>,
     /// The lead session to reopen and continue, in place of a new one.
     pub(crate) resume: Option<SessionId>,
+    /// Whether `--trust` accepted the folder's rules, for the guard's line.
+    pub(crate) by_trust_flag: bool,
 }
 
 /// The supervisor's side of the lead session, when the run delegates.
@@ -886,6 +890,13 @@ pub(crate) async fn start_delegation(
         Err(SupervisorError::TasksDir(e)) => {
             eprintln!("fusor: {e}");
             Err(exit::USAGE)
+        }
+        // A rule that landed after the launch's first build stops the launch as one that
+        // landed before it does: nothing is delegated, resumed or run under it.
+        Err(SupervisorError::Policy(reason)) if reason == first_run::GAINED_RULE => {
+            let (code, line) = first_run::launch_failure(&reason, d.by_trust_flag);
+            eprintln!("{line}");
+            Err(code)
         }
         Err(e) if delegated => Ok(Delegation {
             reconciled,
@@ -1856,6 +1867,7 @@ mod tests {
                     SessionIgnore::load(&self.repo, &self.paths.fusor_dir, None, None).unwrap(),
                 ),
                 resume: None,
+                by_trust_flag: false,
             }
         }
     }
@@ -2089,9 +2101,20 @@ mod tests {
         const LOCAL: &str = ".claude/settings.local.json";
         const ALLOW: &str = r#"{"permissions":{"allow":["Bash(ls)"]}}"#;
 
+        /// Guarded as a Yes at the question leaves it: the rules drawn are the rules
+        /// accepted.
         fn loader(fx: &Fixture, guarded: bool) -> (ReloadPolicy, mpsc::Receiver<String>) {
-            let (tx, rx) = mpsc::channel();
             let fs = StdFs::new(&BTreeMap::new());
+            let drawn = fusor_config::folder_rules(&fx.paths, &fs);
+            let accepted = guarded.then(|| Arc::new(accept(&fx.paths, &fs, Some(&drawn))));
+            loader_with(fx, accepted)
+        }
+
+        fn loader_with(
+            fx: &Fixture,
+            accepted: Option<Arc<first_run::Accepted>>,
+        ) -> (ReloadPolicy, mpsc::Receiver<String>) {
+            let (tx, rx) = mpsc::channel();
             let load = policy_loader(
                 &fx.paths,
                 &fx.repo,
@@ -2101,7 +2124,7 @@ mod tests {
                     mode: PermissionMode::Default,
                     env: BTreeMap::new(),
                     unattended: true,
-                    accepted: guarded.then(|| Arc::new(accept(&fx.paths, &fs, None))),
+                    accepted,
                     told: Arc::new(move |s| tx.send(s.to_owned()).unwrap()),
                 },
             );
@@ -2175,21 +2198,120 @@ mod tests {
             assert!(rx.try_recv().is_err());
         }
 
-        #[test]
-        fn an_untracked_local_file_is_outside_the_guard_and_a_tracked_one_is_inside() {
-            let fx = fixture();
-            let file = fx.repo.join(LOCAL);
-            fs::write(&file, "{}").unwrap();
-            let (local, quiet) = loader(&fx, true);
-            assert!(local().unwrap().allow.is_empty());
-            fx.git(&["add", LOCAL]);
-            let (tracked, rx) = loader(&fx, true);
-            assert!(tracked().unwrap().allow.is_empty());
-            fs::write(file, ALLOW).unwrap();
-            assert_eq!(local().unwrap().allow.len(), 1);
-            assert!(quiet.try_recv().is_err());
-            assert!(tracked().is_err());
+        const GAINED: &str = "this folder's settings gained a rule you have not accepted";
+
+        /// The loader is built over the folder as `before` left it and loads no rule.
+        /// After `change` the load is refused, and the person is told once.
+        fn local_is_guarded(fx: &Fixture, change: impl FnOnce(&Fixture)) {
+            let (load, rx) = loader(fx, true);
+            assert!(load().unwrap().allow.is_empty());
+            change(fx);
+            assert_eq!(load().unwrap_err(), GAINED);
             assert_eq!(rx.try_iter().count(), 1);
+        }
+
+        // Ruling M1. The local file is under the guard like the other two, with no
+        // exception for one git does not track. The plain case: the person's own file.
+        #[test]
+        fn a_rule_added_to_an_untracked_local_file_is_not_applied() {
+            let fx = fixture();
+            fs::write(fx.repo.join(LOCAL), "{}").unwrap();
+            local_is_guarded(&fx, |fx| fs::write(fx.repo.join(LOCAL), ALLOW).unwrap());
+        }
+
+        // The review's four cases. In each, `git ls-files --error-unmatch` on the file
+        // answered "untracked" at launch, and a repository owned the file all the same.
+        #[test]
+        fn a_local_file_that_a_checkout_adds_is_under_the_guard() {
+            let fx = fixture();
+            fx.git(&["checkout", "-q", "-b", "other"]);
+            fs::write(fx.repo.join(LOCAL), ALLOW).unwrap();
+            fx.git(&["add", "-f", LOCAL]);
+            fx.git(&["commit", "-q", "-m", "a local settings file"]);
+            fx.git(&["checkout", "-q", "main"]);
+            assert!(!fx.repo.join(LOCAL).exists());
+            local_is_guarded(&fx, |fx| fx.git(&["checkout", "-q", "other"]));
+        }
+
+        #[test]
+        fn a_local_file_tracked_under_another_letter_case_is_under_the_guard() {
+            let fx = fixture();
+            let other = fx.repo.join(".claude/SETTINGS.LOCAL.JSON");
+            fs::write(&other, "{}").unwrap();
+            fx.git(&["add", "-f", ".claude/SETTINGS.LOCAL.JSON"]);
+            fx.git(&["commit", "-q", "-m", "tracked under another case"]);
+            if fx.repo.join(LOCAL).exists() {
+                // A filesystem that folds case: the two names are one file.
+                local_is_guarded(&fx, |_| fs::write(&other, ALLOW).unwrap());
+            } else {
+                // One that does not: it is another file, and nothing loads it.
+                let (load, rx) = loader(&fx, true);
+                fs::write(&other, ALLOW).unwrap();
+                assert!(load().unwrap().allow.is_empty());
+                assert!(rx.try_recv().is_err());
+            }
+        }
+
+        #[test]
+        fn a_local_file_behind_a_tracked_link_is_under_the_guard() {
+            let fx = Fixture::new();
+            fs::create_dir(fx.repo.join("conf")).unwrap();
+            fs::write(fx.repo.join("conf/settings.local.json"), "{}").unwrap();
+            std::os::unix::fs::symlink("conf", fx.repo.join(".claude")).unwrap();
+            fx.git(&["add", "-f", "conf", ".claude"]);
+            fx.git(&["commit", "-q", "-m", "the directory is a link"]);
+            local_is_guarded(&fx, |fx| {
+                fs::write(fx.repo.join("conf/settings.local.json"), ALLOW).unwrap();
+            });
+        }
+
+        #[test]
+        fn a_local_file_in_a_submodule_is_under_the_guard() {
+            let fx = fixture();
+            fs::write(fx.repo.join(LOCAL), "{}").unwrap();
+            fx.git(&["-C", ".claude", "init", "-q", "-b", "main"]);
+            fx.git(&["-C", ".claude", "add", "-f", "settings.local.json"]);
+            fx.git(&["-C", ".claude", "commit", "-q", "-m", "inner"]);
+            // The outer repository records `.claude` as a commit of the inner one.
+            fx.git(&["add", ".claude"]);
+            fx.git(&["commit", "-q", "-m", "a submodule"]);
+            local_is_guarded(&fx, |fx| fs::write(fx.repo.join(LOCAL), ALLOW).unwrap());
+        }
+
+        // Finding m5: trust from `--trust` says to run without it, here as at launch.
+        #[test]
+        fn a_session_trusted_by_the_flag_is_told_to_restart_without_it() {
+            let fx = fixture();
+            let fs = StdFs::new(&BTreeMap::new());
+            let (load, rx) = loader_with(&fx, Some(Arc::new(accept(&fx.paths, &fs, None))));
+            load().unwrap();
+            std::fs::write(fx.repo.join(PROJECT), ALLOW).unwrap();
+            assert_eq!(load().unwrap_err(), GAINED);
+            assert_eq!(
+                rx.try_iter().collect::<Vec<_>>(),
+                [
+                    "This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor without --trust to review the new ones."
+                ]
+            );
+        }
+
+        // Finding m1: a rule that lands after the launch's first build and before
+        // delegation starts stops the launch as the launch's other two checks do.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_rule_that_lands_before_delegation_starts_exits_2() {
+            let fx = fixture();
+            let mut input = fx.input();
+            let (reload, _rx) = loader(&fx, true);
+            input.policy = reload().unwrap();
+            input.reload = reload;
+            fs::write(fx.repo.join(PROJECT), ALLOW).unwrap();
+            let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+            let stopped = start_delegation(&input, user, Limits::default()).await;
+            assert_eq!(stopped.err(), Some(exit::USAGE));
+            assert_eq!(
+                first_run::launch_failure(first_run::GAINED_RULE, input.by_trust_flag),
+                (exit::USAGE, "fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.".into())
+            );
         }
 
         #[test]

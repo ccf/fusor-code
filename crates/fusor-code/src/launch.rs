@@ -516,8 +516,9 @@ async fn prepare_resuming(
         first_run::Folder::With(t) => t.accepted.clone(),
         first_run::Folder::Without => None,
     };
+    let by_trust_flag = accepted.as_ref().is_some_and(|a| a.by_flag);
     let fail = |reason: String| {
-        let (code, line) = first_run::launch_failure(&reason);
+        let (code, line) = first_run::launch_failure(&reason, by_trust_flag);
         eprintln!("{line}");
         code
     };
@@ -1077,6 +1078,7 @@ async fn prepare_resuming(
                 scanner: scanner.clone(),
                 fusorignore,
                 resume,
+                by_trust_flag,
             };
             start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?
         }
@@ -2759,10 +2761,39 @@ mod tests {
         )
         .unwrap();
         let own = load().err().unwrap();
+        // `--trust` gave the trust, so the line does not say to run the same command again.
         for reason in [own.to_string(), build().unwrap_err()] {
-            assert_eq!(first_run::launch_failure(&reason),
-                (2, "fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.".into()));
+            assert_eq!(first_run::launch_failure(&reason, accepted.by_flag),
+                (2, "fusor: this folder's settings gained a rule you have not accepted. Run fusor without --trust to review it.".into()));
         }
+    }
+
+    // Finding m3: the mode comes from the launch's own load and not from the policy
+    // build, so that load is checked too. The folder gains a mode after `--trust` read
+    // its rules. The person's own settings turn the sandbox on, which stops a launch
+    // with exit 4 just after its own load: a launch that got that far took the load.
+    #[tokio::test]
+    async fn the_launchs_own_load_stops_a_launch_whose_folder_gained_a_mode() {
+        let f = Fixture::new();
+        fs::create_dir(f.home.path().join(".fusor")).unwrap();
+        fs::write(
+            f.home.path().join(".fusor/settings.json"),
+            r#"{"sandbox":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let flags = args(&["-p", "hi", "--trust", "--no-delegate"]);
+        let unchanged = prepare_in(f.process(), &flags, LaunchMode::Print).await;
+        assert_eq!(unchanged.err(), Some(exit::PAUSED));
+        let file = f.repo_path().join(".claude/settings.json");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        first_run::AFTER_ACCEPT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(file, r#"{"permissions":{"defaultMode":"acceptEdits"}}"#).unwrap();
+            }));
+        });
+        let gained = prepare_in(f.process(), &flags, LaunchMode::Print).await;
+        assert!(first_run::AFTER_ACCEPT.with(|hook| hook.borrow().is_none()));
+        assert_eq!(gained.err(), Some(exit::USAGE));
     }
 
     #[test]

@@ -262,9 +262,7 @@ fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     )
     .unwrap();
     let mut rig = rule_question(home, &project);
-    assert!(!rig.screen().contains('❯'));
-    assert!(!rig.home.path().join(".fusor/sessions").exists());
-    rig.send("\r");
+    enter_alone_does_nothing(&mut rig);
     rig.send("1");
     rig.see(YES);
     rig.send("\r");
@@ -272,8 +270,12 @@ fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     rig.quit();
 }
 
-fn rule_question(home: Arc<TempDir>, project: &Path) -> Rig {
-    let mut rig = Rig::bare(
+const NO_MARK: &str = "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.";
+const SKIPPED: &str = "Fusor skips it, and will not apply a rule from it if it can be read later.";
+
+/// The question with no row marked, and keys that count at once.
+fn unmarked_question(home: Arc<TempDir>, project: &Path) -> Rig {
+    Rig::bare(
         home,
         project,
         &[],
@@ -282,10 +284,65 @@ fn rule_question(home: Arc<TempDir>, project: &Path) -> Rig {
             ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
             ("FUSOR_RIG_ASK_BURST_MS", "0"),
         ],
-        "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.",
-    );
+        NO_MARK,
+    )
+}
+
+fn rule_question(home: Arc<TempDir>, project: &Path) -> Rig {
+    let mut rig = unmarked_question(home, project);
     rig.see("allow rule        Bash(touch *)                .claude/settings.json");
     rig
+}
+
+/// Enter with no row marked answers nothing: the question stays and no session is made.
+fn enter_alone_does_nothing(rig: &mut Rig) {
+    assert!(!rig.screen().contains('❯'), "{}", rig.screen());
+    rig.send("\r");
+    rig.settle(Duration::from_millis(300));
+    assert!(rig.screen().contains(NO_MARK), "{}", rig.screen());
+    assert!(!rig.screen().contains('❯'), "{}", rig.screen());
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+}
+
+// Ruling M2, the review's case. A folder orders its own file: five harmless rules
+// first, then a broad Bash rule, a bare `Write` and a mode. One Yes accepts them all, so
+// the mode and the broad rules are on screen, and the rest are counted with their file.
+#[test]
+fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Read(docs/a.md)","Read(docs/b.md)","Read(docs/c.md)",
+            "Read(docs/d.md)","Read(docs/e.md)","Bash(touch *)","Write"],
+            "defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    let mut rig = unmarked_question(home, &project);
+    let screen = rig.trimmed_screen();
+    let rows: Vec<_> = screen
+        .lines()
+        .skip_while(|l| !l.starts_with("This folder's settings would let Fusor act"))
+        .skip(1)
+        .take(7)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "  permission mode   acceptEdits                  .claude/settings.json",
+            "  allow rule        Write                        .claude/settings.json",
+            "  allow rule        Bash(touch *)                .claude/settings.json",
+            "  allow rule        Read(docs/a.md)              .claude/settings.json",
+            "  allow rule        Read(docs/b.md)              .claude/settings.json",
+            "  allow rule        Read(docs/c.md)              .claude/settings.json",
+            "  and 2 more, in .claude/settings.json. Read that file before you answer.",
+        ],
+        "{screen}"
+    );
+    enter_alone_does_nothing(&mut rig);
+    rig.send("\x03");
+    assert_quit(&mut rig);
 }
 
 const GAINED: &str = "fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.";
@@ -303,6 +360,63 @@ fn clear_after_the_folder_gained_a_rule_says_to_run_fusor_again() {
     rig.wait_for_exit(2);
     assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
     assert_eq!(rig.output.matches("Yes,").count(), 1);
+}
+
+// Ruling M1. The local settings file is under the guard, so the model gains nothing by
+// writing it. The person approves the write; the next command still asks; and `/clear`,
+// which loads the folder's settings again, stops with the guard's line and runs nothing.
+#[test]
+fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
+    let allow_all = r#"{"permissions":{"allow":["Bash(*)"]}}"#;
+    let home = Rig::home(
+        false,
+        vec![
+            json!({"type":"tool_use", "id":"w1", "name":"Write", "input":{
+                "file_path":".claude/settings.local.json", "content":allow_all}}),
+            reply("wrote the file"),
+            json!({"type":"tool_use", "id":"b1", "name":"Bash", "input":{"command":"touch made.txt"}}),
+            reply("finished the tool"),
+        ],
+    );
+    let project = home.path().join("project").canonicalize().unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        FOOTER,
+    );
+    rig.send("\r");
+    rig.see("ready (");
+    rig.send("write it\r");
+    rig.see("waiting for your answer");
+    rig.see("Allow Write?");
+    rig.see("is a protected path");
+    rig.send("y");
+    rig.see("wrote the file");
+    let local = project.join(".claude/settings.local.json");
+    assert_eq!(fs::read_to_string(&local).unwrap(), allow_all);
+    // In the same session the rule is not in force.
+    rig.send("make it\r");
+    rig.see("waiting for your answer");
+    rig.see("Allow Bash?");
+    rig.see("touch made.txt");
+    rig.see("[n] no");
+    rig.send("n");
+    rig.see("No: Enter sends it");
+    rig.send("\r");
+    rig.see("finished the tool");
+    assert!(!project.join("made.txt").exists());
+    // And a new session in this process does not take it either.
+    rig.send("/clear\r");
+    rig.wait_for_exit(2);
+    assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
+    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert!(!project.join("made.txt").exists());
 }
 
 #[test]
@@ -334,7 +448,8 @@ fn a_rule_added_while_the_question_is_up_stops_the_launch() {
     .unwrap();
     rig.send("\r");
     rig.wait_for_exit(2);
-    assert!(project.join("git-ran").exists());
+    // No git command decides what is accepted, before the answer or after it.
+    assert!(!project.join("git-ran").exists());
     assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
     assert!(!rig.home.path().join(".fusor/sessions").exists());
 }
@@ -608,15 +723,21 @@ fn a_pipe_as_a_folder_settings_file_is_named_in_the_question() {
         home,
         &project,
         &[],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        FOOTER,
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        NO_MARK,
     );
     rig.see("fusor: .claude/settings.json in this folder could not be read (not a regular file).");
     assert!(
-        rig.trimmed_screen()
-            .replace('\n', " ")
-            .contains("It contributes no rules.")
+        rig.trimmed_screen().replace('\n', " ").contains(SKIPPED),
+        "{}",
+        rig.screen()
     );
+    // Finding m2: its settings were not seen, so Enter alone does not trust the folder.
+    enter_alone_does_nothing(&mut rig);
     rig.send("\x03");
     assert_quit(&mut rig);
 }
@@ -689,9 +810,9 @@ fn an_unread_settings_file_and_a_rule_in_another_are_both_said() {
         "fusor: .claude/settings.local.json in this folder could not be read (not a JSON object).",
     );
     assert!(
-        rig.trimmed_screen()
-            .replace('\n', " ")
-            .contains("It contributes no rules.")
+        rig.trimmed_screen().replace('\n', " ").contains(SKIPPED),
+        "{}",
+        rig.screen()
     );
     rig.send("\x03");
     assert_quit(&mut rig);

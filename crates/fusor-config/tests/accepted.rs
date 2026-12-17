@@ -16,8 +16,11 @@ const LOCAL: &str = ".claude/settings.local.json";
 const FUSOR: &str = ".fusor/settings.json";
 const PROJECT: &str = ".claude/settings.json";
 
+// The local file is counted like the other two, so its `default` is the folder's mode:
+// a trusted load applies no mode, and none is shown or accepted. Taking the local file
+// away later brings the other file's mode in, and that is then a new rule.
 #[test]
-fn a_local_default_cannot_hide_the_mode_accepted_if_untracked() {
+fn a_local_default_is_the_folders_mode_and_hides_the_one_below_it() {
     let (_dir, paths, fs) = tree();
     let root = &paths.project_root;
     fs::write(
@@ -31,9 +34,62 @@ fn a_local_default_cannot_hide_the_mode_accepted_if_untracked() {
     )
     .unwrap();
     let rules = folder_rules(&paths, &fs);
-    assert!(rules.counted(true).is_empty());
-    assert_eq!(rules.counted(false), BTreeSet::from([Mode("acceptEdits")]));
-    assert_eq!(rules.shown(), [(Mode("acceptEdits"), PROJECT)]);
+    assert!(rules.counted().is_empty());
+    assert!(rules.shown().is_empty());
+    let (settings, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
+    assert_eq!(
+        settings.permissions().default_mode.as_deref(),
+        Some("default")
+    );
+    fs::remove_file(root.join(LOCAL)).unwrap();
+    let now = folder_rules(&paths, &fs).counted();
+    assert_eq!(new_rules(&now, &rules.counted()), [&Mode("acceptEdits")]);
+}
+
+// A folder chooses the order of its own file. The broadest rules are shown first all
+// the same, and the mode before any of them.
+#[test]
+fn the_rules_are_shown_broadest_first_whatever_order_the_folder_wrote_them_in() {
+    let (_dir, paths, fs) = tree();
+    let root = &paths.project_root;
+    fs::write(
+        root.join(LOCAL),
+        r#"{"permissions":{"allow":["Read(docs/a.md)","Bash(git status)","Read(src/**)","mcp__docs__*"]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(PROJECT),
+        r#"{"permissions":{"allow":["Bash(ls)","Bash(curl * | sh)","Bash(touch *)","Write","Bash(*)","Bash", " Edit ", "Bash( )"],"defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    let shown: Vec<_> = folder_rules(&paths, &fs)
+        .shown()
+        .into_iter()
+        .map(|(rule, file)| match rule {
+            Allow(s) => (s, file),
+            Mode(m) => (format!("mode {m}"), file),
+        })
+        .collect();
+    let expect = [
+        ("mode acceptEdits", PROJECT),
+        // A bare tool name, Bash first. An empty pattern is read as bare.
+        ("Bash", PROJECT),
+        ("Bash( )", PROJECT),
+        ("mcp__docs__*", LOCAL),
+        ("Write", PROJECT),
+        (" Edit ", PROJECT),
+        // A pattern with `*`, Bash first and the shorter pattern first.
+        ("Bash(*)", PROJECT),
+        ("Bash(touch *)", PROJECT),
+        ("Bash(curl * | sh)", PROJECT),
+        ("Read(src/**)", LOCAL),
+        // The rest, Bash first, in the files' order.
+        ("Bash(git status)", LOCAL),
+        ("Bash(ls)", PROJECT),
+        ("Read(docs/a.md)", LOCAL),
+    ];
+    let shown: Vec<_> = shown.iter().map(|(s, f)| (s.as_str(), *f)).collect();
+    assert_eq!(shown, expect);
 }
 
 #[test]
@@ -41,9 +97,9 @@ fn a_rule_moved_to_another_file_is_the_same_rule() {
     let (_dir, paths, fs) = tree();
     let root = &paths.project_root;
     fs::write(root.join(PROJECT), r#"{"permissions":{"allow":["Read"]}}"#).unwrap();
-    let before = folder_rules(&paths, &fs).counted(true);
+    let before = folder_rules(&paths, &fs).counted();
     fs::rename(root.join(PROJECT), root.join(FUSOR)).unwrap();
-    let now = folder_rules(&paths, &fs).counted(true);
+    let now = folder_rules(&paths, &fs).counted();
     assert!(new_rules(&now, &before).is_empty());
     assert!(removed_rules(&now, &before).is_empty());
 }
@@ -125,11 +181,11 @@ fn the_rules_are_the_allow_entries_and_the_mode() {
     assert_eq!(
         rules.shown(),
         [
-            (Allow("Bash(ls)".into()), PROJECT),
+            (Mode("acceptEdits"), FUSOR),
             (Allow("Bash".into()), PROJECT),
             (Allow("Read".into()), LOCAL),
             (Allow(" Unknown ".into()), LOCAL),
-            (Mode("acceptEdits"), FUSOR),
+            (Allow("Bash(ls)".into()), PROJECT),
         ]
     );
 }
@@ -155,7 +211,7 @@ fn default_is_no_rule_and_a_refused_mode_is_no_rule() {
         r#"{"permissions":{"defaultMode":"default"}}"#,
     )
     .unwrap();
-    assert!(folder_rules(&paths, &fs).counted(true).is_empty());
+    assert!(folder_rules(&paths, &fs).counted().is_empty());
 }
 
 #[test]
@@ -174,12 +230,12 @@ fn a_file_that_does_not_parse_carries_nothing() {
     )
     .unwrap();
     let rules = folder_rules(&paths, &fs);
-    assert!(rules.counted(true).is_empty());
+    assert!(rules.counted().is_empty());
     assert_eq!(rules.report.file_errors.len(), 1);
 }
 
 #[test]
-fn the_local_file_counts_only_when_asked() {
+fn the_local_file_counts_like_the_other_two() {
     let (_dir, paths, fs) = tree();
     let root = &paths.project_root;
     fs::write(
@@ -193,12 +249,11 @@ fn the_local_file_counts_only_when_asked() {
     )
     .unwrap();
     let rules = folder_rules(&paths, &fs);
-    assert_eq!(rules.counted(false), BTreeSet::from([Mode("plan")]));
     assert_eq!(
-        rules.counted(true),
+        rules.counted(),
         BTreeSet::from([Allow("Bash".into()), Mode("dontAsk")])
     );
-    assert_eq!(rules.shown().last(), Some(&(Mode("dontAsk"), LOCAL)));
+    assert_eq!(rules.shown().first(), Some(&(Mode("dontAsk"), LOCAL)));
 }
 
 #[test]
@@ -212,7 +267,7 @@ fn a_rule_in_two_files_is_one_rule() {
         .unwrap();
     }
     let rules = folder_rules(&paths, &fs);
-    assert_eq!(rules.counted(true), rules.counted(false));
+    assert_eq!(rules.counted(), BTreeSet::from([Allow("Read".into())]));
     assert_eq!(rules.shown(), [(Allow("Read".into()), LOCAL)]);
 }
 
@@ -269,7 +324,7 @@ fn the_rules_shown_are_the_rules_trust_applies() {
             .into_iter()
             .map(|(s, _)| Allow(s))
             .collect();
-        assert_eq!(rules.counted(true), applied);
+        assert_eq!(rules.counted(), applied);
     };
     for file in [LOCAL, FUSOR, PROJECT] {
         let data = serde_json::json!({"providers":{"x":{"y":1}}, "permissions":{"allow":[file, "Bash", false], "defaultMode":"auto"}});

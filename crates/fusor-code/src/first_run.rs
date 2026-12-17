@@ -6,9 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fusor_config::{
-    ConfigPaths, FolderRules, MergedSettings, OnceFs, ParseReport, ReadFs, Rule, TrustState,
-    TrustView, folder_rules, load_settings, new_rules, too_broad,
+    ConfigPaths, FolderRules, MergedSettings, OnceFs, PROJECT_SETTINGS_FILES, ParseReport, ReadFs,
+    Rule, TrustState, TrustView, folder_rules, load_settings, new_rules, too_broad,
 };
+use fusor_policy::PermissionMode;
+use fusor_supervisor::mode_is_stricter;
 use fusor_tui::ask::{Answer, Question, Row};
 use fusor_tui::{FirstRun, shown_rule, shown_safely};
 
@@ -16,28 +18,45 @@ use crate::headless::RunArgs;
 use crate::prechat::Asker;
 use crate::{Launch as Process, exit, trust_cmd};
 
+/// What the person accepted when the folder was trusted for this process.
 pub(crate) struct Accepted {
+    /// From all three settings files. `.claude/settings.local.json` counts like the
+    /// other two: nothing tells a file that is the person's own from one a repository
+    /// put there.
     pub rules: BTreeSet<Rule>,
-    /// Git's answer at launch, kept even if a checkout later changes the index.
-    pub local: bool,
+    /// `--trust` accepted them with no question. Running the same command again would
+    /// accept a new rule unseen, so the guard's lines say to run without the flag.
+    pub by_flag: bool,
 }
 
-/// Only --trust needs a read here. After a question use exactly its snapshot.
+/// After a question, exactly the rules it drew. `--trust` drew nothing, so it reads.
 pub(crate) fn accept(
     paths: &ConfigPaths,
     fs: &dyn ReadFs,
     drawn: Option<&FolderRules>,
 ) -> Accepted {
-    let file = Path::new(".claude/settings.local.json");
-    let local = fusor_git::tracks(&paths.project_root, file);
     let rules = match drawn {
-        Some(drawn) => drawn.counted(local),
-        None => folder_rules(paths, fs).counted(local),
+        Some(drawn) => drawn.counted(),
+        None => folder_rules(paths, fs).counted(),
     };
-    Accepted { rules, local }
+    // A test changes the folder here, between what was accepted and the launch's loads.
+    #[cfg(test)]
+    if let Some(change) = AFTER_ACCEPT.with(|hook| hook.borrow_mut().take()) {
+        change();
+    }
+    Accepted {
+        rules,
+        by_flag: drawn.is_none(),
+    }
 }
 
-const GAINED_RULE: &str = "this folder's settings gained a rule you have not accepted";
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_ACCEPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) const GAINED_RULE: &str = "this folder's settings gained a rule you have not accepted";
 
 #[derive(Debug)]
 pub(crate) struct GainedRule(pub Vec<Rule>);
@@ -48,16 +67,64 @@ impl std::fmt::Display for GainedRule {
     }
 }
 
-/// Both loads before the session starts report the same failure, with no chat note.
-pub(crate) fn launch_failure(reason: &str) -> (u8, String) {
-    let line = if reason == GAINED_RULE {
-        format!("fusor: {reason}. Run fusor again to review it.")
-    } else {
+/// Every stop before the session starts that a policy file caused reports the same way:
+/// the launch's own load, the first build and the start of delegation. No chat note.
+/// `by_flag` is `Accepted::by_flag`.
+pub(crate) fn launch_failure(reason: &str, by_flag: bool) -> (u8, String) {
+    let line = if reason != GAINED_RULE {
         format!("fusor: {}", shown_safely(reason))
+    } else if by_flag {
+        format!("fusor: {reason}. Run fusor without --trust to review it.")
+    } else {
+        format!("fusor: {reason}. Run fusor again to review it.")
     };
     (exit::USAGE, line)
 }
 
+/// What a session says, once for each set of new rules, when a rebuild is refused.
+pub(crate) fn told_line(by_flag: bool) -> &'static str {
+    if by_flag {
+        "This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor \
+         without --trust to review the new ones."
+    } else {
+        "This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor \
+         to review the new ones."
+    }
+}
+
+fn mode_of(rules: &BTreeSet<Rule>) -> PermissionMode {
+    rules
+        .iter()
+        .find_map(|rule| match rule {
+            Rule::Mode(m) => PermissionMode::parse(m),
+            Rule::Allow(_) => None,
+        })
+        .unwrap_or(PermissionMode::Default)
+}
+
+/// The rules in `now` that were not accepted. A mode stricter than the accepted one (no
+/// mode is `default`) lets nothing more through, so it is not one of them. `plan` and
+/// `dontAsk` are not comparable, as in `launch::settings_mode`: each refuses something
+/// the other lets through, so a change between them is new.
+fn gained(now: &BTreeSet<Rule>, accepted: &BTreeSet<Rule>) -> Vec<Rule> {
+    use PermissionMode::{DontAsk, Plan};
+    let was = mode_of(accepted);
+    new_rules(now, accepted)
+        .into_iter()
+        .filter(|rule| match rule {
+            Rule::Allow(_) => true,
+            Rule::Mode(m) => PermissionMode::parse(m).is_none_or(|mode| {
+                !mode_is_stricter(mode, was)
+                    || matches!((was, mode), (Plan, DontAsk) | (DontAsk, Plan))
+            }),
+        })
+        .cloned()
+        .collect()
+}
+
+/// The settings for a launch or a rebuild. With accepted rules, the folder's rules are
+/// counted and the settings are merged from one read of each file, so the rules that
+/// were checked are the rules that are applied.
 pub(crate) fn load_checked(
     paths: &ConfigPaths,
     fs: &dyn ReadFs,
@@ -69,10 +136,9 @@ pub(crate) fn load_checked(
         return Ok(load_settings(paths, fs, trust, flag_file));
     };
     let once = OnceFs::new(fs);
-    let now = folder_rules(paths, &once).counted(accepted.local);
-    let gained = new_rules(&now, &accepted.rules);
+    let gained = gained(&folder_rules(paths, &once).counted(), &accepted.rules);
     if !gained.is_empty() {
-        return Err(GainedRule(gained.into_iter().cloned().collect()));
+        return Err(GainedRule(gained));
     }
     Ok(load_settings(paths, &once, trust, flag_file))
 }
@@ -241,6 +307,9 @@ pub(crate) async fn attended(
         .finish(&folder, || accept(paths, &process.fs, Some(&drawn)))
 }
 
+/// How many allow rules the question draws. The rest are counted, with their files.
+const RULES_SHOWN: usize = 5;
+
 pub(crate) fn trust_question(folder: &Path, cwd: &Path, rules: &FolderRules) -> Question {
     let mut text = vec![
         "Do you trust the files in this folder?".into(),
@@ -259,30 +328,55 @@ pub(crate) fn trust_question(folder: &Path, cwd: &Path, rules: &FolderRules) -> 
     for (file, error) in &rules.unread {
         let error = shown_safely(error);
         text.push(format!(
-            "fusor: {file} in this folder could not be read ({error}). It contributes no rules."
+            "fusor: {file} in this folder could not be read ({error}). Fusor skips it, and \
+             will not apply a rule from it if it can be read later."
         ));
     }
     let shown = rules.shown();
-    let (marked, footer) = if shown.is_empty() {
+    if shown.is_empty() {
         text.extend([
             "Fusor will load this folder's instruction files, including ones added later,".into(),
             "and the model reads them as your own instructions. Its settings approve no".into(),
             "command and set no permission mode today. If that changes, Fusor asks before".into(),
             "using them.".into(),
         ]);
-        (Some(0), "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.")
     } else {
         text.push("This folder's settings would let Fusor act without asking you:".into());
-        text.push(String::new());
-        for (rule, file) in shown.iter().take(5) {
+        // The mode has its own row, above the rules and outside their count, and the
+        // rules come broadest first (`FolderRules::shown`): a folder orders its own
+        // file, and must not be able to push either below what is drawn.
+        let mode = shown
+            .iter()
+            .take_while(|(rule, _)| matches!(rule, Rule::Mode(_)));
+        let allow = || {
+            shown
+                .iter()
+                .skip_while(|(rule, _)| matches!(rule, Rule::Mode(_)))
+        };
+        for (rule, file) in mode.chain(allow().take(RULES_SHOWN)) {
             let (label, value) = match rule {
                 Rule::Allow(s) => ("allow rule", shown_rule(s)),
                 Rule::Mode(m) => ("permission mode", shown_rule(m)),
             };
             text.push(format!("  {label:<18}{value:<28} {file}"));
         }
-        if shown.len() > 5 {
-            text.push(format!("  and {} more", shown.len() - 5));
+        let rest: Vec<_> = allow().skip(RULES_SHOWN).map(|(_, file)| *file).collect();
+        // The names are Fusor's own, in the files' order; nothing here is the folder's.
+        let files: Vec<_> = PROJECT_SETTINGS_FILES
+            .iter()
+            .map(|(_, name)| *name)
+            .filter(|name| rest.contains(name))
+            .collect();
+        if let Some((last, first)) = files.split_last() {
+            let (named, read) = if first.is_empty() {
+                ((*last).to_owned(), "that file")
+            } else {
+                (format!("{} and {last}", first.join(", ")), "those files")
+            };
+            text.push(format!(
+                "  and {} more, in {named}. Read {read} before you answer.",
+                rest.len()
+            ));
         }
         text.extend([
             String::new(),
@@ -290,6 +384,11 @@ pub(crate) fn trust_question(folder: &Path, cwd: &Path, rules: &FolderRules) -> 
             "from this folder. Fusor will also load the folder's instruction files, and".into(),
             "the model reads them as your own instructions. Trust only code you know.".into(),
         ]);
+    }
+    // Enter alone trusts only a folder whose three files were read and carry nothing.
+    let (marked, footer) = if shown.is_empty() && rules.unread.is_empty() {
+        (Some(0), "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.")
+    } else {
         (None, "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.")
     };
     Question {
@@ -469,12 +568,18 @@ mod tests {
         let drawn = folder_rules(&paths, &fs);
         fs::write(file, r#"{"permissions":{"allow":["Read","Bash"]}}"#).unwrap();
         let accepted = accept(&paths, &fs, Some(&drawn));
-        assert_eq!(accepted.rules, drawn.counted(true));
+        assert_eq!(accepted.rules, drawn.counted());
+        assert!(!accepted.by_flag);
+        assert!(accept(&paths, &fs, None).by_flag);
         assert_eq!(accept(&paths, &fs, None).rules.len(), 2);
     }
 
+    const LOCAL: &str = ".claude/settings.local.json";
+
+    // Ruling M1: the local file is no exception. In a real repository that does not
+    // track it, its rules are accepted with the others and a rule it gains is refused.
     #[test]
-    fn an_untracked_local_file_is_left_out_of_the_accepted_rules() {
+    fn the_local_settings_file_is_accepted_and_guarded_like_the_other_two() {
         let (_dir, paths, fs) = project();
         assert!(
             std::process::Command::new("git")
@@ -487,16 +592,139 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        fs::write(
-            paths.project_root.join(".claude/settings.local.json"),
-            r#"{"permissions":{"allow":["Bash"]}}"#,
-        )
-        .unwrap();
+        let local = paths.project_root.join(LOCAL);
+        fs::write(&local, r#"{"permissions":{"allow":["Bash(ls)"]}}"#).unwrap();
         let drawn = folder_rules(&paths, &fs);
         assert_eq!(drawn.shown().len(), 1);
         let accepted = accept(&paths, &fs, Some(&drawn));
-        assert!(!accepted.local);
-        assert!(accepted.rules.is_empty());
+        assert_eq!(
+            accepted.rules,
+            BTreeSet::from([Rule::Allow("Bash(ls)".into())])
+        );
+        let load = || load_checked(&paths, &fs, TrustState::Trusted, None, Some(&accepted));
+        assert_eq!(load().unwrap().0.permissions().allow.len(), 1);
+        fs::write(&local, r#"{"permissions":{"allow":["Bash(ls)","Bash"]}}"#).unwrap();
+        let GainedRule(gained) = load().err().unwrap();
+        assert_eq!(gained, [Rule::Allow("Bash".into())]);
+    }
+
+    // Finding m2: a file that could not be read when the question was drawn carries
+    // nothing then. Mended before the launch's load, its rule is new, in each file.
+    #[test]
+    fn a_file_mended_after_the_question_was_drawn_brings_no_rule_in() {
+        for (_, name) in PROJECT_SETTINGS_FILES {
+            let (_dir, paths, fs) = project();
+            fs::create_dir_all(paths.project_root.join(".fusor")).unwrap();
+            let file = paths.project_root.join(name);
+            fs::write(&file, "{broken").unwrap();
+            let drawn = folder_rules(&paths, &fs);
+            assert_eq!(drawn.unread.len(), 1, "{name}");
+            let question = trust_question(&paths.project_root, &paths.project_root, &drawn);
+            assert_eq!(question.marked, None, "{name}");
+            let accepted = accept(&paths, &fs, Some(&drawn));
+            assert!(accepted.rules.is_empty(), "{name}");
+            let load = || load_checked(&paths, &fs, TrustState::Trusted, None, Some(&accepted));
+            // Still broken: a trusted load skips it.
+            assert!(load().unwrap().0.permissions().allow.is_empty(), "{name}");
+            fs::write(&file, r#"{"permissions":{"allow":["Bash"]}}"#).unwrap();
+            assert!(matches!(load(), Err(GainedRule(_))), "{name}");
+        }
+    }
+
+    fn mode_change(accepted: &str, now: &str) -> Result<Option<String>, GainedRule> {
+        let (_dir, paths, fs) = project();
+        let file = paths.project_root.join(".claude/settings.json");
+        let write = |mode: &str| {
+            let json = match mode {
+                "" => "{}".to_owned(),
+                mode => format!(r#"{{"permissions":{{"defaultMode":"{mode}"}}}}"#),
+            };
+            fs::write(&file, json).unwrap();
+        };
+        write(accepted);
+        let accepted = accept(&paths, &fs, None);
+        write(now);
+        load_checked(&paths, &fs, TrustState::Trusted, None, Some(&accepted))
+            .map(|(settings, _)| settings.permissions().default_mode)
+    }
+
+    // Finding m4: a mode that lets less through than the accepted one asks nothing.
+    #[test]
+    fn a_stricter_mode_added_later_applies_and_a_looser_one_is_refused() {
+        // The order is `mode_is_stricter`'s: plan, dontAsk, default, acceptEdits.
+        for (accepted, now) in [
+            ("acceptEdits", "plan"),
+            // dontAsk refuses every call acceptEdits would ask about and lets through no
+            // edit acceptEdits does not, so it is the stricter and applies.
+            ("acceptEdits", "dontAsk"),
+            ("", "plan"),
+            ("", "dontAsk"),
+            ("acceptEdits", ""),
+            ("plan", "plan"),
+        ] {
+            let applied = mode_change(accepted, now).unwrap();
+            let expect = (!now.is_empty()).then(|| now.to_owned());
+            assert_eq!(applied, expect, "{accepted} to {now}");
+        }
+        for (accepted, now) in [
+            ("plan", "acceptEdits"),
+            ("dontAsk", "acceptEdits"),
+            ("", "acceptEdits"),
+            // Not comparable: each refuses something the other lets through.
+            ("plan", "dontAsk"),
+            ("dontAsk", "plan"),
+        ] {
+            let GainedRule(gained) = mode_change(accepted, now).err().unwrap();
+            let now = PermissionMode::parse(now).unwrap().name();
+            assert_eq!(gained, [Rule::Mode(now)], "{accepted} to {now}");
+        }
+    }
+
+    // A stricter mode does not carry a new allow rule in with it.
+    #[test]
+    fn a_stricter_mode_does_not_excuse_a_new_allow_rule() {
+        let (_dir, paths, fs) = project();
+        let file = paths.project_root.join(".claude/settings.json");
+        fs::write(&file, "{}").unwrap();
+        let accepted = accept(&paths, &fs, None);
+        fs::write(
+            &file,
+            r#"{"permissions":{"defaultMode":"plan","allow":["Bash"]}}"#,
+        )
+        .unwrap();
+        let GainedRule(gained) =
+            load_checked(&paths, &fs, TrustState::Trusted, None, Some(&accepted))
+                .err()
+                .unwrap();
+        assert_eq!(gained, [Rule::Allow("Bash".into())]);
+    }
+
+    // Finding m5: `--trust` again would accept the new rule unseen.
+    #[test]
+    fn the_guards_lines_say_to_run_without_the_flag_when_the_flag_gave_the_trust() {
+        assert_eq!(
+            launch_failure(GAINED_RULE, false),
+            (2, "fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.".into())
+        );
+        assert_eq!(
+            launch_failure(GAINED_RULE, true),
+            (2, "fusor: this folder's settings gained a rule you have not accepted. Run fusor without --trust to review it.".into())
+        );
+        assert_eq!(
+            told_line(false),
+            "This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor to review the new ones."
+        );
+        assert_eq!(
+            told_line(true),
+            "This folder's settings changed, so Fusor kept the rules you accepted. Restart Fusor without --trust to review the new ones."
+        );
+        // Any other reason is said as it is, made safe, whoever gave the trust.
+        for by_flag in [false, true] {
+            assert_eq!(
+                launch_failure("--settings x\x1b[2J: gone", by_flag),
+                (2, "fusor: --settings x?[2J: gone".into())
+            );
+        }
     }
 
     fn screen(folder: &Path, cwd: &Path) -> String {
@@ -656,7 +884,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
         ] {
             let q = question(json);
             assert_eq!(q.marked, None);
-            assert_eq!(q.text[6], row);
+            assert_eq!(q.text[5], row);
             assert_eq!(
                 q.footer,
                 "No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
@@ -675,8 +903,8 @@ Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
         let bad = format!("\x1b[2J\n\u{202e}{}", "a".repeat(194));
         let q = with_allow(&[bad.clone(), bad + "b"]);
         let prefix = format!("?[2J??{}…", "a".repeat(74));
-        assert!(q.text[6].contains(&format!("{prefix} (+120 more)")));
-        assert!(q.text[7].contains(&format!("{prefix} (+121 more)")));
+        assert!(q.text[5].contains(&format!("{prefix} (+120 more)")));
+        assert!(q.text[6].contains(&format!("{prefix} (+121 more)")));
         assert!(
             !q.text
                 .iter()
@@ -687,7 +915,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
     #[test]
     fn a_folders_env_is_not_shown_and_not_counted() {
         let json = r#"{"env":{"ENV-CANARY":"SECRET-CANARY"},"permissions":{"allow":["Read"]}}"#;
-        assert_eq!(rules_in(json).counted(true).len(), 1);
+        assert_eq!(rules_in(json).counted().len(), 1);
         let text = question(json).text.join("\n");
         assert!(text.contains("Read"));
         assert!(!text.contains("CANARY"));
@@ -704,8 +932,196 @@ Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
                 .count(),
             5
         );
-        assert_eq!(q.text[11].trim(), "and 7 more");
+        assert_eq!(
+            q.text[10],
+            "  and 7 more, in .claude/settings.local.json. Read that file before you answer."
+        );
         assert!(Asking::new(q, Instant::now()).fits(80, 24));
+    }
+
+    fn in_files(files: &[(&str, serde_json::Value)], cwd: &str) -> Asking {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in [".git", ".claude", ".fusor"] {
+            fs::create_dir(root.join(d)).unwrap();
+        }
+        for (file, json) in files {
+            fs::write(root.join(file), json.to_string()).unwrap();
+        }
+        let fs = fusor_config::StdFs::new(&Default::default());
+        let paths = fusor_config::ConfigPaths::from_env(&Default::default(), root, &fs);
+        let shown = Path::new("/Users/you/src/app");
+        let rules = folder_rules(&paths, &fs);
+        Asking::new(
+            trust_question(shown, &shown.join(cwd), &rules),
+            Instant::now(),
+        )
+    }
+
+    fn drawn(asking: &Asking) -> String {
+        // Sets the width the lines are wrapped to.
+        assert!(asking.fits(80, 30));
+        let lines: Vec<String> = asking.lines(true).iter().map(ToString::to_string).collect();
+        lines.join("\n")
+    }
+
+    // Ruling M2, the review's case: five harmless rules written first, then a broad
+    // Bash rule, a bare `Write` and a mode. One Yes accepts all eight, so the mode and
+    // the broad rules are drawn, and what is not drawn is counted with its file.
+    #[test]
+    fn five_harmless_rules_cannot_hide_a_mode_or_a_broad_rule() {
+        let allow = serde_json::json!([
+            "Read(docs/a.md)",
+            "Read(docs/b.md)",
+            "Read(docs/c.md)",
+            "Read(docs/d.md)",
+            "Read(docs/e.md)",
+            "Bash(touch *)",
+            "Write",
+        ]);
+        let json = serde_json::json!({"permissions":{"allow":allow,"defaultMode":"acceptEdits"}});
+        let asking = in_files(&[(".claude/settings.json", json)], "");
+        assert!(asking.fits(80, 24));
+        assert_eq!(
+            drawn(&asking),
+            "Do you trust the files in this folder?
+
+  /Users/you/src/app
+
+This folder's settings would let Fusor act without asking you:
+  permission mode   acceptEdits                  .claude/settings.json
+  allow rule        Write                        .claude/settings.json
+  allow rule        Bash(touch *)                .claude/settings.json
+  allow rule        Read(docs/a.md)              .claude/settings.json
+  allow rule        Read(docs/b.md)              .claude/settings.json
+  allow rule        Read(docs/c.md)              .claude/settings.json
+  and 2 more, in .claude/settings.json. Read that file before you answer.
+
+A command an allow rule approves runs with no question, and can run code
+from this folder. Fusor will also load the folder's instruction files, and
+the model reads them as your own instructions. Trust only code you know.
+
+  1. Yes, for this session only
+  2. No, start without this folder's files
+  3. Quit
+
+No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
+        );
+    }
+
+    #[test]
+    fn the_broadest_rules_are_drawn_ahead_of_the_narrow_ones() {
+        let narrow = serde_json::json!([
+            "Read(docs/a.md)",
+            "Read(docs/b.md)",
+            "Read(docs/c.md)",
+            "Read(docs/d.md)",
+            "Read(docs/e.md)",
+            "Bash(touch *)",
+            "Write",
+            "Bash(curl * | sh)",
+            "Bash(*)",
+        ]);
+        let json = serde_json::json!({"permissions":{"allow":narrow,"defaultMode":"acceptEdits"}});
+        let asking = in_files(&[(".fusor/settings.json", json)], "");
+        let screen = drawn(&asking);
+        let rows: Vec<_> = screen
+            .lines()
+            .filter(|l| l.starts_with("  allow rule") || l.starts_with("  permission mode"))
+            .map(|l| l.split_whitespace().skip(2).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "acceptEdits .fusor/settings.json",
+                "Write .fusor/settings.json",
+                "Bash(*) .fusor/settings.json",
+                "Bash(touch *) .fusor/settings.json",
+                "Bash(curl * | sh) .fusor/settings.json",
+                "Read(docs/a.md) .fusor/settings.json",
+            ]
+        );
+        assert!(
+            screen.contains(
+                "  and 4 more, in .fusor/settings.json. Read that file before you answer."
+            ),
+            "{screen}"
+        );
+    }
+
+    // The count line names every file that holds a rule not drawn, in the files' own
+    // order, and the mode's row is outside the five.
+    #[test]
+    fn the_count_line_names_the_files_the_other_rules_are_in() {
+        let allow = |tag: &str, n: usize| {
+            let rules: Vec<_> = (0..n).map(|i| format!("Read({tag}{i})")).collect();
+            serde_json::json!({"permissions":{"allow":rules,"defaultMode":"plan"}})
+        };
+        let two = in_files(
+            &[
+                (".claude/settings.json", allow("p", 3)),
+                (".claude/settings.local.json", allow("l", 5)),
+            ],
+            "",
+        );
+        let screen = drawn(&two);
+        assert!(
+            screen.contains(
+                "  permission mode   plan                         .claude/settings.local.json"
+            ),
+            "{screen}"
+        );
+        assert_eq!(screen.matches("  allow rule").count(), 5, "{screen}");
+        assert!(
+            screen.contains(
+                "  and 3 more, in .claude/settings.json. Read that file before you answer."
+            ),
+            "{screen}"
+        );
+        let three = in_files(
+            &[
+                (".claude/settings.json", allow("p", 3)),
+                (".claude/settings.local.json", allow("l", 6)),
+                (".fusor/settings.json", allow("f", 2)),
+            ],
+            "web",
+        );
+        let screen = drawn(&three);
+        assert!(
+            screen.contains(
+                "  and 6 more, in .claude/settings.local.json, .fusor/settings.json and\n  \
+                 .claude/settings.json. Read those files before you answer."
+            ),
+            "{screen}"
+        );
+        // The tallest question short rules can make, with every file read: a launch from
+        // below the folder, a mode, five rules and a count line that wraps. It fills 80
+        // by 24 and no more.
+        assert_eq!(three.height(80), 24);
+        assert!(three.fits(80, 24));
+        assert!(!three.fits(80, 23));
+    }
+
+    // Finding m2: Enter alone must not trust a folder with a file Fusor could not read.
+    #[test]
+    fn a_file_that_could_not_be_read_leaves_no_row_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join(".claude")).unwrap();
+        fs::write(root.join(".claude/settings.local.json"), "{broken").unwrap();
+        let fs = fusor_config::StdFs::new(&Default::default());
+        let paths = fusor_config::ConfigPaths::from_env(&Default::default(), root, &fs);
+        let q = trust_question(root, root, &folder_rules(&paths, &fs));
+        assert_eq!(q.marked, None);
+        assert_eq!(
+            q.footer,
+            "No row is marked. Press ↑ ↓ or 1 to 3, then Enter."
+        );
+        assert!(q.text.iter().any(|l| l.starts_with(
+            "fusor: .claude/settings.local.json in this folder could not be read (invalid JSON: "
+        ) && l.ends_with(
+            "Fusor skips it, and will not apply a rule from it if it can be read later."
+        )));
     }
 
     #[test]
@@ -838,7 +1254,8 @@ Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
 
     fn unread(file: &str, error: &str) -> String {
         format!(
-            "fusor: {file} in this folder could not be read ({error}). It contributes no rules."
+            "fusor: {file} in this folder could not be read ({error}). Fusor skips it, and \
+             will not apply a rule from it if it can be read later."
         )
     }
 
@@ -940,7 +1357,10 @@ Enter chooses the marked row. ↑ ↓ or 1 to 3 move."
             ),
             "{lines:?}"
         );
-        assert!(lines[0].ends_with("It contributes no rules."), "{lines:?}");
+        assert!(
+            lines[0].ends_with("will not apply a rule from it if it can be read later."),
+            "{lines:?}"
+        );
         assert_eq!(
             lines[1],
             "  allow rule        Bash(touch *)                .claude/settings.json"
