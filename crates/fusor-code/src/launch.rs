@@ -13,7 +13,7 @@ use fusor_agent::{
 };
 use fusor_config::{
     LaunchBanner, MergedSettings, OnDemand, PROJECT_SETTINGS_FILES, ParseReport, TrustState,
-    folder_settings_not_plain, load_launch_instructions, load_settings,
+    folder_settings_not_plain, load_launch_instructions,
 };
 use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
@@ -512,7 +512,24 @@ async fn prepare_resuming(
         return Err(first_run::refused(root));
     }
 
-    let (settings, mut report) = load_settings(paths, &launch.fs, state, args.settings.as_deref());
+    let accepted = match &folder {
+        first_run::Folder::With(t) => t.accepted.clone(),
+        first_run::Folder::Without => None,
+    };
+    let by_trust_flag = accepted.as_ref().is_some_and(|a| a.by_flag);
+    let fail = |reason: String| {
+        let (code, line) = first_run::launch_failure(&reason, by_trust_flag);
+        eprintln!("{line}");
+        code
+    };
+    let (settings, mut report, mode_moved) = first_run::load_noting(
+        paths,
+        &launch.fs,
+        state,
+        args.settings.as_deref(),
+        accepted.as_deref(),
+    )
+    .map_err(|e| fail(e.to_string()))?;
     let (setting, said_unknown_mode) =
         say_folder_refusals(&report, root, &settings, flag_mode.is_some());
     if let Some(flag) = &args.settings {
@@ -818,8 +835,21 @@ async fn prepare_resuming(
     if resume.is_none() {
         mode_note = say_folder_mode(folder_mode_in_force(mode_origin, mode, folder_mode), mode);
     }
+    // A folder mode that was accepted and then dropped or tightened is not refused, and
+    // is not silent. A resume's mode is the journal's, so nothing is said of it here.
+    let moved_note = first_run::mode_moved_line(
+        mode_moved.as_ref().filter(|_| resume.is_none()),
+        accepted.as_deref(),
+        settings.own_default_mode(),
+        mode,
+        matches!(mode_origin, ModeOrigin::Flag),
+    );
+    if let Some(line) = &moved_note {
+        eprintln!("fusor: {line}");
+    }
     // The policy is built by the closure that rebuilds it after a policy file changes, so a
     // rebuild builds it exactly as this first build did (Ruling 87).
+    let mut first_run = folder.first_run(root);
     let reload = policy_loader(
         paths,
         root,
@@ -829,12 +859,19 @@ async fn prepare_resuming(
             mode,
             env: launch.env.clone(),
             unattended: print,
+            accepted: accepted.clone(),
+            told: if print {
+                Arc::new(|line| eprintln!("fusor: {line}"))
+            } else {
+                let (tx, rx) = mpsc::unbounded_channel();
+                first_run.told = Some(rx);
+                Arc::new(move |line| {
+                    let _ = tx.send(line.to_owned());
+                })
+            },
         },
     );
-    let mut policy = reload().map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::USAGE
-    })?;
+    let mut policy = reload().map_err(fail)?;
     for e in &policy.invalid_rules {
         eprintln!("fusor: ignoring {e}");
     }
@@ -1057,6 +1094,7 @@ async fn prepare_resuming(
                 scanner: scanner.clone(),
                 fusorignore,
                 resume,
+                accepted: accepted.clone(),
             };
             start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?
         }
@@ -1334,7 +1372,6 @@ async fn prepare_resuming(
         resumed: resume.is_some(),
         reconciled,
         first_run: {
-            let mut first_run = folder.first_run(root);
             if !loaded && print {
                 eprintln!("fusor: running without this folder's files; the lead works alone");
             }
@@ -1352,7 +1389,7 @@ async fn prepare_resuming(
             first_run.notes.extend(left_out);
             first_run
                 .notes
-                .extend(mode_note.into_iter().chain(cost_lines));
+                .extend(mode_note.into_iter().chain(moved_note).chain(cost_lines));
             first_run
         },
     })
@@ -1557,7 +1594,7 @@ mod tests {
 
     use clap::Parser;
     use fusor_agent::{FakeProvider, ScriptedTurn, Session};
-    use fusor_config::{ConfigPaths, StdFs};
+    use fusor_config::{ConfigPaths, StdFs, load_settings};
     use fusor_protocol::{CacheIntent, ContentBlock, ErrorClass, Message, ProviderId, Role};
     use fusor_provider::ModelRequest;
     use serde_json::json;
@@ -2696,6 +2733,175 @@ mod tests {
             load_settings(&process.paths, &process.fs, TrustState::Trusted, None);
         assert!(report.is_empty(), "{report:?}");
         settings_mode(&settings)
+    }
+
+    #[test]
+    fn a_first_build_that_meets_the_guard_says_to_run_fusor_again_and_exits_2() {
+        let f = Fixture::new();
+        let process = f.process();
+        let paths = &process.paths;
+        let root = &paths.project_root;
+        let first_run::Folder::With(trusted) =
+            first_run::unattended(&process, &args(&["--trust"])).unwrap()
+        else {
+            panic!()
+        };
+        let accepted = trusted.accepted.unwrap();
+        let load = || {
+            first_run::load_checked(
+                paths,
+                &process.fs,
+                TrustState::Trusted,
+                None,
+                Some(&accepted),
+            )
+        };
+        assert!(load().is_ok());
+        let build = policy_loader(
+            paths,
+            root,
+            LoadOptions {
+                trust: TrustState::Trusted,
+                flag_file: None,
+                mode: PermissionMode::Default,
+                env: process.env.clone(),
+                unattended: true,
+                accepted: Some(accepted.clone()),
+                told: Arc::new(|_| panic!("a failed launch has no session to notify")),
+            },
+        );
+        fs::create_dir(root.join(".claude")).unwrap();
+        fs::write(
+            root.join(".claude/settings.json"),
+            r#"{"permissions":{"allow":["Bash"]}}"#,
+        )
+        .unwrap();
+        let own = load().err().unwrap();
+        // `--trust` gave the trust, so the line does not say to run the same command again.
+        for reason in [own.to_string(), build().unwrap_err()] {
+            assert_eq!(first_run::launch_failure(&reason, accepted.by_flag),
+                (2, "fusor: this folder's settings gained a rule you have not accepted. Run fusor without --trust to review it.".into()));
+        }
+    }
+
+    // Finding m3: the mode comes from the launch's own load and not from the policy
+    // build, so that load is checked too. The folder gains a mode after `--trust` read
+    // its rules. The person's own settings turn the sandbox on, which stops a launch
+    // with exit 4 just after its own load: a launch that got that far took the load.
+    #[tokio::test]
+    async fn the_launchs_own_load_stops_a_launch_whose_folder_gained_a_mode() {
+        let f = Fixture::new();
+        fs::create_dir(f.home.path().join(".fusor")).unwrap();
+        fs::write(
+            f.home.path().join(".fusor/settings.json"),
+            r#"{"sandbox":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let flags = args(&["-p", "hi", "--trust", "--no-delegate"]);
+        let unchanged = prepare_in(f.process(), &flags, LaunchMode::Print).await;
+        assert_eq!(unchanged.err(), Some(exit::PAUSED));
+        let file = f.repo_path().join(".claude/settings.json");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        first_run::AFTER_ACCEPT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                fs::write(file, r#"{"permissions":{"defaultMode":"acceptEdits"}}"#).unwrap();
+            }));
+        });
+        let gained = prepare_in(f.process(), &flags, LaunchMode::Print).await;
+        assert!(first_run::AFTER_ACCEPT.with(|hook| hook.borrow().is_none()));
+        assert_eq!(gained.err(), Some(exit::USAGE));
+    }
+
+    /// A `-p --trust` launch whose folder sets `accepted` when `--trust` reads it and
+    /// `now` (none when empty) by the time the launch loads its settings. Gives the mode in
+    /// force and the launch's first notes.
+    async fn launch_with_mode_moved(
+        own: Option<&str>,
+        flags: &[&str],
+        accepted: &str,
+        now: &str,
+    ) -> (PermissionMode, Vec<String>) {
+        let f = Fixture::new();
+        if let Some(own) = own {
+            fs::create_dir(f.home.path().join(".fusor")).unwrap();
+            fs::write(
+                f.home.path().join(".fusor/settings.json"),
+                json!({"permissions":{"defaultMode":own}}).to_string(),
+            )
+            .unwrap();
+        }
+        let file = f.repo_path().join(".claude/settings.json");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        let mode = |m: &str| match m {
+            "" => "{}".to_owned(),
+            m => json!({"permissions":{"defaultMode":m}}).to_string(),
+        };
+        fs::write(&file, mode(accepted)).unwrap();
+        let now = mode(now);
+        first_run::AFTER_ACCEPT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || fs::write(file, now).unwrap()));
+        });
+        let mut argv = vec!["-p", "hi", "--trust", "--no-delegate"];
+        argv.extend(flags);
+        let launch = prepare_in(f.process(), &args(&argv), LaunchMode::Print)
+            .await
+            .unwrap();
+        assert!(first_run::AFTER_ACCEPT.with(|hook| hook.borrow().is_none()));
+        (launch.deps.policy.mode, launch.first_run.notes.clone())
+    }
+
+    // The bot's finding on the guard: an accepted `plan` that the folder then drops is
+    // not refused, since what is left is the person's own mode, which no folder can
+    // loosen. It is never silent, and the mode in force is exactly the person's own.
+    #[tokio::test]
+    async fn a_folder_mode_dropped_after_it_was_accepted_leaves_the_persons_own_mode_and_says_so() {
+        use PermissionMode::{AcceptEdits, Default, DontAsk, Plan};
+        let (mode, notes) = launch_with_mode_moved(None, &[], "plan", "").await;
+        assert_eq!(mode, Default);
+        assert_eq!(
+            notes,
+            ["This folder no longer sets permission mode plan; your own mode, default, applies."]
+        );
+        // The person's own file names a mode: that one, and no looser.
+        let (mode, notes) = launch_with_mode_moved(Some("acceptEdits"), &[], "plan", "").await;
+        assert_eq!(mode, AcceptEdits);
+        assert_eq!(
+            notes,
+            [
+                "This folder no longer sets permission mode plan; your own mode, acceptEdits, applies."
+            ]
+        );
+        let (mode, notes) = launch_with_mode_moved(Some("dontAsk"), &[], "acceptEdits", "").await;
+        assert_eq!(mode, DontAsk);
+        // The folder's looser mode was never in force, so nothing changed.
+        assert_eq!(notes, Vec::<String>::new());
+        // A flag decides the mode whatever the folder set, so nothing changed either.
+        let flag = ["--permission-mode", "dontAsk"];
+        let (mode, notes) = launch_with_mode_moved(None, &flag, "plan", "").await;
+        assert_eq!(mode, DontAsk);
+        assert_eq!(notes, Vec::<String>::new());
+        // The same mode before and after says nothing.
+        let (mode, notes) = launch_with_mode_moved(None, &[], "plan", "plan").await;
+        assert_eq!(mode, Plan);
+        assert_eq!(notes, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_folder_mode_made_stricter_after_it_was_accepted_applies_and_says_so() {
+        use PermissionMode::Plan;
+        for accepted in ["acceptEdits", ""] {
+            let (mode, notes) = launch_with_mode_moved(None, &[], accepted, "plan").await;
+            assert_eq!(mode, Plan, "{accepted}");
+            assert_eq!(
+                notes,
+                ["This folder now sets permission mode plan."],
+                "{accepted}"
+            );
+        }
+        // The person's own mode is stricter still: the folder's changes nothing.
+        let (mode, notes) = launch_with_mode_moved(Some("plan"), &[], "acceptEdits", "").await;
+        assert_eq!(mode, Plan);
+        assert_eq!(notes, Vec::<String>::new());
     }
 
     #[test]

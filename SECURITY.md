@@ -38,21 +38,72 @@ user settings stops the run.
 
 Interactive and `-p` sessions check folder trust before applying project
 settings and instructions or calling a model. `--trust` covers the project
-root and all subfolders for one run. `fusor trust` saves that grant.
+root and all subfolders for one run. `fusor trust DIR` trusts that
+directory and its subfolders on future runs without checking for new rules.
 
-- Before asking about trust, Fusor checks the project's three settings files
-  for allow rules and a non-default permission mode. Either makes it stop, and
-  so does a settings file it could not read at all. With `--trust`, Fusor skips
-  such a file and still applies the rules in the others.
+- The question shows the permission mode on a row of its own, then every broad
+  allow rule, each on its own row, however many there are. A rule is broad
+  when it is a bare tool name (`Bash`, `Write`, `Edit`; `Bash( )` is shown as
+  `Bash`), when its pattern has a wildcard (`*`, and in a path `?`, `[` or
+  `{`), or when it is a path rule for a file tool (`Read`, `Edit`, `Write`,
+  `Glob`, `Grep`, `LSP`, `NotebookEdit`): a path such as `Edit(src)` can name
+  a directory and then covers everything below it, and Fusor does not look
+  at the disk to tell. Bare names come first, then wildcard rules with the
+  shorter pattern first, then path rules. Only exact commands, such as
+  `Bash(git status)`, are capped: five are shown, and a line counts the rest
+  and names the files they are in. So no order a project writes its file in
+  puts its mode or a broad rule out of view. A question taller than the
+  window is not cut: Fusor asks for a taller window and takes no answer
+  until all of it is on screen. No row is marked when there are rules. Read
+  the files first: trust accepts the full set, including the rules behind
+  the count.
+  Rules longer than 80 characters end in `… (+N more)`. Equal-length rules
+  can look identical when only the hidden part differs.
+- The question names each settings file Fusor could not read, and then marks
+  no row either. A trusted load skips such a file. If the file can be read
+  later and holds an allow rule or a looser mode, that rule is new and is not
+  applied.
   Only regular files up to 1 MiB are loaded, both before and after trust. While
   one of the three is larger or is not a regular file, a trusted launch does
   not delegate. A file swapped for a pipe during a delegating session can still
   stall it.
 - **Yes, for this session only** loads the project's files. On-demand
   instruction loading stops at nested repositories. With `--trust` or
-  `fusor trust` it continues into them. Fusor reads the settings again
-  after your answer. Rules added while you decide or during the session
-  can take effect without another question.
+  `fusor trust` it continues into them.
+- A session answer accepts the rules read for the question. `--trust` takes
+  the rules at launch without asking. Each later load checks the same bytes
+  it applies against that set. A new allow rule, or a mode that is not
+  stricter than the accepted one, stops a launch with exit 2: at its own
+  load of the settings, at its first policy build and when delegation
+  starts, including on `/clear` or `/resume`. Removing a rule, moving it
+  between the three files, or a stricter mode needs no approval. Strictness
+  is `plan`, `dontAsk`, `default`, `acceptEdits`, strictest first, and no
+  mode counts as `default`. `plan` and `dontAsk` are not compared: a change
+  from one to the other is new.
+- A mode the project drops after you accepted it is not refused: what is left
+  is your own mode (a flag, your settings, or `default`), which no project
+  can loosen. Fusor says so in one line at the launch that meets it, on error
+  output and when the chat opens: `This folder no longer sets permission mode
+  plan; your own mode, default, applies.` A mode made stricter says `This
+  folder now sets permission mode plan.` A project's `deny` and `ask` rules
+  are not part of what you accept: a project that drops one of its own makes
+  later sessions more permissive, back to your own rules, with no line.
+- A delegating session that detects a new rule on rebuild keeps its last good
+  policy and tells you in chat or on stderr in `-p`. New and restarted tasks
+  wait until the settings match again or you restart Fusor. A session without
+  delegation never rebuilds its policy.
+- The message says how to review the new rule: run Fusor again, or, when
+  `--trust` gave the trust, run it without `--trust`. Running the same
+  `--trust` command again would accept the new rule unseen.
+- The check covers all three files: `.claude/settings.local.json`,
+  `.fusor/settings.json` and `.claude/settings.json`. The local file gets no
+  exception for being untracked: git's answer at launch does not say who owns
+  the file later (a pull can add it, a link or a submodule can hold it), so
+  Fusor does not ask git at all. The cost: if you add an allow rule to your
+  own `.claude/settings.local.json` during a session, Fusor refuses it with
+  the same message until you start Fusor again and accept it. And a model
+  that writes that file, after you approve the write, gains nothing: the rule
+  is not in force in that session, and `/clear` stops with exit 2.
 - A trusted project's `model`, `effortLevel`, `profile.level`,
   `autoCompactEnabled` and `autoCompactWindow` can raise what a session costs.
   They apply without a question, and Fusor names each one in use at launch and
@@ -111,6 +162,13 @@ not make the folder's code safe.
   reaches the model as content. Text in a file can still try to steer it.
 - **A command the lead runs,** once approved, runs in the folder: `git status`
   there reads the folder's git configuration.
+- **Three things of your own can still reach into a folder you declined,** each
+  only through a link or a variable you set yourself. They are known limits and
+  are not closed here. Your own settings file (`~/.fusor/settings.json` or
+  `~/.claude/settings.json`) that is a link to a file inside the folder loads
+  as yours. A `~/.fusor/fusorignore` that is a link to a file inside the folder
+  keeps its `!` lines. And a `FUSOR_HOME` set to a directory inside the folder
+  is read as your own Fusor home.
 - **The person's path-scoped rules do not load.** `~/.claude/rules` files with
   `paths` load on demand, and the on-demand loader is built only for a trusted folder.
 - **A resume across trust states is refused,** both ways. A session with

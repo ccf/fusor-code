@@ -87,7 +87,25 @@ Other flags that matter for an unattended run:
 - `--permission-mode` takes `default`, `acceptEdits`, `plan`, `dontAsk` or
   `bypassPermissions`.
 - `--settings FILE` applies a settings file over user and project settings.
-- `--trust` trusts the project for this run only, without recording it.
+- `--trust` trusts the project for this run only, without recording it. It
+  accepts the allow rules and the permission mode that the project's three
+  settings files (`.claude/settings.local.json`, `.fusor/settings.json`,
+  `.claude/settings.json`) hold when the run starts, and the run is held to
+  them. If those files gain an allow rule, or a mode that is not stricter,
+  after that:
+  - at launch, the run stops with exit 2 and one line on stderr,
+    `fusor: this folder's settings gained a rule you have not accepted. Run
+    fusor without --trust to review it.` This can happen at the launch's own
+    load of the settings, at its first policy build, or when delegation
+    starts. No model is called.
+  - during the run, a policy rebuild is refused. The run keeps the policy it
+    had, prints one line on stderr (`fusor: This folder's settings changed, so
+    Fusor kept the rules you accepted. Restart Fusor without --trust to review
+    the new ones.`), and starts or restarts no task until the files match
+    again.
+
+  A run whose settings files do not change behaves as before. A project
+  trusted with `fusor trust` is not checked.
 - `fusor -p PROMPT --no-trust` runs the lead alone, even in a trusted project.
   Fusor skips the project's settings and instructions and runs no git command
   at launch. Your own settings and instructions still apply. The lead can

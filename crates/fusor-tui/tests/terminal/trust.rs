@@ -251,8 +251,64 @@ fn clear_does_not_ask_again() {
     rig.quit();
 }
 
+// Every rule with a wildcard is drawn, however many, and so is every path rule, since a
+// path can name a directory. Thirty and one make the question taller than 24 rows: it asks for a taller window, cuts nothing and takes no answer; in a
+// window tall enough it is whole and can be answered.
 #[test]
-fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal() {
+fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
+    let home = Rig::home(false, vec![]);
+    Rig::seed(&home);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    let mut rules: Vec<String> = (0..30).map(|i| format!("Bash(tool{i:02} *)")).collect();
+    rules.insert(0, "Edit(src)".into());
+    fs::write(
+        project.join(".claude/settings.json"),
+        json!({"permissions":{"allow":rules}}).to_string(),
+    )
+    .unwrap();
+    let mut rig = Rig::start_command(
+        open_size(80, 24),
+        None,
+        home,
+        project,
+        CommandBuilder::new(fusor()),
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        "Make the window taller to answer.",
+    );
+    assert!(!rig.screen().contains("1. Yes"), "{}", rig.screen());
+    // Neither Enter nor a row's number answers a question that is not all on screen.
+    rig.send("\r");
+    rig.send("1\r");
+    rig.settle(Duration::from_millis(300));
+    assert!(!rig.output.contains("Trusted"), "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+    rig.resize(80, 60);
+    rig.wait_for("the whole question at 80x60", |r| {
+        let screen = r.screen();
+        screen.contains(QUESTION)
+            && screen.contains(NO_MARK)
+            && screen.contains("allow rule        Edit(src) ")
+            && (0..30).all(|i| screen.contains(&format!("Bash(tool{i:02} *)")))
+    });
+    assert!(!rig.screen().contains(" more, in "), "{}", rig.screen());
+    assert!(!rig.screen().contains('❯'), "{}", rig.screen());
+    rig.wait_for("active keys", |r| {
+        !r.screen().contains("keys active in a moment")
+    });
+    rig.send("1");
+    rig.see(YES);
+    rig.send("\r");
+    rig.see("ready (");
+    rig.quit();
+}
+
+#[test]
+fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project").canonicalize().unwrap();
     fs::create_dir(project.join(".claude")).unwrap();
@@ -261,29 +317,200 @@ fn a_folder_with_an_allow_rule_is_refused_and_told_of_trust_on_a_real_terminal()
         r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
     )
     .unwrap();
+    let mut rig = rule_question(home, &project);
+    enter_alone_does_nothing(&mut rig);
+    rig.send("1");
+    rig.see(YES);
+    rig.send("\r");
+    rig.see("ready (");
+    rig.quit();
+}
+
+pub(super) const NO_MARK: &str = "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.";
+const SKIPPED: &str = "Fusor skips it, and will not apply a rule from it if it can be read later.";
+
+/// The question with no row marked, and keys that count at once.
+fn unmarked_question(home: Arc<TempDir>, project: &Path) -> Rig {
+    Rig::bare(
+        home,
+        project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        NO_MARK,
+    )
+}
+
+fn rule_question(home: Arc<TempDir>, project: &Path) -> Rig {
+    let mut rig = unmarked_question(home, project);
+    rig.see("allow rule        Bash(touch *)                .claude/settings.json");
+    rig
+}
+
+/// Enter with no row marked answers nothing: the question stays and no session is made.
+pub(super) fn enter_alone_does_nothing(rig: &mut Rig) {
+    assert!(!rig.screen().contains('❯'), "{}", rig.screen());
+    rig.send("\r");
+    rig.settle(Duration::from_millis(300));
+    assert!(rig.screen().contains(NO_MARK), "{}", rig.screen());
+    assert!(!rig.screen().contains('❯'), "{}", rig.screen());
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+}
+
+// Ruling M2, the review's case. A folder orders its own file: seven harmless rules
+// first, then a broad Bash rule, a bare `Write` and a mode. One Yes accepts them all. The
+// mode and the two broad rules are always on screen, outside the five rows of exact
+// commands, and the exact commands past five are counted with their file.
+#[test]
+fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(git status)","Bash(git diff)","Bash(ls)","Bash(pwd)",
+            "Bash(date)","Bash(whoami)","Bash(uname)","Bash(touch *)","Write"],
+            "defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    let mut rig = unmarked_question(home, &project);
+    let screen = rig.trimmed_screen();
+    let rows: Vec<_> = screen
+        .lines()
+        .skip_while(|l| !l.starts_with("This folder's settings would let Fusor act"))
+        .skip(1)
+        .take(9)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "  permission mode   acceptEdits                  .claude/settings.json",
+            "  allow rule        Write                        .claude/settings.json",
+            "  allow rule        Bash(touch *)                .claude/settings.json",
+            "  allow rule        Bash(git status)             .claude/settings.json",
+            "  allow rule        Bash(git diff)               .claude/settings.json",
+            "  allow rule        Bash(ls)                     .claude/settings.json",
+            "  allow rule        Bash(pwd)                    .claude/settings.json",
+            "  allow rule        Bash(date)                   .claude/settings.json",
+            "  and 2 more, in .claude/settings.json. Read that file before you answer.",
+        ],
+        "{screen}"
+    );
+    enter_alone_does_nothing(&mut rig);
+    rig.send("\x03");
+    assert_quit(&mut rig);
+}
+
+const GAINED: &str = "fusor: this folder's settings gained a rule you have not accepted. Run fusor again to review it.";
+
+#[test]
+fn clear_after_the_folder_gained_a_rule_says_to_run_fusor_again() {
+    let mut rig = opened_chat();
+    fs::create_dir(rig.project.join(".claude")).unwrap();
+    fs::write(
+        rig.project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash"]}}"#,
+    )
+    .unwrap();
+    rig.send("/clear\r");
+    rig.wait_for_exit(2);
+    assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
+    assert_eq!(rig.output.matches("Yes,").count(), 1);
+}
+
+// Ruling M1. The local settings file is under the guard, so the model gains nothing by
+// writing it. The person approves the write; the next command still asks; and `/clear`,
+// which loads the folder's settings again, stops with the guard's line and runs nothing.
+#[test]
+fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
+    let allow_all = r#"{"permissions":{"allow":["Bash(*)"]}}"#;
+    let home = Rig::home(
+        false,
+        vec![
+            json!({"type":"tool_use", "id":"w1", "name":"Write", "input":{
+                "file_path":".claude/settings.local.json", "content":allow_all}}),
+            reply("wrote the file"),
+            json!({"type":"tool_use", "id":"b1", "name":"Bash", "input":{"command":"touch made.txt"}}),
+            reply("finished the tool"),
+        ],
+    );
+    let project = home.path().join("project").canonicalize().unwrap();
     let mut rig = Rig::bare(
         home,
         &project,
         &[],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "is not trusted",
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        FOOTER,
     );
-    rig.wait_for_exit(3);
-    never_asked(&rig);
-    assert_eq!(
-        rig.output.lines().collect::<Vec<_>>(),
-        [
-            format!(
-                "fusor: {root} is not trusted, so Fusor will not load its config or run in it. Run \
-             `fusor trust {root}` to trust it, pass --trust to trust it for this run only, or pass \
-             --no-trust to start without its files.",
-                root = project.display()
-            ),
-            "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
-             about it here yet. Read its settings files first; --trust uses them for one run, and --no-trust starts without them."
-                .into(),
-        ]
+    rig.send("\r");
+    rig.see("ready (");
+    rig.send("write it\r");
+    rig.see("waiting for your answer");
+    rig.see("Allow Write?");
+    rig.see("is a protected path");
+    rig.send("y");
+    rig.see("wrote the file");
+    let local = project.join(".claude/settings.local.json");
+    assert_eq!(fs::read_to_string(&local).unwrap(), allow_all);
+    // In the same session the rule is not in force.
+    rig.send("make it\r");
+    rig.see("waiting for your answer");
+    rig.see("Allow Bash?");
+    rig.see("touch made.txt");
+    rig.see("[n] no");
+    rig.send("n");
+    rig.see("No: Enter sends it");
+    rig.send("\r");
+    rig.see("finished the tool");
+    assert!(!project.join("made.txt").exists());
+    // And a new session in this process does not take it either.
+    rig.send("/clear\r");
+    rig.wait_for_exit(2);
+    assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
+    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert!(!project.join("made.txt").exists());
+}
+
+#[test]
+fn a_rule_added_while_the_question_is_up_stops_the_launch() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let git = home.path().join("git");
+    fs::write(&git, "#!/bin/sh\n: > git-ran\nexit 128\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.path().display());
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("PATH", &path),
+        ],
+        FOOTER,
     );
+    assert!(!project.join("git-ran").exists());
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"defaultMode":"acceptEdits"}}"#,
+    )
+    .unwrap();
+    rig.send("\r");
+    rig.wait_for_exit(2);
+    // No git command decides what is accepted, before the answer or after it.
+    assert!(!project.join("git-ran").exists());
+    assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
 }
 
 #[test]
@@ -548,10 +775,8 @@ fn never_asked(rig: &Rig) {
     assert!(!rig.home.path().join(".fusor/sessions").exists());
 }
 
-// A settings file Fusor could not read whole is not asked about: the question says what
-// the folder's settings approve, and these were not seen.
 #[test]
-fn a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question() {
+fn a_pipe_as_a_folder_settings_file_is_named_in_the_question() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project").canonicalize().unwrap();
     mkfifo(&project.join(".claude/settings.json"));
@@ -559,21 +784,23 @@ fn a_pipe_as_a_folder_settings_file_is_refused_and_named_without_a_question() {
         home,
         &project,
         &[],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "is not trusted",
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+            ("FUSOR_RIG_ASK_BURST_MS", "0"),
+        ],
+        NO_MARK,
     );
-    rig.wait_for_exit(3);
-    never_asked(&rig);
-    assert_eq!(
-        rig.output.lines().collect::<Vec<_>>(),
-        [
-            refusal(&project),
-            "fusor: .claude/settings.json in this folder could not be read (not a regular file), \
-             so Fusor does not ask about this folder here. Fix or remove that file; --trust \
-             starts without that file's settings for one run."
-                .into(),
-        ]
+    rig.see("fusor: .claude/settings.json in this folder could not be read (not a regular file).");
+    assert!(
+        rig.trimmed_screen().replace('\n', " ").contains(SKIPPED),
+        "{}",
+        rig.screen()
     );
+    // Finding m2: its settings were not seen, so Enter alone does not trust the folder.
+    enter_alone_does_nothing(&mut rig);
+    rig.send("\x03");
+    assert_quit(&mut rig);
 }
 
 // A flag that is wrong whatever the folder holds is said before anything is asked.
@@ -627,8 +854,7 @@ fn a_dumb_terminal_is_never_asked_and_exits_3() {
     }
 }
 
-// One file was not read and another approves a command: each is said, and neither line
-// says more of `--trust` than a trusted load does.
+// One file was not read and another approves a command. Both appear in the question.
 #[test]
 fn an_unread_settings_file_and_a_rule_in_another_are_both_said() {
     let home = Rig::home(false, vec![]);
@@ -640,28 +866,17 @@ fn an_unread_settings_file_and_a_rule_in_another_are_both_said() {
         r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
     )
     .unwrap();
-    let mut rig = Rig::bare(
-        home,
-        &project,
-        &[],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "is not trusted",
+    let mut rig = rule_question(home, &project);
+    rig.see(
+        "fusor: .claude/settings.local.json in this folder could not be read (not a JSON object).",
     );
-    rig.wait_for_exit(3);
-    never_asked(&rig);
-    assert_eq!(
-        rig.output.lines().collect::<Vec<_>>(),
-        [
-            refusal(&project),
-            "fusor: .claude/settings.local.json in this folder could not be read (not a JSON \
-             object), so Fusor does not ask about this folder here. Fix or remove that file; \
-             --trust starts without that file's settings for one run."
-                .into(),
-            "fusor: its settings approve commands or set a permission mode, so Fusor does not ask \
-             about it here yet. Read its settings files first; --trust uses them for one run, and --no-trust starts without them."
-                .into(),
-        ]
+    assert!(
+        rig.trimmed_screen().replace('\n', " ").contains(SKIPPED),
+        "{}",
+        rig.screen()
     );
+    rig.send("\x03");
+    assert_quit(&mut rig);
 }
 
 // The chat's first screen clears what the launch printed, so a mode the folder set is
@@ -776,6 +991,11 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
 
 #[test]
 fn a_folder_allow_rule_does_not_apply_after_no() {
+    check_no(false);
+    check_no(true);
+}
+
+fn check_no(flag: bool) {
     let home = Rig::home(false, ask());
     let project = home.path().join("project").canonicalize().unwrap();
     fs::create_dir(project.join(".claude")).unwrap();
@@ -784,14 +1004,24 @@ fn a_folder_allow_rule_does_not_apply_after_no() {
         r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
     )
     .unwrap();
-    let mut rig = Rig::bare(
-        home,
-        &project,
-        &["--no-trust"],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "ready (",
-    );
-    assert!(!rig.output.contains("Yes,"));
+    let mut rig = if flag {
+        let rig = Rig::bare(
+            home,
+            &project,
+            &["--no-trust"],
+            &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+            "ready (",
+        );
+        assert!(!rig.output.contains("Yes,"));
+        rig
+    } else {
+        let mut rig = rule_question(home, &project);
+        rig.send("2");
+        rig.see("❯ 2. No, start without this folder's files");
+        rig.send("\r");
+        rig.see("ready (");
+        rig
+    };
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
     rig.send("make it\r");
     rig.see("waiting for your answer");

@@ -47,15 +47,43 @@ Entries are written for people who use Fusor or script against it.
   destinations and list rates. Choose one for this session, enter a missing
   key, or quit. Fusor leaves your saved models unchanged.
 - In an untrusted project, interactive Fusor offers **Yes, for this session only**,
-  **No, start without this folder's files** or **Quit**, unless the project has an
-  allow rule or a non-default permission mode, or a settings file Fusor could not
-  read. In that case it stops and tells you how to use `--trust` or `--no-trust`;
-  when both are true it says both, and names the file it could not read. Use
-  `/status` to see how the project is trusted. A wrong `--permission-mode`, and a
+  **No, start without this folder's files** and **Quit**. If the project's
+  settings have allow rules or a non-default permission mode, the question
+  shows them and marks no row, so Enter alone does not trust the project. The
+  mode has a row of its own. Every broad allow rule follows, whatever order the
+  project wrote them in and however many there are: each bare tool name such as
+  `Bash` or `Write`, then each rule whose pattern has a wildcard, then each path
+  rule such as `Edit(src)`, which can name a directory. Up to five exact
+  commands come last, and a line counts the other exact ones and names the
+  files they are in. **Yes** accepts all of them, shown or not. A question
+  taller than the window asks for a taller window and takes no answer.
+  A settings file Fusor could not read is named in the question, and no row is
+  marked then either. Use `/status` to see how the project is trusted. A wrong `--permission-mode`, and a
   wrong `--model` with `--resume`, still exit 2 before the question. Fusor does not
   ask, and exits 3 as before, when `TERM` is unset, empty or `dumb`, or when error
   output is not a terminal (`fusor 2>file`). The message it prints when a project
   is not trusted now names `--no-trust` as well as `--trust`.
+- Session trust and `--trust` now hold a project to the allow rules and the
+  permission mode they accepted, in all three of its settings files:
+  `.claude/settings.local.json`, `.fusor/settings.json` and
+  `.claude/settings.json`. A new allow rule, or a mode that is not stricter
+  than the accepted one, is not applied. A launch that meets one (after the
+  question, on `/clear` or `/resume`, or in `-p --trust`) stops with exit 2 and
+  says how to review it. During a delegating session the policy rebuild is
+  refused: the previous policy stays, Fusor says so once in the chat or on
+  stderr, and new delegation waits until the files match again or you restart.
+  A removed rule, a rule moved between the three files and a stricter mode
+  apply with no question. `fusor trust DIR` still accepts future changes.
+- A permission mode the project drops after you accepted it leaves your own
+  mode in force, and a launch that meets the change says so in one line, as it
+  does when the project makes its mode stricter.
+- This covers your own `.claude/settings.local.json` too, tracked by git or
+  not. If you add an allow rule to it during a session, Fusor refuses it with
+  the same message until you start Fusor again and accept it. A model that
+  writes that file, after you approve the write, gains nothing by it.
+- When `--trust` gave the trust, those messages say to run Fusor without
+  `--trust` to review the new rule, since the same command would accept it
+  unseen.
 - `fusor --no-trust` and `fusor -p PROMPT --no-trust` start a session without the
   folder's files, as the **No** answer does, even in a trusted project. Fusor
   loads none of the project's settings or instruction files and runs no git

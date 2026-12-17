@@ -859,9 +859,11 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
             |rig, _| rig.process.signal("-HUP"),
             129,
         ),
+        // A folder with rules is asked about now, so the launch that stops before the
+        // question is the one whose terminal cannot draw it.
         Way {
             first: "is not trusted",
-            ..Way::new("a folder that is refused", true, |_, _| {}, 3)
+            ..Way::new("a terminal that cannot be asked", true, |_, _| {}, 3)
         },
         Way {
             args: &["--model", "unknown:x"],
@@ -1055,16 +1057,13 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
         if way.key {
             home = saved_defaults(home);
         }
-        if way.first == "is not trusted" {
-            let claude = home.path().join("project/.claude");
-            fs::create_dir(&claude).unwrap();
-            let rule = r#"{"permissions":{"allow":["Bash(touch *)"]}}"#;
-            fs::write(claude.join("settings.json"), rule).unwrap();
-        }
         let mut env = vec![
             ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
             ("FUSOR_RIG_ASK_BURST_MS", "0"),
         ];
+        if way.first == "is not trusted" {
+            env.push(("TERM", "dumb"));
+        }
         if way.key {
             env.push(("ANTHROPIC_API_KEY", "sk-ant-test-key"));
         }
@@ -1194,6 +1193,69 @@ fn clear(rig: &mut Rig) {
             .split_once("cleared; starting a new session")
             .is_some_and(|(_, after)| after.contains("ready ("))
     });
+}
+
+// A folder with rules meets the same steps after a deliberate Yes as an ordinary folder
+// does after Enter: the trust question (with its rules shown), then the defaults
+// question. The folder's accepted settings name a model too. It runs this session and is
+// never a row of the defaults question, whose pairs are the person's. The accepted rule
+// is in force once the chat opens.
+#[test]
+fn a_folder_with_rules_answered_yes_meets_the_defaults_question_with_only_the_persons_pairs() {
+    let home = Rig::home(false, ask());
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]},"model":"anthropic:claude-haiku-5-5"}"#,
+    )
+    .unwrap();
+    let env = [KEY, NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let mut rig = Rig::bare_fresh(home, &project, &[], &env, trust::NO_MARK);
+    rig.see("allow rule        Bash(touch *)                .claude/settings.json");
+    assert!(!rig.output.contains(DEFAULTS), "{}", rig.output);
+    let before = settings_bytes(&rig);
+    trust::enter_alone_does_nothing(&mut rig);
+    rig.send("1");
+    yes(&mut rig);
+    // The key is in the environment, so the key step asks nothing and the defaults
+    // question is next.
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.see(DEFAULTS);
+    assert!(!rig.output.contains(FIRST_KEY), "{}", rig.output);
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    let screen = rig.trimmed_screen();
+    let rows: Vec<_> = screen
+        .lines()
+        .skip_while(|l| !l.contains(DEFAULTS))
+        .filter(|l| l.contains(" 1. ") || l.contains(" 2. ") || l.contains(" 3. "))
+        .map(str::trim)
+        .collect();
+    // One pair, the person's own by their key, and `Not now`: no row leads with the
+    // folder's model.
+    assert_eq!(rows.len(), 2, "{screen}");
+    assert!(
+        rows[0].starts_with("❯ 1. Opus 5.5 ✦ Haiku 5.5 "),
+        "{screen}"
+    );
+    assert_eq!(rows[1], "2. Not now", "{screen}");
+    assert!(
+        screen.contains(
+            "This folder's model (.claude/settings.json) runs this session and is not offered \
+             as a default."
+        ),
+        "{screen}"
+    );
+    rig.send("\x1b");
+    rig.see("ready (");
+    assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
+    assert_eq!(settings_bytes(&rig), before);
+    // The rule the person accepted approves the command with no question.
+    rig.send("make it\r");
+    rig.see("finished the tool");
+    assert!(!rig.output.contains("Allow Bash?"), "{}", rig.output);
+    assert!(project.join("made.txt").exists());
+    rig.quit();
 }
 
 // The question belongs to the first chat of a launch. `/clear` starts another chat in
@@ -1370,6 +1432,49 @@ fn a_first_run_asks_for_trust_then_a_key_then_the_defaults_and_enter_saves() {
     expected["lead"] = json!({"model": "anthropic:claude-opus-5-5"});
     expected["sidekick"] = json!({"model": "anthropic:claude-haiku-5-5"});
     assert_eq!(settings_value(&rig), expected);
+    assert_eq!(
+        stored(&rig),
+        Some(json!({"anthropic": "sk-ant-FAKE-first"}))
+    );
+    assert!(!rig.output.contains("sk-ant-FAKE"), "{}", rig.output);
+    assert!(others.got_nothing());
+}
+
+// The same first run in a folder whose settings carry a rule: the trust question shows
+// the rule and marks no row, and after a deliberate Yes the key step and the defaults
+// question follow as they do in an ordinary folder.
+#[test]
+fn a_first_run_in_a_folder_with_rules_asks_for_trust_then_a_key_then_the_defaults() {
+    let (anthropic, others) = (mock(false), mock(false));
+    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let claude = home.path().join("project/.claude");
+    fs::create_dir(&claude).unwrap();
+    let rule = r#"{"permissions":{"allow":["Bash(touch *)"]}}"#;
+    fs::write(claude.join("settings.json"), rule).unwrap();
+    let cmd = CommandBuilder::new(fusor());
+    let env = [NO_PAUSE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, trust::NO_MARK);
+    rig.see("allow rule        Bash(touch *)                .claude/settings.json");
+    trust::enter_alone_does_nothing(&mut rig);
+    assert!(!rig.output.contains(FIRST_KEY), "{}", rig.output);
+    rig.send("1");
+    yes(&mut rig);
+    rig.see(FIRST_KEY);
+    assert!(!rig.output.contains(DEFAULTS), "{}", rig.output);
+    rig.send("sk-ant-FAKE-first\r");
+    assert!(anthropic.request().contains("x-api-key: sk-ant-FAKE-first"));
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("\r");
+    rig.see("OpenRouter API key (Enter to skip):");
+    rig.send("\r");
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.see(DEFAULTS);
+    rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    rig.send("\r");
+    rig.see("ready (");
+    leave_chat(&mut rig);
+    assert!(restored(&rig), "{}", stty(&rig));
     assert_eq!(
         stored(&rig),
         Some(json!({"anthropic": "sk-ant-FAKE-first"}))

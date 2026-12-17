@@ -65,16 +65,31 @@ fusor --resume                   # pick a session to resume
 fusor -p "fix the failing test" --land in-place   # run one prompt and exit
 ```
 
-In an untrusted project, wait for the keys to become active, then press Enter
-for **Yes, for this session only**. To skip the project's settings and instructions,
-choose **No, start without this folder's files** or run `fusor --no-trust`.
-The lead works alone and can still read files and run approved commands.
-The last choice is **Quit**. Run `fusor trust` to trust the project and its
-subfolders on future runs.
+In an untrusted project, Fusor asks whether to load the project's files.
+If its settings allow commands or set a non-default permission mode, Fusor
+shows the mode on its own row, then every broad allow rule: each bare tool
+name such as `Bash` or `Write`, each rule whose pattern has a wildcard, and
+each path rule such as `Edit(src)`, however many there are. Up to five exact
+commands such as `Bash(git status)` follow, and a line counts the other
+exact ones and names the files they are in. Read those files
+before you answer: **Yes** accepts every rule, shown or not. If the list is
+taller than the window, Fusor asks for a taller window and takes no answer. **No row
+is marked** in such a project, or in one with a settings file Fusor could
+not read, so use ↑ ↓ or 1 to 3 and press Enter. Otherwise, Enter chooses
+**Yes, for this session only** once the keys become active.
 
-If project settings allow commands or set a non-default permission mode, or a
-project settings file cannot be read, Fusor stops instead and says which. Review the settings
-before using `--trust` for one run, or pass `--no-trust` to skip them.
+To skip project settings and instructions, choose **No, start without this
+folder's files** or run `fusor --no-trust`. The lead works alone and can
+still read files and run approved commands. The last choice is **Quit**.
+
+Session trust and `--trust` hold the project to the rules they accepted.
+A [new allow rule or a looser mode](SECURITY.md#folder-trust) in any of
+`.claude/settings.local.json`, `.fusor/settings.json` and
+`.claude/settings.json` is not applied until you start Fusor again and
+accept it. That includes a rule you add to your own
+`.claude/settings.local.json` during a session. `fusor trust` trusts the
+project and its subfolders on future runs without checking for new rules.
+
 In your home directory, its parents or `/`, a bare `fusor` automatically
 starts [without the folder's files](SECURITY.md#without-the-folders-files).
 The `-p` command never asks. Neither does a launch whose error output is not
