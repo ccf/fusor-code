@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use fusor_config::{ConfigPaths, ReadFs, StdFs};
+use fusor_config::{ReadFs, StdFs};
 use fusor_protocol::{ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_provider::pairing::{Pairing, pairings};
@@ -37,29 +37,17 @@ pub(crate) fn write_pairing(
         .mode(0o700)
         .create(fusor_dir)
         .map_err(|e| NotSaved::Io(path.clone(), e))?;
-    // Rename over a link's target, never over the link itself.
-    let file = match fs::canonicalize(&path) {
-        Ok(target) => target,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => path,
-        Err(e) => return Err(NotSaved::Io(path, e)),
-    };
+    // A linked file is written through the link, whatever it names: the rename below
+    // replaces the link's target, never the link. A link that names nothing resolves to
+    // itself, so the new file takes its place.
+    let file = fs::canonicalize(&path).unwrap_or(path);
     let failed = |e| NotSaved::Io(file.clone(), e);
-    // A link may name a shared file, but not Claude's or the project's settings.
-    // Keep the config reader's refusal of stored login files as well.
+    // The config reader, which refuses a stored login file.
     let env = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"]
         .into_iter()
         .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
         .collect();
     let reader = StdFs::new(&env);
-    let paths = ConfigPaths::from_env(&env, &std::env::current_dir().map_err(failed)?, &reader);
-    if file.ends_with(".claude/settings.json")
-        || file.ends_with(".claude/settings.local.json")
-        || file == paths.claude_dir.join("settings.json")
-        || (paths.project_root != paths.home
-            && file == paths.project_root.join(".fusor/settings.json"))
-    {
-        return Err(failed(io::Error::other("not a user Fusor settings file")));
-    }
     let (mut doc, mode) = match reader.read(&file) {
         Ok(bytes) => {
             let Ok(Value::Object(doc)) = serde_json::from_slice(&bytes) else {
@@ -75,8 +63,9 @@ pub(crate) fn write_pairing(
     };
     for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
         let entry = doc.entry(key).or_insert_with(|| json!({}));
+        // Something else under that name is the person's own text. It is not replaced.
         if !entry.is_object() {
-            *entry = json!({});
+            return Err(NotSaved::NotAnObject(file));
         }
         entry["model"] = json!(model.to_string());
     }
@@ -371,7 +360,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
         let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
-        let original = r#"{"lead":false,"other":10}"#;
+        let original = r#"{"lead":{"other":true},"other":10}"#;
         fs::write(&file, original).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
         // Occupy write_whole's temporary name with a directory, even when run as root.
@@ -385,22 +374,46 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
     }
 
+    // A link that names nothing yet is replaced by a new file, as `fusor setup` has
+    // always done: the write goes beside the link and is renamed over it. The file the
+    // link named is not made.
     #[test]
-    fn a_link_to_claude_settings_does_not_change_them() {
+    fn a_dangling_link_is_replaced_by_a_new_file() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join(".fusor");
-        let claude = dir.path().join(".claude");
         fs::create_dir(&home).unwrap();
-        fs::create_dir(&claude).unwrap();
-        let target = claude.join("settings.json");
-        fs::write(&target, "{}").unwrap();
-        std::os::unix::fs::symlink(&target, home.join("settings.json")).unwrap();
+        let target = dir.path().join("nowhere/settings.json");
+        let file = home.join("settings.json");
+        std::os::unix::fs::symlink(&target, &file).unwrap();
         let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
-        assert!(matches!(
-            write_pairing(&home, &pair.lead, &pair.sidekick),
-            Err(NotSaved::Io(..))
-        ));
-        assert_eq!(fs::read_to_string(target).unwrap(), "{}");
+        write_pairing(&home, &pair.lead, &pair.sidekick).unwrap();
+        let meta = fs::symlink_metadata(&file).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert!(!target.exists());
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["lead"]["model"], pair.lead.to_string());
+        assert_eq!(saved["sidekick"]["model"], pair.sidekick.to_string());
+    }
+
+    // A `lead` or `sidekick` that is there and is not an object is the person's own
+    // text, and is not replaced.
+    #[test]
+    fn the_writer_leaves_a_file_whose_lead_or_sidekick_is_not_an_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+        for text in [
+            r#"{"lead":"opus","sidekick":["haiku"]}"#,
+            r#"{"lead":{"model":"opus"},"sidekick":42}"#,
+            r#"{"lead":null}"#,
+        ] {
+            fs::write(&file, text).unwrap();
+            let error = write_pairing(dir.path(), &pair.lead, &pair.sidekick).unwrap_err();
+            assert!(matches!(error, NotSaved::NotAnObject(_)), "{text}");
+            assert_eq!(fs::read(&file).unwrap(), text.as_bytes());
+        }
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -409,7 +422,7 @@ mod tests {
         let shared = dir.path().join("shared.json");
         fs::write(
             &shared,
-            r#"{"output": {"capChars": 1234}, "lead":{"other":true}, "sidekick": 42}"#,
+            r#"{"output": {"capChars": 1234}, "lead":{"other":true}}"#,
         )
         .unwrap();
         let home = dir.path().join("fusor");
@@ -858,6 +871,27 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
         let line = &chat.io.lines[0];
         assert!(line.starts_with("Not saved: ~/my?settings/settings.json: "));
         assert!(line.ends_with(". Fusor will ask again next time."));
+    }
+
+    #[tokio::test]
+    async fn a_lead_or_sidekick_that_is_not_an_object_is_left_and_the_pick_runs() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        let original = r#"{"lead":"opus","sidekick":["haiku"]}"#;
+        fs::create_dir_all(chat.home.path().join(".fusor")).unwrap();
+        fs::write(chat.home.path().join(SETTINGS), original).unwrap();
+        let models = chat.run([Row(1)]).await.unwrap();
+        assert_eq!(models.lead.model.to_string(), OPUS);
+        assert_eq!(models.sidekick.unwrap().to_string(), HAIKU);
+        assert_eq!(
+            fs::read_to_string(chat.home.path().join(SETTINGS)).unwrap(),
+            original
+        );
+        assert_eq!(
+            chat.io.lines,
+            [
+                "Not saved: ~/.fusor/settings.json is not a JSON object. Fix it, and Fusor will ask again next time."
+            ]
+        );
     }
 
     #[tokio::test]

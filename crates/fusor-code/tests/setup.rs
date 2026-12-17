@@ -455,3 +455,41 @@ fn setup_says_a_key_it_could_not_reach_its_provider_for_was_not_checked() {
     assert!(line.contains("try again"), "{line}");
     assert!(!line.contains("refused"), "{line}");
 }
+
+// A `~/.fusor/settings.json` that is a link is written through the link, whatever file
+// it names: here the person keeps one settings file for both tools.
+#[test]
+fn setup_writes_through_a_link_to_the_claude_settings_file() {
+    let env = Env::new();
+    all_models(&env);
+    let link = env.fusor_dir().join("settings.json");
+    let mut shared = settings(&env);
+    shared["updateCheck"] = json!(false);
+    shared["output"] = json!({"capChars": 1234});
+    let claude = env.home.path().join(".claude");
+    fs::create_dir_all(&claude).unwrap();
+    let target = claude.join("settings.json");
+    fs::write(&target, shared.to_string()).unwrap();
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-opus-5-5");
+    assert_eq!(saved["sidekick"]["model"], "anthropic:claude-haiku-5-5");
+    assert_eq!(saved["output"]["capChars"], 1234);
+    assert_eq!(saved["updateCheck"], false);
+    assert_eq!(saved["providers"], shared["providers"]);
+}
