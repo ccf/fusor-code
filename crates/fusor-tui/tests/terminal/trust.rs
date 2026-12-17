@@ -1396,41 +1396,150 @@ fn a_folder_anyone_can_write_is_not_offered_the_remembered_row_on_a_real_termina
     assert!(!rig.home.path().join(".fusor/trust.lock").exists());
 }
 
-// The project is swapped for a link to another folder while the question is up. The
-// answer records nothing: not the path on screen, which is no longer that folder, and
-// not the folder it leads to now, which nobody was asked about.
+const MOVED: &str = "Not started: this folder changed while the question was up. Run fusor again.";
+
+/// A launch whose folder changed under the question: one line, exit 3, the terminal as
+/// it was, and nothing granted, recorded or started.
+fn assert_stopped_as_moved(rig: &mut Rig) {
+    rig.wait_for_exit(3);
+    assert_eq!(rig.output.matches(MOVED).count(), 1, "{}", rig.output);
+    for never in [
+        "Trusted",
+        "Not remembered",
+        "is not trusted",
+        "ready (",
+        "Saving",
+        "CANARY",
+    ] {
+        assert!(!rig.output.contains(never), "{never}: {}", rig.output);
+    }
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+    assert!(!rig.home.path().join(".fusor/trust.lock").exists());
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+    assert!(!rig.parser.screen().hide_cursor());
+    let flags = rig.master.get_termios().unwrap().local_flags;
+    assert!(flags.iter_names().any(|(name, _)| name == "ECHO"));
+}
+
+// The project is swapped for a link to another folder while the question is up. Either
+// trusting answer stops the launch: nothing is recorded, for the path on screen or for
+// the folder it leads to now, and no session starts in a folder nobody was asked about.
 #[test]
 fn a_project_swapped_for_a_link_while_the_question_is_up_is_not_remembered() {
+    for keys in ["\r", "2\r"] {
+        let home = Rig::home(false, vec![]);
+        let project = home.path().join("project").canonicalize().unwrap();
+        let other = project.with_file_name("other");
+        fs::create_dir(&other).unwrap();
+        let env = [KEY, ACTIVE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+        let mut rig = Rig::bare(home, &project, &[], &env, FOOTER);
+        rig.see(YES);
+        fs::rename(&project, project.with_file_name("moved")).unwrap();
+        std::os::unix::fs::symlink(&other, &project).unwrap();
+        for key in keys.split_inclusive(|_| true) {
+            rig.send(key);
+            rig.settle(Duration::from_millis(150));
+        }
+        assert_stopped_as_moved(&mut rig);
+    }
+}
+
+// The variant: the project is not a repository. It is moved inside another repository,
+// and a link to that repository takes its path. A grant that followed the path would
+// cover the other repository, and its instruction files would reach the model beside the
+// project's. The launch stops before any session, so neither file is sent anywhere.
+#[test]
+fn a_project_moved_inside_another_repository_while_the_question_is_up_starts_nothing() {
+    for keys in ["\r", "2\r"] {
+        let home = Rig::home(false, vec![]);
+        let base = home.path().canonicalize().unwrap();
+        let (project, other) = (base.join("plain"), base.join("other"));
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("CLAUDE.md"), "CANARY-PROJECT").unwrap();
+        // `Rig::home` made a repository at `project`; it serves as the other one.
+        fs::rename(base.join("project"), &other).unwrap();
+        fs::write(other.join("CLAUDE.md"), "CANARY-OTHER").unwrap();
+        let env = [KEY, ACTIVE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+        let mut rig = Rig::bare(home, &project, &[], &env, FOOTER);
+        rig.see(YES);
+        fs::rename(&project, other.join("x")).unwrap();
+        std::os::unix::fs::symlink(&other, &project).unwrap();
+        for key in keys.split_inclusive(|_| true) {
+            rig.send(key);
+            rig.settle(Duration::from_millis(150));
+        }
+        assert_stopped_as_moved(&mut rig);
+    }
+}
+
+// The uid the launch reads for itself decides the row, on the path the binary takes:
+// `/usr` belongs to root, and nobody else can write to it.
+#[test]
+fn another_users_folder_is_not_offered_the_remembered_row_on_a_real_terminal() {
+    use std::os::unix::fs::MetadataExt;
     let home = Rig::home(false, vec![]);
-    let project = home.path().join("project").canonicalize().unwrap();
-    let other = project.with_file_name("other");
-    fs::create_dir(&other).unwrap();
-    let mut rig = Rig::bare(home, &project, &[], &[KEY, ACTIVE], FOOTER);
-    rig.see(YES);
-    fs::rename(&project, project.with_file_name("moved")).unwrap();
-    std::os::unix::fs::symlink(&other, &project).unwrap();
-    rig.send("\r");
-    rig.wait_for("the answer's lines", |r| {
-        r.output.contains("for this session.")
-    });
-    let said = format!(
-        "Not remembered: this folder changed while the question was up.\r\nTrusted {} for this session.",
-        project.display()
-    );
-    assert!(rig.output.contains(&said), "{}", rig.output);
+    // The rig's own directory is owned by whoever runs the tests.
+    let me = fs::metadata(home.path()).unwrap().uid();
+    let usr = fs::metadata("/usr").unwrap();
+    if me == 0 || usr.uid() != 0 || usr.mode() & 0o002 != 0 || Path::new("/.git").exists() {
+        writeln!(
+            std::io::stderr().lock(),
+            "skipping {}: it needs a user other than root, and a /usr that root owns, that \
+             not everyone can write and that is its own folder (uid {me}, /usr owned by {})",
+            std::thread::current().name().unwrap_or("the /usr test"),
+            usr.uid()
+        )
+        .unwrap();
+        return;
+    }
+    let before: Vec<_> = fs::read_dir("/usr")
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args([
+        "-c",
+        r#"before=$(stty -a); "$0"; code=$?; test "$before" = "$(stty -a)" || exit 99; exit "$code""#,
+    ]);
+    cmd.arg(fusor());
+    Rig::seed(&home);
+    let env = [KEY, ACTIVE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let mut rig = Rig::start_command(open(100), None, home, "/usr".into(), cmd, &env, FOOTER);
+    rig.see("not offered: this folder belongs to another user");
+    let rows = |r: &Rig| {
+        let screen = r.trimmed_screen();
+        assert!(
+            screen.contains(
+                "  /usr\n"
+            ) && screen.contains(
+                "  1. Yes, trust this folder (remembered)\n     not offered: this folder belongs to another user\n❯ 2. Yes, for this session only\n"
+            ),
+            "{screen}"
+        );
+        assert_eq!(screen.matches('❯').count(), 1, "{screen}");
+    };
+    rig.see("❯ 2. Yes, for this session only");
+    rows(&rig);
+    for key in ["1", "\x1b[A"] {
+        rig.send(key);
+        rig.settle(Duration::from_millis(150));
+        rows(&rig);
+    }
+    rig.send("\x03");
+    rig.wait_for_exit(3);
     assert!(
-        !rig.output.contains("Fusor asks again only"),
+        rig.output.contains("Not started: /usr is not trusted."),
         "{}",
         rig.output
     );
-    // The launch then finds itself in a folder nobody was asked about, and stops.
-    rig.wait_for_exit(3);
-    let moved = project.with_file_name("moved");
-    let stop = format!("fusor: {} is not trusted, so", moved.display());
-    assert!(rig.output.contains(&stop), "{}", rig.output);
-    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    assert!(!rig.output.contains("Trusted"), "{}", rig.output);
     assert!(!rig.home.path().join(".fusor/trust.json").exists());
     assert!(!rig.home.path().join(".fusor/sessions").exists());
+    let after: Vec<_> = fs::read_dir("/usr")
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(before, after);
 }
 
 // The write waits for the trust lock, up to five seconds. The screen says so while it

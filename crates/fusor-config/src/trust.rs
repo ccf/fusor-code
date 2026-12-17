@@ -535,6 +535,16 @@ impl TrustView {
         }
     }
 
+    /// Trust for `dir` and its descendants for this run only, where the caller resolved
+    /// `dir` earlier and asked about that path. It is taken as given and never resolved
+    /// again, so a link put in its place since then carries the grant nowhere.
+    pub fn resolved_grant(dir: &Path) -> Self {
+        Self {
+            dirs: Vec::new(),
+            run_grant: Some(dir.to_path_buf()),
+        }
+    }
+
     /// Whether `dir` is trusted by a persisted directory or the run grant, with the same
     /// rule and the same requirement as `TrustStore::state_for`: pass the project root.
     pub fn state_for(&self, dir: &Path) -> TrustState {

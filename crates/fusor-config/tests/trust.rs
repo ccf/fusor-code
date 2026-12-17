@@ -1212,3 +1212,27 @@ fn the_limit_of_a_record_is_said_in_one_place() {
         assert_eq!(store.remember(&dir, &rules).is_ok(), fits);
     }
 }
+
+#[test]
+fn a_grant_for_a_resolved_path_is_as_given_and_follows_no_link() {
+    let t = Tree::new();
+    let (dir, other) = (t.path("work/proj"), t.path("work/other"));
+    let view = TrustView::resolved_grant(&dir);
+    assert_eq!(view, TrustView::run_grant_only(&dir));
+    assert_eq!(view.state_for(&dir), TrustState::Trusted);
+    assert_eq!(
+        view.state_for(&t.path("work/proj/sub")),
+        TrustState::Trusted
+    );
+    assert_eq!(view.state_for(&other), TrustState::Untrusted);
+    // A link given as the path grants nothing where it leads: only a query is resolved.
+    let link = t.path("work/link");
+    symlink(&other, &link).unwrap();
+    let through = TrustView::resolved_grant(&link);
+    assert_eq!(through.state_for(&other), TrustState::Untrusted);
+    assert_eq!(through.state_for(&link), TrustState::Untrusted);
+    assert_eq!(
+        TrustView::run_grant_only(&link).state_for(&other),
+        TrustState::Trusted
+    );
+}

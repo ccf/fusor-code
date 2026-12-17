@@ -408,7 +408,8 @@ fn check(
     let mut accepted = Accepted::new(now, false);
     accepted.prior_mode = folder_mode(record);
     Check::Ready(Trusted {
-        view: TrustView::run_grant_only(root),
+        // The grant is for the path the record was found under, as given.
+        view: TrustView::resolved_grant(root),
         how: How::Remembered,
         tree: false,
         notes: vec![],
@@ -569,7 +570,6 @@ pub(crate) async fn attended(
         .filter(|_| question.rows[0].not_offered.is_none())
         .map(|store| Remember {
             store,
-            launched: &paths.project_root,
             euid,
             replace: changes.is_some(),
         });
@@ -580,7 +580,8 @@ pub(crate) async fn attended(
         eprintln!("fusor: cannot hide key input: {e}");
         return Err(exit::FAILED);
     }
-    after(asker.pre.ask(question, asker.input).await).finish(&folder, remember, || {
+    let launched = &paths.project_root;
+    after(asker.pre.ask(question, asker.input).await).finish(&folder, launched, remember, || {
         let mut accepted = accept(paths, &process.fs, Some(&drawn));
         // A dropped or stricter mode wasn't among the additions the person saw.
         if let Some(changes) = changes
@@ -900,10 +901,20 @@ impl TrustAnswer {
         }
     }
 
-    /// `folder` is the resolved path the question drew.
+    /// `folder` is the resolved path the question drew, and `launched` the project root
+    /// as the launch found it, before it was resolved.
+    ///
+    /// The question may have been up for any length of time. Before an answer that
+    /// trusts is acted on, `launched` is resolved again and must still be `folder`:
+    /// otherwise the launch would go on in a folder nobody was asked about (a project
+    /// swapped for a link to another repository, whose instruction files the model would
+    /// then read). The launch stops there, writes nothing and starts no session. The
+    /// grant that follows is for `folder` as given and is not resolved again. `--trust`
+    /// needs no such check: no question was up, and it resolves the path once.
     fn finish(
         self,
         folder: &Path,
+        launched: &Path,
         remember: Option<Remember<'_>>,
         accepted: impl FnOnce() -> Accepted,
     ) -> Result<Folder, u8> {
@@ -915,6 +926,10 @@ impl TrustAnswer {
                 return Err(exit::UNTRUSTED);
             }
             Self::Remember | Self::Session => {}
+        }
+        if std::fs::canonicalize(launched).ok().as_deref() != Some(folder) {
+            eprintln!("{MOVED}");
+            return Err(exit::UNTRUSTED);
         }
         let accepted = accepted();
         let mut notes = vec![];
@@ -941,7 +956,7 @@ impl TrustAnswer {
             eprintln!("{line}");
         }
         Ok(Folder::With(Trusted {
-            view: TrustView::run_grant_only(folder),
+            view: TrustView::resolved_grant(folder),
             how,
             tree: false,
             notes,
@@ -951,14 +966,13 @@ impl TrustAnswer {
 }
 
 const SAVING: &str = "Saving…";
+const MOVED: &str = "Not started: this folder changed while the question was up. Run fusor again.";
 const CHANGED: &str = "this folder changed while the question was up";
 const FORGOTTEN: &str = "this folder was forgotten while the question was up";
 
 /// What row 1 of a question writes with, when the row was offered.
 pub(crate) struct Remember<'a> {
     store: &'a mut TrustStore,
-    /// The project root as the launch found it, before it was resolved.
-    launched: &'a Path,
     euid: u32,
     /// The change question: its row 1 replaces a record and never makes one, so a folder
     /// forgotten while the question was up stays forgotten.
@@ -967,15 +981,13 @@ pub(crate) struct Remember<'a> {
 
 impl Remember<'_> {
     /// Records `rules` for `folder`, the resolved path the question drew, and for no
-    /// other path. The question may have been up for any length of time, so the launch's
-    /// path is resolved again and must still be `folder`, and `folder` must still be a
-    /// folder the question would offer to remember. The store then records `folder` as
-    /// given, or nothing.
+    /// other path. `finish` has just checked that the launch's path still leads to it.
+    /// Here `folder` must still be a folder the question would offer to remember, and
+    /// the store then records `folder` as given, or nothing if it no longer resolves to
+    /// itself.
     fn write(self, folder: &Path, rules: &BTreeSet<Rule>) -> Result<(), String> {
-        let now = std::fs::canonicalize(self.launched).ok();
         let meta = std::fs::symlink_metadata(folder).ok();
-        if now.as_deref() != Some(folder)
-            || !meta.as_ref().is_some_and(std::fs::Metadata::is_dir)
+        if !meta.as_ref().is_some_and(std::fs::Metadata::is_dir)
             || folder_refusal(meta.as_ref(), self.euid).is_some()
         {
             return Err(CHANGED.into());
@@ -1375,7 +1387,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move."
             let chosen = after(answer);
             assert_eq!(chosen, TrustAnswer::Quit);
             assert!(matches!(
-                chosen.finish(Path::new("/x"), None, || panic!()),
+                chosen.finish(Path::new("/x"), Path::new("/x"), None, || panic!()),
                 Err(3)
             ));
         }
@@ -1387,14 +1399,14 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move."
         let root = &paths.project_root;
         let drawn = folder_rules(&paths, &fs);
         let Folder::With(trusted) = after(Answer::Row(1))
-            .finish(root, None, || accept(&paths, &fs, Some(&drawn)))
+            .finish(root, root, None, || accept(&paths, &fs, Some(&drawn)))
             .unwrap()
         else {
             panic!("the second row must trust this folder");
         };
         assert!(!trusted.tree);
         assert!(matches!(trusted.how, How::Session));
-        assert_eq!(trusted.view, TrustView::run_grant_only(root));
+        assert_eq!(trusted.view, TrustView::resolved_grant(root));
     }
 
     fn rules_in(json: &str) -> FolderRules {
@@ -1828,7 +1840,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
             answer.line(root),
             "Started without this folder's files. The lead works alone here."
         );
-        let folder = answer.finish(root, None, || panic!()).unwrap();
+        let folder = answer.finish(root, root, None, || panic!()).unwrap();
         assert!(matches!(folder, Folder::Without));
         let first = folder.first_run(root);
         assert_eq!(first.trust, "none (this folder's files are not loaded)");
@@ -2110,14 +2122,9 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
     }
 
     /// What row 1 writes with, as `attended` makes it.
-    fn remember<'a>(
-        store: &'a mut TrustStore,
-        paths: &'a ConfigPaths,
-        replace: bool,
-    ) -> Option<Remember<'a>> {
+    fn remember(store: &mut TrustStore, replace: bool) -> Option<Remember<'_>> {
         Some(Remember {
             store,
-            launched: &paths.project_root,
             euid: me(),
             replace,
         })
@@ -2315,7 +2322,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
         assert!(q.rows[1..].iter().all(|r| r.not_offered.is_none()));
         let answer = |i| {
             after(Answer::Row(i))
-                .finish(&paths.project_root, None, || {
+                .finish(&paths.project_root, &paths.project_root, None, || {
                     accept(&paths, &fs, Some(&rules))
                 })
                 .unwrap()
@@ -2346,7 +2353,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
         held.lock().unwrap();
         let rules = rules_in(READ);
         let result = after(Answer::Row(0))
-            .finish(root, remember(&mut store, &paths, false), || {
+            .finish(root, root, remember(&mut store, false), || {
                 accept(&paths, &fs, Some(&rules))
             })
             .unwrap();
@@ -2656,7 +2663,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         assert!(text.contains("Bash(ls)") && !text.contains("removed"));
         fs::write(root.join(LOCAL), r#"{"permissions":{"allow":["Bash"]}}"#).unwrap();
         let answer = after(Answer::Row(0))
-            .finish(root, remember(&mut store(&paths), &paths, true), || {
+            .finish(root, root, remember(&mut store(&paths), true), || {
                 accept(&paths, &fs, Some(&rules))
             })
             .unwrap();
@@ -2689,7 +2696,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         assert!(text.contains("2 rules were removed."));
         let answer = |i| {
             after(Answer::Row(i))
-                .finish(root, remember(&mut store(&paths), &paths, true), || {
+                .finish(root, root, remember(&mut store(&paths), true), || {
                     accept(&paths, &fs, Some(&rules))
                 })
                 .unwrap()
@@ -2709,14 +2716,106 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         replace: bool,
         rules: &FolderRules,
     ) -> (FirstRun, Option<BTreeSet<Rule>>) {
-        let fs = fusor_config::StdFs::new(&Default::default());
-        let answer = after(Answer::Row(0))
-            .finish(folder, remember(store, paths, replace), || {
-                accept(paths, &fs, Some(rules))
-            })
-            .unwrap();
+        let answer = answered(paths, folder, 0, Some(store), replace, rules).unwrap();
         let record = self::store(paths).lookup(folder).rules().cloned();
         (answer.first_run(folder), record)
+    }
+
+    /// The answer `row` to a question about `folder`, as `attended` finishes it: the
+    /// launch's own path is `paths.project_root`.
+    fn answered(
+        paths: &ConfigPaths,
+        folder: &Path,
+        row: usize,
+        store: Option<&mut TrustStore>,
+        replace: bool,
+        rules: &FolderRules,
+    ) -> Result<Folder, u8> {
+        let fs = fusor_config::StdFs::new(&Default::default());
+        let writer = store.and_then(|store| remember(store, replace));
+        after(Answer::Row(row)).finish(folder, &paths.project_root, writer, || {
+            accept(paths, &fs, Some(rules))
+        })
+    }
+
+    /// Every trusting answer, of the first question and of the change question, stops
+    /// the launch with exit 3: nothing is granted, accepted or written.
+    fn every_trusting_answer_stops(paths: &ConfigPaths, folder: &Path, rules: &FolderRules) {
+        let file = paths.fusor_dir.join("trust.json");
+        let before = fs::read(&file).ok();
+        for (row, replace) in [(0, false), (1, false), (0, true), (1, true)] {
+            let mut asking = store(paths);
+            let stopped = after(Answer::Row(row)).finish(
+                folder,
+                &paths.project_root,
+                remember(&mut asking, replace),
+                || -> Accepted { panic!("nothing is accepted for a folder that changed") },
+            );
+            assert!(matches!(stopped, Err(3)), "row {row}, replace {replace}");
+            assert_eq!(fs::read(&file).ok(), before);
+        }
+        // Declining still works: it reads nothing of the folder.
+        assert!(matches!(
+            answered(paths, folder, 2, None, false, rules),
+            Ok(Folder::Without)
+        ));
+    }
+
+    // The session grant is for the path the question drew, as given: it does not follow
+    // that path to wherever it leads when the grant is made. The swap here lands after
+    // the answer's check of the path and before the grant, where only the grant's own
+    // form can keep it from the other folder.
+    #[test]
+    fn the_grant_after_an_answer_is_for_the_path_drawn_and_never_resolved_again() {
+        use std::os::unix::fs::symlink;
+        for row in [0, 1] {
+            let (_dir, paths, fs) = project();
+            let root = paths.project_root.clone();
+            let other = paths.home.join("other");
+            fs::create_dir(&other).unwrap();
+            let rules = folder_rules(&paths, &fs);
+            // Row 1 has no writer here: the store refuses a path that moved, and this
+            // test is about the grant.
+            let answer = after(Answer::Row(row)).finish(&root, &root, None, || {
+                fs::rename(&root, paths.home.join("kept")).unwrap();
+                symlink(&other, &root).unwrap();
+                accept(&paths, &fs, Some(&rules))
+            });
+            let Ok(Folder::With(t)) = answer else {
+                panic!()
+            };
+            assert_eq!(t.view, TrustView::resolved_grant(&root));
+            assert_ne!(t.view, TrustView::run_grant_only(&root));
+            for dir in [&other, &root, &paths.home.join("kept")] {
+                assert_eq!(t.view.state_for(dir), TrustState::Untrusted, "{dir:?}");
+            }
+        }
+        // The launch check's grant for a remembered folder is as given too.
+        let (_dir, paths, fs) = project();
+        save(&paths, &rules_in("{}"));
+        let t = ready(chat(&paths, &fs));
+        assert_eq!(t.view, TrustView::resolved_grant(&paths.project_root));
+    }
+
+    // The variant the re-review found: the project is not a repository. It is moved
+    // inside another repository and a link to that repository takes its path. A grant
+    // that followed the path would cover the other repository, whose instruction files
+    // would reach the model.
+    #[test]
+    fn a_project_moved_inside_another_repository_stops_every_trusting_answer() {
+        use std::os::unix::fs::symlink;
+        let (_dir, paths, fs) = project();
+        let root = paths.project_root.clone();
+        let other = paths.home.join("other");
+        fs::create_dir_all(other.join(".git")).unwrap();
+        fs::write(other.join("CLAUDE.md"), "CANARY-OTHER").unwrap();
+        fs::write(root.join("CLAUDE.md"), "CANARY-PROJECT").unwrap();
+        let rules = folder_rules(&paths, &fs);
+        assert_eq!(offered(&paths, &rules).marked, Some(0));
+        fs::rename(&root, other.join("x")).unwrap();
+        symlink(&other, &root).unwrap();
+        every_trusting_answer_stops(&paths, &root, &rules);
+        assert!(!paths.fusor_dir.join("trust.json").exists());
     }
 
     // Ruling m1: whether the write will work is not guessed at. A read-only trust file
@@ -2782,7 +2881,8 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         };
         let trust_file = |paths: &ConfigPaths| fs::read(paths.fusor_dir.join("trust.json")).ok();
 
-        // The project is moved away and a link to another repository takes its path.
+        // The project is moved away and a link to another repository takes its path:
+        // the launch stops, whichever row trusts.
         let (_dir, paths, fs) = project();
         let root = paths.project_root.clone();
         let other = paths.home.join("other");
@@ -2792,10 +2892,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         assert_eq!(offered(&paths, &rules).marked, Some(0));
         fs::rename(&root, paths.home.join("moved")).unwrap();
         symlink(&other, &root).unwrap();
-        let mut asking = store(&paths);
-        let (first, _) = row_one(&paths, &root, &mut asking, false, &rules);
-        assert_eq!(first.trust, "this session");
-        assert_eq!(first.notes, changed(&root));
+        every_trusting_answer_stops(&paths, &root, &rules);
         assert_eq!(trust_file(&paths), None);
         assert!(store(&paths).lookup(&other).rules().is_none());
 
@@ -2810,8 +2907,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         let rules = folder_rules(&paths, &fs);
         fs::remove_file(&link).unwrap();
         symlink(&other, &link).unwrap();
-        let (first, _) = row_one(&paths, &root, &mut store(&paths), false, &rules);
-        assert_eq!(first.notes, changed(&root));
+        every_trusting_answer_stops(&paths, &root, &rules);
         assert_eq!(trust_file(&paths), None);
 
         // The same folder, opened to everyone while the question was up; then one that
@@ -2826,12 +2922,13 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         let mut asking = store(&paths);
         let another = Remember {
             store: &mut asking,
-            launched: &root,
             euid: me() + 1,
             replace: false,
         };
         let answer = after(Answer::Row(0))
-            .finish(&root, Some(another), || accept(&paths, &fs, Some(&rules)))
+            .finish(&root, &root, Some(another), || {
+                accept(&paths, &fs, Some(&rules))
+            })
             .unwrap();
         assert_eq!(answer.first_run(&root).notes, changed(&root));
         assert_eq!(trust_file(&paths), None);
