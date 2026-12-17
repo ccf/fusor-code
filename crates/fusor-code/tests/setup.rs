@@ -493,3 +493,133 @@ fn setup_writes_through_a_link_to_the_claude_settings_file() {
     assert_eq!(saved["updateCheck"], false);
     assert_eq!(saved["providers"], shared["providers"]);
 }
+
+const FABLE: &str = "claude-fable-5-2";
+
+/// Saves these models in `~/.fusor/settings.json`, beside the mock endpoints and one
+/// other key, and returns the file's bytes.
+fn save_models(env: &Env, lead: Option<&str>, sidekick: Option<&str>) -> Vec<u8> {
+    let mut s = settings(env);
+    s["output"] = json!({"capChars": 1234});
+    if let Some(lead) = lead {
+        s["lead"] = json!({"model": lead});
+    }
+    if let Some(sidekick) = sidekick {
+        s["sidekick"] = json!({"model": sidekick, "keepRemoteCredentials": []});
+    }
+    let file = env.fusor_dir().join("settings.json");
+    fs::write(&file, s.to_string()).unwrap();
+    fs::read(file).unwrap()
+}
+
+const BOTH_KEYS: [(&str, &str); 2] = [
+    ("ANTHROPIC_API_KEY", TEST_KEY),
+    ("OPENAI_API_KEY", OPENAI_TEST_KEY),
+];
+
+// A pair chosen at the chat's question is not replaced by the recommended one: with an
+// OpenAI key too, setup used to move the sidekick to OpenAI with no question asked.
+#[test]
+fn setup_keeps_saved_models_that_can_run_and_leaves_the_file_alone() {
+    for args in [&["--non-interactive"][..], &[]] {
+        let env = Env::new();
+        all_models(&env);
+        let before = save_models(
+            &env,
+            Some("anthropic:claude-opus-5-5"),
+            Some("anthropic:claude-haiku-5-5"),
+        );
+        // Interactive setup asks only for the key that is not in the environment.
+        let out = setup(&env, &BOTH_KEYS, args, "\n");
+        let all = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{all}");
+        let file = env.fusor_dir().join("settings.json");
+        assert_eq!(fs::read(&file).unwrap(), before, "{all}");
+        let kept = format!(
+            "Keeping your saved models: lead anthropic:claude-opus-5-5, sidekick \
+             anthropic:claude-haiku-5-5. Change them with lead.model and sidekick.model in {}.",
+            file.display()
+        );
+        assert_eq!(all.lines().filter(|l| *l == kept).count(), 1, "{all}");
+        assert!(
+            all.contains(
+                "Code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"
+            ),
+            "{all}"
+        );
+        assert!(!all.contains("gpt-6-luna"), "{all}");
+        assert!(!all.contains("Saved lead.model"), "{all}");
+        assert!(!all.contains("Pairing:"), "{all}");
+        no_key_printed(&out);
+    }
+}
+
+#[test]
+fn setup_fills_a_missing_sidekick_and_keeps_the_saved_lead() {
+    let env = Env::new();
+    all_models(&env);
+    save_models(&env, Some("anthropic:claude-fable-5-2"), None);
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    let s = settings(&env);
+    assert_eq!(s["lead"], json!({"model": "anthropic:claude-fable-5-2"}));
+    assert_eq!(s["sidekick"], json!({"model": "openai:gpt-6-luna"}));
+    assert_eq!(s["output"]["capChars"], 1234);
+    assert!(
+        all.contains("Keeping your saved lead: anthropic:claude-fable-5-2.\n"),
+        "{all}"
+    );
+    assert!(
+        all.contains(&format!(
+            "Pairing: lead anthropic:{FABLE}, sidekick openai:gpt-6-luna\n"
+        )),
+        "{all}"
+    );
+    assert!(!all.contains("Replacing"), "{all}");
+    assert!(
+        all.contains("Saved lead.model and sidekick.model to"),
+        "{all}"
+    );
+}
+
+#[test]
+fn setup_replaces_a_saved_lead_that_cannot_run_and_says_why() {
+    let env = Env::new();
+    all_models(&env);
+    save_models(
+        &env,
+        Some("openai:gpt-6-luna"),
+        Some("anthropic:claude-haiku-5-5"),
+    );
+    let out = setup(
+        &env,
+        &[("ANTHROPIC_API_KEY", TEST_KEY)],
+        &["--non-interactive"],
+        "",
+    );
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    let s = settings(&env);
+    assert_eq!(s["lead"], json!({"model": "anthropic:claude-opus-5-5"}));
+    assert_eq!(
+        s["sidekick"],
+        json!({"model": "anthropic:claude-haiku-5-5", "keepRemoteCredentials": []})
+    );
+    assert_eq!(s["output"]["capChars"], 1234);
+    assert!(
+        all.contains(
+            "Replacing your saved lead openai:gpt-6-luna with anthropic:claude-opus-5-5: \
+             no working OpenAI key was found.\n"
+        ),
+        "{all}"
+    );
+    assert!(
+        all.contains("Keeping your saved sidekick: anthropic:claude-haiku-5-5.\n"),
+        "{all}"
+    );
+    assert!(
+        all.contains("Saved lead.model and sidekick.model to"),
+        "{all}"
+    );
+}

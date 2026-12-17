@@ -4,21 +4,22 @@
 //! then says where code will go, what the prices date from, and what this release cannot do
 //! yet. It stores only keys typed in, never the environment's (Ruling P8).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use fusor_config::{MergedSettings, TrustState, load_settings};
-use fusor_protocol::{ErrorClass, ProviderId};
-use fusor_provider::models::retired_replacement;
-use fusor_provider::pairing::default_pairing;
+use fusor_protocol::{ErrorClass, ModelRef, ProviderId};
+use fusor_provider::models::{Chosen, choose_ref, retired_replacement};
+use fusor_provider::pairing::{Pairing, default_pairing};
+use fusor_provider::pricing::PriceTable;
 use secrecy::SecretString;
 
 use crate::credentials::{self, CredentialsError, Keys};
 use crate::defaults::{NotSaved, write_pairing};
-use crate::headless::{destinations, key_var};
+use crate::headless::{built, destinations, key_var};
 use crate::launch::build_provider;
 use crate::{Launch, exit, output, stats};
 
@@ -430,74 +431,147 @@ pub fn run(non_interactive: bool) -> u8 {
     if outcome.save_failed {
         return exit::FAILED;
     }
-    let available = outcome
+    let available: BTreeSet<ProviderId> = outcome
         .providers
         .iter()
         .filter_map(|(&p, status)| matches!(status, KeyStatus::Usable(_)).then_some(p))
         .collect();
 
-    // Pick the pairing and check both models are offered.
-    let pairing = match default_pairing(&available) {
-        Ok(p) => p,
-        Err(e) => {
-            // The message's last way out is this command.
-            let e = e.to_string();
-            println!(
-                "No pairing: {}",
-                e.trim_end_matches(", or run `fusor setup`")
-            );
-            return exit::FAILED;
-        }
+    let file = fusor_dir.join("settings.json");
+    let prices = stats::prices(fusor_dir);
+    // A model saved in the person's own Fusor settings is kept when it can run with the
+    // keys just checked. The recommended pair fills only what is missing or cannot run.
+    let lookup = |var: &str| {
+        settings
+            .user_env(var)
+            .or_else(|| launch.env.get(var).cloned())
     };
-    let mut missing = false;
-    for m in [&pairing.lead, &pairing.sidekick] {
-        let Some(KeyStatus::Usable(Some(list))) = outcome.providers.get(&m.provider) else {
-            continue;
-        };
-        if list.contains(&m.model) {
-            continue;
-        }
-        missing = true;
-        match retired_replacement(&m.model, list) {
-            Some(new) => println!("model {} is retired; try {new}", m.model),
-            None => println!(
-                "model {} is not offered to this {} key; pick another with --model or \
-                 --sidekick-model",
-                m.model, m.provider
-            ),
-        }
-    }
-    if missing {
-        println!(
-            "The pairing was not saved; set lead.model and sidekick.model in {} instead.",
-            fusor_dir.join("settings.json").display()
-        );
-        return exit::FAILED;
-    }
-    if let Err(e) = write_pairing(fusor_dir, &pairing.lead, &pairing.sidekick) {
-        match e {
-            NotSaved::NotAnObject(file) => println!(
-                "Could not save the pairing: {} is not a JSON object; fix it and run fusor setup again",
+    let saved = |pointer: &str, name: Option<String>| {
+        let own = settings
+            .sources
+            .get(pointer)
+            .is_some_and(|(_, path)| *path == file);
+        let name = name.filter(|_| own)?;
+        Some(match choose_ref(&name, &lookup) {
+            Ok(Chosen::Model { model, .. }) => match cannot_run(&model, &available, &prices) {
+                None => Ok(model),
+                Some(why) => Err((model.to_string(), why)),
+            },
+            Ok(Chosen::Default | Chosen::OpusPlan) => Err((name, "it names no one model".into())),
+            Err(e) => Err((name, e.to_string())),
+        })
+    };
+    let lead = saved("/lead/model", settings.lead_model());
+    let sidekick = saved("/sidekick/model", settings.sidekick_model());
+    let pairing = match (&lead, &sidekick) {
+        (Some(Ok(lead)), Some(Ok(sidekick))) => {
+            println!(
+                "Keeping your saved models: lead {lead}, sidekick {sidekick}. Change them with \
+                 lead.model and sidekick.model in {}.",
                 file.display()
-            ),
-            NotSaved::Io(file, error) => {
-                println!("Could not save the pairing: {}: {error}", file.display())
+            );
+            Pairing {
+                lead: lead.clone(),
+                sidekick: sidekick.clone(),
+                label: None,
             }
         }
-        return exit::FAILED;
-    }
+        _ => {
+            let recommended = match default_pairing(&available) {
+                Ok(p) => p,
+                Err(e) => {
+                    // The message's last way out is this command.
+                    let e = e.to_string();
+                    println!(
+                        "No pairing: {}",
+                        e.trim_end_matches(", or run `fusor setup`")
+                    );
+                    return exit::FAILED;
+                }
+            };
+            // Check the models setup is about to save are offered.
+            let mut missing = false;
+            let roles = [
+                (&lead, &recommended.lead),
+                (&sidekick, &recommended.sidekick),
+            ];
+            for (_, m) in roles
+                .iter()
+                .filter(|(saved, _)| !matches!(saved, Some(Ok(_))))
+            {
+                let Some(KeyStatus::Usable(Some(list))) = outcome.providers.get(&m.provider) else {
+                    continue;
+                };
+                if list.contains(&m.model) {
+                    continue;
+                }
+                missing = true;
+                match retired_replacement(&m.model, list) {
+                    Some(new) => println!("model {} is retired; try {new}", m.model),
+                    None => println!(
+                        "model {} is not offered to this {} key; pick another with --model or \
+                         --sidekick-model",
+                        m.model, m.provider
+                    ),
+                }
+            }
+            if missing {
+                println!(
+                    "The pairing was not saved; set lead.model and sidekick.model in {} instead.",
+                    file.display()
+                );
+                return exit::FAILED;
+            }
+            let mut kept = 0;
+            let mut pick = |role: &str,
+                            saved: &Option<Result<ModelRef, (String, String)>>,
+                            new: &ModelRef| match saved {
+                Some(Ok(model)) => {
+                    println!("Keeping your saved {role}: {model}.");
+                    kept += 1;
+                    model.clone()
+                }
+                Some(Err((name, why))) => {
+                    println!("Replacing your saved {role} {name} with {new}: {why}.");
+                    new.clone()
+                }
+                None => new.clone(),
+            };
+            let pairing = Pairing {
+                lead: pick("lead", &lead, &recommended.lead),
+                sidekick: pick("sidekick", &sidekick, &recommended.sidekick),
+                // The label describes the recommended pair, not one with a kept model.
+                label: recommended.label.filter(|_| kept == 0),
+            };
+            if let Err(e) = write_pairing(fusor_dir, &pairing.lead, &pairing.sidekick) {
+                match e {
+                    NotSaved::NotAnObject(file) => println!(
+                        "Could not save the pairing: {} is not a JSON object; fix it and run fusor setup again",
+                        file.display()
+                    ),
+                    NotSaved::Io(file, error) => {
+                        println!("Could not save the pairing: {}: {error}", file.display())
+                    }
+                }
+                return exit::FAILED;
+            }
+            // Say what was chosen.
+            let label = pairing.label.map(|l| format!(" ({l})")).unwrap_or_default();
+            println!(
+                "Pairing: lead {}, sidekick {}{label}",
+                pairing.lead, pairing.sidekick
+            );
+            pairing
+        }
+    };
+    let wrote = !matches!((&lead, &sidekick), (Some(Ok(_)), Some(Ok(_))));
 
-    // Say what was chosen and where code goes.
-    let label = pairing.label.map(|l| format!(" ({l})")).unwrap_or_default();
-    println!(
-        "Pairing: lead {}, sidekick {}{label}",
-        pairing.lead, pairing.sidekick
-    );
+    // Say where code goes.
     println!(
         "Code goes to: {}",
         destinations(&pairing.lead, Some(&pairing.sidekick))
     );
-    match stats::prices(fusor_dir) {
+    match prices {
         Ok(prices) => {
             println!("Prices: {}", stats::prices_as_of(&prices));
             for m in [&pairing.lead, &pairing.sidekick] {
@@ -514,11 +588,32 @@ pub fn run(non_interactive: bool) -> u8 {
     for line in NOT_AVAILABLE {
         println!("{line}");
     }
-    println!(
-        "Saved lead.model and sidekick.model to {}",
-        fusor_dir.join("settings.json").display()
-    );
+    if wrote {
+        println!("Saved lead.model and sidekick.model to {}", file.display());
+    }
     exit::OK
+}
+
+/// Why a saved model cannot run with the keys present, as the launch judges it: a provider
+/// in this build, a price row and a working key. A price table that could not be read
+/// says nothing about the model.
+fn cannot_run(
+    model: &ModelRef,
+    available: &BTreeSet<ProviderId>,
+    prices: &Result<PriceTable, String>,
+) -> Option<String> {
+    if built(model).is_err() {
+        Some("its provider is not in this build".into())
+    } else if !available.contains(&model.provider) {
+        Some(format!(
+            "no working {} key was found",
+            display_name(model.provider)
+        ))
+    } else if prices.as_ref().is_ok_and(|p| p.lookup_ref(model).is_none()) {
+        Some("it has no price row, so Fusor cannot price its turns".into())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
