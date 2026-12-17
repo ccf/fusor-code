@@ -2,8 +2,9 @@
 
 use std::io::{self, Stdout};
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
@@ -14,12 +15,19 @@ use crate::{Input, inline_terminal};
 
 pub(super) type Screen<'a> = Terminal<Tty<'a>>;
 
+#[derive(Default)]
+pub(super) struct Cursor {
+    timed_out: AtomicBool,
+    /// Only the first failed retry starts a quiet gap, even across screens.
+    pub(super) fallback: OnceLock<Instant>,
+}
+
 /// Intercept the cursor reads inside ratatui's inline placement and automatic
 /// resize as well as the chat's explicit read. Leave the scrolling to ratatui.
 #[derive(Clone)]
 pub(super) struct Tty<'a> {
     inner: CrosstermBackend<&'a Stdout>,
-    timed_out: Arc<AtomicBool>,
+    cursor: Arc<Cursor>,
     last_move: Option<Position>,
 }
 
@@ -27,9 +35,15 @@ impl Input {
     pub(super) fn backend<'a>(&self, out: &'a Stdout) -> Tty<'a> {
         Tty {
             inner: CrosstermBackend::new(out),
-            timed_out: self.cursor_timed_out.clone(),
+            cursor: self.cursor.clone(),
             last_move: None,
         }
+    }
+}
+
+impl Tty<'_> {
+    pub(super) fn timed_out(&self) -> bool {
+        self.cursor.timed_out.load(Ordering::Relaxed)
     }
 }
 
@@ -45,7 +59,7 @@ impl Backend for Tty<'_> {
     type Error = io::Error;
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
-        if !self.timed_out.load(Ordering::Relaxed) {
+        if !self.timed_out() {
             // Crossterm waits two seconds per request. Keep the cursor still
             // for one retry so either reply can satisfy a four-second wait.
             // Its event reader keeps cursor reports separate from typed keys.
@@ -56,21 +70,30 @@ impl Backend for Tty<'_> {
                     Ok(pos) => return Ok(pos.into()),
                     // Crossterm 0.29 reports a cursor timeout as Other.
                     Err(e) if e.kind() == io::ErrorKind::Other => {
-                        self.timed_out.store(true, Ordering::Relaxed);
+                        if !crate::ask::can_ask(std::env::var("TERM").ok().as_deref()) {
+                            return Err(e);
+                        }
+                        self.cursor.timed_out.store(true, Ordering::Relaxed);
                     }
                     Err(e) => return Err(e),
                 }
             }
+            self.cursor.fallback.get_or_init(Instant::now);
         }
         // A remake just moved to the old area's top. At launch we may have
         // no such anchor. Move to the assumed position before ratatui appends
         // lines, so the space it makes and the rows it paints agree.
         let size = self.size()?;
         let bottom = size.height.saturating_sub(1);
+        let unanchored = self.last_move.is_none();
         let mut pos = self.last_move.unwrap_or(Position::new(0, bottom));
         pos.x = pos.x.min(size.width.saturating_sub(1));
         pos.y = pos.y.min(bottom);
         self.set_cursor_position(pos)?;
+        if unanchored {
+            // The bottom row may hold shell output. Give the viewport a fresh row.
+            self.append_lines(1)?;
+        }
         Ok(pos)
     }
 

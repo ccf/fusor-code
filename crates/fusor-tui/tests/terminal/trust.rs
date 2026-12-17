@@ -598,6 +598,32 @@ fn narrowing_the_window_keeps_the_question_and_the_path_on_screen() {
 }
 
 #[test]
+fn enter_during_a_slow_cursor_query_cannot_answer_the_trust_question() {
+    for answer_retry in [true, false] {
+        let mut rig = question("1000", "50");
+        rig.parser.callbacks_mut().answer_cursor = false;
+        rig.output.clear();
+        rig.resize(80, 24);
+        // Both layouts fit, but the question is blank during placement.
+        rig.send("\r");
+        rig.wait_for("the cursor query retry", |r| {
+            r.output.matches("\x1b[6n").count() == 2
+        });
+        if answer_retry {
+            rig.send("\x1b[1;1R");
+        }
+        rig.see("keys active in a moment");
+        rig.wait_for("the question after another quiet second", |r| {
+            whole_question(r) && !r.screen().contains("keys active in a moment")
+        });
+        rig.send("4");
+        rig.see("❯ 4. Quit");
+        rig.send("\r");
+        assert_quit(&mut rig);
+    }
+}
+
+#[test]
 fn the_trust_question_resizes_without_cursor_replies() {
     let mut rig = question("0", "0");
     rig.parser.callbacks_mut().answer_cursor = false;
@@ -606,6 +632,7 @@ fn the_trust_question_resizes_without_cursor_replies() {
     rig.wait_for("the redrawn question", |r| {
         r.output.contains("Enter") && whole_question(r)
     });
+    rig.settle(Duration::from_millis(250));
     // A report arriving after fallback must neither cancel nor mark a row.
     rig.send("\x1b[2;3R\x1b[B");
     rig.see("❯ 2. Yes, for this session only");

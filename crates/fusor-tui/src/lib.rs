@@ -175,14 +175,14 @@ pub struct Input {
     paused: Arc<AtomicBool>,
     reading: Arc<Mutex<()>>,
     /// All screens share crossterm's queue, including any outstanding cursor replies.
-    cursor_timed_out: Arc<AtomicBool>,
+    cursor: Arc<tty::Cursor>,
     /// Which reader's turn it is. Each chat or picker takes the next number, and an
     /// event read during an earlier turn is dropped, not handed to the next reader.
     turn: Arc<AtomicU64>,
 }
 
-/// An input event and the turn it was read in.
-type Stamped = (u64, std::io::Result<Event>);
+/// The turn and time an input event was read, before it waited in the queue.
+type Stamped = (u64, Instant, std::io::Result<Event>);
 
 /// A chat or picker's turn to read. Dropping it also covers a picker
 /// interrupted by a signal, before the terminal returns to cooked mode.
@@ -192,6 +192,27 @@ struct Events<'a> {
     paused: &'a AtomicBool,
     reading: &'a Mutex<()>,
     hangup: tokio::time::Interval,
+    cursor: &'a tty::Cursor,
+    last_discard: Option<Instant>,
+}
+
+impl Events<'_> {
+    // A cursor report split just after Escape can look like separate keys.
+    // Drop input until a short gap, with a hard limit even if typing continues.
+    fn discard_after_fallback(&mut self, read: Instant) -> bool {
+        let Some(&start) = self.cursor.fallback.get() else {
+            return false;
+        };
+        // Keys already queued during the query cannot shorten the gap.
+        let now = read.max(start);
+        if now.duration_since(start) >= Duration::from_secs(1)
+            || now.duration_since(self.last_discard.unwrap_or(start)) >= Duration::from_millis(150)
+        {
+            return false;
+        }
+        self.last_discard = Some(now);
+        true
+    }
 }
 
 impl Stream for Events<'_> {
@@ -214,9 +235,11 @@ impl Stream for Events<'_> {
             match events.rx.poll_recv(cx) {
                 // Typed for a chat that has ended: a line queued behind `/clear` must
                 // not be sent to the new lead, nor pick a session in the picker.
-                std::task::Poll::Ready(Some((turn, Ok(_)))) if turn != events.turn => {}
+                std::task::Poll::Ready(Some((turn, _, Ok(_)))) if turn != events.turn => {}
+                std::task::Poll::Ready(Some((_, read, Ok(Event::Key(_) | Event::Paste(_)))))
+                    if events.discard_after_fallback(read) => {}
                 std::task::Poll::Ready(next) => {
-                    return std::task::Poll::Ready(next.map(|(_, event)| event));
+                    return std::task::Poll::Ready(next.map(|(_, _, event)| event));
                 }
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             }
@@ -306,11 +329,12 @@ impl Input {
                         };
                         wait = Duration::ZERO;
                         failed = next.is_err();
+                        let next = (turn, Instant::now(), next);
                         // Deliver in order before another poll can stall. With the
                         // channel full, stop reading: the event is sent once the lock
                         // is released, so a later read that blocks cannot strand it.
                         match tx.try_reserve() {
-                            Ok(slot) => slot.send((turn, next)),
+                            Ok(slot) => slot.send(next),
                             Err(_) => {
                                 pending.push(next);
                                 break;
@@ -322,7 +346,7 @@ impl Input {
                     }
                     drop(guard);
                     for next in pending.drain(..) {
-                        if tx.blocking_send((turn, next)).is_err() {
+                        if tx.blocking_send(next).is_err() {
                             return;
                         }
                     }
@@ -338,6 +362,8 @@ impl Input {
         Events {
             rx,
             turn,
+            cursor: &self.cursor,
+            last_discard: None,
             paused: &self.paused,
             reading: &self.reading,
             hangup,

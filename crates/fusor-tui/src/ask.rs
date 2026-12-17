@@ -276,8 +276,8 @@ pub struct Asking {
     held: VecDeque<(Instant, KeyCode)>,
     // Answer only while the last draw showed the whole question, its text included.
     fits: Cell<bool>,
-    // A draw has shown the question after one that could not. Nobody has read it yet.
-    grown: Cell<bool>,
+    // The question reappeared after it did not fit or a cursor query timed out.
+    restart_pause: Cell<bool>,
     // The window is under `NARROW` columns.
     narrow: Cell<bool>,
     // The width the last `fits` was asked about. Lines are wrapped to it.
@@ -311,18 +311,18 @@ impl Asking {
             last: None,
             held: VecDeque::new(),
             fits: Cell::new(true),
-            grown: Cell::new(false),
+            restart_pause: Cell::new(false),
             narrow: Cell::new(false),
             width: Cell::new(u16::MAX),
             waits: false,
         }
     }
 
-    /// Call after each draw. When that draw showed the rows after one that could not,
+    /// Call after each draw. When that draw brought the rows back into view,
     /// the pause starts again and a key held from before is dropped. `on_event` and
     /// `on_tick` do the same with their own clock if the caller has not.
     pub fn settle(&mut self, now: Instant) {
-        if self.grown.take() {
+        if self.restart_pause.take() {
             self.quiet = now;
             self.held.clear();
         }
@@ -445,7 +445,7 @@ impl Asking {
     /// Draw the live region and remember whether the person can see the whole question.
     pub fn lines(&self, fits: bool) -> Vec<Line<'static>> {
         if !self.fits.replace(fits) && fits {
-            self.grown.set(true);
+            self.restart_pause.set(true);
         }
         let width = usize::from(self.width.get());
         if fits {
@@ -522,6 +522,7 @@ fn wanted(asking: &Asking, size: Size) -> u16 {
 
 /// One draw. Returns the window's size as the draw saw it.
 fn draw(term: &mut Screen<'_>, asking: &mut Asking, built: &mut Size) -> io::Result<Size> {
+    let already_timed_out = term.backend().timed_out();
     // A window that changed size has moved or rewrapped what was drawn, and where to
     // is the terminal's own business. So nothing drawn before is trusted: the window
     // is cleared and everything the reader owns, the question's text too, is drawn
@@ -539,6 +540,12 @@ fn draw(term: &mut Screen<'_>, asking: &mut Asking, built: &mut Size) -> io::Res
             frame.render_widget(Paragraph::new(asking.lines(fits)), area);
         })?;
         let size = drawn.area.as_size();
+        // A rebuild or draw's automatic resize may have left the question
+        // blank past the quiet second. Even a successful retry needs a new
+        // pause so a held or queued Enter cannot answer the redrawn rows.
+        if !already_timed_out && term.backend().timed_out() {
+            asking.restart_pause.set(true);
+        }
         asking.settle(Instant::now());
         // Rows this draw showed for the first time start their pause now, and the
         // footer has to say so.
@@ -586,6 +593,12 @@ async fn read_answer(
             Step::Wait => {}
         }
     }
+}
+
+/// Whether `TERM` indicates that the terminal can place the cursor. Both launch
+/// questions and positioning the cursor without a reply require this.
+pub fn can_ask(term: Option<&str>) -> bool {
+    !matches!(term, None | Some("" | "dumb"))
 }
 
 /// Ask on this process's terminal. When the answer is in, the rows and the footer are

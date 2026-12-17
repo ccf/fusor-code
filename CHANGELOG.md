@@ -19,6 +19,8 @@ Entries are written for people who use Fusor or script against it.
 
 - The session picker, chat and startup questions now open and resize even
   when a terminal is slow to report the cursor position or never replies.
+  On a terminal that never reports its cursor, growing the window can draw
+  over a few transcript rows, which stay in the session and return on redraw.
 
 ## [0.3.0] - 2026-12-17
 

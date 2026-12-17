@@ -1283,9 +1283,14 @@ fn the_picker_and_chat_work_without_cursor_replies() {
     let pair = open(100);
     let original = pair.master.get_termios().unwrap();
     let mut rig = silent_terminal(pair, banner_home_with_session("off"), &["--resume"]);
+    rig.wait_for("the cursor query", |r| r.output.contains("\x1b[6n"));
+    // The terminal has text on its last row when the picker reserves space.
+    rig.parser.process(b"\x1b[24;1Hprevious output");
     rig.see("Resume a session");
     rig.see("earlier prompt");
+    assert!(rig.screen().contains("previous output"), "{}", rig.screen());
     assert_eq!(rig.output.matches("\x1b[6n").count(), 2);
+    rig.settle(Duration::from_millis(250));
     rig.output.clear();
     rig.resize(80, 24);
     rig.wait_for("the resized picker", |r| {
@@ -1308,10 +1313,23 @@ fn the_picker_and_chat_work_without_cursor_replies() {
     assert_eq!(rig.master.get_termios().unwrap(), original);
 }
 
+fn split_cursor_reply(rig: &mut Rig) {
+    rig.send("\x1b");
+    rig.settle(Duration::from_millis(100));
+    rig.send("[23;45R");
+    rig.settle(Duration::from_millis(250));
+    assert!(
+        !rig.screen_with_history().contains("23;45R"),
+        "{}",
+        rig.screen()
+    );
+}
+
 #[test]
 fn a_cursor_reply_after_fallback_is_not_typed_into_the_chat() {
     let mut rig = silent_terminal(open(100), Rig::home(false, vec![]), &[]);
     rig.see(READY);
+    split_cursor_reply(&mut rig);
     rig.send("before\x1b[23;45Rafter");
     rig.see("› beforeafter");
     // Exercise both the chat's explicit read on a shrink and ratatui's
@@ -1325,6 +1343,51 @@ fn a_cursor_reply_after_fallback_is_not_typed_into_the_chat() {
     assert!(!rig.screen_with_history().contains("23;45R"));
     rig.send("\x15");
     rig.quit();
+}
+
+#[test]
+fn a_split_cursor_reply_after_fallback_cannot_deny_an_approval() {
+    let mut rig = Rig::start(100, false, ask());
+    rig.send("make it\r");
+    rig.see("Waiting for your answer");
+    rig.parser.callbacks_mut().answer_cursor = false;
+    rig.resize(90, 24);
+    split_cursor_reply(&mut rig);
+    assert!(rig.screen().contains("Allow Bash?"), "{}", rig.screen());
+    rig.send("y");
+    rig.see("finished the tool");
+    assert!(rig.project.join("made.txt").exists());
+    rig.quit();
+}
+
+#[test]
+fn a_dumb_terminal_keeps_the_picker_cursor_error() {
+    let home = banner_home_with_session("off");
+    for term in ["TERM=dumb", "TERM=", "unset TERM"] {
+        let pair = open(100);
+        let original = pair.master.get_termios().unwrap();
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", &format!(r#"{term}; exec "$0" --trust --resume"#)]);
+        cmd.arg(fusor());
+        let mut rig = Rig::spawn_command(
+            pair,
+            None,
+            home.clone(),
+            home.path().join("project"),
+            cmd,
+            &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        );
+        rig.parser.callbacks_mut().answer_cursor = false;
+        rig.wait_for_exit(1);
+        assert!(
+            rig.output
+                .contains("cannot show the session picker: The cursor position could not be read"),
+            "{term}: {}",
+            rig.output
+        );
+        assert_eq!(rig.output.matches("\x1b[6n").count(), 1);
+        assert_eq!(rig.master.get_termios().unwrap(), original);
+    }
 }
 
 #[test]

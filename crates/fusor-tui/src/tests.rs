@@ -2315,12 +2315,36 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
 }
 
 #[tokio::test]
+async fn cursor_fallback_discards_until_a_gap_but_never_for_more_than_a_second() {
+    // The UI has been busy. The gap is between reads, even for queued input.
+    let start = Instant::now() - Duration::from_secs(2);
+    for (step, stop) in [(100, 1000), (150, 150)] {
+        let (tx, rx) = mpsc::channel(16);
+        let mut input = Input {
+            events: Some(rx),
+            ..Input::default()
+        };
+        input.cursor.fallback.set(start).unwrap();
+        for ms in (0..=stop).step_by(step) {
+            let event = Event::Paste(ms.to_string());
+            tx.try_send((1, start + Duration::from_millis(ms), Ok(event)))
+                .unwrap();
+        }
+        drop(tx);
+        let mut events = input.events();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            Event::Paste(stop.to_string())
+        );
+        assert!(events.next().await.is_none());
+    }
+}
+
+#[tokio::test]
 async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
-    let key = |c| {
-        Ok(Event::Key(KeyEvent::new(
-            KeyCode::Char(c),
-            KeyModifiers::NONE,
-        )))
+    let key = |turn, c| {
+        let event = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        (turn, Instant::now(), Ok(event))
     };
     let (tx, rx) = mpsc::channel(8);
     let mut input = Input {
@@ -2330,9 +2354,9 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
     // The first chat reads one key and ends with two more still queued.
     {
         let mut first = input.events();
-        tx.send((1, key('a'))).await.unwrap();
-        tx.send((1, key('b'))).await.unwrap();
-        tx.send((1, key('c'))).await.unwrap();
+        tx.send(key(1, 'a')).await.unwrap();
+        tx.send(key(1, 'b')).await.unwrap();
+        tx.send(key(1, 'c')).await.unwrap();
         assert!(
             matches!(first.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('a'))
         );
@@ -2340,8 +2364,8 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
     assert!(input.paused.load(Ordering::Acquire));
     // A key the reader had already read lands after the next chat has started.
     let mut second = input.events();
-    tx.send((1, key('d'))).await.unwrap();
-    tx.send((2, key('z'))).await.unwrap();
+    tx.send(key(1, 'd')).await.unwrap();
+    tx.send(key(2, 'z')).await.unwrap();
     assert!(
         matches!(second.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('z')),
         "only a key typed for this chat arrives"
