@@ -21,6 +21,8 @@ Entries are written for people who use Fusor or script against it.
   when a terminal is slow to report the cursor position or never replies.
   On a terminal that never reports its cursor, growing the window can draw
   over a few transcript rows, which stay in the session and return on redraw.
+  If the rest of a cursor report arrives more than 500 ms after its Escape,
+  Fusor can treat it as typed input.
 
 ## [0.3.0] - 2026-12-17
 

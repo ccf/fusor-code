@@ -600,22 +600,22 @@ fn narrowing_the_window_keeps_the_question_and_the_path_on_screen() {
 #[test]
 fn enter_during_a_slow_cursor_query_cannot_answer_the_trust_question() {
     for answer_retry in [true, false] {
-        let mut rig = question("1000", "50");
+        // Test the quiet second independently of the burst guard. The
+        // original pause must be over before the question disappears.
+        let mut rig = question("1000", "0");
+        let active = |r: &Rig| whole_question(r) && !r.screen().contains("keys active in a moment");
+        rig.wait_for("the original question ready for Enter", active);
         rig.parser.callbacks_mut().answer_cursor = false;
         rig.output.clear();
         rig.resize(80, 24);
-        // Both layouts fit, but the question is blank during placement.
-        rig.send("\r");
         rig.wait_for("the cursor query retry", |r| {
             r.output.matches("\x1b[6n").count() == 2
         });
-        if answer_retry {
-            rig.send("\x1b[1;1R");
-        }
+        // Both layouts fit. Enter arrives while the screen is blank, ahead
+        // of the cursor reply if there is one.
+        rig.send(if answer_retry { "\r\x1b[1;1R" } else { "\r" });
         rig.see("keys active in a moment");
-        rig.wait_for("the question after another quiet second", |r| {
-            whole_question(r) && !r.screen().contains("keys active in a moment")
-        });
+        rig.wait_for("the question after another quiet second", active);
         rig.send("4");
         rig.see("❯ 4. Quit");
         rig.send("\r");
@@ -632,9 +632,8 @@ fn the_trust_question_resizes_without_cursor_replies() {
     rig.wait_for("the redrawn question", |r| {
         r.output.contains("Enter") && whole_question(r)
     });
-    rig.settle(Duration::from_millis(250));
     // A report arriving after fallback must neither cancel nor mark a row.
-    rig.send("\x1b[2;3R\x1b[B");
+    rig.send(&format!("{SPLIT_REPORT}\x1b[B"));
     rig.see("❯ 2. Yes, for this session only");
     rig.send("4");
     rig.see("❯ 4. Quit");
@@ -1227,13 +1226,21 @@ fn narrowing_the_resume_picker_keeps_every_row_and_the_refusal_on_screen() {
                 .all(|l| l.trim_end().chars().count() <= 40)
     });
     // Too short for the selected row's refusal: nothing is cut off, and Enter is not taken.
+    let start = rig.output.len();
     rig.resize(40, 6);
     rig.wait_for("the words that ask for a larger window", |r| {
-        r.screen()
-            .contains("Enlarge the window to choose a session.")
+        r.output[start..].contains("\x1b[?25l")
+            && r.screen()
+                .contains("Enlarge the window to choose a session.")
     });
     assert!(!rig.screen().contains("prompt-"), "{}", rig.screen());
+    // Each key ends in a draw that hides the cursor, even when nothing
+    // changed. Wait for both draws before letting the window grow.
+    let start = rig.output.len();
     rig.send("\r\x1b[B");
+    rig.wait_for("both keys processed in the short picker", |r| {
+        r.output[start..].matches("\x1b[?25l").count() >= 2
+    });
     rig.resize(100, 24);
     rig.wait_for("the picker at 100 columns again", &whole);
     // The keys sent while it was short moved nothing: the first row is still the marked one.

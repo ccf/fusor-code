@@ -2314,31 +2314,7 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
     });
 }
 
-#[tokio::test]
-async fn cursor_fallback_discards_until_a_gap_but_never_for_more_than_a_second() {
-    // The UI has been busy. The gap is between reads, even for queued input.
-    let start = Instant::now() - Duration::from_secs(2);
-    for (step, stop) in [(100, 1000), (150, 150)] {
-        let (tx, rx) = mpsc::channel(16);
-        let mut input = Input {
-            events: Some(rx),
-            ..Input::default()
-        };
-        input.cursor.fallback.set(start).unwrap();
-        for ms in (0..=stop).step_by(step) {
-            let event = Event::Paste(ms.to_string());
-            tx.try_send((1, start + Duration::from_millis(ms), Ok(event)))
-                .unwrap();
-        }
-        drop(tx);
-        let mut events = input.events();
-        assert_eq!(
-            events.next().await.unwrap().unwrap(),
-            Event::Paste(stop.to_string())
-        );
-        assert!(events.next().await.is_none());
-    }
-}
+mod cursor;
 
 #[tokio::test]
 async fn keys_left_over_from_one_chat_do_not_reach_the_next() {

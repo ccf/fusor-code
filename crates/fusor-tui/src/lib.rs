@@ -10,6 +10,7 @@ mod banner;
 mod chat_inbox;
 mod commands;
 mod complete;
+mod cursor;
 mod diff;
 mod editor;
 mod highlight;
@@ -193,26 +194,7 @@ struct Events<'a> {
     reading: &'a Mutex<()>,
     hangup: tokio::time::Interval,
     cursor: &'a tty::Cursor,
-    last_discard: Option<Instant>,
-}
-
-impl Events<'_> {
-    // A cursor report split just after Escape can look like separate keys.
-    // Drop input until a short gap, with a hard limit even if typing continues.
-    fn discard_after_fallback(&mut self, read: Instant) -> bool {
-        let Some(&start) = self.cursor.fallback.get() else {
-            return false;
-        };
-        // Keys already queued during the query cannot shorten the gap.
-        let now = read.max(start);
-        if now.duration_since(start) >= Duration::from_secs(1)
-            || now.duration_since(self.last_discard.unwrap_or(start)) >= Duration::from_millis(150)
-        {
-            return false;
-        }
-        self.last_discard = Some(now);
-        true
-    }
+    reports: cursor::Reports,
 }
 
 impl Stream for Events<'_> {
@@ -232,15 +214,24 @@ impl Stream for Events<'_> {
             }
         }
         loop {
+            if let Some(event) = events.reports.pop() {
+                return std::task::Poll::Ready(Some(event));
+            }
             match events.rx.poll_recv(cx) {
                 // Typed for a chat that has ended: a line queued behind `/clear` must
                 // not be sent to the new lead, nor pick a session in the picker.
                 std::task::Poll::Ready(Some((turn, _, Ok(_)))) if turn != events.turn => {}
-                std::task::Poll::Ready(Some((_, read, Ok(Event::Key(_) | Event::Paste(_)))))
-                    if events.discard_after_fallback(read) => {}
-                std::task::Poll::Ready(next) => {
-                    return std::task::Poll::Ready(next.map(|(_, _, event)| event));
+                std::task::Poll::Ready(Some((_, read, next))) => {
+                    if let Some(event) = events.reports.push(events.cursor, read, next) {
+                        return std::task::Poll::Ready(Some(event));
+                    }
                 }
+                std::task::Poll::Ready(None) => {
+                    events.reports.release();
+                    return std::task::Poll::Ready(events.reports.pop());
+                }
+                // Read already queued keys before checking the wall clock.
+                std::task::Poll::Pending if events.reports.expired(cx) => events.reports.release(),
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             }
         }
@@ -363,7 +354,7 @@ impl Input {
             rx,
             turn,
             cursor: &self.cursor,
-            last_discard: None,
+            reports: cursor::Reports::default(),
             paused: &self.paused,
             reading: &self.reading,
             hangup,

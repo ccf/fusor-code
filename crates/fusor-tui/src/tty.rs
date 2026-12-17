@@ -2,9 +2,9 @@
 
 use std::io::{self, Stdout};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::{Backend, ClearType, CrosstermBackend, WindowSize};
@@ -17,9 +17,32 @@ pub(super) type Screen<'a> = Terminal<Tty<'a>>;
 
 #[derive(Default)]
 pub(super) struct Cursor {
-    timed_out: AtomicBool,
-    /// Only the first failed retry starts a quiet gap, even across screens.
-    pub(super) fallback: OnceLock<Instant>,
+    reports: OnceLock<Range<Instant>>,
+    outstanding: AtomicU8,
+}
+
+impl Cursor {
+    pub(super) fn retry(&self, first: Instant, now: Instant) {
+        // The reader can queue the first reply between the timeout and the
+        // retry. Either request can supply the answer returned by position().
+        self.reports
+            .get_or_init(|| first..now + Duration::from_secs(30));
+        self.outstanding.store(2, Ordering::Relaxed);
+    }
+
+    pub(super) fn answered(&self) {
+        self.outstanding.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn awaiting(&self, read: Instant) -> bool {
+        // Crossterm keeps complete reports received outside position() private.
+        // Bound the effect of any such unobservable replies on Escape.
+        self.outstanding.load(Ordering::Relaxed) != 0
+            && self
+                .reports
+                .get()
+                .is_some_and(|times| times.contains(&read))
+    }
 }
 
 /// Intercept the cursor reads inside ratatui's inline placement and automatic
@@ -43,7 +66,7 @@ impl Input {
 
 impl Tty<'_> {
     pub(super) fn timed_out(&self) -> bool {
-        self.cursor.timed_out.load(Ordering::Relaxed)
+        self.cursor.reports.get().is_some()
     }
 }
 
@@ -65,20 +88,27 @@ impl Backend for Tty<'_> {
             // Its event reader keeps cursor reports separate from typed keys.
             // A spare reply has no request ID and could satisfy a *later*
             // query, so after a timeout stop querying across all input turns.
-            for _ in 0..2 {
+            let first = Instant::now();
+            for retry in [false, true] {
+                if retry {
+                    self.cursor.retry(first, Instant::now());
+                }
                 match crossterm::cursor::position() {
-                    Ok(pos) => return Ok(pos.into()),
+                    Ok(pos) => {
+                        if retry {
+                            self.cursor.answered();
+                        }
+                        return Ok(pos.into());
+                    }
                     // Crossterm 0.29 reports a cursor timeout as Other.
                     Err(e) if e.kind() == io::ErrorKind::Other => {
                         if !crate::ask::can_ask(std::env::var("TERM").ok().as_deref()) {
                             return Err(e);
                         }
-                        self.cursor.timed_out.store(true, Ordering::Relaxed);
                     }
                     Err(e) => return Err(e),
                 }
             }
-            self.cursor.fallback.get_or_init(Instant::now);
         }
         // A remake just moved to the old area's top. At launch we may have
         // no such anchor. Move to the assumed position before ratatui appends

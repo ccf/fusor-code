@@ -1242,11 +1242,10 @@ fn the_picker_and_chat_accept_late_cursor_replies() {
         let pair = open(100);
         let original = pair.master.get_termios().unwrap();
         let mut rig = silent_terminal(pair, home.clone(), args);
-        // Delay the first report past crossterm's two-second wait.
+        // The retry itself proves that the first wait elapsed.
         rig.wait_for("the cursor query", |r| r.output.contains("\x1b[6n"));
         let (y, x) = rig.parser.screen().cursor_position();
         let report = format!("\x1b[{};{}R", y + 1, x + 1);
-        rig.settle(Duration::from_millis(2200));
         rig.wait_for("the cursor query retry", |r| {
             r.output.matches("\x1b[6n").count() >= 2
         });
@@ -1254,7 +1253,7 @@ fn the_picker_and_chat_accept_late_cursor_replies() {
         // The retry's response arrives alongside real keys.
         if args.is_empty() {
             rig.see(READY);
-            rig.send(&format!("new{report} draft"));
+            rig.send(&format!("new{SPLIT_REPORT} draft"));
             rig.see("› new draft");
             rig.send("\x15");
         } else {
@@ -1268,7 +1267,7 @@ fn the_picker_and_chat_accept_late_cursor_replies() {
                 "{}",
                 rig.screen()
             );
-            rig.send(&format!("{report}\r"));
+            rig.send(&format!("{SPLIT_REPORT}\r"));
             rig.see(READY);
         }
         assert_eq!(rig.output.matches("\x1b[6n").count(), 2);
@@ -1290,7 +1289,6 @@ fn the_picker_and_chat_work_without_cursor_replies() {
     rig.see("earlier prompt");
     assert!(rig.screen().contains("previous output"), "{}", rig.screen());
     assert_eq!(rig.output.matches("\x1b[6n").count(), 2);
-    rig.settle(Duration::from_millis(250));
     rig.output.clear();
     rig.resize(80, 24);
     rig.wait_for("the resized picker", |r| {
@@ -1313,24 +1311,16 @@ fn the_picker_and_chat_work_without_cursor_replies() {
     assert_eq!(rig.master.get_termios().unwrap(), original);
 }
 
-fn split_cursor_reply(rig: &mut Rig) {
-    rig.send("\x1b");
-    rig.settle(Duration::from_millis(100));
-    rig.send("[23;45R");
-    rig.settle(Duration::from_millis(250));
-    assert!(
-        !rig.screen_with_history().contains("23;45R"),
-        "{}",
-        rig.screen()
-    );
-}
+// CSI-u encodes the Escape key unambiguously. Send it and the text in one
+// write to produce the same events as a split report without racing the
+// scheduler. The input tests supply the actual gaps between reads.
+const SPLIT_REPORT: &str = "\x1b[27u[23;45R";
 
 #[test]
 fn a_cursor_reply_after_fallback_is_not_typed_into_the_chat() {
     let mut rig = silent_terminal(open(100), Rig::home(false, vec![]), &[]);
     rig.see(READY);
-    split_cursor_reply(&mut rig);
-    rig.send("before\x1b[23;45Rafter");
+    rig.send(&format!("before{SPLIT_REPORT}\x1b[23;45Rafter"));
     rig.see("› beforeafter");
     // Exercise both the chat's explicit read on a shrink and ratatui's
     // automatic resize. Neither should pick up the stale report.
@@ -1352,11 +1342,10 @@ fn a_split_cursor_reply_after_fallback_cannot_deny_an_approval() {
     rig.see("Waiting for your answer");
     rig.parser.callbacks_mut().answer_cursor = false;
     rig.resize(90, 24);
-    split_cursor_reply(&mut rig);
-    assert!(rig.screen().contains("Allow Bash?"), "{}", rig.screen());
-    rig.send("y");
+    rig.send(&format!("{SPLIT_REPORT}y"));
     rig.see("finished the tool");
     assert!(rig.project.join("made.txt").exists());
+    assert!(!rig.screen_with_history().contains("23;45R"));
     rig.quit();
 }
 
