@@ -270,7 +270,7 @@ fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     rig.quit();
 }
 
-const NO_MARK: &str = "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.";
+pub(super) const NO_MARK: &str = "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.";
 const SKIPPED: &str = "Fusor skips it, and will not apply a rule from it if it can be read later.";
 
 /// The question with no row marked, and keys that count at once.
@@ -295,7 +295,7 @@ fn rule_question(home: Arc<TempDir>, project: &Path) -> Rig {
 }
 
 /// Enter with no row marked answers nothing: the question stays and no session is made.
-fn enter_alone_does_nothing(rig: &mut Rig) {
+pub(super) fn enter_alone_does_nothing(rig: &mut Rig) {
     assert!(!rig.screen().contains('❯'), "{}", rig.screen());
     rig.send("\r");
     rig.settle(Duration::from_millis(300));
@@ -557,6 +557,8 @@ fn narrowing_then_widening_the_window_leaves_one_copy_of_the_question() {
 #[test]
 fn a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole() {
     let home = Rig::home(false, vec![]);
+    // The chat follows the answer here, and this test is not about choosing defaults.
+    Rig::seed(&home);
     let project = home.path().join("project").canonicalize().unwrap();
     let mut rig = Rig::start_command(
         open_size(30, 5),
@@ -649,7 +651,7 @@ fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
 }
 
 /// One commit in the rig's project, so that a launch could delegate.
-fn commit(home: &TempDir) {
+pub(super) fn commit(home: &TempDir) {
     let made = Command::new("git")
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
@@ -830,13 +832,20 @@ fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
         r#"{"permissions":{"defaultMode":"acceptEdits"},"model":"claude-opus-5-5"}"#,
     )
     .unwrap();
-    let mut rig = Rig::bare(
+    // No lead is saved in this home, or the folder's `model` would not lead. So the
+    // defaults question is asked first, and it does not offer the folder's model.
+    let mut rig = Rig::bare_fresh(
         home,
         &project,
         &["--trust"],
-        &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
-        "ready (",
+        &[
+            ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+            ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+        ],
+        "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 2 move.",
     );
+    rig.send("\x1b");
+    rig.see("ready (");
     let screen = rig.trimmed_screen();
     for line in [
         "permission mode acceptEdits comes from .claude/settings.json in this folder.",

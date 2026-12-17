@@ -3,7 +3,7 @@
 //! reopen an earlier lead session of this folder, including its tasks and held landings
 //! when delegation starts.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use fusor_config::LaunchBanner;
@@ -147,7 +147,7 @@ pub fn run(mut args: RunArgs) -> u8 {
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        eprintln!("[rig at exit]");
+        let _ = writeln!(std::io::stderr(), "[rig at exit]");
         std::thread::sleep(Duration::from_millis(ms));
     }
     drop(input);
@@ -280,6 +280,7 @@ async fn chat(
     pending: &mut PendingWork,
     first_chat: bool,
 ) -> (u8, Option<Target>) {
+    pre.first_chat = first_chat;
     let prepared = match resume {
         Some(id) => launch::prepare_resumed(args, id, Some(Asker { pre, input })).await,
         None => launch::prepare(args, LaunchMode::Interactive, Some(Asker { pre, input })).await,
@@ -352,9 +353,12 @@ async fn chat(
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        eprintln!("[rig after chat]");
+        let _ = writeln!(std::io::stderr(), "[rig after chat]");
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
+    // A hangup ends a chat, and then the terminal is gone: `eprintln!` would panic on it.
+    // What is said from here to the end of the run is written with its failure ignored.
+    let mut err = std::io::stderr();
     let next = next(end.clear, end.resume);
     if next.is_some() {
         // The launch flag is spent. Carry the live mode as a floor, so the
@@ -382,11 +386,11 @@ async fn chat(
             lines.pop();
         }
         for line in lines {
-            eprintln!("fusor: {line}");
+            let _ = writeln!(err, "fusor: {line}");
         }
     }
     if matches!(next, Some(Target::New)) {
-        eprintln!("fusor: cleared; starting a new session");
+        let _ = writeln!(err, "fusor: cleared; starting a new session");
     }
     headless::finish_plan(plan).await;
     (end.code, next)

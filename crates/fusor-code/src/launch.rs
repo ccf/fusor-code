@@ -708,8 +708,12 @@ async fn prepare_resuming(
             prices: &prices,
             may_delegate,
             recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
+            draws: first_run::can_ask(launch.env.get("TERM").map(String::as_str)),
         };
-        let (models, note) = crate::launch_plan::settle(asker, ctx, &mut access, plan_for).await?;
+        let first_chat = asker.pre.first_chat;
+        let (models, note) =
+            crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
+                .await?;
         solo_note = note;
         models
     } else {
