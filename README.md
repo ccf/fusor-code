@@ -58,8 +58,8 @@ cargo build --release
 ## Get started
 
 ```sh
-fusor setup                      # find or ask for your keys, test them, pick the models
-fusor                            # start a chat in this project
+fusor                            # start a chat and choose your defaults on first use
+fusor setup                      # test your keys and save the recommended pair
 fusor --continue                 # continue the last session started here
 fusor --resume                   # pick a session to resume
 fusor -p "fix the failing test" --land in-place   # run one prompt and exit
@@ -104,7 +104,12 @@ does a terminal whose `TERM` is unset, empty or `dumb`.
 ## Models and keys
 
 Fusor reads `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `OPENROUTER_API_KEY` from the
-environment, or keys saved by `fusor setup`. The keys you have decide the default pairing:
+environment or uses saved keys. If you have no key, the chat asks for one.
+When either model is missing from your defaults, Fusor shows the pairs your keys
+can run, where your code goes and what each model costs. Press Enter to save the
+marked pair in `~/.fusor/settings.json` or Esc to decide next time.
+
+Your keys determine which pair Fusor recommends.
 
 | Keys present | Lead | Sidekick |
 |---|---|---|
@@ -112,7 +117,8 @@ environment, or keys saved by `fusor setup`. The keys you have decide the defaul
 | OpenRouter, without both direct keys | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
-An OpenAI key alone cannot run the lead. Name your own models with `--model` and `--sidekick-model`, as an alias or `provider:model`, or
+With only an OpenAI key, you can choose GPT-6 Luna to work alone in the chat.
+Name your own models with `--model` and `--sidekick-model`, as an alias or `provider:model`, or
 switch the lead during a chat with `/model`. `--level max`
 raises both models' effort and the delegation limits. More in [Keys and models](docs/setup.md).
 

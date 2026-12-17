@@ -675,7 +675,11 @@ async fn prepare_resuming(
             may_delegate,
             recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
         };
-        let (models, note) = crate::launch_plan::settle(asker, ctx, &mut access, plan_for).await?;
+        // The chat carries a mode floor into every /clear and /resume.
+        let first_chat = args.mode_floor.is_none();
+        let (models, note) =
+            crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
+                .await?;
         solo_note = note;
         models
     } else {

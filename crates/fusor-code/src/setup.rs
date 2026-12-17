@@ -7,17 +7,17 @@
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 use fusor_config::{MergedSettings, TrustState, load_settings};
-use fusor_protocol::{ErrorClass, ModelRef, ProviderId};
+use fusor_protocol::{ErrorClass, ProviderId};
 use fusor_provider::models::retired_replacement;
 use fusor_provider::pairing::default_pairing;
 use secrecy::SecretString;
-use serde_json::{Map, Value, json};
 
 use crate::credentials::{self, CredentialsError, Keys};
+use crate::defaults::{NotSaved, write_pairing};
 use crate::headless::{destinations, key_var};
 use crate::launch::build_provider;
 use crate::{Launch, exit, output, stats};
@@ -475,7 +475,15 @@ pub fn run(non_interactive: bool) -> u8 {
         return exit::FAILED;
     }
     if let Err(e) = write_pairing(fusor_dir, &pairing.lead, &pairing.sidekick) {
-        println!("Could not save the pairing: {e}");
+        match e {
+            NotSaved::NotAnObject(file) => println!(
+                "Could not save the pairing: {} is not a JSON object; fix it and run fusor setup again",
+                file.display()
+            ),
+            NotSaved::Io(file, error) => {
+                println!("Could not save the pairing: {}: {error}", file.display())
+            }
+        }
         return exit::FAILED;
     }
 
@@ -513,45 +521,8 @@ pub fn run(non_interactive: bool) -> u8 {
     exit::OK
 }
 
-/// Sets `lead.model` and `sidekick.model` in `fusor_dir`'s `settings.json`, keeping its other
-/// keys. A file that is not a JSON object is left alone.
-fn write_pairing(fusor_dir: &Path, lead: &ModelRef, sidekick: &ModelRef) -> Result<(), String> {
-    let file = fusor_dir.join("settings.json");
-    // A settings file that is a link to a shared one is written through the link: the
-    // rename below replaces the file the link names, never the link.
-    let file = fs::canonicalize(&file).unwrap_or(file);
-    let mut doc = match fs::read_to_string(&file) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Object(m)) => m,
-            _ => {
-                return Err(format!(
-                    "{} is not a JSON object; fix it and run fusor setup again",
-                    file.display()
-                ));
-            }
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
-        Err(e) => return Err(format!("{}: {e}", file.display())),
-    };
-    for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
-        let entry = doc.entry(key).or_insert_with(|| json!({}));
-        if !entry.is_object() {
-            *entry = json!({});
-        }
-        entry["model"] = json!(model.to_string());
-    }
-    let text = serde_json::to_string_pretty(&Value::Object(doc)).expect("a map serializes");
-    // Written whole and renamed into place, keeping the old file's mode, so a full disk or
-    // an interruption cannot lose the settings already there.
-    let mode = fs::metadata(&file).map_or(0o644, |m| m.permissions().mode() & 0o777);
-    credentials::write_whole(&file, format!("{text}\n").as_bytes(), mode)
-        .map_err(|e| format!("{}: {e}", file.display()))
-}
-
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt;
-
     use super::*;
 
     #[derive(Default)]
@@ -682,62 +653,5 @@ mod tests {
             BTreeMap::from([(ProviderId::OpenAi, "openai-test-key".into())])
         );
         assert_eq!(credentials::load(dir.path()).unwrap().0, io.checked);
-    }
-
-    #[test]
-    fn write_pairing_writes_through_a_link_and_keeps_it() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let shared = dir.path().join("shared.json");
-        fs::write(&shared, r#"{"output": {"capChars": 1234}}"#).unwrap();
-        let home = dir.path().join("fusor");
-        fs::create_dir(&home).unwrap();
-        std::os::unix::fs::symlink(&shared, home.join("settings.json")).unwrap();
-        let lead = ModelRef {
-            provider: ProviderId::Anthropic,
-            model: "claude-opus-5-5".to_owned(),
-        };
-        let sidekick = ModelRef {
-            provider: ProviderId::OpenAi,
-            model: "gpt-6-luna".to_owned(),
-        };
-        write_pairing(&home, &lead, &sidekick).unwrap();
-        assert!(
-            fs::symlink_metadata(home.join("settings.json"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        let text = fs::read_to_string(&shared).unwrap();
-        assert!(text.contains("anthropic:claude-opus-5-5"), "{text}");
-        assert!(text.contains("capChars"), "{text}");
-    }
-
-    #[test]
-    fn write_pairing_replaces_the_settings_file_whole() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let file = dir.path().join("settings.json");
-        fs::write(&file, r#"{"output": {"capChars": 1234}}"#).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
-        let before = fs::metadata(&file).unwrap().ino();
-        let lead = ModelRef {
-            provider: ProviderId::Anthropic,
-            model: "claude-opus-5-5".to_owned(),
-        };
-        let sidekick = ModelRef {
-            provider: ProviderId::OpenAi,
-            model: "gpt-6-luna".to_owned(),
-        };
-        write_pairing(dir.path(), &lead, &sidekick).unwrap();
-        // A new file was renamed into place, so a failed write could not have truncated
-        // the old one; it keeps the old file's mode and other keys.
-        let meta = fs::metadata(&file).unwrap();
-        assert_ne!(meta.ino(), before);
-        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
-        let doc: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(doc["output"]["capChars"], 1234);
-        assert_eq!(doc["lead"]["model"], "anthropic:claude-opus-5-5");
-        // No temporary file is left behind.
-        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
-        assert_eq!(names.len(), 1);
     }
 }

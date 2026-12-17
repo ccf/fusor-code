@@ -70,6 +70,33 @@ fn p_no_delegate_warns_only_if_land_was_given_and_still_runs() {
 }
 
 #[test]
+fn print_mode_asks_nothing() {
+    use std::os::unix::fs::MetadataExt;
+
+    let env = Env::git(&[]);
+    // Only the local mock endpoints are configured. No default has been saved.
+    let path = env.fusor_dir().join("settings.json");
+    let before = fs::read(&path).unwrap();
+    let file = fs::File::open(&path).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"hello\n");
+    let err = stderr_of(&out);
+    assert!(!err.contains("Pick the models"), "{err}");
+    assert_eq!(
+        line_starting(&err, "fusor: sending code to "),
+        "fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        fs::metadata(path).unwrap().ino(),
+        file.metadata().unwrap().ino()
+    );
+    assert!(!env.repo_path().join(".fusor/settings.json").exists());
+}
+
+#[test]
 fn print_mode_has_no_banner() {
     let env = Env::new();
     env.write_fusor_settings(json!({"launchBanner": "animated"}));

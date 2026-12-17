@@ -1,0 +1,928 @@
+//! Model defaults shared by setup and interactive launch.
+
+use std::collections::BTreeSet;
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use fusor_config::{ConfigPaths, ReadFs, StdFs};
+use fusor_protocol::{ModelRef, ProviderId};
+use fusor_provider::Destination;
+use fusor_provider::pairing::{Pairing, pairings};
+use fusor_provider::pricing::PriceTable;
+use fusor_tui::ask::{Answer, Question, Row};
+use fusor_tui::{model_name, sent_to, shown_safely};
+use serde_json::{Value, json};
+
+use crate::headless::{Models, choose_models};
+use crate::launch_plan::{Interactive, Prompts, list_rates, shown_path};
+use crate::{credentials, exit};
+
+#[derive(Debug)]
+pub(crate) enum NotSaved {
+    NotAnObject(PathBuf),
+    Io(PathBuf, io::Error),
+}
+
+/// Merge into the file as it stands at the answer, never the launch's settings.
+pub(crate) fn write_pairing(
+    fusor_dir: &Path,
+    lead: &ModelRef,
+    sidekick: &ModelRef,
+) -> Result<(), NotSaved> {
+    let path = fusor_dir.join("settings.json");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(fusor_dir)
+        .map_err(|e| NotSaved::Io(path.clone(), e))?;
+    // Rename over a link's target, never over the link itself.
+    let file = match fs::canonicalize(&path) {
+        Ok(target) => target,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => path,
+        Err(e) => return Err(NotSaved::Io(path, e)),
+    };
+    let failed = |e| NotSaved::Io(file.clone(), e);
+    // A link may name a shared file, but not Claude's or the project's settings.
+    // Keep the config reader's refusal of stored login files as well.
+    let env = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"]
+        .into_iter()
+        .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
+        .collect();
+    let reader = StdFs::new(&env);
+    let paths = ConfigPaths::from_env(&env, &std::env::current_dir().map_err(failed)?, &reader);
+    if file.ends_with(".claude/settings.json")
+        || file.ends_with(".claude/settings.local.json")
+        || file == paths.claude_dir.join("settings.json")
+        || (paths.project_root != paths.home
+            && file == paths.project_root.join(".fusor/settings.json"))
+    {
+        return Err(failed(io::Error::other("not a user Fusor settings file")));
+    }
+    let (mut doc, mode) = match reader.read(&file) {
+        Ok(bytes) => {
+            let Ok(Value::Object(doc)) = serde_json::from_slice(&bytes) else {
+                return Err(NotSaved::NotAnObject(file));
+            };
+            (
+                doc,
+                fs::metadata(&file).map_err(failed)?.permissions().mode() & 0o777,
+            )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (Default::default(), 0o600),
+        Err(e) => return Err(failed(e)),
+    };
+    for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
+        let entry = doc.entry(key).or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        entry["model"] = json!(model.to_string());
+    }
+    let mut bytes = serde_json::to_vec_pretty(&doc).expect("a map serializes");
+    bytes.push(b'\n');
+    if mode == 0o600 {
+        return credentials::write_whole(&file, &bytes, mode).map_err(failed);
+    }
+    // write_whole creates with the process umask. Restore an existing file's
+    // other permissions before the final rename, so even a failed chmod
+    // leaves the original intact. Both names are beside the resolved target.
+    let id = getrandom::u64().map_err(|e| failed(io::Error::other(e.to_string())))?;
+    let staged = file.with_file_name(format!(".settings-{id:016x}"));
+    credentials::write_whole(&staged, &bytes, 0o600).map_err(failed)?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
+        .and_then(|()| fs::rename(&staged, &file))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&staged);
+        })
+        .map_err(failed)
+}
+
+/// Everything needed for a choice, including the warning, comes from this row.
+struct Offer {
+    pair: Pairing,
+    label: String,
+    warning: Option<String>,
+}
+
+fn places(lead: &ModelRef, sidekick: &ModelRef) -> Vec<Destination> {
+    let mut places = vec![Destination::of(lead)];
+    let other = Destination::of(sidekick);
+    if other != places[0] {
+        places.push(other);
+    }
+    places
+}
+
+fn names(places: &[Destination]) -> String {
+    places.iter().map(sent_to).collect::<Vec<_>>().join(", ")
+}
+
+fn offers(
+    available: &BTreeSet<ProviderId>,
+    prices: &PriceTable,
+    lead: &ModelRef,
+    sidekick: Option<ModelRef>,
+) -> (Vec<Offer>, Option<usize>) {
+    let mut pairs = pairings(available);
+    let recommended = !pairs.is_empty();
+    let runnable = |m: &ModelRef| available.contains(&m.provider) && prices.lookup_ref(m).is_some();
+    let mut used = vec![Destination::of(lead)];
+    let mut active = None;
+    if let Some(sidekick) = sidekick.filter(|m| runnable(lead) && runnable(m)) {
+        used = places(lead, &sidekick);
+        let index = pairs
+            .iter()
+            .position(|p| p.lead == *lead && p.sidekick == sidekick);
+        active = Some(index.unwrap_or_else(|| {
+            pairs.push(Pairing {
+                lead: lead.clone(),
+                sidekick,
+                label: None,
+            });
+            pairs.len() - 1
+        }));
+    }
+    let mut rows = Vec::new();
+    let mut marked = None;
+    for (i, pair) in pairs.into_iter().enumerate() {
+        let (Some(lead_rates), Some(sidekick_rates)) = (
+            list_rates(prices, &pair.lead),
+            list_rates(prices, &pair.sidekick),
+        ) else {
+            continue;
+        };
+        let title = format!(
+            "{} ✦ {}",
+            model_name(&pair.lead),
+            model_name(&pair.sidekick)
+        );
+        let destinations = places(&pair.lead, &pair.sidekick);
+        let mut label = format!(
+            "{title:<21}    {lead_rates} ✦ {sidekick_rates}    {}",
+            names(&destinations)
+        );
+        let first = i == 0 && recommended;
+        if first {
+            label.push_str("    recommended");
+        }
+        if Some(i) == active {
+            marked = Some(rows.len());
+            label.push_str(if first { " · in use" } else { "    in use" });
+        }
+        let new: Vec<_> = destinations
+            .into_iter()
+            .filter(|d| !used.contains(d))
+            .collect();
+        let warning = (!new.is_empty()).then(|| {
+            shown_safely(&format!(
+                "{title} sends code to {} as well as {}.",
+                names(&new),
+                names(&used)
+            ))
+        });
+        rows.push(Offer {
+            pair,
+            label: shown_safely(&label),
+            warning,
+        });
+    }
+    (rows, marked)
+}
+
+fn row(label: &str) -> Row {
+    Row {
+        label: label.into(),
+        detail: None,
+        not_offered: None,
+    }
+}
+
+fn defaults_question(offers: &[Offer], marked: Option<usize>, path: &str) -> Question {
+    let mut rows: Vec<_> = offers.iter().map(|r| row(&r.label)).collect();
+    rows.push(row("Not now"));
+    Question {
+        text: vec![
+            "Pick the models new sessions start with. The lead plans and reviews; the".into(),
+            "sidekick does the delegated work. Rates are list prices per million tokens,".into(),
+            "input/output.".into(),
+        ],
+        footer: format!(
+            "Enter saves the marked row to {path}. ↑ ↓ or 1 to {} move.",
+            rows.len()
+        ),
+        rows,
+        marked,
+    }
+}
+
+fn destination_question(warning: &str) -> Question {
+    Question {
+        text: vec![warning.into()],
+        rows: vec![row("Save it and use it"), row("Back")],
+        marked: None,
+        footer: "No row is marked. Press ↑ ↓ or 1 to 2, then Enter.".into(),
+    }
+}
+
+pub(crate) async fn ask_defaults(
+    io: &mut impl Prompts,
+    ctx: &Interactive<'_>,
+    models: &Models,
+    available: &BTreeSet<ProviderId>,
+    prices: &PriceTable,
+) -> Result<Option<Pairing>, u8> {
+    // As in the launch question, reject every folder candidate. Resolve a
+    // sidekick even for a solo session, solely for the list of future defaults.
+    let own = |delegate| {
+        choose_models(
+            None,
+            None,
+            delegate,
+            ctx.settings,
+            &ctx.launch.env,
+            available,
+            &|_| false,
+        )
+        .ok()
+    };
+    let lead = if models.folder_model.is_some() {
+        let Some(personal) = own(false) else {
+            return Ok(None);
+        };
+        personal.lead.model
+    } else {
+        models.lead.model.clone()
+    };
+    let sidekick = models.sidekick.clone().or_else(|| own(true)?.sidekick);
+    let (offers, marked) = offers(available, prices, &lead, sidekick);
+    if offers.is_empty() {
+        return Ok(None);
+    }
+    if let Some(file) = models.folder_model {
+        io.say(&format!(
+            "This folder's model ({file}) runs this session and is not offered as a default."
+        ));
+    }
+    let paths = &ctx.launch.paths;
+    let path = shown_path(&paths.fusor_dir.join("settings.json"), &paths.home);
+    let chosen = choose(io, &offers, marked, &path).await;
+    // No key prompt follows either question, so the terminal echoes again from here,
+    // whatever the answer was.
+    io.show_typing();
+    let Some(offer) = chosen? else {
+        io.say("No default saved. Fusor will ask again next time.");
+        return Ok(None);
+    };
+    let pair = &offer.pair;
+    let line = match write_pairing(&paths.fusor_dir, &pair.lead, &pair.sidekick) {
+        Ok(()) => format!(
+            "Saved to {path}: lead {}, sidekick {}. /model changes the lead.",
+            pair.lead, pair.sidekick
+        ),
+        Err(NotSaved::NotAnObject(_)) => format!(
+            "Not saved: {path} is not a JSON object. Fix it, and Fusor will ask again next time."
+        ),
+        Err(NotSaved::Io(_, e)) => {
+            format!("Not saved: {path}: {e}. Fusor will ask again next time.")
+        }
+    };
+    io.say(&shown_safely(&line));
+    Ok(Some(pair.clone()))
+}
+
+/// The row chosen, after the second question where the row needs one. `None` is Not now
+/// or Esc at the list.
+async fn choose<'a>(
+    io: &mut impl Prompts,
+    offers: &'a [Offer],
+    marked: Option<usize>,
+    path: &str,
+) -> Result<Option<&'a Offer>, u8> {
+    loop {
+        let offer = match io.question(defaults_question(offers, marked, path)).await {
+            Answer::Interrupt => return Err(exit::INTERRUPTED),
+            Answer::Row(index) => offers.get(index),
+            Answer::Esc => None,
+        };
+        let Some(offer) = offer else {
+            return Ok(None);
+        };
+        if let Some(warning) = &offer.warning {
+            match io.question(destination_question(warning)).await {
+                Answer::Interrupt => return Err(exit::INTERRUPTED),
+                Answer::Row(0) => {}
+                _ => continue,
+            }
+        }
+        return Ok(Some(offer));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fusor_protocol::{ModelRef, ProviderId};
+    use fusor_provider::pairing::default_pairing;
+    use serde_json::Value;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::{NotSaved, write_pairing};
+
+    #[test]
+    fn a_new_settings_file_is_0600_and_an_existing_one_keeps_its_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+        write_pairing(dir.path(), &pair.lead, &pair.sidekick).unwrap();
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+        for mode in [0o644, 0o664] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            write_pairing(dir.path(), &pair.lead, &pair.sidekick).unwrap();
+            assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, mode);
+        }
+    }
+
+    #[test]
+    fn the_writer_makes_the_directory_0700() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".fusor");
+        let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+        write_pairing(&home, &pair.lead, &pair.sidekick).unwrap();
+        assert_eq!(fs::metadata(&home).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn the_writer_leaves_a_file_that_is_not_an_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+        for text in ["[]", "{not json"] {
+            fs::write(&file, text).unwrap();
+            let error = write_pairing(dir.path(), &pair.lead, &pair.sidekick).unwrap_err();
+            assert!(matches!(error, NotSaved::NotAnObject(_)));
+            assert_eq!(fs::read(&file).unwrap(), text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_old_settings_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+        let original = r#"{"lead":false,"other":10}"#;
+        fs::write(&file, original).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        // Occupy write_whole's temporary name with a directory, even when run as root.
+        fs::create_dir(
+            dir.path()
+                .join(format!(".settings.json.{}", std::process::id())),
+        )
+        .unwrap();
+        let error = write_pairing(dir.path(), &pair.lead, &pair.sidekick).unwrap_err();
+        assert!(matches!(error, NotSaved::Io(..)));
+        assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn a_link_to_claude_settings_does_not_change_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".fusor");
+        let claude = dir.path().join(".claude");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&claude).unwrap();
+        let target = claude.join("settings.json");
+        fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, home.join("settings.json")).unwrap();
+        let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+        assert!(matches!(
+            write_pairing(&home, &pair.lead, &pair.sidekick),
+            Err(NotSaved::Io(..))
+        ));
+        assert_eq!(fs::read_to_string(target).unwrap(), "{}");
+    }
+
+    #[test]
+    fn the_writer_keeps_other_keys_and_writes_through_a_link() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shared = dir.path().join("shared.json");
+        fs::write(
+            &shared,
+            r#"{"output": {"capChars": 1234}, "lead":{"other":true}, "sidekick": 42}"#,
+        )
+        .unwrap();
+        let home = dir.path().join("fusor");
+        fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&shared, home.join("settings.json")).unwrap();
+        let lead = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".to_owned(),
+        };
+        let sidekick = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".to_owned(),
+        };
+        write_pairing(&home, &lead, &sidekick).unwrap();
+        assert!(
+            fs::symlink_metadata(home.join("settings.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let text = fs::read_to_string(&shared).unwrap();
+        assert!(text.contains("anthropic:claude-opus-5-5"), "{text}");
+        assert!(text.contains("capChars"), "{text}");
+        let saved: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["output"]["capChars"], 1234);
+        assert_eq!(saved["lead"]["other"], true);
+        assert_eq!(saved["sidekick"]["model"], "openai:gpt-6-luna");
+    }
+
+    #[test]
+    fn the_writer_replaces_the_file_whole_and_leaves_no_temporary_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, r#"{"output": {"capChars": 1234}}"#).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&file).unwrap().ino();
+        let lead = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".to_owned(),
+        };
+        let sidekick = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".to_owned(),
+        };
+        write_pairing(dir.path(), &lead, &sidekick).unwrap();
+        // A new file was renamed into place, so a failed write could not have truncated
+        // the old one; it keeps the old file's mode and other keys.
+        let meta = fs::metadata(&file).unwrap();
+        assert_ne!(meta.ino(), before);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(doc["output"]["capChars"], 1234);
+        assert_eq!(doc["lead"]["model"], "anthropic:claude-opus-5-5");
+        // No temporary file is left behind.
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1);
+    }
+
+    use std::collections::{BTreeMap, VecDeque};
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    use fusor_config::{ConfigPaths, MergedSettings, StdFs, TrustState, load_settings};
+    use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};
+    use fusor_provider::pricing::PriceTable;
+    use fusor_tui::ask::Answer::{Esc, Interrupt, Row};
+    use fusor_tui::ask::{Answer, Asking, Question};
+    use serde_json::json;
+
+    use crate::headless::{Models, key_var};
+    use crate::launch::keys_and_scanner;
+    use crate::launch_plan::{Answered, Interactive, Prompts, plan, with_defaults};
+    use crate::setup::KeyOutcome;
+
+    const SETTINGS: &str = ".fusor/settings.json";
+    const CLAUDE: &str = ".claude/settings.json";
+    const OPUS: &str = "anthropic:claude-opus-5-5";
+    const HAIKU: &str = "anthropic:claude-haiku-5-5";
+    const LUNA: &str = "openai:gpt-6-luna";
+    const FABLE: &str = "anthropic:claude-fable-5-2";
+
+    #[derive(Default)]
+    struct Script {
+        answers: VecDeque<Answer>,
+        questions: Vec<Question>,
+        lines: Vec<String>,
+        models: Option<Answered>,
+        edit: Option<PathBuf>,
+        /// Questions asked since the terminal was last told to echo.
+        hidden: usize,
+    }
+
+    impl Prompts for Script {
+        async fn question(&mut self, question: Question) -> Answer {
+            if let Some(file) = self.edit.take() {
+                fs::write(
+                    file,
+                    r#"{"launchBanner":"static","lead":{"model":"haiku"}}"#,
+                )
+                .unwrap();
+            }
+            self.questions.push(question);
+            self.hidden += 1;
+            self.answers.pop_front().expect("unexpected question")
+        }
+
+        fn show_typing(&mut self) {
+            self.hidden = 0;
+        }
+
+        fn models(&mut self) -> &mut Option<Answered> {
+            &mut self.models
+        }
+
+        async fn keys(
+            &mut self,
+            _: &Path,
+            _: &MergedSettings,
+            _: Option<ProviderId>,
+        ) -> Result<KeyOutcome, u8> {
+            panic!("unexpected key step")
+        }
+
+        fn say(&mut self, line: &str) {
+            self.lines.push(line.to_owned());
+        }
+    }
+
+    struct Chat {
+        home: tempfile::TempDir,
+        launch: crate::Launch,
+        io: Script,
+        prices: Result<PriceTable, String>,
+        flags: (Option<&'static str>, Option<&'static str>),
+        recorded: Option<ModelRef>,
+        delegate: bool,
+        first_chat: bool,
+    }
+
+    impl Chat {
+        fn new(keys: &[ProviderId]) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let mut env = BTreeMap::from([("HOME".into(), home.path().display().to_string())]);
+            for &key in keys {
+                env.insert(key_var(key).0.into(), format!("{key}-test-key"));
+            }
+            let fs = StdFs::new(&env);
+            let repo = home.path().join("repo");
+            fs::create_dir(&repo).unwrap();
+            let mut paths = ConfigPaths::from_env(&env, &repo, &fs);
+            paths.managed_dir = None;
+            Self {
+                home,
+                prices: crate::stats::prices(&paths.fusor_dir),
+                launch: crate::Launch { env, paths, fs },
+                io: Script::default(),
+                flags: (None, None),
+                recorded: None,
+                delegate: true,
+                first_chat: true,
+            }
+        }
+
+        fn file(&self, name: &str, contents: Value) {
+            let file = self.home.path().join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, contents.to_string()).unwrap();
+        }
+
+        fn saved(&self) -> Value {
+            serde_json::from_slice(&fs::read(self.home.path().join(SETTINGS)).unwrap()).unwrap()
+        }
+
+        async fn run(&mut self, answers: impl IntoIterator<Item = Answer>) -> Result<Models, u8> {
+            let launch = &self.launch;
+            let mut access = keys_and_scanner(launch);
+            let (settings, _) = load_settings(&launch.paths, &launch.fs, TrustState::Trusted, None);
+            let ctx = Interactive {
+                launch,
+                settings: &settings,
+                flags: self.flags,
+                prices: &self.prices,
+                may_delegate: self.delegate,
+                recorded: self.recorded.as_ref(),
+            };
+            self.io.answers = answers.into_iter().collect();
+            let settled = with_defaults(
+                &mut self.io,
+                ctx,
+                &mut access,
+                |keys| {
+                    plan(
+                        self.flags,
+                        &settings,
+                        launch,
+                        &keys.available(),
+                        &self.prices,
+                        self.delegate,
+                        |p| {
+                            keys.get(p)
+                                .map(|_| ())
+                                .ok_or_else(|| format!("missing {p}"))
+                        },
+                    )
+                    .map_err(|_| 2)
+                },
+                self.first_chat,
+            )
+            .await;
+            // Every question turns echo off, and none here leads to a key prompt.
+            assert_eq!(self.io.hidden, 0, "echo was left off");
+            let (models, _) = settled?;
+            assert!(self.io.answers.is_empty(), "expected another question");
+            Ok(models)
+        }
+    }
+
+    fn screen(q: Question) -> String {
+        // The reader draws the question's own text above its rows.
+        let asking = Asking::new(q, Instant::now());
+        let text: Vec<String> = asking.lines(true).iter().map(ToString::to_string).collect();
+        assert!(asking.fits(80, 24));
+        assert!(asking.lines(true).iter().all(|line| line.width() <= 80));
+        text.join("\n")
+    }
+
+    #[tokio::test]
+    async fn the_recommended_pair_is_first_and_the_mark_is_on_the_pair_in_use() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.file(CLAUDE, json!({"model":"fable"}));
+        chat.file(SETTINGS, json!({"sidekick":{"model":HAIKU}}));
+        chat.run([Esc]).await.unwrap();
+        let q = chat.io.questions.pop().unwrap();
+        assert_eq!(q.marked, Some(2));
+        assert_eq!(q.rows.len(), 4);
+        assert!(q.rows[0].label.starts_with("Opus 5.5 ✦ GPT-6 Luna"));
+        assert!(q.rows[0].label.ends_with("recommended"));
+        assert!(q.rows[2].label.starts_with("Fable 5.2 ✦ Haiku 5.5"));
+        assert!(q.rows[2].label.ends_with("in use"));
+    }
+
+    #[tokio::test]
+    async fn every_row_shows_list_rates_and_where_code_goes() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi, OpenRouter]);
+        let price = &mut chat
+            .prices
+            .as_mut()
+            .unwrap()
+            .models
+            .get_mut(LUNA)
+            .unwrap()
+            .base;
+        price.input = "1.20".parse().unwrap();
+        price.output = "3.125".parse().unwrap();
+        chat.run([Esc]).await.unwrap();
+        assert_eq!(screen(chat.io.questions.pop().unwrap()),
+"Pick the models new sessions start with. The lead plans and reviews; the
+sidekick does the delegated work. Rates are list prices per million tokens,
+input/output.
+
+❯ 1. Opus 5.5 ✦ GPT-6 Luna    $4/$20 ✦ $1.20/$3.125    Anthropic, OpenAI    recommended · in use
+  2. Opus 5.5 ✦ GPT-6 Luna    $4/$20 ✦ $0.10/$0.50    Anthropic through OpenRouter, OpenAI through OpenRouter
+  3. Opus 5.5 ✦ Haiku 5.5     $4/$20 ✦ $0.10/$0.50    Anthropic
+  4. Not now
+
+Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 4 move.");
+    }
+
+    #[tokio::test]
+    async fn a_pair_at_a_new_destination_asks_again_before_it_is_saved() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.file(SETTINGS, json!({"sidekick":{"model":HAIKU}}));
+        for back in [Row(1), Esc] {
+            let models = chat.run([Row(0), back, Esc]).await.unwrap();
+            assert_eq!(models.sidekick.unwrap().to_string(), HAIKU);
+            assert_eq!(chat.saved(), json!({"sidekick":{"model":HAIKU}}));
+            let mut questions = std::mem::take(&mut chat.io.questions).into_iter();
+            let first = screen(questions.next().unwrap());
+            let second = questions.next().unwrap();
+            assert_eq!(second.marked, None);
+            assert_eq!(
+                screen(second),
+                "Opus 5.5 ✦ GPT-6 Luna sends code to OpenAI as well as Anthropic.
+
+  1. Save it and use it
+  2. Back
+
+No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
+            );
+            assert_eq!(first, screen(questions.next().unwrap()));
+        }
+        let models = chat.run([Row(0), Row(0)]).await.unwrap();
+        assert_eq!(models.sidekick.unwrap().to_string(), LUNA);
+        assert_eq!(
+            chat.saved(),
+            json!({"lead":{"model":OPUS},"sidekick":{"model":LUNA}})
+        );
+        assert_eq!(
+            chat.io.lines.last().unwrap(),
+            "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick openai:gpt-6-luna. /model changes the lead."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pick_within_the_same_destinations_asks_nothing_more() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.file(CLAUDE, json!({"model":"fable"}));
+        chat.file(SETTINGS, json!({}));
+        chat.io.edit = Some(chat.home.path().join(SETTINGS));
+        let models = chat.run([Row(1)]).await.unwrap();
+        assert_eq!(chat.io.questions.len(), 1);
+        assert_eq!(models.lead.model.to_string(), OPUS);
+        assert_eq!(models.sidekick.unwrap().to_string(), HAIKU);
+        assert_eq!(
+            chat.saved(),
+            json!({"lead":{"model":OPUS},"sidekick":{"model":HAIKU},"launchBanner":"static"})
+        );
+    }
+
+    #[tokio::test]
+    async fn not_now_saves_nothing_and_the_next_launch_asks_again() {
+        let mut chat = Chat::new(&[Anthropic]);
+        for answer in [Row(1), Esc] {
+            chat.io = Script::default();
+            let models = chat.run([answer]).await.unwrap();
+            assert_eq!(models.lead.model.to_string(), OPUS);
+            assert!(!chat.home.path().join(SETTINGS).exists());
+            assert_eq!(
+                chat.io.lines,
+                ["No default saved. Fusor will ask again next time."]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_lead_alone_does_not_end_the_offer_of_a_sidekick() {
+        let mut chat = Chat::new(&[Anthropic]);
+        chat.file(SETTINGS, json!({"lead":{"model":FABLE}}));
+        chat.run([Row(1)]).await.unwrap();
+        assert_eq!(
+            chat.saved(),
+            json!({"lead":{"model":FABLE},"sidekick":{"model":HAIKU}})
+        );
+        chat.io = Script::default();
+        chat.run([]).await.unwrap();
+        assert!(chat.io.questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_model_in_the_claude_settings_file_is_not_a_default() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.file(CLAUDE, json!({"model":"fable"}));
+        chat.run([Row(2)]).await.unwrap();
+        let q = &chat.io.questions[0];
+        assert_eq!(q.marked, Some(2));
+        assert!(q.rows[2].label.starts_with("Fable 5.2 ✦ GPT-6 Luna"));
+        assert_eq!(
+            chat.saved(),
+            json!({"lead":{"model":FABLE},"sidekick":{"model":LUNA}})
+        );
+        assert_eq!(
+            fs::read_to_string(chat.home.path().join(CLAUDE)).unwrap(),
+            r#"{"model":"fable"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cannot_delegate_is_still_asked() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.file(SETTINGS, json!({"sidekick":{"model":HAIKU}}));
+        chat.delegate = false;
+        let models = chat.run([Row(1)]).await.unwrap();
+        assert_eq!(chat.io.questions[0].marked, Some(1));
+        assert!(models.sidekick.is_none());
+        assert_eq!(chat.saved()["sidekick"]["model"], HAIKU);
+    }
+
+    #[tokio::test]
+    async fn no_row_comes_from_a_folders_settings() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.run([Esc]).await.unwrap();
+        let first = screen(chat.io.questions.pop().unwrap());
+        chat.file("repo/.fusor/settings.json", json!({"lead":{"model":"CANARY"},"sidekick":{"model":HAIKU},"permissions":{"allow":["Bash(*)"]}}));
+        chat.file("repo/.claude/settings.json", json!({"model":LUNA}));
+        chat.run([Esc]).await.unwrap();
+        assert_eq!(screen(chat.io.questions.pop().unwrap()), first);
+    }
+
+    #[tokio::test]
+    async fn a_lead_from_a_folders_model_is_not_in_use_and_is_never_saved() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi, OpenRouter]);
+        chat.file(CLAUDE, json!({"model":"fable"}));
+        chat.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
+        let models = chat.run([Row(3)]).await.unwrap();
+        assert_eq!(
+            chat.io.lines[0],
+            "This folder's model (.claude/settings.json) runs this session and is not offered as a default."
+        );
+        let q = chat.io.questions.pop().unwrap();
+        assert_eq!(q.marked, Some(3));
+        assert!(!screen(q).contains("Sonnet"));
+        assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
+        assert_eq!(
+            chat.saved(),
+            json!({"lead":{"model":FABLE},"sidekick":{"model":LUNA}})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_model_or_a_resume_is_not_asked() {
+        let mut chat = Chat::new(&[Anthropic]);
+        chat.flags.0 = Some(OPUS);
+        chat.run([]).await.unwrap();
+        chat.flags = (None, Some(HAIKU));
+        chat.run([]).await.unwrap();
+        chat.flags = (None, None);
+        chat.recorded = Some(default_pairing(&[Anthropic].into()).unwrap().lead);
+        chat.run([]).await.unwrap();
+        chat.recorded = None;
+        chat.first_chat = false;
+        chat.run([]).await.unwrap();
+        assert!(chat.io.questions.is_empty());
+        assert!(!chat.home.path().join(SETTINGS).exists());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_written_keeps_the_pick_for_this_session_and_says_so() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.file(SETTINGS, json!([]));
+        let models = chat.run([Row(1)]).await.unwrap();
+        assert_eq!(models.sidekick.unwrap().to_string(), HAIKU);
+        assert_eq!(chat.saved(), json!([]));
+        assert_eq!(
+            chat.io.lines,
+            [
+                "Not saved: ~/.fusor/settings.json is not a JSON object. Fix it, and Fusor will ask again next time."
+            ]
+        );
+
+        let mut chat = Chat::new(&[Anthropic, OpenAi]);
+        chat.launch.paths.fusor_dir = chat.home.path().join("my\nsettings");
+        fs::create_dir_all(chat.launch.paths.fusor_dir.join("settings.json")).unwrap();
+        let models = chat.run([Row(1)]).await.unwrap();
+        assert_eq!(models.sidekick.unwrap().to_string(), HAIKU);
+        assert_eq!(chat.io.lines.len(), 1);
+        let line = &chat.io.lines[0];
+        assert!(line.starts_with("Not saved: ~/my?settings/settings.json: "));
+        assert!(line.ends_with(". Fusor will ask again next time."));
+    }
+
+    #[tokio::test]
+    async fn interrupt_at_either_question_saves_nothing() {
+        let mut chat = Chat::new(&[Anthropic, OpenAi, OpenRouter]);
+        for answers in [vec![Interrupt], vec![Row(1), Interrupt]] {
+            assert_eq!(chat.run(answers).await.err(), Some(130));
+            assert!(!chat.home.path().join(SETTINGS).exists());
+        }
+        let text = screen(chat.io.questions.pop().unwrap());
+        assert!(text.starts_with("Opus 5.5 ✦ GPT-6 Luna sends code to Anthropic through OpenRouter, OpenAI through OpenRouter as well as Anthropic, OpenAI."));
+    }
+
+    #[tokio::test]
+    async fn a_new_upstream_vendor_at_openrouter_needs_confirmation() {
+        let mut chat = Chat::new(&[OpenRouter]);
+        chat.file(
+            SETTINGS,
+            json!({"sidekick":{"model":"openrouter:anthropic/claude-haiku-5.5"}}),
+        );
+        let models = chat.run([Row(0), Row(0)]).await.unwrap();
+        assert_eq!(
+            chat.io.questions[1].text,
+            [
+                "Opus 5.5 ✦ GPT-6 Luna sends code to OpenAI through OpenRouter as well as Anthropic through OpenRouter."
+            ]
+        );
+        assert_eq!(
+            models.sidekick.unwrap().to_string(),
+            "openrouter:openai/gpt-6-luna"
+        );
+        assert_eq!(
+            chat.saved()["lead"]["model"],
+            "openrouter:anthropic/claude-opus-5.5"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_question_when_no_pair_has_keys_and_prices() {
+        let mut chat = Chat::new(&[Anthropic]);
+        chat.delegate = false;
+        chat.prices
+            .as_mut()
+            .unwrap()
+            .models
+            .remove("claude-haiku-5-5");
+        chat.run([]).await.unwrap();
+        let mut chat = Chat::new(&[OpenAi]);
+        chat.file(SETTINGS, json!({"lead":{"model":LUNA}}));
+        chat.run([]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_choice_replaces_an_unavailable_lead_in_the_list() {
+        let mut chat = Chat::new(&[Anthropic]);
+        chat.file(SETTINGS, json!({"lead":{"model":LUNA}}));
+        chat.delegate = false;
+        chat.run([Row(0), Row(0)]).await.unwrap();
+        let q = &chat.io.questions[1];
+        assert_eq!(q.marked, Some(0));
+        assert_eq!(q.rows.len(), 2);
+        assert!(!q.rows[0].label.contains("Luna"));
+        assert_eq!(
+            chat.saved(),
+            json!({"lead":{"model":OPUS},"sidekick":{"model":HAIKU}})
+        );
+    }
+}

@@ -262,15 +262,53 @@ pub(crate) const LEAD_ALONE: DelegationNote = (
 
 pub(crate) type DelegationNote = (&'static str, &'static str);
 
-fn shown_path(path: &Path, home: &Path) -> String {
+pub(crate) fn shown_path(path: &Path, home: &Path) -> String {
     let path = path
         .strip_prefix(home)
         .map_or_else(|_| path.to_owned(), |rest| Path::new("~").join(rest));
     fusor_tui::shown_safely(&path.to_string_lossy())
 }
 
+/// Offer defaults only after the key step and any choice of a replacement model.
+pub(crate) async fn with_defaults(
+    io: &mut impl Prompts,
+    ctx: Interactive<'_>,
+    access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
+    plan_for: impl Fn(&ProviderKeys) -> Result<Plan, u8>,
+    first_chat: bool,
+) -> Result<(Models, Option<DelegationNote>), u8> {
+    let (models, note) = settle(io, ctx, access, plan_for).await?;
+    if !first_chat
+        || ctx.recorded.is_some()
+        || ctx.flags != (None, None)
+        || (ctx.settings.lead_model().is_some() && ctx.settings.sidekick_model().is_some())
+    {
+        return Ok((models, note));
+    }
+    let prices = ctx.prices.as_ref().map_err(|_| exit::USAGE)?;
+    let Some(pair) =
+        crate::defaults::ask_defaults(io, &ctx, &models, &access.0.available(), prices).await?
+    else {
+        return Ok((models, note));
+    };
+    // A folder's lead remains in effect. The pick was for future sessions only.
+    if models.folder_model.is_some() {
+        return Ok((models, note));
+    }
+    let answer = Answered {
+        lead: pair.lead,
+        sidekick: Some(pair.sidekick),
+    };
+    let (mut picked, note) = answer.selected(&ctx);
+    if models.lead.model == picked.lead.model {
+        picked.lead = models.lead;
+    }
+    *io.models() = Some(answer);
+    Ok((picked, note))
+}
+
 /// Settle the interactive launch before any chat client or session is built.
-pub(crate) async fn settle(
+async fn settle(
     io: &mut impl Prompts,
     ctx: Interactive<'_>,
     access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
@@ -403,6 +441,7 @@ fn can_run(model: &ModelRef, ctx: &Interactive<'_>, keys: &ProviderKeys) -> bool
 }
 
 /// Inputs held fixed while a question or key prompt is on screen.
+#[derive(Clone, Copy)]
 pub(crate) struct Interactive<'a> {
     pub launch: &'a crate::Launch,
     pub settings: &'a MergedSettings,
@@ -457,14 +496,6 @@ impl Answered {
     }
 
     fn detail(&self, prices: &PriceTable) -> Option<String> {
-        fn rate(value: rust_decimal::Decimal) -> String {
-            let value = value.normalize();
-            if value.scale() == 1 {
-                format!("${value:.2}")
-            } else {
-                format!("${value}")
-            }
-        }
         let mut places = Vec::new();
         let mut rates = Vec::new();
         for m in std::iter::once(&self.lead).chain(&self.sidekick) {
@@ -472,8 +503,7 @@ impl Answered {
             if !places.contains(&place) {
                 places.push(place);
             }
-            let base = &prices.lookup_ref(m)?.base;
-            rates.push(format!("{}/{}", rate(base.input), rate(base.output)));
+            rates.push(list_rates(prices, m)?);
         }
         Some(format!(
             "sent to {} · {} per million tokens, list rates",
@@ -481,6 +511,19 @@ impl Answered {
             rates.join(" ✦ ")
         ))
     }
+}
+
+pub(crate) fn list_rates(prices: &PriceTable, model: &ModelRef) -> Option<String> {
+    fn rate(value: rust_decimal::Decimal) -> String {
+        let value = value.normalize();
+        if value.scale() == 1 {
+            format!("${value:.2}")
+        } else {
+            format!("${value}")
+        }
+    }
+    let base = &prices.lookup_ref(model)?.base;
+    Some(format!("{}/{}", rate(base.input), rate(base.output)))
 }
 
 fn launch_question(

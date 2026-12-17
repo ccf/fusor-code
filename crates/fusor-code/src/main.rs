@@ -5,6 +5,7 @@ mod config_cmd;
 #[allow(dead_code)] // Step 5 wires sign-in into the CLI and removes this allowance.
 mod chatgpt;
 mod credentials;
+mod defaults;
 mod first_run;
 mod headless;
 mod land_cmd;

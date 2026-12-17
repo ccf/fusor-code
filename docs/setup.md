@@ -48,6 +48,34 @@ its original provider and, on OpenRouter, at the same upstream vendor. When
 another destination than the lead you chose, Fusor asks again and keeps the
 sidekick, or the lead alone, that you chose before. The key option asks only for the missing key and saves it if it passes the check.
 
+## Choosing default models
+
+When either `lead.model` or `sidekick.model` is missing from
+`~/.fusor/settings.json`, a new chat offers the pairs your keys can run.
+Each row shows the lead and sidekick, their list prices per million input
+and output tokens, and where your code goes, including the upstream vendors
+on OpenRouter. The recommended pair comes first. The mark starts on the pair
+in use, which can include a lead from your own `~/.claude/settings.json`.
+
+Use ↑ or ↓ or a number to move the mark. Enter saves both models and uses
+them for this session. If the pair adds a destination, Fusor asks you to
+confirm first. Choose **Back** or press Esc there to return to the list.
+On the list, **Not now** or Esc keeps the current models and leaves the
+choice for next time. Ctrl+C exits with code 130 without saving a pair.
+
+Even if the lead works alone here, you can save a pair for later. If this
+folder supplied the lead, it keeps running for this session and stays out
+of the list. Fusor offers your own pair in its place.
+
+Fusor skips the question when no pair can run, with `--model` or
+`--sidekick-model`, on resume, after `/clear`, and in print mode (`-p`).
+
+The chat and `fusor setup` both keep other settings and the file's existing
+permissions. They follow a link to its target and replace the file in one
+rename. A new file gets mode 0600 in a directory created with mode 0700.
+If saving fails, the chat still uses your choice and tells you why it
+couldn't save it. Set `FUSOR_HOME` to use a directory other than `~/.fusor`.
+
 ## Running setup
 
 `fusor setup` finds your provider keys in the environment and in

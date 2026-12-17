@@ -4,12 +4,74 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 
 const FIRST_KEY: &str = "Anthropic API key (Enter to skip):";
+/// The defaults question's footer when one pair is offered, then `Not now`.
+const DEFAULTS_FOOTER_2: &str =
+    "Enter saves the marked row to ~/.fusor/settings.json. ↑ ↓ or 1 to 2 move.";
+
+/// A home with both default models saved, for a test that is not about a first run.
+fn saved_defaults(home: Arc<TempDir>) -> Arc<TempDir> {
+    Rig::seed(&home);
+    home
+}
+
+#[test]
+fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let file = home.path().join(".fusor/settings.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let trust = Command::new(fusor())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home.path())
+        .current_dir(&project)
+        .arg("trust")
+        .output()
+        .unwrap();
+    assert!(trust.status.success(), "{trust:?}");
+    let env = [
+        ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+        ("FUSOR_RIG_ASK_PAUSE_MS", "0"),
+    ];
+    let mut rig = Rig::bare_fresh(home.clone(), &project, &[], &env, DEFAULTS_FOOTER_2);
+    assert!(rig.screen().contains("❯ 1. Opus 5.5 ✦ Haiku 5.5"));
+    rig.send("\r");
+    rig.see("ready (");
+    let saved = "Saved to ~/.fusor/settings.json: lead anthropic:claude-opus-5-5, sidekick anthropic:claude-haiku-5-5. /model changes the lead.";
+    assert!(rig.output.contains(saved), "{}", rig.output);
+    assert!(
+        rig.output
+            .split_once(saved)
+            .unwrap()
+            .1
+            .contains("no commits yet")
+    );
+    rig.quit();
+    let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        doc,
+        json!({
+            "launchBanner": "off",
+            "lead": {"model":"anthropic:claude-opus-5-5"},
+            "sidekick": {"model":"anthropic:claude-haiku-5-5"}
+        })
+    );
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    let mut again = Rig::bare_fresh(home, &project, &[], &env, "ready (");
+    assert!(!again.output.contains("Pick the models"));
+    again.quit();
+}
 
 #[test]
 fn a_bare_fusor_with_no_key_asks_for_one_then_opens_the_chat_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project");
-    let mut rig = Rig::bare(home, &project, &["--trust"], &[], FIRST_KEY);
+    // Nothing is saved in this home: the first run.
+    let env = [("FUSOR_RIG_ASK_PAUSE_MS", "0")];
+    let mut rig = Rig::bare_fresh(home, &project, &["--trust"], &env, FIRST_KEY);
     assert!(rig.screen().contains(
         "Fusor needs a key from a model provider. None was found in the environment\n\
          or in ~/.fusor/credentials.json. An Anthropic key alone is enough to start.\n\
@@ -21,6 +83,9 @@ fn a_bare_fusor_with_no_key_asks_for_one_then_opens_the_chat_on_a_real_terminal(
     rig.send("\r");
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
+    // With a key and no default saved, the defaults question comes before the chat.
+    rig.see(DEFAULTS_FOOTER_2);
+    rig.send("\x1b");
     rig.see("ready (");
     rig.quit();
     let file = rig.home.path().join(".fusor/credentials.json");
@@ -299,7 +364,7 @@ fn echo_is_back_after_a_completed_key_step() {
     assert!(restored(&rig));
 
     // A key given: the chat starts from, and so leaves, a terminal that echoes.
-    let (mut rig, restored, _tty) = no_key(Rig::home(false, vec![]), &[]);
+    let (mut rig, restored, _tty) = no_key(saved_defaults(Rig::home(false, vec![])), &[]);
     rig.send("sk-ant-test-key\r");
     rig.see("OpenAI API key (Enter to skip):");
     rig.send("\r");
@@ -312,7 +377,7 @@ fn echo_is_back_after_a_completed_key_step() {
 
 #[test]
 fn suspend_and_quit_keys_at_the_key_prompt_do_nothing_and_a_paste_leaves_only_the_key() {
-    let (mut rig, restored, _tty) = no_key(Rig::home(false, vec![]), &[]);
+    let (mut rig, restored, _tty) = no_key(saved_defaults(Rig::home(false, vec![])), &[]);
     // A bracketed paste, with Ctrl+Z, Ctrl+Y and Ctrl+\ pressed part of the way through.
     rig.send("\x1b[200~sk-ant-test-");
     rig.send("\x1a\x19\x1c");
@@ -379,7 +444,7 @@ fn with_stderr_redirected_a_launch_with_no_key_asks_nothing_and_exits_2() {
 #[test]
 fn typing_during_a_keys_check_answers_no_later_prompt() {
     let (anthropic, others) = (mock(true), mock(false));
-    let home = home_with_mocks(json!({}), &anthropic, &others);
+    let home = saved_defaults(home_with_mocks(json!({}), &anthropic, &others));
     let (mut rig, restored, _tty) = no_key(home, &[]);
     rig.send("sk-ant-FAKE-first\r");
     assert!(anthropic.request().contains("x-api-key: sk-ant-FAKE-first"));
@@ -434,7 +499,7 @@ fn sigterm_at_the_key_prompt_restores_the_terminal_and_exits_130() {
 
 #[test]
 fn a_launch_stopped_and_continued_at_the_key_prompt_still_hides_the_key() {
-    let (mut rig, restored, _tty) = no_key(Rig::home(false, vec![]), &[]);
+    let (mut rig, restored, _tty) = no_key(saved_defaults(Rig::home(false, vec![])), &[]);
     rig.send("sk-ant-test-half");
     rig.settle(Duration::from_millis(100));
     rig.process.signal("-STOP");
@@ -493,11 +558,12 @@ fn missing_lead_with(
     others: &Mock,
     env: &[(&str, &str)],
 ) -> (Rig, impl Fn(&Rig) -> bool + use<>, fs::File) {
-    let home = home_with_mocks(
+    // A sidekick is saved too, so only the launch question is asked.
+    let home = saved_defaults(home_with_mocks(
         json!({"lead":{"model":"openai:gpt-6-luna"}}),
         anthropic,
         others,
-    );
+    ));
     let env = [
         env,
         &[
@@ -795,7 +861,12 @@ fn every_way_out_of_a_launch_leaves_the_terminal_as_stty_found_it() {
     ];
     for way in ways {
         let (anthropic, others) = (mock(true), mock(false));
-        let home = home_with_mocks(way.settings, &anthropic, &others);
+        let mut home = home_with_mocks(way.settings, &anthropic, &others);
+        // With a key the launch goes on to the models. The ways here are not about
+        // choosing defaults, so those launches have them saved.
+        if way.key {
+            home = saved_defaults(home);
+        }
         if way.first == "is not trusted" {
             let claude = home.path().join("project/.claude");
             fs::create_dir(&claude).unwrap();
@@ -893,7 +964,7 @@ fn ctrl_z_and_ctrl_backslash_during_a_keys_check_do_nothing_under_a_job_control_
 fn a_hangup_signal_during_the_chat_ends_it_as_sigterm_does() {
     let mut codes = Vec::new();
     for signal in ["-TERM", "-HUP"] {
-        let home = Rig::home(false, vec![]);
+        let home = saved_defaults(Rig::home(false, vec![]));
         let env = [("ANTHROPIC_API_KEY", "sk-ant-test-key")];
         let cmd = CommandBuilder::new(fusor());
         let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &env, "ready (");

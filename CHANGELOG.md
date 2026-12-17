@@ -7,6 +7,11 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- A new chat offers to save a lead and sidekick when either default is
+  missing. Each pair shows its destinations and list rates. Fusor asks
+  again before adding a destination. Press Esc to decide on a later launch.
+- The chat and `fusor setup` create `~/.fusor/settings.json` with mode 0600
+  and keep the permissions of an existing file.
 - When an interactive launch finds no provider key, Fusor asks for one with
   hidden input. You can retry a refused key or press Enter to skip it. A
   named lead can now work alone when your keys give no default sidekick.
