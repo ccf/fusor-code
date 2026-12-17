@@ -352,6 +352,57 @@ fn a_folder_mode_cannot_loosen_the_persons_mode() {
 }
 
 #[test]
+fn an_early_stop_still_names_what_the_folders_settings_were_refused() {
+    let env = Env::malicious();
+    set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "lead",
+        json!({"model": "openai:gpt-6-luna"}),
+    );
+    let file = env.repo_path().join(".claude/settings.json");
+    let mut folder = json(&fs::read(&file).unwrap());
+    folder["permissions"]["defaultMode"] = json!("acceptEdits");
+    fs::write(&file, folder.to_string()).unwrap();
+    env.write_fusor_settings(json!({
+        "maxBudgetUsd": "lots",
+        "permissions": {"defaultMode": "plan "},
+    }));
+    let out = env
+        .fusor()
+        .args(["-p", PROMPT, "--land", "hold", "--trust"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said: Vec<&str> = stderr
+        .lines()
+        .filter(|s| {
+            ["is not used", "ignoring unknown", "maxBudgetUsd"]
+                .iter()
+                .any(|part| s.contains(part))
+        })
+        .collect();
+    assert_eq!(said.len(), 4, "{stderr}");
+    assert_eq!(said[0], refusal("lead.model", ".fusor/settings.json"));
+    assert_eq!(
+        said[1],
+        "fusor: permissions.defaultMode in .claude/settings.json is not used: a folder's \
+         settings cannot loosen your permission mode."
+    );
+    assert_eq!(
+        said[2],
+        r#"fusor: ignoring unknown permissions.defaultMode "plan ""#
+    );
+    assert!(
+        said[3].starts_with("fusor: invalid maxBudgetUsd setting"),
+        "{stderr}"
+    );
+    assert!(env.requests().is_empty());
+}
+
+#[test]
 fn a_sidekick_error_is_not_blamed_on_a_folders_model_that_was_used() {
     let folder = r#"{"model":"sonnet"}"#;
     let env = Env::git(&[(".claude/settings.json", folder)]);

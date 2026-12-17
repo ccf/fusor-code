@@ -110,14 +110,38 @@ fn say_folder_mode(file: Option<&str>, mode: PermissionMode) {
     }
 }
 
-/// The person's own mode when it is no mode's name and `setting`, the mode the settings
-/// gave, is a folder's: the launch's own warning names only `setting`. With no folder mode
-/// nothing new is said.
-fn unknown_own_mode<'a>(settings: &'a MergedSettings, setting: Option<&str>) -> Option<&'a str> {
+/// The person's own mode when it is no mode's name and a folder set a mode. With no folder
+/// mode nothing new is said: the launch's own warning covers the person's files alone.
+fn unknown_own_mode(settings: &MergedSettings) -> Option<&str> {
     settings.folder_mode_file()?;
     settings
         .own_default_mode()
-        .filter(|own| PermissionMode::parse(own).is_none() && setting != Some(*own))
+        .filter(|own| PermissionMode::parse(own).is_none())
+}
+
+/// Says what the settings alone decide about a folder, straight after they load, so that no
+/// later stop hides it: each refused `lead.model` and `sidekick.model`, a refused mode, and,
+/// unless a flag names the mode, an own mode that cannot be read where the folder set one.
+/// Gives the mode the settings name and whether that last warning was said.
+fn say_folder_refusals(
+    report: &ParseReport,
+    root: &std::path::Path,
+    settings: &MergedSettings,
+    flagged: bool,
+) -> (Option<String>, bool) {
+    say_refused_folder_models(report, root);
+    let (setting, refused_mode) = settings_mode(settings);
+    if let Some(file) = refused_mode {
+        eprintln!(
+            "fusor: permissions.defaultMode in {file} is not used: a folder's settings cannot \
+             loosen your permission mode."
+        );
+    }
+    let unknown = unknown_own_mode(settings).filter(|_| !flagged);
+    if let Some(own) = unknown {
+        eprintln!("fusor: ignoring unknown permissions.defaultMode {own:?}");
+    }
+    (setting, unknown.is_some())
 }
 
 /// Whether a launch whose models could not be chosen says the folder's `model` was not
@@ -395,6 +419,8 @@ async fn prepare_resuming(
     }
 
     let (settings, mut report) = load_settings(paths, &launch.fs, state, args.settings.as_deref());
+    let (setting, said_unknown_mode) =
+        say_folder_refusals(&report, root, &settings, flag_mode.is_some());
     if let Some(flag) = &args.settings {
         let flag = paths.cwd.join(flag);
         if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
@@ -465,7 +491,6 @@ async fn prepare_resuming(
     // or named as a destination.
     let discovered = UserRepo::discover(root);
     let may_delegate = !args.no_delegate && discovered.is_ok();
-    say_refused_folder_models(&report, root);
     // Read once: a folder's `model` leads only when it has a price.
     let prices = stats::prices(&paths.fusor_dir);
     let models = choose_models(
@@ -536,25 +561,15 @@ async fn prepare_resuming(
         .map(Effort::from)
         .or_else(|| settings.effort())
         .unwrap_or(level.lead_effort);
-    let (setting, refused_mode) = settings_mode(&settings);
-    if let Some(file) = refused_mode {
-        eprintln!(
-            "fusor: permissions.defaultMode in {file} is not used: a folder's settings cannot \
-             loosen your permission mode."
-        );
-    }
-    if flag_mode.is_none()
-        && let Some(own) = unknown_own_mode(&settings, setting.as_deref())
-    {
-        eprintln!("fusor: ignoring unknown permissions.defaultMode {own:?}");
-    }
     let (mut mode, mode_origin) = match (flag_mode, setting.as_deref()) {
         (Some(mode), _) => (mode, ModeOrigin::Flag),
         (None, Some(m)) if PermissionMode::parse(m).is_some() => {
             (PermissionMode::from_setting(Some(m)), ModeOrigin::Setting)
         }
         (None, other) => {
-            if let Some(m) = other {
+            if let Some(m) = other
+                && !said_unknown_mode
+            {
                 eprintln!("fusor: ignoring unknown permissions.defaultMode {m:?}");
             }
             (PermissionMode::from_setting(None), ModeOrigin::BuiltIn)
