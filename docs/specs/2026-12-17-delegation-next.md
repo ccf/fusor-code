@@ -22,7 +22,7 @@ Every statement about today's code was read on `main` at `5ce10eb` and carries a
 |---|---|---|---|
 | G1. Delegated eval arm | The eval tool has one arm, lead alone (`crates/fusor-eval/src/main.rs:110-113`) | Arms as a binary plus flags; a check that the delegated arm really delegates inside the task images; paired runs with repeats; one primary metric per comparison; a floor for delegation figures; ceilings and a stated total spend | Nothing |
 | G2. What a sidekick knows of earlier steps | Each attempt is a new session with nothing carried (`supervisor.rs:1847-2008`) | Part 1: a stable sidekick prefix. Part 2: runtime-built step notes in the task's first message. The full sidekick thread is not built under this spec; its six prerequisites are listed | Part 2: the multi-step task set |
-| G3. Sidekick tier | No prompt text varies by model (`prompt.rs:27-44`) | A two-value tier in a small table of its own, selecting whole static prompt blocks. Built last, and only if a comparison shows two models respond differently | G1 on two sidekick models |
+| G3. Sidekick tier | No prompt text varies by model (`prompt.rs:27-44`) | A two-value tier in a small table of its own, selecting whole static prompt blocks. Built last, and only if a comparison shows two models respond differently and the blocks help the one marked `strong` | G1 on two sidekick models |
 | G4. Three wording changes | `delegation.md` has one rule about briefs and none about takeover | Three exact texts in `delegation.md` | Nothing. G1 tests them afterwards |
 | G5. Choosing and changing the pair | Planned in `docs/plans/2026-12-17-fusion-picker-step-3.md` | No new design. Three points where this spec touches that plan | That plan |
 | B1. Two sidekicks at once | One sidekick slot (`supervisor.rs:323-324`, `:660`) | The lead marks a brief as independent; the runtime checks file overlap each time a task takes the slot; a limit of 2 | G1; the multi-step task set |
@@ -107,7 +107,8 @@ The check has its own ceiling of $40.
 | `by_role`: turns, input, cached and output tokens, and cost, for lead and sidekick | The lead's log and each child log |
 | `tasks`: started, by kind | `TaskClaimed` records |
 | `briefs_refused`, by reason | `Delegate start` calls that admission refused, from the lead's log. `Refusal` is one string today (`admit.rs:22`); it gains a kind from a closed list so the count needs no text matching |
-| `delegated`: true when at least one sidekick task merged or was delivered | `TaskMoved` records |
+| `delegation_attempted`: true when at least one sidekick task was started | `TaskClaimed` records |
+| `delegation_delivered`: true when at least one sidekick task merged or was delivered | `TaskMoved` records |
 | `attempts`, `gate_failures`, `rejections`, `rebriefs`, `splits`, `blocked_reports`, `takeovers`, `takeovers_abandoned`, `give_ups`, `merge_conflicts`, `landings_held` | `TaskMoved` event names and the landing records |
 | `handoff_lead_turns` and `handoff_lead_usd` | Lead turns that call `Delegate`, `TaskReview`, `ReadDiff` or `Landing`, or that the runtime resumed with a task event, divided by tasks started |
 | `lead_rereads` | Lead `Read`, `Grep` and `ReadDiff` calls, after a merge, on paths that merge changed |
@@ -115,11 +116,15 @@ The check has its own ceiling of $40.
 | `denied_tool_calls`, by role | The session logs, as `evals/tally.py` counts them today |
 | `agent_wall_clock_s`, `sidekick_wall_clock_s` | The row's existing wall time; the step clocks' `elapsed` on `TaskMoved` (`journal.rs:303-306`) |
 
-The summary gains `runs_that_delegated` and `tasks_that_delegated`.
+The summary gains `runs_that_attempted_delegation`, `runs_that_delivered` and the same two counts by task.
+
+Every count in the table is kept for every run, whatever became of its tasks. A run whose sidekick attempts all failed keeps its wasted spend, rejections, takeovers and give-ups.
 
 The counts come from one place. `fusor stats` gains a `delegation` object with the counts above, built from the journal next to `delegation_share` (`stats.rs:582-612`). The eval tool runs the arm's own `fusor stats` on the task's saved Fusor home (`evals/README.md:58-59`) and copies the object. A person gets the same counts for their own sessions. The exact command and its JSON flag were not read for this spec; the plan confirms them.
 
-**The floor.** A delegation figure is any figure that describes hand-offs: the hand-off cost, the lead-alone ratio and every count in the table above. It is computed only over runs with `delegated: true`. It is reported only when at least 10 tasks delegated in at least two of their three repeats. Below that the summary prints "too few to measure" in its place. The cost and resolve comparison of the two arms is still reported, worded as "with delegation enabled", because that is what was compared.
+**One task set for both arms.** Every paired figure is taken over the same tasks in both arms. The primary metric of a comparison is taken over every kept task. A run with no hand-off counts with a zero for a figure such as wasted spend. No task is dropped from one arm, or from both, because of how its run ended.
+
+**The floor.** A delegation figure is any figure that describes hand-offs: the hand-off cost, the lead-alone ratio and every count in the table above. It is computed over the tasks where delegation was attempted, in both arms, and never only over those where it delivered. A failed run stays in. It is reported only when delegation was attempted on at least 10 tasks, in at least two of each one's three repeats. Below that the summary prints "too few to measure" in its place. The cost and resolve comparison of the two arms is still reported over every kept task, worded as "with delegation enabled", because that is what was compared.
 
 **Pairing.** Every arm runs the same manifest in the same order: the kept tasks of `evals/sample/tasks.jsonl`, the 30 tasks drawn with seed `20261111` (`evals/README.md:156-158`). For each task the arms run one after another, in an order shuffled by a seed the run records, so a slow hour at a provider falls on both arms. Every arm uses the same host, the same permission profile and the same task budget. The lead-only arm is always run again in the same comparison. The 2026-11-11 figures are never the baseline, because the binary and the hash format have changed since (`evals/README.md:227-228`).
 
@@ -129,8 +134,8 @@ The counts come from one place. `fusor stats` gains a `delegation` object with t
 
 - One task is 3.3 points of resolve rate on 30 tasks. A difference of one or two tasks between arms is not a finding.
 - Cost per task is skewed: in the measured run the mean was $0.245 and the median $0.157. Totals are driven by a few long tasks. So the comparison reports the per-task paired difference of its primary metric, its median, and a seeded bootstrap 90% interval over tasks.
-- A comparison supports a claim only for its primary metric, and only when that interval excludes zero and the sign is the same in every repeat taken by itself. Otherwise the summary says "no difference shown". Every other figure is descriptive and supports no claim.
-- With about eight comparisons at a 90% interval, one that shows an effect where there is none is to be expected. A default is never changed on a comparison that was run once.
+- A comparison supports a claim only for its primary metric, and only when that interval excludes zero and the sign is the same in every repeat taken by itself. Otherwise the summary says "no difference shown". A difference has a direction. For every primary metric here lower is better, except C2's cached share, where higher is better. A feature becomes a default only on a difference in the better direction; one in the worse direction is reported as a loss. Every other figure is descriptive and supports no claim.
+- With about nine checks at a 90% interval, one that shows an effect where there is none is to be expected. A default is never changed on a comparison that was run once.
 - Resolve rate is reported for each repeat by itself, as four counts: resolved in both arms, in neither, in the first only, in the second only. Repeat k of one arm is paired with repeat k of the other. Each task's share of resolved repeats in each arm is listed beside them. No single table merges the repeats.
 - The tasks are single bug fixes in Python repositories. They say little about long sessions, other languages or a person's own work.
 
@@ -138,13 +143,13 @@ The counts come from one place. `fusor stats` gains a `delegation` object with t
 
 | | Arms | Task set | Primary metric | Ceiling |
 |---|---|---|---|---|
-| C1 | Lead alone; delegated at the commit before G4; delegated with G4 | The kept sample tasks | Lead alone against delegated with G4: cost per task. The two delegated arms: wasted spend per run that delegated | $225 |
+| C1 | Lead alone; delegated with the prompt text from before G4; delegated with G4. All three on one code base | The kept sample tasks | Lead alone against delegated with G4: cost per task. The two delegated arms: wasted spend per task. Both over every kept task | $225 |
 | C2 | Before and after G2 part 1 | Multi-step | Cached share of the input tokens of each attempt's first request, after a session's first task | $100 |
 | C3 | Journal notes off and on (B3) | Multi-step | Wasted spend per task | $100 |
-| C4 | Step notes off and on (G2 part 2) | Multi-step | Sidekick cost per merged step after a session's first | $100 |
+| C4 | Step notes off and on (G2 part 2) | Multi-step | Sidekick cost per started task after a session's first, failed attempts included | $100 |
 | C5 | Lead effort table off and on (B2) | Multi-step | Lead cost per task | $100 |
 | C6 | One sidekick and two (B1) | Multi-step | Agent wall time per task | $100 |
-| C7 | Two sidekick models, each with and without the `strong` blocks (G3) | The kept sample tasks if the floor was met in C1, else multi-step | The difference between the two models' paired differences in cost per task | $300 |
+| C7 | Two sidekick models, each with and without the `strong` blocks (G3) | The kept sample tasks if the floor was met in C1, else multi-step | The difference between the two models' paired differences in cost per task. The `strong` model's own paired difference is the second, fixed check | $300 |
 
 **Total eval spend.** The image check and C1 to C7 come to $1,065 at their ceilings. That is a sum of ceilings, not a forecast. The only measured cost is the lead-alone mean of $0.245 per task; what a delegated or multi-step task costs is not known. Worst case without ceilings, at a $10 task budget, C1 alone is 270 runs and $2,700, which is why `compare` requires a ceiling. Each comparison is a separate decision for the owner.
 
@@ -153,13 +158,15 @@ The counts come from one place. `fusor stats` gains a `delegation` object with t
 - 12 local tasks (`evals/README.md:100-119`) of 3 to 5 steps each, in one repository whose licence allows it.
 - It is committed, with its hash recorded, before any feature it judges is built. A task set written after a feature would be fitted to it.
 - It is written by this project, by people who know the designs. That is a selection bias the commit order reduces and does not remove.
-- 12 tasks show gross effects only. A result counts when the primary metric's interval excludes zero, the sign is the same in every repeat, and at least 9 of the 12 tasks move the same way. A feature that does not clear that stays opt-in. It is not called harmful or helpful.
+- 12 tasks show gross effects only. A gross effect is: the primary metric's interval excludes zero, the sign is the same in every repeat, and at least 9 of the 12 tasks move that way. A feature becomes a default only on a gross effect in the better direction, with no gross loss in resolved tasks. A gross effect in the worse direction is reported as a loss. Anything less stays opt-in and is not called harmful or helpful.
 
-**Comparing prompt variants.** Build both binaries of a variant from its commit: the host binary and the container binary. An arm names both, and the task images run `container_fusor_bin` (`runner.rs:859`). Before the first task, the runner asks both binaries of each arm for their commit, as it asks one today (`fusor --version`, `runner.rs:490-496`), and stops if they differ, or if two arms that should differ report the same commit. Each row records `fusor_git_sha` (`results.rs:38`). A variant is compared with the arm it changes, never with a run from another day.
+**Comparing prompt variants.** Both variants are built from the same code, the code that has the eval arm, the seed flag and the new counts. They differ in the prompt files alone. The variant under test is a commit. Its baseline is a second commit made from it whose only change is the prompt files, and the test that pins their bytes, restored to the earlier text. An older binary is never an arm: it could not take the seed flag or produce the counts. `fusor --version` gains a hash of the compiled prompt files. `arms.json` records both commits, both prompt hashes and the list of files that differ between them.
+
+Build both binaries of each variant from its commit: the host binary and the container binary. An arm names both, and the task images run `container_fusor_bin` (`runner.rs:859`). Before the first task, the runner asks both binaries of each arm for their commit and prompt hash, as it asks one for its commit today (`fusor --version`, `runner.rs:490-496`), and stops if they differ, or if two arms that should differ report the same prompt hash. Each row records `fusor_git_sha` (`results.rs:38`). A variant is compared with the arm it changes, never with a run from another day.
 
 **What is written to `evals/results`.** One directory per comparison, `evals/results/YYYY-MM-DD-<name>/`:
 
-- `arms.json`, with the primary metric, each binary's version and commit, the kept task list and the manifest's hash, the seeds, the repeat count and the host architecture;
+- `arms.json`, with the primary metric, each binary's version, commit and prompt hash, the kept task list and the manifest's hash, the seeds, the repeat count and the host architecture;
 - `<arm>/results.jsonl` and `<arm>/summary.json`, one row per task and repeat;
 - `compare.json`: for each pair of arms, the primary metric's paired difference with its interval, the four resolve counts per repeat, cost per resolved task, and the delegation counts or "too few to measure";
 - `calibration.json`: the two figures described below, or `null` for each one under the floor.
@@ -175,12 +182,12 @@ Logs are not committed. They hold code from the task repositories.
 
 **Calibrating the two figures.** Both are delegation figures, so both obey the floor.
 
-- **Hand-off cost.** `calibration.json` gives the median and the 10th to 90th percentile range of `handoff_lead_turns` across runs that delegated. The range is narrow when its 90th percentile is no more than twice its 10th. The line in `delegation.md` is then rewritten: with the measured median if the range is narrow, or with no figure ("a short step is cheaper done yourself") if it is wide or under the floor. Until then the line stays as it is and this spec records that it is modelled.
-- **Lead-alone ratio.** For each task that delegated, the ratio of the lead-only arm's cost to the delegated arm's cost. `calibration.json` gives the median ratio and its bootstrap 90% interval, with the pair, level, commit, prompt hash, date, task set and the count of tasks that delegated. B4 says what the cost report may do with it.
+- **Hand-off cost.** `calibration.json` gives the median and the 10th to 90th percentile range of `handoff_lead_turns` across runs that attempted delegation, failed ones included. The range is narrow when its 90th percentile is no more than twice its 10th. The line in `delegation.md` is then rewritten: with the measured median if the range is narrow, or with no figure ("a short step is cheaper done yourself") if it is wide or under the floor. Until then the line stays as it is and this spec records that it is modelled.
+- **Lead-alone ratio.** For each task where delegation was attempted, whether or not it delivered, the ratio of the lead-only arm's cost to the delegated arm's cost. `calibration.json` gives the median ratio and its bootstrap 90% interval, with the pair, level, commit, prompt hash, date, task set and the count of those tasks. B4 says what the cost report may do with it.
 
 **Wording rules for any claim made from results.**
 
-1. Name the pair, the level, the Fusor commit, the date, the task set, the task count and the repeat count.
+1. Name the pair, the level, the Fusor commit, the date, the task set, the task count and the repeat count. When the image check left repositories out, say how many tasks were kept and that the rest could not run a hand-off at all.
 2. Give the figure with its interval. Never write "up to".
 3. Say "on this sample" in the same sentence. Never extend a result to other pairs, other task sets or a person's own sessions.
 4. Give cost and resolve rate together, never one without the other.
@@ -198,7 +205,7 @@ New optional fields on the result row. `evals/tally.py` reads `results.jsonl` an
 ### Failure modes
 
 - A task's checkouts may not fit in a container: a task needs 5 GiB free to start (`limits.rs:58-59`, `:96`). The image check finds this before the paired run.
-- A provider outage halfway makes arms unequal. The interleaved order limits it; a repeat with more than a fifth of its rows carrying an `error_class` is marked invalid and not compared.
+- A provider outage halfway makes arms unequal. The interleaved order limits it; a repeat is marked invalid, in every arm at once, only when more than a fifth of its rows carry an error class that names a provider outage. Any other error is a failed run: it stays in, as unresolved and at its cost. `compare.json` gives the error rows per arm and class, so an arm that fails more often cannot hide it. The plan confirms the classes.
 - The delegated arm may hold a landing where the lead-only arm would have written the file. That shows as a lower resolve rate and is reported, not hidden.
 - Only one provider path has run against a live key (`README.md:233`). The first paired run uses a sidekick on that path.
 - **The lead's side is measured and not changed.** The article also describes a lead that manages too closely and redoes work. This spec adds no mechanism for it. `lead_rereads` and `lead_tokens_before_first_brief` record it, so a later variant has something to be judged by.
@@ -335,7 +342,12 @@ A repository's settings cannot set it, and neither can a profile. The resolved t
 
 **A sidekick change mid-session.** The sidekick's block follows the new model at once, since each attempt builds its own prompt. The lead's block is fixed when the session starts and stays for the session's life, because changing it would rewrite the lead's whole cached history. `/status` says when the two differ: `brief guidance: standard (the sidekick is now strong)`. How the lead's system blocks could be swapped at a compaction was not read and is not designed.
 
-**The shipping rule.** No `strong` block ships, and no model is marked `strong`, until C7 shows that the two sidekick models respond differently: the interval of the difference between their paired differences excludes zero. A sample of 30 tasks, or a set of 12, will seldom show that. If it does not, the tier is not built. Any block that helped both models may then go into the one prompt for everyone, after its own comparison.
+**The shipping rule.** No `strong` block ships, and no model is marked `strong`, until C7 shows both of these:
+
+1. The two sidekick models respond differently: the interval of the difference between their paired differences excludes zero.
+2. The blocks help the model that would be marked `strong`. That model's own paired difference in cost per task, with the blocks against without, excludes zero in the better direction, with the same sign in every repeat and no gross loss in resolved tasks.
+
+The first alone is not enough: both models could get worse by different amounts and still differ. A sample of 30 tasks, or a set of 12, will seldom show both. If it does not, the tier is not built. Any block that helped both models may then go into the one prompt for everyone, after its own comparison.
 
 **The second model.** C7 needs two sidekick models. Only one provider path has run live (`README.md:233`). The default second model is `claude-sonnet-5-5`, on that path. See proposal 10.
 
@@ -364,7 +376,7 @@ About 1,100 lines in two pull requests: the table, its sources and the setting (
 
 ## G4. Three wording changes
 
-These change only text in `crates/fusor-agent/prompts/delegation.md`. They may be built before G1. Each changes the lead's cached prefix once, on upgrade, and each needs the pinned-bytes test updated (`launch.rs:2480`). C1 compares the three together against the commit before; it cannot tell them apart.
+These change only text in `crates/fusor-agent/prompts/delegation.md`. They may be built before G1. Each changes the lead's cached prefix once, on upgrade, and each needs the pinned-bytes test updated (`launch.rs:2480`). C1 compares the three together against the earlier text, built on the same code (see "Comparing prompt variants"); it cannot tell them apart.
 
 ### (a) What a brief must contain
 
@@ -609,19 +621,19 @@ About 1,100 lines, one pull request. Depends on the multi-step set to be judged.
 
 **No arithmetic on a person's session.** G1's wording rule 3 forbids extending a result to a person's own sessions. So the report never multiplies a session's cost by a sample figure, and never prints a dollar range for the session. `lead_only_range_usd` stays `null` and is documented as never set. The spread of a ratio across the sample's tasks is not an interval for one session's total, and a dollar range above the session's cost would read as a saving nobody measured.
 
-**What it shows instead.** The sample's own result, as a ratio, from G1's `calibration.json`: the median over tasks that delegated of lead-alone cost divided by delegated cost, with its bootstrap 90% interval. A release embeds the calibration files chosen for it, as the price table is embedded (`pricing.rs:26`). A new field, `lead_only_sample`, holds `low`, `high` and `basis`.
+**What it shows instead.** The sample's own result, as a ratio, from G1's `calibration.json`: the median, over tasks where delegation was attempted, of lead-alone cost divided by delegated cost, with its bootstrap 90% interval. A release embeds the calibration files chosen for it, as the price table is embedded (`pricing.rs:26`). A new field, `lead_only_sample`, holds `low`, `high` and `basis`.
 
 **When the line appears.** All of these must hold. Otherwise the field is `null` and the text report prints nothing.
 
 - The session delegated at least one step.
 - An embedded calibration exists for exactly this lead, this sidekick and this level.
-- That calibration met G1's floor: at least 10 tasks delegated.
+- That calibration met G1's floor: delegation was attempted on at least 10 tasks. Runs whose hand-offs all failed are in the ratio.
 - The running binary's prompt hash equals the hash the calibration recorded. The hash covers every compiled prompt file and the profile's version. A version number is not enough: a prompt may change inside one minor version.
 - The session used one pair throughout.
 
 **What it may say.** An example, with every figure made up for illustration:
 
-> On Fusor's sample, lead alone cost 0.8 to 1.6 times what this pair cost. Basis: 14 tasks that delegated, 3 repeats, this pair at standard, this build's prompts. The sample does not show that either is cheaper. This says nothing about your session.
+> On Fusor's sample, lead alone cost 0.8 to 1.6 times what this pair cost. Basis: 14 tasks where delegation was tried, 3 repeats, this pair at standard, this build's prompts. The sample does not show that either is cheaper. This says nothing about your session.
 
 The sentence "The sample does not show that either is cheaper" is printed whenever the interval includes 1.
 
@@ -695,7 +707,7 @@ Each step is usable without the ones after it. Sizes count code and tests and in
 
 | Step | Item | Lines | Pull requests | Why here |
 |---|---|---|---|---|
-| 1 | G4, the three wording changes | 150 | 1 | The cheapest change. Built first so the first paired run measures the prompt that will ship |
+| 1 | G4, the three wording changes | 150 | 1 | The cheapest change. Built first so the prompt that ships is the one measured. C1's baseline arm is not an older binary: it is the measured code with only the prompt files restored |
 | 2 | G1, the delegated arm | 3,900 | 3 | Nothing else in this spec may claim a benefit without it |
 | 3 | The image check, then C1 | 100 | 1 | A gate: no paired run until the delegated arm is shown to delegate inside the images |
 | 4 | The multi-step task set | 1,200 | 1 | Committed before any feature it judges is built |
@@ -705,7 +717,7 @@ Each step is usable without the ones after it. Sizes count code and tests and in
 | 8 | B2, lead effort by turn type | 900 | 1 | Needs one live check of the cache first |
 | 9 | B4, the sample's lead-alone line | 700 | 1 | Only if C1's delegation figures met the floor |
 | 10 | B1, two sidekicks | 3,300 | 3 | The most new failure modes, and the ports question is open |
-| 11 | G3, the tier | 1,100 | 2 | Only if C7 shows two models respond differently. It may never be built |
+| 11 | G3, the tier | 1,100 | 2 | Only if C7 shows two models respond differently and the `strong` one improves. It may never be built |
 
 G5 is not in the table: it has its own plan, and step 5 follows its part 3e.
 
@@ -739,14 +751,14 @@ Answer by number. Each has a default, which is what gets built if there is no an
 2. **The eval permission profile.** Default: add allow rules for `cd` and for the task images' own interpreter and test runner by full path, so an acceptance command written that way is admitted, and re-run the lead-only arm under the same profile. Alternative: keep the profile as it is. Briefs with such commands are then refused, and the delegated arm mostly measures the lead alone.
 3. **The image check as a gate.** Default: one delegated task per repository before any paired run; repositories that cannot admit, gate and merge a task are left out of both arms; under 15 kept tasks, no paired run on the sample. Alternative: run all 30 and report `briefs_refused`. That costs less up front and risks a comparison that says nothing about delegation.
 4. **Repeats, ceilings and total spend.** Default: 3 repeats per arm, a $10 task budget, the ceilings in G1's table, $1,065 in all if every comparison runs to its ceiling. Alternative: 1 repeat and a third of each ceiling, which shows only gross problems and cannot check that a sign holds across repeats.
-5. **The floor for delegation figures.** Default: at least 10 tasks that delegated in two of three repeats, else "too few to measure". Alternative: 15, which is safer and more likely to leave the hand-off figure and the lead-alone line empty.
+5. **The floor for delegation figures.** Default: delegation attempted on at least 10 tasks, in two of three repeats, else "too few to measure"; a run whose hand-offs all failed counts and is never dropped. Alternative: 15, which is safer and more likely to leave the hand-off figure and the lead-alone line empty.
 6. **The multi-step task set.** Default: 12 local tasks of 3 to 5 steps in one repository, committed before step 5, read for gross effects only. Alternative: no such set. Then G2 part 2, B1, B2 and B3 cannot be judged and stay off or unbuilt.
 7. **The hand-off figure in the lead's prompt.** Default: leave "about six turns" until G1 measures it, then replace it with the measured median or with no figure. Alternative: remove the figure now, in G4's pull request, because it is unmeasured.
 8. **What is carried between tasks.** Default: runtime-built step notes (G2 part 2), and the thread only as a later design. Alternative A: part 1 alone, and no notes. Alternative B: design the thread now with its six prerequisites, at 5,000 lines or more before anything measures it.
 9. **Step notes default.** Default: off behind a flag until C4 shows a gross effect. Alternative: on once built, since the notes hold only names and commands. That breaks the rule that nothing claiming a benefit ships on unmeasured.
 10. **The second sidekick model for the tier comparison.** Default: `claude-sonnet-5-5`, on the path that has run live. Alternative: `gpt-6-luna`, after that path has had a live run outside an eval.
 11. **Where the tier lives.** Default: a small embedded table of its own, model id to tier. Alternative: `sidekick_tier` on the price row, with two fixes: an older build refuses a person's price file that names it, and a person's row must keep the built-in tier when it does not name one.
-12. **The tier's shipping rule.** Default: no `strong` text ships until C7 shows the two models respond differently; expect that it will not, and that the tier is not built. Alternative: ship the `strong` pushback block for one model once a comparison on that model alone shows its primary metric improve.
+12. **The tier's shipping rule.** Default: no `strong` text ships until C7 shows both that the two models respond differently and that the model marked `strong` improves on the primary metric with the blocks; expect that it will not, and that the tier is not built. Alternative: ship the `strong` pushback block for one model once a comparison on that model alone shows its primary metric improve.
 13. **Two sidekicks.** Default: build B1 last, with a default of 1, an opt-in of 2 and no higher. Alternative: do not build B1 until a person asks for it or a comparison shows wall time is the complaint.
 14. **Lead effort table.** Default: ship the mechanism with today's efforts and test "review one level lower" in C5. Alternative: ship the lower review effort at once at the Standard level, unmeasured.
 15. **Journal notes.** Default: within one session only, no file, off until C3. Alternative: also record rows per repository under the Fusor home now, accepting a migration when the memory system arrives and that no eval can judge it.
