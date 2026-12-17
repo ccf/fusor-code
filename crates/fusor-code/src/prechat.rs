@@ -42,8 +42,10 @@ impl Signals {
 }
 
 impl Prechat {
-    /// Register both signals before returning. Tokio keeps its handlers installed,
+    /// Register the signals before returning. Tokio keeps its handlers installed,
     /// so there must be a listener even between prompts and during blocking work.
+    /// A hangup while a chat owns the terminal is left to the chat, which ends when
+    /// its terminal closes.
     pub(crate) fn new() -> io::Result<Self> {
         let signals = Signals {
             armed: Arc::new(AtomicBool::new(true)),
@@ -51,17 +53,29 @@ impl Prechat {
         };
         let mut int = signal(SignalKind::interrupt())?;
         let mut term = signal(SignalKind::terminate())?;
+        let mut hup = signal(SignalKind::hangup())?;
         let listener = signals.clone();
         tokio::spawn(async move {
             loop {
-                tokio::select! {
-                    _ = int.recv() => {}
-                    _ = term.recv() => {}
-                }
+                // A shell reports a death by signal as 128 plus the signal's number.
+                let code = tokio::select! {
+                    _ = int.recv() => i32::from(exit::INTERRUPTED),
+                    _ = term.recv() => i32::from(exit::INTERRUPTED),
+                    _ = hup.recv() => 128 + 1,
+                };
                 if listener.armed.load(Ordering::Acquire) {
+                    // The rig holds the listener here, so a launch that should end by
+                    // itself after Ctrl+C at a prompt is seen to print nothing more.
+                    #[cfg(all(feature = "test-rig", debug_assertions))]
+                    if let Some(ms) = std::env::var("FUSOR_RIG_HOLD_AT_SIGNAL_MS")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
                     fusor_tui::restore_terminal();
                     let _ = listener.restore();
-                    std::process::exit(i32::from(exit::INTERRUPTED));
+                    std::process::exit(code);
                 }
             }
         });
@@ -126,6 +140,7 @@ impl Prechat {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
         if let Err(e) = tcflush(io::stdin(), QueueSelector::IFlush) {
+            let _ = self.signals.restore();
             eprintln!("fusor: cannot clear terminal input: {e}");
             std::process::exit(i32::from(exit::FAILED));
         }
@@ -144,5 +159,14 @@ impl Prechat {
 
     pub(crate) fn take_back(&self) {
         self.signals.armed.store(true, Ordering::Release);
+    }
+}
+
+/// Every way out of the interactive process that returns or unwinds passes here, so no
+/// exit leaves echo off or the suspend and quit keys disabled, whichever question or
+/// prompt was the last. The listener covers the exits that a signal makes.
+impl Drop for Prechat {
+    fn drop(&mut self) {
+        let _ = self.signals.restore();
     }
 }

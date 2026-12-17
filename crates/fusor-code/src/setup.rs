@@ -92,8 +92,15 @@ fn ask_at_launch(prompt: &str) -> Result<Option<String>, u8> {
         eprintln!("fusor: cannot open the terminal to ask for a key: {e}");
         return Err(exit::USAGE);
     }
+    read_at_launch(|| rpassword::prompt_password(prompt))
+}
+
+/// What one hidden read, repeated while a signal cuts it short, means to the key step.
+pub(crate) fn read_at_launch(
+    mut read: impl FnMut() -> io::Result<String>,
+) -> Result<Option<String>, u8> {
     loop {
-        return match rpassword::prompt_password(prompt) {
+        return match read() {
             Ok(line) => {
                 let key = line.trim();
                 Ok((!key.is_empty()).then(|| key.to_owned()))
