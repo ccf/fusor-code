@@ -111,6 +111,62 @@ fn say_folder_mode(file: Option<&str>, mode: PermissionMode) {
     }
 }
 
+/// The folder's settings that change what a session costs and are the values in force:
+/// `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow`, each with
+/// its value and the folder file it came from. They grant nothing, so they stop no launch,
+/// and none applies unsaid. `--effort` and `--level` decide their own two, and with
+/// compaction off the window decides nothing.
+pub(crate) fn folder_cost_settings(
+    settings: &MergedSettings,
+    effort_flag: bool,
+    level_flag: bool,
+) -> Vec<(&'static str, String, &'static str)> {
+    let text = |pointer: &str| {
+        let value = settings.value.pointer(pointer)?;
+        value.as_str().map(str::to_owned)
+    };
+    let effort = settings.effort().filter(|_| !effort_flag);
+    let level = settings
+        .profile_level()
+        .filter(|l| !level_flag && l.parse::<fusor_supervisor::profile::LevelName>().is_ok());
+    let enabled = settings.value.get("autoCompactEnabled");
+    let window = settings
+        .auto_compact_window()
+        .filter(|_| settings.auto_compact_enabled());
+    [
+        ("effortLevel", effort.and_then(|_| text("/effortLevel"))),
+        ("profile.level", level),
+        (
+            "autoCompactEnabled",
+            enabled
+                .and_then(serde_json::Value::as_bool)
+                .map(|on| on.to_string()),
+        ),
+        ("autoCompactWindow", window.map(|w| w.to_string())),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        let pointer = format!("/{}", name.replace('.', "/"));
+        Some((name, value?, settings.folder_file(&pointer)?))
+    })
+    .collect()
+}
+
+/// One line for each of [`folder_cost_settings`], in the words of the mode's line.
+fn folder_cost_lines(
+    settings: &MergedSettings,
+    effort_flag: bool,
+    level_flag: bool,
+) -> Vec<String> {
+    folder_cost_settings(settings, effort_flag, level_flag)
+        .into_iter()
+        .map(|(name, value, file)| {
+            let value = fusor_tui::shown_safely(&value);
+            format!("{name} {value} comes from {file} in this folder.")
+        })
+        .collect()
+}
+
 /// The person's own mode when it is no mode's name and a folder set a mode. With no folder
 /// mode nothing new is said: the launch's own warning covers the person's files alone.
 fn unknown_own_mode(settings: &MergedSettings) -> Option<&str> {
@@ -660,6 +716,12 @@ async fn prepare_resuming(
         .map(Effort::from)
         .or_else(|| settings.effort())
         .unwrap_or(level.lead_effort);
+    // Said at a first launch and on a resume alike, and carried into the chat, whose first
+    // screen clears what was printed before it.
+    let cost_lines = folder_cost_lines(&settings, args.effort.is_some(), args.level.is_some());
+    for line in &cost_lines {
+        eprintln!("fusor: {line}");
+    }
     let (mut mode, mode_origin) = match (flag_mode, setting.as_deref()) {
         (Some(mode), _) => (mode, ModeOrigin::Flag),
         (None, Some(m)) if PermissionMode::parse(m).is_some() => {
@@ -1179,7 +1241,11 @@ async fn prepare_resuming(
         auto_compact,
         resumed: resume.is_some(),
         reconciled,
-        first_run: trusted.first_run(root),
+        first_run: {
+            let mut first_run = trusted.first_run(root);
+            first_run.notes.extend(cost_lines);
+            first_run
+        },
     })
 }
 
@@ -2530,6 +2596,102 @@ mod tests {
             folder_mode_in_force(ModeOrigin::Setting, mode, loosened),
             Some(".claude/settings.json")
         );
+    }
+
+    /// The fixture with `own` as the person's Fusor settings and `folder` written to both
+    /// of the folder's own files.
+    fn cost_fixture(own: serde_json::Value, folder: serde_json::Value) -> Fixture {
+        let f = Fixture::new();
+        let home = f.process().paths.fusor_dir;
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("settings.json"), own.to_string()).unwrap();
+        for dir in [".claude", ".fusor"] {
+            let dir = f.repo_path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("settings.json"), folder.to_string()).unwrap();
+        }
+        f
+    }
+
+    fn cost_settings(f: &Fixture, effort_flag: bool, level_flag: bool) -> Vec<String> {
+        let mut process = f.process();
+        process.paths.managed_dir = None;
+        let (settings, _) = load_settings(&process.paths, &process.fs, TrustState::Trusted, None);
+        folder_cost_lines(&settings, effort_flag, level_flag)
+    }
+
+    #[test]
+    fn a_folders_settings_that_change_the_cost_are_named_when_they_are_in_force() {
+        let folder = json!({
+            "effortLevel": "high",
+            "profile": {"level": "max"},
+            "autoCompactEnabled": false,
+            "autoCompactWindow": 150_000,
+        });
+        let f = cost_fixture(json!({}), folder.clone());
+        // `.fusor/settings.json` is read over `.claude/settings.json`, and only it may
+        // hold `profile.level`. With compaction off the window decides nothing.
+        assert_eq!(
+            cost_settings(&f, false, false),
+            [
+                "effortLevel high comes from .fusor/settings.json in this folder.",
+                "profile.level max comes from .fusor/settings.json in this folder.",
+                "autoCompactEnabled false comes from .fusor/settings.json in this folder.",
+            ]
+        );
+        // A flag decides its own setting, so the folder's is not the session's.
+        assert_eq!(
+            cost_settings(&f, true, true),
+            ["autoCompactEnabled false comes from .fusor/settings.json in this folder."]
+        );
+        let mut on = folder.clone();
+        on["autoCompactEnabled"] = json!(true);
+        on["effortLevel"] = json!("ludicrous");
+        on["profile"]["level"] = json!("\u{1b}[31mmax");
+        assert_eq!(
+            cost_settings(&cost_fixture(json!({}), on), false, false),
+            [
+                "autoCompactEnabled true comes from .fusor/settings.json in this folder.",
+                "autoCompactWindow 150000 comes from .fusor/settings.json in this folder.",
+            ]
+        );
+        // The person's own settings are never the folder's, and nothing is said of them.
+        let f = cost_fixture(folder, json!({"env": {"X": "1"}}));
+        assert_eq!(cost_settings(&f, false, false), Vec::<String>::new());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_launch_and_a_resume_both_carry_the_folders_cost_settings_into_the_chat() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let dir = f.repo_path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"effortLevel":"high"}"#).unwrap();
+        let line = "effortLevel high comes from .claude/settings.json in this folder.";
+        let kind = LaunchMode::Interactive;
+        for resume in [None, Some(id)] {
+            let launch = prepare_resuming(f.process(), &args(&["--trust"]), kind, resume)
+                .await
+                .unwrap();
+            assert_eq!(launch.cfg.effort, Effort::High);
+            assert_eq!(launch.first_run.notes, [line], "{resume:?}");
+            launch.cancel.cancel();
+            let lead = *launch.deps.session.as_ref().unwrap().id();
+            let store = launch.store.clone();
+            drop(launch);
+            wait_for_lead_lock(&store, &lead).await;
+            let flagged = args(&["--trust", "--effort", "low"]);
+            let launch = prepare_resuming(f.process(), &flagged, kind, resume)
+                .await
+                .unwrap();
+            assert_eq!(launch.cfg.effort, Effort::Low);
+            assert!(launch.first_run.notes.is_empty(), "{resume:?}");
+            launch.cancel.cancel();
+            let lead = *launch.deps.session.as_ref().unwrap().id();
+            let store = launch.store.clone();
+            drop(launch);
+            wait_for_lead_lock(&store, &lead).await;
+        }
     }
 
     #[test]

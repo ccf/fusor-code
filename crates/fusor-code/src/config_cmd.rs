@@ -8,7 +8,7 @@ use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, lo
 use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
-use crate::launch::{folder_loosened_mode, settings_mode};
+use crate::launch::{folder_cost_settings, folder_loosened_mode, settings_mode};
 use crate::{Launch, exit, headless, stats, trust_cmd};
 
 pub fn run(as_json: bool) -> u8 {
@@ -38,6 +38,7 @@ pub fn run(as_json: bool) -> u8 {
         });
     }
     let folder_mode = folder_loosened_mode(&settings);
+    let folder_cost = folder_cost_settings(&settings, false, false);
     let policy = Policy::from_settings(
         &settings.permissions(),
         PermissionMode::from_setting(mode.as_deref()),
@@ -107,6 +108,12 @@ pub fn run(as_json: bool) -> u8 {
         doc["folder_mode"] = json!(
             folder_mode.map(|(file, mode)| json!({"file": root.join(file), "mode": mode.name()}))
         );
+        doc["folder_cost_settings"] = folder_cost
+            .iter()
+            .map(|(name, value, file)| {
+                json!({"setting": name, "value": value, "file": root.join(file)})
+            })
+            .collect();
         doc["trust_error"] = json!(trust_error);
         println!("{}", printed_json(&doc));
     } else {
@@ -136,6 +143,9 @@ pub fn run(as_json: bool) -> u8 {
                 "Permission mode: {}, from {file} in this folder",
                 mode.name()
             );
+        }
+        for (name, value, file) in &folder_cost {
+            println!("{name}: {}, from {file} in this folder", safe(value));
         }
         if let Some((file, note)) = &unsupported_model {
             println!(

@@ -604,7 +604,8 @@ impl MergedSettings {
         self.own_model.as_ref().map(|(_, file)| file.as_path())
     }
 
-    fn folder_file(&self, pointer: &str) -> Option<&'static str> {
+    /// The folder file that supplied the merged value at `pointer`, if one of them did.
+    pub fn folder_file(&self, pointer: &str) -> Option<&'static str> {
         let (scope, _) = self.sources.get(pointer)?;
         PROJECT_SETTINGS_FILES
             .iter()
