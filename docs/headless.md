@@ -106,6 +106,21 @@ Other flags that matter for an unattended run:
 
   A run whose settings files do not change behaves as before. A project
   trusted with `fusor trust` is not checked.
+- Use `--trust PATH` or `--trust=PATH` to check which project a script runs
+  in. PATH must resolve to the project root or an ancestor other than
+  your home directory, its parents or `/`. A mismatch or missing path
+  exits 2. The grant still covers only the project's tree for this run.
+- `fusor trust --list` prints one line per saved path, with its coverage
+  and a `missing`, `new rules` or `unreadable` label when applicable.
+  `fusor trust --forget [DIR]` removes the entries for DIR and for the
+  project that holds it, defaulting to the working directory, and prints one
+  line for each: `Forgot PATH.` or `PATH was not remembered.` It exits 0
+  either way. A grant on a parent directory still applies, and is named.
+- A `~/.fusor` that group or others can write, and that holds no `trust.json`,
+  no longer stops a run. The run says one `fusor: warning:` line on stderr
+  first, with the directory, its mode and `chmod 700`; exit codes are
+  unchanged. Once the directory holds a `trust.json`, the run stops with
+  exit 3 as before.
 - `fusor -p PROMPT --no-trust` runs the lead alone, even in a trusted project.
   Fusor skips the project's settings and instructions and runs no git command
   at launch. Your own settings and instructions still apply. The lead can

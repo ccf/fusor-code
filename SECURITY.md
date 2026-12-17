@@ -108,6 +108,25 @@ directory and its subfolders on future runs without checking for new rules.
   `autoCompactEnabled` and `autoCompactWindow` can raise what a session costs.
   They apply without a question, and Fusor names each one in use at launch and
   when the chat opens, as it does a permission mode taken from the project.
+- `fusor trust --list` shows what is saved, and `fusor trust --forget [DIR]`
+  removes the entry for DIR and for the project that holds it. Known limits of
+  the trust file:
+  - A Fusor build before this one ignores the `folders` records in
+    `trust.json` and drops them the next time it writes the file. It takes no
+    lock, so a write of its own beside this build's can lose one of the two
+    changes, and it can write back an entry that `--forget` removed. Do not
+    run an older build beside this one while you change what is trusted.
+  - Fusor refuses a `~/.fusor`, `trust.json` or `trust.lock` that the mode
+    bits let others change, or that another user owns. It does not read ACLs:
+    an ACL that grants another user write access is not noticed.
+  - A `~/.fusor` that others can write and that holds no `trust.json` does not
+    stop a launch. Nothing is trusted from it, but your settings are read from
+    it, a provider's base URL included, so another user could change where
+    your code is sent. Each launch warns with the directory, its mode and
+    `chmod 700`. Fix it when you see the line.
+  - A key that appears twice in a hand-edited `trust.json` is read as its last
+    value. Only two spellings of one folder path (`/a/b` and `/a/b/`) are
+    refused.
 - Trust survives branch changes. Check project permission rules, instructions
   and scripts before granting trust and after switching branches.
 - Files and tool output can mislead a model through prompt injection. The

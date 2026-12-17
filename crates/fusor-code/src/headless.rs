@@ -423,9 +423,9 @@ pub struct RunArgs {
     /// A settings file applied over user and project settings.
     #[arg(long, value_name = "FILE")]
     pub(crate) settings: Option<PathBuf>,
-    /// Trust the project for this run only, without recording it.
-    #[arg(long)]
-    pub(crate) trust: bool,
+    /// Trust the project for this run only. PATH can name the project or a parent.
+    #[arg(long, value_name = "PATH", num_args = 0..=1)]
+    pub(crate) trust: Option<Option<PathBuf>>,
     /// Run the lead alone without this folder's settings or instructions, even if trusted.
     #[arg(long, conflicts_with = "trust")]
     pub(crate) no_trust: bool,

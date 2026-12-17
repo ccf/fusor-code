@@ -1716,3 +1716,664 @@ fn a_folders_links_cannot_lead_a_persons_imports_out_without_the_folders_files()
     }
     assert!(!stderr.contains("It was not read"), "{stderr}");
 }
+
+#[test]
+fn a_writable_home_without_a_trust_file_allows_launch_but_refuses_writes_with_a_fix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let home = env.fusor_dir();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o775)).unwrap();
+    let run = || {
+        env.fusor()
+            .args(["-p", PROMPT, "--no-delegate"])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(err.contains("is not trusted"), "{err}");
+    assert!(!err.contains("others can write"), "{err}");
+    assert_eq!(count(&err, &open_home_line(&home, 0o775)), 1, "{err}");
+
+    let check = |out: std::process::Output, code| {
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        for part in [
+            "has mode 775, which others can write",
+            "mode 700",
+            "--trust",
+            "--no-trust",
+        ] {
+            assert!(err.contains(part), "{err}");
+        }
+    };
+    check(env.fusor().arg("trust").output().unwrap(), 1);
+    assert!(!home.join("trust.lock").exists());
+    assert!(!home.join("trust.json").exists());
+    fs::write(home.join("trust.json"), "{}").unwrap();
+    check(run(), 3);
+    assert!(env.requests().is_empty());
+}
+
+/// What a launch says of a Fusor home that others can write.
+fn open_home_line(home: &std::path::Path, mode: u32) -> String {
+    format!(
+        "fusor: warning: other users can write {h} (mode {mode:o}), where your settings and \
+         keys are read from; run `chmod 700 {h}`.",
+        h = home.display()
+    )
+}
+
+#[test]
+fn a_fusor_home_others_can_write_is_said_at_every_launch_and_stops_none() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let home = env.fusor_dir();
+    let run = |args: &[&str]| {
+        let out = env.fusor().args(args).output().unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+    let trusted = ["-p", PROMPT, "--no-delegate", "--trust"];
+    for mode in [0o775, 0o757, 0o777, 0o720] {
+        fs::set_permissions(&home, fs::Permissions::from_mode(mode)).unwrap();
+        let line = open_home_line(&home, mode);
+        // A run, a refusal and a usage error: the line is first, and the codes are as ever.
+        for (args, code) in [
+            (&trusted[..], 0),
+            (&trusted[..3], 3),
+            (&trusted[..2], 2),
+            (&["-p", PROMPT, "--continue"], 2),
+        ] {
+            let (got, err) = run(args);
+            assert_eq!(got, Some(code), "{mode:o} {args:?}: {err}");
+            assert!(err.starts_with(&line), "{mode:o} {args:?}: {err}");
+            assert_eq!(count(&err, &line), 1, "{err}");
+        }
+    }
+    // A home that is the person's alone, or that others can only read, says nothing.
+    for mode in [0o700, 0o755, 0o750] {
+        fs::set_permissions(&home, fs::Permissions::from_mode(mode)).unwrap();
+        for (args, code) in [(&trusted[..], 0), (&trusted[..3], 3)] {
+            let (got, err) = run(args);
+            assert_eq!(got, Some(code), "{mode:o}: {err}");
+            assert!(!err.contains("warning"), "{mode:o}: {err}");
+        }
+    }
+    // The commands that start no session say nothing of it either.
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o775)).unwrap();
+    let out = env.fusor().args(["trust", "--list"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
+fn a_fusor_home_shown_in_the_warning_is_shown_safely() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let home = env.home.path().join("x\n\x1b[2J");
+    fs::create_dir(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o770)).unwrap();
+    let out = env
+        .fusor()
+        .env("FUSOR_HOME", &home)
+        .args(["-p", PROMPT, "--no-delegate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = String::from_utf8(out.stderr).unwrap();
+    // The name is made safe for the terminal first, then quoted for the shell, so the
+    // command to paste holds no control character and nothing a shell reads.
+    let shown = format!("{}/x??[2J", env.home.path().display());
+    let line = format!(
+        "fusor: warning: other users can write {shown} (mode 770), where your settings and \
+         keys are read from; run `chmod 700 '{shown}'`.\n"
+    );
+    assert!(err.starts_with(&line), "{err}");
+    assert!(!err.contains('\x1b'), "{err:?}");
+
+    // Spaces, quotes and what a shell would run: one quoted word, and pasting it
+    // changes the directory named and runs nothing else.
+    let hostile = env
+        .home
+        .path()
+        .join("my home'; touch INJECTED; $(touch SUB) `touch TICK` #");
+    fs::create_dir(&hostile).unwrap();
+    fs::set_permissions(&hostile, fs::Permissions::from_mode(0o777)).unwrap();
+    let out = env
+        .fusor()
+        .env("FUSOR_HOME", &hostile)
+        .args(["-p", PROMPT, "--no-delegate"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    let first = err.lines().next().unwrap();
+    let command = first
+        .split_once("; run `")
+        .and_then(|(_, rest)| rest.strip_suffix("`."))
+        .unwrap_or_else(|| panic!("{err}"));
+    let scratch = tempfile::tempdir().unwrap();
+    let ran = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(scratch.path())
+        .status()
+        .unwrap();
+    assert!(ran.success(), "{command}");
+    assert_eq!(
+        fs::metadata(&hostile).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::read_dir(scratch.path()).unwrap().count(),
+        0,
+        "{command}"
+    );
+}
+
+/// A hand-written `trust.json`, private whatever the umask.
+fn write_trust(env: &Env, body: &Value) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let file = env.fusor_dir().join("trust.json");
+    fs::write(&file, body.to_string()).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn trust_in(env: &Env, dir: &std::path::Path, args: &[&str]) -> String {
+    let out = env
+        .fusor()
+        .current_dir(dir)
+        .arg("trust")
+        .args(args)
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn forget_removes_a_saved_folder_that_is_no_longer_a_project_root() {
+    let env = Env::new();
+    let top = env.home.path().canonicalize().unwrap().join("work");
+    let (a, p) = (top.join("A"), top.join("A/P"));
+    let file = env.fusor_dir().join("trust.json");
+    let dirs = || json(&fs::read(&file).unwrap())["dirs"].clone();
+    // Once from the folder with no DIR, once from elsewhere by its path.
+    for by_path in [false, true] {
+        fs::create_dir_all(p.join("nested/.git")).unwrap();
+        // No `.git` at or above P, so P is its own project root, and it is what is saved.
+        assert_eq!(
+            trust_in(&env, &p, &[]),
+            format!("Trusted {} and everything below it.\n", p.display())
+        );
+        assert_eq!(dirs(), json!([p]));
+        // A repository appears above it: the project root found from P is now A.
+        fs::create_dir(a.join(".git")).unwrap();
+        let said = if by_path {
+            trust_command(&env, &["--forget", p.to_str().unwrap()])
+        } else {
+            trust_in(&env, &p, &["--forget"])
+        };
+        assert_eq!(
+            said,
+            format!(
+                "{} was not remembered.\nForgot {}.\n",
+                a.display(),
+                p.display()
+            )
+        );
+        assert_eq!(dirs(), json!([]), "everything below P would stay trusted");
+        assert_eq!(trust_command(&env, &["--list"]), "");
+        fs::remove_dir_all(&a).unwrap();
+    }
+    // Both saved: both go, each with its line, and a grant above is still named.
+    fs::create_dir_all(p.join(".claude")).unwrap();
+    fs::create_dir(a.join(".git")).unwrap();
+    let body = json!({"dirs":[top, p, a],"folders":{(p.to_str().unwrap()):{"rules":[]}}});
+    write_trust(&env, &body);
+    assert_eq!(
+        trust_in(&env, &p.join(".claude"), &["--forget", ".."]),
+        format!(
+            "Forgot {a}.\nForgot {p}.\n{a} is still trusted through {top}.\n",
+            a = a.display(),
+            p = p.display(),
+            top = top.display()
+        )
+    );
+    assert_eq!(
+        json(&fs::read(&file).unwrap()),
+        json!({"dirs":[top],"content":{}})
+    );
+    // A grant between the two covers the folder named and not its project root.
+    write_trust(&env, &json!({"dirs":[p]}));
+    assert_eq!(
+        trust_in(&env, &p, &["--forget", ".claude"]),
+        format!(
+            "{a} was not remembered.\n{c} was not remembered.\n{c} is still trusted through {p}.\n",
+            a = a.display(),
+            c = p.join(".claude").display(),
+            p = p.display()
+        )
+    );
+}
+
+#[test]
+fn forget_follows_a_link_before_the_dots_after_it() {
+    let env = Env::new();
+    let root = env.repo_path();
+    // `work/link` points to `other/child`, so `work/link/../gone` is `other/gone`.
+    for dir in ["work/gone/.git", "other/child/sub", "other/gone/.git"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("other/child"), root.join("work/link")).unwrap();
+    let (meant, beside) = (root.join("other/gone"), root.join("work/gone"));
+    let dirs = || json(&fs::read(env.fusor_dir().join("trust.json")).unwrap())["dirs"].clone();
+    let both = |env: &Env| {
+        fs::create_dir_all(meant.join(".git")).unwrap();
+        trust_command(env, &["other/gone"]);
+        trust_command(env, &["work/gone"]);
+        fs::remove_dir_all(&meant).unwrap();
+    };
+    let forgot = format!("Forgot {}.\n", meant.display());
+
+    // The bot's case: the folder beside the link is another folder, and it stays.
+    both(&env);
+    assert_eq!(
+        trust_command(&env, &["--forget", "work/link/../gone"]),
+        forgot
+    );
+    assert_eq!(dirs(), json!([beside]));
+
+    // From a working directory reached through the link, by a relative path.
+    both(&env);
+    let through = root.join("work/link/sub");
+    assert_eq!(
+        trust_in(&env, &through, &["--forget", "../../gone"]),
+        forgot
+    );
+    assert_eq!(dirs(), json!([beside]));
+
+    // Dots after a missing part collapse against it, and one more climbs the part
+    // that exists: `other/gone/x/../..` is `other`, and `work/link/..` after it is too.
+    both(&env);
+    for typed in [
+        "other/gone/x/../../gone",
+        "other/gone/x/y/../../../child/../gone/./z/..",
+        "work/link/../gone/x/../../../work/link/../gone",
+    ] {
+        fs::create_dir_all(meant.join(".git")).unwrap();
+        trust_command(&env, &["other/gone"]);
+        fs::remove_dir_all(&meant).unwrap();
+        assert_eq!(trust_command(&env, &["--forget", typed]), forgot, "{typed}");
+        assert_eq!(dirs(), json!([beside]), "{typed}");
+    }
+    // A link that leads nowhere is a missing part like any other.
+    std::os::unix::fs::symlink(root.join("nowhere"), root.join("work/dangling")).unwrap();
+    assert_eq!(
+        trust_command(&env, &["--forget", "work/dangling/x"]),
+        format!("{}/work/dangling/x was not remembered.\n", root.display())
+    );
+}
+
+#[test]
+fn forget_finds_a_missing_folder_however_its_path_is_typed() {
+    let env = Env::new();
+    let root = env.repo_path();
+    let gone = root.join("sub/gone");
+    fs::create_dir_all(gone.join(".git")).unwrap();
+    let link = env.home.path().join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let file = env.fusor_dir().join("trust.json");
+    let typed = [
+        format!("{}/sub/gone", link.display()),
+        format!("{}/sub/gone/", link.display()),
+        format!("{}/./sub/x/../gone/.", link.display()),
+        "sub/../sub/gone".to_owned(),
+        "./sub/gone/deeper/..".to_owned(),
+    ];
+    for typed in typed {
+        fs::create_dir_all(gone.join(".git")).unwrap();
+        trust_command(&env, &["sub/gone"]);
+        fs::remove_dir_all(&gone).unwrap();
+        assert_eq!(
+            trust_command(&env, &["--forget", &typed]),
+            format!("Forgot {}.\n", gone.display()),
+            "{typed}"
+        );
+        assert_eq!(
+            json(&fs::read(&file).unwrap())["dirs"],
+            json!([]),
+            "{typed}"
+        );
+    }
+    // Nothing stored: the line names the path as it would have been stored.
+    assert_eq!(
+        trust_command(
+            &env,
+            &["--forget", &format!("{}/sub/../none/x", link.display())]
+        ),
+        format!("{}/none/x was not remembered.\n", root.display())
+    );
+}
+
+#[test]
+fn list_marks_a_record_whose_folder_or_settings_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let root = env.repo_path();
+    let base = root.to_str().unwrap();
+    for dir in ["bad", "closed/in", "fine", "more", "tree"] {
+        fs::create_dir_all(root.join(dir).join(".claude")).unwrap();
+    }
+    // Not JSON, so what it holds is not known; with a rule the record lacks beside it,
+    // the new rule is what is said.
+    fs::write(root.join("bad/.claude/settings.json"), "{").unwrap();
+    fs::write(root.join("more/.claude/settings.json"), "{").unwrap();
+    fs::write(
+        root.join("more/.claude/settings.local.json"),
+        r#"{"permissions":{"allow":["Write"]}}"#,
+    )
+    .unwrap();
+    // A tree grant is not checked, so its settings are not read.
+    fs::write(root.join("tree/.claude/settings.json"), "{").unwrap();
+    let record = json!({"rules":[]});
+    let body = json!({"dirs":[root.join("tree"), root.join("closed/in/dir")],"folders":{
+        (format!("{base}/bad")):record, (format!("{base}/closed/in")):record,
+        (format!("{base}/fine")):record, (format!("{base}/more")):record
+    }});
+    write_trust(&env, &body);
+    let closed = root.join("closed");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads through any mode, and then the two are a folder and a missing one.
+    let shut = fs::metadata(closed.join("in")).is_err();
+    let listed = trust_command(&env, &["--list"]);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    let (folder, tree) = if shut {
+        ("  unreadable", "  unreadable")
+    } else {
+        ("", "  missing")
+    };
+    assert_eq!(
+        listed,
+        format!(
+            "{base}/bad  this folder  unreadable\n\
+             {base}/closed/in  this folder{folder}\n\
+             {base}/closed/in/dir  and everything below{tree}\n\
+             {base}/fine  this folder\n\
+             {base}/more  this folder  new rules\n\
+             {base}/tree  and everything below\n"
+        )
+    );
+}
+
+#[test]
+fn a_lock_file_others_can_open_stops_a_write_with_one_line_and_its_fix() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let lock = env.fusor_dir().join("trust.lock");
+    fs::write(&lock, "").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    for args in [&["trust"][..], &["trust", "--forget"]] {
+        let out = env.fusor().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stderr).unwrap(),
+            format!(
+                "fusor: {l} has mode 644, which others can read or write, so nothing was \
+                 written. Make it yours alone (`chmod 600 {l}`), or remove it if no fusor is \
+                 running.\n",
+                l = lock.display()
+            )
+        );
+    }
+    assert!(!env.fusor_dir().join("trust.json").exists());
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    trust_command(&env, &[]);
+}
+
+fn trust_command(env: &Env, args: &[&str]) -> String {
+    let out = env
+        .fusor()
+        .arg("trust")
+        .args(args)
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn fusor_trust_dir_still_covers_the_tree() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let child = env.repo_path().join("nested");
+    fs::create_dir_all(child.join(".git")).unwrap();
+    trust_command(&env, &[env.repo_path().to_str().unwrap()]);
+    let out = env
+        .fusor()
+        .current_dir(child)
+        .args(["-p", PROMPT, "--no-delegate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"hello\n");
+}
+
+#[test]
+fn fusor_trust_records_no_rules() {
+    let env = Env::new();
+    set_in_folder(
+        &env,
+        ".claude/settings.json",
+        "permissions",
+        json!({"allow":["Write"]}),
+    );
+    trust_command(&env, &[]);
+    let file = fs::read(env.fusor_dir().join("trust.json")).unwrap();
+    assert_eq!(json(&file), json!({"dirs":[env.repo_path()], "content":{}}));
+}
+
+#[test]
+fn forget_removes_the_folder_and_says_when_a_parent_still_covers_it() {
+    let env = Env::new();
+    let root = env.repo_path();
+    let nested = root.join("nested");
+    fs::create_dir_all(nested.join(".git")).unwrap();
+    fs::create_dir(nested.join("sub")).unwrap();
+    let file = env.fusor_dir().join("trust.json");
+    let name = nested.to_str().unwrap();
+    write_trust(
+        &env,
+        &json!({"dirs":[root,nested],"folders":{name:{"rules":[]}}}),
+    );
+    let msg = trust_command(&env, &["--forget", "nested/sub"]);
+    assert_eq!(
+        msg,
+        format!(
+            "Forgot {name}.\n{name}/sub was not remembered.\n\
+             {name} is still trusted through {}.\n",
+            root.display()
+        )
+    );
+    assert_eq!(
+        json(&fs::read(file).unwrap()),
+        json!({"dirs":[root], "content":{}})
+    );
+    assert_eq!(
+        trust_command(&env, &["--forget"]),
+        format!("Forgot {}.\n", root.display())
+    );
+    assert_eq!(
+        trust_command(&env, &["--forget"]),
+        format!("{} was not remembered.\n", root.display())
+    );
+}
+
+#[test]
+fn forget_matches_a_path_that_no_longer_exists_as_written() {
+    let env = Env::new();
+    let path = env.repo_path().join("gone");
+    fs::create_dir_all(path.join(".git")).unwrap();
+    fs::create_dir_all(path.join("child/.git")).unwrap();
+    trust_command(&env, &["gone"]);
+    trust_command(&env, &["gone/child"]);
+    fs::remove_dir_all(&path).unwrap();
+    assert_eq!(
+        trust_command(&env, &["--forget", "gone"]),
+        format!("Forgot {}.\n", path.display())
+    );
+    fs::write(&path, "now a file").unwrap();
+    let child = path.join("child");
+    let msg = trust_command(&env, &["--forget", "gone/child"]);
+    assert_eq!(msg, format!("Forgot {}.\n", child.display()));
+    assert_eq!(trust_command(&env, &["--list"]), "");
+}
+
+#[test]
+fn list_marks_a_missing_folder_and_a_folder_with_new_rules() {
+    let env = Env::new();
+    let root = env.repo_path();
+    let base = root.to_str().unwrap();
+    for dir in ["a", "c", "d"] {
+        fs::create_dir_all(root.join(dir).join(".claude")).unwrap();
+        fs::write(
+            root.join(dir).join(".claude/settings.local.json"),
+            r#"{"permissions":{"allow":["Write"]}}"#,
+        )
+        .unwrap();
+    }
+    let body = json!({"dirs":[root.join("a"),root.join("b")],"folders":{
+        (format!("{base}/c")):{"rules":[["allow","Write"]]},
+        (format!("{base}/d")):{"rules":[]}
+    }})
+    .to_string();
+    let file = env.fusor_dir().join("trust.json");
+    write_trust(&env, &serde_json::from_str(&body).unwrap());
+    assert_eq!(
+        trust_command(&env, &["--list"]),
+        format!(
+            "{base}/a  and everything below\n{base}/b  and everything below  missing\n\
+         {base}/c  this folder\n{base}/d  this folder  new rules\n"
+        )
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), body);
+    assert!(!env.fusor_dir().join("trust.lock").exists());
+}
+
+#[test]
+fn list_and_forget_show_hostile_paths_safely_and_never_block_on_settings() {
+    let env = Env::new();
+    let root = env.repo_path();
+    let path = root.join("x\n\x1b[2J\u{202e}");
+    let shown = format!("{}/x??[2J?", root.display());
+    fs::create_dir_all(path.join(".claude")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(path.join(".claude/settings.json"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        path.join(".claude/settings.local.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    let record = json!({"rules":[["allow","\n\x1b[2J"]]});
+    let body = json!({"dirs":[root],"folders":{
+        (root.to_str().unwrap()):record, (path.to_str().unwrap()):record
+    }});
+    write_trust(&env, &body);
+    let listed = trust_command(&env, &["--list"]);
+    assert_eq!(listed.lines().count(), 2);
+    assert!(!listed.contains('\x1b'));
+    trust_command(&env, &["--forget"]);
+    assert_eq!(
+        trust_command(&env, &["--list"]),
+        format!("{shown}  this folder  unreadable\n")
+    );
+    fs::create_dir(path.join(".git")).unwrap();
+    assert_eq!(
+        trust_command(&env, &["--forget", path.to_str().unwrap()]),
+        format!("Forgot {shown}.\n")
+    );
+}
+
+#[test]
+fn list_conflicts_with_a_directory_and_with_forget() {
+    let env = Env::new();
+    for arg in [".", "--forget"] {
+        let out = env.fusor().args(["trust", "--list", arg]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains("cannot be used with")
+        );
+    }
+}
+
+#[test]
+fn trust_with_a_path_must_name_this_folder() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let home = env.home.path().canonicalize().unwrap();
+    let parent = home.join("work");
+    let root = parent.join("project");
+    let sub = root.join("src");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir(&sub).unwrap();
+    fs::create_dir(parent.join("other\n\x1b")).unwrap();
+    std::os::unix::fs::symlink(&root, sub.join("link")).unwrap();
+    let run = |args: &[&str], code| {
+        let out = env
+            .fusor()
+            .current_dir(&sub)
+            .args(["-p", PROMPT, "--no-delegate"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let project = root.to_str().unwrap();
+    for path in [project, "link", "../.."] {
+        let err = run(&["--trust", path], 0);
+        assert!(
+            err.contains(&format!("trusting {project} and everything below it")),
+            "{err}"
+        );
+    }
+    run(&[&format!("--trust={project}")], 0);
+    let sibling = run(&["--trust", "../../other\n\x1b"], 2);
+    assert_eq!(
+        sibling,
+        format!(
+            "fusor: --trust names {}/other??, but this session runs in {project}.\n",
+            parent.display()
+        )
+    );
+    for path in [".", "../../..", "/"] {
+        assert!(run(&["--trust", path], 2).contains("but this session runs in"));
+    }
+    let missing = run(&["--trust", "missing\n"], 2);
+    let error = sub.join("missing\n").canonicalize().unwrap_err();
+    assert_eq!(
+        missing,
+        format!("fusor: {}/missing?: {error}\n", sub.display())
+    );
+    assert_eq!(env.requests().len(), 4);
+    assert!(!env.fusor_dir().join("trust.json").exists());
+}
