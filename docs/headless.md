@@ -131,9 +131,24 @@ Other flags that matter for an unattended run:
   `fusor.delegation`. The project's `.fusorignore` can only hide more paths
   in this run, and your own instruction files that point into the project are
   skipped; each is said in one line on stderr.
-- In an untrusted project `-p` never asks: it prints how to use `fusor trust`,
-  `--trust` or `--no-trust`, and exits 3. An interactive `fusor` whose stderr is
-  not a terminal does the same.
+- In an untrusted project `-p` never asks. It exits 3 with `fusor: PATH is not
+  trusted, and -p never asks. Run fusor trust once, or pass --trust for this
+  run, or --no-trust to run without the folder's files.` In your home
+  directory or above it, where `fusor trust` and `--trust` are both refused,
+  the line names `--no-trust` and starting in a project folder instead. An
+  interactive `fusor` whose stderr is not a terminal exits 3 too.
+- `-p` runs in a folder you remembered from the chat's question (**Yes, trust
+  this folder (remembered)**), as long as its settings hold no allow rule and
+  no looser permission mode beyond the ones you accepted. It writes nothing to
+  `trust.json`: rules the folder dropped stay in the record until an
+  interactive launch removes them. When the settings gained rules, `-p` exits
+  3 with `fusor: the settings in PATH gained rules since you trusted it, and
+  -p never asks. Run fusor there to review them, or pass --trust for this
+  run.` A nested repository and another worktree are separate folders.
+- When `trust.json` cannot be loaded, `-p` and an interactive launch that
+  cannot ask exit 3 with the error, how to mend the file, and `To run once
+  without it, pass --trust, or pass --no-trust to start without this folder's
+  files.`
 - With `-p` and no prompt, the prompt is read from stdin when stdin is not a terminal.
 
 Exit codes: 0 done, 1 failed, 2 usage, 3 untrusted project, 4 paused, 5 turn or

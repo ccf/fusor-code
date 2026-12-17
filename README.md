@@ -87,7 +87,8 @@ To skip project settings and instructions, choose **No, start without this
 folder's files** or run `fusor --no-trust`. The lead works alone and can
 still read files and run approved commands. The last choice is **Quit**.
 
-Fusor checks a remembered folder at launch. If its settings gain rules,
+Fusor checks a remembered folder's allow rules and permission mode at each
+launch; its instruction files are not checked. If its settings gain rules,
 Fusor shows just the new ones and asks again, with no row marked.
 You can remember this version, use it once, skip the folder's files or quit.
 Both Yes answers and `--trust` hold the project to the rules they accepted.
