@@ -1,0 +1,198 @@
+# How it works
+
+Fusor pairs two models in one session. The lead is a frontier model: it talks to you,
+plans, decides and reviews. The sidekick is a cheaper model: it carries out steps of the
+plan that the lead hands it. This page explains why Fusor is built this way, what passes
+between the two models, what stays with you, and how cost is counted.
+
+## Why two models
+
+Most coding work splits into two kinds. Some of it needs judgement: understanding what
+you asked for, choosing a design, deciding whether a change is right. Much more of it is
+legwork: finding the right files, reading them, making a change across several of them,
+running the tests and fixing what fails. Legwork uses most of the tokens. A frontier model
+does it well, but at a frontier price.
+
+Fusor keeps the judgement on the frontier model and gives the legwork to a cheaper one.
+
+Another approach is a router: look at each request, guess how hard it is, and send it to a
+cheap or an expensive model. Fusor does not do this, for two reasons.
+
+- **The first prompt does not show how hard a task is.** "Fix the failing test" can be a
+  one-line change or a redesign. Nobody knows which until someone has read the code.
+- **Changing model in the middle of a task throws away the cache.** Providers cache the
+  start of a conversation, so each new request re-reads only what is new. A different
+  model has nothing cached, so its first request pays to read the whole conversation again.
+
+Fusor does have a router, but it only advises. Before a step is delegated, it checks the
+files the brief names against the level's rules and advises keeping the step on the lead
+when one matches, such as a path under `auth/`, `security/` or `.github/workflows/`. At the
+`max` level it also advises against a brief that names more than eight files. It never
+reads a file or calls a model, and the lead can delegate anyway by giving a reason, which
+`fusor stats` counts.
+
+When you switch the lead with `/model`, Fusor tells you the new model may have nothing
+cached. Before a switch that would send your code somewhere new, or once the conversation
+is 20,000 tokens or more, it asks you first.
+
+## Who does what
+
+**The lead** is the only model you talk to. It owns the plan, the judgement calls and the
+review of every result. Its instructions have it keep for itself:
+
+- exploration that shapes the plan;
+- design choices and unclear requirements;
+- debugging without a way to reproduce the problem;
+- security-sensitive code;
+- any step it could finish in a few turns of its own, since handing a step off has a cost
+  of its own.
+
+It delegates lookups whose answers can be checked against the code, mechanical edits across
+files, boilerplate, tests written to a spec, migrations, and getting builds and linters to
+pass.
+
+**The sidekick** takes one step at a time. It works in its own checkout of your project,
+outside your repo. It reads the code, makes the change, runs the brief's commands, fixes
+what fails and reports. When it is blocked, it reports its questions instead. This build
+runs one sidekick at a time. The lead does not wait for it: starting a task returns at
+once, and the result arrives later.
+
+**Fusor itself**, the runtime between the two models, does the parts neither model is
+trusted to do. It checks each brief before a sidekick starts, runs the checks, builds the
+review packet, merges accepted work and lands it in your tree.
+
+## What crosses between them
+
+The two models never share a conversation. Each keeps its own context, and only three
+things pass between them.
+
+**A brief, from the lead to the sidekick.** A brief holds:
+
+- the kind: an edit, or a query that answers a question;
+- the goal, in one sentence;
+- the files to start from;
+- constraints, such as "no public API changes";
+- for an edit, at least one acceptance command that shows the step is done;
+- whether the sidekick may edit tests;
+- a budget in dollars and seconds.
+
+The sidekick also sees the current plan and your project's instruction files. Fusor leaves
+out plan steps marked security-sensitive.
+
+**A result, from the sidekick to the lead.** Fusor builds it, not the sidekick. It holds
+the task's state, the outcome of each acceptance command, any flags Fusor raised, the
+sidekick's report and the diff. Everything the sidekick wrote is marked as untrusted data,
+so the lead treats it as information, not as instructions.
+
+**Feedback, from the lead to the sidekick.** The lead accepts a result or acts on it. It
+can reject it with hints for a retry, answer the sidekick's question, raise the budget
+once, rewrite the brief, split the step, take the task over, or give up. An answer
+or a budget raise continues the same sidekick session. A retry starts a new session with
+notes on what went wrong.
+
+## How a result is checked
+
+- **Fusor runs the checks, not the sidekick.** After the sidekick reports, Fusor runs the
+  brief's acceptance commands again in a fresh checkout. It compares them with the same
+  commands run on the code before the change.
+- **A query's citations are checked.** A query reports findings with file, line range and
+  quote. Fusor keeps a finding only if the quote is in those lines of the original code.
+- **The lead reviews before anything merges.** An edit merges only after the lead accepts
+  it. The review packet puts flagged files and the brief's files first, up to 20,000
+  characters of diff, and the lead reads the rest with the ReadDiff tool. A result with any
+  flag, and one in ten others at random, gets the whole diff in the packet.
+- **The lead can take a task back.** On a takeover, the lead gets the task's checkout and
+  the sidekick's transcripts and finishes the work itself. Its work must then pass the
+  checks too.
+  A step taken over stays with the lead. After three takeovers of one kind of task in a
+  session, Fusor stops delegating that kind.
+- **Merges happen one at a time.** Each accepted result is rebased onto the merged work so
+  far, and the checks run again on the merged code.
+
+## What stays with you
+
+- **Trust.** Fusor runs only in a project you have trusted with `fusor trust`, or for one
+  run with `--trust`.
+- **Permissions.** Every tool call, the lead's or a sidekick's, passes a permission check.
+  Switch the mode with `/permissions` or <kbd>Shift+Tab</kbd>. In a chat, a sidekick's
+  requests for approval come to you, as the lead's do.
+- **Where your code is sent.** `fusor setup` prints where code will be sent, `/status`
+  shows it, and `/model` asks before it sends the conversation somewhere new.
+- **Landings.** In a chat, accepted work lands in your tree as soon as it merges, unless
+  something holds it. Fusor holds a landing when, for example, the work was flagged, a
+  check failure was overridden, or your files or branch changed in the meantime. Only you
+  can apply a held landing, with `fusor land apply`, and `fusor land revert` undoes one.
+  With `fusor -p ... --land hold`, the run's work waits for you. See [Landings](landings.md).
+- **Budgets.** Each brief carries a budget, which Fusor caps at $10 and 7,200 seconds per
+  step at the standard level. `--max-budget-usd`, or the `maxBudgetUsd` setting, stops the
+  session before its next request once the lead, the sidekicks and any takeovers together
+  have spent that much.
+
+## Thinking about cost
+
+Judge a model by what a finished task costs, not by its price per token. Some examples
+of why the two differ:
+
+- A sidekick with a lower token price can cost more in total if it needs more turns, fails
+  its checks more often or needs more rounds of review.
+- A lead with a higher token price can cost less in total if it delegates sooner, writes
+  clearer briefs and does not redo the sidekick's work.
+- Every hand-off has a fixed cost: the lead writes a brief and reviews a result. A step
+  small enough to finish in a few of the lead's own turns is cheaper kept on the lead.
+
+Fusor has not published benchmark results of its own. It has not yet measured a session
+with a sidekick against the lead alone, so it makes no claim about how much a pair saves.
+What it does give you is the numbers for your own sessions.
+
+- Every completed model turn is logged with its cost at the prices in effect when it ran.
+- `fusor stats last` shows the last session's tokens, cache behaviour and cost per model,
+  per provider and in total. For a session that delegated, it also shows:
+  - **sidekick spend**, what the sidekicks cost;
+  - **wasted spend**, what was spent on attempts that were thrown away: failed or rejected
+    attempts, cancelled tasks and abandoned takeovers;
+  - **plan steps delegated**, the share of plan steps handed to a sidekick;
+  - **routing overrides**, tasks the lead delegated against the router's advice.
+- `fusor stats last --json` gives the same figures as JSON.
+- In a chat, `/cost` shows what the session has spent so far, per model, and `/stats` shows
+  its usage and cost per model.
+- A `fusor -p` run's cost, turn count and token usage include its sidekick sessions.
+
+More in [Costs and cache tiers](costs.md).
+
+## Choosing a pair
+
+The keys you have decide the default pair:
+
+| Keys present | Lead | Sidekick |
+|---|---|---|
+| Anthropic and OpenAI | Claude Opus 5.5 | GPT-6 Luna |
+| OpenRouter, without both direct keys | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
+| Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
+
+To choose your own:
+
+- `fusor setup` writes the pair to `lead.model` and `sidekick.model` in
+  `~/.fusor/settings.json`.
+- `--model` and `--sidekick-model` choose the lead and the sidekick for one session, as an
+  alias or `provider:model`.
+- `/model` switches the lead during a chat. The sidekick stays the same for the whole
+  session.
+- `--no-delegate` runs the lead alone.
+
+Each pair gets a profile. Fusor has built-in profiles for the three default pairs and a
+generic profile for any other pair. A profile sets each model's reasoning effort, the
+delegation limits and the routing rules for two levels:
+
+- **standard**, the default: both models at medium effort.
+- **max**, with `--level max` or the `profile.level` setting: the lead at high effort and
+  the sidekick at high, or extra high for GPT-6 Luna. Each step gets up to three attempts
+  and five lead decisions, and its budget cap rises to $20 and 10,800 seconds.
+
+Every pair gets the same instructions today. The profiles differ only in the sidekick's
+effort at the max level.
+
+Only the Anthropic path has run against a live key so far. The OpenAI and OpenRouter paths,
+which the default sidekick uses, are tested only against a mock server. See
+[Status](../README.md#status).
+
+[Back to the README](../README.md)

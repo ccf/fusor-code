@@ -9,10 +9,11 @@
 a lead plans  ·  sidekicks do the legwork
 ```
 
-**Fusor** is a coding agent for your terminal. A frontier lead model plans the work and
-makes the decisions. It hands the token-heavy tasks, such as searching, reading, editing
-and running checks, to cheaper sidekick models, so a session costs less without giving up
-the lead's judgement.
+**Fusor** is a coding agent for your terminal that pairs two models. A frontier lead model
+plans the work, makes the decisions and reviews the results. It hands well-defined steps,
+such as searching, editing and running checks, to a cheaper sidekick model. The aim is to
+spend the expensive model's tokens on judgement and the cheap model's tokens on legwork.
+Fusor has not yet measured what this saves.
 
 > [!NOTE]
 > Fusor is at version 0.2, an early release. It runs on macOS and Linux only, and
@@ -73,26 +74,40 @@ Run `fusor trust` once to record your trust, or pass `--trust` for a single run.
 ```text
               you
                │
-          ┌────▼────┐
-          │  lead   │   plans, delegates, reviews every diff
-          └─┬──┬──┬─┘
-            │  │  │     one task each, in its own checkout outside your repo
-          ┌─▼┐┌▼─┐┌▼─┐
-          │s1││s2││s3│  sidekicks: search, read, edit, run the task's checks
-          └─┬┘└┬─┘└┬─┘
-            └──┼───┘    checks pass and the lead accepts the diff before it merges
-          ┌────▼────┐
-          │ landing │──▶ your working tree
-          └─────────┘
+          ┌────▼─────┐
+          │   lead   │   plans, delegates, reviews each result
+          └──┬────▲──┘
+       brief │    │ report, check results, diff
+          ┌──▼────┴──┐
+          │ sidekick │   one task at a time, in its own checkout outside your repo
+          └────┬─────┘
+               │        checks pass and the lead accepts the result before it merges
+          ┌────▼─────┐
+          │ landing  │──▶ your working tree
+          └──────────┘
 ```
 
-- **The lead** is the model you talk to. It plans, decides what to delegate, and reviews
-  what comes back.
-- **Sidekicks** each take one task in a private checkout. An edit task names the commands
-  that must pass before its work counts.
+- **The lead** is the model you talk to. It owns the plan, the judgement calls and the
+  review. Its instructions have it keep design choices, unclear requirements,
+  security-sensitive code and short steps for itself.
+- **The sidekick** gets one task at a time as a written brief: the goal, the files to start
+  from, the constraints, and for an edit the commands that must pass. It works in a private
+  checkout, reads, edits, runs the commands and reports back.
+- **Only briefs, results and feedback cross between them.** The sidekick sees its brief,
+  the plan and your project's instruction files, never your conversation. The lead sees the
+  sidekick's report, check results and diff, not its working transcript. Each keeps its own
+  context.
+- **Fusor runs the checks itself.** It runs the brief's commands again in a fresh checkout
+  rather than trusting the sidekick's account, and the lead must accept the result before it
+  merges. The lead can also take a task back and finish it itself.
 - **A landing** is merged work on its way into your tree. In a chat, each accepted merge
   lands as soon as it merges. In an unattended run, final checks run on everything first.
   A landing can be held for you to look at, and reverted afterwards.
+
+Why two models rather than one, what stays with you, how cost is counted and how to choose
+a pair: [How it works](docs/how-it-works.md). The lead-and-sidekick approach was
+[described by Cognition for Devin](https://cognition.com/blog/local-fusion); Fusor is an
+independent open-source implementation and is not affiliated with it.
 
 ## Models and keys
 
@@ -191,6 +206,7 @@ lists what each release changes and its known limits.
 
 ## Docs
 
+- [How it works](docs/how-it-works.md)
 - [Keys and models](docs/setup.md)
 - [Unattended runs](docs/headless.md)
 - [Landings](docs/landings.md)
