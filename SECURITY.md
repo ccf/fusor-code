@@ -41,6 +41,23 @@ settings and instructions or calling a model. `--trust` covers the project
 root and all subfolders for one run. `fusor trust DIR` trusts that
 directory and its subfolders on future runs without checking for new rules.
 
+- **Yes, trust this folder (remembered)** saves the canonical project path
+  and the accepted rules in `~/.fusor/trust.json`. This covers the repository
+  root but excludes nested repositories and other worktrees. Outside git it
+  covers just the current directory. Fusor remembers up to 200 rules and
+  16 KiB of allow text. It declines to remember a folder owned by another
+  user or writable by everyone. Group write permission alone is fine.
+  If saving fails, Fusor tells you and trusts the folder for this session.
+- A new rule triggers a review of just the additions, with no row marked.
+  `-p` exits 3 instead. Fewer rules need no review. An interactive launch
+  removes them from the record so they need approval if they return.
+  `-p` leaves the record alone. A tree grant takes precedence.
+- Instruction files can change without a question. Fusor identifies a folder
+  by path. Another repository at that path can supply its own instructions
+  without a question if it adds no new rules.
+- **Trust can make itself permanent.** A folder trusted for one session,
+  whose allow rule approves a script, can add itself to `trust.json`, and the
+  accepted rules sit in that same file. Review the rules before answering.
 - The question shows the permission mode on a row of its own, then every broad
   allow rule, each on its own row, however many there are. A rule is broad
   when it is a bare tool name (`Bash`, `Write`, `Edit`; `Bash( )` is shown as

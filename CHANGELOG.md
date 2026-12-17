@@ -69,7 +69,15 @@ Entries are written for people who use Fusor or script against it.
   directory, its mode and `chmod 700`. For a script: `-p` in an untrusted
   project there still exits 3, with the warning and the not-trusted text in
   place of the old refusal.
-- In an untrusted project, interactive Fusor offers **Yes, for this session only**,
+- `fusor config report` explains how a project is trusted. Its JSON
+  `trust` field is `listed`, `remembered`, `new rules` or `none`. The
+  `trusted` field still tells you whether Fusor read the project's config.
+- In an ordinary project, Enter chooses **Yes, trust this folder (remembered)**.
+  Fusor asks again only when settings gain rules, showing just the new rules.
+  `-p` exits 3 when a project needs review and explains how to proceed.
+  Use `fusor trust --list` to see saved paths and `fusor trust --forget`
+  to remove a grant. `fusor trust DIR` still trusts the whole tree.
+- The other choices are **Yes, for this session only**,
   **No, start without this folder's files** and **Quit**. If the project's
   settings have allow rules or a non-default permission mode, the question
   shows them and marks no row, so Enter alone does not trust the project. The

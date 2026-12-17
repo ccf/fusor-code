@@ -4,12 +4,54 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use fusor_config::{KeyRef, ParseReport, TrustState, load_launch_instructions, load_settings};
+use fusor_config::{
+    ConfigPaths, KeyRef, MergedSettings, ParseReport, ReadFs, TrustState, TrustStore, TrustView,
+    load_launch_instructions, load_settings,
+};
 use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
 use crate::launch::{folder_cost_settings, folder_loosened_mode, settings_mode};
-use crate::{Launch, exit, headless, stats, trust_cmd};
+use crate::{Launch, exit, first_run, headless, stats};
+
+enum Trust {
+    Listed(TrustView),
+    Remembered(TrustView),
+    NewRules,
+    None,
+}
+
+/// Check the stored rules against the very bytes merged into the report. Never
+/// narrow a record here. A failed check also withholds the instruction view.
+fn report_settings(
+    paths: &ConfigPaths,
+    fs: &dyn ReadFs,
+    store: Option<&TrustStore>,
+) -> (Trust, MergedSettings, ParseReport) {
+    let root = &paths.project_root;
+    let mut trust = Trust::None;
+    if let Some(store) = store {
+        let lookup = store.lookup(root);
+        let accepted = lookup
+            .rules()
+            .map(|rules| first_run::Accepted::new(rules.clone(), false));
+        if lookup.is_tree() || accepted.is_some() {
+            match first_run::load_checked(paths, fs, TrustState::Trusted, None, accepted.as_ref()) {
+                Ok((settings, report)) => {
+                    let trust = if lookup.is_tree() {
+                        Trust::Listed(store.view())
+                    } else {
+                        Trust::Remembered(TrustView::run_grant_only(root))
+                    };
+                    return (trust, settings, report);
+                }
+                Err(_) => trust = Trust::NewRules,
+            }
+        }
+    }
+    let (settings, report) = load_settings(paths, fs, TrustState::Untrusted, None);
+    (trust, settings, report)
+}
 
 pub fn run(as_json: bool) -> u8 {
     let launch = match Launch::here() {
@@ -18,17 +60,23 @@ pub fn run(as_json: bool) -> u8 {
     };
     let paths = &launch.paths;
     let root = &paths.project_root;
-    let (view, trust_error) = match trust_cmd::persisted(paths) {
-        Ok(v) => (Some(v), None),
-        Err(e) => (None, Some(e)),
+    let store = first_run::load_store(paths);
+    let (how, settings, mut report) = report_settings(paths, &launch.fs, store.as_ref().ok());
+    let trust_error = store.err();
+    let (key, line, view) = match how {
+        Trust::Listed(v) => ("listed", "yes", Some(v)),
+        Trust::Remembered(v) => ("remembered", "yes (remembered)", Some(v)),
+        Trust::NewRules => (
+            "new rules",
+            "remembered, but its settings gained rules, so no repo config was read",
+            None,
+        ),
+        Trust::None => ("none", "no, so no repo config was read", None),
     };
-    let trust = |dir: &Path| {
+    let (_, instructions) = load_launch_instructions(paths, &launch.fs, &|dir| {
         view.as_ref()
             .map_or(TrustState::Untrusted, |v| v.state_for(dir))
-    };
-    let state = trust(root);
-    let (settings, mut report) = load_settings(paths, &launch.fs, state, None);
-    let (_, instructions) = load_launch_instructions(paths, &launch.fs, &trust);
+    });
     report.merge(instructions);
     // A launch says each of these in a line of its own; here they are listed with the rest.
     report.file_errors.extend(report.folder_skips_as_errors());
@@ -48,7 +96,6 @@ pub fn run(as_json: bool) -> u8 {
         &paths.home,
         &paths.fusor_dir,
     );
-    let trusted = state == TrustState::Trusted;
     // A run with this config would stop on a bad override variable; the report says why.
     let keys = headless::provider_keys(&launch.env, &headless::stored_keys(&paths.fusor_dir));
     // As at launch, a folder's `model` leads only when it has a price.
@@ -98,7 +145,8 @@ pub fn run(as_json: bool) -> u8 {
     if as_json {
         let mut doc = report_json(&report, &policy.invalid_rules);
         doc["project_root"] = json!(root);
-        doc["trusted"] = json!(trusted);
+        doc["trusted"] = json!(view.is_some());
+        doc["trust"] = json!(key);
         doc["model"] = json!(lead.as_ref().map(|l| model_name(&l.model)));
         doc["model_1m"] = json!(lead.as_ref().is_some_and(|l| l.one_m));
         doc["model_error"] = json!(model_error);
@@ -121,11 +169,7 @@ pub fn run(as_json: bool) -> u8 {
         println!("{}", printed_json(&doc));
     } else {
         println!("Project root: {}", safe(&root.display()));
-        if trusted {
-            println!("Trusted: yes");
-        } else {
-            println!("Trusted: no, so no repo config was read");
-        }
+        println!("Trusted: {line}");
         if let Some(e) = trust_error {
             println!("Trust store: {e}");
         }
@@ -250,5 +294,55 @@ fn model_name(model: &fusor_protocol::ModelRef) -> String {
     match model.provider {
         fusor_protocol::ProviderId::Anthropic => model.model.clone(),
         _ => model.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::first_run::tests::{Reads, project};
+    use fusor_config::{PROJECT_SETTINGS_FILES, TrustStore};
+    use std::fs;
+
+    #[test]
+    fn a_remembered_report_checks_and_loads_each_file_once() {
+        let (_dir, paths, _) = project();
+        let root = &paths.project_root;
+        let mut store = TrustStore::load(&paths.fusor_dir, &paths.home).unwrap();
+        store.remember(root, &Default::default()).unwrap();
+        fs::write(root.join(".claude/settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        let reads = Reads::default();
+        let (trust, settings, _) = report_settings(&paths, &reads, Some(&store));
+        assert!(matches!(trust, Trust::Remembered(_)));
+        assert_eq!(settings.model().as_deref(), Some("sonnet"));
+        for (_, name) in PROJECT_SETTINGS_FILES {
+            assert_eq!(
+                reads
+                    .0
+                    .borrow()
+                    .iter()
+                    .filter(|p| **p == root.join(name))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_with_new_rules_keeps_only_the_persons_settings_and_no_folder_view() {
+        let (_dir, paths, fs) = project();
+        let root = &paths.project_root;
+        let mut store = TrustStore::load(&paths.fusor_dir, &paths.home).unwrap();
+        store.remember(root, &Default::default()).unwrap();
+        fs::write(paths.fusor_dir.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
+        fs::write(
+            root.join(".claude/settings.local.json"),
+            r#"{"model":"sonnet","permissions":{"allow":["Write"]}}"#,
+        )
+        .unwrap();
+        let (trust, settings, _) = report_settings(&paths, &fs, Some(&store));
+        assert!(matches!(trust, Trust::NewRules));
+        assert_eq!(settings.model().as_deref(), Some("opus"));
+        assert!(settings.permissions().allow.is_empty());
     }
 }

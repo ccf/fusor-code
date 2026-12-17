@@ -120,8 +120,8 @@ fn one_interrupt_after_the_resume_picker_is_cancelled_leaves_the_exit_alone() {
 }
 
 const QUESTION: &str = "Do you trust the files in this folder?";
-const YES: &str = "❯ 1. Yes, for this session only";
-const FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 3 move.";
+const YES: &str = "❯ 1. Yes, trust this folder (remembered)";
+const FOOTER: &str = "Enter chooses the marked row. ↑ ↓ or 1 to 4 move.";
 
 fn question(pause: &str, burst: &str) -> Rig {
     let home = Rig::home(false, vec![]);
@@ -144,6 +144,8 @@ fn question(pause: &str, burst: &str) -> Rig {
 
 fn opened_chat() -> Rig {
     let mut rig = question("0", "50");
+    rig.send("2");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
     rig.see("ready (");
     let line = format!("Trusted {} for this session.", rig.project.display());
@@ -221,8 +223,8 @@ fn a_paste_answers_nothing() {
 #[test]
 fn quit_exits_3_and_calls_no_model() {
     let mut rig = question("0", "50");
-    rig.send("3");
-    rig.see("❯ 3. Quit");
+    rig.send("4");
+    rig.see("❯ 4. Quit");
     rig.send("\r");
     assert_quit(&mut rig);
 }
@@ -245,8 +247,8 @@ fn clear_does_not_ask_again() {
             && r.output[start..].contains("ready (")
     });
     // The reader draws the question a cell at a time, so its words reach the terminal
-    // apart. A word of the first row is the mark of one drawing.
-    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    // apart. Each drawing has two Yes rows.
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
     assert!(!rig.screen().contains(QUESTION), "{}", rig.screen());
     rig.quit();
 }
@@ -326,7 +328,7 @@ fn a_folder_with_an_allow_rule_is_asked_and_enter_alone_does_nothing() {
     rig.quit();
 }
 
-pub(super) const NO_MARK: &str = "No row is marked. Press ↑ ↓ or 1 to 3, then Enter.";
+pub(super) const NO_MARK: &str = "No row is marked. Press ↑ ↓ or 1 to 4, then Enter.";
 const SKIPPED: &str = "Fusor skips it, and will not apply a rule from it if it can be read later.";
 
 /// The question with no row marked, and keys that count at once.
@@ -418,7 +420,7 @@ fn clear_after_the_folder_gained_a_rule_says_to_run_fusor_again() {
     rig.send("/clear\r");
     rig.wait_for_exit(2);
     assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
-    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
 }
 
 // Ruling M1. The local settings file is under the guard, so the model gains nothing by
@@ -474,7 +476,7 @@ fn a_local_settings_file_the_model_wrote_approves_nothing_after_clear() {
     rig.send("/clear\r");
     rig.wait_for_exit(2);
     assert_eq!(rig.output.matches(GAINED).count(), 1, "{}", rig.output);
-    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
     assert!(!project.join("made.txt").exists());
 }
 
@@ -524,12 +526,14 @@ fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
             "No, start without this folder's files"
         };
         screen.contains(QUESTION)
-            && screen.contains(&format!("{YES}\n  2. {no}\n  3. Quit\n\n{footer}"))
+            && screen.contains(&format!(
+                "{YES}\n  2. Yes, for this session only\n  3. {no}\n  4. Quit\n\n{footer}"
+            ))
     };
     rig.wait_for("wide question", |r| whole(r, FOOTER));
     rig.resize(40, 24);
     rig.wait_for("wrapped footer", |r| {
-        whole(r, "Enter chooses the marked row. ↑ ↓ or 1\nto 3 move.")
+        whole(r, "Enter chooses the marked row. ↑ ↓ or 1\nto 4 move.")
     });
     rig.resize(100, 24);
     rig.wait_for("wide again", |r| whole(r, FOOTER));
@@ -538,9 +542,11 @@ fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
     rig.see("keys active in a moment");
     rig.wait_for("active keys", |r| whole(r, FOOTER));
     rig.send("\x1b[B");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\x1b[B");
-    rig.see("❯ 3. Quit");
+    rig.see("❯ 3. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 4. Quit");
     rig.send("\r");
     assert_quit(&mut rig);
 }
@@ -553,9 +559,10 @@ fn whole_question(r: &Rig) -> bool {
     once(QUESTION)
         && screen.lines().filter(|line| *line == path).count() == 1
         && once("command and set no permission mode today.")
-        && once("1. Yes, for this session only")
-        && once("2. No, start without this folder's files")
-        && once("3. Quit")
+        && once("1. Yes, trust this folder (remembered)")
+        && once("2. Yes, for this session only")
+        && once("3. No, start without this folder's files")
+        && once("4. Quit")
         && once("Enter chooses the marked row.")
 }
 
@@ -567,9 +574,11 @@ fn narrowing_the_window_keeps_the_question_and_the_path_on_screen() {
     rig.resize(80, 24);
     // The mark moves only in a draw made after the resize was acted on.
     rig.send("\x1b[B");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\x1b[B");
-    rig.see("❯ 3. Quit");
+    rig.see("❯ 3. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 4. Quit");
     assert!(whole_question(&rig), "{}", rig.screen());
     rig.send("\r");
     assert_quit(&mut rig);
@@ -605,9 +614,11 @@ fn narrowing_then_widening_the_window_leaves_one_copy_of_the_question() {
         !r.trimmed_screen().contains("added\nlater,")
     });
     rig.send("\x1b[B");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\x1b[B");
-    rig.see("❯ 3. Quit");
+    rig.see("❯ 3. No, start without this folder's files");
+    rig.send("\x1b[B");
+    rig.see("❯ 4. Quit");
     assert!(whole_question(&rig), "{}", rig.screen());
     rig.send("\r");
     assert_quit(&mut rig);
@@ -646,6 +657,8 @@ fn a_question_started_in_a_tiny_window_is_answered_only_once_it_is_whole() {
     rig.wait_for("active keys", |r| {
         whole_question(r) && !r.screen().contains("keys active in a moment")
     });
+    rig.send("2");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
     rig.see("ready (");
     let line = format!("Trusted {} for this session.", rig.project.display());
@@ -698,6 +711,8 @@ fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
     let shown = "a?[31mRED??b?c?d?e";
     let flat = rig.trimmed_screen().replace('\n', "");
     assert_eq!(flat.matches(shown).count(), 2, "{}", rig.screen());
+    rig.send("2");
+    rig.see("❯ 2. Yes, for this session only");
     rig.send("\r");
     rig.see("ready (");
     rig.send("/status\r");
@@ -963,8 +978,8 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
         ],
         FOOTER,
     );
-    rig.send("2");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("3");
+    rig.see("❯ 3. No, start without this folder's files");
     rig.send("\r");
     rig.see("ready (");
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
@@ -983,7 +998,7 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
     rig.wait_for("second chat", |r| r.output[start..].contains("ready ("));
     rig.assert_mode("default");
     rig.quit();
-    assert_eq!(rig.output.matches("Yes,").count(), 1);
+    assert_eq!(rig.output.matches("Yes,").count(), 2);
     assert!(!rig.output.contains("comes from"));
     assert!(!rig.home.path().join("git-ran").exists());
     assert!(!rig.home.path().join(".fusor/trust.json").exists());
@@ -1016,8 +1031,8 @@ fn check_no(flag: bool) {
         rig
     } else {
         let mut rig = rule_question(home, &project);
-        rig.send("2");
-        rig.see("❯ 2. No, start without this folder's files");
+        rig.send("3");
+        rig.see("❯ 3. No, start without this folder's files");
         rig.send("\r");
         rig.see("ready (");
         rig
@@ -1090,8 +1105,8 @@ fn a_refused_continue_does_not_say_it_started_without_the_folders_files() {
     rig.wait_for_exit(2);
     assert!(!rig.output.contains(WITHOUT), "{}", rig.output);
     let mut rig = Rig::bare(home, &project, &["--continue"], &env, FOOTER);
-    rig.send("2");
-    rig.see("❯ 2. No, start without this folder's files");
+    rig.send("3");
+    rig.see("❯ 3. No, start without this folder's files");
     rig.send("\r");
     rig.see(refused);
     rig.wait_for_exit(2);
@@ -1171,4 +1186,143 @@ fn narrowing_the_resume_picker_keeps_every_row_and_the_refusal_on_screen() {
     assert_eq!(marked, first, "{screen}");
     rig.send("\x1b");
     rig.wait_for_exit(0);
+}
+
+const KEY: (&str, &str) = ("ANTHROPIC_API_KEY", "sk-ant-test-key");
+const ACTIVE: (&str, &str) = ("FUSOR_RIG_ASK_PAUSE_MS", "0");
+
+fn remembered() -> (Arc<TempDir>, PathBuf) {
+    let mut rig = question("0", "50");
+    rig.send("\r");
+    rig.see("ready (");
+    assert!(rig.output.contains(&format!(
+        "Trusted {}. Fusor asks again only if its settings change. fusor trust --forget undoes it.",
+        rig.project.display()
+    )));
+    rig.quit();
+    (rig.home.clone(), rig.project.clone())
+}
+
+#[test]
+fn a_new_allow_rule_in_a_remembered_folder_asks_before_it_applies() {
+    let (home, project) = remembered();
+    fs::create_dir(project.join(".claude")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions":{"allow":["Bash(touch *)"]}}"#,
+    )
+    .unwrap();
+    let mut rig = unmarked_question(home.clone(), &project);
+    let title = format!(
+        "The settings in {} gained rules since you trusted it.",
+        project.display()
+    );
+    assert!(rig.trimmed_screen().replace('\n', " ").starts_with(&title));
+    rig.see("new allow rule   Bash(touch *)");
+    assert!(!rig.screen().contains('❯') && !rig.output.contains("ready ("));
+    rig.send("\x03");
+    rig.wait_for_exit(3);
+    assert!(rig.output.contains("Not started:"));
+    let mut dumb = Rig::bare(
+        home,
+        &project,
+        &[],
+        &[KEY, ("TERM", "dumb")],
+        "gained rules",
+    );
+    dumb.wait_for_exit(3);
+    assert!(dumb.output.contains("in a terminal to review them"));
+    assert!(!dumb.output.contains("fusor trust"));
+
+    // A stricter mode alongside the new rule needs no approval, but the launch
+    // must still announce it when it takes effect.
+    fs::write(
+        project.join(".claude/settings.local.json"),
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    let mut again = unmarked_question(dumb.home.clone(), &project);
+    assert!(!again.screen().contains("new mode"));
+    again.send("2");
+    again.see("❯ 2. Use them for this session only");
+    again.send("\r");
+    again.see("ready (");
+    again.assert_mode("plan");
+    assert!(
+        again
+            .screen()
+            .contains("This folder now sets permission mode plan.")
+    );
+    again.quit();
+}
+
+#[test]
+fn one_enter_remembers_an_ordinary_folder_and_the_next_launch_asks_nothing_on_a_real_terminal() {
+    let (home, project) = remembered();
+    let mut again = Rig::bare(home, &project, &[], &[KEY], "ready (");
+    assert!(!again.output.contains("Yes,"));
+    again.send("/status\r");
+    again.see("trust: remembered");
+    again.quit();
+}
+
+#[test]
+fn git_is_not_run_to_draw_the_first_question() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let git = home.path().join("git");
+    fs::write(&git, "#!/bin/sh\n: > git-ran\nexit 128\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", home.path().display());
+    let mut rig = Rig::bare(home, &project, &[], &[KEY, ("PATH", &path)], FOOTER);
+    assert!(!project.join("git-ran").exists());
+    rig.send("\x03");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn two_enters_start_a_fresh_repository_and_neither_is_asked_again() {
+    // bare_fresh opens the pty internally. Repeat the same launches under a shell
+    // so stty can inspect that very terminal before and after each process.
+    for shell in [false, true] {
+        let home = Rig::home(false, vec![]);
+        commit(&home);
+        let project = home.path().join("project").canonicalize().unwrap();
+        let launch = |first: &str| {
+            let env = [KEY, ACTIVE];
+            if !shell {
+                return Rig::bare_fresh(home.clone(), &project, &[], &env, first);
+            }
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.args([
+                "-c",
+                r#"before=$(stty -a) && "$0" && after=$(stty -a) && test "$before" = "$after""#,
+            ]);
+            cmd.arg(fusor());
+            Rig::start_command(
+                open(100),
+                None,
+                home.clone(),
+                project.clone(),
+                cmd,
+                &env,
+                first,
+            )
+        };
+        let mut rig = launch(FOOTER);
+        rig.see(YES);
+        rig.send("\r");
+        rig.see("Enter saves the marked row to ~/.fusor/settings.json.");
+        rig.see("❯ 1. Opus 5.5 ✦ Haiku 5.5");
+        rig.send("\r");
+        rig.see("ready (");
+        assert!(rig.output.contains("Saved to ~/.fusor/settings.json: lead"));
+        rig.quit();
+        let mut again = launch("ready (");
+        for word in ["Yes,", "delegated", "Enter saves", "gained rules"] {
+            assert!(!again.output.contains(word), "{}", again.output);
+        }
+        again.quit();
+    }
 }
