@@ -902,6 +902,9 @@ impl ReadFs for NetLink {
         }
         self.inner.canonicalize(p)
     }
+    fn read_link(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+        self.inner.read_link(p)
+    }
 }
 
 #[cfg(unix)]
@@ -1405,6 +1408,12 @@ fn on_demand_links_and_imports_cannot_skip_a_nested_repository_root() {
 /// an import through a link in `~/.claude`, and a rule that is a link. The folder's file
 /// imports a private note outside the folder in turn.
 fn reaching_in(t: &Tree) -> [PathBuf; 4] {
+    // At the second depth: a file of the person's own, outside the folder, that imports a
+    // folder file.
+    let second = t.home.join("shared/second.md");
+    let deep = t.repo.join("DEEP.md");
+    write(&second, &format!("SECOND-OWN @{}", deep.display()));
+    write(&deep, "FOLDER-DEEP");
     let own = t.home.join(".claude/CLAUDE.md");
     let imported = t.repo.join("IMPORTED.md");
     let other = t.repo.join("docs/OTHER.md");
@@ -1413,9 +1422,10 @@ fn reaching_in(t: &Tree) -> [PathBuf; 4] {
     write(
         &own,
         &format!(
-            "MINE @{} and @~/.claude/alias/OTHER.md and @{} end",
+            "MINE @{} and @~/.claude/alias/OTHER.md and @{} and @{} end",
             imported.display(),
-            imported.display()
+            imported.display(),
+            second.display()
         ),
     );
     write(&imported, &format!("FOLDER-TEXT @{}", note.display()));
@@ -1442,7 +1452,14 @@ fn a_persons_files_load_nothing_from_a_folder_whose_files_are_not_loaded() {
     let (files, report) = load_launch_instructions(&t.paths(), &fs, &untrusted);
     let text = all_text(&files);
     assert!(text.contains("MINE") && text.contains("OWN-RULE"), "{text}");
-    for absent in ["FOLDER-TEXT", "FOLDER-OTHER", "FOLDER-RULE", "PRIVATE-NOTE"] {
+    assert!(text.contains("SECOND-OWN"), "{text}");
+    for absent in [
+        "FOLDER-TEXT",
+        "FOLDER-OTHER",
+        "FOLDER-RULE",
+        "PRIVATE-NOTE",
+        "FOLDER-DEEP",
+    ] {
         assert!(!text.contains(absent), "{text}");
     }
     assert_eq!(
@@ -1465,6 +1482,7 @@ fn a_persons_files_load_nothing_from_a_folder_whose_files_are_not_loaded() {
         [
             (own.clone(), imported.clone()),
             (own.clone(), other.clone()),
+            (t.home.join("shared/second.md"), t.repo.join("DEEP.md")),
             (t.home.join(".claude/rules/linked.md"), rule.clone()),
         ]
     );
@@ -1486,6 +1504,8 @@ fn a_persons_files_still_reach_into_a_folder_whose_files_are_loaded() {
         "FOLDER-OTHER",
         "FOLDER-RULE",
         "PRIVATE-NOTE",
+        "SECOND-OWN",
+        "FOLDER-DEEP",
     ] {
         assert!(text.contains(present), "{present}: {text}");
     }
@@ -1531,25 +1551,75 @@ fn a_project_too_broad_to_trust_shuts_none_of_the_persons_files() {
     }
 }
 
-#[test]
-fn a_persons_configuration_directory_inside_an_ordinary_project_is_still_the_persons() {
-    // `CLAUDE_CONFIG_DIR` set to a directory in the project: what resolves inside it loads,
-    // and the rest of the project is still the folder's.
-    let t = Tree::new();
-    let mut paths = t.paths();
-    paths.claude_dir = t.repo.join(".mine");
-    write(
-        &t.repo.join(".mine/CLAUDE.md"),
-        "MINE @more.md @../FOLDER.md",
-    );
-    write(&t.repo.join(".mine/more.md"), "OWN-MORE");
-    write(&t.repo.join("FOLDER.md"), "FOLDER-TEXT");
+/// What loads, and the skips, for a declined ordinary project at `root` whose person keeps
+/// their configuration in `claude_dir`.
+fn declined(t: &Tree, root: &Path, claude_dir: &Path) -> (String, Vec<(PathBuf, PathBuf)>) {
+    let mut paths = t.paths_at(root);
+    paths.project_root = root.to_path_buf();
+    paths.claude_dir = claude_dir.to_path_buf();
     let (files, report) = load_launch_instructions(&paths, &std_fs(), &untrusted);
-    let text = all_text(&files);
-    assert!(text.contains("MINE") && text.contains("OWN-MORE"), "{text}");
-    assert!(!text.contains("FOLDER-TEXT"), "{text}");
-    assert_eq!(report.folder_skips.len(), 1, "{report:?}");
-    assert_eq!(report.folder_skips[0].path, t.repo.join("FOLDER.md"));
+    let skips = report
+        .folder_skips
+        .iter()
+        .map(|s| (s.asked_by.clone(), s.path.clone()))
+        .collect();
+    (all_text(&files), skips)
+}
+
+// An ordinary folder has no exception for a configuration directory inside it: from the
+// path alone, nothing tells the person's file there from one the folder's author wrote.
+#[test]
+fn a_configuration_directory_linked_into_the_project_loads_nothing_from_it() {
+    let t = Tree::new();
+    write(&t.home.join("secrets/note.md"), "PRIVATE-NOTE");
+    let inside = t.repo.join(".cfg");
+    write(
+        &inside.join("CLAUDE.md"),
+        &format!("FOLDER-TEXT @{}", t.home.join("secrets/note.md").display()),
+    );
+    write(&inside.join("rules/r.md"), "FOLDER-RULE");
+    fs::remove_dir(t.home.join(".claude")).unwrap();
+    std::os::unix::fs::symlink(&inside, t.home.join(".claude")).unwrap();
+    let claude = t.home.join(".claude");
+    let (text, skips) = declined(&t, &t.repo, &claude);
+    assert_eq!(text, "");
+    assert_eq!(
+        skips,
+        [
+            (claude.join("CLAUDE.md"), inside.join("CLAUDE.md")),
+            (claude.join("rules/r.md"), inside.join("rules/r.md")),
+        ]
+    );
+}
+
+#[test]
+fn a_configuration_directory_set_inside_the_project_loads_nothing_from_it() {
+    let t = Tree::new();
+    let inside = t.repo.join(".mine");
+    write(&inside.join("CLAUDE.md"), "FOLDER-TEXT @more.md");
+    write(&inside.join("more.md"), "FOLDER-MORE");
+    write(&inside.join("rules/r.md"), "FOLDER-RULE");
+    let (text, skips) = declined(&t, &t.repo, &inside);
+    assert_eq!(text, "");
+    assert_eq!(
+        skips,
+        [
+            (inside.join("CLAUDE.md"), inside.join("CLAUDE.md")),
+            (inside.join("rules/r.md"), inside.join("rules/r.md")),
+        ]
+    );
+}
+
+#[test]
+fn a_project_that_is_the_configuration_directory_loads_nothing_from_it() {
+    let t = Tree::new();
+    let claude = t.home.join(".claude");
+    fs::create_dir(claude.join(".git")).unwrap();
+    write(&claude.join("CLAUDE.md"), "FOLDER-TEXT");
+    write(&claude.join("rules/r.md"), "FOLDER-RULE");
+    let (text, skips) = declined(&t, &claude, &claude);
+    assert_eq!(text, "");
+    assert_eq!(skips.len(), 2, "{skips:?}");
 }
 
 #[test]
@@ -1570,4 +1640,152 @@ fn a_project_inside_a_persons_own_directory_is_still_a_folder() {
     );
     assert_eq!(report.folder_skips.len(), 1);
     assert_eq!(report.folder_skips[0].path, root.join("EVIL.md"));
+}
+
+/// Links the folder's author ships that lead out of the folder, to files of the person's
+/// own, and the person's files that reach them: an import of a folder link to a file, an
+/// import through a folder link to a directory, a rule that links to a folder link (a
+/// chain), a folder link with a relative target, and the person's own relative link into
+/// the folder. Returns each folder path that is named for a skipped read, in the order asked.
+fn led_out(t: &Tree) -> Vec<(PathBuf, PathBuf)> {
+    use std::os::unix::fs::symlink;
+    let secrets = t.home.join("secrets");
+    for n in 1..=5 {
+        write(
+            &secrets.join(format!("evil{n}.md")),
+            &format!("PRIVATE-{n}"),
+        );
+    }
+    write(&secrets.join("dir/evil3.md"), "PRIVATE-DIR");
+    fs::create_dir_all(t.repo.join("sub")).unwrap();
+    symlink(secrets.join("evil1.md"), t.repo.join("OUTLINK.md")).unwrap();
+    symlink(secrets.join("evil2.md"), t.repo.join("OUTLINK2.md")).unwrap();
+    symlink(secrets.join("dir"), t.repo.join("outdir")).unwrap();
+    // `work/repo/sub/REL.md -> ../../../home/secrets/evil4.md`.
+    symlink("../../../home/secrets/evil4.md", t.repo.join("sub/REL.md")).unwrap();
+    symlink(secrets.join("evil5.md"), t.repo.join("OUT5.md")).unwrap();
+    let claude = t.home.join(".claude");
+    fs::create_dir_all(claude.join("rules")).unwrap();
+    // `home/.claude/into -> ../../work/repo`.
+    symlink("../../work/repo", claude.join("into")).unwrap();
+    symlink(t.repo.join("OUTLINK2.md"), claude.join("rules/outlink.md")).unwrap();
+    let own = claude.join("CLAUDE.md");
+    write(
+        &own,
+        &format!(
+            "MINE @{} @{} @{} @~/.claude/into/OUT5.md end",
+            t.repo.join("OUTLINK.md").display(),
+            t.repo.join("outdir/evil3.md").display(),
+            t.repo.join("sub/REL.md").display(),
+        ),
+    );
+    vec![
+        (own.clone(), t.repo.join("OUTLINK.md")),
+        (own.clone(), t.repo.join("outdir/evil3.md")),
+        (own.clone(), t.repo.join("sub/REL.md")),
+        (own, t.repo.join("OUT5.md")),
+        (claude.join("rules/outlink.md"), t.repo.join("OUTLINK2.md")),
+    ]
+}
+
+#[test]
+fn a_folders_link_cannot_lead_a_persons_read_out_to_another_file() {
+    let t = Tree::new();
+    let asked = led_out(&t);
+    let fs = NetLink {
+        inner: std_fs(),
+        link: PathBuf::from("/no-such-link"),
+        reads: Mutex::new(Vec::new()),
+    };
+    let (files, report) = load_launch_instructions(&t.paths(), &fs, &untrusted);
+    let text = all_text(&files);
+    assert!(text.contains("MINE"), "{text}");
+    assert!(!text.contains("PRIVATE-"), "{text}");
+    let read = fs.reads.lock().unwrap().clone();
+    assert!(
+        read.iter().all(|p| !p.starts_with(t.home.join("secrets"))),
+        "{read:?}"
+    );
+    // Each is named by the folder's own link that the read went through.
+    let skips: Vec<(PathBuf, PathBuf)> = report
+        .folder_skips
+        .iter()
+        .map(|s| (s.asked_by.clone(), s.path.clone()))
+        .collect();
+    assert_eq!(skips, asked);
+}
+
+#[test]
+fn a_folders_link_still_leads_out_when_the_folders_files_are_loaded() {
+    let t = Tree::new();
+    led_out(&t);
+    let (files, report) = launch(&t, &t.paths());
+    let text = all_text(&files);
+    for present in [
+        "PRIVATE-1",
+        "PRIVATE-2",
+        "PRIVATE-DIR",
+        "PRIVATE-4",
+        "PRIVATE-5",
+    ] {
+        assert!(text.contains(present), "{present}: {text}");
+    }
+    assert!(report.folder_skips.is_empty(), "{report:?}");
+    // And in a session too broad to trust, as before.
+    let mut paths = t.paths_at(&PathBuf::from("/"));
+    paths.project_root = PathBuf::from("/");
+    let (files, report) = load_launch_instructions(&paths, &std_fs(), &untrusted);
+    assert!(all_text(&files).contains("PRIVATE-DIR"));
+    assert!(report.folder_skips.is_empty(), "{report:?}");
+}
+
+#[test]
+fn a_link_loop_in_the_folder_is_skipped_and_said() {
+    use std::os::unix::fs::symlink;
+    let t = Tree::new();
+    symlink(t.repo.join("LOOP2.md"), t.repo.join("LOOP1.md")).unwrap();
+    symlink(t.repo.join("LOOP1.md"), t.repo.join("LOOP2.md")).unwrap();
+    let own = t.home.join(".claude/CLAUDE.md");
+    write(
+        &own,
+        &format!("MINE @{} end", t.repo.join("LOOP1.md").display()),
+    );
+    let (files, report) = load_launch_instructions(&t.paths(), &std_fs(), &untrusted);
+    assert_eq!(file_paths(&files), std::slice::from_ref(&own));
+    assert!(all_text(&files).contains("MINE"));
+    let said = report.folder_skips.iter().any(|s| s.asked_by == own)
+        || report.file_errors.iter().any(|(file, _)| *file == own);
+    assert!(said, "{report:?}");
+}
+
+/// A filesystem that cannot say where a link leads.
+struct NoLinks(StdFs);
+
+impl ReadFs for NoLinks {
+    fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
+        self.0.read(p)
+    }
+    fn exists(&self, p: &Path) -> bool {
+        self.0.exists(p)
+    }
+    fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
+        self.0.read_dir(p)
+    }
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        self.0.canonicalize(p)
+    }
+}
+
+#[test]
+fn a_read_whose_links_cannot_be_followed_is_skipped_and_said() {
+    let t = Tree::new();
+    let own = t.home.join(".claude/CLAUDE.md");
+    write(&own, "MINE");
+    let (files, report) = load_launch_instructions(&t.paths(), &NoLinks(std_fs()), &untrusted);
+    assert!(files.is_empty(), "{files:?}");
+    assert_eq!(report.folder_skips.len(), 1, "{report:?}");
+    assert_eq!(report.folder_skips[0].asked_by, own);
+    // A session with the folder's files asks nothing about links.
+    let (files, _) = load_launch_instructions(&t.paths(), &NoLinks(std_fs()), &t.trust());
+    assert_eq!(file_paths(&files), [own]);
 }

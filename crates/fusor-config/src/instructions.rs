@@ -18,7 +18,7 @@
 //! either ([`Shut`]): a user file, a user rule or anything one of them imports that resolves
 //! inside the project root is reported and never opened.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -172,6 +172,10 @@ impl ReadFs for OneProject<'_> {
 
     fn read_dir(&self, p: &Path) -> io::Result<Vec<PathBuf>> {
         self.fs.read_dir(p)
+    }
+
+    fn read_link(&self, p: &Path) -> io::Result<Option<PathBuf>> {
+        self.fs.read_link(p)
     }
 
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
@@ -358,25 +362,31 @@ impl OnDemand {
 
 /// A project whose files the session does not load, as the person's own instruction files
 /// see it. A read of theirs (the file itself, a rule, an import at any depth) whose resolved
-/// path is inside the project root is skipped and reported, so a link or an `@path` in
-/// `~/.claude` cannot bring in what the folder's author wrote. Only the resolved path is
-/// asked: the path as written says nothing.
+/// path is inside the project root, or passes through it at any step of its resolution
+/// ([`Shut::holds`]), is skipped and reported. So a link or an `@path` in `~/.claude`
+/// cannot bring in what the folder's author wrote, and a link the folder's author ships
+/// cannot send such a read on to another file of the person's.
 ///
 /// This holds for an ordinary folder the person did not trust. A project root too broad to
 /// trust (the home directory, a directory above it, `/`) is never shut: there "inside the
 /// project root" says nothing about who wrote a file, and the person's own files, their
 /// imports and their links load as they always did.
 ///
-/// One exception. A configuration directory of the person's own that is inside the project
-/// root (`CLAUDE_CONFIG_DIR` or `FUSOR_HOME` set there) is still theirs, and what resolves
-/// inside it loads. A project that is itself inside one of those directories, such as a
-/// repository cloned below `~/.claude`, gets no such exception.
+/// An ordinary folder has no exception. Where the person's configuration directory is
+/// inside the project root, links into it, or is the project root itself, their instruction
+/// files there are skipped like any other path in the folder: from the path alone nothing
+/// tells them from what the folder's author wrote, and the skip lines say why none loaded.
 pub(crate) struct Shut {
     /// The project root, resolved.
     root: PathBuf,
-    /// The person's configuration directories that are inside `root`, resolved.
-    own: Vec<PathBuf>,
+    /// The project root as written, lexically normalized.
+    written_root: PathBuf,
+    /// What a relative path is read against.
+    cwd: PathBuf,
 }
+
+/// The most links one path is followed through, as the system's own limit is.
+const MAX_LINK_HOPS: u32 = 40;
 
 impl Shut {
     /// `None` for a project root too broad to trust.
@@ -386,20 +396,108 @@ impl Shut {
         if crate::trust::too_broad(&root, &resolved(&paths.home)) {
             return None;
         }
-        let own = [&paths.claude_dir, &paths.fusor_dir]
-            .into_iter()
-            .map(|dir| resolved(dir))
-            .filter(|dir| dir.starts_with(&root))
-            .collect();
-        Some(Self { root, own })
+        Some(Self {
+            root,
+            written_root: normalize(&paths.project_root),
+            cwd: paths.cwd.clone(),
+        })
     }
 
-    /// Whether `real`, a resolved path a `scope` file asked for, is the folder's.
-    pub(crate) fn holds(&self, scope: Scope, real: &Path) -> bool {
-        scope == Scope::User
-            && real.starts_with(&self.root)
-            && !self.own.iter().any(|dir| real.starts_with(dir))
+    fn inside(&self, p: &Path) -> bool {
+        p.starts_with(&self.root) || p.starts_with(&self.written_root)
     }
+
+    /// Whether a read a `scope` file asked for is the folder's: `Some` with the folder
+    /// path to name. `written` is the path as asked and `real` where it resolved.
+    ///
+    /// The read is the folder's when its path passes through the project root at any step
+    /// of its resolution, not only when it ends there: a link the folder's author ships
+    /// could otherwise lead the person's own import out again, to any file of the
+    /// person's the author cared to name. So the path is walked a component and a link at
+    /// a time, and it is the folder's if the path as written, any path on the way, or the
+    /// path it ends at is inside the root. A walk that fails, or runs through more than
+    /// [`MAX_LINK_HOPS`] links, is the folder's too.
+    pub(crate) fn holds(
+        &self,
+        scope: Scope,
+        fs: &dyn ReadFs,
+        written: &Path,
+        real: &Path,
+    ) -> Option<PathBuf> {
+        if scope != Scope::User {
+            return None;
+        }
+        if self.inside(real) {
+            return Some(real.to_path_buf());
+        }
+        let written = normalize(&self.cwd.join(written));
+        if self.inside(&written) {
+            return Some(written);
+        }
+        match self.walked_through(fs, &written) {
+            Ok(through) => through,
+            Err(_) => Some(written),
+        }
+    }
+
+    /// The last path inside the root that resolving `path` (absolute, normalized) goes
+    /// through, if any. The system follows no link here: each link's text is read and
+    /// walked in turn.
+    fn walked_through(&self, fs: &dyn ReadFs, path: &Path) -> io::Result<Option<PathBuf>> {
+        let mut pending: VecDeque<Step> = steps(path).into();
+        let mut at = PathBuf::from("/");
+        let mut through = None;
+        let mut hops = 0;
+        while let Some(step) = pending.pop_front() {
+            let name = match step {
+                Step::Root => {
+                    at = PathBuf::from("/");
+                    continue;
+                }
+                Step::Up => {
+                    at.pop();
+                    continue;
+                }
+                Step::Name(name) => name,
+            };
+            let next = at.join(name);
+            if self.inside(&next) {
+                through = Some(next.clone());
+            }
+            match fs.read_link(&next)? {
+                Some(target) => {
+                    hops += 1;
+                    if hops > MAX_LINK_HOPS {
+                        return Err(io::Error::other("too many links"));
+                    }
+                    // The rest of the path follows the link's own text.
+                    for step in steps(&target).into_iter().rev() {
+                        pending.push_front(step);
+                    }
+                }
+                None => at = next,
+            }
+        }
+        Ok(through)
+    }
+}
+
+/// One step of a path being resolved by [`Shut::walked_through`].
+enum Step {
+    Root,
+    Up,
+    Name(std::ffi::OsString),
+}
+
+fn steps(p: &Path) -> Vec<Step> {
+    p.components()
+        .filter_map(|c| match c {
+            Component::RootDir | Component::Prefix(_) => Some(Step::Root),
+            Component::ParentDir => Some(Step::Up),
+            Component::Normal(n) => Some(Step::Name(n.to_owned())),
+            Component::CurDir => None,
+        })
+        .collect()
 }
 
 /// Reads instruction files once each, by resolved path, and records what it skips.
@@ -494,8 +592,10 @@ impl Loader {
         if self.seen.contains(&real) || self.skipped.contains(&real) {
             return None;
         }
-        if self.shut.as_ref().is_some_and(|s| s.holds(scope, &real)) {
-            self.report.skip_in_folder(path, real);
+        if let Some(shut) = &self.shut
+            && let Some(folders) = shut.holds(scope, fs, path, &real)
+        {
+            self.report.skip_in_folder(path, folders);
             self.skipped.insert(written);
             return None;
         }

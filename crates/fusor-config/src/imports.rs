@@ -125,8 +125,8 @@ fn import(
         Located::Missing => return None,
         Located::Skipped(why) => return skip(why),
     };
-    if shut.is_some_and(|s| s.holds(ctx.scope, &real)) {
-        report.skip_in_folder(file, real);
+    if let Some(folders) = shut.and_then(|s| s.holds(ctx.scope, fs, &joined, &real)) {
+        report.skip_in_folder(file, folders);
         return None;
     }
     if stack.len() > MAX_IMPORT_HOPS {
