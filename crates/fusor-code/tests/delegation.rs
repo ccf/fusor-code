@@ -529,9 +529,19 @@ fn p_no_delegate_ignores_an_unpriced_sidekick_model() {
     );
 }
 
+const OUTSIDE_GIT: &str = "fusor: not a git repository, so the lead works alone (no sidekick). \
+                           git init and a first commit turn delegation on.";
+
+fn outside_git() -> Env {
+    let env = Env::new();
+    // The empty .git in Env::new would look like a damaged repository.
+    fs::remove_dir(env.repo_path().join(".git")).unwrap();
+    env
+}
+
 #[test]
 fn p_in_non_git_dir_runs_without_delegation() {
-    let env = Env::new();
+    let env = outside_git();
     env.script(vec![(LEAD, vec![end("hello")])]);
     let out = run(&env, "in-place", &[]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
@@ -540,11 +550,106 @@ fn p_in_non_git_dir_runs_without_delegation() {
     assert_eq!(tool_names(&reqs[0]), m0_tool_names());
     assert_eq!(system_texts(&reqs[0]), m0_system());
     let e = stderr(&out);
-    assert_eq!(e.matches("fusor: delegation off: ").count(), 1, "{e}");
+    assert_eq!(e.matches(OUTSIDE_GIT).count(), 1, "{e}");
     let v = json_out(&out.stdout);
     let d = v["fusor"]["delegation"].as_str().unwrap();
     assert!(d.starts_with("off: "), "{d}");
     assert_ne!(d, "off: --no-delegate");
+}
+
+#[test]
+fn outside_git_the_note_is_one_line() {
+    let env = outside_git();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "hold", &[]);
+    let e = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{e}");
+    assert_eq!(
+        e.lines().filter(|&line| line == OUTSIDE_GIT).count(),
+        1,
+        "{e}"
+    );
+    assert!(
+        !e.contains("rev-parse") && !e.contains("delegation off:"),
+        "{e}"
+    );
+    let v = json_out(&out.stdout);
+    let reason = v["fusor"]["delegation"].as_str().unwrap();
+    assert!(reason.starts_with(&format!(
+        "off: {} is not inside a git work tree: ",
+        env.repo_path().display()
+    )));
+    assert!(reason.contains("rev-parse"), "{reason}");
+}
+
+#[test]
+fn a_repository_with_no_commit_says_how_to_turn_delegation_on() {
+    let env = outside_git();
+    env.git_cmd(&["init", "-q"]);
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "hold", &[]);
+    let e = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{e}");
+    let note = "fusor: this repository has no commits yet, so the lead works alone (no sidekick). \
+                Make a first commit to turn delegation on.";
+    assert_eq!(e.lines().filter(|&line| line == note).count(), 1, "{e}");
+    assert!(!e.contains("delegation off:"), "{e}");
+    assert_eq!(
+        json_out(&out.stdout)["fusor"]["delegation"],
+        format!(
+            "off: {} has no commits yet; delegation needs a commit to start from",
+            env.repo_path().display()
+        )
+    );
+}
+
+#[test]
+fn a_repository_git_refuses_keeps_the_delegation_off_line() {
+    let env = Env::git(&[]);
+    fs::remove_file(env.repo_path().join(".git/HEAD")).unwrap();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = run(&env, "hold", &[]);
+    let e = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{e}");
+    assert!(
+        e.lines().any(|l| l.starts_with("fusor: delegation off: ")
+            && l.contains("rev-parse")
+            && l.contains("fatal:")),
+        "{e}"
+    );
+    assert!(!e.contains("git init"), "{e}");
+}
+
+#[test]
+fn every_other_reason_keeps_its_line() {
+    let env = outside_git();
+    let dir = env.repo_path().join("bad\n\x1b[31m\u{202e}name");
+    fs::create_dir_all(dir.join(".git")).unwrap();
+    env.script(vec![(LEAD, vec![end("hello")])]);
+    let out = env
+        .fusor()
+        .current_dir(&dir)
+        .args([
+            "-p",
+            PROMPT,
+            "--trust",
+            "--land",
+            "hold",
+            "--output-format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let e = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{e}");
+    let v = json_out(&out.stdout);
+    let raw = v["fusor"]["delegation"].as_str().unwrap();
+    assert!(raw.contains("bad\n\x1b[31m\u{202e}name"), "{raw:?}");
+    let safe = raw.replace(['\n', '\x1b', '\u{202e}'], "?");
+    assert!(
+        e.lines().any(|l| l == format!("fusor: delegation {safe}")),
+        "{e:?}"
+    );
 }
 
 #[test]

@@ -536,9 +536,9 @@ fn a_missing_sidekick_is_not_blamed_on_a_setting_the_folder_holds_unsaid() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let refused = refusal("sidekick.model", ".fusor/settings.json");
     assert_eq!(count(&stderr, &refused), 1, "{stderr}");
-    // The error names the setting, so the refusal is said first.
+    // The error is about the sidekick, so the refusal is said first.
     let error = stderr
-        .find("the sidekick.model setting")
+        .find("the keys present give no default sidekick. Name one with --sidekick-model")
         .expect("the error");
     assert!(stderr.find(&refused).unwrap() < error, "{stderr}");
     assert!(env.openai_requests().is_empty());

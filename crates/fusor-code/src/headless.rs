@@ -96,8 +96,8 @@ impl Display for ModelError {
             Self::NoPairing(e) => e.fmt(f),
             Self::NoSidekick { lead } => write!(
                 f,
-                "{lead} leads, but the keys present give no default sidekick: name one with \
-                 --sidekick-model or the sidekick.model setting"
+                "{lead} leads, but the keys present give no default sidekick. Name one with \
+                 --sidekick-model, or pass --no-delegate to run the lead alone."
             ),
         }
     }

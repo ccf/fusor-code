@@ -968,7 +968,10 @@ fn a_repo_with_no_commits_is_refused() {
     let fx = Fixture::new();
     let repo = fx.root.join("empty");
     fx.git(&fx.root, &["init", "-q", repo.to_str().unwrap()]);
-    assert_refused(&fx, &repo, "no commits");
+    match UserRepo::discover_with(&repo, UserEnv::isolated(&fx.home)) {
+        Err(GitError::NoCommits(msg)) => assert!(msg.contains("no commits"), "{msg}"),
+        other => panic!("expected NoCommits, got {other:?}"),
+    }
 }
 
 #[test]

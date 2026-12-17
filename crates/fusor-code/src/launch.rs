@@ -513,21 +513,28 @@ async fn prepare_resuming(
     // or named as a destination.
     let discovered = UserRepo::discover(root);
     let may_delegate = !args.no_delegate && discovered.is_ok();
+    // Keep the reason before delegation turns the discovery error into a string.
+    let repo_note = match &discovered {
+        Err(fusor_git::GitError::NotAWorkTree(_)) => Some((
+            "not a git repository",
+            "not a git repository, so the lead works alone (no sidekick). \
+             git init and a first commit turn delegation on.",
+        )),
+        Err(fusor_git::GitError::NoCommits(_)) => Some((
+            "no commits yet",
+            "this repository has no commits yet, so the lead works alone (no sidekick). \
+             Make a first commit to turn delegation on.",
+        )),
+        _ => None,
+    };
+    let lead_flag = args.model.as_deref().or(recorded.as_deref());
+    let sidekick_flag = args.sidekick_model.as_deref();
     // Read once: a folder's `model` leads only when it has a price.
     let prices = stats::prices(&paths.fusor_dir);
-    let models = choose_models(
-        args.model.as_deref().or(recorded.as_deref()),
-        args.sidekick_model.as_deref(),
-        may_delegate,
-        &settings,
-        &launch.env,
-        &keys.available(),
-        &|m| has_price(&prices, m),
-    )
-    .map_err(|e| {
-        let lead_flag = args.model.as_deref().or(recorded.as_deref());
-        let available = keys.available();
-        let priced = |m: &ModelRef| has_price(&prices, m);
+    let available = keys.available();
+    let priced = |m: &ModelRef| has_price(&prices, m);
+    // A launch that stops over its models first names a folder's `model` it did not use.
+    let usage = |e: &str| {
         let lead_alone = choose_models(
             lead_flag,
             None,
@@ -542,7 +549,56 @@ async fn prepare_resuming(
         }
         eprintln!("fusor: {e}");
         exit::USAGE
-    })?;
+    };
+    let models = if print {
+        use crate::headless::ModelError;
+        use crate::launch_plan::{Plan, plan};
+
+        let planned = plan(
+            (lead_flag, sidekick_flag),
+            &settings,
+            &launch,
+            &available,
+            prices.as_ref().map_err(|e| usage(e))?,
+            may_delegate,
+            |p| provider_key(p, &keys).map(|_| ()),
+        )
+        .map_err(|e| usage(&e.to_string()))?;
+        match planned {
+            Plan::Run(models) => models,
+            Plan::NoKey => {
+                return Err(usage(
+                    "no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
+                 OPENROUTER_API_KEY, or run fusor setup.",
+                ));
+            }
+            Plan::LeadAlone(models) => {
+                let error = ModelError::NoSidekick {
+                    lead: models.lead.model,
+                };
+                return Err(usage(&error.to_string()));
+            }
+            Plan::Cannot(c) => return Err(usage(&c.today)),
+        }
+    } else {
+        choose_models(
+            lead_flag,
+            sidekick_flag,
+            may_delegate,
+            &settings,
+            &launch.env,
+            &available,
+            &priced,
+        )
+        .map_err(|e| match e {
+            // The chat keeps its existing diagnostic until part 2a-2.
+            crate::headless::ModelError::NoSidekick { lead } => usage(&format!(
+                "{lead} leads, but the keys present give no default sidekick: name one with \
+                 --sidekick-model or the sidekick.model setting"
+            )),
+            other => usage(&other.to_string()),
+        })?
+    };
     let lead = models.lead;
     if let Some(note) = &lead.unsupported {
         eprintln!("fusor: {note}");
@@ -634,6 +690,7 @@ async fn prepare_resuming(
         eprintln!("fusor: ignoring {e}");
     }
 
+    // The chat still reports a price table error only after its model and policy checks.
     let prices = prices.map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
@@ -874,7 +931,27 @@ async fn prepare_resuming(
         );
     }
     if !args.no_delegate && delegation.on.is_none() {
-        eprintln!("fusor: delegation {}", delegation.status);
+        let shown = if let Some((reason, note)) = repo_note {
+            eprintln!("fusor: {note}");
+            format!("off: {reason}")
+        } else {
+            // Git's diagnostic can contain a path chosen by the folder.
+            let safe = delegation.status.replace(
+                |c: char| {
+                    c.is_control() || matches!(
+                        c,
+                        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    )
+                },
+                "?",
+            );
+            eprintln!("fusor: delegation {safe}");
+            safe
+        };
+        // The chat needs the display text. Scripts keep the full reason in the JSON.
+        if !print {
+            delegation.status = shown;
+        }
     }
     let mut reconciled = delegation.reconciled.take();
     let lead_session = match (delegation.lead.take(), resume) {

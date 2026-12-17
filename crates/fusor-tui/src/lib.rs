@@ -121,6 +121,8 @@ pub struct TuiLaunch {
     pub auto_compact: bool,
     /// A startup note when a named cache tier is unavailable on a chosen model.
     pub cache_note: Option<String>,
+    /// Why the lead works alone, for `/status`.
+    pub delegation_off: Option<String>,
     /// The session to continue, which `deps.session` holds reopened; `None` starts one.
     pub resume: Option<Resumed>,
     /// A release notice to show when the status area has room.
@@ -574,6 +576,7 @@ impl<B: Backend + Clone> Chat<B> {
             compact_at,
             auto_compact,
             cache_note,
+            delegation_off,
             resume,
             update_notice,
             version,
@@ -716,6 +719,7 @@ impl<B: Backend + Clone> Chat<B> {
             store,
             lock: session.lock().clone(),
             sidekick,
+            delegation_off,
             profile,
             text,
             cache_intent,

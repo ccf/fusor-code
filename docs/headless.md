@@ -17,10 +17,10 @@ sidekicks' merged work reaches it only at the end of the run.
 - `--no-delegate` runs the lead alone, with no delegation tools or prompt.
   The lead edits your working tree directly. If you also pass `--land`, Fusor
   warns you and ignores it. The lead also runs alone outside a git repo, in a
-  repo Fusor does not support yet (a partial clone, a sparse checkout or
-  `core.autocrlf=true`), or when the first snapshot of your tree fails. Fusor
-  prints one line saying why, and the JSON result records it in
-  `fusor.delegation`.
+  repo with no commits, in a repo Fusor does not support yet (a partial clone,
+  a sparse checkout or `core.autocrlf=true`), or when the first snapshot of
+  your tree fails. Fusor prints one line saying why, and the JSON result
+  records it in `fusor.delegation`.
 - `--model ID` and `--sidekick-model ID` pick the lead and sidekick models,
   as an alias or `provider:model`. Without them, the lead is the `lead.model`
   setting in `~/.fusor/settings.json`, else Claude Code's `model` setting; the
@@ -41,6 +41,30 @@ Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
 `$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`. Fusor refuses
 a tasks root inside or around your repo or its own directories, and exits 2
 naming the setting to change.
+
+Fusor checks for a provider key before choosing models. With no key, even if
+your settings name a lead, `-p` exits 2 and writes this line to stderr.
+
+```text
+fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run fusor setup.
+```
+
+If the lead can run but the keys give no default sidekick, a run that needs
+one also exits 2. With only an OpenAI key and `--model openai:gpt-6-luna`,
+you get this message.
+
+```text
+fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.
+```
+
+Outside a git repository or before its first commit, the run goes ahead
+without a sidekick. Fusor writes one of these notes to stderr and keeps
+the full reason in the JSON field `fusor.delegation`.
+
+```text
+fusor: not a git repository, so the lead works alone (no sidekick). git init and a first commit turn delegation on.
+fusor: this repository has no commits yet, so the lead works alone (no sidekick). Make a first commit to turn delegation on.
+```
 
 Other flags that matter for an unattended run:
 

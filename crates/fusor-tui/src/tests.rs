@@ -145,6 +145,7 @@ pub(crate) fn launch(
         profile: "generic@2/standard".into(),
         text: test_text(),
         cache_note: None,
+        delegation_off: None,
         cache_intent: Arc::new(|_| CacheIntent::Long),
         compact_at: Arc::new(|_| None),
         auto_compact: false,

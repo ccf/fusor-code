@@ -287,6 +287,7 @@ async fn chat(
         compact_at: launch.compact_at,
         auto_compact: launch.auto_compact,
         cache_note: launch.cache_note,
+        delegation_off: launch.delegation.strip_prefix("off: ").map(str::to_owned),
         fresh_screen: first_chat,
         version: env!("CARGO_PKG_VERSION"),
         banner: if first_chat {
