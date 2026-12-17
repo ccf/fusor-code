@@ -5,6 +5,16 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Changed
+
+- Delegated tasks now appear below the two status rows in chat. Each row
+  shows the sidekick model, state, elapsed time and reported output tokens
+  across that task's attempts. `Delegation: Off` appears when a journal
+  failure, a loss of plan access or a failed policy check stops the
+  supervisor from taking new tasks.
+  If a session log write fails, the live token count can be higher than
+  the count recovered when you resume.
+
 ## [0.3.0] - 2026-12-17
 
 ### Notes for this release
@@ -21,13 +31,6 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
-- Delegated tasks now appear below the two status rows in chat. Each row
-  shows the sidekick model, state, elapsed time and reported output tokens
-  across that task's attempts. `Delegation: Off` appears when a journal
-  failure, a loss of plan access or a failed policy check stops the
-  supervisor from taking new tasks.
-  If a session log write fails, the live token count can be higher than
-  the count recovered when you resume.
 - Two brighter rows below the chat input show the lead, effort, context and
   cost above the permission mode, delegation, sandbox and auto reviewer.
   Narrow windows drop the help hint first, then facts from the right of each
