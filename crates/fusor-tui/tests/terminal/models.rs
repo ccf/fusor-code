@@ -220,6 +220,44 @@ fn held_open(
     (rig, restored, tty)
 }
 
+/// Waits for the launch itself to end. `Rig::wait_for_exit` waits for the terminal to
+/// close, and on Linux a terminal the test also holds open never does.
+fn exits(rig: &mut Rig, code: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = rig.process.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still running:\n{}\n{}",
+            rig.screen(),
+            stty(rig)
+        );
+        let _ = rig.read(Instant::now() + Duration::from_millis(20));
+    };
+    // What it printed last may still be on its way.
+    rig.settle(Duration::from_millis(100));
+    assert_eq!(status.exit_code(), code, "{}\n{}", rig.screen(), stty(rig));
+}
+
+/// The terminal's settings as `stty` reads them, for a failure's message.
+fn stty(rig: &Rig) -> String {
+    let Ok(tty) = fs::File::open(rig.master.tty_name().unwrap()) else {
+        return "stty: the terminal is closed".into();
+    };
+    let said = Command::new("stty").arg("-a").stdin(tty).output();
+    said.map_or_else(
+        |e| format!("stty: {e}"),
+        |o| String::from_utf8_lossy(&o.stdout).into_owned(),
+    )
+}
+
+fn leave_chat(rig: &mut Rig) {
+    rig.send("\x04");
+    exits(rig, 0);
+}
+
 fn no_key(
     home: Arc<TempDir>,
     env: &[(&str, &str)],
@@ -246,7 +284,7 @@ fn echo_is_back_after_a_completed_key_step() {
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
     rig.see("No key entered, so Fusor did not start.");
-    rig.wait_for_exit(2);
+    exits(&mut rig, 2);
     assert!(restored(&rig));
 
     // A key given: the chat starts from, and so leaves, a terminal that echoes.
@@ -257,7 +295,7 @@ fn echo_is_back_after_a_completed_key_step() {
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
     rig.see("ready (");
-    rig.quit();
+    leave_chat(&mut rig);
     assert!(restored(&rig));
 }
 
@@ -278,7 +316,7 @@ fn suspend_and_quit_keys_at_the_key_prompt_do_nothing_and_a_paste_leaves_only_th
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
     rig.see("ready (");
-    rig.quit();
+    leave_chat(&mut rig);
     assert!(restored(&rig));
     assert_eq!(
         stored(&rig),
@@ -292,8 +330,9 @@ fn with_stderr_redirected_a_launch_with_no_key_asks_nothing_and_exits_2() {
     for (args, line) in [
         (
             &["--trust"][..],
-            "fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
-             OPENROUTER_API_KEY, or run fusor setup.",
+            "fusor: no provider key found, and this launch cannot ask because its error \
+             output is not a terminal. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run \
+             fusor setup.",
         ),
         (
             &["--trust", "--model", "openai:gpt-6-luna"],
@@ -305,23 +344,24 @@ fn with_stderr_redirected_a_launch_with_no_key_asks_nothing_and_exits_2() {
         let mut cmd = CommandBuilder::new("sh");
         cmd.args([
             "-c",
-            r#"echo started; "$@" 2>err.txt; echo "code=$?"; read line"#,
+            r#"echo waiting; read go; "$@" 2>err.txt; code=$?; echo "code=$code"; exit "$code""#,
             "sh",
         ]);
         cmd.arg(fusor());
-        let (mut rig, restored, _tty) = held_open(home, cmd, args, &[], "started");
-        // A line typed blind must reach no provider.
-        rig.send("sk-ant-FAKE-typed-blind\r");
+        let (mut rig, restored, _tty) = held_open(home, cmd, args, &[], "waiting");
+        // A line typed blind, already waiting when the launch starts, must reach no
+        // provider.
+        rig.send("go\rsk-ant-FAKE-typed-blind\r");
         rig.see("code=2");
+        exits(&mut rig, 2);
         assert!(restored(&rig));
         let err = fs::read_to_string(rig.project.join("err.txt")).unwrap();
         assert!(err.contains(line), "{err}");
+        assert!(!err.contains("never asks"), "{err}");
         assert!(!err.contains("API key (Enter to skip)"), "{err}");
         assert!(!rig.output.contains("API key (Enter to skip)"));
         assert!(anthropic.got_nothing() && others.got_nothing());
         assert_eq!(stored(&rig), None);
-        rig.send("\r");
-        rig.wait_for_exit(0);
     }
 }
 
@@ -344,7 +384,7 @@ fn typing_during_a_keys_check_answers_no_later_prompt() {
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
     rig.see("ready (");
-    rig.quit();
+    leave_chat(&mut rig);
     assert!(restored(&rig));
     assert!(others.got_nothing());
     assert_eq!(
@@ -362,7 +402,7 @@ fn ctrl_c_during_a_keys_check_restores_the_terminal_and_stores_nothing() {
     rig.send("sk-ant-FAKE-first\r");
     anthropic.request();
     rig.send("\x03");
-    rig.wait_for_exit(130);
+    exits(&mut rig, 130);
     assert!(restored(&rig));
     assert_eq!(stored(&rig), None);
     assert!(!rig.output.contains("OpenAI API key"));
@@ -374,7 +414,7 @@ fn sigterm_at_the_key_prompt_restores_the_terminal_and_exits_130() {
     let (mut rig, restored, _tty) = no_key(Rig::home(false, vec![]), &[]);
     rig.send("sk-ant-test-half-typed");
     rig.terminate();
-    rig.wait_for_exit(130);
+    exits(&mut rig, 130);
     assert!(restored(&rig));
     assert_eq!(stored(&rig), None);
     assert!(!rig.output.contains("OpenAI API key"));
@@ -397,7 +437,7 @@ fn a_launch_stopped_and_continued_at_the_key_prompt_still_hides_the_key() {
     rig.see("OpenRouter API key (Enter to skip):");
     rig.send("\r");
     rig.see("ready (");
-    rig.quit();
+    leave_chat(&mut rig);
     assert!(restored(&rig));
     assert_eq!(stored(&rig), Some(json!({"anthropic": "sk-ant-test-key"})));
     assert!(!rig.output.contains("sk-ant-test"), "{}", rig.output);
@@ -430,7 +470,7 @@ fn typing_after_the_trust_answer_answers_no_key_prompt() {
     assert!(!rig.screen().contains("OpenAI API key"));
     assert!(anthropic.got_nothing() && others.got_nothing());
     rig.send("\x03");
-    rig.wait_for_exit(130);
+    exits(&mut rig, 130);
     assert!(restored(&rig));
     assert_eq!(stored(&rig), None);
 }
@@ -479,7 +519,7 @@ fn a_key_typed_before_the_key_rows_prompt_is_never_shown() {
     // It answered nothing either: the prompt still waits.
     assert!(others.got_nothing());
     rig.send("\x03");
-    rig.wait_for_exit(130);
+    exits(&mut rig, 130);
     assert!(restored(&rig));
     assert!(anthropic.got_nothing() && others.got_nothing());
 }
@@ -496,7 +536,7 @@ fn leaving_the_launch_question_without_a_key_row_leaves_echo_on() {
         } else {
             rig.send(keys);
         }
-        rig.wait_for_exit(2);
+        exits(&mut rig, 2);
         assert!(restored(&rig));
     }
     // A row that runs something: the chat starts from a terminal that echoes.
@@ -506,7 +546,7 @@ fn leaving_the_launch_question_without_a_key_row_leaves_echo_on() {
     rig.see("❯ 1. Use Opus 5.5");
     rig.send("\r");
     rig.see("ready (");
-    rig.quit();
+    leave_chat(&mut rig);
     assert!(restored(&rig));
 }
 
@@ -532,7 +572,7 @@ fn without_a_controlling_terminal_the_key_step_says_so_and_exits_2() {
     let home = Rig::home(false, vec![]);
     let first = "fusor: cannot open the terminal to ask for a key";
     let (mut rig, restored, _tty) = held_open(home, cmd, &["--trust"], &[], first);
-    rig.wait_for_exit(2);
+    exits(&mut rig, 2);
     assert!(restored(&rig));
     assert!(!rig.output.contains("API key (Enter to skip)"));
     assert!(!rig.output.contains("no key;"));

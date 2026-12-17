@@ -15,10 +15,13 @@ At a key prompt, and while a key is tested, nothing you type is shown, and
 what you type before a prompt appears answers nothing. Ctrl+C restores the
 terminal and exits with code 130. Ctrl+Z, Ctrl+Y and Ctrl+\ do nothing there.
 
-Fusor asks only when its input, output and error stream are all a terminal.
-With one of them redirected (for example `fusor 2>log.txt`) it does not ask:
-it prints the missing-key message that `fusor -p` prints and exits with
-code 2. If `~/.fusor/credentials.json` cannot be used (group or others can
+Fusor asks only when its input, output and error output are all a terminal.
+With input or output redirected there is no interactive session at all: Fusor
+says it needs a terminal, points to `fusor -p`, and exits with code 2. With
+only the error output redirected (for example `fusor 2>log.txt`) and no key,
+Fusor does not ask: it writes one line to the error output saying no key was
+found and that this launch cannot ask, and exits with code 2. A lead that can
+run alone still starts. If `~/.fusor/credentials.json` cannot be used (group or others can
 read it, or it is not a JSON object of keys), Fusor says how to fix it and
 exits with code 1 before asking for a key or sending one anywhere. If the
 terminal cannot be opened to ask, Fusor says so and exits with code 2.
@@ -35,8 +38,10 @@ press Enter. Esc and Ctrl+C here quit with code 2.
 
 Choosing models here leaves your saved defaults unchanged. The choice lasts
 through `/clear` and `/resume`. A resumed session is offered only models at
-its original provider and, on OpenRouter, at the same upstream vendor. The
-key option asks only for the missing key and saves it if it passes the check.
+its original provider and, on OpenRouter, at the same upstream vendor. When
+`/resume` opens a session whose lead cannot run with your keys, or one at
+another destination than the lead you chose, Fusor asks again and keeps the
+sidekick, or the lead alone, that you chose before. The key option asks only for the missing key and saves it if it passes the check.
 
 ## Running setup
 

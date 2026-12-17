@@ -685,10 +685,18 @@ async fn prepare_resuming(
         let usage = |e: &str| usage(e, &access.0);
         match planned {
             Plan::Run(models) => models,
-            Plan::NoKey => {
+            Plan::NoKey if print => {
                 return Err(usage(
                     "no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or \
                  OPENROUTER_API_KEY, or run fusor setup.",
+                ));
+            }
+            // An interactive launch whose error output is redirected.
+            Plan::NoKey => {
+                return Err(usage(
+                    "no provider key found, and this launch cannot ask because its error \
+                     output is not a terminal. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, \
+                     or run fusor setup.",
                 ));
             }
             // The chat needs no answer to start a lead alone.
