@@ -1323,7 +1323,7 @@ In `crates/fusor-tui/tests/terminal/trust.rs`:
 
 ### Task 11: the resume, the nested repository
 
-`resumable` reads the session's journal. A `FolderFiles { loaded: false }` entry and a launch with the files, or no entry and a launch without, is exit 2 with the spec's line, the path shown safely. A journal that cannot be read counts as "with the files".
+`resumable` reads the session's journal. A `FolderFiles { loaded: false }` entry and a launch with the files, or no entry and a launch without, is exit 2 with the spec's line, the path shown safely. A journal that cannot be read is refused for both kinds of launch, with a line that says so (changed after the review: it used to count as "with the files"); a session with no journal, or none of these entries, counts as "with the files".
 
 `OnDemand::new` gets `Trusted.tree` as `nested_repositories` (D11): true for `--trust` and for a `dirs` entry, false for session trust.
 
@@ -1349,6 +1349,7 @@ After the review of this part. The spec's lines 35 and 36 hold the two rulings.
 - **The home directory's line is a first note of the chat too** (`first_run::broad_note`), and `Started without this folder's files…` is printed only by a launch that started, so a refused `--no-trust --continue` does not say it. Tests: `the_home_directory_starts_without_a_question_and_says_why` and `a_refused_continue_does_not_say_it_started_without_the_folders_files` (`terminal/trust.rs`).
 - **The not-trusted line names `--no-trust`:** `` … Run `fusor trust /path` to trust it, pass --trust to trust it for this run only, or pass --no-trust to start without its files. `` `print_mode_never_asks_and_exits_3` and two terminal tests pin the new text.
 - **After the lead's rulings on the fix round.** `Shut::new` gives none for a root too broad to trust, so the home directory's session loads the person's own files, imports and links as before. A skip is no longer in `file_errors`, so it does not bring the general line; `fusor config report` adds `folder_skips_as_errors` to its list. `cwd_note` is the chat's rendering, with the names as they are, and `cwd_system_note` is the escaped one for the system block. `-p --no-trust` prints its line once the launch is past its checks. Tests: `a_project_too_broad_to_trust_shuts_none_of_the_persons_files`, `a_persons_configuration_directory_inside_an_ordinary_project_is_still_the_persons`, `a_session_in_the_home_directory_loads_the_persons_own_files_wherever_they_are_kept`, `print_mode_says_it_runs_without_the_folders_files_only_past_its_usage_checks`.
+- **After the re-review and the bot's review.** `Shut::holds` walks a person-scope path a link and a component at a time (`ReadFs::read_link`) and holds it when any step is inside the root; the own-directory exception is gone. `folder_files_notice` keeps three states of a journal apart and refuses an unreadable one both ways. The picker's `height` is counted at each width and `frame` asks for a larger window when it does not fit. The resume note for the model carries the first message's clause. The trust-file error names `--no-trust`. The terminal rig makes its Fusor home mode 0700.
 
 ### Verifying 1b-3
 

@@ -78,10 +78,17 @@ The lead works alone. Fusor skips git discovery.
   the folder's file is read after yours and can override it, `!` lines included.
 - **Your own instruction files cannot bring the folder's files in.** When
   `~/.claude/CLAUDE.md`, a file in `~/.claude/rules`, or anything they import at
-  any depth resolves to a path inside the project (an `@/path/in/project`
+  any depth leads to a path inside the project (an `@/path/in/project`
   import, a symbolic link), Fusor does not read it, and so reads nothing it
   imports in turn. It names the file that asked and the path that was skipped.
-  The path is checked after links are resolved. This holds for an ordinary
+  A path that passes through the project at any step is skipped, not only one
+  that ends there: Fusor follows the path one link at a time, so a link the
+  folder's author placed in the project cannot send your import on to some
+  other file of yours. A path whose links cannot be followed is skipped too.
+  There is no exception for a configuration directory inside the project: if
+  `~/.claude` links into the project, `CLAUDE_CONFIG_DIR` points into it, or
+  the project is that directory, your instruction files there are skipped like
+  any other file in the folder, and the lines say so. This holds for an ordinary
   folder you chose not to trust (the **No** answer, `--no-trust`). It does not
   hold in your home directory, a directory above it or `/`: there, being inside
   the project says nothing about who wrote a file, so your own instruction
@@ -89,9 +96,6 @@ The lead works alone. Fusor skips git discovery.
   skip. The exposure that remains: in such a session, an import or a link of
   yours that points into a repository below your home directory still loads
   that repository's file.
-  A configuration directory you placed inside the project yourself
-  (`CLAUDE_CONFIG_DIR` or `FUSOR_HOME` set to a path in it) is yours by your
-  own choice, and what resolves inside it still loads.
 - **Nothing is asked when it cannot be answered.** `-p`, a launch whose error
   output is not a terminal (`fusor 2>file`) and a terminal whose `TERM` is
   unset, empty or `dumb` get no question in an untrusted folder. Fusor prints
@@ -111,8 +115,10 @@ not make the folder's code safe.
   `paths` load on demand, and the on-demand loader is built only for a trusted folder.
 - **A resume across trust states is refused,** both ways. A session with
   nothing recorded was started with the folder's files. Use `--no-trust` to
-  resume one started without them. `--continue` never falls back to an older
-  session, and the session picker explains why a session cannot be chosen.
+  resume one started without them. A session whose journal cannot be read is
+  resumed by neither kind of launch, since Fusor cannot tell which it was.
+  `--continue` never falls back to an older session, and the session picker
+  explains why a session cannot be chosen.
 - **Do not resume such a session with an older build of Fusor.** A build from
   before this session existed does not understand the journal entry that
   records it. It reports the session's journal as corrupt and falls back to

@@ -36,6 +36,15 @@ Entries are written for people who use Fusor or script against it.
   `--no-trust` cannot be combined with `--trust`. A session started this way can
   be resumed only the same way, and one started with the folder's files only
   with them. See SECURITY.md for what this session does not protect against.
+- A session whose journal cannot be read is no longer resumed: Fusor cannot tell
+  whether it was started with the folder's files, so `--resume`, `--continue` and
+  `/resume` refuse it with one line and exit 2, and the picker says so on its row.
+- The session picker counts its height again when the window's width changes, so
+  a long explanation under a row no longer pushes other rows out of view. In a
+  window too short to show it all, the picker asks for a larger window and takes
+  no answer but Esc.
+- When `~/.fusor` or its `trust.json` cannot be used, the message now names
+  `--no-trust` as well as `--trust`.
 - In your home directory, a directory above it or `/`, a bare `fusor` now starts
   a session without the folder's files and says why, on error output and when the
   chat opens. It used to exit 3. `--trust` there is still refused with exit 3.
@@ -47,9 +56,11 @@ Entries are written for people who use Fusor or script against it.
 - In a session without the folder's files that you chose (the **No** answer or
   `--no-trust` in an ordinary project), your own instruction files cannot bring
   the project's files in. A file under `~/.claude` (your `CLAUDE.md`, a rule, or
-  anything they import, however deep) that resolves to a path inside the project
-  is not read, and Fusor names the file that asked and the path, on error output
-  and when the chat opens. `fusor config report` lists the same skips for a
+  anything they import, however deep) that leads to a path inside the project,
+  or passes through the project on the way to another file (a link in the
+  project that points out of it), is not read, and Fusor names the file that
+  asked and the path, on error output and when the chat opens. This is so even
+  when your configuration directory is inside the project or links into it. `fusor config report` lists the same skips for a
   project that is not trusted. This does not apply in your home directory, a
   directory above it or `/`: there your own instruction files, their imports and
   their links load as before, so an import of yours that points into a
@@ -59,8 +70,8 @@ Entries are written for people who use Fusor or script against it.
   (a folder named `R&D` is sent as `R&amp;D`), a control character or a direction
   mark is written `?`, and the line says so when it wrote one of the four. A path
   with none of these is sent as before. The note that a resume from another
-  directory adds for the model is escaped the same way; the chat shows the
-  directory names as they are.
+  directory adds for the model is escaped the same way and says so too; the chat
+  shows the directory names as they are.
 - Fusor does not load a project settings file that is larger than 1 MiB or is
   not a regular file, such as a pipe or a device, even in a trusted project.
   `fusor config report` lists the errors. While one of the three project settings
