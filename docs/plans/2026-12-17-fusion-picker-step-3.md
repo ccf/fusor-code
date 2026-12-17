@@ -4,11 +4,11 @@
 
 **Base commit:** `503264b` on `main` (the merge of pull request 194, the sign-in track's part 4c). The plan was first written at `cb13457`, before 4c merged, and re-based after its review. Every reference into a file 4c changed was read again at `503264b`; the others were read at `cb13457`, and 4c did not touch them.
 
-**Reviewed once.** An independent review asked for changes: six larger findings and four smaller ones. All ten are folded in below, and the rulings are under "Decided with this plan, shown to the owner". The text they changed has not had a review of its own. The review bot then left three findings on the pull request. All three were real, each named a class, and each class was swept through every part: D30 to D32, "What a choice cancels" and "What is true after a failure" hold the results, and rulings 23 to 25 the reasons.
+**Reviewed once.** An independent review asked for changes: six larger findings and four smaller ones. All ten are folded in below, and the rulings are under "Decided with this plan, shown to the owner". The text they changed has not had a review of its own. The review bot then left three findings on the pull request. All three were real, each named a class, and each class was swept through every part: D30 to D32, "What a choice cancels" and "What is true after a failure" hold the results, and rulings 23 to 25 the reasons. On the next revision the bot left two more. Both were real, and each class was swept: rulings 26 and 27 hold the results.
 
 **What step 3 is.** Until now only the lead can change in a running session. Step 3 lets a person change the sidekick, and choose a fusion, which sets both. It adds the list of fusions with a range bar for each, the count of tokens the bar is drawn from, the screen that lists sidekicks, the question asked before the sidekick's work is sent somewhere new, and the rules for tasks that are running, waiting or paused when the sidekick changes.
 
-**Step 3 is split in eleven parts.** An honest count is about 9,250 changed lines, tests included, before the usual overrun, and about 12,950 with it. About 2,420 of the 9,250 are code and about 6,830 are tests. The review's fixes added about 1,000 of them, and the bot's three findings about 480 more. Each part is one pull request, but 3e, 3f and 3g, which are two each: the part's first task, then its second. Each builds and passes alone, on the merge commit of the part before it.
+**Step 3 is split in eleven parts.** An honest count is about 9,290 changed lines, tests included, before the usual overrun, and about 13,010 with it. About 2,420 of the 9,290 are code and about 6,870 are tests. The review's fixes added about 1,000 of them, the bot's three findings about 480 more, and its next two about 40. Each part is one pull request, but 3e, 3f and 3g, which are two each: the part's first task, then its second. Each builds and passes alone, on the merge commit of the part before it.
 
 | Part | What | Code | Tests | Total | With the usual overrun |
 | --- | --- | --- | --- | --- | --- |
@@ -18,15 +18,15 @@
 | 3d | Each task's own model; the record; effort and its re-tuning; the counts of tasks | about 125 | about 740 | about 865 | about 1,210 |
 | 3e | Waiting and paused tasks restart on the new sidekick, and the lead is told | about 180 | about 855 | about 1,035 | about 1,450, as two pull requests: about 210 and about 1,240 |
 | 3f | The bar as functions (Task 12). The pair on the status line and in `/status`; the sidekick's effort follows the lead (Task 13) | about 345 | about 665 | about 1,010 | about 1,415, as two pull requests: about 530 and about 880 |
-| 3g | `/model sidekick NAME`, its question, its note with the rates, the note at a resume | about 315 | about 685 | about 1,000 | about 1,400, as two pull requests: about 460 and about 940 |
+| 3g | `/model sidekick NAME`, its question, its note with the rates, the note at a resume | about 315 | about 685 | about 1,000 | about 1,400, as two pull requests: about 790 and about 610 |
 | 3h | Select sidekick, opened by `/model sidekick`; the allowance marks | about 130 | about 360 | about 490 | about 685 |
 | 3i | Choosing a fusion by typing; the question for two models, in its own area | about 260 | about 670 | about 930 | about 1,300 |
-| 3j | Select fusion and its rows; the three screens joined | about 220 | about 600 | about 820 | about 1,150 |
+| 3j | Select fusion and its rows; the three screens joined | about 220 | about 640 | about 860 | about 1,205 |
 | 3k | The range bar in the rows; the narrow layouts; a real terminal | about 190 | about 440 | about 630 | about 880 |
 
-- **How tests are counted.** A test of a pure function takes 15 to 30 lines here. A test that runs a scripted session takes 35 to 50. A test that starts a supervisor takes 45 to 70. A chat test takes 30 to 50. The test columns use those sizes and the lists below: 155 new tests in all, and one existing test changed. The review's fixes added 17 and took one out. The bot's three findings added 8, and new cases in four tests that were already listed.
+- **How tests are counted.** A test of a pure function takes 15 to 30 lines here. A test that runs a scripted session takes 35 to 50. A test that starts a supervisor takes 45 to 70. A chat test takes 30 to 50. The test columns use those sizes and the lists below: 156 new tests in all, and one existing test changed. The review's fixes added 17 and took one out. The bot's three findings added 8, and new cases in four tests that were already listed. Its next two added 1, and made the set-ups of five listed tests exact.
 - **The last column** adds 40 per cent. Earlier parts of this work came in 30 to 50 per cent over.
-- **The stop.** No pull request should pass about 1,300 changed lines. A builder whose part passes it stops and reports. The builder does not trim tests to fit. Three parts would pass it as one pull request, so each is two from the start. 3f: Task 12, then Task 13. 3e: Task 10, then Task 11; the machine's new event alone is sent by nothing, so Task 10 merges first. 3g: Task 14, then Task 15; after Task 14 the question can be about a sidekick and nothing opens it. 3i reaches the stop with the usual overrun. Its seam is inside Task 19: the pair's rows, its area and its short form in `models.rs`, with their tests on the row function and on `layout`, can merge first, with nothing that opens them. The builder of 3i splits there as soon as its count nears the stop.
+- **The stop.** No pull request should pass about 1,300 changed lines. A builder whose part passes it stops and reports. The builder does not trim tests to fit. Three parts would pass it as one pull request, so each is two from the start. 3f: Task 12, then Task 13. 3e: Task 10, then Task 11; the machine's new event alone is sent by nothing, so Task 10 merges first. 3g: Task 14, then Task 15; after Task 14 the question can be about a sidekick and can be answered, and nothing opens it. 3i reaches the stop with the usual overrun. Its seam is inside Task 19: `Pick::Pair`, the pair's rows and its short form in `models.rs`, with their tests on the row function and on `layout`, can merge first, with nothing that opens them. The builder of 3i splits there as soon as its count nears the stop. In each split the first half names no function, type or field the second half adds, and each part says the one dead-code allowance its first half needs.
 - **What can be built ahead.** Task 12 of 3f, the bar's functions, reads nothing of the supervisor or the chat. It can be built and merged at any time after 3a, while 3b to 3e are built. It was marked so when 3c to 3k all waited for the sign-in track's 4c; 4c has merged since, and Task 12 still need not wait for the supervisor's parts.
 
 **Between the parts.** Every part leaves a session that works and says the truth.
@@ -212,6 +212,11 @@ Twenty-two points went to the lead with this plan: the planner's eight, and four
 23. **A choice cancels what waits and disagrees with it** (D30). A pick of two models goes through `request_change` whenever its lead is not the lead on screen or another lead's change waits, and `fusion: already NAME` is said only when nothing waits. The class was every shortcut that answers `already` or does nothing: "What a choice cancels" lists each and what it cancels. Reason: both shortcuts left a different lead's change queued.
 24. **The tally is made with its lead** (D32), and the lead's own change sets the tally after its record is written. The class was every moment usage can arrive with no lead or no sidekick in effect: "When usage arrives" under "The usage tally" lists each. Reason: a restored task could finish a request before the lead's session opened, and `add` dropped it.
 25. **A change that fails part way says what is true** (D31). Step 8 of the sidekick's change moves every task first and wakes none until every move is journalled. A failed move leaves the sidekick changed and the supervisor stopped, and `change` returns exactly that. The class was every change in several steps: "What is true after a failure" lists each. Reason: the plan promised that steps 7 and 8 could not fail, and a journal write can.
+
+**From the review bot's two findings on the next revision.** Both were real. The fixes are the planner's.
+
+26. **Each half of a split part builds alone.** Task 14 called `apply_sidekick`, which Task 15 added. `apply_sidekick` and `Controls::client` now come with Task 14, so its question can be answered and its tests cover the answer; Task 15 adds what opens the question. The class was every pre-split part and the seam in 3i. 3e and 3f were clean. 3g also declared `Pick::Pair` two parts before anything builds one; 3i now adds it. The seam in 3i now says that `on_key`'s answer for a pair and `apply_pair` go in its second half, and names the one allowance of its first half. Reason: a first half that names the second half's code does not compile, and an allowance a plan does not state fails the reviewer's check.
+27. **Every pair row in a test is one D3 lists.** The test of the `→` row used Fable 5.2 with GPT-6 Luna, which is not bundled and not in use. The cancel and the `→` row are now two tests, on Opus 5.5 with Sonnet 5.5 in use and Fable 5.2 waiting, so `fable+sonnet` has the `→`. The class was every mock and test with a pair row: the mocks were right; the test of the `→` mark, the filter test, the test at the 10-row floor, the listing half of the slug test and the long-name test now say set-ups that give the rows they name. Reason: a test that expects a row D3 leaves out cannot pass.
 
 ## The design the parts share
 
@@ -547,6 +552,8 @@ pub(crate) enum Pick {
     Pair { lead: ModelRef, sidekick: ModelRef, slug: Option<&'static str> },
 }
 ```
+
+3g builds `Lead` and `Sidekick`. 3i adds `Pair`.
 
 The rows become a struct of named rows, each a `String` or absent: title, subtitle, history, estimate, when, sent, sidekick, tasks, kept, answers. `layout` reads them by name. For `Pick::Lead` every row and every layout is byte for byte what it is today; the existing tests hold that and none changes.
 
@@ -1280,7 +1287,7 @@ For Task 12's pull request: the seven commands, with `cargo test -p fusor-tui --
 
 **Base:** 3f's merge commit.
 
-**Two pull requests.** Task 14 is the first: the question can be about a sidekick, and nothing opens it. Task 15 is the second, on Task 14's merge commit. A name of Task 14 that nothing but a test calls until Task 15 carries `#[allow(dead_code)]` with a comment that names Task 15, and Task 15 removes each.
+**Two pull requests.** Task 14 is the first: the question can be about a sidekick and can be answered, and nothing opens it. It holds `open_picker`, `open_warning`, `Pick`, the warning's rows and layout, `apply_sidekick`, `Controls::client` unless 4g has merged, and their tests in `models/tests.rs` and `commands/tests.rs`. Task 15 is the second, on Task 14's merge commit: `choose`, `sidekick NAME` in `model`, the note at a resume, the help text, the pages and their tests. Task 14 names nothing Task 15 adds. One name of Task 14 is built only by tests until Task 15: the variant `Pick::Sidekick`. It carries `#[allow(dead_code)]` with a comment that names Task 15, and Task 15 removes it. Nothing else in Task 14 needs an allowance: `on_key` calls `apply_sidekick`, and `apply_sidekick` calls `Controls::client`.
 
 ### Files
 
@@ -1298,12 +1305,14 @@ For Task 12's pull request: the seven commands, with `cargo test -p fusor-tui --
 **Change,** as in "The question":
 
 - `App::open_picker(Picker)` and `App::open_warning(Warning)`: each sets its field and calls `wait_out_enter`, as the two sites do today (`commands.rs:211` to `212` and `272` to `273`). The two sites call them.
-- `Pick`, with `Lead` and `Sidekick` used in this part. `Warning::new(Pick)`. `change_model` passes `Pick::Lead`.
+- `Pick`, with `Lead` and `Sidekick` only; 3i adds `Pair`. `Warning::new(Pick)`. `change_model` passes `Pick::Lead`.
 - The rows as a struct. `WarningFacts` gains the sidekick in use and the `TaskCounts`, both read once for the draw or the key.
 - `layout` keeps a list of the rows that name a new destination, and treats each as it treats `Sent to` today.
 - `announce` (`models.rs:1251`) writes a sidekick's question above the area once when it does not fit; it has no figure to write again.
 - `close_answered` (`models.rs:1279`) closes a sidekick's question when the sidekick in use is its target.
-- `on_key` (`models.rs:349` to `378`): Enter on a sidekick's question calls `commands::apply_sidekick` with `confirmed` true. `c` does nothing there.
+- `on_key` (`models.rs:349` to `378`): Enter on a sidekick's question calls `commands::apply_sidekick` with the lead on screen, `confirmed` true and no slug. `c` does nothing there.
+- `Controls::client(&self, p: ProviderId)`, unless 4g has merged ("Two rules for the chat"): the one call of `providers.build`, and the three existing calls routed through it.
+- `apply_sidekick(app, lead, model, confirmed, slug)`: builds a `SidekickChange` with the client from `ctl.client` for the model's provider, the effort and the label of `pair.profile` for `lead` and the model, and launch's cache intent for the model (`Controls.cache_intent`). On `Err` from the client it refuses with its sentence and changes nothing. `lead` is the caller's: a change of the sidekick alone passes the lead on screen, and a pick of two models passes the pick's lead (3i). The function never reads the lead on screen itself. It calls `sidekicks.change`. On `Err` it refuses with the error's sentence and closes the question. On `Ok` with nothing stopped it writes the note of "What the person is told" from the counts returned, with the list rates of the new model and of the one it replaces (D28), and closes the overlay. On `Ok` with `stopped` set it writes the other note, `sidekick: changed to REF. Then the supervisor stopped (REASON); nothing more is delegated in this session. No task was restarted.`, and no `sidekick: now` note: no task will run on the new model, so its rates are not said (D31). It returns which of the three happened, so `apply_pair` can end the pick (3i). It never touches the lead's handle (D30).
 
 **Tests,** in `models/tests.rs`, on the row function and on `layout`:
 
@@ -1312,6 +1321,15 @@ For Task 12's pull request: the seven commands, with `cargo test -p fusor-tui --
 - `the_tasks_row_says_what_each_task_does`: the four counts in their words; `finish on GPT-6 Luna` when `models` holds one model and `their own models` when it holds two; singular and plural.
 - `a_short_window_keeps_the_sidekicks_destination_to_the_last`: at 4 rows the title, the `Sent to` row and the answers are there. At 2 rows the layout is not answerable, and the answer row is `window too small to confirm · esc keep GPT-6 Luna`.
 - Every existing warning test passes unchanged.
+
+In `commands/tests.rs`, with `with_sidekick` on the bundled price table and a `LeadProviders` that returns a fake for a keyed provider (`wide_launch`, `models/tests.rs:1059`, shows one). Nothing opens a sidekick's question yet, so each test opens it with `app.open_warning(Warning::new(Pick::Sidekick(model)))`, then waits the pause and presses Enter, as a person does:
+
+- `esc_on_the_sidekicks_question_changes_nothing`: Esc closes it and the stand-in received nothing. `c` before it changes nothing either.
+- `the_supervisors_refusal_is_shown_and_nothing_is_said_to_have_changed`: the stand-in answers `Err(Unconfirmed)`. The notice is `not switched: ` and its sentence; no `sidekick: now` note.
+- `the_note_says_what_each_task_does`: the stand-in received one change, `confirmed` true. Counts of 2, 1, 1 and 1 give the four sentences. The note also holds both models' list rates (D28).
+- `a_change_that_stopped_the_supervisor_says_so` (D31; the bot's finding 3): the stand-in answers `Ok` with `stopped` set. The note is the stopped note, word for word, with the reason. No note holds `sidekick: now`, `restarts` or a rate. The overlay is closed.
+
+**Verify:** `cargo test -p fusor-tui --lib models::`, `cargo test -p fusor-tui --lib commands::`.
 
 ### Task 15: the typed form
 
@@ -1323,30 +1341,26 @@ For Task 12's pull request: the seven commands, with `cargo test -p fusor-tui --
   2. the model is the sidekick in use: the note `sidekick: already REF`, and nothing else. Nothing is cancelled: the choice names no lead, so a waiting change of the lead still waits (D30);
   3. the provider is `Local`: refuse with `MissingProvider`'s words (`fusor-provider/src/providers.rs:18` to `22`);
   4. no price row: refuse with the price error's words;
-  5. the client: `ctl.client(provider)`; on `Err`, refuse with its sentence. Nothing is asked and nothing changes;
+  5. the client: `ctl.client(provider)`; on `Err`, refuse with its sentence. Nothing is asked and nothing changes. The builder makes a client once, so `apply_sidekick`'s own call then gets the same one;
   6. the destination is new, or `tasks(&model)` finds a task: `open_warning`;
-  7. else `apply_sidekick` with `confirmed` false.
-- `apply_sidekick(app, lead, model, confirmed, slug)`: builds a `SidekickChange` with the client of step 5, the effort and the label of `pair.profile` for `lead` and the model, and launch's cache intent for the model (`Controls.cache_intent`). `lead` is the caller's: a change of the sidekick alone passes the lead on screen, and a pick of two models passes the pick's lead (3i). The function never reads the lead on screen itself. It calls `sidekicks.change`. On `Err` it refuses with the error's sentence and closes the question. On `Ok` with nothing stopped it writes the note of "What the person is told" from the counts returned, with the list rates of the new model and of the one it replaces (D28), and closes the overlay. On `Ok` with `stopped` set it writes the other note, `sidekick: changed to REF. Then the supervisor stopped (REASON); nothing more is delegated in this session. No task was restarted.`, and no `sidekick: now` note: no task will run on the new model, so its rates are not said (D31). It returns which of the three happened, so `apply_pair` can end the pick (3i). It never touches the lead's handle (D30).
+  7. else `apply_sidekick` (Task 14) with the lead on screen and `confirmed` false.
+- `Pick::Sidekick` loses the allowance Task 14 gave it: `choose` builds it.
 - **The note at a resume** (D27). `resume::sidekick_moved_note(records: &[LogRecord], sidekick: &ModelRef) -> Option<String>` in `crates/fusor-tui/src/resume.rs`, beside `moved_note` (line 53). It finds the log's last `model_switch` whose role is sidekick. When that record's `to` has another destination than `sidekick`, it gives `this session's tasks were last sent to OpenAI (openai:gpt-6-luna). This launch sends them to Anthropic (anthropic:claude-haiku-5-5).`, the names being `sent_to` of each destination. It gives nothing when the destinations are equal or the log has no such record. `Chat::start` calls it after `moved_note` (`lib.rs:682`), with the log as read before the session resumes and the supervisor's sidekick, only when the session delegates, and writes the note through the scanner as it writes the lead's. Until step 4 restores the last sidekick, this is the only word a person gets that restored tasks now run somewhere else.
 - `refuse` (`commands.rs:237`) is used as it is: an open picker shows the sentence on its detail line.
 - `COMMANDS` (`commands.rs:78` to `82`): `/model` is `[name] choose the lead's model from a list, or switch to NAME: at once inside its destination, from the next turn at another. /model sidekick NAME changes the sidekick for new tasks`.
 - `CHANGELOG.md`, `Added`: `/model sidekick NAME` changes the sidekick during a session. New tasks use it; a task in progress finishes on its own model; a task waiting on a provider limit, or paused by its provider, restarts on the new one when that removes the cause. Fusor asks first whenever task briefs would be sent somewhere new, and whenever tasks are in progress. The note that follows a change gives both models' list rates. The task panel shows each task's own model. A resumed session says when its tasks were last sent to another destination than this launch sends them to.
 - `README.md:116`: the `/model` row gains `/model sidekick NAME`.
 
-**Tests,** in `commands/tests.rs`, with `with_sidekick` on the bundled price table and a `LeadProviders` that returns a fake for a keyed provider (`wide_launch`, `models/tests.rs:1059`, shows one):
+**Tests,** in `commands/tests.rs`, on Task 14's set-up, each opening the question by typing:
 
 - `a_sidekick_inside_its_destination_changes_at_once`: the sidekick `anthropic:claude-haiku-5-5`, and `/model sidekick sonnet` with no task. No question. The stand-in received one change, `confirmed` false, with the effort and the label the closure gives for the lead on screen and Sonnet 5.5, and launch's cache intent. The note is `sidekick: now anthropic:claude-sonnet-5-5 for new tasks. List rates per million tokens: $2 in / $10 out; anthropic:claude-haiku-5-5 was $0.10 in / $0.50 out.` The status line shows the new pair.
 - `a_change_that_is_not_asked_about_still_says_both_models_rates` (D28): the sidekick `anthropic:claude-haiku-5-5`, and `/model sidekick fable` with no task. No question opens. The note holds `$8 in / $40 out` and `anthropic:claude-haiku-5-5 was $0.10 in / $0.50 out`. The same two figures are in the note that follows an answered question.
 - `a_new_destination_for_the_sidekick_is_always_asked_about`: the sidekick `openai:gpt-6-luna`, and `/model sidekick haiku` before any request and with no task. The question is open; the stand-in received nothing. After a pause and Enter: one change with `confirmed` true, and the note names Anthropic.
 - `an_enter_typed_with_the_command_does_not_confirm_the_sidekicks_destination`: the command's Enter and a second Enter with no pause. The question is still open and the stand-in received nothing.
-- `esc_on_the_sidekicks_question_changes_nothing`.
 - `tasks_in_progress_are_asked_about_inside_the_destination`: the stand-in's counts have one task in progress. The question opens, with the `Tasks` row, and `Sent to` says `as now`.
 - `a_session_with_no_supervisor_has_no_sidekick_to_set` (spec): `/model sidekick haiku` in a chat with no `sidekicks` gives `not switched: this session does not delegate, so it has no sidekick`.
 - `a_sidekick_whose_client_cannot_be_built_is_refused_before_the_question`: no key for the provider. The notice is launch's sentence; no question; the stand-in received nothing.
-- `the_supervisors_refusal_is_shown_and_nothing_is_said_to_have_changed`: the stand-in answers `Err(Unconfirmed)`. The notice is `not switched: ` and its sentence; no `sidekick: now` note.
-- `the_note_says_what_each_task_does`: counts of 2, 1, 1 and 1 give the four sentences.
 - `a_sidekick_choice_leaves_a_waiting_lead_change_waiting` (D30; the bot's finding 1): on Opus 5.5 with a change to Fable 5.2 waiting. `/model sidekick luna` with the sidekick GPT-6 Luna gives `sidekick: already openai:gpt-6-luna`; the session's handle still has Fable 5.2 waiting, and the status line still shows it. Then `/model sidekick sonnet`, answered: the stand-in received its change, tuned for Opus 5.5, the lead on screen, and Fable 5.2 still waits.
-- `a_change_that_stopped_the_supervisor_says_so` (D31; the bot's finding 3): the stand-in answers `Ok` with `stopped` set. The note is the stopped note, word for word, with the reason. No note holds `sidekick: now`, `restarts` or a rate. The overlay is closed.
 - `forms_of_later_steps_answer_not_available_in_this_build` (line 971) changes: `/model sidekick haiku` leaves its list. The reason: the form is built.
 
 In `crates/fusor-tui/src/resume/tests.rs`, beside the tests of `moved_note` (line 297 on):
@@ -1357,7 +1371,7 @@ In `crates/fusor-tui/src/resume/tests.rs`, beside the tests of `moved_note` (lin
 
 ### Verifying 3g
 
-As 3f. **Integrator only:** as 3f, and one test on a real supervisor in `crates/fusor-tui/src/panel/tests.rs`, `a_typed_sidekick_change_reaches_the_supervisor`: on `delegating` (line 531), with a second fake for another provider in the chat's builder, `/model sidekick` to a model there, a pause, Enter: `sup.current()` is the new model, the lead's log has the sidekick record with `confirmed` true, and the next task's row names the new model.
+For each of the two pull requests: the seven commands, with `cargo test -p fusor-tui --lib models::` and `cargo test -p fusor-tui --lib commands::`. **Integrator only:** as 3f, and, on Task 15's pull request, one test on a real supervisor in `crates/fusor-tui/src/panel/tests.rs`, `a_typed_sidekick_change_reaches_the_supervisor`: on `delegating` (line 531), with a second fake for another provider in the chat's builder, `/model sidekick` to a model there, a pause, Enter: `sup.current()` is the new model, the lead's log has the sidekick record with `confirmed` true, and the next task's row names the new model.
 
 ### How the reviewer checks 3g
 
@@ -1369,7 +1383,9 @@ As 3f. **Integrator only:** as 3f, and one test on a real supervisor in `crates/
 6. The chat stores nothing new: the counts and the sidekick are read at each draw and key.
 7. Every `sidekick: now` note holds both models' list rates, asked or not. A change that stopped the supervisor gets the stopped note alone.
 8. The note at a resume compares destinations, as `moved_note` does, and reads the log as it was before this resume wrote to it.
-9. Reproduce one claim: take the destination out of the rule for asking, and see `a_new_destination_for_the_sidekick_is_always_asked_about` fail with a change of `confirmed` false. On the real supervisor the same change is refused.
+9. Task 14's pull request names nothing Task 15 adds, and builds and passes alone. Its one dead-code allowance is on `Pick::Sidekick`, naming Task 15, and Task 15's diff removes it. Nothing outside tests opens a sidekick's question until Task 15.
+10. `Pick` has no `Pair` variant in this part.
+11. Reproduce one claim: take the destination out of the rule for asking, and see `a_new_destination_for_the_sidekick_is_always_asked_about` fail with a change of `confirmed` false. On the real supervisor the same change is refused.
 
 ---
 
@@ -1436,12 +1452,14 @@ As 3f. **Integrator only:** as 3f.
 
 **Base:** 3h's merge commit.
 
+**Where it splits, if its count nears the stop.** The first pull request: `Pick::Pair`; the pair's rows and its short form in `layout`; in `on_key`, a pair's question takes Esc and nothing else; and three tests of Task 19, all on the row function and on `layout`: `the_warning_fits_10_rows_and_80_columns_for_a_fusion`, `a_fusion_with_one_side_in_use_asks_about_the_other_alone`, and the layout half of `a_short_window_keeps_both_destinations_to_the_last` (which rows are kept at 5 rows and at 3, and that 3 rows is not answerable). Nothing outside tests builds `Pick::Pair` there, so the variant carries `#[allow(dead_code)]` with a comment that names the second pull request, and nothing else in the first allows dead code. The second pull request, on the first's merge commit: Task 18; `choose` for a pair; `apply_pair`; Enter and `c` on a pair's question in `on_key`, which call `apply_pair`; `close_answered` and `overlay_rows` for a pair; the notes; the pages; the rest of Task 19's tests, with the key half of the short-window test (Enter and `c` change nothing at 3 rows, and Esc declines). It removes the allowance. The first names nothing the second adds: it does not call `apply_pair` or `choose`. Unsplit, 3i is one pull request with all of this.
+
 ### Files
 
 | File | Change |
 | --- | --- |
 | `crates/fusor-tui/src/commands.rs` | `model` takes a slug and `A+B`; `choose` for a pair; `apply_pair`. |
-| `crates/fusor-tui/src/models.rs` | The pair's rows and its layout; `on_key` for a pair. |
+| `crates/fusor-tui/src/models.rs` | `Pick::Pair`; the pair's rows and its layout; `on_key` for a pair. |
 | `crates/fusor-tui/src/app.rs` | `close_answered` for a pair; `overlay_rows` gives a pair's question its own height. |
 | `crates/fusor-tui/src/models/tests.rs`, `commands/tests.rs` | Tests. |
 | `CHANGELOG.md`, `README.md` | One entry; one line. |
@@ -1510,7 +1528,8 @@ As 3f. **Integrator only:** as 3f.
 4. Both clients are built before either change is asked for.
 5. `apply_pair` passes the pick's lead to `apply_sidekick`. No effort and no label is looked up for the lead on screen when a pick replaces it. It reads the lead on screen and the waiting change at the answer, and calls `request_change` whenever either disagrees with the pick's lead. `fusion: already` is written only when nothing waits. After a sidekick's half that was refused or that stopped the supervisor, the lead's handle is given nothing.
 6. A pair's question has one height while it is open: 14 rows, or the terminal's, or the picker's when one is open under it.
-7. Reproduce one claim: let a pair skip the question when only its sidekick's destination is new, and see `both_new_destinations_are_named_before_one_answer` fail in its sidekick-only case.
+7. Split in two, the first pull request builds and passes alone, calls neither `apply_pair` nor `choose`, and has one dead-code allowance, on `Pick::Pair`, which the second removes.
+8. Reproduce one claim: let a pair skip the question when only its sidekick's destination is new, and see `both_new_destinations_are_named_before_one_answer` fail in its sidekick-only case.
 
 ---
 
@@ -1556,9 +1575,9 @@ opus+luna · sent to Anthropic and OpenAI, as now · claude-opus-5-5, gpt-6-luna
 - `a_fusion_row_shows_lead_spark_sidekick_and_its_slug_on_the_detail_line` (spec): the 13 rows above, row for row, in a 14-row area. The spark in each name is `colour(SPARK)` with full colour and plain without.
 - `the_detail_line_gives_the_blended_rate_as_used`: with 93,000 tokens on the lead and 207,000 on the sidekick at a list cost of $0.0693, the detail line of row 1 ends `· $0.23 per million at list rates, 69% sidekick`.
 - `two_fusions_with_the_same_names_differ_by_their_note_and_on_the_status_line` (spec): with an OpenRouter key, rows 1 and 4 have the same name; row 4 alone has the note `via OpenRouter`, and their detail lines begin `opus+luna ·` and `opus+luna@openrouter · via OpenRouter ·`; with the OpenRouter pair in use the status line says `via OpenRouter`.
-- `a_fusion_that_cannot_be_chosen_is_not_listed_and_its_slug_says_why`, the listing half: with keys for Anthropic and OpenAI the list has three fusions and no row holds `no price` or `no key`. With an OpenAI price row for `gpt-6.2-sol` added, `sol+luna` is listed, with the ids as its names.
+- `a_fusion_that_cannot_be_chosen_is_not_listed_and_its_slug_says_why`, the listing half: with keys for Anthropic and OpenAI the list has three fusions and no row holds `no price` or `no key`. With an OpenAI price row for `gpt-6.2-sol` added, `sol+luna` is listed after `opus+haiku`, its lead named by its id, as a model with no name row is, and its sidekick `GPT-6 Luna`.
 - `the_pair_in_use_is_listed_first_when_it_has_no_slug`: lead Fable 5.2, sidekick Haiku 5.5: row 1 is `Fable 5.2 ✦ Haiku 5.5 ✓` with the note `custom`, and its detail line begins with the two ids.
-- `a_waiting_lead_marks_the_pair_it_will_make`: `→` after the fusion of the waiting lead and the sidekick in use.
+- `a_waiting_lead_marks_the_pair_it_will_make`: on Opus 5.5 and Sonnet 5.5, a pair with no slug, with a change to Fable 5.2 waiting. Row 1 is `Opus 5.5 ✦ Sonnet 5.5 ✓` with the note `custom`, and the row of `fable+sonnet` is `Fable 5.2 ✦ Sonnet 5.5 →`. No other row has a mark. With nothing waiting no row has `→`.
 - `a_sidekick_change_under_the_open_picker_moves_the_mark`: the stand-in's model is set to Haiku 5.5. The next draw has `✓` on `opus+haiku`, and `▸ Sidekick` names Haiku 5.5. No key was pressed.
 
 ### Task 21: the screens joined
@@ -1573,9 +1592,10 @@ opus+luna · sent to Anthropic and OpenAI, as now · claude-opus-5-5, gpt-6-luna
 - `the_lead_and_sidekick_rows_open_their_screens_and_esc_comes_back`: Enter on `▸ Lead` shows `Select lead` with the cursor on the lead in use and the hint `esc back`. Esc shows Select fusion with the cursor on `▸ Lead`. The same for the sidekick. A second Esc closes the picker. On the two rows the hint is `enter open`.
 - `the_pickers_area_keeps_one_height_across_its_screens` (D15): the area's height is equal on all three screens, and `c.committed()` gains no row while moving between them.
 - `enter_on_a_fusion_asks_once_and_changes_both`: Enter on `fable+sonnet` opens the question over the picker. After a pause and Enter both changes are made and the picker closes. Enter on the fusion in use writes `fusion: already …` and closes it.
-- `enter_on_the_pair_in_use_cancels_a_waiting_lead` (D30; the bot's finding 1): on Opus 5.5 and GPT-6 Luna with a change to Fable 5.2 waiting, row 1 has `✓` and the row of Fable 5.2 with GPT-6 Luna has `→`. Enter on row 1 writes the cancel note and no `fusion: already`, and closes the picker. Opened again, no row has `→`. Then, with the change waiting again, Enter on the `→` row goes the way `/model fable` goes, question or none, and Fable 5.2 still waits after it.
-- `a_digit_moves_among_fusions_and_the_filter_matches_a_slug`: `2` moves to row 2 and chooses nothing. `/haiku` leaves `opus+haiku`, and the title's right reads `1 match`. `/opus+l` leaves the Opus and Luna pairs. The Lead and Sidekick rows are not listed while a filter is on.
-- `select_fusion_fits_the_ten_row_floor`: at 80 by 10 with five fusions listed: the title with `1-6 of 7`, the subtitle, six rows, the detail line and the hints. Down past the sixth scrolls.
+- `enter_on_the_pair_in_use_cancels_a_waiting_lead` (D30; the bot's finding 1): the set-up of `a_waiting_lead_marks_the_pair_it_will_make`: on Opus 5.5 and Sonnet 5.5 with a change to Fable 5.2 waiting, row 1 has `✓` and `fable+sonnet` has `→`. Enter on row 1 writes the cancel note and no `fusion: already`, and closes the picker. `Controls::waiting` is none. Opened again, no row has `→`.
+- `enter_on_the_waiting_pair_asks_for_the_waiting_lead_again` (D30): the same set-up. Enter on the `fable+sonnet` row, marked `→`, goes the way `/model fable` goes, question or none. The stand-in received nothing, since the sidekick is the one in use, and Fable 5.2 still waits after it.
+- `a_digit_moves_among_fusions_and_the_filter_matches_a_slug`: with keys for Anthropic, OpenAI and OpenRouter, so four fusions are listed. `2` moves to row 2 and chooses nothing. `/haiku` leaves `opus+haiku`, and the title's right reads `1 match`. `/opus+l` leaves `opus+luna` and `opus+luna@openrouter`. The Lead and Sidekick rows are not listed while a filter is on.
+- `select_fusion_fits_the_ten_row_floor`: at 80 by 10, with keys for Anthropic, OpenAI and OpenRouter and the pair Fable 5.2 and Haiku 5.5 in use, which has no slug: five fusions are listed, the pair in use first and the four bundled ones D3 allows after it. The title with `1-6 of 7`, the subtitle, six rows, the detail line and the hints. Down past the sixth scrolls.
 - `with_no_supervisor_the_picker_opens_on_select_lead` (D12): the screen equals what `the_picker_shows_every_row_at_30_rows_by_100_columns` (line 1001) asserts, and Esc closes it. That test, and every test of the file that opens the picker with no sidekick, passes unchanged.
 - `sidekick_with_no_name_still_opens_select_sidekick_alone`.
 
@@ -1631,7 +1651,7 @@ As 3f. **Integrator only:** as 3f.
 
 - `a_narrow_fusion_row_drops_its_note_then_its_line_then_its_rates` (spec): the four rows at 80 columns, and the row at 60, as in "The screens"; at 44 the name alone. At 80 the detail line of row 4 begins `opus+luna@openrouter · via OpenRouter ·`. At 60 it holds the blended rate.
 - `a_line_is_never_shorter_than_eight_cells`: from 96 columns down to 40, every drawn line has 10 or 8 cells, or the row has none.
-- `a_long_name_is_cut_with_an_ellipsis`: a pair of two unnamed 40-character ids ends its name with `…`, and the price group is still set against the right edge.
+- `a_long_name_is_cut_with_an_ellipsis`: the pair in use is two unnamed 40-character ids, each with a price row the test adds, so D3 lists it first. Its row ends its name with `…`, and the price group is still set against the right edge.
 - `the_subtitle_and_the_footer_shorten_as_on_select_lead`.
 
 **Change.** None beyond Task 22's forms; these tests hold each of them.
