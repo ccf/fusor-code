@@ -8,7 +8,7 @@
 /// The picture's grid: the width and height of one cell, and the top left corner of
 /// row 0, column 0. A row's text sits on a baseline `BASE` below the row's top.
 const CELL: (f64, f64) = (8.4, 17.0);
-const ORIGIN: (f64, f64) = (32.4, 48.0);
+const ORIGIN: (f64, f64) = (40.8, 48.0);
 const BASE: f64 = 13.0;
 /// A rectangle counts in a cell only when more than this much of it is inside, and it
 /// reaches an edge when it ends within this much of it.

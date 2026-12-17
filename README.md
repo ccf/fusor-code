@@ -1,7 +1,7 @@
 # Fusor
 
 <p align="center">
-  <img src="docs/assets/fusor-startup.svg" width="720" alt="A terminal: the command fusor is typed, Fusor draws its launch banner and opens a chat ready for a prompt.">
+  <img src="docs/assets/fusor-startup.svg" width="720" alt="A terminal: the command fusor is typed, one Enter trusts the folder, and Fusor draws its launch banner and opens a chat ready for a prompt.">
 </p>
 
 **Fusor** is an open-source coding agent for your terminal that pairs two models. A
