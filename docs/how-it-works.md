@@ -127,8 +127,16 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
 
 ## What stays with you
 
-- **Trust.** Fusor runs only in a project you have trusted with `fusor trust`, or for one
-  run with `--trust`.
+- **Trust.** In a project you have not trusted, `fusor` asks whether to load the project's
+  files. If the project's settings allow commands or change the permission mode, the
+  question shows those rules first. **Yes, for this session only** trusts the project for
+  this session. **No, start without this folder's files**, or `--no-trust`, skips the
+  project's settings and instructions, and the lead works alone. **Quit** does not start.
+  `fusor trust` trusts a project on future runs, `fusor trust --list` shows what is saved
+  and `fusor trust --forget` removes it. `--trust` trusts the project for one run. In your
+  home directory, Fusor starts without the folder's files and does not ask. A `fusor -p`
+  run, or a launch that cannot show the question, never asks: in an untrusted project it
+  stops.
 - **Permissions.** Every tool call, the lead's or a sidekick's, passes a permission check.
   Switch the mode with `/permissions` or <kbd>Shift+Tab</kbd>. In a chat, a sidekick's
   requests for approval come to you, as the lead's do.
@@ -194,10 +202,19 @@ The keys you have decide the default pair:
 | OpenRouter, without both direct keys | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
+When a key the launch needs is missing, a chat started at a terminal asks for it and
+saves it to `~/.fusor/credentials.json`.
+
 To choose your own:
 
-- `fusor setup` writes the pair to `lead.model` and `sidekick.model` in
-  `~/.fusor/settings.json`.
+- In a new chat with no saved pair, Fusor offers the pairs your keys can run, with their
+  list prices and where each sends code. The one you pick is saved to `lead.model` and
+  `sidekick.model` in `~/.fusor/settings.json`. **Not now** saves nothing, and Fusor asks
+  again next time.
+- `fusor setup` tests your keys and saves the recommended pair to the same settings. It
+  keeps a saved model that can still run. A role with nothing saved, or with a model that
+  cannot run, gets the recommended model. Setup asks first if that would send code
+  somewhere new.
 - `--model` and `--sidekick-model` choose the lead and the sidekick for one session, as an
   alias or `provider:model`.
 - `/model` switches the lead during a chat. The sidekick stays the same for the whole
