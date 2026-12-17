@@ -6,7 +6,10 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use fusor_config::{ContentKind, Rule, TrustError, TrustState, TrustStore, TrustView, too_broad};
+use fusor_config::{
+    ContentKind, RecordLimit, Rule, TrustError, TrustState, TrustStore, TrustView, record_limit,
+    too_broad,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -1089,4 +1092,147 @@ fn a_folder_recorded_twice_makes_the_file_corrupt() {
     // One spelling alone still loads, whichever it is.
     t.write_trust_file(&json!({"folders":{(format!("{name}/")):one}}).to_string());
     assert!(t.load().lookup(&dir).rules().is_some());
+}
+
+#[test]
+fn a_resolved_path_is_recorded_as_given_and_one_that_now_leads_elsewhere_is_refused() {
+    let t = Tree::new();
+    let (dir, other, link) = (
+        t.path("work/proj"),
+        t.path("work/other"),
+        t.path("work/link"),
+    );
+    let mut store = t.load();
+    store.remember_resolved(&dir, &rules(&["Read"])).unwrap();
+    assert_eq!(
+        t.file_json()["folders"][dir.to_str().unwrap()]["rules"],
+        json!([["allow", "Read"]])
+    );
+    let before = fs::read(t.trust_file()).unwrap();
+
+    // The path a question drew is swapped for a link to another folder: nothing is
+    // recorded, neither for the path nor for where it leads now.
+    symlink(&other, &link).unwrap();
+    for path in &[link.clone(), t.path("work/proj/../other")] {
+        let err = store
+            .remember_resolved(path, &rules(&["Bash"]))
+            .unwrap_err();
+        assert!(
+            matches!(&err, TrustError::Moved { dir } if dir == path),
+            "{err}"
+        );
+        assert!(matches!(
+            store.replace_resolved(path, &rules(&["Bash"])),
+            Err(TrustError::Moved { .. })
+        ));
+    }
+    assert_eq!(fs::read(t.trust_file()).unwrap(), before);
+    assert!(t.load().lookup(&other).rules().is_none());
+    // The checks `remember` makes still hold for a path that is its own resolution.
+    for dir in [&t.home, &t.root, &t.path("missing"), &t.trust_file()] {
+        assert!(store.remember_resolved(dir, &rules(&[])).is_err());
+    }
+    assert_eq!(fs::read(t.trust_file()).unwrap(), before);
+}
+
+#[test]
+fn replacing_a_record_never_makes_one() {
+    let t = Tree::new();
+    let dir = t.path("work/proj");
+    let mut asking = t.load();
+    asking.remember(&dir, &rules(&["Read"])).unwrap();
+    assert!(
+        asking
+            .replace_resolved(&dir, &rules(&["Read", "Bash"]))
+            .unwrap()
+    );
+    assert_eq!(asking.lookup(&dir).rules(), Some(&rules(&["Read", "Bash"])));
+
+    // Another process forgets the folder while this one's question is up.
+    assert!(t.load().forget(&dir).unwrap().removed);
+    let before = fs::read(t.trust_file()).unwrap();
+    assert!(!asking.replace_resolved(&dir, &rules(&["Write"])).unwrap());
+    assert_eq!(fs::read(t.trust_file()).unwrap(), before);
+    assert!(asking.lookup(&dir).rules().is_none());
+    assert!(t.load().lookup(&dir).rules().is_none());
+    // A folder never remembered has no record to replace either.
+    assert!(
+        !asking
+            .replace_resolved(&t.path("work/other"), &rules(&[]))
+            .unwrap()
+    );
+    assert!(matches!(
+        asking.replace_resolved(
+            &dir,
+            &(0..201).map(|n| Rule::Allow(n.to_string())).collect()
+        ),
+        Err(TrustError::TooManyRules { count: 201, .. })
+    ));
+}
+
+#[test]
+fn the_limit_of_a_record_is_said_in_one_place() {
+    let allow =
+        |n: usize| -> BTreeSet<Rule> { (0..n).map(|i| Rule::Allow(format!("{i:03}"))).collect() };
+    // The mode is one of the 200.
+    let mut with_mode = allow(199);
+    with_mode.insert(Rule::Mode("plan"));
+    assert_eq!(record_limit(&allow(200)), None);
+    assert_eq!(record_limit(&with_mode), None);
+    with_mode.insert(Rule::Allow("one more".into()));
+    for over in [allow(201), with_mode] {
+        assert_eq!(
+            record_limit(&over),
+            Some(RecordLimit::Rules {
+                count: 201,
+                limit: 200
+            })
+        );
+    }
+    // Only the text of allow rules counts in bytes.
+    for (n, limit) in [
+        (16384, None),
+        (
+            16385,
+            Some(RecordLimit::Bytes {
+                bytes: 16385,
+                limit: 16384,
+            }),
+        ),
+    ] {
+        let rules = BTreeSet::from([Rule::Allow("x".repeat(n)), Rule::Mode("acceptEdits")]);
+        assert_eq!(record_limit(&rules), limit);
+    }
+    // What the store refuses is what the function says does not fit.
+    let t = Tree::new();
+    let mut store = t.load();
+    let dir = t.path("work/proj");
+    for (rules, fits) in [(allow(200), true), (allow(201), false)] {
+        assert_eq!(record_limit(&rules).is_none(), fits);
+        assert_eq!(store.remember(&dir, &rules).is_ok(), fits);
+    }
+}
+
+#[test]
+fn a_grant_for_a_resolved_path_is_as_given_and_follows_no_link() {
+    let t = Tree::new();
+    let (dir, other) = (t.path("work/proj"), t.path("work/other"));
+    let view = TrustView::resolved_grant(&dir);
+    assert_eq!(view, TrustView::run_grant_only(&dir));
+    assert_eq!(view.state_for(&dir), TrustState::Trusted);
+    assert_eq!(
+        view.state_for(&t.path("work/proj/sub")),
+        TrustState::Trusted
+    );
+    assert_eq!(view.state_for(&other), TrustState::Untrusted);
+    // A link given as the path grants nothing where it leads: only a query is resolved.
+    let link = t.path("work/link");
+    symlink(&other, &link).unwrap();
+    let through = TrustView::resolved_grant(&link);
+    assert_eq!(through.state_for(&other), TrustState::Untrusted);
+    assert_eq!(through.state_for(&link), TrustState::Untrusted);
+    assert_eq!(
+        TrustView::run_grant_only(&link).state_for(&other),
+        TrustState::Trusted
+    );
 }

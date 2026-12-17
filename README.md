@@ -67,6 +67,11 @@ fusor -p "fix the failing test" --land in-place   # run one prompt and exit
 ```
 
 In an untrusted project, Fusor asks whether to load the project's files.
+In an ordinary folder, wait one quiet second and press Enter to choose
+**Yes, trust this folder (remembered)**. Fusor remembers this project
+alone. A nested repository or another worktree gets its own question.
+Choose **Yes, for this session only** to leave nothing saved.
+
 If its settings allow commands or set a non-default permission mode, Fusor
 shows the mode on its own row, then every broad allow rule: each bare tool
 name such as `Bash` or `Write`, each rule whose pattern has a wildcard, and
@@ -76,14 +81,18 @@ exact ones and names the files they are in. Read those files
 before you answer: **Yes** accepts every rule, shown or not. If the list is
 taller than the window, Fusor asks for a taller window and takes no answer. **No row
 is marked** in such a project, or in one with a settings file Fusor could
-not read, so use ↑ ↓ or 1 to 3 and press Enter. Otherwise, Enter chooses
-**Yes, for this session only** once the keys become active.
+not read, so use ↑ ↓ or 1 to 4 and press Enter. If Fusor cannot remember
+the folder, it shows why and offers session trust instead.
 
 To skip project settings and instructions, choose **No, start without this
 folder's files** or run `fusor --no-trust`. The lead works alone and can
 still read files and run approved commands. The last choice is **Quit**.
 
-Session trust and `--trust` hold the project to the rules they accepted.
+Fusor checks a remembered folder's allow rules and permission mode at each
+launch; its instruction files are not checked. If its settings gain rules,
+Fusor shows just the new ones and asks again, with no row marked.
+You can remember this version, use it once, skip the folder's files or quit.
+Both Yes answers and `--trust` hold the project to the rules they accepted.
 A [new allow rule or a looser mode](SECURITY.md#folder-trust) in any of
 `.claude/settings.local.json`, `.fusor/settings.json` and
 `.claude/settings.json` is not applied until you start Fusor again and
@@ -104,7 +113,8 @@ In your home directory, its parents or `/`, a bare `fusor` automatically
 starts [without the folder's files](SECURITY.md#without-the-folders-files).
 The `-p` command never asks. Neither does a launch whose error output is not
 a terminal (`fusor 2>file`) or whose `TERM` is unset, empty or `dumb`: it
-prints how to use `fusor trust`, `--trust` or `--no-trust`, and exits 3.
+exits 3 when trust needs a decision. To review new rules, run `fusor`
+in a terminal in that project.
 
 ## How it works
 

@@ -63,6 +63,9 @@ pub enum TrustError {
     /// `trust.lock` (`path`) is not the current user's, or others can open it, so anyone
     /// could hold it and stop every write. Nothing was written.
     InsecureLock { path: PathBuf, reason: String },
+    /// `dir` was given as a resolved path and no longer resolves to itself: a link or
+    /// another directory has taken its place. Nothing was written.
+    Moved { dir: PathBuf },
 }
 
 impl fmt::Display for TrustError {
@@ -95,6 +98,11 @@ impl fmt::Display for TrustError {
                 "{p} {reason}, so nothing was written. Make it yours alone (`chmod 600 {p}`), \
                  or remove it if no fusor is running.",
                 p = path.display()
+            ),
+            Self::Moved { dir } => write!(
+                f,
+                "{} is no longer the folder it was, so it was not remembered",
+                dir.display()
             ),
             Self::TooBroad { dir } => write!(
                 f,
@@ -265,7 +273,22 @@ impl TrustStore {
     }
 
     fn directory(&self, dir: &Path) -> Result<PathBuf, TrustError> {
-        let canonical = fs::canonicalize(dir).map_err(io_err(dir))?;
+        self.resolved(fs::canonicalize(dir).map_err(io_err(dir))?)
+    }
+
+    /// `dir` as the caller resolved it earlier, and only while it still resolves to
+    /// itself. A path that has since become a link, or holds one, is `Moved`: it is
+    /// never followed to the directory it leads to now.
+    fn unmoved(&self, dir: &Path) -> Result<PathBuf, TrustError> {
+        if fs::canonicalize(dir).map_err(io_err(dir))? != dir {
+            return Err(TrustError::Moved {
+                dir: dir.to_path_buf(),
+            });
+        }
+        self.resolved(dir.to_path_buf())
+    }
+
+    fn resolved(&self, canonical: PathBuf) -> Result<PathBuf, TrustError> {
         if too_broad(&canonical, &self.home) {
             return Err(TrustError::TooBroad { dir: canonical });
         }
@@ -320,9 +343,44 @@ impl TrustStore {
     }
 
     /// Replace one folder's record with the rules accepted for that folder alone.
+    /// `folder` is resolved here. An answer to a question uses `remember_resolved`.
     pub fn remember(&mut self, folder: &Path, rules: &BTreeSet<Rule>) -> Result<(), TrustError> {
         let dir = self.directory(folder)?;
-        if over_cap(rules) {
+        self.record(dir, rules, false).map(|_| ())
+    }
+
+    /// `remember` for a path the caller resolved before it asked: the record's key is
+    /// `folder` exactly. If `folder` no longer resolves to itself the answer is `Moved`
+    /// and nothing is written, so what was on screen is the only path ever recorded.
+    pub fn remember_resolved(
+        &mut self,
+        folder: &Path,
+        rules: &BTreeSet<Rule>,
+    ) -> Result<(), TrustError> {
+        let dir = self.unmoved(folder)?;
+        self.record(dir, rules, false).map(|_| ())
+    }
+
+    /// `remember_resolved`, but only over a record the file still holds under the lock.
+    /// `false` when there is none, and then nothing is written: a folder forgotten
+    /// while a question about its new rules was up stays forgotten.
+    pub fn replace_resolved(
+        &mut self,
+        folder: &Path,
+        rules: &BTreeSet<Rule>,
+    ) -> Result<bool, TrustError> {
+        let dir = self.unmoved(folder)?;
+        self.record(dir, rules, true)
+    }
+
+    /// Whether the record was written. `replace` writes only over an existing record.
+    fn record(
+        &mut self,
+        dir: PathBuf,
+        rules: &BTreeSet<Rule>,
+        replace: bool,
+    ) -> Result<bool, TrustError> {
+        if record_limit(rules).is_some() {
             return Err(TrustError::TooManyRules {
                 dir,
                 count: rules.len(),
@@ -336,8 +394,11 @@ impl TrustStore {
             rules: rules.clone(),
         };
         self.update(|next| {
+            if replace && !next.folders.contains_key(&dir) {
+                return (false, false);
+            }
             next.folders.insert(dir, record);
-            ((), true)
+            (true, true)
         })
     }
 
@@ -471,6 +532,16 @@ impl TrustView {
         Self {
             dirs: Vec::new(),
             run_grant: fs::canonicalize(dir).ok(),
+        }
+    }
+
+    /// Trust for `dir` and its descendants for this run only, where the caller resolved
+    /// `dir` earlier and asked about that path. It is taken as given and never resolved
+    /// again, so a link put in its place since then carries the grant nowhere.
+    pub fn resolved_grant(dir: &Path) -> Self {
+        Self {
+            dirs: Vec::new(),
+            run_grant: Some(dir.to_path_buf()),
         }
     }
 
@@ -647,12 +718,36 @@ fn read_file(path: &Path, home: &Path, euid: u32) -> Result<Option<Contents>, Tr
         })
 }
 
-fn over_cap(rules: &BTreeSet<Rule>) -> bool {
-    let bytes = |rule: &Rule| match rule {
-        Rule::Allow(text) => text.len(),
-        Rule::Mode(_) => 0,
-    };
-    rules.len() > MAX_RULES || rules.iter().map(bytes).sum::<usize>() > MAX_RULE_BYTES
+/// Why a set of rules does not fit one folder's record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordLimit {
+    /// More rules than a record holds. A mode counts as one.
+    Rules { count: usize, limit: usize },
+    /// More text than a record holds. Only the text of allow rules counts.
+    Bytes { bytes: usize, limit: usize },
+}
+
+/// Whether `rules` fit one folder's record, and why not. The store refuses, and a
+/// question does not offer to remember, exactly the sets this gives a reason for.
+pub fn record_limit(rules: &BTreeSet<Rule>) -> Option<RecordLimit> {
+    let count = rules.len();
+    if count > MAX_RULES {
+        return Some(RecordLimit::Rules {
+            count,
+            limit: MAX_RULES,
+        });
+    }
+    let bytes = rules
+        .iter()
+        .map(|rule| match rule {
+            Rule::Allow(text) => text.len(),
+            Rule::Mode(_) => 0,
+        })
+        .sum();
+    (bytes > MAX_RULE_BYTES).then_some(RecordLimit::Bytes {
+        bytes,
+        limit: MAX_RULE_BYTES,
+    })
 }
 
 fn validate_mode(rules: &BTreeSet<Rule>) -> Result<(), &'static str> {
@@ -692,7 +787,7 @@ fn parse_record(record: &Value) -> Result<FolderRecord, &'static str> {
         });
     }
     validate_mode(&rules)?;
-    if over_cap(&rules) {
+    if record_limit(&rules).is_some() {
         return Err("folder rules exceed the storage limit");
     }
     Ok(FolderRecord { rules })

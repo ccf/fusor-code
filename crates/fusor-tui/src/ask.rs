@@ -80,6 +80,13 @@ const RULE_SHOWN: usize = 80;
 /// Two cut rules of the same length that differ only in the part not shown still draw
 /// the same. Showing the whole rule on request is a later part's work.
 pub fn shown_rule(text: &str) -> String {
+    shown_rule_noting(text, "")
+}
+
+/// `shown_rule`, with `note` inside the marker of a rule that is cut: `… (+N more, with
+/// a wildcard)` for the note `, with a wildcard`. The caller knows what the part not
+/// shown holds; a rule shown whole gets no note.
+pub fn shown_rule_noting(text: &str, note: &str) -> String {
     let mut after_mark = false;
     let safe: Vec<char> = text
         .chars()
@@ -92,7 +99,7 @@ pub fn shown_rule(text: &str) -> String {
         .collect();
     let mut shown: String = safe.iter().take(RULE_SHOWN).collect();
     if let Some(more) = safe.len().checked_sub(RULE_SHOWN).filter(|&n| n > 0) {
-        shown.push_str(&format!("… (+{more} more)"));
+        shown.push_str(&format!("… (+{more} more{note})"));
     }
     shown
 }

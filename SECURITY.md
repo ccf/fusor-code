@@ -41,6 +41,48 @@ settings and instructions or calling a model. `--trust` covers the project
 root and all subfolders for one run. `fusor trust DIR` trusts that
 directory and its subfolders on future runs without checking for new rules.
 
+- **Yes, trust this folder (remembered)** saves the canonical project path
+  and the accepted rules in `~/.fusor/trust.json`. This covers the repository
+  root but excludes nested repositories and other worktrees. Outside git it
+  covers just the current directory. Fusor remembers up to 200 rules and
+  16 KiB of allow text. It declines to remember a folder owned by another
+  user or writable by everyone. Group write permission alone is fine.
+  If saving fails, Fusor tells you and trusts the folder for this session.
+  While it waits for the trust file's lock, up to 5 seconds, it says `Saving…`.
+- What is trusted, and what is saved, is the path the question showed and no
+  other. Before it acts on either Yes answer, of the first question or of the
+  one about new rules, Fusor resolves the project's path again. If the path
+  now leads somewhere else (the folder was swapped for a link to another
+  repository while the question was up), the launch stops with exit 3 and one
+  line, `Not started: this folder changed while the question was up. Run fusor
+  again.` Nothing is saved, no session starts and no file of either folder is
+  sent to a model. The session's trust is for the path shown, as it was
+  resolved then, and is never resolved again. `--trust` needs no such check:
+  no question was up.
+- Before it saves, Fusor also checks the owner and the mode again. If the
+  folder is no longer yours or became writable by everyone, nothing is saved:
+  Fusor says `Not remembered: this folder changed while the question was up.`
+  and trusts for this session only.
+- A new rule triggers a review of just the additions, with no row marked.
+  `-p` exits 3 instead. Fewer rules need no review. An interactive launch
+  removes them from the record so they need approval if they return, and
+  never puts a record back that `fusor trust --forget` removed meanwhile.
+  `-p` leaves the record alone. A tree grant takes precedence.
+- **Use them, and remember this version** replaces the record. If the folder
+  was forgotten while that question was up, it stays forgotten: Fusor says
+  `Not remembered: this folder was forgotten while the question was up.` and
+  trusts for this session only.
+- Instruction files can change without a question, and so can the folder's
+  `.fusorignore`: only allow rules and the permission mode are checked at
+  launch. Fusor identifies a folder by path. Another repository at that path
+  can supply its own instructions without a question if it adds no new rules.
+- **Trust can make itself permanent.** What is protected: `~/.fusor/trust.json`
+  is one of the secret paths, so Fusor refuses the model's file tools, and a
+  shell redirection in a command, when they would write it. What is not: a
+  program that an approved command runs is not stopped. A folder trusted for
+  one session, whose allow rule approves a script, can have that script add
+  the folder to `trust.json`, and the accepted rules sit in that same file.
+  Review the rules before answering.
 - The question shows the permission mode on a row of its own, then every broad
   allow rule, each on its own row, however many there are. A rule is broad
   when it is a bare tool name (`Bash`, `Write`, `Edit`; `Bash( )` is shown as
@@ -50,15 +92,20 @@ directory and its subfolders on future runs without checking for new rules.
   a directory and then covers everything below it, and Fusor does not look
   at the disk to tell. Bare names come first, then wildcard rules with the
   shorter pattern first, then path rules. Only exact commands, such as
-  `Bash(git status)`, are capped: five are shown, and a line counts the rest
-  and names the files they are in. So no order a project writes its file in
+  `Bash(git status)`, are capped: five are shown, and a line counts the other
+  exact commands and names the files they are in (`and 7 more exact commands,
+  in .claude/settings.json. Read it first.`). The project chooses which five
+  are shown, and an exact command can still run code from the project
+  (`Bash(sh ./x.sh)`). So no order a project writes its file in
   puts its mode or a broad rule out of view. A question taller than the
   window is not cut: Fusor asks for a taller window and takes no answer
   until all of it is on screen. No row is marked when there are rules. Read
   the files first: trust accepts the full set, including the rules behind
   the count.
-  Rules longer than 80 characters end in `… (+N more)`. Equal-length rules
-  can look identical when only the hidden part differs.
+  Rules longer than 80 characters end in `… (+N more)`, or in `… (+N more,
+  with a wildcard)` when the rule holds a wildcard, which may be in the part
+  not shown. Equal-length rules can look identical when only the hidden part
+  differs.
 - The question names each settings file Fusor could not read, and then marks
   no row either. A trusted load skips such a file. If the file can be read
   later and holds an allow rule or a looser mode, that rule is new and is not
@@ -82,12 +129,14 @@ directory and its subfolders on future runs without checking for new rules.
   from one to the other is new.
 - A mode the project drops after you accepted it is not refused: what is left
   is your own mode (a flag, your settings, or `default`), which no project
-  can loosen. Fusor says so in one line at the launch that meets it, on error
-  output and when the chat opens: `This folder no longer sets permission mode
-  plan; your own mode, default, applies.` A mode made stricter says `This
-  folder now sets permission mode plan.` A project's `deny` and `ask` rules
-  are not part of what you accept: a project that drops one of its own makes
-  later sessions more permissive, back to your own rules, with no line.
+  can loosen. A fresh launch that meets the change says so in one line, on
+  error output and when the chat opens: `This folder no longer sets permission
+  mode plan; your own mode, default, applies.` On `/clear` the session's live
+  mode stays as it is. A mode made stricter applies at the next launch, which
+  says `This folder now sets permission mode plan.` A project's `deny` and
+  `ask` rules are not part of what you accept: a project that drops one of its
+  own makes things more permissive, back to your own rules, with no line, at
+  a later policy rebuild or session.
 - A delegating session that detects a new rule on rebuild keeps its last good
   policy and tells you in chat or on stderr in `-p`. New and restarted tasks
   wait until the settings match again or you restart Fusor. A session without

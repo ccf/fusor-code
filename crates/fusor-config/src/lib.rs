@@ -29,4 +29,6 @@ pub use settings::{
     PROJECT_SETTINGS_FILES, PermissionSettings, RuleOrigin, SandboxSettings, Scope, TrustState,
     is_secret_name, load_settings,
 };
-pub use trust::{ContentKind, TrustError, TrustStore, TrustView, too_broad};
+pub use trust::{
+    ContentKind, RecordLimit, TrustError, TrustStore, TrustView, record_limit, too_broad,
+};
