@@ -531,11 +531,11 @@ async fn typed_prompt_streams_the_answer() {
     // The first line is on screen while the rest is still to come.
     c.pump_until(|c| has(&c.committed(), "Hello there!")).await;
     assert!(!c.screen().contains("How can I help?"));
-    assert!(c.live_region().contains("working"), "{}", c.screen());
+    assert!(c.live_region().contains("Working"), "{}", c.screen());
     held.release();
     c.idle().await;
     assert!(has(&c.committed(), "How can I help?"), "{}", c.screen());
-    assert!(c.live_region().contains("ready"), "{}", c.screen());
+    assert!(c.live_region().contains("Ready"), "{}", c.screen());
     assert_eq!(c.quit().await.code, 0);
 }
 
@@ -1423,7 +1423,7 @@ async fn queued_messages_return_to_the_editor_on_interrupt() {
     c.on_event(key(KeyCode::Esc));
     c.idle().await;
     assert_eq!(c.app.editor.text(), "queued one\nqueued two");
-    assert!(c.live_region().contains("ready"), "{}", c.screen());
+    assert!(c.live_region().contains("Ready"), "{}", c.screen());
     assert_eq!(held.requests().len(), 1, "nothing more was sent");
     c.on_event(ctrl('u'));
     c.on_event(ctrl('u'));
@@ -1583,33 +1583,33 @@ fn an_idle_chat_shows_no_spark() {
     let e = env();
     let (mut a, _rx) = app(&e);
     let ready = a.status_line();
-    assert!(ready.starts_with("ready (/help for commands) · "));
+    assert!(ready.starts_with("Ready · ") && ready.contains(" · /help for commands · "));
     a.on_live(LiveEvent::Resumed);
-    assert!(a.status_line().starts_with("⋅ working ("));
+    assert!(a.status_line().starts_with("⋅ Working ("));
     a.on_live(LiveEvent::Paused(fusor_agent::Pause::EndTurn));
     assert_eq!(a.status_line(), ready);
     a.quitting = true;
-    assert!(a.status_line().starts_with("quitting · "));
+    assert!(a.status_line().starts_with("Quitting · "));
 }
 
 #[test]
 fn a_busy_chat_leads_its_status_with_the_spark() {
     let e = env();
     let (mut a, _rx) = app(&e);
-    let facts = a.status.facts(&a.status.model, None).join(" · ");
+    let facts = "Context: Window unknown · Cost: $0.00 · Mode: Default · Delegation: Off · Sandbox: Off · Auto reviewer: Off";
     type_into(&mut a, "start");
     press(&mut a, key(KeyCode::Enter));
     assert_eq!(
         a.status_line(),
-        format!("⋅ working (Esc or Ctrl+C interrupts · Enter queues) · {facts}")
+        format!("⋅ Working (Esc or Ctrl+C interrupts · Enter queues) · {facts}")
     );
     press(&mut a, key(KeyCode::Esc));
-    assert_eq!(a.status_line(), format!("⋅ interrupting… · {facts}"));
+    assert_eq!(a.status_line(), format!("⋅ Interrupting… · {facts}"));
     type_into(&mut a, "/quit");
     press(&mut a, key(KeyCode::Enter));
     assert_eq!(
         a.status_line(),
-        format!("⋅ quitting after this turn · {facts}")
+        format!("⋅ Quitting after this turn · {facts}")
     );
 }
 
@@ -1624,33 +1624,36 @@ fn the_spark_is_plain_without_true_colour() {
         a.spark = banner::spark(Duration::from_millis(ms));
         term.draw(|frame| render(&a, frame)).unwrap();
         let buf = term.backend().buffer();
-        assert_eq!(buf[(0, 7)].symbol(), a.spark.0.to_string());
-        assert_eq!(buf[(2, 7)].symbol(), "w");
-        assert_eq!(buf[(0, 7)].style(), buf[(2, 7)].style());
+        assert_eq!(buf[(0, 6)].symbol(), a.spark.0.to_string());
+        assert_eq!(buf[(2, 6)].symbol(), "W");
+        assert_eq!(buf[(0, 6)].style(), buf[(1, 6)].style());
     }
 }
 
 #[test]
-fn only_the_spark_gets_the_banner_colour() {
+fn only_the_spark_pulses_beside_the_orange_state() {
     use ratatui::style::{Color, Modifier};
 
     let e = env();
     let (mut a, _rx) = app(&e);
+    a.colour_enabled = true;
     a.true_colour = true;
+    a.light_background = false;
     a.on_live(LiveEvent::Resumed);
     let mut term = Terminal::new(TestBackend::new(160, 8)).unwrap();
     for ms in [0, 220, 440, 660] {
         a.spark = banner::spark(Duration::from_millis(ms));
         term.draw(|frame| render(&a, frame)).unwrap();
         let buf = term.backend().buffer();
-        assert_eq!(buf[(0, 7)].symbol(), a.spark.0.to_string());
-        assert_eq!(buf[(0, 7)].fg, a.spark.1);
-        assert!(!buf[(0, 7)].modifier.contains(Modifier::DIM));
-        assert_eq!(buf[(1, 7)].symbol(), " ");
-        assert_eq!(buf[(2, 7)].symbol(), "w");
+        assert_eq!(buf[(0, 6)].symbol(), a.spark.0.to_string());
+        assert_eq!(buf[(0, 6)].fg, a.spark.1);
+        assert!(!buf[(0, 6)].modifier.contains(Modifier::DIM));
+        assert_eq!(buf[(1, 6)].symbol(), " ");
+        assert_eq!(buf[(2, 6)].symbol(), "W");
+        assert_eq!(buf[(1, 6)].fg, Color::Reset);
+        assert_eq!(buf[(2, 6)].fg, Color::Rgb(255, 154, 60));
         for x in [1, 2] {
-            assert_eq!(buf[(x, 7)].fg, Color::Reset);
-            assert!(buf[(x, 7)].modifier.contains(Modifier::DIM));
+            assert!(!buf[(x, 6)].modifier.contains(Modifier::DIM));
         }
     }
 }
@@ -1897,7 +1900,7 @@ fn quit_while_busy_drops_the_queued_messages() {
             .any(|r| r.text.contains("1 queued message not sent")),
         "{rows:?}"
     );
-    assert!(a.status_line().starts_with("⋅ quitting after this turn"));
+    assert!(a.status_line().starts_with("⋅ Quitting after this turn"));
 }
 
 #[tokio::test]
@@ -1939,7 +1942,7 @@ async fn esc_during_a_summary_ends_the_compaction_and_the_chat_goes_on() {
     let lines = c.committed();
     assert!(has(&lines, "Compaction did not finish"), "{}", c.screen());
     assert!(!c.app.interrupting, "{}", c.screen());
-    assert!(!c.live_region().contains("interrupting"), "{}", c.screen());
+    assert!(!c.live_region().contains("Interrupting"), "{}", c.screen());
     held.release();
     held.release();
     c.send("go on");
@@ -1969,7 +1972,7 @@ async fn esc_during_a_rate_limit_wait_ends_the_wait_and_the_chat_goes_on() {
     c.on_event(key(KeyCode::Esc));
     c.idle().await;
     assert!(!c.app.interrupting, "{}", c.screen());
-    assert!(!c.live_region().contains("interrupting"), "{}", c.screen());
+    assert!(!c.live_region().contains("Interrupting"), "{}", c.screen());
     c.send("go on");
     c.idle().await;
     assert!(has(&c.committed(), "after"), "{}", c.screen());

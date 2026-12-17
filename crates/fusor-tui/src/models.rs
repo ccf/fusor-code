@@ -696,7 +696,7 @@ fn shorten(text: &str, width: usize) -> String {
 }
 
 /// `shorten` for a line of spans, which keep their styles.
-fn fit(line: Line<'static>, width: usize) -> Line<'static> {
+pub(crate) fn fit(line: Line<'static>, width: usize) -> Line<'static> {
     if line.width() <= width {
         return line;
     }

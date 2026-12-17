@@ -16,6 +16,7 @@ mod highlight;
 mod landings;
 mod markdown;
 mod models;
+mod palette;
 mod panel;
 mod quit;
 mod render;
@@ -617,6 +618,8 @@ impl<B: Backend + Clone> Chat<B> {
             &deps.policy.fusor_dir,
             &deps.project_root,
         )));
+        let plan_provider =
+            (deps.provider.access() == fusor_provider::Access::Plan).then_some(cfg.model.provider);
         let status = Status {
             model: cfg.model.model.clone(),
             effort: serde_json::to_value(cfg.effort)
@@ -730,6 +733,7 @@ impl<B: Backend + Clone> Chat<B> {
         let id = *session.id();
         app.ctl = Some(commands::Controls {
             model,
+            plan_provider,
             switch: session.model_switch(),
             providers,
             tool_cwd: session.tool_cwd(),

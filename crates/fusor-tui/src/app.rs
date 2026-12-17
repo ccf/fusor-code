@@ -24,7 +24,7 @@ use crate::commands::{self, Controls};
 use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::models;
-use crate::status::{Status, pack};
+use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
 
@@ -60,6 +60,7 @@ pub struct App {
     pub spark: (char, Color),
     pub true_colour: bool,
     pub colour_enabled: bool,
+    pub light_background: bool,
     /// Messages sent while the lead works, which it takes at its next tool boundary or when
     /// it stops; shown in the transcript then, so they never split its answer.
     steer: Arc<Steering>,
@@ -156,6 +157,7 @@ impl App {
             spark: banner::spark(Duration::ZERO),
             true_colour: banner::true_colour(),
             colour_enabled: banner::colour_enabled(),
+            light_background: banner::light_background(),
             steer,
             interrupt,
             interrupting: false,
@@ -1038,75 +1040,55 @@ impl App {
         commands::popup(self.editor.text())
     }
 
-    /// The status line's text, on one row.
-    #[cfg(test)]
-    pub fn status_line(&self) -> String {
-        self.status_parts().join(" · ")
-    }
-
-    /// The status line in rows of at most `width` columns, broken between its parts.
-    pub fn status_rows(&self, width: u16) -> Vec<String> {
-        pack(&self.status_parts(), usize::from(width))
-    }
-
-    /// What the chat is doing, then the session's facts.
-    fn status_parts(&self) -> Vec<String> {
-        let mut parts = vec![self.state()];
-        if let Some(ctl) = &self.ctl {
-            let model = models::name(&ctl.model);
-            let next = ctl
-                .waiting()
-                .map(|m| format!("{} {}", models::name(&m), ctl.change_time(&m)));
-            parts.extend(self.status.facts(&model, next.as_deref()));
-        } else {
-            parts.extend(self.status.facts(&self.status.model, None));
-        }
-        parts
-    }
-
-    /// Prompts and the file picker replace the lead's status, including its spark.
-    fn status_hint(&self) -> Option<&'static str> {
+    /// State and keyboard hints that replace the lead's status and spark.
+    pub(crate) fn status_hints(&self) -> Option<&'static [Hint]> {
         if self.approvals.current().is_some() {
             return Some(match self.prompt {
-                _ if self.guarded(Instant::now()) => "(keys active in a moment)",
-                PromptInput::Choosing => "waiting for your answer",
-                PromptInput::No => "No: Enter sends it · Tab adds a comment",
-                PromptInput::Comment(_) => "type why, Enter sends · Esc goes back",
-                PromptInput::Lasting { .. } => {
-                    "don't ask again: Enter sends · Tab changes the scope · Esc goes back"
+                _ if self.guarded(Instant::now()) => {
+                    &[("", "(keys active in a moment)"), ("", "Wait")]
                 }
+                PromptInput::Choosing => &[("Waiting for your answer", ""), ("Waiting", "")],
+                PromptInput::No => &[
+                    ("No:", " Enter sends it · Tab adds a comment"),
+                    ("No:", " Enter sends · Tab comment"),
+                    ("", "Enter no · Tab comment"),
+                    ("", "Enter no"),
+                    ("No:", ""),
+                ],
+                PromptInput::Comment(_) => &[
+                    ("", "Type why, Enter sends · Esc goes back"),
+                    ("", "Enter sends · Esc back"),
+                    ("", "Esc back"),
+                ],
+                PromptInput::Lasting { .. } => &[
+                    (
+                        "Don't ask again:",
+                        " Enter sends · Tab changes the scope · Esc goes back",
+                    ),
+                    ("", "Tab scope · Enter yes · Esc back"),
+                    ("", "Tab scope Enter yes Esc back"),
+                    ("", "Enter yes · Esc back"),
+                    ("", "Esc back"),
+                ],
             });
         }
         if let Some(s) = crate::quit::state(self) {
             return Some(s);
         }
         if self.files.open() {
-            return Some("↑↓ select · Tab or Enter inserts · Esc closes");
+            return Some(&[
+                ("", "↑↓ select · Tab or Enter inserts · Esc closes"),
+                ("", "↑↓ pick Tab/Enter add Esc back"),
+                ("", "Tab/Enter insert · Esc close"),
+                ("", "Tab add · Esc close"),
+                ("", "Esc close"),
+            ]);
         }
         None
     }
 
     pub fn shows_spark(&self) -> bool {
-        self.busy && self.status_hint().is_none()
-    }
-
-    /// What the chat is doing, or the keys of the prompt on screen.
-    fn state(&self) -> String {
-        if let Some(hint) = self.status_hint() {
-            return hint.to_owned();
-        }
-        let state = match (self.quitting, self.busy) {
-            (true, true) => "quitting after this turn",
-            (true, false) => "quitting",
-            (false, true) if self.interrupting => "interrupting…",
-            (false, true) => "working (Esc or Ctrl+C interrupts · Enter queues)",
-            (false, false) => "ready (/help for commands)",
-        };
-        if self.busy {
-            format!("{} {state}", self.spark.0)
-        } else {
-            state.to_owned()
-        }
+        self.busy && self.status_hints().is_none()
     }
 }
 

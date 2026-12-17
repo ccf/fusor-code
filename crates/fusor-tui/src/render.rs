@@ -18,27 +18,29 @@ use crate::transcript::{Kind, Row};
 /// Eight rows for the chat, editor and status, plus the two input rules.
 pub const LIVE_HEIGHT: u16 = 10;
 
-/// Wrap between facts first, then within long hints. Mark a cut even on a full last row.
+/// Size the status area once, after reserving the editor or prompt and panel.
+/// A short screen can take just the state row. An update needs a spare line
+/// beyond its own, so it never crowds a prompt or a wrapped chat notice.
 fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved: usize) -> Rect {
     let area = frame.area();
     let limit = usize::from(area.height).saturating_sub(reserved).max(1);
-    let mut rows: Vec<_> = app
-        .status_rows(area.width)
-        .into_iter()
-        .flat_map(|row| wrap(&row, area.width))
-        .collect();
+    let mut rows = app.status_lines(area.width);
     if rows.len() > limit {
         rows.truncate(limit);
         let last = &mut rows[limit - 1];
-        while last.width() >= usize::from(area.width) {
-            last.pop();
+        if last.width() < usize::from(area.width)
+            && !last.spans.last().is_some_and(|s| s.content.ends_with('…'))
+        {
+            last.push_span("…");
         }
-        last.push('…');
     } else if let Some(notice) = &app.update_notice
-        && rows.len() + notice_reserved < usize::from(area.height)
+        && rows.len() + notice_reserved + 1 < usize::from(area.height)
         && notice.width() + 2 <= usize::from(area.width)
     {
-        rows.push(format!("  {notice}"));
+        rows.push(Line::styled(
+            format!("  {notice}"),
+            Style::new().add_modifier(Modifier::DIM),
+        ));
     }
     let height = u16::try_from(rows.len()).unwrap_or(1);
     let status = Rect {
@@ -46,16 +48,7 @@ fn render_status(app: &App, frame: &mut Frame, reserved: usize, notice_reserved:
         height,
         ..area
     };
-    let lines: Vec<Line> = rows
-        .into_iter()
-        .map(|r| Line::styled(r, Style::new().add_modifier(Modifier::DIM)))
-        .collect();
-    Paragraph::new(lines).render(status, frame.buffer_mut());
-    if app.true_colour && app.shows_spark() {
-        // The spark was packed and wrapped with the text. Only its first cell is bright.
-        frame.buffer_mut()[(status.x, status.y)]
-            .set_style(Style::new().fg(app.spark.1).remove_modifier(Modifier::DIM));
-    }
+    Paragraph::new(rows).render(status, frame.buffer_mut());
     status
 }
 
@@ -596,7 +589,7 @@ pub fn row_lines(rows: &[Row], width: u16, app: &App) -> Vec<Line<'static>> {
                 && mark.content == "●"
             {
                 let blue = if app.true_colour {
-                    Color::Rgb(59, 157, 255)
+                    crate::palette::SKY
                 } else {
                     Color::Blue
                 };
@@ -773,7 +766,7 @@ mod tests {
             assert!(
                 screen[screen.len() - 2..]
                     .iter()
-                    .any(|r| r.starts_with("ready ("))
+                    .any(|r| r.starts_with("Ready · "))
             );
             let cursor = term.backend().cursor_position();
             assert_eq!(screen[usize::from(cursor.y)], "  three");
@@ -801,7 +794,7 @@ mod tests {
         a.editor.set("/sta");
         let screen = rows(draw(&a, 2).backend().buffer());
         assert_eq!(screen[0], "/stats · /status");
-        assert!(screen[1].starts_with("ready ("));
+        assert!(screen[1].starts_with("Ready · "));
 
         a.editor.set("draft");
         a.on_landings(vec![LandingInfo {
@@ -1058,7 +1051,7 @@ mod tests {
             },
             tx,
         );
-        // The five prompt rows and three status rows fit exactly.
+        // Five prompt rows and two status rows leave no spare line beyond the notice.
         let screen = narrow_screen_with_notice(&mut c.app, 8);
         for text in [
             "Allow Bash?",

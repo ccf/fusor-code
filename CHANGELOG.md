@@ -7,6 +7,10 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Two brighter rows below the chat input show the lead, effort, context and
+  cost above the permission mode, delegation, sandbox and auto reviewer.
+  Narrow windows drop the help hint first, then facts from the right of each
+  row. Use `/status` for the full details.
 - A new chat offers to save a lead and sidekick when either default is
   missing. Each pair shows its destinations and list rates. Fusor asks
   again before adding a destination. Press Esc to decide on a later launch.

@@ -768,7 +768,7 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     .await;
     let mut c = chat(l);
     c.draw().unwrap();
-    assert!(c.live_region().contains("delegation: on"), "{}", c.screen());
+    assert!(c.live_region().contains("Delegation: On"), "{}", c.screen());
     c.send("where is the readme?");
     // The sidekick is held mid-request: its task runs.
     c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("running")))
@@ -1245,7 +1245,7 @@ fn a_narrow_terminal_keeps_the_quit_choices_in_view() {
             "› Park and quit",
             "Wait",
             "Cancel the tasks",
-            "quit?",
+            "Quit?",
         ] {
             assert!(has(&s, part), "{part} missing in {s:?}");
         }
@@ -1287,7 +1287,7 @@ fn the_quit_dialog_keeps_its_selected_choice_in_view() {
     );
     type_and(&mut a, "/quit", KeyCode::Enter);
     let mut screen = layout(80, 24);
-    // The full panel leaves five rows. A longer status and a pasted draft leave fewer.
+    // The full panel leaves five rows. A pasted draft leaves fewer.
     let labels = ["Park and quit", "Wait", "Cancel the tasks"];
     for (room, mode, draft) in [
         (4, PermissionMode::Auto, ""),
@@ -1399,7 +1399,10 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "L1 held: "), "{all}");
     // The editor scrolls to its cursor's line, above the lower rule and two status rows.
     assert_eq!(a.status_rows(80).len(), 2, "{all}");
-    assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
+    assert!(
+        s[s.len() - 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        "{all}"
+    );
     let n = s.len() - a.status_rows(80).len();
     assert_eq!(s[n - 1], "─".repeat(80), "{all}");
     assert_eq!(s[n - 6], "─".repeat(80), "{all}");
@@ -1428,7 +1431,10 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "/quit"), "{all}");
     assert!(has(&s, "+3 more"), "{all}");
     assert_eq!(s[n - 2], "› /", "{all}");
-    assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
+    assert!(
+        s[s.len() - 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        "{all}"
+    );
     a.editor.set(&draft);
 
     let (tx, _waiter) = tokio::sync::oneshot::channel();
@@ -1446,5 +1452,8 @@ fn a_full_live_region_keeps_the_editor_and_the_prompt_in_view() {
     assert!(has(&s, "  nestednested"), "{all}");
     assert!(has(&s, "(shown in full above)"), "{all}");
     assert!(has(&s, "[y] yes"), "{all}");
-    assert!(s[s.len() - 1].ends_with(crate::status::SANDBOX), "{all}");
+    assert!(
+        s[s.len() - 1].ends_with("Sandbox: Off · Auto reviewer: Off"),
+        "{all}"
+    );
 }
