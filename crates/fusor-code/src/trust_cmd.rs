@@ -139,32 +139,47 @@ pub fn forget(dir: Option<PathBuf>) -> u8 {
     exit::OK
 }
 
-/// The path a folder that is gone was stored under, as near as can be told: `.` and `..`
-/// are taken out as written, and the longest part that still exists is resolved, so
-/// `/tmp/x/gone` finds a stored `/private/tmp/x/gone`.
+/// The path a folder that is gone was stored under, as near as can be told. The path is
+/// walked from the root as the kernel walks it: each part that exists is resolved before
+/// the next is applied, so a `..` after a link climbs from where the link leads, and
+/// `/tmp/x/gone` finds a stored `/private/tmp/x/gone`. From the first part that does not
+/// exist, nothing can be resolved: `.` and `..` are taken out as written, each `..`
+/// against the missing part before it, and one that has none climbs the resolved part.
 fn as_stored(path: &Path) -> PathBuf {
-    let mut clean = PathBuf::new();
+    let mut real = PathBuf::new();
+    let mut missing: Vec<&std::ffi::OsStr> = Vec::new();
     for part in path.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
-                clean.pop();
+                // `real` holds no link, so its parent is the directory above it.
+                if missing.pop().is_none() {
+                    real.pop();
+                }
             }
-            part => clean.push(part),
+            Component::Normal(name) if missing.is_empty() => {
+                match fs::canonicalize(real.join(name)) {
+                    Ok(next) => real = next,
+                    // Gone, a link to nothing, or not to be searched: as written from here.
+                    Err(_) => missing.push(name),
+                }
+            }
+            Component::Normal(name) => missing.push(name),
+            part => real.push(part),
         }
     }
-    let mut rest = Vec::new();
-    let mut head = clean.clone();
-    loop {
-        if let Ok(real) = fs::canonicalize(&head) {
-            return rest.iter().rev().fold(real, |path, name| path.join(name));
-        }
-        match head.file_name() {
-            Some(name) => rest.push(name.to_owned()),
-            None => return clean,
-        }
-        head.pop();
+    real.extend(missing);
+    real
+}
+
+/// `text` as one word of a POSIX shell command: as it is when it holds nothing a shell
+/// reads, and otherwise in single quotes, with each single quote written `'\''`.
+fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+:@%,=".contains(c);
+    if !text.is_empty() && !text.starts_with('-') && text.chars().all(plain) {
+        return text.to_owned();
     }
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// One line for a launch whose Fusor home someone else can change, or nothing. The home
@@ -173,14 +188,18 @@ fn as_stored(path: &Path) -> PathBuf {
 pub(crate) fn home_warning(paths: &ConfigPaths) -> Option<String> {
     let open = TrustStore::open_home(&paths.fusor_dir)?;
     let (home, mode) = (shown(&paths.fusor_dir), open.mode);
+    // Made safe for the terminal first, then quoted: the command holds no control
+    // character, and a name that held one does not name the directory, so pasting it
+    // fails and runs nothing. Nothing in the name is read by the shell either way.
+    let word = shell_word(&home);
     Some(match open.owner {
         Some(uid) => format!(
             "warning: {home} (mode {mode:o}) is owned by uid {uid}, not by you, and your \
-             settings and keys are read from it; make it your own, then run `chmod 700 {home}`."
+             settings and keys are read from it; make it your own, then run `chmod 700 {word}`."
         ),
         None => format!(
             "warning: other users can write {home} (mode {mode:o}), where your settings and \
-             keys are read from; run `chmod 700 {home}`."
+             keys are read from; run `chmod 700 {word}`."
         ),
     })
 }

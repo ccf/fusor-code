@@ -1826,12 +1826,53 @@ fn a_fusor_home_shown_in_the_warning_is_shown_safely() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3), "{out:?}");
     let err = String::from_utf8(out.stderr).unwrap();
+    // The name is made safe for the terminal first, then quoted for the shell, so the
+    // command to paste holds no control character and nothing a shell reads.
     let shown = format!("{}/x??[2J", env.home.path().display());
-    assert!(
-        err.starts_with(&open_home_line(std::path::Path::new(&shown), 0o770)),
-        "{err}"
+    let line = format!(
+        "fusor: warning: other users can write {shown} (mode 770), where your settings and \
+         keys are read from; run `chmod 700 '{shown}'`.\n"
     );
+    assert!(err.starts_with(&line), "{err}");
     assert!(!err.contains('\x1b'), "{err:?}");
+
+    // Spaces, quotes and what a shell would run: one quoted word, and pasting it
+    // changes the directory named and runs nothing else.
+    let hostile = env
+        .home
+        .path()
+        .join("my home'; touch INJECTED; $(touch SUB) `touch TICK` #");
+    fs::create_dir(&hostile).unwrap();
+    fs::set_permissions(&hostile, fs::Permissions::from_mode(0o777)).unwrap();
+    let out = env
+        .fusor()
+        .env("FUSOR_HOME", &hostile)
+        .args(["-p", PROMPT, "--no-delegate"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    let first = err.lines().next().unwrap();
+    let command = first
+        .split_once("; run `")
+        .and_then(|(_, rest)| rest.strip_suffix("`."))
+        .unwrap_or_else(|| panic!("{err}"));
+    let scratch = tempfile::tempdir().unwrap();
+    let ran = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(scratch.path())
+        .status()
+        .unwrap();
+    assert!(ran.success(), "{command}");
+    assert_eq!(
+        fs::metadata(&hostile).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::read_dir(scratch.path()).unwrap().count(),
+        0,
+        "{command}"
+    );
 }
 
 /// A hand-written `trust.json`, private whatever the umask.
@@ -1920,6 +1961,64 @@ fn forget_removes_a_saved_folder_that_is_no_longer_a_project_root() {
             c = p.join(".claude").display(),
             p = p.display()
         )
+    );
+}
+
+#[test]
+fn forget_follows_a_link_before_the_dots_after_it() {
+    let env = Env::new();
+    let root = env.repo_path();
+    // `work/link` points to `other/child`, so `work/link/../gone` is `other/gone`.
+    for dir in ["work/gone/.git", "other/child/sub", "other/gone/.git"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::os::unix::fs::symlink(root.join("other/child"), root.join("work/link")).unwrap();
+    let (meant, beside) = (root.join("other/gone"), root.join("work/gone"));
+    let dirs = || json(&fs::read(env.fusor_dir().join("trust.json")).unwrap())["dirs"].clone();
+    let both = |env: &Env| {
+        fs::create_dir_all(meant.join(".git")).unwrap();
+        trust_command(env, &["other/gone"]);
+        trust_command(env, &["work/gone"]);
+        fs::remove_dir_all(&meant).unwrap();
+    };
+    let forgot = format!("Forgot {}.\n", meant.display());
+
+    // The bot's case: the folder beside the link is another folder, and it stays.
+    both(&env);
+    assert_eq!(
+        trust_command(&env, &["--forget", "work/link/../gone"]),
+        forgot
+    );
+    assert_eq!(dirs(), json!([beside]));
+
+    // From a working directory reached through the link, by a relative path.
+    both(&env);
+    let through = root.join("work/link/sub");
+    assert_eq!(
+        trust_in(&env, &through, &["--forget", "../../gone"]),
+        forgot
+    );
+    assert_eq!(dirs(), json!([beside]));
+
+    // Dots after a missing part collapse against it, and one more climbs the part
+    // that exists: `other/gone/x/../..` is `other`, and `work/link/..` after it is too.
+    both(&env);
+    for typed in [
+        "other/gone/x/../../gone",
+        "other/gone/x/y/../../../child/../gone/./z/..",
+        "work/link/../gone/x/../../../work/link/../gone",
+    ] {
+        fs::create_dir_all(meant.join(".git")).unwrap();
+        trust_command(&env, &["other/gone"]);
+        fs::remove_dir_all(&meant).unwrap();
+        assert_eq!(trust_command(&env, &["--forget", typed]), forgot, "{typed}");
+        assert_eq!(dirs(), json!([beside]), "{typed}");
+    }
+    // A link that leads nowhere is a missing part like any other.
+    std::os::unix::fs::symlink(root.join("nowhere"), root.join("work/dangling")).unwrap();
+    assert_eq!(
+        trust_command(&env, &["--forget", "work/dangling/x"]),
+        format!("{}/work/dangling/x was not remembered.\n", root.display())
     );
 }
 
