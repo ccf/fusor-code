@@ -9,6 +9,7 @@ mod headless;
 mod land_cmd;
 mod launch;
 mod output;
+mod prechat;
 mod setup;
 mod stats;
 mod trust_cmd;

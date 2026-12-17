@@ -34,6 +34,7 @@ reqwest.workspace = true
 ring.workspace = true
 rust_decimal.workspace = true
 rpassword.workspace = true
+rustix = { workspace = true, features = ["termios"] }
 secrecy.workspace = true
 semver = "1.0.28"
 serde_json.workspace = true
@@ -42,10 +43,6 @@ time.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "signal", "sync", "time"] }
 tokio-util.workspace = true
 url.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# PR_SET_DUMPABLE.
-rustix.workspace = true
 
 [features]
 # Reads `FUSOR_TEST_MIN_FREE_BYTES` for the delegation tests' free-space floor; never in a
