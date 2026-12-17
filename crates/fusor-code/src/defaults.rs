@@ -125,6 +125,9 @@ fn offers(
     prices: &PriceTable,
     lead: &ModelRef,
     sidekick: Option<ModelRef>,
+    // Whether `lead` runs this session. It does not when a folder's model leads: the
+    // person's own pair keeps the mark, and no row says `in use`.
+    in_use: bool,
 ) -> (Vec<Offer>, Option<usize>) {
     let mut pairs = pairings(available);
     let recommended = !pairs.is_empty();
@@ -170,7 +173,9 @@ fn offers(
         }
         if Some(i) == active {
             marked = Some(rows.len());
-            label.push_str(if first { " · in use" } else { "    in use" });
+            if in_use {
+                label.push_str(if first { " · in use" } else { "    in use" });
+            }
         }
         let new: Vec<_> = destinations
             .into_iter()
@@ -257,7 +262,8 @@ pub(crate) async fn ask_defaults(
         models.lead.model.clone()
     };
     let sidekick = models.sidekick.clone().or_else(|| own(true)?.sidekick);
-    let (offers, marked) = offers(available, prices, &lead, sidekick);
+    let in_use = models.folder_model.is_none();
+    let (offers, marked) = offers(available, prices, &lead, sidekick, in_use);
     if offers.is_empty() {
         return Ok(None);
     }
@@ -874,7 +880,12 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
         );
         let q = chat.io.questions.pop().unwrap();
         assert_eq!(q.marked, Some(3));
-        assert!(!screen(q).contains("Sonnet"));
+        let drawn = screen(q);
+        assert!(!drawn.contains("Sonnet"));
+        // The folder's model leads this session, so no pair is the one in use; the line
+        // above says so. The person's own pair keeps the mark.
+        assert!(!drawn.contains("in use"), "{drawn}");
+        assert!(drawn.contains("recommended"), "{drawn}");
         assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
         assert_eq!(
             chat.saved(),

@@ -2529,3 +2529,23 @@ fn config_report_says_remembered_and_says_new_rules() {
     check("listed", "Trusted: yes", true);
     assert!(env.requests().is_empty());
 }
+
+// In the home directory `fusor trust` and `--trust` are both refused
+// (`trust_flag_refuses_the_home_directory`), so `-p` there names neither.
+#[test]
+fn print_mode_in_the_home_directory_names_only_what_works() {
+    let env = Env::new();
+    let home = env.home.path().canonicalize().unwrap();
+    let stderr = print_in(&env, &home, 3);
+    assert_eq!(
+        stderr,
+        format!(
+            "fusor: {h} is not trusted, and -p never asks. Fusor never trusts {h} itself, since \
+             that would cover everything below it. Pass --no-trust to run without the folder's \
+             files, or start fusor in a project folder.\n",
+            h = home.display()
+        )
+    );
+    assert!(env.requests().is_empty());
+    assert!(!env.fusor_dir().join("trust.json").exists());
+}

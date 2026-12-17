@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io::IsTerminal;
+use std::io::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -9,13 +10,13 @@ use std::sync::{Arc, Mutex};
 
 use fusor_config::{
     Breadth, ConfigPaths, FolderRules, MergedSettings, OnceFs, PROJECT_SETTINGS_FILES, ParseReport,
-    ReadFs, Rule, TrustState, TrustStore, TrustView, breadth, folder_rules, load_settings,
-    new_rules, too_broad,
+    ReadFs, RecordLimit, Rule, TrustError, TrustState, TrustStore, TrustView, breadth,
+    folder_rules, load_settings, new_rules, record_limit, too_broad,
 };
 use fusor_policy::PermissionMode;
 use fusor_supervisor::mode_is_stricter;
 use fusor_tui::ask::{Answer, Question, Row};
-use fusor_tui::{FirstRun, shown_rule, shown_safely};
+use fusor_tui::{FirstRun, shown_rule_noting, shown_safely};
 
 use crate::headless::RunArgs;
 use crate::prechat::Asker;
@@ -282,7 +283,9 @@ impl Folder {
                 told: None,
             };
         };
+        // As `fusor config report` names them: a tree `fusor trust` saved is `listed`.
         let trust = match trusted.how {
+            How::Remembered if trusted.tree => "listed",
             How::Remembered => "remembered",
             How::Session => "this session",
         };
@@ -353,8 +356,16 @@ struct Changes {
     prior_mode: Option<PermissionMode>,
 }
 
-fn check(paths: &ConfigPaths, fs: &dyn ReadFs, store: &mut TrustStore, interactive: bool) -> Check {
-    let root = &paths.project_root;
+/// `folder` is the project root, resolved: the path a record is stored under, so the
+/// path every read and write of the record here is given.
+fn check(
+    paths: &ConfigPaths,
+    folder: &Path,
+    fs: &dyn ReadFs,
+    store: &mut TrustStore,
+    interactive: bool,
+) -> Check {
+    let root = folder;
     let lookup = store.lookup(root);
     if lookup.is_tree() {
         return Check::Ready(Trusted {
@@ -383,6 +394,8 @@ fn check(paths: &ConfigPaths, fs: &dyn ReadFs, store: &mut TrustStore, interacti
             changes,
         };
     }
+    // `narrow` only takes rules away, from the record the file holds under the lock:
+    // a folder forgotten since the lookup stays forgotten.
     if interactive
         && removed != 0
         && let Err(e) = store.narrow(root, &now)
@@ -422,19 +435,56 @@ pub(crate) fn unattended(process: &Process, args: &RunArgs) -> Result<Folder, u8
     }
     let paths = &process.paths;
     let mut store = load_store(paths).map_err(|e| {
-        eprintln!("fusor: {e}\nTo run once without it, pass --trust, or pass --no-trust to start without this folder's files.");
+        eprintln!("fusor: {e}\n{RUN_ONCE}");
         exit::UNTRUSTED
     })?;
-    match check(paths, &process.fs, &mut store, false) {
-        Check::Ready(t) => Ok(Folder::With(t)),
-        Check::Changed { .. } => Err(changed_stop(&paths.project_root, true)),
-        Check::First => {
-            let root = shown_safely(&paths.project_root.to_string_lossy());
-            eprintln!(
-                "fusor: {root} is not trusted, and -p never asks. Run fusor trust once, or pass --trust for this run, or --no-trust to run without the folder's files."
-            );
-            Err(exit::UNTRUSTED)
-        }
+    // A root that does not resolve has no record and is not trusted.
+    let found = std::fs::canonicalize(&paths.project_root).ok();
+    let found = found.map(|folder| {
+        (
+            check(paths, &folder, &process.fs, &mut store, false),
+            folder,
+        )
+    });
+    match found {
+        Some((Check::Ready(t), _)) => Ok(Folder::With(t)),
+        Some((Check::Changed { .. }, _)) => Err(changed_stop(&paths.project_root, true)),
+        Some((Check::First, folder)) => Err(not_trusted_stop(&paths.project_root, &folder, paths)),
+        None => Err(not_trusted_stop(
+            &paths.project_root,
+            &paths.project_root,
+            paths,
+        )),
+    }
+}
+
+/// The fix for a trust file that cannot be loaded, for a launch that cannot ask.
+/// `fusor trust` is not one: it cannot write while the file is broken.
+const RUN_ONCE: &str = "To run once without it, pass --trust, or pass --no-trust to start without \
+                        this folder's files.";
+
+/// What `-p` says in a folder no stored trust covers. `resolved` is `root` resolved. In
+/// the home directory or above it `fusor trust` and `--trust` are both refused, so the
+/// line names only what works there.
+fn not_trusted_stop(root: &Path, resolved: &Path, paths: &ConfigPaths) -> u8 {
+    let home = std::fs::canonicalize(&paths.home).unwrap_or_else(|_| paths.home.clone());
+    eprintln!("{}", not_trusted_line(root, too_broad(resolved, &home)));
+    exit::UNTRUSTED
+}
+
+fn not_trusted_line(root: &Path, broad: bool) -> String {
+    let root = shown_safely(&root.to_string_lossy());
+    if broad {
+        format!(
+            "fusor: {root} is not trusted, and -p never asks. Fusor never trusts {root} itself, \
+             since that would cover everything below it. Pass --no-trust to run without the \
+             folder's files, or start fusor in a project folder."
+        )
+    } else {
+        format!(
+            "fusor: {root} is not trusted, and -p never asks. Run fusor trust once, or pass \
+             --trust for this run, or --no-trust to run without the folder's files."
+        )
     }
 }
 
@@ -494,24 +544,35 @@ pub(crate) async fn attended(
     let mut store = load_store(paths).map_err(|e| eprintln!("fusor: {e}")).ok();
     let ask =
         std::io::stderr().is_terminal() && can_ask(process.env.get("TERM").map(String::as_str));
-    let (drawn, question, changes) =
-        match store.as_mut().map(|s| check(paths, &process.fs, s, true)) {
-            Some(Check::Ready(t)) => return Ok(Folder::With(t)),
-            Some(Check::Changed { drawn, changes }) => {
-                if !ask {
-                    return Err(changed_stop(&folder, false));
-                }
-                let q = change_question(&folder, &cwd, &drawn, &changes);
-                (*drawn, q, Some(changes))
-            }
-            _ if !ask => return Err(refused(&folder)),
-            _ => {
-                let drawn = folder_rules(paths, &process.fs);
-                let q = trust_question(&folder, &cwd, &drawn);
-                (drawn, q, None)
-            }
-        };
-    let question = offer_remember(question, row_one_refusal(paths, &drawn, store.as_ref()));
+    let (drawn, changes) = match store
+        .as_mut()
+        .map(|s| check(paths, &folder, &process.fs, s, true))
+    {
+        Some(Check::Ready(t)) => return Ok(Folder::With(t)),
+        Some(Check::Changed { .. }) if !ask => return Err(changed_stop(&folder, false)),
+        Some(Check::Changed { drawn, changes }) => (*drawn, Some(changes)),
+        None if !ask => return Err(broken_stop()),
+        _ if !ask => return Err(refused(&folder)),
+        _ => (folder_rules(paths, &process.fs), None),
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    let standing = Standing::of(&folder, euid, store.is_some());
+    let subject = Subject {
+        paths,
+        folder: &folder,
+        cwd: &cwd,
+    };
+    let question = asked(&subject, &drawn, changes.as_ref(), &standing);
+    // A row that is not offered writes nothing, whatever answer arrives.
+    let remember = store
+        .as_mut()
+        .filter(|_| question.rows[0].not_offered.is_none())
+        .map(|store| Remember {
+            store,
+            launched: &paths.project_root,
+            euid,
+            replace: changes.is_some(),
+        });
     // A key prompt can follow a Yes. Echo goes off before the question's raw mode
     // begins, so a key typed straight after the answer is never shown. The launch
     // puts it back when it has asked all it will, and `Prechat` does on any exit.
@@ -519,7 +580,7 @@ pub(crate) async fn attended(
         eprintln!("fusor: cannot hide key input: {e}");
         return Err(exit::FAILED);
     }
-    after(asker.pre.ask(question, asker.input).await).finish(&folder, store.as_mut(), || {
+    after(asker.pre.ask(question, asker.input).await).finish(&folder, remember, || {
         let mut accepted = accept(paths, &process.fs, Some(&drawn));
         // A dropped or stricter mode wasn't among the additions the person saw.
         if let Some(changes) = changes
@@ -540,64 +601,100 @@ pub(crate) fn load_store(paths: &ConfigPaths) -> Result<TrustStore, String> {
     })
 }
 
-fn owner_refusal(owner: u32, person: u32) -> Option<String> {
-    (owner != person).then(|| "not offered: this folder belongs to another user".into())
+/// A launch that cannot ask, with a trust file that cannot be loaded. `load_store` has
+/// said what is wrong with it and how to mend it.
+fn broken_stop() -> u8 {
+    eprintln!("{RUN_ONCE}");
+    exit::UNTRUSTED
+}
+
+/// What the folder being asked about is, as the launch resolved it.
+struct Subject<'a> {
+    paths: &'a ConfigPaths,
+    /// The project root, resolved. This path is drawn, checked and recorded: none of
+    /// the three resolves it again to something else.
+    folder: &'a Path,
+    cwd: &'a Path,
+}
+
+/// What decides whether row 1 is offered, beside the rules: read once by the launch, so
+/// that a test can stand in another user or another folder at the call the launch makes.
+struct Standing {
+    /// The person: the effective uid.
+    euid: u32,
+    /// The folder as it is on disk. `None` when it could not be read.
+    meta: Option<std::fs::Metadata>,
+    /// Whether `trust.json` was loaded.
+    store: bool,
+}
+
+impl Standing {
+    fn of(folder: &Path, euid: u32, store: bool) -> Self {
+        Self {
+            euid,
+            meta: folder.metadata().ok(),
+            store,
+        }
+    }
+}
+
+const CANNOT_STORE: &str = "not offered: this folder's path cannot be stored";
+
+/// The owner and mode rule, in its one place: a folder is remembered only when it is the
+/// person's own and not everyone can write to it. A folder its group can write is.
+fn folder_refusal(meta: Option<&std::fs::Metadata>, euid: u32) -> Option<&'static str> {
+    let Some(meta) = meta else {
+        return Some(CANNOT_STORE);
+    };
+    if meta.uid() != euid {
+        return Some("not offered: this folder belongs to another user");
+    }
+    (meta.mode() & 0o002 != 0).then_some("not offered: anyone can write to this folder")
 }
 
 fn row_one_refusal(
-    paths: &ConfigPaths,
+    subject: &Subject<'_>,
     rules: &FolderRules,
-    store: Option<&TrustStore>,
+    standing: &Standing,
 ) -> Option<String> {
-    let folder = &paths.project_root;
-    let cannot_store = "not offered: this folder's path cannot be stored";
-    let Ok(meta) = folder.metadata() else {
-        return Some(cannot_store.into());
-    };
-    if let Some(reason) = owner_refusal(meta.uid(), rustix::process::geteuid().as_raw()) {
-        return Some(reason);
+    if let Some(reason) = folder_refusal(standing.meta.as_ref(), standing.euid) {
+        return Some(reason.into());
     }
-    if meta.mode() & 0o002 != 0 {
-        return Some("not offered: anyone can write to this folder".into());
+    if subject.folder.to_str().is_none() {
+        return Some(CANNOT_STORE.into());
     }
-    if folder.to_str().is_none() {
-        return Some(cannot_store.into());
-    }
-    let file = paths.fusor_dir.join("trust.json");
-    if store.is_none() {
+    let paths = subject.paths;
+    if !standing.store {
         return Some(format!(
             "not offered: {} cannot be read",
-            crate::launch_plan::shown_path(&file, &paths.home)
+            crate::launch_plan::shown_path(&paths.fusor_dir.join("trust.json"), &paths.home)
         ));
     }
-    if [&paths.fusor_dir, &file]
-        .iter()
-        .any(|p| p.metadata().is_ok_and(|m| m.permissions().readonly()))
-    {
-        return Some(format!(
-            "not offered: {} cannot be written",
-            crate::launch_plan::shown_path(&file, &paths.home)
-        ));
-    }
-    // Mirror the private limits of TrustStore::remember. Only allow text counts in bytes.
-    let rules = rules.counted();
+    // Whether the file can be written is not guessed at: the write says so if it fails.
     let reason = "not offered: this folder has more rules than Fusor remembers";
-    if rules.len() > 200 {
-        return Some(format!("{reason} ({}; the limit is 200)", rules.len()));
-    }
-    let bytes: usize = rules
-        .iter()
-        .map(|rule| match rule {
-            Rule::Allow(text) => text.len(),
-            Rule::Mode(_) => 0,
-        })
-        .sum();
-    (bytes > 16 * 1024).then(|| format!("{reason} ({bytes} bytes; the limit is 16 KiB)"))
+    record_limit(&rules.counted()).map(|limit| match limit {
+        RecordLimit::Rules { count, limit } => format!("{reason} ({count}; the limit is {limit})"),
+        RecordLimit::Bytes { bytes, limit } => {
+            format!(
+                "{reason} ({bytes} bytes; the limit is {} KiB)",
+                limit / 1024
+            )
+        }
+    })
 }
 
-fn offer_remember(mut question: Question, refusal: Option<String>) -> Question {
-    if refusal.is_some() {
-        question.rows[0].not_offered = refusal;
+/// The question a launch asks about `subject`: the first one, or with `changes` the one
+/// about a remembered folder's new rules. Row 1 is offered or not here and nowhere else,
+/// and where it is not, a mark that would have started on it starts on row 2.
+fn asked(
+    subject: &Subject<'_>,
+    rules: &FolderRules,
+    changes: Option<&Changes>,
+    standing: &Standing,
+) -> Question {
+    let mut question = review_question(subject.folder, subject.cwd, rules, changes);
+    if let Some(refusal) = row_one_refusal(subject, rules, standing) {
+        question.rows[0].not_offered = Some(refusal);
         question.marked = question.marked.map(|_| 1);
     }
     question
@@ -608,10 +705,12 @@ fn offer_remember(mut question: Question, refusal: Option<String>) -> Question {
 /// the counted.
 const RULES_SHOWN: usize = 5;
 
+#[cfg(test)]
 pub(crate) fn trust_question(folder: &Path, cwd: &Path, rules: &FolderRules) -> Question {
     review_question(folder, cwd, rules, None)
 }
 
+#[cfg(test)]
 fn change_question(folder: &Path, cwd: &Path, rules: &FolderRules, changes: &Changes) -> Question {
     review_question(folder, cwd, rules, Some(changes))
 }
@@ -657,10 +756,10 @@ fn review_question(
     }
     if shown.is_empty() && changes.is_none() {
         text.extend([
-            "Fusor will load this folder's instruction files, including ones added later,".into(),
-            "and the model reads them as your own instructions. Its settings approve no".into(),
-            "command and set no permission mode today. If that changes, Fusor asks before".into(),
-            "using them.".into(),
+            "Fusor will load this folder's instruction files, including ones added or".into(),
+            "changed later, and the model reads them as your own instructions. Its".into(),
+            "settings approve no command and set no permission mode today. If that".into(),
+            "changes, Fusor asks before using them.".into(),
         ]);
     } else {
         if changes.is_none() {
@@ -678,10 +777,13 @@ fn review_question(
             let (label, value) = match rule {
                 Rule::Allow(s) => match breadth(s) {
                     // `Bash( )` is every Bash command, and is shown as what it is.
-                    Breadth::Bare(name) => ("allow rule", shown_rule(&name)),
-                    _ => ("allow rule", shown_rule(s)),
+                    Breadth::Bare(name) => ("allow rule", shown_rule_noting(&name, "")),
+                    // The wildcard may be in the part a cut row does not show, and the
+                    // row must not read as a long exact command.
+                    Breadth::Wild => ("allow rule", shown_rule_noting(s, ", with a wildcard")),
+                    _ => ("allow rule", shown_rule_noting(s, "")),
                 },
-                Rule::Mode(m) => ("permission mode", shown_rule(m)),
+                Rule::Mode(m) => ("permission mode", shown_rule_noting(m, "")),
             };
             if changes.is_some() {
                 let label = if matches!(rule, Rule::Mode(_)) {
@@ -703,14 +805,17 @@ fn review_question(
             .collect();
         if let Some((last, first)) = files.split_last() {
             let (named, read) = if first.is_empty() {
-                ((*last).to_owned(), "that file")
+                ((*last).to_owned(), "it")
             } else {
-                (format!("{} and {last}", first.join(", ")), "those files")
+                (format!("{} and {last}", first.join(", ")), "them")
             };
-            text.push(format!(
-                "  and {} more, in {named}. Read {read} before you answer.",
-                rest.len()
-            ));
+            let commands = match rest.len() {
+                1 => "1 more exact command".to_owned(),
+                n => format!("{n} more exact commands"),
+            };
+            // With the longest file name this is 75 columns: it must not wrap, since the
+            // tallest question short rules can make already fills 80 by 24.
+            text.push(format!("  and {commands}, in {named}. Read {read} first."));
         }
     }
     if let Some(changes) = changes {
@@ -725,8 +830,8 @@ fn review_question(
         // Leave room for the fourth row on an 80 by 24 terminal.
         text.extend([
             "A command an allow rule approves runs with no question, and can run code".into(),
-            "from this folder. Fusor will also load the folder's instruction files, and".into(),
-            "the model reads them as your own instructions. Trust only code you know.".into(),
+            "from this folder. Fusor also loads the folder's instruction files, now and".into(),
+            "later, and the model reads them as your own. Trust only code you know.".into(),
         ]);
     }
     // Enter alone trusts only a folder whose three files were read and carry nothing.
@@ -795,10 +900,11 @@ impl TrustAnswer {
         }
     }
 
+    /// `folder` is the resolved path the question drew.
     fn finish(
         self,
         folder: &Path,
-        store: Option<&mut TrustStore>,
+        remember: Option<Remember<'_>>,
         accepted: impl FnOnce() -> Accepted,
     ) -> Result<Folder, u8> {
         // A session without the folder's files says it started once the launch has.
@@ -814,11 +920,17 @@ impl TrustAnswer {
         let mut notes = vec![];
         let mut how = How::Session;
         if self == Self::Remember
-            && let Some(store) = store
+            && let Some(remember) = remember
         {
-            match store.remember(folder, &accepted.rules) {
+            // The write can wait five seconds for the lock. The screen says why it is
+            // still, and the line goes when the result is known.
+            eprint!("{SAVING}");
+            let _ = std::io::stderr().flush();
+            let written = remember.write(folder, &accepted.rules);
+            eprint!("\r\x1b[2K");
+            match written {
                 Ok(()) => how = How::Remembered,
-                Err(e) => notes.push(format!("Not remembered: {}.", shown_safely(&e.to_string()))),
+                Err(why) => notes.push(format!("Not remembered: {why}.")),
             }
         }
         notes.push(match how {
@@ -835,6 +947,50 @@ impl TrustAnswer {
             notes,
             accepted: Some(Arc::new(accepted)),
         }))
+    }
+}
+
+const SAVING: &str = "Saving…";
+const CHANGED: &str = "this folder changed while the question was up";
+const FORGOTTEN: &str = "this folder was forgotten while the question was up";
+
+/// What row 1 of a question writes with, when the row was offered.
+pub(crate) struct Remember<'a> {
+    store: &'a mut TrustStore,
+    /// The project root as the launch found it, before it was resolved.
+    launched: &'a Path,
+    euid: u32,
+    /// The change question: its row 1 replaces a record and never makes one, so a folder
+    /// forgotten while the question was up stays forgotten.
+    replace: bool,
+}
+
+impl Remember<'_> {
+    /// Records `rules` for `folder`, the resolved path the question drew, and for no
+    /// other path. The question may have been up for any length of time, so the launch's
+    /// path is resolved again and must still be `folder`, and `folder` must still be a
+    /// folder the question would offer to remember. The store then records `folder` as
+    /// given, or nothing.
+    fn write(self, folder: &Path, rules: &BTreeSet<Rule>) -> Result<(), String> {
+        let now = std::fs::canonicalize(self.launched).ok();
+        let meta = std::fs::symlink_metadata(folder).ok();
+        if now.as_deref() != Some(folder)
+            || !meta.as_ref().is_some_and(std::fs::Metadata::is_dir)
+            || folder_refusal(meta.as_ref(), self.euid).is_some()
+        {
+            return Err(CHANGED.into());
+        }
+        let written = if self.replace {
+            self.store.replace_resolved(folder, rules)
+        } else {
+            self.store.remember_resolved(folder, rules).map(|()| true)
+        };
+        match written {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(FORGOTTEN.into()),
+            Err(TrustError::Moved { .. }) => Err(CHANGED.into()),
+            Err(e) => Err(shown_safely(&e.to_string())),
+        }
     }
 }
 
@@ -1132,10 +1288,10 @@ pub(crate) mod tests {
 
   /Users/you/src/app
 
-Fusor will load this folder's instruction files, including ones added later,
-and the model reads them as your own instructions. Its settings approve no
-command and set no permission mode today. If that changes, Fusor asks before
-using them.
+Fusor will load this folder's instruction files, including ones added or
+changed later, and the model reads them as your own instructions. Its
+settings approve no command and set no permission mode today. If that
+changes, Fusor asks before using them.
 
 ❯ 1. Yes, trust this folder (remembered)
   2. Yes, for this session only
@@ -1321,7 +1477,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move."
         );
         assert_eq!(
             q.text[10],
-            "  and 7 more, in .claude/settings.local.json. Read that file before you answer."
+            "  and 7 more exact commands, in .claude/settings.local.json. Read it first."
         );
         assert!(Asking::new(q, Instant::now()).fits(80, 24));
     }
@@ -1386,10 +1542,10 @@ This folder's settings would let Fusor act without asking you:
   allow rule        Bash(ls)                     .claude/settings.json
   allow rule        Bash(pwd)                    .claude/settings.json
   allow rule        Bash(date)                   .claude/settings.json
-  and 2 more, in .claude/settings.json. Read that file before you answer.
+  and 2 more exact commands, in .claude/settings.json. Read it first.
 A command an allow rule approves runs with no question, and can run code
-from this folder. Fusor will also load the folder's instruction files, and
-the model reads them as your own instructions. Trust only code you know.
+from this folder. Fusor also loads the folder's instruction files, now and
+later, and the model reads them as your own. Trust only code you know.
 
   1. Yes, trust this folder (remembered)
   2. Yes, for this session only
@@ -1423,9 +1579,8 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         }
         let screen = drawn_at(&asking, 200);
         assert!(
-            screen.contains(
-                "  and 2 more, in .claude/settings.json. Read that file before you answer."
-            ),
+            screen
+                .contains("  and 2 more exact commands, in .claude/settings.json. Read it first."),
             "{screen}"
         );
         // Taller than the window: it asks for a taller one, and nothing is cut.
@@ -1473,7 +1628,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
                 "Read(docs/e.md) .fusor/settings.json",
             ]
         );
-        assert!(!screen.contains(" more, in "), "{screen}");
+        assert!(!screen.contains(" more exact command"), "{screen}");
     }
 
     fn rule_rows(asking: &Asking) -> Vec<String> {
@@ -1520,7 +1675,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
             rule_rows(&made_up),
             ["Bash", "Write", "Zz1", "Zz2", "Zz3", "Zz4", "Zz5", "Zz6"].map(|r| format!("{r} {F}"))
         );
-        assert!(!drawn_at(&made_up, 200).contains(" more, in "));
+        assert!(!drawn_at(&made_up, 200).contains(" more exact command"));
     }
 
     // Every wildcard rule is drawn, however many: thirty here, with six specific rules
@@ -1544,9 +1699,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         assert_eq!(rows[31], "Bash(cmd 0) .claude/settings.json");
         let screen = drawn_at(&asking, 200);
         assert!(
-            screen.contains(
-                "  and 1 more, in .claude/settings.json. Read that file before you answer."
-            ),
+            screen.contains("  and 1 more exact command, in .claude/settings.json. Read it first."),
             "{screen}"
         );
         // Nothing is cut to make it fit.
@@ -1582,9 +1735,8 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         );
         assert_eq!(screen.matches("  allow rule").count(), 5, "{screen}");
         assert!(
-            screen.contains(
-                "  and 3 more, in .claude/settings.json. Read that file before you answer."
-            ),
+            screen
+                .contains("  and 3 more exact commands, in .claude/settings.json. Read it first."),
             "{screen}"
         );
         let three = in_files(
@@ -1598,8 +1750,8 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         let screen = drawn(&three);
         assert!(
             screen.contains(
-                "  and 6 more, in .claude/settings.local.json, .fusor/settings.json and\n  \
-                 .claude/settings.json. Read those files before you answer."
+                "  and 6 more exact commands, in .claude/settings.local.json,\n  \
+                 .fusor/settings.json and .claude/settings.json. Read them first."
             ),
             "{screen}"
         );
@@ -1908,10 +2060,10 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
 
   {}
 
-Fusor will load this folder's instruction files, including ones added later,
-and the model reads them as your own instructions. Its settings approve no
-command and set no permission mode today. If that changes, Fusor asks before
-using them.
+Fusor will load this folder's instruction files, including ones added or
+changed later, and the model reads them as your own instructions. Its
+settings approve no command and set no permission mode today. If that
+changes, Fusor asks before using them.
 
 ❯ 1. Yes, trust this folder (remembered)
   2. Yes, for this session only
@@ -1928,10 +2080,47 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
         fusor_config::TrustStore::load(&paths.fusor_dir, &paths.home).unwrap()
     }
 
+    fn me() -> u32 {
+        rustix::process::geteuid().as_raw()
+    }
+
+    /// The question as `attended` builds it: `asked`, with the folder as it is on disk
+    /// and the trust file as it loads. `shown` is the path drawn, where a test is about
+    /// what fits and not about the path. `alter` stands in another user or folder.
+    fn offered_as(
+        paths: &ConfigPaths,
+        shown: Option<&Path>,
+        rules: &FolderRules,
+        changes: Option<&Changes>,
+        alter: impl FnOnce(&mut Standing),
+    ) -> Question {
+        let mut standing = Standing::of(&paths.project_root, me(), load_store(paths).is_ok());
+        alter(&mut standing);
+        let folder = shown.unwrap_or(&paths.project_root);
+        let subject = Subject {
+            paths,
+            folder,
+            cwd: folder,
+        };
+        asked(&subject, rules, changes, &standing)
+    }
+
     fn offered(paths: &ConfigPaths, rules: &FolderRules) -> Question {
-        let store = load_store(paths).ok();
-        let q = trust_question(&paths.project_root, &paths.cwd, rules);
-        offer_remember(q, row_one_refusal(paths, rules, store.as_ref()))
+        offered_as(paths, None, rules, None, |_| {})
+    }
+
+    /// What row 1 writes with, as `attended` makes it.
+    fn remember<'a>(
+        store: &'a mut TrustStore,
+        paths: &'a ConfigPaths,
+        replace: bool,
+    ) -> Option<Remember<'a>> {
+        Some(Remember {
+            store,
+            launched: &paths.project_root,
+            euid: me(),
+            replace,
+        })
     }
 
     #[test]
@@ -1952,12 +2141,49 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
         }
     }
 
+    // The owner check where the launch makes it: the question `attended` asks, for a
+    // person who is not the folder's owner.
     #[test]
     fn row_1_is_not_offered_for_another_users_folder() {
-        assert_eq!(owner_refusal(501, 501), None);
+        let (_dir, paths, fs) = project();
+        let rules = folder_rules(&paths, &fs);
+        let own = offered(&paths, &rules);
+        assert_eq!(own.rows[0].not_offered, None);
+        assert_eq!(own.marked, Some(0));
+        let q = offered_as(&paths, None, &rules, None, |s| s.euid += 1);
         assert_eq!(
-            owner_refusal(501, 502).as_deref(),
+            q.rows[0].not_offered.as_deref(),
             Some("not offered: this folder belongs to another user")
+        );
+        assert_eq!(q.marked, Some(1));
+        assert!(q.rows[1..].iter().all(|r| r.not_offered.is_none()));
+        // With rules of its own no row is marked, and row 1 is still not offered.
+        let q = offered_as(&paths, None, &rules_in(READ), None, |s| s.euid += 1);
+        assert!(q.rows[0].not_offered.is_some());
+        assert_eq!(q.marked, None);
+        // The owner is said before the mode, and a folder that cannot be read is not stored.
+        let q = offered_as(&paths, None, &rules, None, |s| s.meta = None);
+        assert_eq!(
+            q.rows[0].not_offered.as_deref(),
+            Some("not offered: this folder's path cannot be stored")
+        );
+        // The change question's row 1 keeps to the same rule.
+        let changes = Changes {
+            new: rules_in(READ).counted(),
+            removed: 0,
+            prior_mode: None,
+        };
+        let q = offered_as(&paths, None, &rules_in(READ), Some(&changes), |s| {
+            s.euid += 1
+        });
+        assert_eq!(
+            q.rows[0].not_offered.as_deref(),
+            Some("not offered: this folder belongs to another user")
+        );
+        assert!(
+            offered_as(&paths, None, &rules_in(READ), Some(&changes), |_| {}).rows[0]
+                .not_offered
+                .is_none()
         );
     }
 
@@ -1969,7 +2195,9 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
     #[test]
     fn a_folder_past_the_cap_is_not_offered_row_1() {
         let (_dir, paths, _) = project();
-        let q = offered(&paths, &many(212));
+        // The path drawn is a fixed one: the fit is about the reason, not the path.
+        let shown = Path::new("/Users/you/src/app");
+        let q = offered_as(&paths, Some(shown), &many(212), None, |_| {});
         assert_eq!(
             q.rows[0].not_offered.as_deref(),
             Some(
@@ -1978,14 +2206,77 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
         );
         assert!(Asking::new(q, Instant::now()).fits(80, 24));
         assert!(offered(&paths, &many(200)).rows[0].not_offered.is_none());
+        // The mode is one of the 200.
+        for (n, over) in [(199, false), (200, true)] {
+            let mut allow: Vec<_> = (0..n).map(|i| format!("Bash(cmd {i})")).collect();
+            allow.sort();
+            let json = serde_json::json!({"permissions":{"allow":allow,"defaultMode":"plan"}});
+            let q = offered(&paths, &rules_in(&json.to_string()));
+            assert_eq!(
+                q.rows[0].not_offered.as_deref(),
+                over.then_some(
+                    "not offered: this folder has more rules than Fusor remembers (201; the limit is 200)"
+                )
+            );
+        }
         for n in [16384, 16385] {
             let rules =
                 rules_in(&serde_json::json!({"permissions":{"allow":["x".repeat(n)]}}).to_string());
             assert_eq!(
-                offered(&paths, &rules).rows[0].not_offered.is_some(),
-                n > 16384
+                offered(&paths, &rules).rows[0].not_offered.as_deref(),
+                (n > 16384).then_some(
+                    "not offered: this folder has more rules than Fusor remembers (16385 bytes; the limit is 16 KiB)"
+                )
             );
         }
+    }
+
+    // Ruling m5: the tallest question short rules can make fills 80 by 24 (see
+    // `the_count_line_names_the_files_the_other_rules_are_in`). A reason under row 1 is
+    // one line more than fits. The question then asks for a taller window and takes no
+    // answer, as any question taller than its window does.
+    #[test]
+    fn the_tallest_rules_question_with_a_reason_under_row_1_needs_a_taller_window() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, paths, fs) = project();
+        let root = &paths.project_root;
+        fs::create_dir(root.join(".fusor")).unwrap();
+        let allow = |tag: &str, n: usize| {
+            let rules: Vec<_> = (0..n).map(|i| format!("Bash({tag} {i})")).collect();
+            serde_json::json!({"permissions":{"allow":rules,"defaultMode":"acceptEdits"}})
+        };
+        for (file, json) in [
+            (".claude/settings.json", allow("p", 3)),
+            (LOCAL, allow("l", 6)),
+            (".fusor/settings.json", allow("f", 2)),
+        ] {
+            fs::write(root.join(file), json.to_string()).unwrap();
+        }
+        let rules = folder_rules(&paths, &fs);
+        let shown = Path::new("/Users/you/src/app");
+        let build = |standing: &Standing| {
+            let subject = Subject {
+                paths: &paths,
+                folder: shown,
+                cwd: &shown.join("web"),
+            };
+            Asking::new(asked(&subject, &rules, None, standing), Instant::now())
+        };
+        let plain = build(&Standing::of(root, me(), true));
+        assert_eq!(plain.height(80), 24);
+        assert!(plain.fits(80, 24));
+        fs::set_permissions(root, fs::Permissions::from_mode(0o777)).unwrap();
+        let reason = build(&Standing::of(root, me(), true));
+        assert_eq!(reason.height(80), 25);
+        assert!(!reason.fits(80, 24));
+        assert_eq!(
+            reason.lines(false)[0].to_string(),
+            "Make the window taller to answer."
+        );
+        assert!(reason.fits(80, 25));
+        assert!(drawn(&reason).contains(
+            "  1. Yes, trust this folder (remembered)\n     not offered: anyone can write to this folder\n"
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -2033,6 +2324,11 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
             answer(1).first_run(&paths.project_root).trust,
             "this session"
         );
+        // Row 1 is not offered, and an answer of row 1 all the same writes nothing.
+        assert_eq!(
+            answer(0).first_run(&paths.project_root).trust,
+            "this session"
+        );
         assert!(matches!(answer(2), Folder::Without));
         assert_eq!(fs::read_to_string(file).unwrap(), "{bad");
     }
@@ -2050,7 +2346,9 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
         held.lock().unwrap();
         let rules = rules_in(READ);
         let result = after(Answer::Row(0))
-            .finish(root, Some(&mut store), || accept(&paths, &fs, Some(&rules)))
+            .finish(root, remember(&mut store, &paths, false), || {
+                accept(&paths, &fs, Some(&rules))
+            })
             .unwrap();
         let first = result.first_run(root);
         assert_eq!(first.trust, "this session");
@@ -2058,8 +2356,9 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
             first.notes,
             [
                 format!(
-                    "Not remembered: waited 5 seconds for the lock on {}.",
-                    lock.display()
+                    "Not remembered: waited 5 seconds for the lock on {l}: another fusor may be \
+                     writing, so try again; if none is running, remove {l}.",
+                    l = lock.display()
                 ),
                 format!("Trusted {} for this session.", root.display()),
             ]
@@ -2076,8 +2375,10 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
             .unwrap();
     }
 
+    /// The launch check as `attended` runs it: with the project root resolved.
     fn chat(paths: &ConfigPaths, fs: &dyn ReadFs) -> Check {
-        check(paths, fs, &mut store(paths), true)
+        let folder = paths.project_root.canonicalize().unwrap();
+        check(paths, &folder, fs, &mut store(paths), true)
     }
 
     fn ready(check: Check) -> Trusted {
@@ -2270,8 +2571,17 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
             fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
             for interactive in [true, false] {
                 let reads = Reads::default();
-                let t = ready(check(&paths, &reads, &mut store(&paths), interactive));
+                let folder = &paths.project_root;
+                let t = ready(check(
+                    &paths,
+                    folder,
+                    &reads,
+                    &mut store(&paths),
+                    interactive,
+                ));
                 assert!(t.tree && t.accepted.is_none() && reads.0.borrow().is_empty());
+                // `/status` names it as `fusor config report` does.
+                assert_eq!(Folder::With(t).first_run(folder).trust, "listed");
                 assert_eq!(fs::read_to_string(&file).unwrap(), text);
             }
         }
@@ -2287,6 +2597,7 @@ Enter chooses the marked row. ↑ ↓ or 1 to 4 move.",
         for dir in [root, &root.join(".claude")] {
             assert_eq!(t.view.state_for(dir), TrustState::Trusted);
         }
+        assert_eq!(Folder::With(t).first_run(root).trust, "remembered");
     }
 
     fn changed(paths: &ConfigPaths, fs: &dyn ReadFs) -> (Box<FolderRules>, Changes) {
@@ -2345,7 +2656,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         assert!(text.contains("Bash(ls)") && !text.contains("removed"));
         fs::write(root.join(LOCAL), r#"{"permissions":{"allow":["Bash"]}}"#).unwrap();
         let answer = after(Answer::Row(0))
-            .finish(root, Some(&mut store(&paths)), || {
+            .finish(root, remember(&mut store(&paths), &paths, true), || {
                 accept(&paths, &fs, Some(&rules))
             })
             .unwrap();
@@ -2370,18 +2681,15 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
             removed: 2,
             prior_mode: None,
         };
-        let q = offer_remember(
-            change_question(root, root, &rules, &changes),
-            row_one_refusal(&paths, &rules, Some(&store(&paths))),
-        );
+        let q = offered_as(&paths, None, &rules, Some(&changes), |_| {});
         assert_eq!(q.marked, None);
         assert!(q.rows[0].not_offered.is_some() && q.rows[1].not_offered.is_none());
         let text = q.text.join("\n");
-        assert!(text.contains("and 196 more, in .claude/settings.local.json."));
+        assert!(text.contains("and 196 more exact commands, in .claude/settings.local.json."));
         assert!(text.contains("2 rules were removed."));
         let answer = |i| {
             after(Answer::Row(i))
-                .finish(root, Some(&mut store(&paths)), || {
+                .finish(root, remember(&mut store(&paths), &paths, true), || {
                     accept(&paths, &fs, Some(&rules))
                 })
                 .unwrap()
@@ -2392,5 +2700,296 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         assert_eq!(fs::read(&file).unwrap(), before);
         assert!(matches!(answer(2), Folder::Without));
         assert_eq!(fs::read(&file).unwrap(), before);
+    }
+
+    fn row_one(
+        paths: &ConfigPaths,
+        folder: &Path,
+        store: &mut TrustStore,
+        replace: bool,
+        rules: &FolderRules,
+    ) -> (FirstRun, Option<BTreeSet<Rule>>) {
+        let fs = fusor_config::StdFs::new(&Default::default());
+        let answer = after(Answer::Row(0))
+            .finish(folder, remember(store, paths, replace), || {
+                accept(paths, &fs, Some(rules))
+            })
+            .unwrap();
+        let record = self::store(paths).lookup(folder).rules().cloned();
+        (answer.first_run(folder), record)
+    }
+
+    // Ruling m1: whether the write will work is not guessed at. A read-only trust file
+    // in the person's own directory is replaced by the rename, and a write that fails
+    // says so.
+    #[test]
+    fn a_read_only_trust_file_is_offered_row_1_and_the_outcome_is_said_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, paths, fs) = project();
+        let root = &paths.project_root;
+        let rules = folder_rules(&paths, &fs);
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&paths.fusor_dir)
+            .unwrap();
+        let file = paths.fusor_dir.join("trust.json");
+        fs::write(&file, "{}").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        let q = offered(&paths, &rules);
+        assert_eq!(q.rows[0].not_offered, None);
+        assert_eq!(q.marked, Some(0));
+        let (first, record) = row_one(&paths, root, &mut store(&paths), false, &rules);
+        assert_eq!(first.trust, "remembered");
+        assert_eq!(first.notes, [TrustAnswer::Remember.line(root)]);
+        assert_eq!(record, Some(BTreeSet::new()));
+
+        // A home that cannot be written: still offered, and the answer says what happened.
+        let mut store = store(&paths);
+        store.forget(root).unwrap();
+        fs::remove_file(paths.fusor_dir.join("trust.lock")).unwrap();
+        fs::set_permissions(&paths.fusor_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(offered(&paths, &rules).rows[0].not_offered, None);
+        let (first, record) = row_one(&paths, root, &mut store, false, &rules);
+        fs::set_permissions(&paths.fusor_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // Root writes where the mode says no one may.
+        if record.is_some() {
+            assert_eq!((me(), first.trust.as_str()), (0, "remembered"));
+        } else {
+            assert_eq!(first.trust, "this session");
+            let lock = paths.fusor_dir.join("trust.lock");
+            assert_eq!(
+                first.notes,
+                [
+                    format!(
+                        "Not remembered: {}: Permission denied (os error 13).",
+                        lock.display()
+                    ),
+                    TrustAnswer::Session.line(root),
+                ]
+            );
+        }
+    }
+
+    // Ruling M2: what is recorded is the folder the question drew, or nothing.
+    #[test]
+    fn a_folder_swapped_while_the_question_was_up_is_not_remembered() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let changed = |root: &Path| {
+            [
+                "Not remembered: this folder changed while the question was up.".to_owned(),
+                TrustAnswer::Session.line(root),
+            ]
+        };
+        let trust_file = |paths: &ConfigPaths| fs::read(paths.fusor_dir.join("trust.json")).ok();
+
+        // The project is moved away and a link to another repository takes its path.
+        let (_dir, paths, fs) = project();
+        let root = paths.project_root.clone();
+        let other = paths.home.join("other");
+        fs::create_dir_all(other.join(".claude")).unwrap();
+        fs::write(other.join(LOCAL), READ).unwrap();
+        let rules = folder_rules(&paths, &fs);
+        assert_eq!(offered(&paths, &rules).marked, Some(0));
+        fs::rename(&root, paths.home.join("moved")).unwrap();
+        symlink(&other, &root).unwrap();
+        let mut asking = store(&paths);
+        let (first, _) = row_one(&paths, &root, &mut asking, false, &rules);
+        assert_eq!(first.trust, "this session");
+        assert_eq!(first.notes, changed(&root));
+        assert_eq!(trust_file(&paths), None);
+        assert!(store(&paths).lookup(&other).rules().is_none());
+
+        // The launch's own path was a link, and now leads to the other repository.
+        let (_dir, mut paths, fs) = project();
+        let root = paths.project_root.clone();
+        let other = paths.home.join("other");
+        fs::create_dir(&other).unwrap();
+        let link = paths.home.join("link");
+        symlink(&root, &link).unwrap();
+        paths.project_root = link.clone();
+        let rules = folder_rules(&paths, &fs);
+        fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        let (first, _) = row_one(&paths, &root, &mut store(&paths), false, &rules);
+        assert_eq!(first.notes, changed(&root));
+        assert_eq!(trust_file(&paths), None);
+
+        // The same folder, opened to everyone while the question was up; then one that
+        // became another user's, as far as this process is told.
+        let (_dir, paths, fs) = project();
+        let root = paths.project_root.clone();
+        let rules = folder_rules(&paths, &fs);
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+        let (first, _) = row_one(&paths, &root, &mut store(&paths), false, &rules);
+        assert_eq!(first.notes, changed(&root));
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut asking = store(&paths);
+        let another = Remember {
+            store: &mut asking,
+            launched: &root,
+            euid: me() + 1,
+            replace: false,
+        };
+        let answer = after(Answer::Row(0))
+            .finish(&root, Some(another), || accept(&paths, &fs, Some(&rules)))
+            .unwrap();
+        assert_eq!(answer.first_run(&root).notes, changed(&root));
+        assert_eq!(trust_file(&paths), None);
+
+        // Nothing changed: the record is under the path drawn, letter for letter.
+        let (first, record) = row_one(&paths, &root, &mut store(&paths), false, &rules);
+        assert_eq!(first.trust, "remembered");
+        assert_eq!(record, Some(BTreeSet::new()));
+        let doc: serde_json::Value = serde_json::from_slice(&trust_file(&paths).unwrap()).unwrap();
+        let keys: Vec<_> = doc["folders"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, [root.to_str().unwrap()]);
+    }
+
+    // Ruling J1.
+    #[test]
+    fn row_1_of_the_change_question_does_not_bring_back_a_folder_forgotten_meanwhile() {
+        let (_dir, paths, fs) = project();
+        let root = paths.project_root.clone();
+        save(&paths, &rules_in("{}"));
+        fs::write(root.join(LOCAL), READ).unwrap();
+        let (rules, _) = changed(&paths, &fs);
+        let mut asking = store(&paths);
+        // `fusor trust --forget` in another terminal.
+        assert!(store(&paths).forget(&root).unwrap().removed);
+        let before = fs::read(paths.fusor_dir.join("trust.json")).unwrap();
+        let (first, record) = row_one(&paths, &root, &mut asking, true, &rules);
+        assert_eq!(first.trust, "this session");
+        assert_eq!(
+            first.notes,
+            [
+                "Not remembered: this folder was forgotten while the question was up.".to_owned(),
+                TrustAnswer::Session.line(&root),
+            ]
+        );
+        assert_eq!(record, None);
+        assert_eq!(
+            fs::read(paths.fusor_dir.join("trust.json")).unwrap(),
+            before
+        );
+        // The first question's row 1 makes the record of a folder never remembered.
+        let (first, record) = row_one(&paths, &root, &mut asking, false, &rules);
+        assert_eq!(first.trust, "remembered");
+        assert_eq!(record, Some(rules.counted()));
+    }
+
+    // Ruling m3: the record is narrowed under the path it is stored under.
+    #[test]
+    fn the_launch_check_narrows_the_record_of_a_folder_reached_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let (_dir, mut paths, fs) = project();
+        let root = paths.project_root.clone();
+        save(
+            &paths,
+            &rules_in(r#"{"permissions":{"allow":["Read","Bash"]}}"#),
+        );
+        fs::write(root.join(LOCAL), READ).unwrap();
+        let link = paths.home.join("link");
+        symlink(&root, &link).unwrap();
+        paths.project_root = link;
+        let t = ready(chat(&paths, &fs));
+        assert_eq!(t.accepted.unwrap().rules, rules_in(READ).counted());
+        assert_eq!(
+            store(&paths).lookup(&root).rules(),
+            Some(&rules_in(READ).counted())
+        );
+    }
+
+    /// Forgets the folder, as another process would, when the launch check reads it.
+    struct Forgetting<'a>(&'a ConfigPaths, std::cell::Cell<bool>);
+
+    impl ReadFs for Forgetting<'_> {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            if !self.1.replace(true) {
+                let root = &self.0.project_root;
+                assert!(store(self.0).forget(root).unwrap().removed);
+            }
+            fs::read(path)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            path.exists()
+        }
+        fn read_dir(&self, _: &Path) -> io::Result<Vec<PathBuf>> {
+            unreachable!()
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            path.canonicalize()
+        }
+    }
+
+    // Ruling m3: the launch check's write is `narrow`, which only removes.
+    #[test]
+    fn a_folder_forgotten_between_the_lookup_and_the_narrowing_stays_forgotten() {
+        let (_dir, paths, _) = project();
+        let root = &paths.project_root;
+        save(
+            &paths,
+            &rules_in(r#"{"permissions":{"allow":["Read","Bash"]}}"#),
+        );
+        fs::write(root.join(LOCAL), READ).unwrap();
+        let forgetting = Forgetting(&paths, std::cell::Cell::new(false));
+        // This launch goes on with what it found; the next one asks.
+        let t = ready(chat(&paths, &forgetting));
+        assert!(forgetting.1.get());
+        assert_eq!(t.accepted.unwrap().rules, rules_in(READ).counted());
+        let doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.fusor_dir.join("trust.json")).unwrap()).unwrap();
+        assert_eq!(doc.get("folders"), None, "{doc}");
+        assert!(matches!(chat(&paths, &paths_fs()), Check::First));
+    }
+
+    fn paths_fs() -> fusor_config::StdFs {
+        fusor_config::StdFs::new(&Default::default())
+    }
+
+    // Ruling m4: in the home directory `fusor trust` and `--trust` are refused, so the
+    // line names neither.
+    #[test]
+    fn print_mode_in_a_folder_too_broad_to_trust_names_only_what_works() {
+        let home = Path::new("/Users/you");
+        let line = not_trusted_line(home, true);
+        assert_eq!(
+            line,
+            "fusor: /Users/you is not trusted, and -p never asks. Fusor never trusts /Users/you \
+             itself, since that would cover everything below it. Pass --no-trust to run without \
+             the folder's files, or start fusor in a project folder."
+        );
+        assert!(!line.contains("fusor trust") && !line.contains("pass --trust"));
+        assert_eq!(
+            not_trusted_line(&home.join("src/app"), false),
+            "fusor: /Users/you/src/app is not trusted, and -p never asks. Run fusor trust once, \
+             or pass --trust for this run, or --no-trust to run without the folder's files."
+        );
+    }
+
+    // A cut row that holds a wildcard says so: the wildcard may be in the part not shown.
+    #[test]
+    fn a_cut_rule_with_a_wildcard_is_not_mistaken_for_a_cut_exact_command() {
+        let long = "a".repeat(90);
+        let q = with_allow(&[
+            format!("Bash({long} *)"),
+            format!("Bash({long} b)"),
+            format!("Bash({long} *cd)"),
+            "Bash(ls *)".into(),
+        ]);
+        let text = q.text.join("\n");
+        let cut = format!("Bash({}…", "a".repeat(75));
+        // Broad rules are drawn first; two cut differently are still told apart.
+        assert!(
+            text.contains(&format!("{cut} (+18 more, with a wildcard)")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{cut} (+20 more, with a wildcard)")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("{cut} (+18 more) ")), "{text}");
+        // A rule shown whole needs no note: its wildcard is on screen.
+        assert!(text.contains("  allow rule        Bash(ls *)  "), "{text}");
+        assert_eq!(text.matches("with a wildcard").count(), 2);
     }
 }

@@ -297,7 +297,11 @@ fn thirty_wildcard_rules_are_all_drawn_once_the_window_is_tall_enough() {
             && screen.contains("allow rule        Edit(src) ")
             && (0..30).all(|i| screen.contains(&format!("Bash(tool{i:02} *)")))
     });
-    assert!(!rig.screen().contains(" more, in "), "{}", rig.screen());
+    assert!(
+        !rig.screen().contains(" more exact command"),
+        "{}",
+        rig.screen()
+    );
     assert!(!rig.screen().contains('❯'), "{}", rig.screen());
     rig.wait_for("active keys", |r| {
         !r.screen().contains("keys active in a moment")
@@ -397,7 +401,7 @@ fn five_harmless_rules_do_not_hide_a_mode_or_a_broad_rule_on_a_real_terminal() {
             "  allow rule        Bash(ls)                     .claude/settings.json",
             "  allow rule        Bash(pwd)                    .claude/settings.json",
             "  allow rule        Bash(date)                   .claude/settings.json",
-            "  and 2 more, in .claude/settings.json. Read that file before you answer.",
+            "  and 2 more exact commands, in .claude/settings.json. Read it first.",
         ],
         "{screen}"
     );
@@ -551,13 +555,27 @@ fn resizing_the_trust_question_wraps_then_restores_the_whole_list() {
     assert_quit(&mut rig);
 }
 
+/// The folder's path as the question draws it in a window `cols` wide: two spaces, then
+/// the path, broken where the room ends and indented the same on every line it takes. A
+/// temporary directory can be long, and its path has no space to break at.
+fn path_lines(path: &Path, cols: u16) -> String {
+    let path: Vec<char> = path.display().to_string().chars().collect();
+    assert!(!path.contains(&' '), "the rig's path wraps at a space");
+    let lines: Vec<String> = path
+        .chunks(usize::from(cols) - 2)
+        .map(|line| format!("  {}", line.iter().collect::<String>()))
+        .collect();
+    lines.join("\n")
+}
+
 /// The whole question, intro included, once each, in the rig's window.
 fn whole_question(r: &Rig) -> bool {
     let screen = r.trimmed_screen();
-    let path = format!("  {}", r.project.display());
+    let (_, cols) = r.parser.screen().size();
+    let path = format!("\n\n{}\n\n", path_lines(&r.project, cols.get()));
     let once = |text: &str| screen.matches(text).count() == 1;
     once(QUESTION)
-        && screen.lines().filter(|line| *line == path).count() == 1
+        && once(&path)
         && once("command and set no permission mode today.")
         && once("1. Yes, trust this folder (remembered)")
         && once("2. Yes, for this session only")
@@ -606,12 +624,12 @@ fn narrowing_then_widening_the_window_leaves_one_copy_of_the_question() {
     rig.wait_for("the question at 70 columns", |r| {
         // The paragraph's lines are longer than 70 columns, so they wrap.
         r.trimmed_screen().contains(
-            "Fusor will load this folder's instruction files, including ones added\nlater,",
+            "Fusor will load this folder's instruction files, including ones added\nor\nchanged later,",
         ) && r.trimmed_screen().matches(QUESTION).count() == 1
     });
     rig.resize(80, 24);
     rig.wait_for("the paragraph unwrapped", |r| {
-        !r.trimmed_screen().contains("added\nlater,")
+        !r.trimmed_screen().contains("added\nor")
     });
     rig.send("\x1b[B");
     rig.see("❯ 2. Yes, for this session only");
@@ -709,7 +727,8 @@ fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
         FOOTER,
     );
     let shown = "a?[31mRED??b?c?d?e";
-    let flat = rig.trimmed_screen().replace('\n', "");
+    // The path takes several lines, each indented like the first, wherever it breaks.
+    let flat = rig.trimmed_screen().replace("\n  ", "");
     assert_eq!(flat.matches(shown).count(), 2, "{}", rig.screen());
     rig.send("2");
     rig.see("❯ 2. Yes, for this session only");
@@ -1325,4 +1344,159 @@ fn two_enters_start_a_fresh_repository_and_neither_is_asked_again() {
         }
         again.quit();
     }
+}
+
+// The row that remembers is not offered for a folder anyone can write, on the path the
+// binary takes: the reason is drawn, the mark starts on row 2 and no key moves it to
+// row 1, and Enter trusts for the session and writes no trust file.
+#[test]
+fn a_folder_anyone_can_write_is_not_offered_the_remembered_row_on_a_real_terminal() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    fs::set_permissions(&project, fs::Permissions::from_mode(0o777)).unwrap();
+    let env = [KEY, ACTIVE, ("FUSOR_RIG_ASK_BURST_MS", "0")];
+    let mut rig = Rig::bare(home, &project, &[], &env, FOOTER);
+    rig.see("not offered: anyone can write to this folder");
+    rig.see("❯ 2. Yes, for this session only");
+    let rows = |r: &Rig| {
+        let screen = r.trimmed_screen();
+        assert!(
+            screen.contains(
+                "  1. Yes, trust this folder (remembered)\n     not offered: anyone can write to this folder\n❯ 2. Yes, for this session only\n"
+            ),
+            "{screen}"
+        );
+        assert_eq!(screen.matches('❯').count(), 1, "{screen}");
+    };
+    rows(&rig);
+    // Down and back, so the next keys are known to have been read: `1` and Up then
+    // leave the mark where it is.
+    for key in ["1", "\x1b[A", "\x1b[B"] {
+        rig.send(key);
+        rig.settle(Duration::from_millis(150));
+    }
+    rig.see("❯ 3. No, start without this folder's files");
+    for key in ["\x1b[A", "\x1b[A", "1"] {
+        rig.send(key);
+        rig.settle(Duration::from_millis(150));
+        rows(&rig);
+    }
+    rig.send("\r");
+    rig.see("ready (");
+    let line = format!("Trusted {} for this session.", project.display());
+    assert!(rig.output.contains(&line), "{}", rig.output);
+    for never in ["Not remembered", "Fusor asks again only", "Saving"] {
+        assert!(!rig.output.contains(never), "{}", rig.output);
+    }
+    rig.send("/status\r");
+    rig.see("trust: this session");
+    rig.quit();
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+    assert!(!rig.home.path().join(".fusor/trust.lock").exists());
+}
+
+// The project is swapped for a link to another folder while the question is up. The
+// answer records nothing: not the path on screen, which is no longer that folder, and
+// not the folder it leads to now, which nobody was asked about.
+#[test]
+fn a_project_swapped_for_a_link_while_the_question_is_up_is_not_remembered() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let other = project.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    let mut rig = Rig::bare(home, &project, &[], &[KEY, ACTIVE], FOOTER);
+    rig.see(YES);
+    fs::rename(&project, project.with_file_name("moved")).unwrap();
+    std::os::unix::fs::symlink(&other, &project).unwrap();
+    rig.send("\r");
+    rig.wait_for("the answer's lines", |r| {
+        r.output.contains("for this session.")
+    });
+    let said = format!(
+        "Not remembered: this folder changed while the question was up.\r\nTrusted {} for this session.",
+        project.display()
+    );
+    assert!(rig.output.contains(&said), "{}", rig.output);
+    assert!(
+        !rig.output.contains("Fusor asks again only"),
+        "{}",
+        rig.output
+    );
+    // The launch then finds itself in a folder nobody was asked about, and stops.
+    rig.wait_for_exit(3);
+    let moved = project.with_file_name("moved");
+    let stop = format!("fusor: {} is not trusted, so", moved.display());
+    assert!(rig.output.contains(&stop), "{}", rig.output);
+    assert!(!rig.output.contains("ready ("), "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+    assert!(!rig.home.path().join(".fusor/sessions").exists());
+}
+
+// The write waits for the trust lock, up to five seconds. The screen says so while it
+// waits, and the line is gone when the result is said.
+#[test]
+fn a_remembered_answer_that_waits_for_the_lock_says_saving() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    let lock = fs::File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(home.path().join(".fusor/trust.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut rig = Rig::bare(home, &project, &[], &[KEY, ACTIVE], FOOTER);
+    rig.see(YES);
+    rig.send("\r");
+    rig.see("Saving…");
+    rig.settle(Duration::from_millis(400));
+    assert!(rig.screen().contains("Saving…"), "{}", rig.screen());
+    assert!(!rig.output.contains("Trusted"), "{}", rig.output);
+    assert!(!rig.home.path().join(".fusor/trust.json").exists());
+    lock.unlock().unwrap();
+    rig.see("ready (");
+    // The line is erased before the result is printed.
+    let trusted = format!(
+        "Saving…\r\x1b[2KTrusted {}. Fusor asks again",
+        project.display()
+    );
+    assert!(rig.output.contains(&trusted), "{:?}", rig.output);
+    assert!(!rig.screen().contains("Saving"), "{}", rig.screen());
+    rig.quit();
+    assert!(rig.home.path().join(".fusor/trust.json").exists());
+}
+
+// A launch that cannot ask, with a trust file that cannot be loaded: `fusor trust`
+// cannot write while the file is broken, so it is not what the launch says to run.
+#[test]
+fn a_launch_that_cannot_ask_with_a_broken_trust_file_says_how_to_run_once() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project").canonicalize().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let file = home.path().join(".fusor/trust.json");
+    fs::write(&file, "{bad").unwrap();
+    // Whatever the umask: a file others can write is refused before it is parsed.
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut rig = Rig::bare(home, &project, &[], &[KEY, ("TERM", "dumb")], "To run once");
+    rig.wait_for_exit(3);
+    never_asked(&rig);
+    let lines: Vec<_> = rig.output.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", rig.output);
+    assert!(
+        lines[0].starts_with(&format!(
+            "fusor: {} is corrupt, so nothing is trusted",
+            file.display()
+        )),
+        "{}",
+        rig.output
+    );
+    assert!(lines[1].starts_with("Fix the JSON in "), "{}", rig.output);
+    assert_eq!(
+        lines[2],
+        "To run once without it, pass --trust, or pass --no-trust to start without this folder's files."
+    );
+    assert!(!rig.output.contains("is not trusted, so"), "{}", rig.output);
+    assert_eq!(fs::read_to_string(file).unwrap(), "{bad");
 }

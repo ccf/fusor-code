@@ -146,6 +146,23 @@ fn a_cut_rule_never_looks_whole() {
 }
 
 #[test]
+fn a_note_is_written_only_in_the_marker_of_a_cut_rule() {
+    let whole = format!("Bash({})", "a".repeat(74));
+    let note = ", with a wildcard";
+    assert_eq!(shown_rule_noting(&whole, note), whole);
+    assert_eq!(shown_rule_noting("Bash(ls *)", note), "Bash(ls *)");
+    let (a, b) = (format!("{whole} *"), format!("{whole} * x"));
+    assert_eq!(
+        shown_rule_noting(&a, note),
+        format!("{whole}… (+2 more, with a wildcard)")
+    );
+    // Two rules cut differently are still told apart, and from the same rule unnoted.
+    assert_ne!(shown_rule_noting(&a, note), shown_rule_noting(&b, note));
+    assert_ne!(shown_rule_noting(&a, note), shown_rule(&a));
+    assert_eq!(shown_rule_noting(&a, ""), shown_rule(&a));
+}
+
+#[test]
 fn a_rule_shows_at_most_one_combining_mark_per_character() {
     assert_eq!(shown_rule("e\u{301}x"), "e\u{301}x");
     assert_eq!(shown_rule("e\u{301}\u{302}\u{303}x"), "e\u{301}??x");
