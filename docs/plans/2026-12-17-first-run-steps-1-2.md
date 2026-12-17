@@ -193,7 +193,7 @@ The spec's list "Proposed with this spec, awaiting the owner" is not answered. E
 - **D1. The reader lives in `crates/fusor-tui/src/ask.rs`** and draws as `resume::pick` does: an inline viewport on stdout, keys from `Input`. Reason: one terminal owner and one input queue for the process; a second reader of stdin would race the first.
 - **D2. The question's text is printed first, as plain lines, and only the rows and the footer are the live region.** The text stays in the scrollback. The live region is erased at the answer and one line says what was chosen. Reason: a long question must not be cut by a short window, and the rules a person accepted stay readable above.
 - **D3. A key takes effect only after 50 milliseconds with no other input.** The reader holds each key. Any event that arrives within 50 milliseconds of it voids both. Reason: it is the only way to make "keys that arrive together do nothing" true of the first key of a burst too.
-- **D4. The pause is measured when Fusor receives the key.** A reader that the machine starves for more than a second could hand over a key pressed earlier. More than a second of delay on the line, as over a slow remote shell, does the same: a key pressed before the person saw the question can arrive after the pause. The typed-ahead drain and the burst rule still cover it unless it is one key alone. Reason: the kernel does not stamp keys. Noted, not fixed. **The pause starts again at every key that arrives inside it,** as the chat's prompts do, so it ends only after a second with no key. A held key and a line typed across the draw therefore answer nothing. **A repeat event never answers** and starts the pause again whenever it comes; only a press can be held or applied. **Rows first shown by a resize** (a window too short or too narrow at the first draw, and grown later) get the pause again, and a key held from before is dropped.
+- **D4. The pause is measured when Fusor receives the key.** A reader that the machine starves for more than a second could hand over a key pressed earlier. More than a second of delay on the line, as over a slow remote shell, does the same: a key pressed before the person saw the question can arrive after the pause. The typed-ahead drain and the burst rule still cover it unless it is one key alone. Reason: the kernel does not stamp keys. Noted, not fixed. **The pause starts again at every key that arrives inside it,** as the chat's prompts do, so it ends only after a second with no key. A held key and a line typed across the draw therefore answer nothing. **A repeat event never answers** and starts the pause again whenever it comes; only a press can be held or applied. **A paste** starts the pause again whenever it comes, as a repeat does. **Rows first shown by a resize** (a window too short or too narrow at the first draw, and grown later) get the pause again, and a key held from before is dropped.
 - **D5. When the window is too short for the rows, no answer is taken.** The live region says `Make the window taller to answer.` Esc and Ctrl+C still work. Reason: a row the person cannot see must not be chosen.
 - **D6. The question grows a row at a time, and its rows are always numbered from 1.** Two rows in 1b-2, three from 1b-3, the spec's four from 1c-2. Reason: correction 5; a gap in the numbers would be a puzzle, and no release is cut before 1c-2.
 - **D7. The lines a trust question leaves are printed on stderr and also shown as the chat's first notes.** Reason: the chat's first screen pushes what is above it into the scrollback (`lib.rs:412` to `421`), and a person should still see that the session runs without the folder's files. Lane A's lines (the lead alone, a saved default) are printed on stderr only, and `/status` gives the reason delegation is off; that keeps the lanes apart.
@@ -267,6 +267,7 @@ pub struct Row {
     /// A second line under the label, indented.
     pub detail: Option<String>,
     /// Why the row cannot be taken. The row is drawn dim and the mark cannot rest on it.
+    /// The reason is drawn on its own line under the label.
     pub not_offered: Option<String>,
 }
 pub enum Answer { Row(usize), Esc, Interrupt }
@@ -278,8 +279,13 @@ impl Asking {
     pub fn new(question: Question, drawn: Instant) -> Self;
     pub fn on_event(&mut self, event: &Event, now: Instant) -> Step;
     pub fn on_tick(&mut self, now: Instant) -> Step;
-    /// Whether a window of this size shows every line whole.
+    /// How many lines the question takes when it is wrapped to this width.
+    pub fn height(&self, width: u16) -> u16;
+    /// Whether a window of this size shows every wrapped line.
     pub fn fits(&self, width: u16, height: u16) -> bool;
+    /// Whether keys still wait, and the same as a setter that says a redraw is due.
+    pub fn waiting(&self, now: Instant) -> bool;
+    pub fn mark_waiting(&mut self, now: Instant) -> bool;
     pub fn lines(&self, fits: bool) -> Vec<Line<'static>>;
     /// Called after each draw: rows that a draw has just shown for the first time since
     /// they were hidden get a pause of their own.
@@ -297,9 +303,9 @@ pub async fn ask(question: Question, input: &mut Input) -> std::io::Result<Answe
 2. It prints `question.text` and a blank line to stdout, in cooked mode.
 3. It calls `crate::enter()`: raw mode, bracketed paste on, and the panic hook that restores the terminal.
 4. **It throws away input that was waiting,** before it makes the viewport. While `fusor_tools::poll_input(&stdin, Duration::ZERO)` says there is input, it reads up to 1,024 bytes from file descriptor 0 and drops them. The reader thread is not running then: it starts at the first `input.events()`, and between questions it is paused. A reader that is still leaving a read is waited for, up to `READER_WAIT`, the bound a chat uses when it lets go of input; after that the drain fails and so does `ask`. The drain comes first because making an inline viewport asks the terminal where the cursor is, and that read may take waiting bytes itself.
-5. It makes an inline viewport as tall as the rows, their detail lines, one blank line and the footer, and draws. Each draw asks `Asking::fits` with the size of the area it has. The rows fit only when the window is tall enough for all of them and wide enough for every line: the label, the detail, the reason a row is not offered, and the footer. A window that is too short gets `Make the window taller to answer.`, and one that is too narrow gets `Make the window wider to answer.`
+5. It makes an inline viewport as tall as the question is when wrapped to the window's width (`Asking::height`), and draws. Each draw asks `Asking::fits` with the size of the area it has. When the window's width changes, the wrapped line count can change with it, and the viewport is made again at the old one's top. A window with too few rows for every wrapped line gets `Make the window taller to answer.` A window under 40 columns gets `Make the window wider to answer.`
 6. It takes the time of the first draw as the start of the pause. Only then does it call `input.events()`. After every later draw it calls `settle` with the time.
-7. It loops on three things: the next event, a 10 millisecond tick while a key is held, and the 100 millisecond check of the window's size that `pick` makes (`resume.rs:606`, `632`). It redraws on `Step::Redraw`.
+7. It loops on three things: the next event, a 10 millisecond tick while a key is held or the footer says keys wait, and the 100 millisecond check of the window's size that `pick` makes (`resume.rs:606`, `632`). It redraws on `Step::Redraw`, and when `mark_waiting` says the footer's words changed.
 8. At `Done`, or at an error, or at the end of the stream, it erases the live region as `pick` does (`resume.rs:637` to `642`) and calls `crate::leave(false)`. It leaves on every path out of the function: a guard value made before `enter` calls `leave` when it is dropped. That covers a return, an error, and a caller that drops the future before it ends: raw mode goes off, bracketed paste goes off and the cursor is shown.
 
 **The rules `Asking` keeps.** They hold for every question.
@@ -310,7 +316,7 @@ pub async fn ask(question: Question, input: &mut Input) -> std::io::Result<Answe
 | A key release | Nothing at all. It does not void a held key, does not count as the event before the next key, and does not restart the pause |
 | A key inside the pause | Nothing. **The pause starts again from that key.** The pause first runs for `PAUSE` from the draw |
 | A repeat event (`KeyEventKind::Repeat`), at any time | Nothing. The pause starts again |
-| A paste | Nothing. It voids a held key |
+| A paste | Nothing. It voids a held key. **The pause starts again from the paste,** whenever it comes, inside the pause or long after it |
 | A key that arrives less than 50 milliseconds after the last event | Nothing. It voids a held key |
 | Any other key press | It is held. `on_tick` applies it once 50 milliseconds pass with no other event |
 | A resize | `Redraw` |
@@ -318,12 +324,22 @@ pub async fn ask(question: Question, input: &mut Input) -> std::io::Result<Answe
 
 **The pause is a quiet second, not a fixed one.** The chat's own prompts work this way (`crates/fusor-tui/src/app.rs:213` to `216`): every key restarts the wait, a swallowed one too. So a held Enter that repeats every 90 milliseconds answers nothing however long it is held, and a line typed blind across the draw, ending in Enter, answers nothing. Only a key press that comes after a second with no key can be held and applied. Once that second has passed, the keys that follow count as they come: a move, then Enter, is two keys and no second wait. Only an event of kind `Press` is ever held: a terminal that reports repeats sends them as `Repeat`, and a repeat is a held key by definition.
 
-A held key, once applied: Up and Down move the mark over the rows that are offered; from no mark, Down goes to the first offered row and Up to the last. A digit moves the mark to its row if that row is offered, and chooses nothing. Enter gives `Done(Row(marked))`; with no row marked it does nothing. Esc gives `Done(Esc)`. A letter does nothing. When `fits` is false only Esc and Ctrl+C do anything. `fits` is false when the window is too short for the rows or too narrow for any line, so no answer is taken while any line is clipped. Rows that a resize shows for the first time are new to the person, so they get the pause again.
+A held key, once applied: Up and Down move the mark over the rows that are offered; from no mark, Down goes to the first offered row and Up to the last. A digit moves the mark to its row if that row is offered, and chooses nothing. Enter gives `Done(Row(marked))`; with no row marked it does nothing. Esc gives `Done(Esc)`. A letter does nothing. When `fits` is false only Esc and Ctrl+C do anything. Rows that a resize shows for the first time are new to the person, so they get the pause again.
+
+**The reader wraps, and never clips.** A question must be answerable in a window of 80 columns, and a row can carry a reason of 126 columns.
+
+- A line wider than the window is wrapped at its last space, by display width, so a wide character counts as two columns. The space at a break is not drawn. A word wider than the room is broken where the room ends. Nothing else is dropped.
+- A row's label starts after the mark and the number (`❯ 1. `). Its continuation lines start at the label's text column. The reason a row is not offered has a line of its own under the label, at that column, and so has the detail. The footer wraps from the left edge.
+- `fits` counts the wrapped lines. It is false when the window has fewer rows than they need, so no answer is taken unless every wrapped line is on screen.
+- The floor is 40 columns. Below it the question is not drawn, and the one line is `Make the window wider to answer.` Wrapped that hard the rows could not be read. At 40 columns and more, width alone never refuses an answer.
+
+**The footer says when keys wait.** While the pause is running the footer is drawn dim and starts with `keys active in a moment · `, the words the chat's own prompts use for their wait. When the quiet second ends, a tick redraws the footer as the caller wrote it. A key or a paste that starts the pause again brings the words back. So a person who taps Enter twice in a second sees why nothing happened. The height is counted with the longer footer, so it does not change when the wait ends.
 
 So in a folder with rules the least that trusts it is a move, then Enter, each on its own, after the rules were on screen for a second in which no key came.
 
 **How it is tested without flakiness.**
 
+- **Each later part asserts that its own question fits 80 columns by 24 rows:** `Asking::fits(80, 24)` on the question it builds, with its longest reason and label.
 - **Unit tests drive `Asking` with instants they make up.** No test sleeps and no test opens a terminal. The clock is the `now` argument. The key source is the events the test passes.
 - **A few tests use a real pty,** through the rig. **No pty test waits a fixed time before a key that must count.** Each waits on what the screen shows: it sends a key only after the footer is on screen, and sends the next key only after the redraw shows what the last one did (the mark on its new row).
 - **Two rig-only variables set the two times.** They are read only in a build with the `test-rig` feature and debug assertions, as `FUSOR_RIG_STALL_READER` is (`lib.rs:253` to `256`): `FUSOR_RIG_ASK_PAUSE_MS` and `FUSOR_RIG_ASK_BURST_MS`.
@@ -362,7 +378,7 @@ impl Prechat {
 ```
 
 - **One listener for the whole time before a chat.** Tokio's handler for a signal stays installed for the life of the process once any listener is made. So from the first question on, a signal that nothing is waiting for would be swallowed. `Prechat::new` therefore starts one task that waits for SIGINT and SIGTERM. While the pre-chat state is armed, that task calls `fusor_tui::restore_terminal()`, puts back the terminal settings saved in `new`, and exits the process with 130. This is what the second signal does in a chat today (`headless.rs:1214` to `1218`). It covers every gap: a question, a hidden key prompt, a key's test over the network, git's one call, and the plain code between them.
-- **Armed and handed over.** The state is armed from `new`. `prepare_resuming` calls `hand_over` on the line after `cancel_on_signals` succeeds (`launch.rs:523`), when the chat's own handler has taken over. If `cancel_on_signals` fails, the listener is still armed for the error exit. No session exists before that line, so an exit there loses nothing. **Nothing takes the listener back when a chat ends.** After `fusor_tui::run` returns, `chat` still ends the run, prints what was held and finishes the plan, which may wait for a sign-in refresh. The chat's handler keeps the signals through all of that, exactly as before this part: one signal there only cancels, the summary is printed and the chat's exit code stands. `tui_cmd::run` calls `take_back` in its loop only when another launch follows, after `chat` has returned, so the picker and the next launch of `/clear` and `/resume` are covered again. After the last chat it is never called.
+- **Armed and handed over.** The state is armed from `new`. `prepare_resuming` calls `hand_over` on the line after `cancel_on_signals` succeeds (`launch.rs:523`), when the chat's own handler has taken over. If `cancel_on_signals` fails, the listener is still armed for the error exit. No session exists before that line, so an exit there loses nothing. **Nothing takes the listener back when a chat ends.** After `fusor_tui::run` returns, `chat` still ends the run, prints what was held and finishes the plan, which may wait for a sign-in refresh. The chat's handler keeps the signals through all of that, exactly as before this part: one signal there only cancels, the summary is printed and the chat's exit code stands. `tui_cmd::run` calls `take_back` in its loop only when another launch follows, after `chat` has returned, so the picker and the next launch of `/clear` and `/resume` are covered again. After the last chat it is never called. When the picker that `/resume` opens is cancelled, or has nothing to offer, the program ends with no further launch, so `run` calls `hand_over` before it leaves the loop: a signal during that exit does what it did before this part, and the exit code stands.
 - **The saved settings.** `new` reads the terminal's settings with `rustix::termios::tcgetattr` on stdin. The listener's task and `cooked` put them back with `tcsetattr`. This is what a hidden prompt needs: it turns echo off, and `restore_terminal` only undoes raw mode. `crates/fusor-code/Cargo.toml` gains the `termios` feature on its `rustix` line. `rustix` is already in the lock file, and a feature adds no line to it. If the feature needs a crate the lock lacks, stop and tell the lead.
 - **Typed-ahead input before a cooked prompt.** `cooked` calls `tcflush` on stdin for the input queue before it runs its work. So a second Enter pressed after the trust answer cannot skip the first key prompt.
 - **Ctrl+C at a question** is a key in raw mode, so `ask` returns `Interrupt` and the caller says what the question's Quit row says. A SIGINT or SIGTERM from outside is the listener's.
@@ -879,7 +895,7 @@ The question. `--fusion`, `fusions` and `/model save` (live-pairing step 4). Any
 | File | Change |
 | --- | --- |
 | `crates/fusor-tui/src/ask.rs` (new) | `shown_safely`, `shown_rule`, `Question`, `Row`, `Answer`, `Asking`, `Step`, `ask`. |
-| `crates/fusor-tui/src/ask/tests.rs` (new) | 37 tests. |
+| `crates/fusor-tui/src/ask/tests.rs` (new) | 44 tests. |
 | `crates/fusor-tui/src/lib.rs` | `pub mod ask;` and the exports. |
 | `crates/fusor-code/src/prechat.rs` (new) | `Prechat`, `Asker`. |
 | `crates/fusor-code/src/main.rs` | `mod prechat;`. |
@@ -888,7 +904,7 @@ The question. `--fusion`, `fusions` and `/model save` (live-pairing step 4). Any
 | `crates/fusor-code/src/tui_cmd.rs` | `run` (`40`) makes the `Prechat`; `chat` passes the `Asker` (`213` to `216`); the loop in `run` calls `take_back` when another launch follows. |
 | `crates/fusor-code/src/headless.rs` | `run` passes `None` (`487`). |
 | `crates/fusor-tui/tests/terminal.rs` | `Rig::bare`; two lines that name the files below as modules. |
-| `crates/fusor-tui/tests/terminal/trust.rs` (new) | Four tests. Lane B's terminal tests go here. |
+| `crates/fusor-tui/tests/terminal/trust.rs` (new) | Five tests. Lane B's terminal tests go here. |
 | `crates/fusor-tui/tests/terminal/models.rs` (new) | A comment only. Lane A's terminal tests go here. |
 
 ### Task 3: the text made safe, and the rules for keys
@@ -917,6 +933,7 @@ Build `shown_safely`, `shown_rule` and `Asking` as "The design the parts share" 
 - `one_press_after_a_quiet_second_still_answers`.
 - `a_paste_answers_nothing`: `Event::Paste("1\r")`: `Wait`.
 - `a_paste_voids_a_key_held_before_it`.
+- `a_paste_starts_a_fresh_quiet_second`: a paste at 300 milliseconds and Enter at 1,050: `Wait`. A paste at 5 seconds and Enter 500 milliseconds later: `Wait`. Enter a full second after the paste: `Done`.
 - `a_burst_of_keys_answers_nothing`: `2` and Enter 10 milliseconds apart, then a tick a second later: `Wait`, and the mark has not moved.
 - `the_first_key_of_a_burst_is_void_too`: Enter, then `x` 49 milliseconds later: no `Done` on any later tick.
 - `two_keys_50_milliseconds_apart_both_count`.
@@ -926,12 +943,18 @@ Build `shown_safely`, `shown_rule` and `Asking` as "The design the parts share" 
 - `ctrl_c_quits_inside_the_pause_and_inside_a_burst`: `Done(Interrupt)` at 10 milliseconds; and again as the second key of a burst.
 - `esc_is_its_own_answer`.
 - `the_mark_cannot_rest_on_a_row_that_is_not_offered`: a first row with `not_offered`: Down from no mark goes to the second; `1` does nothing; Up from the second stays.
-- `a_row_that_is_not_offered_shows_its_reason`: its line ends with the reason and is dim.
+- `a_row_that_is_not_offered_shows_its_reason`: the reason is on its own line under the label, at the label's column, and both lines are dim.
 - `a_detail_line_is_drawn_under_its_row`.
 - `a_window_too_short_takes_no_answer_but_esc_and_ctrl_c`: `lines(false)` says `Make the window taller to answer.`; Enter with a row marked is `Wait`.
 - `a_resize_redraws`.
 - `rows_first_shown_by_a_resize_get_their_own_pause`: `lines(false)`, then `lines(true)`: a key within a second of that draw is `Wait`, and a key held from before is dropped.
-- `a_line_wider_than_the_window_takes_no_answer`: a label, a detail, a reason and a footer, each wider than the window: `fits` is false, the text is `Make the window wider to answer.`, and Enter is `Wait`.
+- `a_row_with_a_long_reason_is_answerable_at_80_columns_and_24_rows`: a reason of 126 columns: `fits(80, 24)` is true, every word is drawn, no line is wider than 80, and Enter is `Done`.
+- `a_wrapped_question_in_too_few_rows_says_taller_and_takes_no_answer`: the same question at 80 columns and 6 rows.
+- `a_long_label_a_detail_and_a_footer_wrap_too`.
+- `a_word_longer_than_the_window_is_broken_and_nothing_is_lost`.
+- `wide_characters_wrap_by_display_width`.
+- `a_window_under_40_columns_says_wider`: `Make the window wider to answer.`, and Enter is `Wait`.
+- `the_footer_says_when_keys_wait`: the footer's line in both states, and when a redraw is due.
 - `the_drain_waits_a_bounded_time_for_the_last_reader`.
 - `dropping_the_question_gives_the_terminal_back`: the guard, with no terminal.
 
@@ -951,6 +974,7 @@ Build "The pre-chat seam": `Prechat`, `Asker`, the four signatures, `hand_over` 
 - `a_bare_fusor_in_an_untrusted_folder_exits_3_on_a_real_terminal` (`terminal/trust.rs`): `Rig::bare` with no flag: exit 3 and today's text. It passes before and after this part. 1b-2 replaces it.
 - `one_interrupt_after_the_last_chat_ends_leaves_its_exit_alone` (`terminal/trust.rs`): a second rig-only variable, `FUSOR_RIG_HOLD_AFTER_CHAT_MS`, makes `chat` wait just after `fusor_tui::run` returns. The test quits the chat, writes byte 3 during the wait, and the exit is 0, as it was before this part. It fails if the listener is taken back when the chat ends.
 - `an_interrupt_before_the_next_chat_exits_130` (`terminal/trust.rs`): `/clear`, then byte 3 while the second launch waits before its chat: exit 130.
+- `one_interrupt_after_the_resume_picker_is_cancelled_leaves_the_exit_alone` (`terminal/trust.rs`): a third rig-only variable, `FUSOR_RIG_HOLD_AT_EXIT_MS`, makes `run` wait after its loop. `/resume`, the picker ends with no session chosen, byte 3 during the wait: exit 0.
 - Every existing test of `terminal.rs` passes unchanged.
 
 ### Verifying 1b-1
