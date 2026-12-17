@@ -37,6 +37,7 @@ pub struct Controls {
     pub lock: Arc<LiveLock>,
     /// The sidekicks' model, when the session delegates.
     pub sidekick: Option<ModelRef>,
+    pub delegation_off: Option<String>,
     pub profile: String,
     pub text: TuiText,
     pub cache_intent: crate::TierChoice,
@@ -482,10 +483,11 @@ fn status(app: &mut App) {
     if s.mode == PermissionMode::Auto {
         lines.push("auto reviewer: not available, asks come to you".into());
     }
-    lines.push(format!(
-        "delegation: {}",
-        if s.delegating { "on" } else { "off" }
-    ));
+    lines.push(match (s.delegating, &ctl.delegation_off) {
+        (true, _) => "delegation: on".into(),
+        (false, Some(reason)) => format!("delegation: off ({reason})"),
+        (false, None) => "delegation: off".into(),
+    });
     lines.push(SANDBOX.into());
     lines.push(format!(
         "code goes to: {}",

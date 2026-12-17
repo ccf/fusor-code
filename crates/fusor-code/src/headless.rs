@@ -96,8 +96,8 @@ impl Display for ModelError {
             Self::NoPairing(e) => e.fmt(f),
             Self::NoSidekick { lead } => write!(
                 f,
-                "{lead} leads, but the keys present give no default sidekick: name one with \
-                 --sidekick-model or the sidekick.model setting"
+                "{lead} leads, but the keys present give no default sidekick. Name one with \
+                 --sidekick-model, or pass --no-delegate to run the lead alone."
             ),
         }
     }
@@ -240,15 +240,6 @@ pub(crate) fn unused_folder_model(
 /// a folder's `model`.
 pub(crate) fn has_price(prices: &Result<PriceTable, String>, model: &ModelRef) -> bool {
     prices.as_ref().is_ok_and(|p| p.require_ref(model).is_ok())
-}
-
-/// Text a folder supplied, with each control character (C0, DEL and C1, so ESC, BEL, CR and
-/// LF too) shown as `?`. To be replaced by the shared `shown_safely` of `fusor-tui` once
-/// the pre-chat seam has merged.
-pub(crate) fn without_controls(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
 }
 
 /// The providers a launch can build so far.
@@ -1566,7 +1557,7 @@ mod tests {
         fn a_folders_text_is_shown_without_control_characters() {
             let hostile = "claude-\u{1b}[31mRED\u{7}\r\nfusor\u{7f}all\u{9b}good\u{85}é";
             assert_eq!(
-                without_controls(hostile),
+                fusor_tui::ask::shown_safely(hostile),
                 "claude-?[31mRED???fusor?all?good?é"
             );
         }

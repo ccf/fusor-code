@@ -64,28 +64,38 @@ fn at(provider: ProviderId, model: &str) -> ModelRef {
 /// with Luna; otherwise an OpenRouter key gives the same pair through OpenRouter; otherwise
 /// an Anthropic key gives Opus 5.5 with Haiku 5.5, labelled [`FALLBACK_LABEL`].
 pub fn default_pairing(available: &BTreeSet<ProviderId>) -> Result<Pairing, NoPairing> {
+    pairings(available)
+        .into_iter()
+        .next()
+        .ok_or_else(|| NoPairing {
+            available: available.clone(),
+        })
+}
+
+/// All the pairs these keys can run, in the order Fusor recommends them.
+pub fn pairings(available: &BTreeSet<ProviderId>) -> Vec<Pairing> {
     let has = |p| available.contains(&p);
+    let mut pairs = Vec::new();
     if has(ProviderId::Anthropic) && has(ProviderId::OpenAi) {
-        Ok(Pairing {
+        pairs.push(Pairing {
             lead: at(ProviderId::Anthropic, LEAD),
             sidekick: at(ProviderId::OpenAi, SIDEKICK),
             label: None,
-        })
-    } else if has(ProviderId::OpenRouter) {
-        Ok(Pairing {
+        });
+    }
+    if has(ProviderId::OpenRouter) {
+        pairs.push(Pairing {
             lead: at(ProviderId::OpenRouter, OPENROUTER_LEAD),
             sidekick: at(ProviderId::OpenRouter, OPENROUTER_SIDEKICK),
             label: None,
-        })
-    } else if has(ProviderId::Anthropic) {
-        Ok(Pairing {
+        });
+    }
+    if has(ProviderId::Anthropic) {
+        pairs.push(Pairing {
             lead: at(ProviderId::Anthropic, LEAD),
             sidekick: at(ProviderId::Anthropic, FALLBACK_SIDEKICK),
             label: Some(FALLBACK_LABEL),
-        })
-    } else {
-        Err(NoPairing {
-            available: available.clone(),
-        })
+        });
     }
+    pairs
 }

@@ -8,6 +8,7 @@ mod credentials;
 mod headless;
 mod land_cmd;
 mod launch;
+mod launch_plan;
 mod output;
 mod prechat;
 mod setup;

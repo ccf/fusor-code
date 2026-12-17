@@ -706,7 +706,8 @@ Two smaller ones stay as they are, each for a stated reason: git's answer about 
 | Remembered by the question, same rules or fewer | Runs. Writes nothing | Exit 2 | 1c-2 |
 | Remembered by the question, a new rule | Exit 3: `fusor: the settings in /path gained rules since you trusted it, and -p never asks. Run fusor there to review them, or pass --trust for this run.` | Exit 2 | 1c-2 |
 | A broken `trust.json` | Exit 3, the error and its fix, as today | Exit 2 | pinned today |
-| No key at all | Exit 2: `fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run fusor setup.` | Exit 2 | 2a-1 |
+| No key at all, no lead named, or a named lead that resolves to no provider with a key | Exit 2: `fusor: no provider key found, and -p never asks. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, or run fusor setup.` | Exit 2 | 2a-1 |
+| No key at all, a named or saved lead at Anthropic, OpenAI or OpenRouter | Exit 2, today's text for that provider's key: ``fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup` `` | Exit 2 | 2a-1 |
 | An OpenAI key alone, nothing named | Exit 2, today's text | Exit 2 | pinned in 2a-1 |
 | A named lead, keys that give no sidekick | Exit 2: `fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.` | Exit 2 | 2a-1 |
 | A model with no key, no price row, or a provider not built | Exit 2, today's text | Exit 2 | pinned in 2a-1 |
@@ -718,6 +719,11 @@ Two smaller ones stay as they are, each for a stated reason: git's answer about 
 - A folder's settings file that is not a regular file, or is over 1 MiB, is reported and applies nothing (1b-2).
 - With `--trust`, a rule that the folder's settings gain during the run is not applied, and new delegation stops (1b-4). A folder trusted by `fusor trust` is not affected.
 - The texts of four stops change and their exit codes do not: not trusted (1c-2), no key, a named lead with no sidekick, and the delegation-off line outside a repository or in one with no commit (2a-1).
+- With no key and a named or saved lead that resolves to Anthropic, OpenAI or OpenRouter, the stop is today's text for that provider's missing key, not the general no-key text (2a-1, the spec's line 30).
+- On stderr only, a lead that cannot run (no key, no price row, a provider not built) is reported before a missing sidekick. Before, a named lead with keys that give no sidekick got the sidekick text first (2a-1).
+- On stderr only, notes that used to precede a stop are not printed when the launch now stops earlier, over the lead's or the sidekick's key or price. There are five: the `opusplan` note, the 1M-context note, the folder-mode origin line (`permission mode … comes from … in this folder`), the `ignoring unknown permissions.defaultMode` warning and the `ignoring permission rule …` lines (2a-1).
+- A price table that cannot be read can now be reported before a bad sidekick name, a missing default sidekick or a provider that is not built. Before, each of those came first. The exit code is 2 either way (2a-1).
+- The `fusor: delegation off: <reason>` line is one line: a line break or tab in git's reason is shown as a space (2a-1).
 - `--no-trust` and `--trust PATH` are new.
 
 ## Unchanged behaviour, and the tests that pin it

@@ -68,6 +68,25 @@ impl UserRepo {
         // Before discovery, whose `rev-parse --path-format` needs git 2.31, so an old git
         // gets the version message rather than "not a work tree".
         runner::require_git_version()?;
+        // A damaged repository or one git refuses to open does not need `git init`.
+        // So a `.git` entry in the root or in any directory above it keeps the refusal:
+        // a directory, a file or a link, dangling or not. The walk reads each entry
+        // itself, follows no link and ends at the filesystem root. Nor does a repository
+        // git finds but that has no work tree here (a bare one) need it. Only a definite
+        // absence gets that advice.
+        let no_git_entry = |dir: &Path| {
+            matches!(dir.join(".git").symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        };
+        let no_tree = |reason| {
+            if project_root.ancestors().all(no_git_entry)
+                && UserGit::discovery(&env, project_root, &["--git-dir"]).is_err()
+            {
+                GitError::NotAWorkTree(reason)
+            } else {
+                GitError::Refused(reason)
+            }
+        };
         let out = UserGit::discovery(
             &env,
             project_root,
@@ -79,14 +98,14 @@ impl UserRepo {
             ],
         )
         .map_err(|e| {
-            GitError::Refused(format!(
+            no_tree(format!(
                 "{} is not inside a git work tree: {e}",
                 project_root.display()
             ))
         })?;
         let lines: Vec<&str> = out.lines().collect();
         let [git_dir, common_dir, root] = lines[..] else {
-            return Err(GitError::Refused(format!(
+            return Err(no_tree(format!(
                 "{} is not inside a git work tree",
                 project_root.display()
             )));
@@ -114,10 +133,19 @@ impl UserRepo {
             .rev_parse(&["--verify", "-q", "HEAD^{commit}"])
             .is_err()
         {
-            return Err(GitError::Refused(format!(
+            let reason = format!(
                 "{} has no commits yet; delegation needs a commit to start from",
                 self.root.display()
-            )));
+            );
+            // Only an unborn branch has no `HEAD` to resolve at all. A `HEAD` that
+            // resolves to a commit git cannot read is damage, and a first commit is not
+            // its cure.
+            let unborn = self.git.rev_parse(&["--verify", "-q", "HEAD"]).is_err();
+            return Err(if unborn {
+                GitError::NoCommits(reason)
+            } else {
+                GitError::Refused(reason)
+            });
         }
         let promisor = self
             .git
