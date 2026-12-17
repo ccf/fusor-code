@@ -51,9 +51,12 @@ Entries are written for people who use Fusor or script against it.
   rules, showing just the new rules with no row marked. Instruction files are
   not checked. The row is not offered, with the reason under it, for a folder
   another user owns or anyone can write, for more rules than a record holds,
-  or when `~/.fusor/trust.json` cannot be read. If the folder changed or was
-  forgotten while the question was up, or the write fails, Fusor says
-  `Not remembered: …` and trusts the folder for this session. Use
+  or when `~/.fusor/trust.json` cannot be read. If the folder's owner or mode
+  changed, or it was forgotten, while the question was up, or the write fails,
+  Fusor says `Not remembered: …` and trusts the folder for this session. If
+  the project's path leads to another folder by the time you answer Yes, the
+  launch stops with exit 3 and `Not started: this folder changed while the
+  question was up. Run fusor again.` Use
   `fusor trust --list` to see saved paths and `fusor trust --forget` to remove
   a grant. `fusor trust DIR` still trusts the whole tree, and `/status` names
   such a grant `trust: listed` and a remembered folder `trust: remembered`.

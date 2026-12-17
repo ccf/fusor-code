@@ -49,14 +49,20 @@ directory and its subfolders on future runs without checking for new rules.
   user or writable by everyone. Group write permission alone is fine.
   If saving fails, Fusor tells you and trusts the folder for this session.
   While it waits for the trust file's lock, up to 5 seconds, it says `Saving…`.
-- What is saved is the path the question showed, and no other. Before it
-  saves, Fusor resolves the project's path again and checks the owner and the
-  mode again. If the path now leads somewhere else (the folder was swapped for
-  a link to another repository while the question was up), or the folder is no
-  longer yours or became writable by everyone, nothing is saved: Fusor says
-  `Not remembered: this folder changed while the question was up.` and trusts
-  for this session only. A launch that then finds itself in another folder
-  stops as untrusted.
+- What is trusted, and what is saved, is the path the question showed and no
+  other. Before it acts on either Yes answer, of the first question or of the
+  one about new rules, Fusor resolves the project's path again. If the path
+  now leads somewhere else (the folder was swapped for a link to another
+  repository while the question was up), the launch stops with exit 3 and one
+  line, `Not started: this folder changed while the question was up. Run fusor
+  again.` Nothing is saved, no session starts and no file of either folder is
+  sent to a model. The session's trust is for the path shown, as it was
+  resolved then, and is never resolved again. `--trust` needs no such check:
+  no question was up.
+- Before it saves, Fusor also checks the owner and the mode again. If the
+  folder is no longer yours or became writable by everyone, nothing is saved:
+  Fusor says `Not remembered: this folder changed while the question was up.`
+  and trusts for this session only.
 - A new rule triggers a review of just the additions, with no row marked.
   `-p` exits 3 instead. Fewer rules need no review. An interactive launch
   removes them from the record so they need approval if they return, and
