@@ -1386,6 +1386,11 @@ async fn prepare_resuming(
                     first_run.notes.splice(0..0, first_run::broad_note(paths));
                 }
             }
+            if !print {
+                // Error output said it before the chat's first screen cleared it.
+                let warning = crate::trust_cmd::home_warning(paths);
+                first_run.notes.splice(0..0, warning);
+            }
             first_run.notes.extend(left_out);
             first_run
                 .notes
@@ -3143,6 +3148,35 @@ mod tests {
         let lead = r#"{"lead":{"model":"anthropic:claude-opus-5-5"}}"#;
         fs::write(own.join("settings.json"), lead).unwrap();
         assert!(first_notes(&f, &["--trust"], None).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fusor_home_others_can_write_is_the_first_of_the_chats_first_notes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let f = Fixture::new();
+        let own = f.process().paths.fusor_dir;
+        fs::create_dir_all(&own).unwrap();
+        let dir = f.repo_path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
+        let model = "model opus comes from .claude/settings.json in this folder.";
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(first_notes(&f, &["--trust"], None).await, [model]);
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o770)).unwrap();
+        let warning = format!(
+            "warning: other users can write {h} (mode 770), where your settings and keys are \
+             read from; run `chmod 700 {h}`.",
+            h = own.display()
+        );
+        assert_eq!(
+            first_notes(&f, &["--trust"], None).await,
+            [warning.as_str(), model]
+        );
+        // The chat's first screen clears what error output said, so it is said here too,
+        // and nothing was stopped.
+        let notes = first_notes(&f, &["--no-trust"], None).await;
+        assert_eq!(notes.first(), Some(&warning), "{notes:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

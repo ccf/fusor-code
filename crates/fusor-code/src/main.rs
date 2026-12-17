@@ -135,6 +135,10 @@ enum ConfigCommand {
 fn main() -> ExitCode {
     deny_environment_reads();
     let cli = Cli::parse();
+    if cli.command.is_none() {
+        // Every launch of a session, before anything else it says.
+        trust_cmd::warn_about_home();
+    }
     let code = match cli.command {
         Some(Command::Trust { list: true, .. }) => trust_cmd::list(),
         Some(Command::Trust {

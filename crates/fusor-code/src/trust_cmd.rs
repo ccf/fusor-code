@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::ErrorKind::{NotADirectory, NotFound};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use fusor_config::{ConfigPaths, TrustError, TrustStore, TrustView, folder_rules, too_broad};
 use fusor_tui::shown_safely;
@@ -67,21 +67,31 @@ pub fn list() -> u8 {
             "this folder"
         };
         paths.project_root = entry.path;
-        let meta = paths.project_root.metadata();
-        let state = if meta.is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory)) {
-            "  missing"
-        } else if let Some(accepted) = entry.trust.rules()
-            && !first_run::gained(&folder_rules(&paths, &fs).counted(), accepted).is_empty()
-        {
-            "  new rules"
-        } else {
-            ""
+        let state = match paths.project_root.metadata() {
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => "  missing",
+            // Not known to be there or gone: a directory above it cannot be searched.
+            Err(_) => "  unreadable",
+            // Only a record is compared, so only a record's settings are read.
+            Ok(_) => entry.trust.rules().map_or("", |accepted| {
+                let now = folder_rules(&paths, &fs);
+                if !first_run::gained(&now.counted(), accepted).is_empty() {
+                    "  new rules"
+                } else if !now.unread.is_empty() {
+                    // What such a file holds is not known, so neither is "no new rules".
+                    "  unreadable"
+                } else {
+                    ""
+                }
+            }),
         };
         println!("{}  {covers}{state}", shown(&paths.project_root));
     }
     exit::OK
 }
 
+/// Forgets the folder DIR names (or the working directory) and the project root found
+/// from it. Both, since a saved folder can stop being a project root: a `.git` that
+/// appears above it moves the root, and its own entry would stay and keep granting trust.
 pub fn forget(dir: Option<PathBuf>) -> u8 {
     let launch = match Launch::here() {
         Ok(launch) => launch,
@@ -89,29 +99,99 @@ pub fn forget(dir: Option<PathBuf>) -> u8 {
     };
     let paths = &launch.paths;
     let target = dir.map_or_else(|| paths.cwd.clone(), |d| paths.cwd.join(d));
-    let root = match fs::canonicalize(&target) {
-        Ok(dir) => ConfigPaths::from_env(&launch.env, &dir, &launch.fs).project_root,
-        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => target,
+    // The project root first, then the folder itself when it is another path.
+    let mut folders = match fs::canonicalize(&target) {
+        Ok(dir) => vec![
+            ConfigPaths::from_env(&launch.env, &dir, &launch.fs).project_root,
+            dir,
+        ],
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => vec![as_stored(&target)],
         Err(e) => {
             eprintln!("fusor: {}: {e}", shown(&target));
             return exit::FAILED;
         }
     };
-    let result = TrustStore::load(&paths.fusor_dir, &paths.home).and_then(|mut s| s.forget(&root));
-    let forgotten = match result {
-        Ok(forgotten) => forgotten,
+    folders.dedup();
+    let mut store = match TrustStore::load(&paths.fusor_dir, &paths.home) {
+        Ok(store) => store,
         Err(e) => return command_error(paths, e),
     };
-    let root = shown(&root);
-    if forgotten.removed {
-        println!("Forgot {root}.");
-    } else {
-        println!("{root} was not remembered.");
+    let mut still = None;
+    for folder in &folders {
+        let forgotten = match store.forget(folder) {
+            Ok(forgotten) => forgotten,
+            Err(e) => return command_error(paths, e),
+        };
+        let name = shown(folder);
+        if forgotten.removed {
+            println!("Forgot {name}.");
+        } else {
+            println!("{name} was not remembered.");
+        }
+        // Said once: for the project root, or else for the folder below it.
+        if still.is_none() {
+            still = forgotten.parent.map(|parent| (name, parent));
+        }
     }
-    if let Some(parent) = forgotten.parent {
-        println!("{root} is still trusted through {}.", shown(&parent));
+    if let Some((name, parent)) = still {
+        println!("{name} is still trusted through {}.", shown(&parent));
     }
     exit::OK
+}
+
+/// The path a folder that is gone was stored under, as near as can be told: `.` and `..`
+/// are taken out as written, and the longest part that still exists is resolved, so
+/// `/tmp/x/gone` finds a stored `/private/tmp/x/gone`.
+fn as_stored(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            part => clean.push(part),
+        }
+    }
+    let mut rest = Vec::new();
+    let mut head = clean.clone();
+    loop {
+        if let Ok(real) = fs::canonicalize(&head) {
+            return rest.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        match head.file_name() {
+            Some(name) => rest.push(name.to_owned()),
+            None => return clean,
+        }
+        head.pop();
+    }
+}
+
+/// One line for a launch whose Fusor home someone else can change, or nothing. The home
+/// stops a launch only once it holds a trust file, and settings are read from it all the
+/// same, so the launch goes on and says so.
+pub(crate) fn home_warning(paths: &ConfigPaths) -> Option<String> {
+    let open = TrustStore::open_home(&paths.fusor_dir)?;
+    let (home, mode) = (shown(&paths.fusor_dir), open.mode);
+    Some(match open.owner {
+        Some(uid) => format!(
+            "warning: {home} (mode {mode:o}) is owned by uid {uid}, not by you, and your \
+             settings and keys are read from it; make it your own, then run `chmod 700 {home}`."
+        ),
+        None => format!(
+            "warning: other users can write {home} (mode {mode:o}), where your settings and \
+             keys are read from; run `chmod 700 {home}`."
+        ),
+    })
+}
+
+/// [`home_warning`] on error output, before anything else a launch says.
+pub fn warn_about_home() {
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(line) = home_warning(&Launch::at(&cwd).paths)
+    {
+        eprintln!("fusor: {line}");
+    }
 }
 
 pub(crate) fn canonical_paths(paths: &ConfigPaths) -> Result<(PathBuf, PathBuf), u8> {
