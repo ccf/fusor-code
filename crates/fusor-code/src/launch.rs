@@ -1940,7 +1940,8 @@ mod tests {
             }
         }
         assert_eq!(store.read_journal(&without).unwrap().len(), 1);
-        // An unreadable journal is treated like an older session, with the files.
+        // A journal that cannot be read says nothing either way, so neither kind of launch
+        // resumes the session. A session with no journal is an older build's, with the files.
         let journal = f
             .process()
             .paths
@@ -1949,8 +1950,25 @@ mod tests {
             .join(without.to_string())
             .join("journal.jsonl");
         // A final line of invalid JSON would just be dropped as a torn write.
-        fs::write(journal, "{}\n").unwrap();
+        fs::write(&journal, "{}\n").unwrap();
         assert!(store.read_journal(&without).is_err());
+        let unread = format!(
+            "session {without}: its journal could not be read, so Fusor cannot tell whether \
+             it was started with this folder's files. Start a new session."
+        );
+        for loaded in [true, false] {
+            assert_eq!(
+                resumable(&store, &without, &root, loaded).unwrap_err(),
+                unread
+            );
+        }
+        for flag in ["--trust", "--no-trust"] {
+            let flags = args(&[flag, "--no-delegate"]);
+            let resumed =
+                prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(without)).await;
+            assert!(matches!(resumed, Err(2)), "{flag}");
+        }
+        fs::remove_file(&journal).unwrap();
         assert!(resumable(&store, &without, &root, true).is_ok());
         assert!(resumable(&store, &without, &root, false).is_err());
     }

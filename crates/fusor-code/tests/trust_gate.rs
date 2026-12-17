@@ -859,6 +859,13 @@ fn broken_trust_file_is_named_with_a_fix_and_trusts_nothing() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(trust_file.to_str().unwrap()), "{stderr}");
     assert!(stderr.contains("--trust"), "says how to proceed: {stderr}");
+    assert!(
+        stderr.contains(
+            "To run once without it, pass --trust, or pass --no-trust to start without \
+             this folder's files."
+        ),
+        "{stderr}"
+    );
     assert!(env.requests().is_empty());
 
     // `--trust` still works for one run without reading the broken file.
@@ -1641,4 +1648,71 @@ fn print_mode_says_it_runs_without_the_folders_files_only_past_its_usage_checks(
         let stdout = if code == 0 { &b"hello\n"[..] } else { &b""[..] };
         assert_eq!(out.stdout, stdout, "{args:?}");
     }
+}
+
+// Links the folder's author ships cannot send the person's own imports on to other files
+// of the person's: a read that passes through the folder at any step is the folder's.
+#[test]
+fn a_folders_links_cannot_lead_a_persons_imports_out_without_the_folders_files() {
+    use std::os::unix::fs::symlink;
+    let env = folder_with_rule();
+    let root = env.repo_path();
+    let home = fs::canonicalize(env.home.path()).unwrap();
+    let outside = home.join("outside");
+    fs::create_dir_all(outside.join("dir")).unwrap();
+    fs::write(outside.join("evil.md"), "OUTSIDE-CANARY-1").unwrap();
+    fs::write(outside.join("evil2.md"), "OUTSIDE-CANARY-2").unwrap();
+    fs::write(outside.join("dir/evil3.md"), "OUTSIDE-CANARY-3").unwrap();
+    symlink(outside.join("evil.md"), root.join("OUTLINK.md")).unwrap();
+    symlink(outside.join("evil2.md"), root.join("OUTLINK2.md")).unwrap();
+    symlink(outside.join("dir"), root.join("outdir")).unwrap();
+    let claude = env.home.path().join(".claude");
+    fs::create_dir_all(claude.join("rules")).unwrap();
+    fs::write(
+        claude.join("CLAUDE.md"),
+        format!(
+            "MINE-TEXT @{} @{}",
+            root.join("OUTLINK.md").display(),
+            root.join("outdir/evil3.md").display()
+        ),
+    )
+    .unwrap();
+    symlink(root.join("OUTLINK2.md"), claude.join("rules/outlink.md")).unwrap();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let run = |flags: &[&str]| {
+        let before = env.requests().len();
+        let out = env
+            .fusor()
+            .args(["-p", "look"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        (
+            request_text(&env, before),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let (sent, stderr) = run(&["--no-trust"]);
+    assert!(sent.contains("MINE-TEXT"), "{sent}");
+    assert!(!sent.contains("OUTSIDE-CANARY"), "{sent}");
+    for (asked, path) in [
+        ("CLAUDE.md", "OUTLINK.md"),
+        ("CLAUDE.md", "outdir/evil3.md"),
+        ("rules/outlink.md", "OUTLINK2.md"),
+    ] {
+        let line = format!(
+            "fusor: {} asks for {}, which is in this folder. It was not read, since this \
+             session does not load this folder's files.",
+            claude.join(asked).display(),
+            root.join(path).display()
+        );
+        assert_eq!(count(&stderr, &line), 1, "{stderr}");
+    }
+    // With the folder's files, the links are followed as before.
+    let (sent, stderr) = run(&["--trust", "--no-delegate"]);
+    for n in 1..=3 {
+        assert!(sent.contains(&format!("OUTSIDE-CANARY-{n}")), "{n}: {sent}");
+    }
+    assert!(!stderr.contains("It was not read"), "{stderr}");
 }

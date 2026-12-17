@@ -88,7 +88,8 @@ pub fn for_run(paths: &ConfigPaths, run_grant: bool) -> Result<TrustView, u8> {
         Ok(store) => Ok(store.view()),
         Err(e) => {
             eprintln!(
-                "fusor: {}\n{}\nTo run once without it, pass --trust.",
+                "fusor: {}\n{}\nTo run once without it, pass --trust, or pass --no-trust to \
+                 start without this folder's files.",
                 shown_safely(&e.to_string()),
                 fix_hint(&e, paths)
             );
