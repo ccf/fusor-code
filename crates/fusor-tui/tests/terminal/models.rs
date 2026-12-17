@@ -1104,6 +1104,26 @@ fn a_dumb_terminal_is_not_asked_for_defaults_and_the_chat_starts() {
     }
 }
 
+// With the error output redirected the launch asks nothing, the defaults included.
+#[test]
+fn with_stderr_redirected_a_launch_is_not_asked_for_defaults_and_the_chat_starts() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new("sh");
+    cmd.args(["-c", r#"exec "$0" --trust 2>err.txt"#]);
+    cmd.arg(fusor());
+    let env = [KEY, NO_PAUSE];
+    let mut rig = Rig::start_command(open(100), None, home, project, cmd, &env, "ready (");
+    let before = settings_bytes(&rig);
+    rig.quit();
+    let err = fs::read_to_string(rig.project.join("err.txt")).unwrap();
+    for said in ["delegated", "No default saved", "Saved to", "Enter saves"] {
+        assert!(!rig.output.contains(said), "{}", rig.output);
+        assert!(!err.contains(said), "{err}");
+    }
+    assert_eq!(settings_bytes(&rig), before);
+}
+
 // The launch question is a drawn question too. Where it would be asked, the launch
 // stops with the line a launch that cannot ask has always printed.
 #[test]
