@@ -81,7 +81,7 @@ Run `fusor trust` once to record your trust, or pass `--trust` for a single run.
           ┌──▼────┴──┐
           │ sidekick │   one task at a time, in its own checkout outside your repo
           └────┬─────┘
-               │        checks pass and the lead accepts the result before it merges
+               │        Fusor checks the result and the lead accepts it before it merges
           ┌────▼─────┐
           │ landing  │──▶ your working tree
           └──────────┘
@@ -93,13 +93,15 @@ Run `fusor trust` once to record your trust, or pass `--trust` for a single run.
 - **The sidekick** gets one task at a time as a written brief: the goal, the files to start
   from, the constraints, and for an edit the commands that must pass. It works in a private
   checkout, reads, edits, runs the commands and reports back.
-- **Only briefs, results and feedback cross between them.** The sidekick sees its brief,
-  the plan and your project's instruction files, never your conversation. The lead sees the
-  sidekick's report, check results and diff, not its working transcript. Each keeps its own
-  context.
+- **Briefs, results and feedback cross between them.** The sidekick sees its brief, the
+  plan and your project's instruction files, never your conversation. During normal review
+  the lead sees the sidekick's report, check results and diff, not its working transcript.
+  The exception is a takeover: then the lead can read the sidekick's transcripts, with
+  secrets redacted, through the `ReadStored` tool. Each keeps its own context.
 - **Fusor runs the checks itself.** It runs the brief's commands again in a fresh checkout
   rather than trusting the sidekick's account, and the lead must accept the result before it
-  merges. The lead can also take a task back and finish it itself.
+  merges. The lead can override a failed check, but the work then waits for you before it
+  lands. The lead can also take a task back and finish it itself.
 - **A landing** is merged work on its way into your tree. In a chat, each accepted merge
   lands as soon as it merges. In an unattended run, final checks run on everything first.
   A landing can be held for you to look at, and reverted afterwards.

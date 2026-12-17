@@ -63,8 +63,8 @@ review packet, merges accepted work and lands it in your tree.
 
 ## What crosses between them
 
-The two models never share a conversation. Each keeps its own context, and only three
-things pass between them.
+The two models never share a conversation. Each keeps its own context. In normal work,
+three things pass between them; a takeover adds a fourth.
 
 **A brief, from the lead to the sidekick.** A brief holds:
 
@@ -90,6 +90,11 @@ once, rewrite the brief, split the step, take the task over, or give up. An answ
 or a budget raise continues the same sidekick session. A retry starts a new session with
 notes on what went wrong.
 
+**The sidekick's transcripts, on a takeover.** During normal review the lead does not see
+the sidekick's working transcript. When the lead takes a task over, Fusor stores the
+sidekick's transcripts for it, with secrets redacted. The lead reads them with the
+`ReadStored` tool, which marks them as untrusted data.
+
 ## How a result is checked
 
 - **Fusor runs the checks, not the sidekick.** After the sidekick reports, Fusor runs the
@@ -98,9 +103,20 @@ notes on what went wrong.
 - **A query's citations are checked.** A query reports findings with file, line range and
   quote. Fusor keeps a finding only if the quote is in those lines of the original code.
 - **The lead reviews before anything merges.** An edit merges only after the lead accepts
-  it. The review packet puts flagged files and the brief's files first, up to 20,000
-  characters of diff, and the lead reads the rest with the ReadDiff tool. A result with any
-  flag, and one in ten others at random, gets the whole diff in the packet.
+  it. The review packet shows the diff of flagged files first, then of the brief's files,
+  up to 20,000 characters. Every other file is listed with its count of changed lines, and
+  the lead reads it with the `ReadDiff` tool. A result with any flag, and one in ten others
+  at random, gets every file's diff in the packet, with two exceptions that apply to every
+  packet:
+  - lockfiles, binary changes and files that the base commit's `.gitattributes` marks
+    `linguist-generated` or `-diff` are listed but not shown. The lead can still read a
+    lockfile or a generated file with `ReadDiff`.
+  - a file flagged for a secret in its content is withheld whole. The packet names it, and
+    `ReadDiff` refuses it too.
+
+  Secrets in the rest of the diff are redacted before the lead sees it.
+- **The lead can override a failed check.** The override is recorded and shown to you, and
+  the work is held before it lands (see What stays with you).
 - **The lead can take a task back.** On a takeover, the lead gets the task's checkout and
   the sidekick's transcripts and finishes the work itself. Its work must then pass the
   checks too.
@@ -119,10 +135,19 @@ notes on what went wrong.
 - **Where your code is sent.** `fusor setup` prints where code will be sent, `/status`
   shows it, and `/model` asks before it sends the conversation somewhere new.
 - **Landings.** In a chat, accepted work lands in your tree as soon as it merges, unless
-  something holds it. Fusor holds a landing when, for example, the work was flagged, a
-  check failure was overridden, or your files or branch changed in the meantime. Only you
-  can apply a held landing, with `fusor land apply`, and `fusor land revert` undoes one.
-  With `fusor -p ... --land hold`, the run's work waits for you. See [Landings](landings.md).
+  something holds it. Only some flags hold a landing: a change to a protected file such as
+  a CI workflow or a test, a removed test, a symlink, a mode change, a secret in a file's
+  content, a submodule, and a few rarer cases. Other flags are for the lead's review, and
+  the work still lands: for example, a file outside the brief, a changed lockfile or a
+  changed package manifest. An unattended run's final landing holds on a shorter list: of
+  protected files, only those that can run code, such as a CI workflow or a build script.
+  Fusor also holds a landing when a check failure was overridden, or when your files or
+  branch changed in the meantime.
+  Only you can approve a landing held for its flags or for an override, with
+  `fusor land apply`. The lead can retry a landing held for another reason, such as a
+  changed branch, and Fusor checks its holds again. Only you can undo a landing, with
+  `fusor land revert`. With `fusor -p ... --land hold`, the run's work waits for you. See
+  [Landings](landings.md).
 - **Budgets.** Each brief carries a budget, which Fusor caps at $10 and 7,200 seconds per
   step at the standard level. `--max-budget-usd`, or the `maxBudgetUsd` setting, stops the
   session before its next request once the lead, the sidekicks and any takeovers together
