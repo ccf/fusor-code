@@ -208,11 +208,13 @@ approval. Press <kbd>y</kbd> to allow the action or <kbd>Esc</kbd> to deny it.
 Finished tasks dim and disappear when you send your next message.
 
 `↓ 120.0k tokens` means the sidekick produced about 120,000 output tokens
-across all attempts at that step, including retries and requests covered by a
-plan. Fusor hides the count if usage is missing or all counts are zero.
-When space allows, the row also shows the cost, `Plan`, or both. In a narrow
-window, the word `tokens` goes first, then the cost. Fusor shortens the state
-and can hide the model to keep the title and elapsed time visible.
+across all attempts at that task, including retries and requests covered by
+a plan. Each task has its own count, even when several tasks share a step.
+Fusor hides the count if usage is missing or all counts are zero.
+When space allows, the row also shows the step's cost, `Plan`, or both.
+In a narrow window, the word `tokens` goes first, then the cost. Fusor
+shortens the title and can hide the model to keep the state and elapsed
+time readable.
 
 ## Unattended runs
 

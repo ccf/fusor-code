@@ -391,6 +391,35 @@ async fn lead_after_answer(h: &H, opens: bool) {
 }
 
 #[tokio::test]
+async fn reopening_plan_access_keeps_delegation_off_until_the_policy_passes() {
+    let router = Router::on_plan();
+    router.sidekick("t1", vec![pause(ErrorClass::PlanLimit)]);
+    let repo = Repo::new();
+    let mut opts = options(&router);
+    let base = repo.policy(opts.attended, &opts.allow);
+    let path = repo.fusor.join("settings.json");
+    opts.reload_policy = Some(Arc::new(move || {
+        if path.exists() {
+            return Err("invalid settings".into());
+        }
+        Ok(base.clone())
+    }));
+    let h = H::try_new(repo, opts).await.unwrap();
+    start(&h).await;
+    h.next_events().await.unwrap();
+    assert_eq!(h.sup.plan_stops().closed, [PlanLimit]);
+    let path = h.repo.fusor.join("settings.json");
+    fs::write(&path, "not json").unwrap();
+    h.inbox.at_safe_point().await;
+    h.sup.reopen_plan_delegation(PlanLimit, TryAgain).unwrap();
+    assert!(h.sup.plan_stops().closed.is_empty());
+    assert!(!h.sup.accepting_tasks());
+    fs::remove_file(path).unwrap();
+    h.inbox.at_safe_point().await;
+    assert!(h.sup.accepting_tasks());
+}
+
+#[tokio::test]
 async fn after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again() {
     let (h, router) = stopped().await;
     assert!(!h.sup.accepting_tasks());

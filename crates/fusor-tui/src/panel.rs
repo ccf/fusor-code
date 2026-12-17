@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use fusor_protocol::ErrorClass;
 use fusor_protocol::journal::{HoldReason, JournalEntry, LandingId, LandingKind};
 use fusor_protocol::task::{TaskId, TaskState};
-use fusor_store::{SessionId, SessionStore};
+use fusor_store::{JournalRecord, SessionId, SessionStore};
 use fusor_supervisor::events::state_name;
 use fusor_supervisor::{Supervisor, TaskRow};
 use ratatui::style::Modifier;
@@ -69,6 +69,30 @@ impl Panel {
         }
         self.rows = next;
         rang
+    }
+
+    /// Replay the existing journal once, priming the landing lookup and
+    /// recovering which terminal moves came after the last human message.
+    pub fn restore(&mut self, rows: Vec<TaskRow>, cursor: &mut JournalCursor) {
+        let mut ended = BTreeMap::new();
+        for record in cursor.read() {
+            cursor.note(&record.entry);
+            match record.entry {
+                JournalEntry::TaskMoved { task, to, .. } if to.is_terminal() => {
+                    ended.insert(task, SystemTime::from(record.ts));
+                }
+                JournalEntry::HumanMessage { .. } => {
+                    self.gone.extend(std::mem::take(&mut ended).into_keys());
+                }
+                _ => {}
+            }
+        }
+        self.update(rows, SystemTime::now());
+        for row in &mut self.rows {
+            if let Some(&at) = ended.get(&row.task.id) {
+                row.ended = Some(elapsed(&row.task, at));
+            }
+        }
     }
 
     /// The person sent a message: tasks that had ended come off the panel.
@@ -170,26 +194,9 @@ fn tokens(n: u64) -> String {
     }
 }
 
-fn short_state<'a>(t: &TaskRow, full: &'a str) -> &'a str {
-    match t.state {
-        TaskState::Waiting => "Wait",
-        _ if t.paused.is_some() => "Paused",
-        TaskState::Running => "Run",
-        TaskState::CitationCheck => "Check",
-        TaskState::LeadDecision => "Decide",
-        TaskState::MergeQueue => "Merge",
-        TaskState::Takeover => "Lead",
-        TaskState::TakeoverGates => "Gates",
-        TaskState::Cancelled => "Canc…",
-        TaskState::Abandoned => "Aband…",
-        TaskState::Delivered => "Done",
-        _ => full,
-    }
-}
-
-/// Fit the right side in priority order. The clock alone survives even
-/// when the terminal is too narrow for any of the other facts.
-fn facts(t: &TaskRow, time: String, room: usize, c: &Palette) -> Vec<Span<'static>> {
+/// Keep the clock and whole state words. First trade the token unit and
+/// spend for title space. Then let the title shrink before hiding the model.
+fn facts(t: &TaskRow, time: String, room: usize, title: usize, c: &Palette) -> Vec<Span<'static>> {
     const LABEL: &str = "Sidekick: ";
     let sep = SEP.width();
     let spend = match (t.on_plan, t.spent.is_zero()) {
@@ -200,35 +207,38 @@ fn facts(t: &TaskRow, time: String, room: usize, c: &Palette) -> Vec<Span<'stati
     let mut model = models::name(&t.model);
     model.retain(|ch| !ch.is_control());
     let full = capitalized(&state_text(t.state, t.paused.as_ref()));
+    let concise = match t.state {
+        TaskState::Waiting => "Waiting",
+        TaskState::Running if t.paused.is_some() => "Paused",
+        _ => &full,
+    };
     let model_width = LABEL.width() + model.width() + sep;
     let mut left = room.saturating_sub(time.width());
     let mut count = t.usage.map(|u| format!("↓ {}", tokens(u.output)));
-    // The unit goes before spend, which goes before any change to the state.
-    let needed = model_width + full.width() + sep + spend.width() + sep;
+    let needed = title.min(24) + model_width + full.width() + sep + spend.width() + sep;
     if let Some(s) = &mut count {
         if needed + sep + s.width() + " tokens".width() <= left {
             s.push_str(" tokens");
         }
-        if s.width() + sep <= left {
+        if title.min(2) + concise.width() + sep + s.width() + sep <= left {
             left -= s.width() + sep;
         } else {
             count = None;
         }
     }
     let show_spend = needed <= left;
-    let mut state = full.as_str();
-    if model_width + state.width() + sep > left {
-        state = short_state(t, &full);
-        if model_width + state.width() + sep > left {
-            model.clear();
-            // Without a model there may be room for the full state again.
-            if full.width() + sep <= left {
-                state = &full;
-            }
-        }
-    }
+    // Give a longer state up to eight extra cells from the title. A pause
+    // reason can go, but never abbreviate the state to fit the model.
+    let available = left.saturating_sub(title.min(16));
+    let show_model = model_width + concise.width() + sep <= available;
+    let details = left.saturating_sub(title.min(24) + if show_model { model_width } else { 0 });
+    let state = if full.width() + sep <= details {
+        &full
+    } else {
+        concise
+    };
     let mut spans = Vec::new();
-    if !model.is_empty() {
+    if show_model && !model.is_empty() {
         spans.push(Span::styled(LABEL, c.label));
         spans.push(Span::raw(model));
         spans.push(Span::styled(SEP, c.separator));
@@ -261,9 +271,8 @@ fn line(r: &Row, width: u16, now: SystemTime, c: &Palette) -> Line<'static> {
     let time = clock(r.ended.unwrap_or_else(|| elapsed(t, now)));
     let prefix = format!("{} {}  ", marker(t), t.id);
     let title: String = t.title.chars().filter(|ch| !ch.is_control()).collect();
-    // Shrink a long title to 24 cells before giving up any facts.
-    let room = width.saturating_sub(prefix.width() + title.width().min(24) + 2);
-    let right = facts(t, time, room, c);
+    let room = width.saturating_sub(prefix.width() + 2);
+    let right = facts(t, time, room, title.width(), c);
     let right_width = right.iter().map(Span::width).sum::<usize>();
     if right_width >= width {
         return models::fit(Line::from(right).style(style), width);
@@ -283,8 +292,8 @@ pub fn state_text(s: TaskState, paused: Option<&ErrorClass>) -> String {
     let name = state_name(s).replace('_', " ");
     match paused {
         Some(c) if s == TaskState::Waiting => format!("{name}: {}", pause_text(c)),
-        Some(c) => format!("{name}, paused: {}", pause_text(c)),
-        None => name,
+        Some(c) if s == TaskState::Running => format!("{name}, paused: {}", pause_text(c)),
+        _ => name,
     }
 }
 
@@ -356,19 +365,21 @@ impl JournalCursor {
         }
     }
 
-    /// The labelled rows for the entries written since the last poll. A journal that cannot
-    /// be read now is read again at the next poll.
+    /// A journal that cannot be read now is read again at the next poll.
+    fn read(&mut self) -> Vec<JournalRecord> {
+        let Ok((records, offset)) = self.store.read_journal_from(&self.id, self.offset) else {
+            return Vec::new();
+        };
+        self.offset = offset;
+        records
+    }
+
+    /// The labelled rows for the entries written since the last poll.
     pub fn poll(&mut self) -> Vec<String> {
-        let mut notes = Vec::new();
-        if let Ok((records, offset)) = self.store.read_journal_from(&self.id, self.offset) {
-            self.offset = offset;
-            for r in records {
-                if let Some(n) = self.note(&r.entry) {
-                    notes.push(n);
-                }
-            }
-        }
-        notes
+        self.read()
+            .into_iter()
+            .filter_map(|r| self.note(&r.entry))
+            .collect()
     }
 
     /// The labelled row for `e`, for the entries a person watches for.

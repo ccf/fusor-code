@@ -689,12 +689,12 @@ impl<B: Backend + Clone> Chat<B> {
                 }
                 // Prime the cursor's landing IDs without replaying old notices. The first
                 // frame and even an immediate /land or /quit see the restored state.
-                let (rows, _, accepting) = w.poll();
-                app.status.delegating = accepting;
+                let rows = sup.task_rows();
+                app.status.delegating = sup.accepting_tasks();
                 for line in rows.iter().filter_map(|row| resume::task_note(sup, row)) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
-                app.panel.update(rows, std::time::SystemTime::now());
+                app.panel.restore(rows, &mut w.cursor);
                 app.landings.update(sup.landings().list(), None);
                 if let Some(note) = app.landings.resume_note() {
                     app.transcript.note(&note);

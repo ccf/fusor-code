@@ -102,7 +102,7 @@ impl Supervisor {
     /// Whether delegation is open for this session, before any per-task checks.
     pub fn accepting_tasks(&self) -> bool {
         let st = lock(&self.state);
-        st.stopped.is_none() && st.plan_access.closed.is_empty()
+        st.stopped.is_none() && st.plan_access.closed.is_empty() && !st.policy_blocked
     }
 
     pub fn plan_stops(&self) -> PlanStops {

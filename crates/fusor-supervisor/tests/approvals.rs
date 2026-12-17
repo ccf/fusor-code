@@ -1282,6 +1282,33 @@ async fn files_that_keep_changing_refuse_the_admission() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn accepting_tasks_tracks_the_latest_policy_check_even_for_cached_hashes() {
+    let h = reloading(true, Limits::default()).await;
+    let path = settings(&h);
+    assert!(h.sup.accepting_tasks());
+
+    std::fs::write(&path, "not json").unwrap();
+    h.inbox.at_safe_point().await;
+    assert!(!h.sup.accepting_tasks());
+
+    // The old good files pass without rebuilding. Returning to the same bad
+    // files reuses the refusal without emitting another event.
+    std::fs::remove_file(&path).unwrap();
+    assert!(!h.sup.accepting_tasks());
+    assert!(h.inbox.at_safe_point().await.events.is_empty());
+    assert!(h.sup.accepting_tasks());
+    std::fs::write(&path, "not json").unwrap();
+    assert!(h.inbox.at_safe_point().await.events.is_empty());
+    assert!(!h.sup.accepting_tasks());
+    assert!(rebuilds(&h).is_empty());
+
+    write_settings(&path, &[]);
+    h.inbox.at_safe_point().await;
+    assert!(h.sup.accepting_tasks());
+    assert_eq!(rebuilds(&h).len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failed_rebuild_refuses_admission_and_tells_the_lead() {
     let repo = Repo::new();
     let path = repo.fusor.join("settings.json");

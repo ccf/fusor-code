@@ -54,7 +54,7 @@ fn colours() -> Palette {
     Palette::new(true, true, false, Color::Reset)
 }
 
-fn row(id: u32, state: TaskState) -> TaskRow {
+pub(crate) fn row(id: u32, state: TaskState) -> TaskRow {
     TaskRow {
         id: TaskId(id),
         title: format!("task number {id}"),
@@ -210,9 +210,9 @@ async fn the_next_task_poll_shows_a_stopped_supervisor_without_changing_routing(
 }
 
 #[test]
-fn show_no_figure_until_the_step_reports_usage() {
+fn show_no_figure_until_the_task_reports_usage() {
     use fusor_protocol::Usage;
-    let step = SpendMeter::new(None, None);
+    let share = SpendMeter::new(None, None);
     let mut task = row(1, TaskState::Running);
     let mut panel = Panel::default();
     for (usage, expected) in [
@@ -234,8 +234,8 @@ fn show_no_figure_until_the_step_reports_usage() {
         ),
         (Some(Usage::default()), Some("↓ 12 tokens")),
     ] {
-        step.charge_with_usage(Decimal::ZERO, usage.as_ref());
-        task.usage = step.totals().2;
+        share.charge_with_usage(Decimal::ZERO, usage.as_ref());
+        task.usage = share.totals().2;
         panel.update(vec![task.clone()], SystemTime::now());
         let line = &texts(&panel, 120)[0];
         match expected {
@@ -246,7 +246,7 @@ fn show_no_figure_until_the_step_reports_usage() {
 }
 
 #[test]
-fn task_tokens_and_elapsed_time_use_the_step_output_only() {
+fn task_tokens_and_elapsed_time_use_the_task_output_only() {
     for (output, expected) in [
         (0, "0"),
         (999, "999"),
@@ -284,7 +284,7 @@ fn task_tokens_and_elapsed_time_use_the_step_output_only() {
 }
 
 #[test]
-fn long_titles_keep_24_cells_before_facts_are_dropped() {
+fn long_titles_give_up_space_to_keep_the_whole_state() {
     let mut task = row(3, TaskState::Running);
     task.title = "a".repeat(120);
     task.usage = Some(fusor_protocol::Usage {
@@ -303,8 +303,9 @@ fn long_titles_keep_24_cells_before_facts_are_dropped() {
             "Sidekick: Haiku 5.5 · Running · 6m 12s · ↓ 120.0k · $0.0123",
         ),
         (90, "Sidekick: Haiku 5.5 · Running · 6m 12s · ↓ 120.0k"),
-        (80, "Sidekick: Haiku 5.5 · Run · 6m 12s · ↓ 120.0k"),
-        (76, "Running · 6m 12s · ↓ 120.0k"),
+        (80, "Sidekick: Haiku 5.5 · Running · 6m 12s · ↓ 120.0k"),
+        (76, "Sidekick: Haiku 5.5 · Running · 6m 12s · ↓ 120.0k"),
+        (72, "Running · 6m 12s · ↓ 120.0k"),
     ] {
         let title = "a".repeat(usize::from(width) - right.width() - 9);
         assert_eq!(
@@ -317,23 +318,23 @@ fn long_titles_keep_24_cells_before_facts_are_dropped() {
 #[test]
 fn every_task_state_fits_beside_a_long_title() {
     use TaskState::*;
-    for (state, marker, words, short) in [
-        (Queued, "○", "Queued", "Queued"),
-        (Setup, "○", "Setup", "Setup"),
-        (Running, "○", "Running", "Run"),
-        (Gates, "○", "Gates", "Gates"),
-        (CitationCheck, "○", "Citation check", "Check"),
-        (LeadDecision, "●", "Lead decision", "Decide"),
-        (Review, "●", "Review", "Review"),
-        (MergeQueue, "○", "Merge queue", "Merge"),
-        (Merged, "✓", "Merged", "Merged"),
-        (Takeover, "●", "Takeover", "Lead"),
-        (TakeoverGates, "○", "Takeover gates", "Gates"),
-        (Waiting, "◷", "Waiting", "Wait"),
-        (Parked, "◆", "Parked", "Parked"),
-        (Cancelled, "×", "Cancelled", "Canc…"),
-        (Abandoned, "×", "Abandoned", "Aband…"),
-        (Delivered, "✓", "Delivered", "Done"),
+    for (state, marker, words) in [
+        (Queued, "○", "Queued"),
+        (Setup, "○", "Setup"),
+        (Running, "○", "Running"),
+        (Gates, "○", "Gates"),
+        (CitationCheck, "○", "Citation check"),
+        (LeadDecision, "●", "Lead decision"),
+        (Review, "●", "Review"),
+        (MergeQueue, "○", "Merge queue"),
+        (Merged, "✓", "Merged"),
+        (Takeover, "●", "Takeover"),
+        (TakeoverGates, "○", "Takeover gates"),
+        (Waiting, "◷", "Waiting"),
+        (Parked, "◆", "Parked"),
+        (Cancelled, "×", "Cancelled"),
+        (Abandoned, "×", "Abandoned"),
+        (Delivered, "✓", "Delivered"),
     ] {
         let mut task = row(3, state);
         task.title = "Wire the shared reader into banner.rs ".repeat(4);
@@ -348,12 +349,7 @@ fn every_task_state_fits_beside_a_long_title() {
             assert_eq!(s.width(), usize::from(width), "{s}");
             assert!(s.starts_with(&format!("{marker} t3  Wire ")), "{s}");
             assert!(s.contains("…  "), "{s}");
-            let state = match width {
-                80 if words.width() > 6 => short,
-                60 if words.width() > 8 => short,
-                _ => words,
-            };
-            let mut tail = format!("{state} · 6m 12s · ↓ 120.0k");
+            let mut tail = format!("{words} · 6m 12s · ↓ 120.0k");
             if width >= 80 {
                 tail = format!("Sidekick: Haiku 5.5 · {tail}");
             }
@@ -364,7 +360,7 @@ fn every_task_state_fits_beside_a_long_title() {
                 tail.push_str(" · $0.0123");
             }
             let left = s.strip_suffix(&tail).unwrap_or_else(|| panic!("{s}"));
-            assert!(left.width() >= 8 + 24, "{s}");
+            assert!(left.width() >= 8 + 16, "{s}");
         }
     }
 }
@@ -1185,6 +1181,133 @@ fn panel_row(c: &mut crate::Chat<ratatui::backend::TestBackend>, task: &str) -> 
         .map(str::to_owned)
 }
 
+/// Stop driving the UI with t1 still shown running, then let the provider
+/// finish so the supervisor has newer state than the panel.
+async fn delivered_between_polls(fx: &Fx) -> crate::Chat<ratatui::backend::TestBackend> {
+    let mut script = delegate(&brief(TaskKind::Query, "find the readme", &[]));
+    script.extend([end("looking"), end("found it"), end("welcome")]);
+    let side = Arc::new(HeldProvider::new(vec![call(
+        "k1",
+        "Report",
+        report("found"),
+    )]));
+    let (launch, sup) =
+        delegating(fx, Arc::new(FakeProvider::new(script)), side.clone(), None).await;
+    let mut c = chat(launch);
+    c.send("look it up");
+    c.pump_until(|c| !c.app.busy && panel_row(c, "t1").is_some_and(|r| r.contains("Running")))
+        .await;
+    side.release();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sup.task_state(TaskId(1)) != Some(TaskState::Delivered) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(c.app.panel.live(), 1);
+    c
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_prompt_dismisses_a_task_that_ended_between_polls() {
+    let fx = fixture();
+    let mut c = delivered_between_polls(&fx).await;
+    c.send("thanks");
+    assert_eq!(c.app.panel.height(), 0);
+    c.poll_tasks();
+    assert_eq!(c.app.panel.height(), 0);
+    c.quit().await;
+}
+
+async fn resume_after_delivery(
+    fx: &Fx,
+    dismiss: bool,
+) -> crate::Chat<ratatui::backend::TestBackend> {
+    let mut c = delivered_between_polls(fx).await;
+    c.pump_until(|c| !c.app.busy && has(&c.committed(), "found it"))
+        .await;
+    assert!(panel_row(&mut c, "t1").unwrap().contains("Delivered"));
+    if dismiss {
+        c.send("thanks");
+        c.pump_until(|c| !c.app.busy && has(&c.committed(), "welcome"))
+            .await;
+        assert_eq!(c.app.panel.height(), 0);
+    }
+    let id = c.quit().await.id;
+    // The supervisor can still be releasing the lead lock after the chat exits.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fx.store.lock_session(&id).unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let fake = Arc::new(FakeProvider::default());
+    let (launch, _) = delegating_at(fx, fake.clone(), fake, None, Some(id)).await;
+    chat(launch)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dismissed_task_stays_gone_on_resume() {
+    let fx = fixture();
+    let mut c = resume_after_delivery(&fx, true).await;
+    assert_eq!(c.app.panel.height(), 0);
+    c.poll_tasks();
+    assert_eq!(c.app.panel.height(), 0);
+    c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_task_stops_at_its_terminal_move() {
+    let fx = fixture();
+    let mut c = resume_after_delivery(&fx, false).await;
+    let end = fx
+        .store
+        .read_journal(&c.id)
+        .unwrap()
+        .into_iter()
+        .find_map(|r| match r.entry {
+            JournalEntry::TaskMoved {
+                task: TaskId(1),
+                to: TaskState::Delivered,
+                ..
+            } => Some(r.ts.into()),
+            _ => None,
+        })
+        .unwrap();
+    let task = &c.app.panel.rows[0];
+    let expected = Some(elapsed(&task.task, end));
+    assert_eq!(task.ended, expected);
+    c.poll_tasks();
+    assert_eq!(c.app.panel.rows[0].ended, expected);
+    c.quit().await;
+}
+
+#[test]
+fn stopped_rows_never_show_a_stale_pause() {
+    for state in [
+        TaskState::Parked,
+        TaskState::Cancelled,
+        TaskState::Delivered,
+        TaskState::Abandoned,
+        TaskState::Merged,
+    ] {
+        let mut task = row(1, state);
+        task.paused = Some(ErrorClass::PlanLimit);
+        let mut panel = Panel::default();
+        panel.update(vec![task], SystemTime::now());
+        for width in [120, 80, 60] {
+            let s = &texts(&panel, width)[0];
+            assert!(
+                s.contains(&format!("{} · ", capitalized(&state_name(state)))),
+                "{s}"
+            );
+            assert!(!s.to_lowercase().contains("paused"), "{s}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     let fx = fixture();
@@ -1545,7 +1668,7 @@ async fn a_message_the_supervisor_refuses_goes_back_to_the_editor() {
 
 // ---- delegation with the markdown answer and the diffs ----
 
-fn sidekick_req(root: &Path, tool: &str, input: Value) -> fusor_agent::ApprovalRequest {
+pub(crate) fn sidekick_req(root: &Path, tool: &str, input: Value) -> fusor_agent::ApprovalRequest {
     fusor_agent::ApprovalRequest {
         tool: tool.into(),
         input,

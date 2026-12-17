@@ -469,6 +469,7 @@ async fn low_disk_refuses_the_brief() {
     })
     .await;
     refused(&h, &done_brief(), "bytes free").await;
+    assert!(h.sup.accepting_tasks());
 }
 
 #[tokio::test(flavor = "multi_thread")]

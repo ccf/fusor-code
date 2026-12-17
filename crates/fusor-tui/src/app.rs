@@ -435,9 +435,25 @@ impl App {
         self.steer.pending()
     }
 
+    /// Take the snapshot before handing off a prompt. A task may have
+    /// finished since the last poll, or may finish in response to this prompt.
+    fn refresh_tasks(&mut self) {
+        if let Some(sup) = self.ctl.as_ref().and_then(|ctl| ctl.sup.as_ref()) {
+            self.panel
+                .update(sup.task_rows(), std::time::SystemTime::now());
+        }
+    }
+
+    fn queue(&mut self, text: String) {
+        self.refresh_tasks();
+        self.panel.prompt_sent();
+        self.steer.push(text);
+    }
+
     /// Sends `text` to the idle lead. The first message, the session's prompt, shows at once;
     /// every later one shows when the request that carries it is built.
     fn send(&mut self, text: String) {
+        self.refresh_tasks();
         if self.user.send(UserInput::Message(text.clone())).is_err() {
             self.notice = Some("the session has ended".into());
             return;
@@ -787,8 +803,7 @@ impl App {
                 // The messages sent while it worked went to the supervisor's journal as they
                 // were sent (Ruling T7): they reach the lead now, with a send-now's after them.
                 if let Some(text) = self.send_after.take() {
-                    self.steer.push(text);
-                    self.panel.prompt_sent();
+                    self.queue(text);
                 }
                 self.busy = self.steer.will_resume();
             }
@@ -941,8 +956,7 @@ impl App {
         };
         self.history.push(&text, &mut self.editor);
         if self.busy {
-            self.steer.push(text);
-            self.panel.prompt_sent();
+            self.queue(text);
         } else {
             self.send(text);
         }

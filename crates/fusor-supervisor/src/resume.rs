@@ -423,8 +423,7 @@ impl Supervisor {
                     && parent.session == self.session
                     && let Some(t) = st.tasks.get_mut(&parent.task)
                 {
-                    t.sessions.push(session);
-                    t.session = Some(session);
+                    t.record_session(session, meta.model);
                     if let Ok(log) = self.store.read_log(&session) {
                         if fusor_agent::has_plan_records(&log) {
                             t.share.mark_plan();
