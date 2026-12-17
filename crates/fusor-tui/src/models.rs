@@ -85,7 +85,7 @@ fn label(model: &ModelRef) -> (&str, &'static str) {
     (&model.model, "")
 }
 
-pub(crate) fn name(model: &ModelRef) -> String {
+pub fn name(model: &ModelRef) -> String {
     label(model).0.to_owned()
 }
 
@@ -116,7 +116,7 @@ fn vendor_name(vendor: &str) -> &str {
     }
 }
 
-pub(crate) fn sent_to(destination: &Destination) -> String {
+pub fn sent_to(destination: &Destination) -> String {
     if destination.vendor.is_empty() {
         provider_name(destination.provider).to_owned()
     } else {

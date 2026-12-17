@@ -195,6 +195,13 @@ pub(crate) async fn attended(
         return Err(code);
     }
     let question = trust_question(&folder, &paths.cwd);
+    // A key prompt can follow a Yes. Echo goes off before the question's raw mode
+    // begins, so a key typed straight after the answer is never shown. The launch
+    // puts it back when it has asked all it will, and `Prechat` does on any exit.
+    if let Err(e) = asker.pre.hide_typing() {
+        eprintln!("fusor: cannot hide key input: {e}");
+        return Err(exit::FAILED);
+    }
     after(asker.pre.ask(question, asker.input).await).finish(&folder)
 }
 
