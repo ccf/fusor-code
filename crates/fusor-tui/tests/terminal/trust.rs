@@ -36,14 +36,6 @@ fn an_interrupt_before_the_chat_restores_the_terminal_and_exits_130() {
     assert_eq!(rig.master.get_termios().unwrap(), original);
 }
 
-/// The flags `Rig::launch` passes, so a bare launch reaches the chat.
-const CHAT: [&str; 4] = [
-    "--trust",
-    "--no-delegate",
-    "--model",
-    "anthropic:claude-opus-5-5",
-];
-
 // After a chat ends its own handler still has the signals: the first one only cancels,
 // so the work after the chat (the summary, the plan's end) runs and the chat's exit
 // code stands. The listener for the time before a chat must not be armed there.
@@ -601,6 +593,24 @@ fn narrowing_the_window_keeps_the_question_and_the_path_on_screen() {
     rig.send("\x1b[B");
     rig.see("❯ 4. Quit");
     assert!(whole_question(&rig), "{}", rig.screen());
+    rig.send("\r");
+    assert_quit(&mut rig);
+}
+
+#[test]
+fn the_trust_question_resizes_without_cursor_replies() {
+    let mut rig = question("0", "0");
+    rig.parser.callbacks_mut().answer_cursor = false;
+    rig.output.clear();
+    rig.resize(80, 24);
+    rig.wait_for("the redrawn question", |r| {
+        r.output.contains("Enter") && whole_question(r)
+    });
+    // A report arriving after fallback must neither cancel nor mark a row.
+    rig.send("\x1b[2;3R\x1b[B");
+    rig.see("❯ 2. Yes, for this session only");
+    rig.send("4");
+    rig.see("❯ 4. Quit");
     rig.send("\r");
     assert_quit(&mut rig);
 }

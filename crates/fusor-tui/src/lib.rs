@@ -24,6 +24,7 @@ pub mod resume;
 mod status;
 mod tool_rows;
 mod transcript;
+mod tty;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -44,7 +45,7 @@ use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
-use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::backend::{Backend, ClearType};
 use ratatui::layout::Position;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -173,6 +174,8 @@ pub struct Input {
     events: Option<mpsc::Receiver<Stamped>>,
     paused: Arc<AtomicBool>,
     reading: Arc<Mutex<()>>,
+    /// All screens share crossterm's queue, including any outstanding cursor replies.
+    cursor_timed_out: Arc<AtomicBool>,
     /// Which reader's turn it is. Each chat or picker takes the next number, and an
     /// event read during an earlier turn is dropped, not handed to the next reader.
     turn: Arc<AtomicU64>,
@@ -378,11 +381,12 @@ pub async fn run(
         restore_terminal();
         return failed(1);
     }
-    if launch.fresh_screen {
-        clear_screen();
-    }
     let stdout = std::io::stdout();
-    let mut chat = match Chat::start(launch, CrosstermBackend::new(&stdout), true, updates) {
+    let mut backend = input.backend(&stdout);
+    if launch.fresh_screen {
+        clear_screen(&mut backend);
+    }
+    let mut chat = match Chat::start(launch, backend, true, updates) {
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
@@ -429,15 +433,12 @@ pub fn restore_terminal() {
 /// Moves what is on the screen up into the terminal's scrollback and puts the cursor at the
 /// top left, so the chat starts on a clear screen and nothing the shell showed is lost.
 /// Line feeds scroll the screen in every terminal; an erase would discard it in some.
-fn clear_screen() {
-    use std::io::Write as _;
-
+fn clear_screen(backend: &mut impl Backend) {
     let Ok((_, rows)) = crossterm::terminal::size() else {
         return;
     };
-    let mut out = std::io::stdout();
-    let _ = out.write_all("\n".repeat(rows as usize).as_bytes());
-    let _ = crossterm::execute!(out, crossterm::cursor::MoveTo(0, 0));
+    let _ = std::io::stdout().write_all("\n".repeat(rows as usize).as_bytes());
+    let _ = backend.set_cursor_position(Position::ORIGIN);
 }
 
 pub(crate) fn enter() -> std::io::Result<()> {

@@ -15,11 +15,10 @@ use fusor_store::{LogRecord, SessionId, SessionStore};
 use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{Supervisor, TaskRow};
 use futures::StreamExt;
-use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::backend::{Backend, ClearType};
 use ratatui::layout::Size;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use ratatui::{Terminal, TerminalOptions, Viewport};
 use rust_decimal::Decimal;
 
 use crate::tool_rows::ToolRows;
@@ -691,33 +690,20 @@ pub async fn pick(
     let mut picker = Picker::new(choices);
     // Room for the selected row's full refusal, including on Enter, at this width; and
     // again at each new width, where the refusal wraps into more or fewer lines.
-    let viewport = |picker: &Picker, size: Size| {
-        let height = picker.height(size.width).min(size.height).max(1);
-        Terminal::with_options(
-            CrosstermBackend::new(std::io::stdout()),
-            TerminalOptions {
-                viewport: Viewport::Inline(height),
-            },
-        )
-    };
+    let height = |picker: &Picker, size: Size| picker.height(size.width).min(size.height).max(1);
     let picked = async {
         crate::enter()?;
         let mut built: Size = crossterm::terminal::size()?.into();
-        let mut term = viewport(&picker, built)?;
+        let stdout = std::io::stdout();
+        let mut term = crate::inline_terminal(input.backend(&stdout), height(&picker, built))?;
         let mut events = input.events();
-        let mut resize = tokio::time::interval(Duration::from_millis(100));
         let picked = 'picker: loop {
             let now = Timestamp::now();
             let size = term.size()?;
             // A window that changed size has moved or rewrapped what was drawn. As the
             // launch's questions do, clear it and build the region again for the new width.
             if size != built {
-                crossterm::execute!(
-                    std::io::stdout(),
-                    crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
-                    crossterm::cursor::MoveTo(0, 0)
-                )?;
-                term = viewport(&picker, size)?;
+                crate::tty::rebuild(&mut term, height(&picker, size))?;
                 built = size;
             }
             term.draw(|f| {
@@ -729,7 +715,10 @@ pub async fn pick(
                     .collect();
                 f.render_widget(Paragraph::new(lines), area);
             })?;
-            // A stalled reader can miss SIGWINCH. Check the size independently too.
+            // Give the reader the first chance to consume SIGWINCH. An immediate
+            // timer tick can redraw before it does, and on macOS a key typed
+            // after that draw can get stuck behind the pending resize.
+            // Still check the size independently in case the reader stalls.
             loop {
                 tokio::select! {
                     ev = events.next() => match ev.transpose()? {
@@ -743,7 +732,7 @@ pub async fn pick(
                         Some(_) => {}
                         None => break 'picker None,
                     },
-                    _ = resize.tick() => if term.size()? != size { break },
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => if term.size()? != size { break },
                 }
             }
         };

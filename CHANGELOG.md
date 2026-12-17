@@ -15,6 +15,11 @@ Entries are written for people who use Fusor or script against it.
   If a session log write fails, the live token count can be higher than
   the count recovered when you resume.
 
+### Fixed
+
+- The session picker, chat and startup questions now open and resize even
+  when a terminal is slow to report the cursor position or never replies.
+
 ## [0.3.0] - 2026-12-17
 
 ### Notes for this release

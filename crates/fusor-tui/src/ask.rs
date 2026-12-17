@@ -9,16 +9,16 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
-use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::backend::{Backend, ClearType};
 use ratatui::layout::Size;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
-use ratatui::{Terminal, TerminalOptions, Viewport};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::Input;
 use crate::approvals::PAUSE;
+use crate::tty::Screen;
 
 /// A character that draws nothing, or only moves or reorders what is drawn: Unicode's
 /// Default_Ignorable_Code_Point set (the direction marks are in it), the line and
@@ -504,19 +504,8 @@ fn drain(input: &Input) -> io::Result<()> {
     Ok(())
 }
 
-type Screen = Terminal<CrosstermBackend<io::Stdout>>;
-
-fn viewport(height: u16) -> io::Result<Screen> {
-    Terminal::with_options(
-        CrosstermBackend::new(io::stdout()),
-        TerminalOptions {
-            viewport: Viewport::Inline(height),
-        },
-    )
-}
-
 /// Put the cursor `keep` rows under the live region's top row and erase from there down.
-fn erase(term: &mut Screen, keep: u16) -> io::Result<()> {
+fn erase(term: &mut Screen<'_>, keep: u16) -> io::Result<()> {
     let area = term.get_frame().area();
     let mut top = area.as_position();
     top.y += keep.min(area.height);
@@ -532,19 +521,14 @@ fn wanted(asking: &Asking, size: Size) -> u16 {
 }
 
 /// One draw. Returns the window's size as the draw saw it.
-fn draw(term: &mut Screen, asking: &mut Asking, built: &mut Size) -> io::Result<Size> {
+fn draw(term: &mut Screen<'_>, asking: &mut Asking, built: &mut Size) -> io::Result<Size> {
     // A window that changed size has moved or rewrapped what was drawn, and where to
     // is the terminal's own business. So nothing drawn before is trusted: the window
     // is cleared and everything the reader owns, the question's text too, is drawn
     // again from the top.
     let size = term.size()?;
     if size != *built {
-        crossterm::execute!(
-            io::stdout(),
-            crossterm::terminal::Clear(crossterm::terminal::ClearType::All),
-            crossterm::cursor::MoveTo(0, 0)
-        )?;
-        *term = viewport(wanted(asking, size))?;
+        crate::tty::rebuild(term, wanted(asking, size))?;
         *built = size;
     }
     loop {
@@ -565,7 +549,7 @@ fn draw(term: &mut Screen, asking: &mut Asking, built: &mut Size) -> io::Result<
 }
 
 async fn read_answer(
-    term: &mut Screen,
+    term: &mut Screen<'_>,
     asking: &mut Asking,
     built: &mut Size,
     input: &mut Input,
@@ -617,7 +601,8 @@ pub async fn ask(question: Question, input: &mut Input) -> io::Result<Answer> {
         drain(input)?;
         let mut asking = Asking::new(question, Instant::now());
         let mut built: Size = crossterm::terminal::size()?.into();
-        let mut term = viewport(wanted(&asking, built))?;
+        let stdout = io::stdout();
+        let mut term = crate::inline_terminal(input.backend(&stdout), wanted(&asking, built))?;
         let result = read_answer(&mut term, &mut asking, &mut built, input).await;
         // Erase the rows even if reading or drawing failed.
         erase(&mut term, asking.kept())?;
