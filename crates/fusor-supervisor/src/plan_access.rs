@@ -156,6 +156,7 @@ impl Supervisor {
 
     /// Only a confirmed, journalled choice changes the provider of future
     /// OpenAI sessions. Running sessions retain their original client.
+    /// The chat shows these refusals directly. Keep model ids and store errors out.
     pub fn use_openai_key(
         &self,
         cause: PlanCause,
@@ -166,7 +167,7 @@ impl Supervisor {
         }
         let model = &self.sidekick.model;
         if model.provider == ProviderId::OpenAi && self.prices.lookup_ref(model).is_none() {
-            return Err(format!("no price for the sidekick model {model}"));
+            return Err("no price for the OpenAI sidekick model".into());
         }
         // There must be a plan to leave. No entry is a plan lead whose sidekicks
         // are elsewhere.
@@ -182,7 +183,7 @@ impl Supervisor {
                 answer: PlanAnswer::UseKey,
             },
         )
-        .map_err(|s| s.message())?;
+        .map_err(|_| "the journal write failed and the supervisor stopped".to_owned())?;
         let scanned = Arc::new(ScanningProvider {
             inner: provider,
             scanner: self.scanner.clone(),

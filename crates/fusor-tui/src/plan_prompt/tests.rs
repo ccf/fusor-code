@@ -521,10 +521,7 @@ async fn tab_still_completes_a_command_name() {
 }
 
 fn hooks(c: &mut TestChat) {
-    c.app.ctl.as_mut().unwrap().plan_hooks = Some(PlanHooks {
-        cause: Arc::new(|| None),
-        key: None,
-    });
+    c.app.ctl.as_mut().unwrap().plan_hooks = Some(PlanHooks::new(Arc::new(|| None), None));
 }
 
 #[tokio::test]
@@ -765,13 +762,15 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
             {
                 let name = path.strip_prefix(root).unwrap().to_str().unwrap();
                 let text = fs::read_to_string(&path).unwrap();
-                let production = text
-                    .rsplit_once("#[cfg(test)]")
-                    .map_or(text.as_str(), |(a, _)| a);
-                let lines = production
+                let mut lines: Vec<_> = text
                     .lines()
-                    .filter(|l| !l.trim_start().starts_with("//"));
-                files.insert(name.into(), lines.collect::<Vec<_>>().join("\n"));
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect();
+                // Some tests quote the attribute in their own source walks.
+                if let Some(tests) = lines.iter().rposition(|l| l.trim() == "#[cfg(test)]") {
+                    lines.truncate(tests);
+                }
+                files.insert(name.into(), lines.join("\n"));
             }
         }
     }
@@ -819,14 +818,32 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
     assert_eq!(all.matches("use_openai_key(").count(), 2);
     assert_eq!(all.matches(".to_key(").count(), 1);
     assert_eq!(all.matches("fn to_key(").count(), 1);
-    for call in ["use_openai_key(", ".to_key(", "build_key()"] {
-        assert!(confirmed.contains(call), "{call}");
+    let compact = |s: &str| s.split_whitespace().collect::<String>();
+    for call in [
+        "use_openai_key(",
+        ".to_key(",
+        ".plan_limit_key_hook()",
+        "build_key()",
+    ] {
+        assert!(compact(confirmed).contains(call), "{call}");
     }
-    assert_eq!(prompt.matches("build_key()").count(), 1);
-    assert_eq!(prompt.matches(".key.").count(), 2); // presence and the deferred build
+    // Count references too, so even passing the accessor as a function fails.
+    let hooks = compact(body(&files["fusor-tui/src/lib.rs"], "mod plan_hooks {"));
+    assert!(hooks.contains(",deferred_key:Option<KeyProvider>,}"));
+    assert!(hooks.contains(&compact(
+        "fn plan_limit_key_hook(&self) -> Option<&KeyProvider> { self.deferred_key.as_ref() }"
+    )));
+    assert!(hooks.contains(&compact(
+        "fn has_key(&self) -> bool { self.deferred_key.is_some() }"
+    )));
+    assert_eq!(all.matches("deferred_key").count(), 4); // field, constructor and two reads
+    assert_eq!(all.matches("plan_limit_key_hook").count(), 2); // definition and confirmed answer
+    assert_eq!(compact(prompt).matches("build_key()").count(), 1);
     assert_eq!(all.matches("Act::UseKey").count(), 2);
-    let yes = body(prompt, "Char('y') if self.focus == Focus::Confirm =>");
-    assert!(yes.contains("Act::UseKey(cause)"));
+    let mark = body(prompt, "Char('y') if self.focus == Focus::Confirm =>");
+    assert!(mark.contains("self.focus = Focus::Marked"));
+    let enter = body(prompt, "Enter if self.focus == Focus::Marked =>");
+    assert!(enter.contains("Act::UseKey(cause)"));
     let mut reads = Vec::new();
     for (path, text) in &files {
         if path.starts_with("fusor-code/") && !path.contains("/chatgpt/") {
@@ -936,13 +953,13 @@ mod choice {
         };
         l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
         l.providers.add_fake(first);
-        l.plan_hooks = Some(PlanHooks {
-            cause: Arc::new(|| None),
-            key: Some(Arc::new(move || {
+        l.plan_hooks = Some(PlanHooks::new(
+            Arc::new(|| None),
+            Some(Arc::new(move || {
                 calls.fetch_add(1, SeqCst);
                 Ok(paid.clone())
             })),
-        });
+        ));
         (clients, l)
     }
 
@@ -959,11 +976,21 @@ mod choice {
         assert!(c.app.plan_prompt.confirming());
     }
 
-    fn choose(c: &mut TestChat) {
-        open(c);
+    fn mark(c: &mut TestChat) {
         c.draw().unwrap();
         assert!(c.live_region().contains(CONFIRM_ROW));
         press(c, Y);
+        c.draw().unwrap();
+        assert!(
+            c.live_region()
+                .contains("Yes, metered API key. Enter to confirm")
+        );
+    }
+
+    fn choose(c: &mut TestChat) {
+        open(c);
+        mark(c);
+        press(c, Enter);
         assert!(c.app.plan_prompt.key_chosen());
     }
 
@@ -977,6 +1004,158 @@ mod choice {
                 ..
             }
         )));
+    }
+
+    #[tokio::test]
+    async fn a_word_starting_with_y_and_a_hasty_enter_cannot_choose_the_key() {
+        let e = env();
+        let (clients, mut c) = task(&e);
+        open(&mut c);
+        c.draw().unwrap();
+        c.app.pause();
+        c.type_str("yarn install");
+        c.draw().unwrap();
+        assert!(c.live_region().contains(CONFIRM_ROW));
+        assert!(c.app.editor.is_empty());
+        unchanged(&e, c.id, &clients);
+        press(&mut c, Enter);
+        assert!(c.app.plan_prompt.row().is_none());
+        unchanged(&e, c.id, &clients);
+
+        let (clients, mut c) = task(&e);
+        open(&mut c);
+        mark(&mut c);
+        c.on_event(Event::Key(key(Enter)));
+        unchanged(&e, c.id, &clients);
+        assert!(c.app.plan_prompt.confirming());
+        press(&mut c, Enter);
+        assert_eq!(clients.calls.load(SeqCst), 1);
+        assert!(c.app.plan_prompt.key_chosen());
+    }
+
+    #[tokio::test]
+    async fn enter_requires_a_drawn_mark_and_a_plain_press() {
+        use crossterm::event::{KeyEventKind, KeyModifiers};
+        let e = env();
+        let (clients, mut c) = task(&e);
+        open(&mut c);
+        c.draw().unwrap();
+        press(&mut c, Y);
+        c.on_event(Event::Key(key(Enter)));
+        unchanged(&e, c.id, &clients);
+        press(&mut c, Enter);
+        unchanged(&e, c.id, &clients);
+        c.draw().unwrap();
+        assert!(c.live_region().contains("Enter to confirm"));
+        c.on_event(Event::Resize(80, 24));
+        press(&mut c, Enter);
+        unchanged(&e, c.id, &clients);
+        c.draw().unwrap();
+        press(&mut c, Enter);
+        assert_eq!(clients.calls.load(SeqCst), 1);
+
+        for event in [
+            KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..key(Enter)
+            },
+            KeyEvent::new(Enter, KeyModifiers::ALT),
+        ] {
+            let (clients, mut c) = task(&e);
+            open(&mut c);
+            mark(&mut c);
+            c.app.pause();
+            c.app.on_key(event);
+            assert!(c.app.plan_prompt.row().is_none());
+            press(&mut c, Enter);
+            unchanged(&e, c.id, &clients);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stray_key_paste_or_focus_loss_clears_the_mark() {
+        let e = env();
+        for action in ["stray", "paste", "picker"] {
+            let (clients, mut c) = task(&e);
+            open(&mut c);
+            mark(&mut c);
+            match action {
+                "stray" => press(&mut c, Char('x')),
+                "paste" => c.app.on_paste("x"),
+                _ => {
+                    commands::run(&mut c.app, "/model");
+                    press(&mut c, Esc);
+                }
+            }
+            assert!(!c.app.plan_prompt.in_front());
+            assert_eq!(
+                c.app.editor.take(),
+                if action == "picker" { "" } else { "x" }
+            );
+            open(&mut c);
+            c.draw().unwrap();
+            press(&mut c, Enter);
+            assert!(c.app.plan_prompt.row().is_none());
+            unchanged(&e, c.id, &clients);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_approval_cannot_take_a_y_meant_for_the_plan_row() {
+        let e = env();
+        for confirm in [false, true] {
+            let (clients, mut c) = task(&e);
+            press(&mut c, Tab);
+            if confirm {
+                press(&mut c, K);
+            }
+            c.draw().unwrap();
+            c.app.pause();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            c.app.on_request(
+                ApprovalRequest {
+                    tool: "Bash".into(),
+                    input: serde_json::json!({"command":"cargo doc"}),
+                    cwd: e.root.clone(),
+                    reason: "docs".into(),
+                    asker: Asker::Lead,
+                    class: AskClass::Person,
+                },
+                tx,
+            );
+            c.app.on_key(key(Y));
+            assert_eq!(c.app.editor.take(), "y");
+            assert!(c.app.approvals.current().is_some());
+            assert_eq!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+            unchanged(&e, c.id, &clients);
+            c.draw().unwrap();
+            press(&mut c, Y);
+            assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_plain_k_press_opens_the_confirmation() {
+        use crossterm::event::{KeyEventKind, KeyModifiers};
+        let e = env();
+        let (_, mut c) = task(&e);
+        press(&mut c, Tab);
+        for event in [
+            KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..key(K)
+            },
+            KeyEvent::new(K, KeyModifiers::ALT),
+        ] {
+            c.app.pause();
+            c.app.on_key(event);
+            assert!(!c.app.plan_prompt.confirming());
+        }
+        press(&mut c, K);
+        assert!(c.app.plan_prompt.confirming());
     }
 
     #[tokio::test]
@@ -1012,12 +1191,14 @@ mod choice {
         c.app.pause(); // a slow first draw must start its own pause
         c.draw().unwrap();
         c.type_str("y");
+        assert_eq!(c.app.plan_prompt.confirm_row(), Some(CONFIRM_ROW));
         c.app.pause();
         c.app.on_key(KeyEvent {
             kind: KeyEventKind::Repeat,
             ..key(Y)
         });
         assert!(c.app.plan_prompt.confirming());
+        assert_eq!(c.app.plan_prompt.confirm_row(), Some(CONFIRM_ROW));
         assert!(c.app.editor.is_empty());
         unchanged(&e, c.id, &clients);
 
@@ -1163,7 +1344,9 @@ mod choice {
             assert_eq!(notes.matches(part).count(), 1);
         }
         unchanged(&e, c.id, &clients);
-        press(&mut c, Y);
+        mark(&mut c);
+        unchanged(&e, c.id, &clients);
+        press(&mut c, Enter);
         c.pump_until(|c| c.screen().contains("paid turn") && !c.app.busy)
             .await;
         assert_eq!(clients.calls.load(SeqCst), 1);
@@ -1225,8 +1408,8 @@ mod choice {
                 open(&mut c);
             }
             assert!(c.app.plan_prompt.confirming());
-            c.draw().unwrap();
-            press(&mut c, Y);
+            mark(&mut c);
+            press(&mut c, Enter);
             c.pump_until(|c| c.screen().contains("paid turn")).await;
             assert_eq!(clients.paid.requests().len(), 1);
         }
@@ -1244,6 +1427,51 @@ mod choice {
     }
 
     #[tokio::test]
+    async fn losing_the_offer_drops_the_confirmation_until_k_is_pressed_again() {
+        let e = env();
+        for lost in ["key", "price", "at enter"] {
+            let (clients, mut c) = task(&e);
+            open(&mut c);
+            mark(&mut c);
+            let ctl = c.app.ctl.as_mut().unwrap();
+            let hooks = if lost == "price" {
+                ctl.sidekick = Some(ModelRef {
+                    provider: OpenAi,
+                    model: "unknown".into(),
+                });
+                None
+            } else {
+                ctl.plan_hooks.take()
+            };
+            if lost == "at enter" {
+                press(&mut c, Enter);
+            } else {
+                c.draw().unwrap();
+            }
+            assert!(!c.app.plan_prompt.in_front());
+            assert_eq!(
+                c.app.notice.as_deref(),
+                Some(
+                    "The API key is no longer available for these models. OpenAI stays on your ChatGPT plan."
+                )
+            );
+            let ctl = c.app.ctl.as_mut().unwrap();
+            ctl.sidekick = None;
+            if lost != "price" {
+                // Restore the same deferred client after its temporary disappearance.
+                ctl.plan_hooks = hooks;
+            }
+            c.draw().unwrap();
+            assert!(c.live_region().contains("[k] use my API key"));
+            press(&mut c, Y);
+            assert_eq!(c.app.editor.take(), "y");
+            unchanged(&e, c.id, &clients);
+            choose(&mut c);
+            assert_eq!(clients.calls.load(SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn the_key_choice_needs_a_key_and_a_price_row_for_every_openai_model_in_use() {
         let e = env();
         for missing in ["key", "lead", "sidekick", "at answer"] {
@@ -1258,13 +1486,14 @@ mod choice {
                 model: "unknown".into(),
             };
             match missing {
-                "key" => ctl.plan_hooks.as_mut().unwrap().key = None,
+                "key" => ctl.plan_hooks = Some(PlanHooks::new(Arc::new(|| None), None)),
                 "lead" => ctl.model = unknown,
                 _ => ctl.sidekick = Some(unknown),
             }
             if missing == "at answer" {
                 press(&mut c, Y);
                 assert!(c.app.notice.is_some());
+                assert!(!c.app.plan_prompt.in_front());
             } else {
                 c.draw().unwrap();
                 assert!(!c.live_region().contains("[k]"));
@@ -1368,7 +1597,10 @@ mod choice {
         for build in [true, false] {
             let (clients, mut l) = setup(&e);
             if build {
-                l.plan_hooks.as_mut().unwrap().key = Some(Arc::new(|| Err("unavailable".into())));
+                l.plan_hooks = Some(PlanHooks::new(
+                    Arc::new(|| None),
+                    Some(Arc::new(|| Err("unavailable".into()))),
+                ));
             }
             let mut c = stopped(l).await;
             let path = e.store.log_path(&c.id).with_file_name("journal.jsonl");
@@ -1382,8 +1614,8 @@ mod choice {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
             }
             open(&mut c);
-            c.draw().unwrap();
-            press(&mut c, Y);
+            mark(&mut c);
+            press(&mut c, Enter);
             let why = if build {
                 "use the API key: unavailable"
             } else {
@@ -1442,10 +1674,23 @@ mod choice {
 
     #[test]
     fn the_note_after_the_key_choice_names_a_paused_task() {
-        assert_eq!(key_note(None), PAID);
+        use fusor_protocol::ErrorClass;
+        let paused = [
+            (TaskId(3), ErrorClass::PlanLimit),
+            (TaskId(4), ErrorClass::CreditsExhausted),
+            (TaskId(5), ErrorClass::SignInEnded),
+            (TaskId(6), ErrorClass::PlanLimit),
+        ];
+        assert_eq!(key_note(&[]), PAID);
         assert_eq!(
-            key_note(Some(TaskId(3))),
+            key_note(&paused[..1]),
             format!("{PAID} Task t3 stays paused. The lead may cancel it and delegate again.")
+        );
+        assert_eq!(
+            key_note(&paused),
+            format!(
+                "{PAID} Tasks t3 and t4 and t5 and t6 stay paused. The lead may cancel them and delegate again."
+            )
         );
     }
 }

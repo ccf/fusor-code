@@ -120,11 +120,39 @@ pub enum SignInCause {
     Unreadable,
 }
 
-/// What the chat needs to ask about plan access, built by `fusor-code`.
-/// Absent when the session did not launch on the plan.
-pub struct PlanHooks {
-    pub cause: Arc<dyn Fn() -> Option<SignInCause> + Send + Sync>,
-    pub key: Option<KeyProvider>,
+pub use plan_hooks::PlanHooks;
+
+// Keep the deferred builder private even from the chat's other modules.
+mod plan_hooks {
+    use super::{Arc, KeyProvider, SignInCause};
+
+    /// What the chat needs to ask about plan access, built by `fusor-code`.
+    /// Absent when the session did not launch on the plan.
+    pub struct PlanHooks {
+        pub cause: Arc<dyn Fn() -> Option<SignInCause> + Send + Sync>,
+        deferred_key: Option<KeyProvider>,
+    }
+
+    impl PlanHooks {
+        pub fn new(
+            cause: Arc<dyn Fn() -> Option<SignInCause> + Send + Sync>,
+            key: Option<KeyProvider>,
+        ) -> Self {
+            Self {
+                cause,
+                deferred_key: key,
+            }
+        }
+
+        pub fn has_key(&self) -> bool {
+            self.deferred_key.is_some()
+        }
+
+        /// Only the confirmed answer may obtain the builder.
+        pub fn plan_limit_key_hook(&self) -> Option<&KeyProvider> {
+            self.deferred_key.as_ref()
+        }
+    }
 }
 
 /// Everything the chat needs, built by `fusor-code`'s launch.
@@ -1107,8 +1135,12 @@ impl<B: Backend + Clone> Chat<B> {
         } else if self.app.approvals.current().is_none() {
             models::announce(&mut self.app, area);
         }
-        if self.app.plan_prompt.confirming() && !render::confirm_fits(&self.app, area) {
-            plan_prompt::withdraw_confirm(&mut self.app);
+        if self.app.plan_prompt.confirming() {
+            if !plan_prompt::offers_key(&self.app) {
+                plan_prompt::lost_offer(&mut self.app);
+            } else if !render::confirm_fits(&self.app, area) {
+                plan_prompt::withdraw_confirm(&mut self.app);
+            }
         }
         self.flush_transcript(area.width)?;
         let app = &self.app;

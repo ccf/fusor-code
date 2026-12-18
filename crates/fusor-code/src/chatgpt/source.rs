@@ -349,8 +349,8 @@ pub(crate) fn plan_hooks(source: &PlanSource, key: Option<KeyProvider>) -> fusor
     use fusor_tui::SignInCause;
 
     let source = source.clone();
-    fusor_tui::PlanHooks {
-        cause: Arc::new(move || {
+    fusor_tui::PlanHooks::new(
+        Arc::new(move || {
             source.cause().map(|cause| match cause {
                 Cause::NotSignedIn => SignInCause::NotSignedIn,
                 Cause::OtherAccount => SignInCause::OtherAccount,
@@ -361,7 +361,7 @@ pub(crate) fn plan_hooks(source: &PlanSource, key: Option<KeyProvider>) -> fusor
             })
         }),
         key,
-    }
+    )
 }
 
 #[derive(Debug)]
@@ -997,7 +997,9 @@ mod tests {
         use fusor_tui::SignInCause as Why;
 
         let r = Rig::start(IN_DATE).await;
-        assert!(super::plan_hooks(&r.source, None).key.is_none());
+        let without_key = super::plan_hooks(&r.source, None);
+        assert!(!without_key.has_key());
+        assert!(without_key.plan_limit_key_hook().is_none());
         let calls = Arc::new(AtomicUsize::new(0));
         let provider: Arc<dyn Provider> =
             Arc::new(fusor_agent::FakeProvider::default().with_id(ProviderId::OpenAi));
@@ -1010,6 +1012,7 @@ mod tests {
             })
         };
         let hooks = super::plan_hooks(&r.source, Some(key));
+        assert!(hooks.has_key());
         let ended = Record {
             state: State::Ended,
             ..signed_out()
@@ -1047,7 +1050,8 @@ mod tests {
         token(r.source.current().await, OLD_ACCESS);
         assert_eq!((hooks.cause)(), None);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert!(Arc::ptr_eq(&hooks.key.unwrap()().unwrap(), &provider));
+        let build_key = hooks.plan_limit_key_hook().unwrap();
+        assert!(Arc::ptr_eq(&build_key().unwrap(), &provider));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         r.no_requests().await;
     }

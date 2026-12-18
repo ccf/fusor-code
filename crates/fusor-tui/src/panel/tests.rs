@@ -999,6 +999,17 @@ pub(crate) async fn delegating_at(
     sup_scanner: Option<Arc<Scanner>>,
     resume: Option<SessionId>,
 ) -> (TuiLaunch, Arc<Supervisor>) {
+    delegating_with(fx, lead, sidekick, sup_scanner, resume, |_| {}).await
+}
+
+async fn delegating_with(
+    fx: &Fx,
+    lead: Arc<dyn Provider>,
+    sidekick: Arc<dyn Provider>,
+    sup_scanner: Option<Arc<Scanner>>,
+    resume: Option<SessionId>,
+    configure: impl FnOnce(&mut SupervisorDeps),
+) -> (TuiLaunch, Arc<Supervisor>) {
     let router: Arc<dyn Provider> = Arc::new(Router { lead, sidekick });
     let mut policy = Policy::new(
         PermissionMode::Default,
@@ -1054,7 +1065,7 @@ pub(crate) async fn delegating_at(
         ("PATH".into(), std::env::var("PATH").unwrap()),
         ("HOME".into(), fx.home.to_string_lossy().into_owned()),
     ]);
-    let d = SupervisorDeps {
+    let mut d = SupervisorDeps {
         store: fx.store.clone(),
         lead: lead_session.clone(),
         harness: fx.harness.clone(),
@@ -1109,6 +1120,7 @@ pub(crate) async fn delegating_at(
             .unwrap(),
         ),
     };
+    configure(&mut d);
     let (sup, inbox) = match resume {
         Some(id) => Supervisor::resume(d, &fx.store.read_journal(&id).unwrap()).await,
         None => Supervisor::start(d).await,
@@ -1617,6 +1629,85 @@ async fn after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again(
 }
 
 #[cfg(debug_assertions)]
+fn confirm_key(c: &mut crate::Chat<ratatui::backend::TestBackend>) {
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Char('k'),
+        KeyCode::Char('y'),
+        KeyCode::Enter,
+    ] {
+        c.app.pause();
+        c.on_event(key(code));
+        c.draw().unwrap();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn a_refused_key_choice_says_why_and_keeps_the_lead_paused() {
+    use crate::tests::limit;
+    use fusor_protocol::ProviderId::OpenAi;
+    use fusor_protocol::journal::PlanCause::PlanLimit;
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    enum Refusal {
+        Metered,
+        Unpriced,
+        Journal,
+    }
+    use Refusal::*;
+    for (case, why) in [
+        (Metered, "OpenAI requests already use an API key"),
+        (Unpriced, "no price for the OpenAI sidekick model"),
+        (
+            Journal,
+            "the journal write failed and the supervisor stopped",
+        ),
+    ] {
+        let fx = fixture();
+        let lead = Arc::new(FakeProvider::new(vec![limit()]).with_id(OpenAi).on_plan());
+        let paid = Arc::new(FakeProvider::default().with_id(OpenAi));
+        // Force mismatches that the normal offer check rules out.
+        let (mut l, sup) =
+            delegating_with(&fx, lead.clone(), lead, None, None, |deps| match case {
+                Metered => deps.providers = Providers::new().with(paid.clone()),
+                Unpriced => deps.sidekick.model.model = "unpriced".into(),
+                Journal => {}
+            })
+            .await;
+        l.plan_hooks = Some(crate::PlanHooks::new(
+            Arc::new(|| None),
+            Some(Arc::new(move || Ok(paid.clone()))),
+        ));
+        let mut c = crate::tests::chat(l);
+        c.send("start");
+        c.pump_until(|c| c.app.plan_prompt.lead_paused() == Some(PlanLimit))
+            .await;
+        let before = journal(&fx, &sup);
+        if matches!(case, Journal) {
+            let path = fx.store.log_path(&c.id).with_file_name("journal.jsonl");
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"x")
+                .unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        confirm_key(&mut c);
+        assert_eq!(
+            c.app.notice,
+            Some(format!("Could not switch to your API key: {why}."))
+        );
+        assert_eq!(c.app.plan_prompt.lead_paused(), Some(PlanLimit));
+        assert!(c.app.ctl.as_ref().unwrap().openai_key.is_none());
+        assert_eq!(journal(&fx, &sup), before);
+        c.app.pause();
+        c.quit().await;
+    }
+}
+
+#[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_key_choice_moves_new_delegation_and_a_paused_lead() {
     use crate::tests::limit;
@@ -1648,10 +1739,10 @@ async fn the_key_choice_moves_new_delegation_and_a_paused_lead() {
         sidekick: next.clone(),
     });
     l.sidekick = Some(l.cfg.model.clone());
-    l.plan_hooks = Some(crate::PlanHooks {
-        cause: Arc::new(|| None),
-        key: Some(Arc::new(move || Ok(client.clone()))),
-    });
+    l.plan_hooks = Some(crate::PlanHooks::new(
+        Arc::new(|| None),
+        Some(Arc::new(move || Ok(client.clone()))),
+    ));
     let mut c = crate::tests::chat_sized(l, 160, 30);
     c.send("check the files");
     c.pump_until(|c| {
@@ -1660,11 +1751,7 @@ async fn the_key_choice_moves_new_delegation_and_a_paused_lead() {
             && c.live_region().contains("[k] use my API key")
     })
     .await;
-    for code in [KeyCode::Tab, KeyCode::Char('k'), KeyCode::Char('y')] {
-        c.app.pause();
-        c.on_event(key(code));
-        c.draw().unwrap();
-    }
+    confirm_key(&mut c);
     c.pump_until(|c| panel_row(c, "t2").is_some_and(|r| r.contains("Delivered")))
         .await;
     assert!(

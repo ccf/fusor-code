@@ -539,15 +539,17 @@ pub fn prompt_fits(app: &App, area: Rect) -> bool {
 /// Reserve the entire question or none of it. Even the shortest frame
 /// needs one status row and one row for the cursor in the draft.
 fn confirm_lines(app: &App, area: Rect) -> Vec<Line<'static>> {
-    if !app.plan_prompt.confirming()
-        || area.width < 4
+    let Some(row) = app.plan_prompt.confirm_row() else {
+        return Vec::new();
+    };
+    if area.width < 4
         || app.approvals.current().is_some()
         || app.overlay_rows().is_some()
         || app.quit_dialog.is_some()
     {
         return Vec::new();
     }
-    let line = Line::styled(crate::plan_prompt::CONFIRM_ROW, app.palette().attention);
+    let line = Line::styled(row, app.palette().attention);
     let lines = wrap_line(&line, area.width, "");
     if lines.len() + usize::from(2 + 2 * input_border(app, area)) > usize::from(area.height) {
         return Vec::new();
@@ -860,13 +862,132 @@ mod tests {
         a
     }
 
+    #[tokio::test]
+    async fn a_failed_draw_or_a_resize_during_draw_disarms_the_confirmation() {
+        use ratatui::backend::{Backend, ClearType, WindowSize};
+        use ratatui::layout::Size;
+        use std::{cell::Cell, io, ops::Range};
+
+        // The ordinary TestBackend is infallible and always reports one size.
+        #[derive(Clone)]
+        struct Screen {
+            fail: bool,
+            size: Size,
+            once: Cell<Option<Size>>,
+        }
+        impl Backend for Screen {
+            type Error = io::Error;
+            fn size(&self) -> io::Result<Size> {
+                Ok(self.once.take().unwrap_or(self.size))
+            }
+            fn draw<'a, I>(&mut self, _: I) -> io::Result<()>
+            where
+                I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+            {
+                if self.fail {
+                    return Err(io::Error::other("draw failed"));
+                }
+                Ok(())
+            }
+            fn get_cursor_position(&mut self) -> io::Result<Position> {
+                Ok(Position::ORIGIN)
+            }
+            fn set_cursor_position<P: Into<Position>>(&mut self, _: P) -> io::Result<()> {
+                Ok(())
+            }
+            fn clear(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn clear_region(&mut self, _: ClearType) -> io::Result<()> {
+                Ok(())
+            }
+            fn scroll_region_up(&mut self, _: Range<u16>, _: u16) -> io::Result<()> {
+                Ok(())
+            }
+            fn scroll_region_down(&mut self, _: Range<u16>, _: u16) -> io::Result<()> {
+                Ok(())
+            }
+            fn show_cursor(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn hide_cursor(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn window_size(&mut self) -> io::Result<WindowSize> {
+                unreachable!()
+            }
+        }
+
+        let e = env();
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.plan_hooks = Some(crate::PlanHooks::new(
+            Arc::new(|| None),
+            Some(Arc::new(|| Err("unused".into()))),
+        ));
+        let backend = Screen {
+            fail: false,
+            size: Size::new(80, 30),
+            once: Cell::new(None),
+        };
+        let mut c =
+            crate::Chat::start(l, backend, false, tokio::sync::watch::channel(None).1).unwrap();
+        c.app.plan_prompt = confirming(0, false).plan_prompt;
+        c.draw().unwrap();
+        assert!(c.app.plan_prompt.confirm_drawn);
+        c.term.backend_mut().fail = true;
+        assert_eq!(c.draw().unwrap_err().to_string(), "draw failed");
+        assert!(!c.app.plan_prompt.confirm_drawn);
+        c.term.backend_mut().fail = false;
+        c.draw().unwrap();
+        assert!(c.app.plan_prompt.confirm_drawn);
+
+        // The preflight sees the old size. Ratatui's automatic resize inside
+        // draw sees the smaller terminal, too late to withdraw the question.
+        let screen = c.term.backend_mut();
+        screen.once.set(Some(screen.size));
+        screen.size = Size::new(20, 2);
+        c.draw().unwrap();
+        assert_eq!(c.term.get_frame().area().as_size(), Size::new(20, 2));
+        assert!(c.app.plan_prompt.confirming());
+        assert!(!c.app.plan_prompt.confirm_drawn);
+        c.cancel.cancel();
+    }
+
+    #[test]
+    fn an_approval_or_quit_dialog_owns_the_room_even_with_a_confirmation_open() {
+        use crate::panel::tests::sidekick_req;
+        use crate::quit::{self, After};
+
+        // Normal key handling drops the confirmation. Force both states to
+        // check that sizing itself yields to the dialog or approval.
+        let area = Rect::new(0, 0, 80, LIVE_HEIGHT);
+        let mut a = confirming(1, false);
+        assert!(confirm_fits(&a, area));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let req = sidekick_req(
+            "/repo".as_ref(),
+            "Bash",
+            serde_json::json!({"command": "true"}),
+        );
+        a.approvals.push(req, tx);
+        assert!(!confirm_fits(&a, area));
+        a.approvals.clear();
+        quit::request(&mut a, After::Quit);
+        assert!(a.quit_dialog.is_some());
+        a.plan_prompt = confirming(0, false).plan_prompt;
+        assert!(!confirm_fits(&a, area));
+    }
+
     #[test]
     fn the_confirmation_is_whole_on_a_narrow_and_on_a_short_terminal() {
         let mut a = confirming(8, true);
         a.editor.set("one\ntwo\nthree");
         assert_eq!(wrap(&a.landings.row().unwrap(), 40).len(), 2);
         let question = a.plan_prompt.row().unwrap();
-        assert_eq!(question, "Use your API key, metered?  [y]es [n]o");
+        assert_eq!(question, "Use metered API key? [y] then Enter [n]o");
         assert!(question.width() <= 40 && question.contains("metered"));
         for h in 3..=16 {
             let screen = rows(draw_at(&a, 40, h).backend().buffer());
@@ -892,7 +1013,7 @@ mod tests {
             !draw_at(&a, 40, LIVE_HEIGHT)
                 .backend()
                 .to_string()
-                .contains("[y]es")
+                .contains("[y] then Enter")
         );
     }
 

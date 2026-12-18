@@ -11,14 +11,15 @@ use crate::SignInCause;
 use crate::app::App;
 use crate::chat_inbox::PlanGo;
 
-pub const CONFIRM_ROW: &str = "Use your API key, metered?  [y]es [n]o";
+pub const CONFIRM_ROW: &str = "Use metered API key? [y] then Enter [n]o";
+const MARKED_ROW: &str = "Yes, metered API key. Enter to confirm";
 pub const CONFIRM_NOTE: &str = "Use your OpenAI API key for the rest of this session? It is metered: \
-    OpenAI bills the key per token, and dollar budgets count it. For a lasting change set \
-    providers.openai.auth to \"apiKey\" in ~/.fusor/settings.json.";
+    OpenAI bills the key per token, and dollar budgets count it. Press y, pause, then press Enter \
+    to confirm. For a lasting change set providers.openai.auth to \"apiKey\" in ~/.fusor/settings.json.";
 
 pub fn offers_key(app: &App) -> bool {
     let Some(ctl) = &app.ctl else { return false };
-    ctl.plan_hooks.as_ref().is_some_and(|h| h.key.is_some())
+    ctl.plan_hooks.as_ref().is_some_and(|h| h.has_key())
         && std::iter::once(&ctl.model).chain(&ctl.sidekick).all(|m| {
             m.provider != ProviderId::OpenAi || ctl.switch.prices().lookup_ref(m).is_some()
         })
@@ -32,14 +33,28 @@ pub fn withdraw_confirm(app: &mut App) {
     );
 }
 
-fn key_note(paused: Option<TaskId>) -> String {
+pub fn lost_offer(app: &mut App) {
+    app.plan_prompt.leave_front();
+    app.notice = Some(
+        "The API key is no longer available for these models. OpenAI stays on your ChatGPT plan."
+            .into(),
+    );
+}
+
+fn key_note(paused: &[(TaskId, fusor_protocol::ErrorClass)]) -> String {
     let mut note =
         "OpenAI requests now use your API key for the rest of this session. They are metered."
             .to_owned();
-    if let Some(id) = paused {
-        note.push_str(&format!(
+    let ids: Vec<_> = paused.iter().map(|(id, _)| id.to_string()).collect();
+    match ids.as_slice() {
+        [] => {}
+        [id] => note.push_str(&format!(
             " Task {id} stays paused. The lead may cancel it and delegate again."
-        ));
+        )),
+        _ => note.push_str(&format!(
+            " Tasks {} stay paused. The lead may cancel them and delegate again.",
+            ids.join(" and ")
+        )),
     }
     note
 }
@@ -104,6 +119,7 @@ enum Focus {
     Row,
     Usage,
     Confirm,
+    Marked,
 }
 
 struct Slot {
@@ -205,8 +221,8 @@ impl PlanPrompt {
 
     pub fn row_with_offer(&self, offer: bool) -> Option<String> {
         let slot = self.pending()?;
-        if self.confirming() {
-            return Some(CONFIRM_ROW.into());
+        if let Some(row) = self.confirm_row() {
+            return Some(row.into());
         }
         if self.focus == Focus::Usage {
             return Some("Buy usage or raise the limit at https://chatgpt.com/settings/usage  [t] I have, try again [n]ot now".into());
@@ -234,7 +250,15 @@ impl PlanPrompt {
     }
 
     pub fn confirming(&self) -> bool {
-        self.focus == Focus::Confirm
+        self.confirm_row().is_some()
+    }
+
+    pub fn confirm_row(&self) -> Option<&'static str> {
+        match self.focus {
+            Focus::Confirm => Some(CONFIRM_ROW),
+            Focus::Marked => Some(MARKED_ROW),
+            _ => None,
+        }
     }
 
     pub fn takes_key(&self, key: &KeyEvent, completing: bool) -> bool {
@@ -243,8 +267,16 @@ impl PlanPrompt {
 
     pub fn on_key(&mut self, key: KeyEvent, quiet: bool, offer: bool) -> (bool, Option<Act>) {
         use KeyCode::*;
+        let plain = key.kind == KeyEventKind::Press && key.modifiers.is_empty();
+        // Even an intervening key swallowed during the pause cancels the mark.
+        if self.focus == Focus::Marked && (key.code != Enter || !plain) {
+            self.focus = Focus::Confirm;
+            self.confirm_drawn = false;
+        }
         // App counts even a swallowed key, so a burst after Tab keeps restarting the pause.
-        let decline = self.confirming() && matches!(key.code, Enter | Esc | Char('n'));
+        // Keep letters (including the n in "yarn") together in a typing burst.
+        let decline = (self.confirming() && key.code == Esc)
+            || (self.focus == Focus::Confirm && key.code == Enter);
         if !quiet && !decline && self.takes_key(&key, false) {
             return (true, None);
         }
@@ -256,6 +288,13 @@ impl PlanPrompt {
             Tab => {
                 self.leave_front();
                 self.focus = Focus::Row;
+            }
+            Enter if self.focus == Focus::Marked => {
+                if self.confirm_drawn {
+                    self.focus = Focus::Confirm;
+                    self.confirm_drawn = false;
+                    return (true, Some(Act::UseKey(cause)));
+                }
             }
             Enter | Esc | Char('n') if self.focus != Focus::Out => {
                 slot.dismissed = true;
@@ -269,16 +308,16 @@ impl PlanPrompt {
                 return (true, Some(Act::TryAgain(cause)));
             }
             Char('k') if cause == PlanLimit && self.focus == Focus::Row && offer => {
-                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+                if plain {
                     self.focus = Focus::Confirm;
                     self.confirm_drawn = false;
                     return (true, Some(Act::Confirm));
                 }
             }
             Char('y') if self.focus == Focus::Confirm => {
-                if self.confirm_drawn && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
-                {
-                    return (true, Some(Act::UseKey(cause)));
+                if plain && self.confirm_drawn {
+                    self.focus = Focus::Marked;
+                    self.confirm_drawn = false;
                 }
             }
             _ => {
@@ -323,11 +362,14 @@ pub fn run(app: &mut App, act: Act) {
         Act::Confirm => return app.transcript.aside_note(CONFIRM_NOTE),
         Act::UseKey(cause) => {
             if !offers_key(app) {
-                app.notice = Some("The API key is no longer available for these models. OpenAI stays on your ChatGPT plan.".into());
-                return;
+                return lost_offer(app);
             }
             let Some(ctl) = &mut app.ctl else { return };
-            let Some(build_key) = ctl.plan_hooks.as_ref().and_then(|h| h.key.as_ref()) else {
+            let Some(build_key) = ctl
+                .plan_hooks
+                .as_ref()
+                .and_then(|h| h.plan_limit_key_hook())
+            else {
                 return;
             };
             let provider = match build_key() {
@@ -340,15 +382,20 @@ pub fn run(app: &mut App, act: Act) {
                 }
             };
             let recorded = match &ctl.sup {
-                Some(sup) => sup.use_openai_key(cause, provider.clone()),
-                None => ctl.record(&JournalEntry::PlanAccessAnswer {
-                    cause,
-                    answer: PlanAnswer::UseKey,
-                }),
+                Some(sup) => sup
+                    .use_openai_key(cause, provider.clone())
+                    .map_err(|why| format!("Could not switch to your API key: {why}.")),
+                None => ctl
+                    .record(&JournalEntry::PlanAccessAnswer {
+                        cause,
+                        answer: PlanAnswer::UseKey,
+                    })
+                    .map_err(|_| {
+                        "Could not record the choice. OpenAI stays on your ChatGPT plan.".to_owned()
+                    }),
             };
-            if recorded.is_err() {
-                app.notice =
-                    Some("Could not record the choice. OpenAI stays on your ChatGPT plan.".into());
+            if let Err(notice) = recorded {
+                app.notice = Some(notice);
                 return;
             }
             ctl.access.to_key(provider.clone());
@@ -360,13 +407,12 @@ pub fn run(app: &mut App, act: Act) {
             p.leave_front();
             p.go.give(p.lead_paused().unwrap_or(cause));
             app.notice = None;
-            let paused = ctl.sup.as_ref().and_then(|sup| {
-                sup.run_report()
-                    .paused
-                    .into_iter()
-                    .find_map(|(id, class)| PlanCause::of(&class).map(|_| id))
-            });
-            return app.transcript.aside_note(&key_note(paused));
+            let paused = ctl
+                .sup
+                .as_ref()
+                .map(|sup| sup.run_report().paused)
+                .unwrap_or_default();
+            return app.transcript.aside_note(&key_note(&paused));
         }
         Act::NotNow(c) => (c, PlanAnswer::NotNow),
         Act::TryAgain(c) => (c, PlanAnswer::TryAgain),
