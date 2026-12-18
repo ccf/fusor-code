@@ -2272,3 +2272,908 @@ async fn switch_to_an_unpriced_model_is_refused() {
     s.run("hi".into(), CancellationToken::new()).await;
     assert_eq!(b.fake.requests()[0].model, MODEL);
 }
+
+// Only a debug build exposes FakeProvider::on_plan to integration tests.
+#[cfg(debug_assertions)]
+mod plan_access {
+    use super::*;
+    use fusor_agent::{Inbox, LeadEvent, Pause, SafePoint, SwitchDrop, SwitchRequest};
+    use fusor_protocol::{Billing, CompactionReason};
+    use fusor_provider::{Access, Provider, StreamEvent};
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    // ---- Billing follows the provider that served each request. ----
+
+    fn meter_with(limit: Option<Decimal>) -> Arc<SpendMeter> {
+        Arc::new(SpendMeter::new(limit, None))
+    }
+
+    fn plan_deps(
+        e: &Env,
+        script: Vec<Result<ScriptedTurn, ProviderError>>,
+        cfg: &LeadConfig,
+    ) -> (SessionDeps, Arc<FakeProvider>) {
+        let (mut deps, _, _) = deps_with(
+            e,
+            vec![],
+            policy(e, PermissionMode::Default, true),
+            vec![],
+            None,
+            Arc::new(FakeClock::new()),
+        );
+        let fake = Arc::new(
+            FakeProvider::new(script)
+                .with_id(cfg.model.provider)
+                .on_plan(),
+        );
+        deps.provider = fake.clone();
+        deps.meter = meter_with(cfg.budget_usd);
+        (deps, fake)
+    }
+
+    fn session_on_plan(
+        e: &Env,
+        script: Vec<Result<ScriptedTurn, ProviderError>>,
+        cfg: LeadConfig,
+    ) -> (Session, Arc<FakeProvider>, Arc<SpendMeter>) {
+        let (deps, fake) = plan_deps(e, script, &cfg);
+        let meter = deps.meter.clone();
+        (Session::new(deps, cfg).unwrap(), fake, meter)
+    }
+
+    fn glob_turn(id: &str) -> Result<ScriptedTurn, ProviderError> {
+        turn_with(
+            vec![tool_use(id, "Glob", json!({"pattern": "*"}))],
+            StopReason::ToolUse,
+            usage(500),
+        )
+    }
+
+    /// Inspect the serialized records so a missing field cannot stand in for a null.
+    fn attempts(e: &Env, s: &Session) -> Vec<Value> {
+        let path = e
+            .base
+            .join("fusor/sessions")
+            .join(s.id().to_string())
+            .join("log.jsonl");
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].take())
+            .filter(|event| event["type"] == "model_turn" || event["type"] == "provider_error")
+            .collect()
+    }
+
+    fn assert_plan_turn(record: &Value, tokens: Usage) {
+        assert_eq!(record["type"], "model_turn");
+        assert_eq!(record["billing"], "plan");
+        assert_eq!(record["cost_usd"], "0");
+        assert_eq!(record["request"].get("max_tokens"), Some(&Value::Null));
+        assert_eq!(record["request"]["cache_tier"], "auto");
+        assert_eq!(record["usage"], json!(tokens));
+    }
+
+    #[tokio::test]
+    async fn a_plan_turn_or_failed_plan_attempt_adds_nothing_to_any_dollar_sum() {
+        let e = env();
+        let script = vec![
+            err(ErrorClass::Overloaded, Some(usage(600))),
+            glob_turn("g"),
+            end("done"),
+        ];
+        // Either of the first two attempts would exhaust the budget on a key.
+        let config = LeadConfig {
+            budget_usd: Some(Decimal::new(1, 2)),
+            ..cfg()
+        };
+        let (mut s, fake, meter) = session_on_plan(&e, script, config);
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        assert_eq!(fake.requests().len(), 3);
+        assert_eq!(s.spend_usd(), Decimal::ZERO);
+        assert!(!meter.exhausted());
+        let mut total = usage(600);
+        total.add(&usage(500));
+        total.add(&usage(10));
+        assert_eq!(meter.totals(), (Decimal::ZERO, true, Some(total)));
+        let records = attempts(&e, &s);
+        let [failed, first, second] = records.as_slice() else {
+            panic!("{records:?}")
+        };
+        assert_eq!(failed["type"], "provider_error");
+        assert_eq!(failed["billing"], "plan");
+        assert_eq!(failed["usage"], json!(usage(600)));
+        assert_plan_turn(first, usage(500));
+        assert_plan_turn(second, usage(10));
+    }
+
+    #[tokio::test]
+    async fn a_plan_summary_turn_is_marked_and_free_of_charge() {
+        let e = env();
+        let script = vec![
+            glob_turn("a"),
+            err(ErrorClass::Overloaded, Some(usage(7))),
+            glob_turn("b"),
+            end("summary"),
+            end("done"),
+        ];
+        let config = LeadConfig {
+            compact_at: Some(100),
+            ..cfg()
+        };
+        let (mut s, _, meter) = session_on_plan(&e, script, config);
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        let records = attempts(&e, &s);
+        let [_, failed, _, summary, _] = records.as_slice() else {
+            panic!("{records:?}")
+        };
+        assert_eq!(failed["type"], "provider_error");
+        assert_eq!(failed["billing"], "plan");
+        assert_eq!(failed["usage"], json!(usage(7)));
+        assert_plan_turn(summary, usage(10));
+        assert!(
+            events(&e.store, s.id())
+                .iter()
+                .any(|ev| matches!(ev, LogEvent::HistoryReplaced { .. }))
+        );
+        assert_eq!(s.spend_usd(), Decimal::ZERO);
+        assert_eq!(meter.spent(), Decimal::ZERO);
+        assert_eq!(meter.totals().2.unwrap().output, 1027);
+    }
+
+    #[tokio::test]
+    async fn a_plan_meter_chain_is_never_charged() {
+        let e = env();
+        let (mut deps, _) = plan_deps(&e, vec![end("done")], &sidekick_cfg());
+        let session = meter_with(None);
+        let step = Arc::new(SpendMeter::new(None, Some(session.clone())));
+        let share = Arc::new(SpendMeter::new(None, Some(step.clone())));
+        deps.meter = share.clone();
+        let mut s = Session::new(deps, sidekick_cfg()).unwrap();
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        for meter in [share, step, session] {
+            assert_eq!(meter.totals(), (Decimal::ZERO, true, Some(usage(10))));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_with_only_failed_plan_attempts_still_has_the_plan_flag() {
+        for overload in [false, true] {
+            let e = env();
+            let mut script = vec![];
+            if overload {
+                script.push(err(ErrorClass::Overloaded, Some(usage(7))));
+            }
+            script.push(err(ErrorClass::PlanLimit, None));
+            let (mut s, _, meter) = session_on_plan(&e, script, cfg());
+            assert_eq!(
+                s.run("go".into(), CancellationToken::new()).await,
+                TurnOutcome::Paused {
+                    class: ErrorClass::PlanLimit
+                }
+            );
+            assert_eq!(
+                meter.totals(),
+                (Decimal::ZERO, true, overload.then(|| usage(7)))
+            );
+            let records = attempts(&e, &s);
+            assert_eq!(records.len(), if overload { 2 } else { 1 });
+            assert!(records.iter().all(|r| r["billing"] == "plan"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dollar_budget_used_up_by_metered_spend_stops_a_plan_turn() {
+        let e = env();
+        let cent = Decimal::new(1, 2);
+        let config = LeadConfig {
+            budget_usd: Some(cent),
+            ..cfg()
+        };
+        let (mut s, fake, meter) = session_on_plan(&e, vec![end("unused")], config);
+        meter.charge(cent);
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            TurnOutcome::BudgetReached
+        );
+        assert!(fake.requests().is_empty());
+        assert!(attempts(&e, &s).is_empty());
+        assert!(!meter.has_plan());
+    }
+
+    // ---- Only an attended lead waits on its own plan stop. ----
+
+    #[derive(Default)]
+    struct RecordingInbox {
+        waits: Mutex<Vec<Pause>>,
+        answers: Mutex<VecDeque<Vec<LeadEvent>>>,
+        between_requests: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        on_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        hold_plan_stop: bool,
+    }
+
+    impl RecordingInbox {
+        fn install(deps: &mut SessionDeps, answers: Vec<Vec<LeadEvent>>) -> Arc<Self> {
+            let inbox = Arc::new(Self {
+                answers: Mutex::new(answers.into()),
+                ..Self::default()
+            });
+            deps.inbox = Some(inbox.clone());
+            inbox
+        }
+
+        fn waits(&self) -> Vec<Pause> {
+            self.waits.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl Inbox for RecordingInbox {
+        async fn at_safe_point(&self) -> SafePoint {
+            if let Some(f) = self.between_requests.lock().unwrap().take() {
+                f();
+            }
+            SafePoint::default()
+        }
+
+        async fn wait(&self, why: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            let hold = self.hold_plan_stop && matches!(why, Pause::PlanStopped(_));
+            self.waits.lock().unwrap().push(why);
+            if hold {
+                std::future::pending::<()>().await;
+            }
+            if let Some(f) = self.on_wait.lock().unwrap().take() {
+                f();
+            }
+            self.answers.lock().unwrap().pop_front()
+        }
+    }
+
+    fn chat_on_plan(
+        e: &Env,
+        script: Vec<Result<ScriptedTurn, ProviderError>>,
+        answers: Vec<Vec<LeadEvent>>,
+    ) -> (SessionDeps, Arc<FakeProvider>, Arc<RecordingInbox>) {
+        let (mut deps, fake) = plan_deps(e, script, &cfg());
+        deps.policy.unattended = false;
+        let inbox = RecordingInbox::install(&mut deps, answers);
+        (deps, fake, inbox)
+    }
+
+    fn key_chat(
+        e: &Env,
+        script: Vec<Result<ScriptedTurn, ProviderError>>,
+    ) -> (SessionDeps, Arc<FakeProvider>, Arc<RecordingInbox>) {
+        let (mut deps, fake, _) = deps_with(
+            e,
+            script,
+            policy(e, PermissionMode::Default, false),
+            vec![],
+            None,
+            Arc::new(FakeClock::new()),
+        );
+        let inbox = RecordingInbox::install(&mut deps, vec![]);
+        (deps, fake, inbox)
+    }
+
+    const LIMIT: TurnOutcome = TurnOutcome::Paused {
+        class: ErrorClass::PlanLimit,
+    };
+
+    #[tokio::test]
+    async fn a_lead_on_the_plan_exits_4_at_a_plan_limit_with_no_task_left() {
+        let e = env();
+        let (mut deps, fake) = plan_deps(&e, vec![err(ErrorClass::PlanLimit, None)], &cfg());
+        let inbox = RecordingInbox::install(&mut deps, vec![]);
+        let mut s = Session::new(deps, cfg()).unwrap();
+        assert_eq!(s.run("go".into(), CancellationToken::new()).await, LIMIT);
+        assert!(inbox.waits().is_empty());
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_attended_plan_lead_waits_and_then_sends_the_same_request_again() {
+        for class in [ErrorClass::PlanLimit, ErrorClass::SignInEnded] {
+            let e = env();
+            let (deps, fake, inbox) =
+                chat_on_plan(&e, vec![err(class.clone(), None), end("ok")], vec![vec![]]);
+            let mut s = Session::new(deps, cfg()).unwrap();
+            assert_eq!(
+                s.run("go".into(), CancellationToken::new()).await,
+                completed("ok")
+            );
+            assert_eq!(inbox.waits(), [Pause::PlanStopped(class), Pause::EndTurn]);
+            let requests = fake.requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1], requests[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_sent_during_the_wait_goes_with_the_retried_request() {
+        let e = env();
+        let script = vec![err(ErrorClass::PlanLimit, None), end("ok")];
+        let (deps, fake, inbox) = chat_on_plan(&e, script, vec![vec![LeadEvent::human("try now")]]);
+        let mut s = Session::new(deps, cfg()).unwrap();
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("ok")
+        );
+        assert_eq!(
+            inbox.waits(),
+            [Pause::PlanStopped(ErrorClass::PlanLimit), Pause::EndTurn]
+        );
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        let mut expected = requests[0].messages.clone();
+        expected.push(Message {
+            role: Role::User,
+            content: vec![text("try now")],
+        });
+        assert_eq!(requests[1].messages, expected);
+    }
+
+    #[tokio::test]
+    async fn a_wait_that_returns_nothing_ends_the_run_as_paused() {
+        let e = env();
+        let (deps, fake, inbox) = chat_on_plan(&e, vec![err(ErrorClass::PlanLimit, None)], vec![]);
+        let mut s = Session::new(deps, cfg()).unwrap();
+        assert_eq!(s.run("go".into(), CancellationToken::new()).await, LIMIT);
+        assert_eq!(inbox.waits(), [Pause::PlanStopped(ErrorClass::PlanLimit)]);
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sidekick_on_the_plan_never_waits() {
+        let e = env();
+        let (deps, fake, inbox) = chat_on_plan(&e, vec![err(ErrorClass::PlanLimit, None)], vec![]);
+        let mut s = Session::new(deps, sidekick_cfg()).unwrap();
+        assert_eq!(s.run("go".into(), CancellationToken::new()).await, LIMIT);
+        assert!(inbox.waits().is_empty());
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_key_lead_never_waits_on_a_pause_class() {
+        let e = env();
+        let class = ErrorClass::CreditsExhausted;
+        let (deps, fake, inbox) = key_chat(&e, vec![err(class.clone(), None)]);
+        let mut s = Session::new(deps, cfg()).unwrap();
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            TurnOutcome::Paused { class }
+        );
+        assert!(inbox.waits().is_empty());
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    /// The records following each compaction start, in order.
+    fn summaries(log: &[LogEvent], reason: CompactionReason) -> Vec<&[LogEvent]> {
+        log.iter()
+            .enumerate()
+            .filter_map(|(i, ev)| {
+                matches!(ev, LogEvent::CompactionStarted { reason: r, .. } if *r == reason)
+                    .then_some(&log[i + 1..])
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_plan_limit_during_an_overflow_summary_waits_and_does_not_fail_the_run() {
+        for (class, unattended) in [
+            (ErrorClass::PlanLimit, false),
+            (ErrorClass::SignInEnded, false),
+            (ErrorClass::PlanLimit, true),
+        ] {
+            let e = env();
+            let mut script = vec![
+                glob_turn("g"),
+                err(ErrorClass::ContextOverflow, None),
+                err(class.clone(), None),
+            ];
+            if !unattended {
+                script.extend([
+                    err(ErrorClass::ContextOverflow, None),
+                    end("summary"),
+                    end("done"),
+                ]);
+            }
+            let (mut deps, fake, inbox) = chat_on_plan(&e, script, vec![vec![]]);
+            deps.policy.unattended = unattended;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            deps.live = Some(tx);
+            let mut s = Session::new(deps, cfg()).unwrap();
+            let outcome = s.run("go".into(), CancellationToken::new()).await;
+            if unattended {
+                assert_eq!(outcome, LIMIT);
+                assert!(inbox.waits().is_empty());
+                assert_eq!(fake.requests().len(), 3);
+                continue;
+            }
+            assert_eq!(outcome, completed("done"));
+            assert_eq!(
+                inbox.waits(),
+                [Pause::PlanStopped(class.clone()), Pause::EndTurn]
+            );
+            let requests = fake.requests();
+            assert_eq!(requests[1], requests[3]);
+            let log = events(&e.store, s.id());
+            let starts = summaries(&log, CompactionReason::Overflow);
+            let [first, second] = starts.as_slice() else {
+                panic!("{log:?}")
+            };
+            assert!(
+                matches!(&first[0], LogEvent::ProviderError { class: c, billing: Some(Billing::Plan), .. } if *c == class)
+            );
+            assert!(matches!(
+                second,
+                [
+                    LogEvent::ModelTurn {
+                        billing: Some(Billing::Plan),
+                        ..
+                    },
+                    LogEvent::HistoryReplaced { .. },
+                    ..
+                ]
+            ));
+            let accepted: Vec<_> = drain(&mut rx)
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    LiveEvent::CompactionDone { accepted } => Some(accepted),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(accepted, [false, true]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_stop_during_a_threshold_summary_does_not_switch_compaction_off() {
+        let e = env();
+        let script = vec![
+            glob_turn("a"),
+            err(ErrorClass::PlanLimit, None),
+            err(ErrorClass::PlanLimit, None),
+            glob_turn("b"),
+            end("summary"),
+            end("done"),
+        ];
+        let (deps, _, inbox) = chat_on_plan(&e, script, vec![vec![]]);
+        let mut s = Session::new(
+            deps,
+            LeadConfig {
+                compact_at: Some(100),
+                ..cfg()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        assert_eq!(
+            inbox.waits(),
+            [Pause::PlanStopped(ErrorClass::PlanLimit), Pause::EndTurn]
+        );
+        let log = events(&e.store, s.id());
+        let starts = summaries(&log, CompactionReason::Threshold);
+        assert_eq!(starts.len(), 2);
+        assert!(matches!(
+            starts[1],
+            [
+                LogEvent::ModelTurn { .. },
+                LogEvent::HistoryReplaced { .. },
+                ..
+            ]
+        ));
+    }
+
+    fn other_model() -> ModelRef {
+        ModelRef {
+            provider: ProviderId::Anthropic,
+            model: OTHER.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_stop_during_a_summary_for_a_model_change_drops_the_change_and_the_lead_still_waits()
+     {
+        let e = env();
+        let script = vec![
+            err(ErrorClass::PlanLimit, None),
+            err(ErrorClass::PlanLimit, None),
+            end("done"),
+        ];
+        let (mut deps, fake, inbox) = chat_on_plan(&e, script, vec![vec![]]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        deps.live = Some(tx);
+        deps.prices.models.insert(OTHER.into(), price());
+        let mut s = Session::new(deps, cfg()).unwrap();
+        s.model_switch()
+            .request(SwitchRequest {
+                compact_always: true,
+                ..SwitchRequest::new(other_model(), CacheIntent::Long, None)
+            })
+            .unwrap();
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        assert_eq!(
+            inbox.waits(),
+            [Pause::PlanStopped(ErrorClass::PlanLimit), Pause::EndTurn]
+        );
+        assert!(drain(&mut rx).iter().any(|ev| {
+            matches!(
+                ev,
+                LiveEvent::ModelSwitchDropped {
+                    to, kept, why: SwitchDrop::CompactionFailed, ..
+                } if *to == other_model() && *kept == cfg().model
+            )
+        }));
+        assert!(fake.requests().iter().all(|req| req.model == MODEL));
+    }
+
+    #[tokio::test]
+    async fn a_plan_stop_on_a_trial_request_keeps_the_undo() {
+        // Inside a destination the stop waits. The later overflow still has
+        // the undo from the original change.
+        let e = env();
+        let script = vec![
+            err(ErrorClass::PlanLimit, None),
+            err(ErrorClass::ContextOverflow, None),
+            end("done"),
+        ];
+        let (mut deps, fake, inbox) = chat_on_plan(&e, script, vec![vec![]]);
+        deps.prices.models.insert(OTHER.into(), price());
+        let mut s = Session::new(deps, cfg()).unwrap();
+        s.model_switch()
+            .set(other_model(), CacheIntent::Long)
+            .unwrap();
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        assert_eq!(
+            inbox.waits(),
+            [Pause::PlanStopped(ErrorClass::PlanLimit), Pause::EndTurn]
+        );
+        let sent = fake.requests();
+        assert_eq!(
+            sent.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(),
+            [OTHER, OTHER, MODEL]
+        );
+    }
+
+    fn openai() -> ModelRef {
+        ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".into(),
+        }
+    }
+
+    fn to_openai(fake: Arc<FakeProvider>) -> SwitchRequest {
+        SwitchRequest {
+            provider: Some(fake),
+            confirmed: true,
+            ..SwitchRequest::new(openai(), CacheIntent::Short, None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_stop_refusing_a_trial_at_another_destination_undoes_it_without_a_prompt() {
+        for (class, status) in [(ErrorClass::PlanLimit, 429), (ErrorClass::SignInEnded, 401)] {
+            let e = env();
+            let (mut deps, old, inbox) = key_chat(&e, vec![end("done")]);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            deps.live = Some(tx);
+            deps.prices.models.insert(openai().to_string(), price());
+            let refused = Err(ProviderError {
+                class: class.clone(),
+                status: Some(status),
+                message: "refused".into(),
+                usage: None,
+            });
+            let new = Arc::new(
+                FakeProvider::new(vec![refused])
+                    .with_id(ProviderId::OpenAi)
+                    .on_plan(),
+            );
+            let mut s = Session::new(deps, cfg()).unwrap();
+            s.model_switch().request(to_openai(new.clone())).unwrap();
+            assert_eq!(
+                s.run("go".into(), CancellationToken::new()).await,
+                completed("done")
+            );
+            assert_eq!(inbox.waits(), [Pause::EndTurn]);
+            let trial = new.requests();
+            let resent = old.requests();
+            assert_eq!((trial.len(), resent.len()), (1, 1));
+            assert_eq!(trial[0].model, openai().model);
+            assert_eq!(resent[0].model, MODEL);
+            assert_eq!(resent[0].messages, trial[0].messages);
+            assert_eq!(resent[0].origins, trial[0].origins);
+            let live = drain(&mut rx);
+            // This event supplies the chat's "model: back to ..." note.
+            assert!(live.contains(&LiveEvent::ModelSwitched {
+                from: openai(),
+                to: cfg().model,
+                undone: Some(class)
+            }));
+            assert!(
+                !live
+                    .iter()
+                    .any(|ev| matches!(ev, LiveEvent::Paused(Pause::PlanStopped(_))))
+            );
+            let records = attempts(&e, &s);
+            assert_eq!(records[0]["billing"], "plan");
+            assert!(records[1].get("billing").is_none());
+        }
+    }
+
+    // ---- The access switch, between requests and across model changes. ----
+
+    #[tokio::test]
+    async fn a_session_running_at_the_answer_keeps_its_marking_and_a_plan_lead_moved_to_the_key_is_priced()
+     {
+        for limited in [false, true] {
+            let e = env();
+            let limit = limited.then_some(Decimal::new(1, 2));
+            let config = LeadConfig {
+                budget_usd: limit,
+                ..cfg()
+            };
+            let (mut deps, first, inbox) = chat_on_plan(&e, vec![glob_turn("a")], vec![]);
+            let meter = meter_with(limit);
+            deps.meter = meter.clone();
+            let mut s = Session::new(deps, config).unwrap();
+            let handle = s.access_switch();
+            assert!(handle.on_plan());
+            let key = Arc::new(FakeProvider::new(vec![if limited {
+                glob_turn("b")
+            } else {
+                end("done")
+            }]));
+            let client = key.clone();
+            let switch = handle.clone();
+            *inbox.between_requests.lock().unwrap() = Some(Box::new(move || {
+                assert!(switch.on_plan());
+                switch.to_key(client);
+            }));
+            let outcome = s.run("go".into(), CancellationToken::new()).await;
+            assert_eq!(
+                outcome,
+                if limited {
+                    TurnOutcome::BudgetReached
+                } else {
+                    completed("done")
+                }
+            );
+            assert!(!handle.on_plan());
+            assert_eq!(first.requests().len(), 1);
+            let sent = key.requests();
+            assert_eq!(sent.len(), 1);
+            let cost = turn_cost(&price(), &usage(if limited { 500 } else { 10 }));
+            assert_eq!(s.spend_usd(), cost);
+            assert_eq!(meter.spent(), cost);
+            assert_eq!(meter.exhausted(), limited);
+            let records = attempts(&e, &s);
+            let [before, after] = records.as_slice() else {
+                panic!("{records:?}")
+            };
+            assert_plan_turn(before, usage(500));
+            assert_eq!(keys(after), TURN_KEYS);
+            assert_eq!(after["request"]["max_tokens"], sent[0].max_tokens);
+            assert_eq!(after["request"]["cache_tier"], json!(cfg().cache_tier()));
+            assert_eq!(after["cost_usd"], json!(cost));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_client_for_another_provider_is_kept_and_never_applied_to_this_one() {
+        let e = env();
+        let (mut s, first, _) = session_on_plan(&e, vec![glob_turn("a"), end("done")], cfg());
+        let other = Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi));
+        let handle = s.access_switch();
+        handle.to_key(other.clone());
+        assert!(handle.on_plan());
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        assert!(handle.on_plan());
+        assert_eq!(first.requests().len(), 2);
+        assert!(other.requests().is_empty());
+        assert!(attempts(&e, &s).iter().all(|ev| ev["billing"] == "plan"));
+    }
+
+    #[tokio::test]
+    async fn a_paused_plan_lead_goes_on_under_the_key() {
+        let e = env();
+        let (deps, first, inbox) =
+            chat_on_plan(&e, vec![err(ErrorClass::PlanLimit, None)], vec![vec![]]);
+        let mut s = Session::new(deps, cfg()).unwrap();
+        let key = Arc::new(FakeProvider::new(vec![end("done")]));
+        let handle = s.access_switch();
+        let client = key.clone();
+        *inbox.on_wait.lock().unwrap() = Some(Box::new(move || handle.to_key(client)));
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        assert_eq!(
+            inbox.waits(),
+            [Pause::PlanStopped(ErrorClass::PlanLimit), Pause::EndTurn]
+        );
+        assert_eq!(key.requests(), first.requests());
+        assert_eq!(s.spend_usd(), turn_cost(&price(), &usage(10)));
+        assert!(!s.access_switch().on_plan());
+    }
+
+    /// Hold a scripted refusal after receiving the request, until the person answers.
+    struct HeldRefusal {
+        inner: FakeProvider,
+        started: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl Provider for HeldRefusal {
+        fn id(&self) -> ProviderId {
+            self.inner.id()
+        }
+
+        fn access(&self) -> Access {
+            self.inner.access()
+        }
+
+        async fn stream(
+            &self,
+            req: &ModelRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<StreamEvent, ProviderError>>,
+            ProviderError,
+        > {
+            let result = self.inner.stream(req).await;
+            self.started.notify_one();
+            self.release.notified().await;
+            result
+        }
+    }
+
+    impl HeldRefusal {
+        fn new(inner: FakeProvider) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                started: Notify::new(),
+                release: Notify::new(),
+            })
+        }
+
+        async fn answer_during(&self, s: &mut Session, key: Arc<FakeProvider>) {
+            let handle = s.access_switch();
+            let answer = async {
+                self.started.notified().await;
+                handle.to_key(key);
+                self.release.notify_one();
+            };
+            let run = s.run("go".into(), CancellationToken::new());
+            let (outcome, ()) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, answer) })
+                    .await
+                    .expect("the lead missed the answer");
+            assert_eq!(outcome, completed("done"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_given_while_the_request_was_in_flight_is_not_lost() {
+        let e = env();
+        let (mut deps, _) = plan_deps(&e, vec![], &cfg());
+        deps.policy.unattended = false;
+        let inbox = Arc::new(RecordingInbox {
+            hold_plan_stop: true,
+            ..Default::default()
+        });
+        deps.inbox = Some(inbox.clone());
+        let held =
+            HeldRefusal::new(FakeProvider::new(vec![err(ErrorClass::PlanLimit, None)]).on_plan());
+        deps.provider = held.clone();
+        let key = Arc::new(FakeProvider::new(vec![end("done")]));
+        let mut s = Session::new(deps, cfg()).unwrap();
+        held.answer_during(&mut s, key.clone()).await;
+        assert_eq!(inbox.waits(), [Pause::EndTurn]);
+        assert_eq!(key.requests(), held.inner.requests());
+        assert_eq!(s.spend_usd(), turn_cost(&price(), &usage(10)));
+        let records = attempts(&e, &s);
+        assert_eq!(records[0]["billing"], "plan");
+        assert!(records[1].get("billing").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_session_with_no_switch_keeps_its_provider() {
+        let e = env();
+        let (mut s, built) = session(&e, vec![glob_turn("a"), end("done")], cfg());
+        let handle = s.access_switch();
+        assert!(!handle.on_plan());
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        assert!(!handle.on_plan());
+        assert_eq!(built.fake.requests().len(), 2);
+        assert!(attempts(&e, &s).iter().all(|r| r.get("billing").is_none()));
+    }
+
+    #[tokio::test]
+    async fn after_the_key_a_change_to_that_provider_takes_the_key_client_whatever_client_it_carried()
+     {
+        for queued_first in [false, true] {
+            let e = env();
+            let (mut deps, old, _) = key_chat(&e, vec![]);
+            deps.prices.models.insert(openai().to_string(), price());
+            let mut s = Session::new(deps, cfg()).unwrap();
+            let key = Arc::new(FakeProvider::new(vec![end("done")]).with_id(ProviderId::OpenAi));
+            let stale = Arc::new(
+                FakeProvider::default()
+                    .with_id(ProviderId::OpenAi)
+                    .on_plan(),
+            );
+            let change = || s.model_switch().request(to_openai(stale.clone())).unwrap();
+            if queued_first {
+                change();
+            }
+            s.access_switch().to_key(key.clone());
+            if !queued_first {
+                change();
+            }
+            assert_eq!(
+                s.run("go".into(), CancellationToken::new()).await,
+                completed("done")
+            );
+            assert!(old.requests().is_empty());
+            assert!(stale.requests().is_empty());
+            assert_eq!(key.requests()[0].model, openai().model);
+            assert_eq!(keys(&attempts(&e, &s)[0]), TURN_KEYS);
+        }
+
+        // Only give the key after the trial began, so the undo holds the plan client.
+        let e = env();
+        let config = LeadConfig {
+            model: openai(),
+            ..cfg()
+        };
+        let (mut deps, old) = plan_deps(&e, vec![], &config);
+        deps.policy.unattended = false;
+        deps.prices.models.insert(openai().to_string(), price());
+        let mut s = Session::new(deps, config).unwrap();
+        let trial = HeldRefusal::new(FakeProvider::new(vec![err(
+            ErrorClass::ContextOverflow,
+            None,
+        )]));
+        s.model_switch()
+            .request(SwitchRequest {
+                provider: Some(trial.clone()),
+                confirmed: true,
+                ..SwitchRequest::new(cfg().model, CacheIntent::Long, None)
+            })
+            .unwrap();
+        let key = Arc::new(FakeProvider::new(vec![end("done")]).with_id(ProviderId::OpenAi));
+        trial.answer_during(&mut s, key.clone()).await;
+        assert!(old.requests().is_empty());
+        assert_eq!(trial.inner.requests()[0].model, MODEL);
+        assert_eq!(key.requests()[0].model, openai().model);
+        assert_eq!(keys(&attempts(&e, &s)[1]), TURN_KEYS);
+        assert!(!s.access_switch().on_plan());
+    }
+}

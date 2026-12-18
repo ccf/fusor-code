@@ -25,6 +25,6 @@ pub use prompt::{
 pub use rebuild::{billed_attempts, billed_costs, has_plan_records, rebuild_requests};
 pub use scanning::{InputRefused, ScanningProvider, check_input};
 pub use session::{
-    CreatedSession, LeadConfig, ModelSwitch, Session, SessionDeps, SessionError, SwitchRequest,
-    TurnOutcome, refused,
+    AccessSwitch, CreatedSession, LeadConfig, ModelSwitch, Session, SessionDeps, SessionError,
+    SwitchRequest, TurnOutcome, refused,
 };
