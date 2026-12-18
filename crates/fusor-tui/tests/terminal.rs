@@ -44,6 +44,13 @@ fn ask() -> Vec<Value> {
 // Look for the status on a parsed screen. Raw output has colour escapes between
 // the spans, and even the trust question can contain "Ready" in a folder name.
 const READY: &str = "Ready · Lead: ";
+/// The flags that take a launch straight to the chat.
+const CHAT: [&str; 4] = [
+    "--trust",
+    "--no-delegate",
+    "--model",
+    "anthropic:claude-opus-5-5",
+];
 const MODES: [(&str, &str); 6] = [
     ("default", "Default"),
     ("acceptEdits", "Accept edits"),
@@ -1224,6 +1231,167 @@ fn exit_does_not_wait_for_a_terminal_that_never_answers() {
     assert_eq!(rig.master.get_termios().unwrap(), original);
 }
 
+fn silent_terminal(pair: PtyPair, home: Arc<TempDir>, args: &[&str]) -> Rig {
+    let project = home.path().join("project");
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.args(CHAT);
+    cmd.args(args);
+    let mut rig = Rig::spawn_command(
+        pair,
+        None,
+        home,
+        project,
+        cmd,
+        &[("FUSOR_RIG_SKIP_KEYS", "1")],
+    );
+    rig.parser.callbacks_mut().answer_cursor = false;
+    rig
+}
+
+#[test]
+fn the_picker_and_chat_accept_late_cursor_replies() {
+    let home = banner_home_with_session("off");
+    for args in [&["--resume"][..], &[]] {
+        let pair = open(100);
+        let original = pair.master.get_termios().unwrap();
+        let mut rig = silent_terminal(pair, home.clone(), args);
+        // The retry itself proves that the first wait elapsed.
+        rig.wait_for("the cursor query", |r| r.output.contains("\x1b[6n"));
+        let (y, x) = rig.parser.screen().cursor_position();
+        let report = format!("\x1b[{};{}R", y + 1, x + 1);
+        rig.wait_for("the cursor query retry", |r| {
+            r.output.matches("\x1b[6n").count() >= 2
+        });
+        rig.send(&report);
+        // The retry's response arrives alongside real keys.
+        if args.is_empty() {
+            rig.see(READY);
+            rig.send(&format!("new{SPLIT_REPORT} draft"));
+            rig.see("› new draft");
+            rig.send("\x15");
+        } else {
+            rig.see("earlier prompt");
+            let screen = rig.parser.screen();
+            assert_eq!(
+                screen
+                    .rows(0, screen.size().1.get())
+                    .position(|line| line.starts_with("Resume a session")),
+                Some(usize::from(y)),
+                "{}",
+                rig.screen()
+            );
+            rig.send(&format!("{SPLIT_REPORT}\r"));
+            rig.see(READY);
+        }
+        assert_eq!(rig.output.matches("\x1b[6n").count(), 2);
+        rig.quit();
+        assert!(!rig.parser.screen().hide_cursor());
+        assert_eq!(rig.master.get_termios().unwrap(), original);
+    }
+}
+
+#[test]
+fn the_picker_and_chat_work_without_cursor_replies() {
+    let pair = open(100);
+    let original = pair.master.get_termios().unwrap();
+    let mut rig = silent_terminal(pair, banner_home_with_session("off"), &["--resume"]);
+    rig.wait_for("the cursor query", |r| r.output.contains("\x1b[6n"));
+    // The terminal has text on its last row when the picker reserves space.
+    rig.parser.process(b"\x1b[24;1Hprevious output");
+    rig.see("Resume a session");
+    rig.see("earlier prompt");
+    assert!(rig.screen().contains("previous output"), "{}", rig.screen());
+    assert_eq!(rig.output.matches("\x1b[6n").count(), 2);
+    rig.output.clear();
+    rig.resize(80, 24);
+    rig.wait_for("the resized picker", |r| {
+        r.output.contains("Resume") && r.screen().contains("earlier prompt")
+    });
+    rig.send("\r");
+    rig.see(READY);
+    rig.send("new draft");
+    rig.see("› new draft");
+    assert!(
+        !rig.output.contains("\x1b[6n"),
+        "queried again after fallback"
+    );
+    rig.send("\x15");
+    rig.output.clear();
+    rig.quit();
+    assert!(!rig.output.contains("\x1b[6n"), "queried cursor on exit");
+    assert!(rig.output.contains("\x1b[?2004l"), "paste still enabled");
+    assert!(!rig.parser.screen().hide_cursor());
+    assert_eq!(rig.master.get_termios().unwrap(), original);
+}
+
+// CSI-u encodes the Escape key unambiguously. Send it and the text in one
+// write to produce the same events as a split report without racing the
+// scheduler. The input tests supply the actual gaps between reads.
+const SPLIT_REPORT: &str = "\x1b[27u[23;45R";
+
+#[test]
+fn a_cursor_reply_after_fallback_is_not_typed_into_the_chat() {
+    let mut rig = silent_terminal(open(100), Rig::home(false, vec![]), &[]);
+    rig.see(READY);
+    rig.send(&format!("before{SPLIT_REPORT}\x1b[23;45Rafter"));
+    rig.see("› beforeafter");
+    // Exercise both the chat's explicit read on a shrink and ratatui's
+    // automatic resize. Neither should pick up the stale report.
+    rig.output.clear();
+    rig.resize(100, 9);
+    rig.see("› beforeafter");
+    rig.resize(90, 24);
+    rig.see("› beforeafter");
+    assert!(!rig.output.contains("\x1b[6n"));
+    assert!(!rig.screen_with_history().contains("23;45R"));
+    rig.send("\x15");
+    rig.quit();
+}
+
+#[test]
+fn a_split_cursor_reply_after_fallback_cannot_deny_an_approval() {
+    let mut rig = Rig::start(100, false, ask());
+    rig.send("make it\r");
+    rig.see("Waiting for your answer");
+    rig.parser.callbacks_mut().answer_cursor = false;
+    rig.resize(90, 24);
+    rig.send(&format!("{SPLIT_REPORT}y"));
+    rig.see("finished the tool");
+    assert!(rig.project.join("made.txt").exists());
+    assert!(!rig.screen_with_history().contains("23;45R"));
+    rig.quit();
+}
+
+#[test]
+fn a_dumb_terminal_keeps_the_picker_cursor_error() {
+    let home = banner_home_with_session("off");
+    for term in ["TERM=dumb", "TERM=", "unset TERM"] {
+        let pair = open(100);
+        let original = pair.master.get_termios().unwrap();
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", &format!(r#"{term}; exec "$0" --trust --resume"#)]);
+        cmd.arg(fusor());
+        let mut rig = Rig::spawn_command(
+            pair,
+            None,
+            home.clone(),
+            home.path().join("project"),
+            cmd,
+            &[("ANTHROPIC_API_KEY", "sk-ant-test-key")],
+        );
+        rig.parser.callbacks_mut().answer_cursor = false;
+        rig.wait_for_exit(1);
+        assert!(
+            rig.output
+                .contains("cannot show the session picker: The cursor position could not be read"),
+            "{term}: {}",
+            rig.output
+        );
+        assert_eq!(rig.output.matches("\x1b[6n").count(), 1);
+        assert_eq!(rig.master.get_termios().unwrap(), original);
+    }
+}
+
 #[test]
 fn a_closed_terminal_with_hangup_ignored_ends_the_chat() {
     for stalled in [false, true] {
@@ -2353,12 +2521,7 @@ impl Rig {
         } else {
             CommandBuilder::new(bin)
         };
-        cmd.args([
-            "--trust",
-            "--no-delegate",
-            "--model",
-            "anthropic:claude-opus-5-5",
-        ]);
+        cmd.args(CHAT);
         cmd.args(args);
         let first = if args == ["--resume"] {
             "Resume a session"
@@ -2374,9 +2537,23 @@ impl Rig {
         socket: Option<String>,
         home: Arc<TempDir>,
         project: PathBuf,
-        mut cmd: CommandBuilder,
+        cmd: CommandBuilder,
         env: &[(&str, &str)],
         first: &str,
+    ) -> Self {
+        let mut rig = Self::spawn_command(pair, socket, home, project, cmd, env);
+        rig.see(first);
+        rig
+    }
+
+    // Let a test choose how to answer the very first cursor query.
+    fn spawn_command(
+        pair: PtyPair,
+        socket: Option<String>,
+        home: Arc<TempDir>,
+        project: PathBuf,
+        mut cmd: CommandBuilder,
+        env: &[(&str, &str)],
     ) -> Self {
         cmd.cwd(&project);
         cmd.env_clear();
@@ -2411,7 +2588,7 @@ impl Rig {
         });
         let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
-        let mut rig = Self {
+        Self {
             home,
             project,
             master: pair.master,
@@ -2424,9 +2601,7 @@ impl Rig {
                 terminal,
             ),
             output: String::new(),
-        };
-        rig.see(first);
-        rig
+        }
     }
 
     fn screen(&self) -> String {
@@ -2614,8 +2789,15 @@ impl Rig {
         self.parser
             .set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
         self.master.resize(size).unwrap();
-        self.wait_for("viewport cursor query", |r| {
-            r.output[start..].contains("\x1b[6n")
+        self.wait_for("viewport resize", |r| {
+            // After a timeout there are no more queries. Wait for the chat
+            // to clear its live rows, or the picker/question to clear the
+            // screen and hide the cursor in its new frame.
+            let out = &r.output[start..];
+            out.contains("\x1b[6n")
+                || out.contains("\x1b[J")
+                || out.contains("\x1b[2K")
+                || (out.contains("\x1b[2J") && out.contains("\x1b[?25l"))
         });
     }
 

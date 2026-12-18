@@ -15,6 +15,7 @@ use fusor_config::{
 };
 use fusor_policy::PermissionMode;
 use fusor_supervisor::mode_is_stricter;
+pub(crate) use fusor_tui::ask::can_ask;
 use fusor_tui::ask::{Answer, Question, Row};
 use fusor_tui::{FirstRun, shown_rule_noting, shown_safely};
 
@@ -518,13 +519,6 @@ pub(crate) fn broad_note(paths: &fusor_config::ConfigPaths) -> Option<String> {
     let cwd = std::fs::canonicalize(&paths.cwd).unwrap_or_else(|_| paths.cwd.clone());
     let line = broad_start(&folder, &home, &cwd)?;
     Some(line.strip_prefix("fusor: ").unwrap_or(&line).to_owned())
-}
-
-/// A terminal that says it cannot place the cursor is never asked: the question could not
-/// be drawn, and the launch would wait on it for ever. The launch question and the
-/// defaults question keep to this too.
-pub(crate) fn can_ask(term: Option<&str>) -> bool {
-    !matches!(term, None | Some("" | "dumb"))
 }
 
 pub(crate) async fn attended(

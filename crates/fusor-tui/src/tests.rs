@@ -2314,13 +2314,13 @@ async fn quitting_waits_only_briefly_for_a_stuck_reader() {
     });
 }
 
+mod cursor;
+
 #[tokio::test]
 async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
-    let key = |c| {
-        Ok(Event::Key(KeyEvent::new(
-            KeyCode::Char(c),
-            KeyModifiers::NONE,
-        )))
+    let key = |turn, c| {
+        let event = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        (turn, Instant::now(), Ok(event))
     };
     let (tx, rx) = mpsc::channel(8);
     let mut input = Input {
@@ -2330,9 +2330,9 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
     // The first chat reads one key and ends with two more still queued.
     {
         let mut first = input.events();
-        tx.send((1, key('a'))).await.unwrap();
-        tx.send((1, key('b'))).await.unwrap();
-        tx.send((1, key('c'))).await.unwrap();
+        tx.send(key(1, 'a')).await.unwrap();
+        tx.send(key(1, 'b')).await.unwrap();
+        tx.send(key(1, 'c')).await.unwrap();
         assert!(
             matches!(first.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('a'))
         );
@@ -2340,8 +2340,8 @@ async fn keys_left_over_from_one_chat_do_not_reach_the_next() {
     assert!(input.paused.load(Ordering::Acquire));
     // A key the reader had already read lands after the next chat has started.
     let mut second = input.events();
-    tx.send((1, key('d'))).await.unwrap();
-    tx.send((2, key('z'))).await.unwrap();
+    tx.send(key(1, 'd')).await.unwrap();
+    tx.send(key(2, 'z')).await.unwrap();
     assert!(
         matches!(second.next().await, Some(Ok(Event::Key(k))) if k.code == KeyCode::Char('z')),
         "only a key typed for this chat arrives"

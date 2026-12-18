@@ -10,6 +10,7 @@ mod banner;
 mod chat_inbox;
 mod commands;
 mod complete;
+mod cursor;
 mod diff;
 mod editor;
 mod highlight;
@@ -24,6 +25,7 @@ pub mod resume;
 mod status;
 mod tool_rows;
 mod transcript;
+mod tty;
 
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -44,7 +46,7 @@ use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::reconcile::ReconcileReport;
 use fusor_supervisor::{RunEnd, RunReport, Supervisor};
 use futures::{Stream, StreamExt};
-use ratatui::backend::{Backend, ClearType, CrosstermBackend};
+use ratatui::backend::{Backend, ClearType};
 use ratatui::layout::Position;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -173,13 +175,15 @@ pub struct Input {
     events: Option<mpsc::Receiver<Stamped>>,
     paused: Arc<AtomicBool>,
     reading: Arc<Mutex<()>>,
+    /// All screens share crossterm's queue, including any outstanding cursor replies.
+    cursor: Arc<tty::Cursor>,
     /// Which reader's turn it is. Each chat or picker takes the next number, and an
     /// event read during an earlier turn is dropped, not handed to the next reader.
     turn: Arc<AtomicU64>,
 }
 
-/// An input event and the turn it was read in.
-type Stamped = (u64, std::io::Result<Event>);
+/// The turn and time an input event was read, before it waited in the queue.
+type Stamped = (u64, Instant, std::io::Result<Event>);
 
 /// A chat or picker's turn to read. Dropping it also covers a picker
 /// interrupted by a signal, before the terminal returns to cooked mode.
@@ -189,6 +193,8 @@ struct Events<'a> {
     paused: &'a AtomicBool,
     reading: &'a Mutex<()>,
     hangup: tokio::time::Interval,
+    cursor: &'a tty::Cursor,
+    reports: cursor::Reports,
 }
 
 impl Stream for Events<'_> {
@@ -208,13 +214,24 @@ impl Stream for Events<'_> {
             }
         }
         loop {
+            if let Some(event) = events.reports.pop() {
+                return std::task::Poll::Ready(Some(event));
+            }
             match events.rx.poll_recv(cx) {
                 // Typed for a chat that has ended: a line queued behind `/clear` must
                 // not be sent to the new lead, nor pick a session in the picker.
-                std::task::Poll::Ready(Some((turn, Ok(_)))) if turn != events.turn => {}
-                std::task::Poll::Ready(next) => {
-                    return std::task::Poll::Ready(next.map(|(_, event)| event));
+                std::task::Poll::Ready(Some((turn, _, Ok(_)))) if turn != events.turn => {}
+                std::task::Poll::Ready(Some((_, read, next))) => {
+                    if let Some(event) = events.reports.push(events.cursor, read, next) {
+                        return std::task::Poll::Ready(Some(event));
+                    }
                 }
+                std::task::Poll::Ready(None) => {
+                    events.reports.release();
+                    return std::task::Poll::Ready(events.reports.pop());
+                }
+                // Read already queued keys before checking the wall clock.
+                std::task::Poll::Pending if events.reports.expired(cx) => events.reports.release(),
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             }
         }
@@ -303,11 +320,12 @@ impl Input {
                         };
                         wait = Duration::ZERO;
                         failed = next.is_err();
+                        let next = (turn, Instant::now(), next);
                         // Deliver in order before another poll can stall. With the
                         // channel full, stop reading: the event is sent once the lock
                         // is released, so a later read that blocks cannot strand it.
                         match tx.try_reserve() {
-                            Ok(slot) => slot.send((turn, next)),
+                            Ok(slot) => slot.send(next),
                             Err(_) => {
                                 pending.push(next);
                                 break;
@@ -319,7 +337,7 @@ impl Input {
                     }
                     drop(guard);
                     for next in pending.drain(..) {
-                        if tx.blocking_send((turn, next)).is_err() {
+                        if tx.blocking_send(next).is_err() {
                             return;
                         }
                     }
@@ -335,6 +353,8 @@ impl Input {
         Events {
             rx,
             turn,
+            cursor: &self.cursor,
+            reports: cursor::Reports::default(),
             paused: &self.paused,
             reading: &self.reading,
             hangup,
@@ -378,11 +398,12 @@ pub async fn run(
         restore_terminal();
         return failed(1);
     }
-    if launch.fresh_screen {
-        clear_screen();
-    }
     let stdout = std::io::stdout();
-    let mut chat = match Chat::start(launch, CrosstermBackend::new(&stdout), true, updates) {
+    let mut backend = input.backend(&stdout);
+    if launch.fresh_screen {
+        clear_screen(&mut backend);
+    }
+    let mut chat = match Chat::start(launch, backend, true, updates) {
         Ok(c) => c,
         Err((code, msg)) => {
             restore_terminal();
@@ -429,15 +450,12 @@ pub fn restore_terminal() {
 /// Moves what is on the screen up into the terminal's scrollback and puts the cursor at the
 /// top left, so the chat starts on a clear screen and nothing the shell showed is lost.
 /// Line feeds scroll the screen in every terminal; an erase would discard it in some.
-fn clear_screen() {
-    use std::io::Write as _;
-
+fn clear_screen(backend: &mut impl Backend) {
     let Ok((_, rows)) = crossterm::terminal::size() else {
         return;
     };
-    let mut out = std::io::stdout();
-    let _ = out.write_all("\n".repeat(rows as usize).as_bytes());
-    let _ = crossterm::execute!(out, crossterm::cursor::MoveTo(0, 0));
+    let _ = std::io::stdout().write_all("\n".repeat(rows as usize).as_bytes());
+    let _ = backend.set_cursor_position(Position::ORIGIN);
 }
 
 pub(crate) fn enter() -> std::io::Result<()> {

@@ -380,7 +380,13 @@ async fn chat(
         && let Ok(id) = sup.session_id().parse::<SessionId>()
     {
         let pending = headless::pending_merges(&store, &id);
-        let mut lines = summary(r, &sup.landings().list(), &id.tag(), &pending);
+        let mut lines = summary(
+            r,
+            &sup.landings().list(),
+            &id.tag(),
+            &pending,
+            launch.openai_key.is_some(),
+        );
         // Another session starts here: `--continue` would open that one, not this.
         if next.is_some() && !lines.is_empty() {
             lines.pop();
@@ -403,8 +409,9 @@ fn summary(
     landings: &[LandingInfo],
     tag: &str,
     pending: &[PendingMerge],
+    key: bool,
 ) -> Vec<String> {
-    let mut out = headless::report_notes(LaunchMode::Interactive, r, landings, tag, pending);
+    let mut out = headless::report_notes(LaunchMode::Interactive, r, landings, tag, pending, key);
     if !out.is_empty() {
         out.push("resume with `fusor --continue`".into());
     }
@@ -482,7 +489,7 @@ mod tests {
             flags: vec![],
             landed: vec![],
         }];
-        let lines = summary(&r, &landings, "abcd1234", &[]);
+        let lines = summary(&r, &landings, "abcd1234", &[], false);
         let all = lines.join("\n");
         assert!(all.contains("parked for you: t2"), "{all}");
         assert!(all.contains("landing abcd1234/L1 is held for you"), "{all}");
@@ -492,7 +499,7 @@ mod tests {
             Some("resume with `fusor --continue`")
         );
         // Nothing left: no summary at all.
-        assert!(summary(&RunReport::default(), &[], "abcd1234", &[]).is_empty());
+        assert!(summary(&RunReport::default(), &[], "abcd1234", &[], false).is_empty());
     }
 
     /// `/cost` and `/stats` read the session's log as `-p` and `fusor stats` do.
