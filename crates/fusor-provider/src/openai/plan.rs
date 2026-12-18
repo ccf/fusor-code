@@ -232,13 +232,15 @@ impl PlanAccess {
         if !resp.status().is_success() {
             return Err(failure(resp).await);
         }
-        let content_type = resp
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let essence = content_type.split(';').next().unwrap_or("").trim();
-        if !essence.eq_ignore_ascii_case("text/event-stream") {
+        let is_stream = match resp.headers().get(CONTENT_TYPE) {
+            // A plan stream can arrive without a Content-Type header.
+            None => resp.status() == StatusCode::OK,
+            Some(value) => value.to_str().is_ok_and(|content_type| {
+                let essence = content_type.split(';').next().unwrap_or("").trim();
+                essence.eq_ignore_ascii_case("text/event-stream")
+            }),
+        };
+        if !is_stream {
             let error = provider_error(
                 ErrorClass::Invalid,
                 Some(resp.status().as_u16()),

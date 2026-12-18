@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use fusor_protocol::{CacheIntent, CacheTier, ContentBlock, Effort, ErrorClass};
@@ -21,6 +22,7 @@ const NEXT: &str = "fake-plan-token-2";
 const ENDED: &str = "ChatGPT sign-in ended";
 const INVALID_USER: &str = "subscription_sharing_invalid_user";
 const LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
+const TEXT_TURN: &str = include_str!("fixtures/openai/text_turn.sse");
 
 type Answer = Result<&'static str, PlanStop>;
 
@@ -215,6 +217,59 @@ async fn only_the_plan_post_asks_for_an_event_stream() {
     assert_request(&sent[1], false, FIRST);
     assert_eq!(sent[2].method, "POST");
     assert_eq!(sent[2].headers["accept"], "*/*");
+}
+
+#[tokio::test]
+async fn only_the_plan_accepts_an_event_stream_without_a_content_type() {
+    let answer = ResponseTemplate::new(200).set_body_bytes(TEXT_TURN);
+    let server = serve([answer.clone(), answer]).await;
+    let plan = provider(&server, &Script::new(&[Ok(FIRST)], &[]));
+    let StreamEvent::Done { message, usage, .. } = finish(&plan).await.unwrap() else {
+        panic!("expected Done");
+    };
+    assert!(matches!(&message.content[..], [ContentBlock::Text { text, .. }] if text == "Done."));
+    assert_eq!((usage.input, usage.output), (50, 3));
+
+    let key = OpenAiProvider::new(Url::parse(&server.uri()).unwrap(), "test-openai-key".into());
+    let e = refused(&key).await;
+    assert_eq!(e.class, ErrorClass::Invalid);
+    assert_eq!(e.status, Some(200));
+}
+
+#[tokio::test]
+async fn a_present_but_wrong_content_type_still_refuses_a_plan_stream() {
+    for value in [b"application/json".as_slice(), b"", b"\xff"] {
+        let answer = ResponseTemplate::new(200)
+            .insert_header("content-type", value)
+            .set_body_bytes(TEXT_TURN);
+        let server = serve([answer]).await;
+        let plan = provider(&server, &Script::new(&[Ok(FIRST)], &[]));
+        let e = refused(&plan).await;
+        assert_eq!(e.class, ErrorClass::Invalid);
+        assert_eq!(e.status, Some(200));
+        assert_eq!(&*e.message, "expected an event stream");
+    }
+}
+
+#[tokio::test]
+async fn a_plan_body_without_a_content_type_or_events_is_dropped_at_eof() {
+    for body in [
+        r#"{"object":"response","status":"completed"}"#,
+        "<html>Not a stream</html>",
+        "",
+    ] {
+        let server = serve([ResponseTemplate::new(200).set_body_bytes(body)]).await;
+        let plan = provider(&server, &Script::new(&[Ok(FIRST)], &[]));
+        let stream = plan.stream(&request()).await.unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(5), stream.collect::<Vec<_>>())
+            .await
+            .expect("the stream must end at EOF");
+        let [Err(e)] = &events[..] else {
+            panic!("unexpected events for {body:?}: {events:?}");
+        };
+        assert_eq!(e.class, ErrorClass::Dropped, "{body:?}");
+        assert_eq!(&*e.message, "stream ended before the response completed");
+    }
 }
 
 #[tokio::test]
