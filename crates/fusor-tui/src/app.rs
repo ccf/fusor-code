@@ -349,7 +349,11 @@ impl App {
             && !self.landings.confirming_revert()
             && self.plan_prompt.takes_key(&key, completing)
         {
-            let (took, act) = self.plan_prompt.on_key(key, quiet);
+            let offer = plan_prompt::offers_key(self);
+            if self.plan_prompt.confirming() && !offer {
+                return plan_prompt::lost_offer(self);
+            }
+            let (took, act) = self.plan_prompt.on_key(key, quiet, offer);
             if let Some(act) = act {
                 plan_prompt::run(self, act);
             }
@@ -574,13 +578,14 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
+        // A key for the plan row can already be on its way to this prompt.
+        if self.plan_prompt.in_front() || typing(self.last_key, now) {
+            self.guard = Some(now);
+        }
         self.plan_prompt.leave_front();
         self.landings.clear_focus();
         if quiet_long_enough(self.last_key, now) {
             self.bell = true;
-        }
-        if typing(self.last_key, now) {
-            self.guard = Some(now);
         }
     }
 

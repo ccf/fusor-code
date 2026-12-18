@@ -38,6 +38,10 @@ fn approval_hint(app: &App, width: u16) -> Option<Line<'static>> {
     (hint.width() <= usize::from(width)).then_some(hint)
 }
 
+fn input_border(app: &App, area: Rect) -> u16 {
+    u16::from(app.approvals.current().is_none() && area.height >= LIVE_HEIGHT + app.panel.height())
+}
+
 /// Size the whole footer once. The editor (or approval) and both status
 /// rows take priority over tasks. The optional update comes last.
 fn render_status(
@@ -50,7 +54,7 @@ fn render_status(
     let area = frame.area();
     let height = usize::from(area.height);
     let prompt = app.approvals.current().is_some();
-    let border = u16::from(!prompt && area.height >= LIVE_HEIGHT + app.panel.height());
+    let border = input_border(app, area);
     let reserved = input + usize::from(2 * border);
     let limit = height.saturating_sub(reserved + controls).max(1);
     let mut rows = app.status_lines(area.width);
@@ -197,10 +201,14 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         .row()
         .map_or_else(Vec::new, |r| wrap(&r, area.width));
 
+    let confirm = confirm_lines(app, area);
     let mut lines = Vec::new();
     if prompt.is_none()
         && dialog.is_none()
-        && let Some(row) = app.plan_prompt.row()
+        && !app.plan_prompt.confirming()
+        && let Some(row) = app
+            .plan_prompt
+            .row_with_offer(crate::plan_prompt::offers_key(app))
     {
         let c = app.palette();
         // Only the first sentence names a cause. The usage step is all hints.
@@ -235,12 +243,12 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         chat_rows += landing.len() + popup.len().saturating_sub(packed.len());
     }
     // Keep the prompt and every control below it ahead of the task list.
-    let (reserved, controls) = if lines.is_empty() {
+    let (reserved, controls) = if lines.is_empty() && confirm.is_empty() {
         (input, extra)
     } else {
         let held = if menu { landing.len() } else { 0 };
         chat_rows -= held;
-        (input + lines.len() + extra + held, 0)
+        (input + lines.len() + confirm.len() + extra + held, 0)
     };
     let (status, border) = render_status(app, frame, reserved, controls, chat_rows);
     let mut available = area.height - status.height - 2 * border;
@@ -255,8 +263,10 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
             body,
         );
     }
-    // The selection takes the last row above the status even if it hides the editor.
-    if extra > 0 {
+    // A confirmation keeps the draft and has priority over other controls.
+    let confirm_height = confirm.len() as u16;
+    available -= confirm_height;
+    if extra > 0 && confirm.is_empty() {
         available -= 1;
     }
     let editor_rows = editor_rows.min(usize::from(available));
@@ -267,9 +277,20 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     };
     // Keep the visible controls directly above the draft, inside the same frame.
     let first = area.y + border;
+    let above = editor.y - confirm_height;
+    if !confirm.is_empty() {
+        frame.render_widget(
+            Paragraph::new(confirm),
+            Rect {
+                y: above,
+                height: confirm_height,
+                ..area
+            },
+        );
+    }
     let content = Rect {
         y: first,
-        height: editor.y - first,
+        height: above - first,
         ..area
     };
     let mut popup_room = usize::from(content.height);
@@ -513,6 +534,31 @@ fn prompt_body(app: &App, area: Rect) -> Option<PromptBody> {
 /// Whether the full prompt fits in the live region. True without a prompt.
 pub fn prompt_fits(app: &App, area: Rect) -> bool {
     prompt_body(app, area).is_none_or(|body| body.fits)
+}
+
+/// Reserve the entire question or none of it. Even the shortest frame
+/// needs one status row and one row for the cursor in the draft.
+fn confirm_lines(app: &App, area: Rect) -> Vec<Line<'static>> {
+    let Some(row) = app.plan_prompt.confirm_row() else {
+        return Vec::new();
+    };
+    if area.width < 4
+        || app.approvals.current().is_some()
+        || app.overlay_rows().is_some()
+        || app.quit_dialog.is_some()
+    {
+        return Vec::new();
+    }
+    let line = Line::styled(row, app.palette().attention);
+    let lines = wrap_line(&line, area.width, "");
+    if lines.len() + usize::from(2 + 2 * input_border(app, area)) > usize::from(area.height) {
+        return Vec::new();
+    }
+    lines
+}
+
+pub fn confirm_fits(app: &App, area: Rect) -> bool {
+    !confirm_lines(app, area).is_empty()
 }
 
 /// Keep each key with its action. Only a task list needs to give up rows
@@ -772,9 +818,237 @@ mod tests {
     const UPDATE: &str = "fusor 0.2.0 is out (you have 0.1.0) · cargo install fusor-code";
 
     fn draw(app: &App, height: u16) -> ratatui::Terminal<TestBackend> {
-        let mut term = ratatui::Terminal::new(TestBackend::new(80, height)).unwrap();
+        draw_at(app, 80, height)
+    }
+
+    fn draw_at(app: &App, width: u16, height: u16) -> ratatui::Terminal<TestBackend> {
+        let mut term = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|frame| render(app, frame)).unwrap();
         term
+    }
+
+    fn confirming(tasks: u32, held: bool) -> App {
+        use crate::panel::tests::row;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use fusor_protocol::journal::{HoldReason, LandingId, LandingKind, PlanCause};
+        use fusor_protocol::task::{GitSha, TaskId, TaskState};
+        use fusor_supervisor::landing::{LandingInfo, LandingState};
+
+        let (mut a, _rx) = app(&env());
+        a.delegating = true;
+        a.on_tasks(
+            (1..=tasks).map(|id| row(id, TaskState::Running)).collect(),
+            vec![],
+        );
+        if held {
+            a.on_landings(vec![LandingInfo {
+                id: LandingId(1),
+                kind: LandingKind::Merge {
+                    task: TaskId(1),
+                    commit: GitSha::try_from("ab".repeat(20)).unwrap(),
+                },
+                state: LandingState::Held(HoldReason::Requested),
+                flags: vec![],
+                landed: vec![],
+            }]);
+        }
+        a.plan_prompt.on_lead_stop(PlanCause::PlanLimit, None);
+        for code in [KeyCode::Tab, KeyCode::Char('k')] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            if let (_, Some(act)) = a.plan_prompt.on_key(key, true, true) {
+                crate::plan_prompt::run(&mut a, act);
+            }
+        }
+        a
+    }
+
+    #[tokio::test]
+    async fn a_failed_draw_or_a_resize_during_draw_disarms_the_confirmation() {
+        use ratatui::backend::{Backend, ClearType, WindowSize};
+        use ratatui::layout::Size;
+        use std::{cell::Cell, io, ops::Range};
+
+        // The ordinary TestBackend is infallible and always reports one size.
+        #[derive(Clone)]
+        struct Screen {
+            fail: bool,
+            size: Size,
+            once: Cell<Option<Size>>,
+        }
+        impl Backend for Screen {
+            type Error = io::Error;
+            fn size(&self) -> io::Result<Size> {
+                Ok(self.once.take().unwrap_or(self.size))
+            }
+            fn draw<'a, I>(&mut self, _: I) -> io::Result<()>
+            where
+                I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+            {
+                if self.fail {
+                    return Err(io::Error::other("draw failed"));
+                }
+                Ok(())
+            }
+            fn get_cursor_position(&mut self) -> io::Result<Position> {
+                Ok(Position::ORIGIN)
+            }
+            fn set_cursor_position<P: Into<Position>>(&mut self, _: P) -> io::Result<()> {
+                Ok(())
+            }
+            fn clear(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn clear_region(&mut self, _: ClearType) -> io::Result<()> {
+                Ok(())
+            }
+            fn scroll_region_up(&mut self, _: Range<u16>, _: u16) -> io::Result<()> {
+                Ok(())
+            }
+            fn scroll_region_down(&mut self, _: Range<u16>, _: u16) -> io::Result<()> {
+                Ok(())
+            }
+            fn show_cursor(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn hide_cursor(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn window_size(&mut self) -> io::Result<WindowSize> {
+                unreachable!()
+            }
+        }
+
+        let e = env();
+        let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+        l.plan_hooks = Some(crate::PlanHooks::new(
+            Arc::new(|| None),
+            Some(Arc::new(|| Err("unused".into()))),
+        ));
+        let backend = Screen {
+            fail: false,
+            size: Size::new(80, 30),
+            once: Cell::new(None),
+        };
+        let mut c =
+            crate::Chat::start(l, backend, false, tokio::sync::watch::channel(None).1).unwrap();
+        c.app.plan_prompt = confirming(0, false).plan_prompt;
+        c.draw().unwrap();
+        assert!(c.app.plan_prompt.confirm_drawn);
+        c.term.backend_mut().fail = true;
+        assert_eq!(c.draw().unwrap_err().to_string(), "draw failed");
+        assert!(!c.app.plan_prompt.confirm_drawn);
+        c.term.backend_mut().fail = false;
+        c.draw().unwrap();
+        assert!(c.app.plan_prompt.confirm_drawn);
+
+        // The preflight sees the old size. Ratatui's automatic resize inside
+        // draw sees the smaller terminal, too late to withdraw the question.
+        let screen = c.term.backend_mut();
+        screen.once.set(Some(screen.size));
+        screen.size = Size::new(20, 2);
+        c.draw().unwrap();
+        assert_eq!(c.term.get_frame().area().as_size(), Size::new(20, 2));
+        assert!(c.app.plan_prompt.confirming());
+        assert!(!c.app.plan_prompt.confirm_drawn);
+        c.cancel.cancel();
+    }
+
+    #[test]
+    fn an_approval_or_quit_dialog_owns_the_room_even_with_a_confirmation_open() {
+        use crate::panel::tests::sidekick_req;
+        use crate::quit::{self, After};
+
+        // Normal key handling drops the confirmation. Force both states to
+        // check that sizing itself yields to the dialog or approval.
+        let area = Rect::new(0, 0, 80, LIVE_HEIGHT);
+        let mut a = confirming(1, false);
+        assert!(confirm_fits(&a, area));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let req = sidekick_req(
+            "/repo".as_ref(),
+            "Bash",
+            serde_json::json!({"command": "true"}),
+        );
+        a.approvals.push(req, tx);
+        assert!(!confirm_fits(&a, area));
+        a.approvals.clear();
+        quit::request(&mut a, After::Quit);
+        assert!(a.quit_dialog.is_some());
+        a.plan_prompt = confirming(0, false).plan_prompt;
+        assert!(!confirm_fits(&a, area));
+    }
+
+    #[test]
+    fn the_confirmation_is_whole_on_a_narrow_and_on_a_short_terminal() {
+        let mut a = confirming(8, true);
+        a.editor.set("one\ntwo\nthree");
+        assert_eq!(wrap(&a.landings.row().unwrap(), 40).len(), 2);
+        let question = a.plan_prompt.row().unwrap();
+        assert_eq!(question, "Use metered API key? [y] then Enter [n]o");
+        assert!(question.width() <= 40 && question.contains("metered"));
+        for h in 3..=16 {
+            let screen = rows(draw_at(&a, 40, h).backend().buffer());
+            assert!(confirm_fits(&a, Rect::new(0, 0, 40, h)));
+            assert!(screen.contains(&question), "{screen:?}");
+            if h == LIVE_HEIGHT {
+                let draft = screen.iter().position(|r| r == "› one").unwrap();
+                assert_eq!(screen[draft - 1], question);
+                assert_eq!(&screen[draft..draft + 3], ["› one", "  two", "  three"]);
+            }
+        }
+        let note = crate::plan_prompt::CONFIRM_NOTE;
+        let pending = a.transcript.take_pending();
+        assert!(pending.iter().any(|r| r.text.trim() == note));
+        let wrapped: String = row_lines(&pending, 40, &a)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let letters = |s: &str| s.split_whitespace().collect::<String>();
+        assert!(letters(&wrapped).contains(&letters(note)));
+        a.plan_prompt.leave_front();
+        assert!(
+            !draw_at(&a, 40, LIVE_HEIGHT)
+                .backend()
+                .to_string()
+                .contains("[y] then Enter")
+        );
+    }
+
+    #[test]
+    fn confirm_fits_says_what_the_draw_does() {
+        let mut results = [false; 2];
+        for tasks in [0, 3, 8] {
+            for held in [false, true] {
+                let mut a = confirming(tasks, held);
+                for draft in ["one", "one\ntwo\nthree"] {
+                    a.editor.set(draft);
+                    for w in [3, 4, 20, 30, 38, 40, 80] {
+                        let row = a.plan_prompt.row().unwrap();
+                        let expected: Vec<_> = wrap(&row, w)
+                            .into_iter()
+                            .map(|s| s.trim_end().to_owned())
+                            .collect();
+                        if w == 20 {
+                            assert_eq!(expected.len(), 2);
+                        }
+                        for h in 1..=16 {
+                            let screen = rows(draw_at(&a, w, h).backend().buffer());
+                            let shown = screen.windows(expected.len()).any(|s| s == expected);
+                            assert_eq!(
+                                confirm_fits(&a, Rect::new(0, 0, w, h)),
+                                shown,
+                                "{w}x{h} {screen:?}"
+                            );
+                            results[usize::from(shown)] = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(results, [true, true]);
     }
 
     #[test]

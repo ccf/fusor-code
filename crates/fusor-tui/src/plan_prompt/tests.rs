@@ -71,7 +71,7 @@ fn pending() -> PlanPrompt {
 }
 
 fn hit(p: &mut PlanPrompt, code: KeyCode) -> (bool, Option<Act>) {
-    p.on_key(key(code), true)
+    p.on_key(key(code), true, false)
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn a_tab_or_a_letter_pressed_too_soon_answers_nothing() {
     let mut p = pending();
     for code in [Tab, Char('b'), Char('t')] {
         let before = p.row();
-        assert_eq!(p.on_key(key(code), false), (true, None));
+        assert_eq!(p.on_key(key(code), false, false), (true, None));
         assert_eq!(p.row(), before);
         hit(&mut p, code);
     }
@@ -149,7 +149,7 @@ fn enter_esc_and_n_are_not_now_at_every_step() {
         for code in [Enter, Esc, Char('n')] {
             let mut p = front(usage);
             let before = p.row();
-            assert_eq!(p.on_key(key(code), false), (true, None));
+            assert_eq!(p.on_key(key(code), false, false), (true, None));
             assert_eq!(p.row(), before);
             assert_eq!(hit(&mut p, code), (true, Some(Act::NotNow(PlanLimit))));
             assert!(p.row().is_none());
@@ -521,9 +521,7 @@ async fn tab_still_completes_a_command_name() {
 }
 
 fn hooks(c: &mut TestChat) {
-    c.app.ctl.as_mut().unwrap().plan_hooks = Some(PlanHooks {
-        cause: Arc::new(|| None),
-    });
+    c.app.ctl.as_mut().unwrap().plan_hooks = Some(PlanHooks::new(Arc::new(|| None), None));
 }
 
 #[tokio::test]
@@ -746,5 +744,953 @@ mod lead {
         assert_eq!(c.screen().matches("The lead is paused.").count(), 1);
         let notice = "the lead is paused: ChatGPT plan limit reached. A message tries again.";
         assert_eq!(c.app.notice.as_deref(), Some(notice));
+    }
+}
+
+#[test]
+fn only_the_confirmed_answer_moves_openai_to_the_key() {
+    use std::{collections::BTreeMap, fs, path::Path};
+
+    fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<String, String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if !path.ends_with("tests") {
+                    walk(root, &path, files);
+                }
+            } else if path.extension().is_some_and(|ext| ext == "rs") && !path.ends_with("tests.rs")
+            {
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+                let text = fs::read_to_string(&path).unwrap();
+                let mut lines: Vec<_> = text
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect();
+                // Some tests quote the attribute in their own source walks.
+                if let Some(tests) = lines.iter().rposition(|l| l.trim() == "#[cfg(test)]") {
+                    lines.truncate(tests);
+                }
+                files.insert(name.into(), lines.join("\n"));
+            }
+        }
+    }
+
+    // Take the body through its closing brace at the same indentation.
+    fn body<'a>(src: &'a str, start: &str) -> &'a str {
+        let (before, after) = src
+            .split_once(start)
+            .unwrap_or_else(|| panic!("missing {start}"));
+        let prefix = before.rsplit('\n').next().unwrap();
+        let indent = prefix.len() - prefix.trim_start().len();
+        after
+            .split_once(&format!("\n{}}}", " ".repeat(indent)))
+            .unwrap()
+            .0
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = BTreeMap::new();
+    for name in ["agent", "supervisor", "tui", "code"] {
+        walk(root, &root.join(format!("fusor-{name}/src")), &mut files);
+    }
+    let sources = |prefix: &str| {
+        files
+            .iter()
+            .filter(|(p, _)| p.starts_with(prefix))
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let all = sources("");
+    let session = &files["fusor-agent/src/session.rs"];
+    let supervisor = sources("fusor-supervisor/");
+    let change = body(
+        &files["fusor-supervisor/src/plan_access.rs"],
+        "fn use_openai_key(",
+    );
+    let prompt = &files["fusor-tui/src/plan_prompt.rs"];
+    let run = body(prompt, "fn run(");
+    let confirmed = body(run, "Act::UseKey(cause) =>");
+    let commands = &files["fusor-tui/src/commands.rs"];
+    let launch = &files["fusor-code/src/launch.rs"];
+    assert!(files["fusor-code/src/tui_cmd.rs"].contains("plan_hooks("));
+
+    assert_eq!(all.matches("use_openai_key(").count(), 2);
+    assert_eq!(all.matches(".to_key(").count(), 1);
+    assert_eq!(all.matches("fn to_key(").count(), 1);
+    let compact = |s: &str| s.split_whitespace().collect::<String>();
+    for call in [
+        "use_openai_key(",
+        ".to_key(",
+        ".plan_limit_key_hook()",
+        "build_key()",
+    ] {
+        assert!(compact(confirmed).contains(call), "{call}");
+    }
+    // Count references too, so even passing the accessor as a function fails.
+    let hooks = compact(body(&files["fusor-tui/src/lib.rs"], "mod plan_hooks {"));
+    assert!(hooks.contains(",deferred_key:Option<KeyProvider>,}"));
+    assert!(hooks.contains(&compact(
+        "fn plan_limit_key_hook(&self) -> Option<&KeyProvider> { self.deferred_key.as_ref() }"
+    )));
+    assert!(hooks.contains(&compact(
+        "fn has_key(&self) -> bool { self.deferred_key.is_some() }"
+    )));
+    assert_eq!(all.matches("deferred_key").count(), 4); // field, constructor and two reads
+    assert_eq!(all.matches("plan_limit_key_hook").count(), 2); // definition and confirmed answer
+    assert_eq!(compact(prompt).matches("build_key()").count(), 1);
+    assert_eq!(all.matches("Act::UseKey").count(), 2);
+    let mark = body(prompt, "Char('y') if self.focus == Focus::Confirm =>");
+    assert!(mark.contains("self.focus = Focus::Marked"));
+    let enter = body(prompt, "Enter if self.focus == Focus::Marked =>");
+    assert!(enter.contains("Act::UseKey(cause)"));
+    let mut reads = Vec::new();
+    for (path, text) in &files {
+        if path.starts_with("fusor-code/") && !path.contains("/chatgpt/") {
+            reads.extend(
+                text.lines()
+                    .filter(|l| l.contains("launch.openai_key"))
+                    .map(str::trim),
+            );
+            assert!(
+                !text.contains("openai_key)(") && !text.contains("openai_key("),
+                "{path}"
+            );
+        }
+    }
+    assert_eq!(
+        reads,
+        [
+            "let openai_key = launch.openai_key.is_some();",
+            ".map(|s| crate::chatgpt::source::plan_hooks(s, launch.openai_key.clone()));",
+            "launch.openai_key.is_some(),",
+        ]
+    );
+    assert_eq!(launch.matches("key_provider(").count(), 2); // definition and call
+    assert!(!launch.contains("plan: None") || launch.contains("key_provider(None,"));
+
+    assert_eq!(session.matches("self.provider = ").count(), 1);
+    assert!(body(session, "fn set_provider(").contains("self.provider = self.access.over("));
+    assert_eq!(session.matches("provider: deps.provider").count(), 1);
+    assert!(body(session, "fn open(").contains("provider: deps.provider"));
+    assert!(body(session, "fn to_key(").contains("guard(&self.key).get_or_insert("));
+    assert_eq!(session.matches("&self.key").count(), 2);
+    assert!(session.contains("guard(&self.key).clone()?"));
+    assert!(!body(session, "impl AccessSwitch").contains(".take()"));
+
+    let initializers = supervisor
+        .lines()
+        .filter(|l| l.trim_start().starts_with("providers: "));
+    assert_eq!(initializers.count(), 1);
+    assert!(
+        body(&files["fusor-supervisor/src/supervisor.rs"], "fn open(")
+            .contains("providers: Mutex::new(")
+    );
+    let locks = "lock(&self.providers)";
+    let writes = |src: &str| {
+        src.split(locks)
+            .skip(1)
+            .filter(|s| !s.split(';').next().unwrap().contains(".get("))
+            .count()
+    };
+    assert_eq!(supervisor.matches(locks).count(), 4);
+    assert_eq!(writes(&supervisor), 1);
+    assert_eq!(writes(change), 1);
+
+    let tui = sources("fusor-tui/");
+    // The picker's no-key detail uses only the error and cannot install a client.
+    let diagnostic = "(facts.ctl.providers.build)(group.provider)\n                    .err()";
+    assert!(files["fusor-tui/src/models.rs"].contains(diagnostic));
+    assert_eq!(tui.matches("providers.build)(").count(), 2);
+    assert!(body(commands, "fn lead_provider(").contains("providers.build)("));
+    assert_eq!(tui.matches("openai_key = Some(").count(), 1);
+    assert!(confirmed.contains("openai_key = Some("));
+    assert!(!tui.contains("openai_key = None"));
+    assert_eq!(tui.matches("openai_key: None").count(), 1);
+    assert!(body(&files["fusor-tui/src/lib.rs"], "fn start(").contains("openai_key: None"));
+}
+
+#[cfg(debug_assertions)]
+mod choice {
+    use super::*;
+    use crate::{Event, TuiLaunch, tests::limit};
+    use fusor_agent::{Answer, CreatedSession, SpendMeter, TurnOutcome};
+    use fusor_protocol::{Billing, LogEvent, ModelRef, ProviderId::OpenAi};
+    use fusor_store::SessionId;
+    use rust_decimal::Decimal;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    const K: KeyCode = Char('k');
+    const Y: KeyCode = Char('y');
+    const CHOSEN: &str =
+        "ChatGPT plan: limit reached; you chose your API key for the rest of this session";
+    const PAID: &str =
+        "OpenAI requests now use your API key for the rest of this session. They are metered.";
+
+    struct Clients {
+        first: Arc<FakeProvider>,
+        paid: Arc<FakeProvider>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    fn setup(e: &Env) -> (Clients, TuiLaunch) {
+        let first = Arc::new(
+            FakeProvider::new(vec![limit(), end("still on plan")])
+                .with_id(OpenAi)
+                .on_plan(),
+        );
+        let paid = Arc::new(FakeProvider::new(vec![end("paid turn")]).with_id(OpenAi));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let clients = Clients {
+            first: first.clone(),
+            paid: paid.clone(),
+            calls: calls.clone(),
+        };
+        let mut l = launch(e, first.clone(), None);
+        l.cfg.model = ModelRef {
+            provider: OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+        l.providers.add_fake(first);
+        l.plan_hooks = Some(PlanHooks::new(
+            Arc::new(|| None),
+            Some(Arc::new(move || {
+                calls.fetch_add(1, SeqCst);
+                Ok(paid.clone())
+            })),
+        ));
+        (clients, l)
+    }
+
+    fn task(e: &Env) -> (Clients, TestChat) {
+        let (clients, l) = setup(e);
+        let mut c = chat(l);
+        c.app.on_plan_stops(stops(&[PlanLimit]));
+        (clients, c)
+    }
+
+    fn open(c: &mut TestChat) {
+        press(c, Tab);
+        press(c, K);
+        assert!(c.app.plan_prompt.confirming());
+    }
+
+    fn mark(c: &mut TestChat) {
+        c.draw().unwrap();
+        assert!(c.live_region().contains(CONFIRM_ROW));
+        press(c, Y);
+        c.draw().unwrap();
+        assert!(
+            c.live_region()
+                .contains("Yes, metered API key. Enter to confirm")
+        );
+    }
+
+    fn choose(c: &mut TestChat) {
+        open(c);
+        mark(c);
+        press(c, Enter);
+        assert!(c.app.plan_prompt.key_chosen());
+    }
+
+    fn unchanged(e: &Env, id: SessionId, clients: &Clients) {
+        assert_eq!(clients.calls.load(SeqCst), 0);
+        assert!(clients.paid.requests().is_empty());
+        assert!(!e.store.read_journal(&id).unwrap().iter().any(|r| matches!(
+            r.entry,
+            JournalEntry::PlanAccessAnswer {
+                answer: PlanAnswer::UseKey,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_word_starting_with_y_and_a_hasty_enter_cannot_choose_the_key() {
+        let e = env();
+        let (clients, mut c) = task(&e);
+        open(&mut c);
+        c.draw().unwrap();
+        c.app.pause();
+        c.type_str("yarn install");
+        c.draw().unwrap();
+        assert!(c.live_region().contains(CONFIRM_ROW));
+        assert!(c.app.editor.is_empty());
+        unchanged(&e, c.id, &clients);
+        press(&mut c, Enter);
+        assert!(c.app.plan_prompt.row().is_none());
+        unchanged(&e, c.id, &clients);
+
+        let (clients, mut c) = task(&e);
+        open(&mut c);
+        mark(&mut c);
+        c.on_event(Event::Key(key(Enter)));
+        unchanged(&e, c.id, &clients);
+        assert!(c.app.plan_prompt.confirming());
+        press(&mut c, Enter);
+        assert_eq!(clients.calls.load(SeqCst), 1);
+        assert!(c.app.plan_prompt.key_chosen());
+    }
+
+    #[tokio::test]
+    async fn enter_requires_a_drawn_mark_and_a_plain_press() {
+        use crossterm::event::{KeyEventKind, KeyModifiers};
+        let e = env();
+        let (clients, mut c) = task(&e);
+        open(&mut c);
+        c.draw().unwrap();
+        press(&mut c, Y);
+        c.on_event(Event::Key(key(Enter)));
+        unchanged(&e, c.id, &clients);
+        press(&mut c, Enter);
+        unchanged(&e, c.id, &clients);
+        c.draw().unwrap();
+        assert!(c.live_region().contains("Enter to confirm"));
+        c.on_event(Event::Resize(80, 24));
+        press(&mut c, Enter);
+        unchanged(&e, c.id, &clients);
+        c.draw().unwrap();
+        press(&mut c, Enter);
+        assert_eq!(clients.calls.load(SeqCst), 1);
+
+        for event in [
+            KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..key(Enter)
+            },
+            KeyEvent::new(Enter, KeyModifiers::ALT),
+        ] {
+            let (clients, mut c) = task(&e);
+            open(&mut c);
+            mark(&mut c);
+            c.app.pause();
+            c.app.on_key(event);
+            assert!(c.app.plan_prompt.row().is_none());
+            press(&mut c, Enter);
+            unchanged(&e, c.id, &clients);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stray_key_paste_or_focus_loss_clears_the_mark() {
+        let e = env();
+        for action in ["stray", "paste", "picker"] {
+            let (clients, mut c) = task(&e);
+            open(&mut c);
+            mark(&mut c);
+            match action {
+                "stray" => press(&mut c, Char('x')),
+                "paste" => c.app.on_paste("x"),
+                _ => {
+                    commands::run(&mut c.app, "/model");
+                    press(&mut c, Esc);
+                }
+            }
+            assert!(!c.app.plan_prompt.in_front());
+            assert_eq!(
+                c.app.editor.take(),
+                if action == "picker" { "" } else { "x" }
+            );
+            open(&mut c);
+            c.draw().unwrap();
+            press(&mut c, Enter);
+            assert!(c.app.plan_prompt.row().is_none());
+            unchanged(&e, c.id, &clients);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_approval_cannot_take_a_y_meant_for_the_plan_row() {
+        let e = env();
+        for confirm in [false, true] {
+            let (clients, mut c) = task(&e);
+            press(&mut c, Tab);
+            if confirm {
+                press(&mut c, K);
+            }
+            c.draw().unwrap();
+            c.app.pause();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            c.app.on_request(
+                ApprovalRequest {
+                    tool: "Bash".into(),
+                    input: serde_json::json!({"command":"cargo doc"}),
+                    cwd: e.root.clone(),
+                    reason: "docs".into(),
+                    asker: Asker::Lead,
+                    class: AskClass::Person,
+                },
+                tx,
+            );
+            c.app.on_key(key(Y));
+            assert_eq!(c.app.editor.take(), "y");
+            assert!(c.app.approvals.current().is_some());
+            assert_eq!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+            unchanged(&e, c.id, &clients);
+            c.draw().unwrap();
+            press(&mut c, Y);
+            assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_plain_k_press_opens_the_confirmation() {
+        use crossterm::event::{KeyEventKind, KeyModifiers};
+        let e = env();
+        let (_, mut c) = task(&e);
+        press(&mut c, Tab);
+        for event in [
+            KeyEvent {
+                kind: KeyEventKind::Repeat,
+                ..key(K)
+            },
+            KeyEvent::new(K, KeyModifiers::ALT),
+        ] {
+            c.app.pause();
+            c.app.on_key(event);
+            assert!(!c.app.plan_prompt.confirming());
+        }
+        press(&mut c, K);
+        assert!(c.app.plan_prompt.confirming());
+    }
+
+    #[tokio::test]
+    async fn no_default_enter_esc_or_stray_key_selects_the_api_key() {
+        use crossterm::event::KeyEventKind;
+        let e = env();
+        for code in [Enter, Esc, Char('n'), K, Char('x')] {
+            for stage in 0..=2 {
+                let (clients, mut c) = task(&e);
+                match stage {
+                    1 => press(&mut c, Tab),
+                    2 => open(&mut c),
+                    _ => {}
+                }
+                press(&mut c, code);
+                if stage == 0 && code == K {
+                    assert_eq!(c.app.editor.take(), "k");
+                }
+                if stage == 2 && matches!(code, Enter | Esc | Char('n')) {
+                    assert!(c.app.plan_prompt.row().is_none());
+                }
+                assert!(!status_lines(&c.app).join("").contains("API key"));
+                unchanged(&e, c.id, &clients);
+            }
+        }
+        let (clients, mut c) = task(&e);
+        press(&mut c, Tab);
+        c.type_str("k");
+        assert!(!c.app.plan_prompt.confirming());
+        c.app.pause();
+        c.type_str("ky");
+        assert!(c.app.plan_prompt.confirming());
+        c.app.pause(); // a slow first draw must start its own pause
+        c.draw().unwrap();
+        c.type_str("y");
+        assert_eq!(c.app.plan_prompt.confirm_row(), Some(CONFIRM_ROW));
+        c.app.pause();
+        c.app.on_key(KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key(Y)
+        });
+        assert!(c.app.plan_prompt.confirming());
+        assert_eq!(c.app.plan_prompt.confirm_row(), Some(CONFIRM_ROW));
+        assert!(c.app.editor.is_empty());
+        unchanged(&e, c.id, &clients);
+
+        for stage in 0..=2 {
+            let (clients, mut c) = task(&e);
+            if stage > 0 {
+                press(&mut c, Tab);
+            }
+            if stage == 2 {
+                press(&mut c, K);
+            }
+            c.app.on_paste("ky\n");
+            press(&mut c, Y);
+            assert_eq!(c.app.editor.take(), "ky\ny");
+            unchanged(&e, c.id, &clients);
+        }
+        for interrupt in [
+            "approval",
+            "paste",
+            "/model",
+            "/model claude-opus-5-5",
+            "quit",
+        ] {
+            let (clients, mut c) = task(&e);
+            c.app
+                .ctl
+                .as_mut()
+                .unwrap()
+                .providers
+                .add_fake(Arc::new(FakeProvider::default()));
+            open(&mut c);
+            c.draw().unwrap();
+            match interrupt {
+                "approval" => {
+                    let (tx, mut rx) = tokio::sync::oneshot::channel();
+                    c.app.on_request(
+                        ApprovalRequest {
+                            tool: "Bash".into(),
+                            input: serde_json::json!({"command":"cargo doc"}),
+                            cwd: e.root.clone(),
+                            reason: "docs".into(),
+                            asker: Asker::Lead,
+                            class: AskClass::Person,
+                        },
+                        tx,
+                    );
+                    c.draw().unwrap();
+                    assert!(!c.live_region().contains(CONFIRM_ROW));
+                    press(&mut c, Y);
+                    assert_eq!(rx.try_recv().unwrap().answer, Answer::Yes);
+                }
+                "paste" => {
+                    c.app.on_paste("text");
+                    assert_eq!(c.app.editor.take(), "text");
+                }
+                "quit" => {
+                    held(&mut c);
+                    c.app.delegating = true;
+                    c.on_event(ctrl('d'));
+                    assert!(c.app.quit_dialog.is_some());
+                    press(&mut c, Esc);
+                }
+                cmd => {
+                    commands::run(&mut c.app, cmd);
+                    assert!(c.app.picker.is_some() || c.app.warning.is_some());
+                    press(&mut c, Esc);
+                }
+            }
+            assert_eq!(c.app.plan_prompt.row(), pending().row());
+            press(&mut c, Y);
+            assert_eq!(c.app.editor.take(), "y");
+            press(&mut c, Tab);
+            press(&mut c, Y);
+            assert_eq!(c.app.editor.take(), "y");
+            assert!(!status_lines(&c.app).join("").contains("API key"));
+            unchanged(&e, c.id, &clients);
+        }
+        for eof in [true, false] {
+            let (clients, mut c) = task(&e);
+            open(&mut c);
+            c.draw().unwrap();
+            let ended = if eof {
+                c.run_loop(futures::stream::empty()).await
+            } else {
+                commands::run(&mut c.app, "/quit");
+                c.run_loop(futures::stream::pending()).await
+            };
+            unchanged(&e, ended.id, &clients);
+        }
+    }
+
+    fn last_turn(e: &Env, id: SessionId, mark: Option<Billing>) -> Decimal {
+        let log = e.store.read_log(&id).unwrap();
+        let event = log
+            .iter()
+            .rev()
+            .map(|r| &r.event)
+            .find(|ev| matches!(ev, LogEvent::ModelTurn { .. }))
+            .unwrap();
+        let LogEvent::ModelTurn {
+            billing, cost_usd, ..
+        } = event
+        else {
+            unreachable!()
+        };
+        assert_eq!(*billing, mark);
+        assert_eq!(
+            serde_json::to_value(event)
+                .unwrap()
+                .get("billing")
+                .is_some(),
+            mark.is_some()
+        );
+        *cost_usd
+    }
+
+    async fn stopped(l: TuiLaunch) -> TestChat {
+        let mut c = chat(l);
+        c.send("start");
+        c.pump_until(|c| c.app.plan_prompt.lead_paused() == Some(PlanLimit))
+            .await;
+        c
+    }
+
+    #[tokio::test]
+    async fn the_key_is_used_only_after_the_person_chooses_it_and_its_cost_is_metered() {
+        let e = env();
+        let (clients, mut l) = setup(&e);
+        let meter = Arc::new(SpendMeter::new(Some(Decimal::new(1, 9)), None));
+        l.deps.meter = meter.clone();
+        l.cfg.budget_usd = meter.limit();
+        let mut c = stopped(l).await;
+        assert!(c.live_region().contains("[k] use my API key"));
+        open(&mut c);
+        c.draw().unwrap();
+        assert!(c.live_region().contains(CONFIRM_ROW));
+        let notes = c.recent.iter().map(|r| r.text.as_str()).collect::<String>();
+        for part in [
+            "OpenAI bills the key per token",
+            "dollar budgets count it",
+            "providers.openai.auth",
+        ] {
+            assert_eq!(notes.matches(part).count(), 1);
+        }
+        unchanged(&e, c.id, &clients);
+        mark(&mut c);
+        unchanged(&e, c.id, &clients);
+        press(&mut c, Enter);
+        c.pump_until(|c| c.screen().contains("paid turn") && !c.app.busy)
+            .await;
+        assert_eq!(clients.calls.load(SeqCst), 1);
+        assert_eq!(
+            e.store.read_journal(&c.id).unwrap()[1].entry,
+            JournalEntry::PlanAccessAnswer {
+                cause: PlanLimit,
+                answer: PlanAnswer::UseKey
+            }
+        );
+        assert_eq!(
+            clients.first.requests()[0].messages,
+            clients.paid.requests()[0].messages
+        );
+        assert_eq!(last_turn(&e, c.id, None), meter.spent());
+        assert!(meter.spent() > Decimal::ZERO && meter.exhausted());
+        assert_eq!(status_lines(&c.app), [CHOSEN]);
+        assert!(c.recent.iter().any(|r| r.text.trim() == PAID));
+        assert!(!c.live_region().contains("Using ChatGPT plan"));
+        c.send("one more");
+        let ended = c.run_loop(futures::stream::pending()).await;
+        assert_eq!(ended.outcome, Some(TurnOutcome::BudgetReached));
+        assert_eq!(clients.first.requests().len(), 1);
+        assert_eq!(clients.paid.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_key_is_accepted_only_while_its_confirmation_is_drawn() {
+        let e = env();
+        for case in ["missing", "small", "resize", "shrink"] {
+            let (clients, l) = setup(&e);
+            let mut c = stopped(l).await;
+            open(&mut c);
+            if matches!(case, "resize" | "shrink") {
+                c.draw().unwrap();
+            }
+            if case == "resize" {
+                c.on_event(Event::Resize(80, 30));
+            }
+            let small = matches!(case, "small" | "shrink");
+            if small {
+                c.term.backend_mut().resize(20, 2);
+                c.draw().unwrap();
+                assert_eq!(c.app.plan_prompt.row(), pending().row());
+                assert_eq!(
+                    c.recent
+                        .iter()
+                        .filter(|r| r.text.contains("does not fit"))
+                        .count(),
+                    1
+                );
+            }
+            press(&mut c, Y);
+            unchanged(&e, c.id, &clients);
+            assert_eq!(e.store.read_journal(&c.id).unwrap().len(), 1);
+            assert_eq!(c.app.editor.take(), if small { "y" } else { "" });
+            if small {
+                c.term.backend_mut().resize(80, 30);
+                open(&mut c);
+            }
+            assert!(c.app.plan_prompt.confirming());
+            mark(&mut c);
+            press(&mut c, Enter);
+            c.pump_until(|c| c.screen().contains("paid turn")).await;
+            assert_eq!(clients.paid.requests().len(), 1);
+        }
+    }
+
+    fn anthropic(l: &mut TuiLaunch) -> Arc<FakeProvider> {
+        let lead = Arc::new(FakeProvider::new(vec![end("other")]));
+        l.sidekick = Some(l.cfg.model.clone());
+        l.cfg.model = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        };
+        l.deps.provider = lead.clone();
+        lead
+    }
+
+    #[tokio::test]
+    async fn losing_the_offer_drops_the_confirmation_until_k_is_pressed_again() {
+        let e = env();
+        for lost in ["key", "price", "at enter"] {
+            let (clients, mut c) = task(&e);
+            open(&mut c);
+            mark(&mut c);
+            let ctl = c.app.ctl.as_mut().unwrap();
+            let hooks = if lost == "price" {
+                ctl.sidekick = Some(ModelRef {
+                    provider: OpenAi,
+                    model: "unknown".into(),
+                });
+                None
+            } else {
+                ctl.plan_hooks.take()
+            };
+            if lost == "at enter" {
+                press(&mut c, Enter);
+            } else {
+                c.draw().unwrap();
+            }
+            assert!(!c.app.plan_prompt.in_front());
+            assert_eq!(
+                c.app.notice.as_deref(),
+                Some(
+                    "The API key is no longer available for these models. OpenAI stays on your ChatGPT plan."
+                )
+            );
+            let ctl = c.app.ctl.as_mut().unwrap();
+            ctl.sidekick = None;
+            if lost != "price" {
+                // Restore the same deferred client after its temporary disappearance.
+                ctl.plan_hooks = hooks;
+            }
+            c.draw().unwrap();
+            assert!(c.live_region().contains("[k] use my API key"));
+            press(&mut c, Y);
+            assert_eq!(c.app.editor.take(), "y");
+            unchanged(&e, c.id, &clients);
+            choose(&mut c);
+            assert_eq!(clients.calls.load(SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_key_choice_needs_a_key_and_a_price_row_for_every_openai_model_in_use() {
+        let e = env();
+        for missing in ["key", "lead", "sidekick", "at answer"] {
+            let (clients, mut c) = task(&e);
+            if missing == "at answer" {
+                open(&mut c);
+                c.draw().unwrap();
+            }
+            let ctl = c.app.ctl.as_mut().unwrap();
+            let unknown = ModelRef {
+                provider: OpenAi,
+                model: "unknown".into(),
+            };
+            match missing {
+                "key" => ctl.plan_hooks = Some(PlanHooks::new(Arc::new(|| None), None)),
+                "lead" => ctl.model = unknown,
+                _ => ctl.sidekick = Some(unknown),
+            }
+            if missing == "at answer" {
+                press(&mut c, Y);
+                assert!(c.app.notice.is_some());
+                assert!(!c.app.plan_prompt.in_front());
+            } else {
+                c.draw().unwrap();
+                assert!(!c.live_region().contains("[k]"));
+                press(&mut c, Tab);
+                press(&mut c, K);
+                assert_eq!(c.app.editor.take(), "k");
+            }
+            unchanged(&e, c.id, &clients);
+        }
+        let (clients, mut l) = setup(&e);
+        let lead = anthropic(&mut l);
+        let mut c = chat(l);
+        c.app.on_plan_stops(stops(&[PlanLimit]));
+        choose(&mut c);
+        assert!(c.app.plan_prompt.go.is_given());
+        c.send("next");
+        c.idle().await;
+        assert_eq!(lead.requests().len(), 1);
+        assert!(!c.app.ctl.as_ref().unwrap().access.on_plan());
+        assert!(clients.paid.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn after_the_key_choice_no_openai_request_of_the_lead_goes_to_the_plan() {
+        let e = env();
+        for when in ["after", "pending", "no choice"] {
+            let (clients, mut l) = setup(&e);
+            anthropic(&mut l);
+            let first = Arc::new(
+                FakeProvider::new(vec![end("on plan")])
+                    .with_id(OpenAi)
+                    .on_plan(),
+            );
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (count, provider) = (calls.clone(), first.clone());
+            l.providers.build = Arc::new(move |id| {
+                assert_eq!(id, OpenAi);
+                count.fetch_add(1, SeqCst);
+                Ok(provider.clone())
+            });
+            let mut c = chat(l);
+            c.app.on_plan_stops(stops(&[PlanLimit]));
+            if when == "after" {
+                choose(&mut c);
+            }
+            c.send("/model gpt-6-luna");
+            assert!(c.app.warning.is_some());
+            press(&mut c, Enter);
+            assert!(c.app.ctl.as_ref().unwrap().waiting().is_some());
+            if when == "pending" {
+                choose(&mut c);
+            }
+            assert_eq!(calls.load(SeqCst), if when == "after" { 0 } else { 2 });
+            c.send("next");
+            c.idle().await;
+            let marked = when == "no choice";
+            assert_eq!(clients.paid.requests().len(), usize::from(!marked));
+            assert_eq!(first.requests().len(), usize::from(marked));
+            last_turn(&e, c.id, marked.then_some(Billing::Plan));
+        }
+    }
+
+    fn resume(e: &Env, id: SessionId, l: &mut TuiLaunch) {
+        l.deps.session = Some(CreatedSession::reopen(&e.store, &id).unwrap());
+        l.resume = Some(Default::default());
+    }
+
+    #[tokio::test]
+    async fn the_key_choice_ends_with_the_session_and_is_not_replayed_on_resume_or_clear() {
+        let e = env();
+        let (clients, mut c) = task(&e);
+        choose(&mut c);
+        c.send("one");
+        c.idle().await;
+        let id = c.quit().await.id;
+        let (fresh, mut l) = setup(&e);
+        let first = Arc::new(
+            FakeProvider::new(vec![end("again")])
+                .with_id(OpenAi)
+                .on_plan(),
+        );
+        l.deps.provider = first.clone();
+        resume(&e, id, &mut l);
+        let mut c = chat(l);
+        c.send("two");
+        c.idle().await;
+        assert_eq!(first.requests().len(), 1);
+        last_turn(&e, id, Some(Billing::Plan));
+        assert!(!c.app.plan_prompt.key_chosen());
+        assert!(status_lines(&c.app).is_empty());
+        assert!(c.app.ctl.as_ref().unwrap().openai_key.is_none());
+        assert_eq!(clients.calls.load(SeqCst), 1);
+        assert_eq!(fresh.calls.load(SeqCst), 0);
+        assert!(!e.base.join("home/.fusor/settings.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_or_a_failed_record_changes_nothing() {
+        use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+        let e = env();
+        for build in [true, false] {
+            let (clients, mut l) = setup(&e);
+            if build {
+                l.plan_hooks = Some(PlanHooks::new(
+                    Arc::new(|| None),
+                    Some(Arc::new(|| Err("unavailable".into()))),
+                ));
+            }
+            let mut c = stopped(l).await;
+            let path = e.store.log_path(&c.id).with_file_name("journal.jsonl");
+            if !build {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap()
+                    .write_all(b"x")
+                    .unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            open(&mut c);
+            mark(&mut c);
+            press(&mut c, Enter);
+            let why = if build {
+                "use the API key: unavailable"
+            } else {
+                "record the choice"
+            };
+            assert_eq!(
+                c.app.notice,
+                Some(format!(
+                    "Could not {why}. OpenAI stays on your ChatGPT plan."
+                ))
+            );
+            assert_eq!(c.app.plan_prompt.lead_paused(), Some(PlanLimit));
+            assert!(c.app.plan_prompt.pending().is_some());
+            assert!(c.app.ctl.as_ref().unwrap().openai_key.is_none());
+            assert_eq!(e.store.read_journal(&c.id).unwrap().len(), 1);
+            c.app.pause();
+            c.send("retry");
+            c.pump_until(|c| c.screen().contains("still on plan")).await;
+            assert_eq!(clients.first.requests().len(), 2);
+            assert!(clients.paid.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tasks_key_choice_covers_a_lead_pause_still_in_transit() {
+        use fusor_agent::{Inbox, LiveEvent, Pause};
+        use fusor_protocol::ErrorClass;
+        use futures::FutureExt;
+
+        let e = env();
+        let (_, mut c) = task(&e);
+        let (inbox, _tx) = crate::ChatInbox::new(None, None);
+        c.app.plan_prompt.go = inbox.plan_go();
+        let stop = Pause::PlanStopped(ErrorClass::SignInEnded);
+        let cancel = c.cancel.clone();
+        let mut wait = inbox.wait(stop.clone(), &cancel);
+        assert!((&mut wait).now_or_never().is_none());
+        choose(&mut c);
+        // The task's limit answer cannot release a different cause.
+        assert!((&mut wait).now_or_never().is_none());
+        c.on_live(LiveEvent::Paused(stop));
+        assert_eq!(wait.now_or_never(), Some(Some(vec![])));
+        assert!(c.app.plan_prompt.row().is_none());
+    }
+
+    #[tokio::test]
+    async fn after_the_key_a_late_stop_is_a_note_not_a_prompt() {
+        let e = env();
+        let (_, mut c) = task(&e);
+        choose(&mut c);
+        c.app.on_plan_stops(stops(&[PlanLimit; 3]));
+        c.draw().unwrap();
+        assert!(c.app.plan_prompt.row().is_none());
+        assert!(c.recent.iter().any(|r| r.text.trim() == "Task t3 was still on your ChatGPT plan and has paused (ChatGPT plan limit reached). New tasks use your API key. The lead may cancel it and delegate again."));
+    }
+
+    #[test]
+    fn the_note_after_the_key_choice_names_a_paused_task() {
+        use fusor_protocol::ErrorClass;
+        let paused = [
+            (TaskId(3), ErrorClass::PlanLimit),
+            (TaskId(4), ErrorClass::CreditsExhausted),
+            (TaskId(5), ErrorClass::SignInEnded),
+            (TaskId(6), ErrorClass::PlanLimit),
+        ];
+        assert_eq!(key_note(&[]), PAID);
+        assert_eq!(
+            key_note(&paused[..1]),
+            format!("{PAID} Task t3 stays paused. The lead may cancel it and delegate again.")
+        );
+        assert_eq!(
+            key_note(&paused),
+            format!(
+                "{PAID} Tasks t3 and t4 and t5 and t6 stay paused. The lead may cancel them and delegate again."
+            )
+        );
     }
 }

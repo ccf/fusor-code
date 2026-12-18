@@ -494,6 +494,53 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(debug_assertions)]
+    async fn a_key_confirmed_between_the_leads_stop_and_its_wait_is_not_lost() {
+        use crate::tests::{end, env, launch, limit};
+        use fusor_agent::{AccessSwitch, FakeProvider, Session, TurnOutcome};
+        use fusor_protocol::ProviderId::OpenAi;
+        use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+        use std::sync::OnceLock;
+
+        struct Gap(ChatInbox, OnceLock<AccessSwitch>, Arc<FakeProvider>);
+        #[async_trait]
+        impl Inbox for Gap {
+            async fn at_safe_point(&self) -> SafePoint {
+                self.0.at_safe_point().await
+            }
+
+            async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+                if why != STOP {
+                    return None;
+                }
+                self.1.get().unwrap().to_key(self.2.clone());
+                self.0.plan_go().give(PlanCause::PlanLimit);
+                self.0.wait(why, cancel).await
+            }
+        }
+        let e = env();
+        let first = Arc::new(FakeProvider::new(vec![limit()]).with_id(OpenAi).on_plan());
+        let key = Arc::new(FakeProvider::new(vec![end("done")]).with_id(OpenAi));
+        let mut l = launch(&e, first.clone(), None);
+        l.cfg.model = fusor_provider::models::parse_model_ref("gpt-6-luna", &|_| None).unwrap();
+        l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+        let (inbox, _tx) = ChatInbox::new(None, None);
+        let gap = Arc::new(Gap(inbox, OnceLock::new(), key.clone()));
+        l.deps.inbox = Some(gap.clone());
+        let mut session = Session::new(l.deps, l.cfg).unwrap();
+        assert!(gap.1.set(session.access_switch()).is_ok());
+        let run = session.run("first".into(), l.cancel);
+        assert!(matches!(
+            timeout(LIMIT, run).await.unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(first.requests().len(), 1);
+        assert_eq!(key.requests().len(), 1);
+        assert_eq!(first.requests()[0].messages, key.requests()[0].messages);
+        assert!(session.spend_usd() > Default::default());
+    }
+
+    #[tokio::test]
     async fn end_of_turn_waits_for_the_next_message_and_quit_ends() {
         let (inbox, tx) = ChatInbox::new(None, None);
         let cancel = CancellationToken::new();
