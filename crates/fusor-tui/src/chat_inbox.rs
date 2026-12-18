@@ -89,23 +89,61 @@ pub enum UserInput {
 /// A go-ahead given after the lead stops, possibly before it starts waiting.
 #[derive(Default)]
 pub struct PlanGo {
-    given: std::sync::Mutex<Option<PlanCause>>,
+    waits: std::sync::Mutex<PlanWaits>,
     wake: Notify,
 }
 
+// The lead emits one ordered PlanStopped event per wait, before entering it.
+// The chat may see that event before the wait starts or after it has ended.
+#[derive(Default)]
+struct PlanWaits {
+    shown: u64,
+    paused: Option<PlanCause>,
+    finished: u64,
+    // One slot for wait finished + 1, whether it has started yet or not.
+    given: Option<PlanCause>,
+}
+
 impl PlanGo {
+    pub(crate) fn pause_shown(&self, cause: PlanCause) {
+        let mut waits = self.lock();
+        waits.shown += 1;
+        waits.paused = Some(cause);
+    }
+
+    pub(crate) fn resume_shown(&self) {
+        self.lock().paused = None;
+    }
+
+    pub(crate) fn lead_paused(&self) -> Option<PlanCause> {
+        self.lock().paused
+    }
+
     pub fn give(&self, cause: PlanCause) {
-        *self.lock() = Some(cause);
+        let mut waits = self.lock();
+        // A task's prompt can give an early answer when no lead pause is shown.
+        // An answer to a displayed pause belongs only to that particular wait.
+        if waits.paused.is_some() && waits.shown != waits.finished + 1 {
+            return;
+        }
+        waits.given = Some(cause);
+        drop(waits);
         self.wake.notify_waiters();
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<PlanCause>> {
-        self.given.lock().unwrap_or_else(|e| e.into_inner())
+    fn finish_wait(&self) {
+        let mut waits = self.lock();
+        waits.given = None;
+        waits.finished += 1;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PlanWaits> {
+        self.waits.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg(test)]
     pub(crate) fn is_given(&self) -> bool {
-        self.lock().is_some()
+        self.lock().given.is_some()
     }
 }
 
@@ -192,7 +230,7 @@ impl ChatInbox {
             let wake = self.plan_go.wake.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
-            if self.plan_go.lock().take() == Some(cause) {
+            if self.plan_go.lock().given.take() == Some(cause) {
                 return Some(Vec::new());
             }
             let texts = tokio::select! {
@@ -304,7 +342,7 @@ impl Inbox for ChatInbox {
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
         if let Pause::PlanStopped(class) = why {
             let result = self.wait_for_plan(PlanCause::of(&class)?, cancel).await;
-            *self.plan_go.lock() = None;
+            self.plan_go.finish_wait();
             return result;
         }
         let interrupted = why == Pause::Interrupted;

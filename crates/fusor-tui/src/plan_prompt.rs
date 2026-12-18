@@ -74,7 +74,6 @@ pub struct PlanPrompt {
     slots: Vec<Slot>,
     focus: Focus,
     seen: u64,
-    paused: Option<PlanCause>,
     on_key: bool,
     trying_again: bool,
     pub go: Arc<PlanGo>,
@@ -103,7 +102,7 @@ impl PlanPrompt {
     }
 
     pub fn on_lead_stop(&mut self, cause: PlanCause, why: Option<SignInCause>) -> Option<Raised> {
-        self.paused = Some(cause);
+        self.go.pause_shown(cause);
         self.stop(cause, None, why)
     }
 
@@ -132,15 +131,15 @@ impl PlanPrompt {
             lead: task.is_none(),
             why,
         });
-        Some(Raised::New(cause, self.paused.is_some(), why))
+        Some(Raised::New(cause, self.lead_paused().is_some(), why))
     }
 
     pub fn on_lead_resumed(&mut self) {
-        self.paused = None;
+        self.go.resume_shown();
     }
 
     pub fn lead_paused(&self) -> Option<PlanCause> {
-        self.paused
+        self.go.lead_paused()
     }
 
     fn pending(&self) -> Option<&Slot> {

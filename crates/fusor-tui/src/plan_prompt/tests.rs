@@ -239,6 +239,87 @@ fn usage(c: &mut TestChat) {
     assert!(row.contains("https://chatgpt.com/settings/usage"));
 }
 
+#[tokio::test]
+async fn a_retry_after_a_queued_message_cannot_release_the_next_limit_wait() {
+    use fusor_agent::{Inbox, LeadEvent, LiveEvent, Pause};
+    use fusor_protocol::ErrorClass;
+    use futures::FutureExt;
+
+    const STOP: Pause = Pause::PlanStopped(ErrorClass::PlanLimit);
+    for already_waiting in [false, true] {
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        // Drive this inbox ourselves so the chat can lag behind the session.
+        let (inbox, _tx) = crate::ChatInbox::new(None, None);
+        c.app.plan_prompt.go = inbox.plan_go();
+        inbox.steering().push("queued".into());
+        if !already_waiting {
+            c.on_live(LiveEvent::Paused(STOP));
+            usage(&mut c);
+        }
+        let first = inbox.wait(STOP, &c.cancel).now_or_never();
+        assert_eq!(first, Some(Some(vec![LeadEvent::human("queued")])));
+
+        let cancel = c.cancel.clone();
+        let mut second = inbox.wait(STOP, &cancel);
+        if already_waiting {
+            assert!((&mut second).now_or_never().is_none());
+            c.on_live(LiveEvent::Paused(STOP));
+            usage(&mut c);
+        }
+        // The first wait has ended, but its Resumed event is still in transit.
+        press(&mut c, Char('t'));
+        assert!(c.app.plan_prompt.row().is_none());
+        let kept = inbox.plan_go().is_given();
+        c.on_live(LiveEvent::Resumed);
+        c.on_live(LiveEvent::Paused(STOP));
+        assert!((&mut second).now_or_never().is_none());
+        assert!(!kept);
+        usage(&mut c);
+        press(&mut c, Char('t'));
+        assert_eq!(second.now_or_never(), Some(Some(vec![])));
+    }
+}
+
+#[tokio::test]
+async fn a_go_ahead_before_the_wait_survives_even_after_an_earlier_stop() {
+    use fusor_agent::{Inbox, LiveEvent, Pause};
+    use fusor_protocol::ErrorClass;
+    use futures::FutureExt;
+
+    const STOP: Pause = Pause::PlanStopped(ErrorClass::PlanLimit);
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let (inbox, _tx) = crate::ChatInbox::new(None, None);
+    c.app.plan_prompt.go = inbox.plan_go();
+    c.on_live(LiveEvent::Paused(STOP));
+    usage(&mut c);
+    press(&mut c, Char('t'));
+    assert_eq!(
+        inbox.wait(STOP, &c.cancel).now_or_never(),
+        Some(Some(vec![]))
+    );
+    c.on_live(LiveEvent::Resumed);
+    c.on_live(LiveEvent::Paused(Pause::EndTurn));
+
+    // A task's row can supply a go-ahead after the lead checked for a pending
+    // key but before the chat sees the lead's pause or the inbox starts waiting.
+    c.app.on_plan_stops(PlanStops {
+        closed: vec![PlanLimit],
+        ..stops(&[PlanLimit])
+    });
+    assert!(c.app.plan_prompt.row().is_some());
+    assert_eq!(c.app.plan_prompt.lead_paused(), None);
+    inbox.plan_go().give(PlanLimit);
+    // Even the resume that started this turn can still be in the event queue.
+    c.on_live(LiveEvent::Resumed);
+    c.on_live(LiveEvent::Paused(STOP));
+    assert_eq!(
+        inbox.wait(STOP, &c.cancel).now_or_never(),
+        Some(Some(vec![]))
+    );
+}
+
 fn plain(c: &mut TestChat) {
     assert_eq!(c.app.plan_prompt.row(), pending().row());
     press(c, Char('t'));
