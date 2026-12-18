@@ -571,6 +571,44 @@ mod tests {
         tokio::join!(sign_in, browser).0
     }
 
+    #[test]
+    fn login_status_leaves_a_schema_2_home_untouched() {
+        const CHILD: &str = "FUSOR_TEST_LOGIN_STATUS";
+        if env::var_os(CHILD).is_some() {
+            let Cli::Login(args) = parse("login --status") else {
+                unreachable!()
+            };
+            process::exit(args.run().into());
+        }
+        let home = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let dir = home.path().join(".fusor");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = dir.join("store.json");
+        let old = br#"{"schema":2}"#;
+        fs::write(&root, old).unwrap();
+        let child = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("FUSOR_HOME", &dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("ChatGPT sign-in: no record"));
+        assert_eq!(fs::read(root).unwrap(), old);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
     #[tokio::test]
     async fn fusor_login_opens_the_store_and_migrates_it() {
         let (_home, launch, fake) = fixture().await;

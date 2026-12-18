@@ -515,6 +515,14 @@ impl Locked {
 /// [`Locked::forget`] for a caller that holds no lock. Calling it while this
 /// process holds one waits out the whole lock timeout.
 pub(crate) fn forget(fusor_dir: &Path) -> Result<bool, StoreError> {
+    // Check the lock last to catch a writer that started during these checks.
+    // Never unlink a lock another writer may have open.
+    if [FILE, TMP_FILE, LOCK_FILE].into_iter().all(|name| {
+        fs::symlink_metadata(fusor_dir.join(name))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }) {
+        return Ok(false);
+    }
     lock(fusor_dir)?.forget()
 }
 
@@ -748,6 +756,21 @@ mod tests {
 
         plant(&file, &full, 0o600);
         assert!(load(dir.path()).unwrap() == Some(empty_record()));
+    }
+
+    #[test]
+    fn forget_with_nothing_to_remove_creates_no_lock() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        assert!(!forget(&home).unwrap());
+        assert!(!home.exists());
+        fs::create_dir(&home).unwrap();
+        assert!(!forget(&home).unwrap());
+        assert!(!lock_path(&home).exists());
+
+        plant(&tmp_path(&home), "stray", 0o600);
+        assert!(!forget(&home).unwrap());
+        assert!(!tmp_path(&home).exists());
     }
 
     #[test]

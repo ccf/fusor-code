@@ -178,10 +178,22 @@ A run whose turn completed keeps `subtype: success` and
 
 ## ChatGPT plan access
 
-After `fusor login`, a job that used `OPENAI_API_KEY` uses the ChatGPT plan
-by default. Pass `--openai-auth api-key` to keep the job on the key. `-p`
-never asks, signs in or switches to a backup key. A blocked plan launch
-exits 2. Plan notices go to stderr.
+After you sign in with `fusor login`, unattended jobs on that machine
+that used `OPENAI_API_KEY` use the ChatGPT plan by default. Pass
+`--openai-auth api-key` to keep using the key.
+
+Even a job with only an Anthropic key changes if it uses the default pair.
+After sign-in, GPT-6 Luna replaces Haiku as the sidekick and code goes to
+OpenAI on the ChatGPT plan. Pass `--openai-auth api-key` or
+`--sidekick-model anthropic:claude-haiku-5-5` to keep the old pair.
+
+A blocked plan launch exits 2. This includes jobs that rely on the plan
+after the sign-in ends. `-p` never asks, signs in or switches to a backup
+key. Plan notices go to stderr.
+
+If Fusor cannot read `~/.fusor/settings.json`, it now exits 2 at launch even
+on key-only runs. It used to warn and continue. Fix the file or pass
+`--openai-auth chatgpt` or `--openai-auth api-key`.
 
 At a plan limit or when sign-in ends, Fusor writes one line to stderr after
 the cost line. It suggests `--openai-auth` only if it found an OpenAI key.

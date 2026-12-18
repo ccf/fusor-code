@@ -2550,6 +2550,22 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
         let launch = code("launch.rs");
         let (launch, _) = launch.split_once("pub(crate)modtests{").unwrap();
         let access = code("access.rs");
+        let (access, _) = access
+            .split_once("#[cfg(test)]pub(crate)modtests{")
+            .unwrap();
+        for forbidden in ["env::", "var(", "var_os(", ".env."] {
+            assert!(
+                !access.contains(forbidden),
+                "access.rs contains {forbidden}"
+            );
+        }
+        let (_, selection) = access.split_once("fnwith_backend(").unwrap();
+        let (_, body) = selection.split_once('{').unwrap();
+        assert!(body.starts_with(concat!(
+            r#"letbackend=backend.ok_or("NoOpenAIaccessbackendinstalled.")?;"#,
+            "select(flag,home,backend.snapshot(&paths.fusor_dir,scanner),",
+            "keys.get(ProviderId::OpenAi).is_some(),).map_err(|e|e.message(paths))}"
+        )));
         let all = files.keys().map(|file| code(file)).collect::<String>();
         assert_eq!(all.matches(".open_checked(").count(), 1);
         assert!(launch.contains("selection.open_checked(backend,&paths.fusor_dir,&access.1)"));

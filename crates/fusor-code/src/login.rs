@@ -1,4 +1,4 @@
-//! Sign-in command arguments and terminal I/O. The commands are not registered yet.
+//! Sign-in command arguments and terminal I/O.
 
 use std::io::{self, IsTerminal, Write};
 
