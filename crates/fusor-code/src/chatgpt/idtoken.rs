@@ -20,20 +20,10 @@ fn without_leading_zeros(bytes: Vec<u8>) -> Vec<u8> {
     bytes.into_iter().skip_while(|byte| *byte == 0).collect()
 }
 
-/// False for text that would not appear as written: control characters, and the
-/// bidirectional and zero-width format characters that reorder or hide text.
+/// Identifiers must fit in one word and display unchanged under the question
+/// reader's rules for controls, invisible characters and blank glyphs.
 fn displays_plainly(text: &str) -> bool {
-    !text.contains(|c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{061c}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{feff}'
-            )
-    })
+    !text.contains(char::is_whitespace) && fusor_tui::ask::shown_safely(text) == text
 }
 
 pub(crate) struct KeySet {
@@ -97,7 +87,6 @@ fn display_email(address: &str) -> bool {
     };
     address.chars().count() <= MAX_EMAIL
         && displays_plainly(address)
-        && !local.contains(char::is_whitespace)
         && !local.contains(['(', ')', '<', '>', '[', ']', ':', ';', ',', '\\', '"'])
         && local.split('.').all(|part| !part.is_empty())
         && domain.split('.').all(|label| {
@@ -206,7 +195,7 @@ pub(crate) fn verify(
         email: text("email")
             .filter(|s| display_email(s))
             .map(str::to_owned),
-        email_present: claims.contains_key("email"),
+        email_present: claims.get("email").is_some_and(|v| !v.is_null()),
         email_verified: claims.get("email_verified").map(|v| v == true),
     })
 }
@@ -220,7 +209,9 @@ mod tests {
     use serde_json::{Value, json};
     use wiremock::{MockServer, ResponseTemplate};
 
-    use super::{Expected, IdTokenError, KeySet, fetch_keys, verify};
+    use super::{
+        Expected, IdTokenError, KeySet, display_email, displays_plainly, fetch_keys, verify,
+    };
     use crate::chatgpt::{
         fake::FakeIssuer,
         issuer::{HttpError, Issuer},
@@ -374,6 +365,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_null_email_has_no_address_and_only_a_true_boolean_verifies_one() {
+        let fake = FakeIssuer::start().await;
+        let client = fake.client();
+        let keys = fetch_keys(&client).await.unwrap();
+        let expected = expected(client.issuer());
+        let check = |claims| {
+            let token = SecretString::from(fake.id_token(claims));
+            verify(&token, &keys, &expected, now()).unwrap()
+        };
+        let mut claims = claims(&fake);
+        let original = check(claims.clone());
+        assert!(original.email_present);
+        assert_eq!(original.email_verified, None);
+        claims["email_verified"] = json!("true");
+        assert_eq!(check(claims.clone()).email_verified, Some(false));
+        claims["email_verified"] = json!(true);
+        assert_eq!(check(claims.clone()).email_verified, Some(true));
+        claims["email"] = Value::Null;
+        let missing = check(claims);
+        assert!(!missing.email_present && missing.email.is_none());
+    }
+
+    #[test]
+    fn blank_and_invisible_code_points_cannot_appear_in_either_identifier() {
+        for range in [
+            '\u{ad}'..='\u{ad}',
+            '\u{34f}'..='\u{34f}',
+            '\u{115f}'..='\u{1160}',
+            '\u{17b4}'..='\u{17b5}',
+            '\u{180b}'..='\u{180f}',
+            '\u{206a}'..='\u{206f}',
+            '\u{2800}'..='\u{2800}',
+            '\u{3164}'..='\u{3164}',
+            '\u{fe00}'..='\u{fe0f}',
+            '\u{ffa0}'..='\u{ffa0}',
+            '\u{fff0}'..='\u{fffb}',
+            '\u{1d173}'..='\u{1d17a}',
+            '\u{e0000}'..='\u{e0fff}',
+        ] {
+            for ch in range {
+                assert!(
+                    !displays_plainly(&format!("fake{ch}subject")),
+                    "{}",
+                    ch.escape_unicode()
+                );
+                assert!(
+                    !display_email(&format!("fake{ch}@example.test")),
+                    "{}",
+                    ch.escape_unicode()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_subject_that_is_too_long_or_would_not_display_plainly_is_refused() {
         let fake = FakeIssuer::start().await;
         let client = fake.client();
@@ -393,6 +439,9 @@ mod tests {
             "fake\u{202e}subject".into(),
             "fake\u{2067}subject".into(),
             "fake\u{200b}subject".into(),
+            "auth0|fake subject".into(),
+            "fake\u{a0}subject".into(),
+            "fake\u{2800}subject".into(),
             "\u{feff}fake-subject".into(),
             "x".repeat(256),
             "é".repeat(128),
@@ -403,7 +452,7 @@ mod tests {
         for kept in [
             "x".repeat(255),
             "é".repeat(127),
-            "auth0|fake subject".into(),
+            "auth0|fake-subject".into(),
         ] {
             assert_eq!(subject(kept.clone()).unwrap(), kept);
         }

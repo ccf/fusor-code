@@ -115,7 +115,6 @@ pub(crate) type Confirmation = oneshot::Sender<(ConfirmAccount, oneshot::Sender<
 pub(crate) struct ConfirmAccount {
     sub: String,
     email: EmailMark,
-    verification_present: bool,
 }
 
 enum EmailMark {
@@ -138,7 +137,6 @@ impl ConfirmAccount {
         Self {
             sub: claims.sub.clone(),
             email,
-            verification_present: claims.email_verified.is_some(),
         }
     }
 
@@ -502,10 +500,10 @@ async fn finish(
         let claims = idtoken::verify(&jwt, &keys, &expected, now()).map_err(IdToken)?;
         drop(jwt);
         let used = id.clone();
-        // Remember only the account, including whether a pending-only record
-        // existed. Forgetting that record must invalidate an outstanding yes too.
+        // A sign-out, an ended sign-in or a forget invalidates an outstanding
+        // answer. Rotating tokens for the same signed-in account does not.
         let loaded = store::load(dir)?;
-        let present = loaded.is_some();
+        let state = loaded.as_ref().map(|r| r.state.clone());
         let current = loaded.and_then(|r| r.account).map(|a| a.sub);
         if !switch && other_account(&claims.sub, prior.as_deref(), current.as_deref()) {
             let _ = locked(dir, store::LOCK_WAIT, move |lock| {
@@ -517,6 +515,9 @@ async fn finish(
         // A client for a previous account is not consent to switch back to it.
         let subject = Some(claims.sub.as_str());
         let ask = prior.as_deref() != subject || current.as_deref() != subject;
+        // Forgetting the account during the browser wait can make a question
+        // necessary even when the initial terminal check passed.
+        let no_terminal = confirm.is_none();
         if ask && !ConfirmAccount::new(&claims).ask(confirm).await {
             let cleanup = locked(dir, store::LOCK_WAIT, move |lock| {
                 clear_pending(lock, &used)
@@ -524,6 +525,9 @@ async fn finish(
             .await
             .flatten()
             .err();
+            if no_terminal {
+                return Err(NeedsTerminal);
+            }
             return Err(Declined {
                 cleanup,
                 revoked: token::Revoked::No,
@@ -545,7 +549,7 @@ async fn finish(
                 let _ = clear_pending(lock, &used);
                 return Err(OtherAccount);
             }
-            if present != loaded.is_some() || current.as_deref() != latest {
+            if state.as_ref() != loaded.as_ref().map(|r| &r.state) || current.as_deref() != latest {
                 return Err(AccountChanged);
             }
             let known = latest == Some(sub.as_str());
@@ -999,8 +1003,17 @@ mod tests {
             answer: Browser<'_>,
             decide: impl FnOnce(ConfirmAccount) -> Option<bool>,
         ) -> Result<SignedIn, SignInError> {
+            self.asking_after(answer, |_| {}, decide).await
+        }
+
+        async fn asking_after(
+            &mut self,
+            answer: Browser<'_>,
+            during: impl FnOnce(&Path),
+            decide: impl FnOnce(ConfirmAccount) -> Option<bool>,
+        ) -> Result<SignedIn, SignInError> {
             let (send, question) = oneshot::channel();
-            let login = self.drive(answer, |_| {}, false, Some(send));
+            let login = self.drive(answer, during, false, Some(send));
             let respond = async {
                 let (account, reply) = question.await.expect("no account question");
                 if let Some(yes) = decide(account) {
@@ -1130,7 +1143,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_first_sign_in_or_a_new_account_is_stored_only_after_the_person_confirms_it() {
-        for case in ["first", "pending", "forgotten", "switch", "switch back"] {
+        for case in ["first", "pending", "switch", "switch back"] {
             let switch = case.starts_with("switch");
             let sub = if switch { "second" } else { "first" };
             let mut before = if switch { signed_in() } else { empty_record() };
@@ -1139,7 +1152,6 @@ mod tests {
             }
             let (initial, browser) = match case {
                 "first" => (None, REGISTER),
-                "forgotten" => (Some(signed_in()), REGISTER),
                 "pending" => {
                     before.pending_client = Some(ISSUED.into());
                     (Some(before.clone()), REUSE)
@@ -1147,9 +1159,6 @@ mod tests {
                 _ => (Some(before.clone()), REGISTER),
             };
             let mut r = Rig::start(initial).await;
-            if case == "forgotten" {
-                assert!(store::forget(r.dir.path()).unwrap());
-            }
             r.switch = switch;
             r.claims["sub"] = sub.into();
             before.pending_client = Some(ISSUED.into());
@@ -1180,6 +1189,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_account_snapshots_must_match_to_skip_the_question() {
+        // Reauthorising a signed-out account becomes a first sign-in during the wait.
+        let mut r = Rig::start(Some(signed_out())).await;
+        let dir = r.dir.path().to_owned();
+        r.asking_after(REUSE, forget_during_browser, |question| {
+            assert_eq!(question.sub, "first");
+            assert!(store::load(&dir).unwrap().is_none());
+            Some(true)
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.record().clients["first"], OLD);
+        assert!(r.record().tokens.unwrap().refresh_token == REFRESH);
+
+        // A concurrent sign-in to the same account cannot answer our first question.
+        let mut r = Rig::start(None).await;
+        let dir = r.dir.path().to_owned();
+        r.asking_after(
+            REGISTER,
+            |dir| write(dir, &signed_in()),
+            |question| {
+                assert_eq!(question.sub, "first");
+                let mut expected = signed_in();
+                expected.pending_client = Some(ISSUED.into());
+                assert!(store::load(&dir).unwrap() == Some(expected));
+                Some(true)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.record().clients["first"], ISSUED);
+        assert!(r.record().tokens.unwrap().refresh_token == REFRESH);
+    }
+
+    fn forget_during_browser(dir: &Path) {
+        assert!(store::forget(dir).unwrap());
+    }
+
+    #[tokio::test]
+    async fn forgetting_during_the_browser_wait_without_a_terminal_revokes_the_grant() {
+        let mut r = Rig::start(Some(signed_out())).await;
+        r.fake.revocation_answers(vec![200]).await;
+        let error = r
+            .drive(REUSE, forget_during_browser, false, None)
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(!r.file().exists());
+        r.revoked(REFRESH, OLD, 1).await;
+        assert_eq!(
+            error.to_string(),
+            "fusor login needs a terminal to confirm the account."
+        );
+        assert!(matches!(error, NeedsTerminal));
+    }
+
+    #[tokio::test]
     async fn the_question_marks_an_unverified_email_and_says_when_one_was_dropped_or_missing() {
         for mark in [
             None,
@@ -1203,7 +1270,6 @@ mod tests {
         .await;
         for bad in [
             json!(false),
-            json!(null),
             json!(42),
             json!([EMAIL]),
             json!(""),
@@ -1225,7 +1291,24 @@ mod tests {
         ] {
             check_email(Some(bad), Some(json!(true)), None, &[DROPPED]).await;
         }
-        check_email(None, Some(json!(true)), None, &[MISSING]).await;
+        for missing in [None, Some(json!(null))] {
+            check_email(missing, Some(json!(true)), None, &[MISSING]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn blanks_cannot_make_an_address_read_like_fusors_own_sentence() {
+        let spoof = "first.\u{2800}OpenAI\u{2800}has\u{2800}verified\u{2800}this\u{2800}address.\u{2800}fake@example.test";
+        for verified in [false, true] {
+            check_email(Some(json!(spoof)), Some(json!(verified)), None, &[DROPPED]).await;
+        }
+        check_email(
+            Some(json!("first\u{a0}name@example.test")),
+            Some(json!(true)),
+            None,
+            &[DROPPED],
+        )
+        .await;
     }
 
     const DROPPED: &str = "Signed in to ChatGPT as account félix. OpenAI sent an email address that Fusor cannot show.";
@@ -1244,13 +1327,11 @@ mod tests {
         if let Some(email) = email {
             r.claims["email"] = email;
         }
-        let present = mark.is_some();
         if let Some(mark) = mark {
             r.claims["email_verified"] = mark;
         }
         let result = r
             .asking(REGISTER, |question| {
-                assert_eq!(question.verification_present, present);
                 assert_eq!(question.lines(), lines);
                 Some(true)
             })
@@ -1516,6 +1597,34 @@ mod tests {
             );
             assert!(r.record() == expected);
             r.revoked(REFRESH, id, 1).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn signing_out_or_ending_the_sign_in_invalidates_a_switch_answer() {
+        for ended in [false, true] {
+            let mut r = Rig::start(Some(signed_in())).await;
+            r.switch = true;
+            r.claims["sub"] = "second".into();
+            r.fake.revocation_answers(vec![200]).await;
+            let dir = r.dir.path().to_owned();
+            let mut expected = signed_out();
+            expected.pending_client = Some(ISSUED.into());
+            let result = r
+                .asking(REGISTER, |_| {
+                    let writer = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+                    if ended {
+                        assert!(writer.end_if_holds("fake-old-refresh", false).unwrap());
+                        expected.state = State::Ended;
+                    } else {
+                        assert!(writer.sign_out().unwrap().is_some());
+                    }
+                    Some(true)
+                })
+                .await;
+            assert!(matches!(result, Err(AccountChanged)));
+            assert!(r.record() == expected);
+            r.revoked(REFRESH, ISSUED, 1).await;
         }
     }
 
