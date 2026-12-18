@@ -2378,6 +2378,41 @@ mod signin {
     const REFRESH: &str = "fake-plan-refresh-7c38";
     const MODEL: &str = "openai:gpt-6-luna";
 
+    #[test]
+    fn plan_process_no_record_uses_the_key_despite_unreadable_home_settings() {
+        let env = Env::new();
+        let script = env.home.path().join("script.json");
+        let reply = r#"[false,[{"type":"text","text":"scripted reply"}]]"#;
+        fs::write(&script, reply).unwrap();
+        let run = || {
+            let out = env
+                .fusor()
+                .env_remove("ANTHROPIC_API_KEY")
+                .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+                .env("FUSOR_FAKE_PROVIDER", &script)
+                .args(["-p", PROMPT, "--trust", "--no-delegate", "--model", MODEL])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+            assert_eq!(out.stdout, b"scripted reply\n");
+            stderr(&out)
+        };
+        // Verify the scripted provider before removing the loopback endpoint.
+        let normal = run();
+        assert!(!normal.contains("settings.json"), "{normal}");
+        assert!(env.openai_requests().is_empty());
+        fs::write(env.fusor_dir().join("settings.json"), "[]").unwrap();
+        let broken = run();
+        let warning =
+            "fusor: warning: could not read ~/.fusor/settings.json. Ignoring its settings.";
+        assert_eq!(
+            broken.lines().filter(|l| *l == warning).count(),
+            1,
+            "{broken}"
+        );
+        assert!(!broken.contains("some config was skipped"), "{broken}");
+    }
+
     fn fake_home(env: &Env) -> Value {
         fs::set_permissions(env.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let dir = env.fusor_dir();

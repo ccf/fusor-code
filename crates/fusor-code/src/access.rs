@@ -88,6 +88,7 @@ pub(crate) struct Selection {
     pub has_key: bool,
     pub base_url_set: bool,
     pub snapshot: Snapshot,
+    ignored_settings: bool,
     models: Option<Result<(Vec<String>, Scanner), String>>,
 }
 
@@ -130,6 +131,15 @@ pub(crate) fn with_backend(
 }
 
 impl Selection {
+    pub fn settings_warning(&self, paths: &ConfigPaths) -> Option<String> {
+        self.ignored_settings.then(|| {
+            format!(
+                "warning: could not read {}. Ignoring its settings.",
+                settings_file(paths)
+            )
+        })
+    }
+
     /// Failed checks stay on the selection for a later /model. Only hand
     /// a checked client to launch, even when neither initial role is direct.
     pub async fn open_checked(
@@ -351,25 +361,26 @@ pub(crate) enum SelectError {
     UnreadableSettings,
 }
 
+fn settings_file(paths: &ConfigPaths) -> String {
+    let dir = if paths.fusor_dir == paths.home.join(".fusor") {
+        Path::new("~/.fusor")
+    } else {
+        &paths.fusor_dir
+    };
+    fusor_tui::shown_safely(&dir.join("settings.json").display().to_string())
+}
+
 impl SelectError {
     pub fn message(&self, paths: &ConfigPaths) -> String {
-        let settings_file = || {
-            let dir = if paths.fusor_dir == paths.home.join(".fusor") {
-                Path::new("~/.fusor")
-            } else {
-                &paths.fusor_dir
-            };
-            fusor_tui::shown_safely(&dir.join("settings.json").display().to_string())
-        };
         match self {
             Self::Unreadable(remedy) => remedy.clone(),
             Self::InvalidAuth => format!(
                 r#"providers.openai.auth in {} must be "chatgpt" or "apiKey"."#,
-                settings_file()
+                settings_file(paths)
             ),
             Self::UnreadableSettings => format!(
                 "Could not load {}. Fix it or pass --openai-auth chatgpt or --openai-auth api-key.",
-                settings_file()
+                settings_file(paths)
             ),
         }
     }
@@ -384,7 +395,15 @@ pub(crate) fn select(
     has_key: bool,
 ) -> Result<Selection, SelectError> {
     let snapshot = snapshot.map_err(SelectError::Unreadable)?;
-    let (access, reason) = match (flag, home.auth) {
+    // Even an ended or signed-out record means the file may say who pays.
+    let ignored_settings =
+        home.auth == OpenAiAuthChoice::Unreadable && snapshot.state == SignIn::Missing;
+    let auth = if ignored_settings {
+        OpenAiAuthChoice::Auto
+    } else {
+        home.auth
+    };
+    let (access, reason) = match (flag, auth) {
         (Some(choice), _) => (Some(choice), Reason::Flag),
         (_, OpenAiAuthChoice::ChatGpt) => (Some(Access::ChatGpt), Reason::Setting),
         (_, OpenAiAuthChoice::ApiKey) => (Some(Access::ApiKey), Reason::Setting),
@@ -402,6 +421,7 @@ pub(crate) fn select(
         has_key,
         base_url_set: home.base_url_set,
         snapshot,
+        ignored_settings,
         models: None,
     })
 }
@@ -703,31 +723,17 @@ pub(crate) mod tests {
         (home, fs, paths)
     }
 
-    #[test]
-    fn unreadable_home_settings_stop_automatic_access_with_or_without_a_sign_in() {
+    fn with_unreadable_home_settings(check: impl Fn(&ConfigPaths, OpenAiSettings)) {
         let (_home, fs, paths) = home_settings();
         let file = paths.fusor_dir.join("settings.json");
-        let check = || {
+        let load = || {
             let (settings, report) = load_settings(&paths, &fs, TrustState::Untrusted, None);
             assert_eq!(report.file_errors.len(), 1);
             assert_eq!(report.file_errors[0].0, file);
             let home = settings.openai_settings();
             assert_eq!(home.auth, OpenAiAuthChoice::Unreadable);
-            for snapshot in [signed_in(), Snapshot::missing()] {
-                let error = select(None, home, Ok(snapshot), true)
-                    .err()
-                    .expect("must stop");
-                let message = error.message(&paths);
-                assert!(message.contains("~/.fusor/settings.json"));
-                assert!(message.contains("Fix") && message.contains("--openai-auth"));
-            }
             assert!(home.base_url_set);
-            for flag in [Access::ApiKey, Access::ChatGpt] {
-                let selected = select(Some(flag), home, Ok(signed_in()), true).unwrap();
-                assert_eq!(selected.access, Some(flag));
-                assert!(selected.base_url_set);
-                assert!(selected.launch_sub().is_none());
-            }
+            check(&paths, home);
         };
         for text in [
             r#"{"providers":{"openai":{"auth":"apiKey"}},}"#,
@@ -735,14 +741,81 @@ pub(crate) mod tests {
             "[]",
         ] {
             fs::write(&file, text).unwrap();
-            check();
+            load();
         }
         fs::write(&file, "{}").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
-        check();
+        load();
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
-        check();
+        load();
+    }
+
+    #[test]
+    fn unreadable_home_settings_warn_without_a_sign_in_record() {
+        with_unreadable_home_settings(|paths, home| {
+            for (has_key, access, reason) in [
+                (true, Some(Access::ApiKey), Reason::NoSignIn),
+                (false, None, Reason::NoCredentials),
+            ] {
+                let selected = select(None, home, Ok(Snapshot::missing()), has_key).unwrap();
+                assert_eq!((selected.access, selected.reason), (access, reason));
+                assert_eq!(
+                    selected.settings_warning(paths).as_deref(),
+                    Some("warning: could not read ~/.fusor/settings.json. Ignoring its settings.")
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn unreadable_home_settings_stop_automatic_access_with_any_sign_in_record() {
+        with_unreadable_home_settings(|paths, home| {
+            for snapshot in [
+                signed_in(),
+                Snapshot {
+                    state: SignIn::Ended,
+                    ..signed_in()
+                },
+                Snapshot {
+                    state: SignIn::SignedOut,
+                    ..signed_in()
+                },
+                Snapshot {
+                    state: SignIn::None,
+                    ..Snapshot::missing()
+                },
+                Snapshot {
+                    plan_usage: false,
+                    ..signed_in()
+                },
+                Snapshot {
+                    usable_client: false,
+                    ..signed_in()
+                },
+            ] {
+                let error = select(None, home, Ok(snapshot), true)
+                    .err()
+                    .expect("must stop");
+                assert!(matches!(error, SelectError::UnreadableSettings));
+                let message = error.message(paths);
+                assert!(message.contains("~/.fusor/settings.json"));
+                assert!(message.contains("Fix") && message.contains("--openai-auth"));
+            }
+            for flag in [Access::ApiKey, Access::ChatGpt] {
+                let selected = select(Some(flag), home, Ok(signed_in()), true).unwrap();
+                assert_eq!(selected.access, Some(flag));
+                assert!(selected.base_url_set);
+                assert!(selected.launch_sub().is_none());
+                assert!(selected.settings_warning(paths).is_none());
+            }
+            for flag in [None, Some(Access::ApiKey), Some(Access::ChatGpt)] {
+                assert!(matches!(
+                    select(flag, home, Err("damaged record".into()), true),
+                    Err(SelectError::Unreadable(reason)) if reason == "damaged record"
+                ));
+            }
+        });
     }
 
     #[test]

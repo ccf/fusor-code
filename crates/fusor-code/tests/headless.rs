@@ -1546,6 +1546,36 @@ const NO_KEY: &str = "fusor: no provider key found, and -p never asks. Set ANTHR
                       OPENROUTER_API_KEY, or run fusor setup.";
 
 #[test]
+fn p_without_a_sign_in_or_keys_warns_once_for_unreadable_home_settings() {
+    let env = Env::new();
+    let file = env.fusor_dir().join("settings.json");
+    let run = || {
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .args(RUN)
+            .arg("--trust")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let err = stderr_of(&out);
+        assert_eq!(line_starting(&err, "fusor: no provider key"), NO_KEY);
+        err
+    };
+    fs::remove_file(&file).unwrap();
+    let missing = run();
+    assert!(!missing.contains("settings.json"), "{missing}");
+    fs::write(file, "{").unwrap();
+    let broken = run();
+    assert_eq!(
+        line_starting(&broken, "fusor: warning: could not read"),
+        "fusor: warning: could not read ~/.fusor/settings.json. Ignoring its settings."
+    );
+    assert!(!broken.contains("some config was skipped"), "{broken}");
+}
+
+#[test]
 fn no_key_names_the_key_of_the_provider_the_named_lead_needs() {
     let env = Env::git(&[]);
     let run = |args: &[&str]| {
