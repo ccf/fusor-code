@@ -1,5 +1,17 @@
 # Keys and models
 
+To use your ChatGPT plan, run `fusor login` before starting a chat. Open
+the printed URL and confirm the account. `fusor setup` still asks for keys.
+With only a sign-in, choose GPT-6 Luna alone if your plan lists it. For
+an unattended run, pass `--model openai:gpt-6-luna --no-delegate`.
+
+Your sign-in takes precedence over `OPENAI_API_KEY`. Only your home
+`~/.fusor/settings.json` can set `providers.openai.auth` to `"apiKey"` or
+`"chatgpt"`. The run flag `--openai-auth api-key` or `--openai-auth chatgpt`
+overrides that choice through `/clear` and `/resume`. Fusor never saves the flag.
+
+## Starting with keys
+
 When you start an interactive session in a trusted folder, pass `--trust` or
 `--no-trust`, answer Yes or No at the trust question, or start in your home
 directory (where Fusor asks no trust question), and Fusor finds no key, it asks

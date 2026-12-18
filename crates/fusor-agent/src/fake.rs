@@ -30,6 +30,8 @@ pub struct FakeProvider {
     id: ProviderId,
     #[cfg(any(test, debug_assertions))]
     on_plan: bool,
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    models: Option<Vec<String>>,
     script: Mutex<VecDeque<Result<ScriptedTurn, ProviderError>>>,
     requests: Mutex<Vec<ModelRequest>>,
 }
@@ -46,6 +48,8 @@ impl FakeProvider {
             id: ProviderId::Anthropic,
             #[cfg(any(test, debug_assertions))]
             on_plan: false,
+            #[cfg(all(feature = "test-rig", debug_assertions))]
+            models: None,
             script: Mutex::new(script.into()),
             requests: Mutex::new(Vec::new()),
         }
@@ -62,6 +66,12 @@ impl FakeProvider {
     #[cfg(any(test, debug_assertions))]
     pub fn on_plan(mut self) -> Self {
         self.on_plan = true;
+        self
+    }
+
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    pub fn with_models(mut self, ids: Vec<String>) -> Self {
+        self.models = Some(ids);
         self
     }
 
@@ -201,6 +211,11 @@ impl Provider for FakeProvider {
         self.id
     }
 
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    async fn check(&self) -> Result<Option<Vec<String>>, ProviderError> {
+        Ok(self.models.clone())
+    }
+
     #[cfg(any(test, debug_assertions))]
     fn access(&self) -> Access {
         if self.on_plan {
@@ -215,5 +230,24 @@ impl Provider for FakeProvider {
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
         Ok(stream::iter(self.events(req)?).boxed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unconfigured_fake_has_no_list() {
+        let fake = FakeProvider::new(vec![]);
+        assert_eq!(fake.check().await.unwrap(), None);
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        {
+            let ids = vec!["listed".into()];
+            assert_eq!(
+                fake.with_models(ids.clone()).check().await.unwrap(),
+                Some(ids)
+            );
+        }
     }
 }

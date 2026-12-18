@@ -197,6 +197,16 @@ jobs:
       - name: Test
         if: env.FULL == 'true'
         run: cargo test --locked --workspace
+      - name: Plan launches
+        if: env.FULL == 'true'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/plan-launches.log"
+          cargo test --locked -p fusor-code --features test-rig --test delegation plan_process_ \
+            -- --format pretty --color never | tee "$log"
+          for case in lead_limit_exits_four sidekick_pause_exits_seven cancelled_pause_keeps_exit_zero; do
+            grep -Fqx "test signin::plan_process_$case ... ok" "$log"
+          done
       - name: Terminal rig
         if: env.FULL == 'true'
         run: cargo test --locked -p fusor-tui --features test-rig --test terminal

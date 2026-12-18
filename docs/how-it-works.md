@@ -177,7 +177,8 @@ Fusor has not published benchmark results of its own. It has not yet measured a 
 with a sidekick against the lead alone, so it makes no claim about how much a pair saves.
 What it does give you is the numbers for your own sessions.
 
-- Every completed model turn is logged with its cost at the prices in effect when it ran.
+- Fusor logs each metered turn at the prices in effect when it ran. ChatGPT plan turns
+  use your allowance and can spend credits if you allow it. Dollar budgets exclude them.
 - `fusor stats last` shows the last session's tokens, cache behaviour and cost per model,
   per provider and in total. For a session that delegated, it also shows:
   - **sidekick spend**, what the sidekicks cost;

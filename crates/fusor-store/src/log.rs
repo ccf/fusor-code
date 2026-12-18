@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use fusor_protocol::{LogEvent, Timestamp};
+use fusor_protocol::journal::PlanCause;
+use fusor_protocol::{LogEvent, SessionOutcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::jsonl::{self, Record};
@@ -29,6 +30,23 @@ impl Record for LogRecord {
 
     fn schema(&self) -> u32 {
         self.schema
+    }
+
+    fn write_schema(body: &LogEvent) -> u32 {
+        match body {
+            LogEvent::ModelTurn {
+                request, billing, ..
+            } if billing.is_some() || request.max_tokens.is_none() => 3,
+            LogEvent::ProviderError { class, billing, .. }
+                if billing.is_some() || PlanCause::of(class).is_some() =>
+            {
+                3
+            }
+            LogEvent::SessionEnded {
+                outcome: SessionOutcome::Paused { class } | SessionOutcome::Failed { class },
+            } if PlanCause::of(class).is_some() => 3,
+            _ => 2,
+        }
     }
 }
 

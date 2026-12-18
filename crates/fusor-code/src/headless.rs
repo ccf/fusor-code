@@ -45,6 +45,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::access::Access as AuthArg;
 use crate::chatgpt::source::{DRAIN_WAIT, PlanSource, drain_plan};
 use crate::config_cmd::report_text;
 use crate::credentials::{self, Keys};
@@ -73,7 +74,6 @@ pub(crate) struct Models {
     /// The folder's settings file whose `model` was refused.
     pub(crate) refused_model: Option<&'static str>,
     /// The folder's settings file whose `model` leads this session.
-    #[allow(dead_code)] // Part 2b uses this to keep the folder's model out of saved defaults.
     pub(crate) folder_model: Option<&'static str>,
 }
 
@@ -420,6 +420,9 @@ pub struct RunArgs {
     /// the `model` setting, else the default pairing's lead).
     #[arg(long)]
     pub(crate) model: Option<String>,
+    /// Choose ChatGPT plan or metered API key access for this run.
+    #[arg(long, value_enum, verbatim_doc_comment)]
+    pub(crate) openai_auth: Option<AuthArg>,
     /// The lead's per-request reasoning effort (default: the `effortLevel` setting, else the
     /// level's).
     #[arg(long, value_enum)]

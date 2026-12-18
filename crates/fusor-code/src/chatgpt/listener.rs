@@ -111,10 +111,6 @@ impl Listener {
         format!("http://{}{PATH}", self.addr)
     }
 
-    pub(crate) async fn wait(self, state: &str) -> Result<Callback, ListenError> {
-        self.wait_within(state, &Limits::SPEC).await
-    }
-
     pub(super) async fn wait_within(
         self,
         state: &str,

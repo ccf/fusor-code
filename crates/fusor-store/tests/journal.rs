@@ -11,7 +11,7 @@ use fusor_protocol::{
     AgentRole, CacheIntent, CacheTier, Effort, LogEvent, ModelRef, ProviderId, SessionMeta,
     SessionOutcome, Timestamp,
 };
-use fusor_store::{SCHEMA_VERSION, SessionId, SessionStore, StoreError};
+use fusor_store::{SessionId, SessionStore, StoreError};
 
 fn meta(created_at: Timestamp) -> SessionMeta {
     SessionMeta {
@@ -80,7 +80,7 @@ fn journal_round_trips_in_order_with_its_own_seq() {
     assert_eq!(records.len(), 3);
     for (i, (rec, e)) in records.iter().zip(&entries).enumerate() {
         assert_eq!(rec.seq, i as u64);
-        assert_eq!(rec.schema, SCHEMA_VERSION);
+        assert_eq!(rec.schema, 2);
         assert_eq!(&rec.entry, e);
     }
     assert_eq!(
@@ -163,7 +163,7 @@ fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     let path = session_file(tmp.path(), &id, "journal.jsonl");
     let mut f = OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(
-        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":3,"entry":{"type":"future_thing"}}"#,
+        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":4,"entry":{"type":"future_thing"}}"#,
     )
     .unwrap();
     f.write_all(b"\n").unwrap();
@@ -172,8 +172,8 @@ fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     assert!(matches!(
         store.read_journal(&id),
         Err(StoreError::NewerSchema {
-            found: 3,
-            supported: 2
+            found: 4,
+            supported: 3
         })
     ));
     assert!(matches!(
@@ -206,28 +206,28 @@ fn journal_record_with_unknown_fields_still_reads() {
 }
 
 #[test]
-fn v1_store_migrates_to_v2() {
+fn v1_store_migrates_to_v3() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("store.json"), br#"{"schema":1}"#).unwrap();
     SessionStore::open(tmp.path()).unwrap();
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(tmp.path().join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 2 }));
+    assert_eq!(store_json, serde_json::json!({ "schema": 3 }));
 }
 
 #[test]
-fn new_store_writes_v2_without_migrating() {
+fn new_store_writes_v3_without_migrating() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("home");
     SessionStore::open(&root).unwrap();
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 2 }));
+    assert_eq!(store_json, serde_json::json!({ "schema": 3 }));
     // Opening it again is a no-op.
     SessionStore::open(&root).unwrap();
     assert_eq!(
         fs::read(root.join("store.json")).unwrap(),
-        br#"{"schema":2}"#
+        br#"{"schema":3}"#
     );
 }
 
@@ -311,10 +311,7 @@ fn m0_store_stays_readable_after_migration() {
     );
     assert_eq!(store.journal_append(&lock, &msg("m1")).unwrap(), 0);
     let log = store.read_log(&id).unwrap();
-    assert_eq!(
-        log.iter().map(|r| r.schema).collect::<Vec<_>>(),
-        vec![1, SCHEMA_VERSION]
-    );
+    assert_eq!(log.iter().map(|r| r.schema).collect::<Vec<_>>(), vec![1, 2]);
 }
 
 #[test]

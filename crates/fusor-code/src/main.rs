@@ -1,10 +1,8 @@
 //! The `fusor` command-line interface.
 
-#[allow(dead_code)] // Installed only when sign-in reaches the CLI.
 mod access;
 mod config_cmd;
 
-#[allow(dead_code)] // Step 5 wires sign-in into the CLI and removes this allowance.
 mod chatgpt;
 mod credentials;
 mod defaults;
@@ -13,12 +11,13 @@ mod headless;
 mod land_cmd;
 mod launch;
 mod launch_plan;
-#[allow(dead_code)] // Sign-in commands are registered in 5f.
 mod login;
 mod no_files;
 mod output;
 mod prechat;
 mod setup;
+#[cfg(all(feature = "test-rig", debug_assertions))]
+mod signin_rig;
 mod stats;
 mod trust_cmd;
 mod tui_cmd;
@@ -90,6 +89,8 @@ enum Command {
         #[arg(long)]
         non_interactive: bool,
     },
+    Login(login::LoginArgs),
+    Logout(login::LogoutArgs),
     /// Configuration commands.
     Config {
         #[command(subcommand)]
@@ -151,6 +152,8 @@ fn main() -> ExitCode {
         Some(Command::Trust { dir, .. }) => trust_cmd::run(dir),
         Some(Command::Stats { session, json }) => stats::run(&session, json),
         Some(Command::Setup { non_interactive }) => setup::run(non_interactive),
+        Some(Command::Login(args)) => args.run(),
+        Some(Command::Logout(args)) => args.run(),
         Some(Command::Config {
             command: ConfigCommand::Report { json },
         }) => config_cmd::run(json),

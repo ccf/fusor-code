@@ -15,6 +15,96 @@ fn saved_defaults(home: Arc<TempDir>) -> Arc<TempDir> {
 }
 
 #[test]
+fn openai_auth_overrides_bad_home_auth_in_both_resume_picker_checks() {
+    let home = Rig::home(false, vec![]);
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let project = home.path().join("project");
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        r#"{"providers":{"openai":{"auth":"invalid"}}}"#,
+    )
+    .unwrap();
+    // --model runs the pre-trust check. The empty picker proves find also got the flag.
+    let args = [&CHAT[..], &["--resume", "--openai-auth", "api-key"]].concat();
+    let mut rig = Rig::bare_fresh(
+        home,
+        &project,
+        &args,
+        &[],
+        "no earlier session in this folder",
+    );
+    rig.wait_for_exit(0);
+}
+
+#[test]
+fn openai_auth_survives_clear_and_resume_in_both_directions() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let home = Rig::home(false, vec![reply("earlier reply")]);
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = home.path().join(".fusor");
+    let project = home.path().join("project");
+    let flags = ["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"];
+    let env = [
+        ("OPENAI_API_KEY", "sk-FAKE-openai"),
+        ("FUSOR_RIG_SIGNIN", "lead-limit"),
+    ];
+    fs::write(dir.join("signin-rig"), "").unwrap();
+    // Seed a resumable OpenAI session on the terminal rig's scripted key provider.
+    let mut first = Rig::bare_fresh(home.clone(), &project, &flags, &env, READY);
+    first.send("earlier prompt\r");
+    first.see("earlier reply");
+    first.see(READY);
+    first.quit();
+
+    let file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("chatgpt-auth.json"))
+        .unwrap();
+    let record = json!({
+        "version":1, "issuer":"https://auth.openai.com", "state":"signed_in",
+        "account":{"sub":"fake-sub","email":null}, "clients":{"fake-sub":"fake-client"},
+        "pending_client":null, "plan_usage":true, "notice_shown":false,
+        "tokens":{"access_token":"fake-access", "refresh_token":"fake-refresh",
+            "scope":"chatgpt.tokens.use.direct", "expires_at":"2099-01-01T00:00:00Z",
+            "earliest_refresh_at":"2099-01-01T00:00:00Z", "refresh_issued_at":"2026-01-01T00:00:00Z"}
+    });
+    serde_json::to_writer(file, &record).unwrap();
+    for (setting, flag, payer) in [
+        (json!({"auth":"apiKey"}), "chatgpt", "ChatGPT plan"),
+        (json!({}), "api-key", "API key"),
+    ] {
+        let settings = json!({"launchBanner":"off","providers":{"openai":setting}});
+        fs::write(dir.join("settings.json"), settings.to_string()).unwrap();
+        let args = [&flags[..], &["--openai-auth", flag]].concat();
+        let mut rig = Rig::bare_fresh(home.clone(), &project, &args, &env, READY);
+        let status = |rig: &mut Rig| {
+            let start = rig.output.len();
+            rig.send("/status\r");
+            rig.wait_for("fresh destinations", |r| {
+                r.output[start..]
+                    .split_once("code goes to:")
+                    .is_some_and(|(_, destination)| destination.contains(')'))
+            });
+            let expected = format!("openai (lead gpt-6-luna, {payer})");
+            assert!(rig.output[start..].contains(&expected), "{}", rig.screen());
+        };
+        status(&mut rig);
+        rig.clear_chat();
+        status(&mut rig);
+        rig.send("/resume\r");
+        rig.see("Resume a session");
+        rig.send("\r");
+        rig.see(READY);
+        status(&mut rig);
+        rig.quit();
+        assert_eq!(settings_value(&rig), settings);
+    }
+}
+
+#[test]
 fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project");

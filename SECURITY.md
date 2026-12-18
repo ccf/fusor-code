@@ -300,6 +300,22 @@ as plain text (mode `0600`, under `$FUSOR_HOME` if set). Fusor refuses to
 load the file if the group or others have any permissions. Environment keys
 take precedence and setup never saves them.
 
+Keep `~/.fusor/chatgpt-auth.json` and `chatgpt-auth.json.tmp` private. Fusor
+writes both with mode 0600. Programs running as you can read them. Never share
+the printed sign-in URL or tokens. Check the account before accepting it.
+A disconnect in ChatGPT settings may take effect here only at the next
+refresh. `fusor logout --forget` deletes the local record without revoking tokens.
+
+For a remote machine, move the file over SSH without leaving a copy. Keep
+each machine's own `host-id`. Or forward the callback with
+`ssh -L 1455:127.0.0.1:1455 <remote>`, run `fusor login --no-browser --port 1455`
+there and open the URL locally.
+
+Fusor exchanges the code, refreshes tokens and requests revocation only at
+`https://auth.openai.com`. Plan requests go only to `https://api.openai.com/v1/models`
+and `https://api.openai.com/v1/responses`. Setting `providers.openai.baseUrl`
+blocks plan use. Only your home settings and run flag can override the default access.
+
 - Programs running as you can read the key file. Use keys with spending limits.
 - Fusor strips provider keys and secret-named variables from command
   environments, but on macOS other processes running as you can read Fusor's
@@ -330,9 +346,10 @@ characters long.
 The lead provider gets your prompt and conversation. A sidekick provider gets
 the task brief and plan context. Both can receive instructions, paths, tool
 definitions and results, including source code and command output. OpenAI
-and OpenRouter also receive a session ID.
+and OpenRouter also receive a session ID on metered requests. ChatGPT plan
+requests omit the session cache key.
 
-With both direct keys, the default pairing sends lead requests to Anthropic
+With direct access to both, the default pairing sends lead requests to Anthropic
 and sidekick requests to OpenAI. Otherwise an OpenRouter key routes both
 through OpenRouter to those providers. With only an Anthropic key, Anthropic
 handles both.

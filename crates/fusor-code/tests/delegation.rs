@@ -2367,3 +2367,193 @@ fn a_key_run_keeps_its_bytes() {
     assert!(!journal(&env).is_empty());
     key_runs::check(&env, &out, "json");
 }
+
+#[cfg(all(feature = "test-rig", debug_assertions))]
+mod signin {
+    use super::*;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+
+    const ACCESS: &str = "fake-plan-access-7c38";
+    const REFRESH: &str = "fake-plan-refresh-7c38";
+    const MODEL: &str = "openai:gpt-6-luna";
+
+    fn fake_home(env: &Env) -> Value {
+        fs::set_permissions(env.home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = env.fusor_dir();
+        fs::write(dir.join("signin-rig"), "").unwrap();
+        // Confirm the rig is installed before removing the loopback URL.
+        let refused = env
+            .fusor()
+            .env("FUSOR_RIG_SIGNIN", "unknown")
+            .args(["-p", PROMPT, "--trust", "--no-delegate", "--model", MODEL])
+            .output()
+            .unwrap();
+        assert!(stderr(&refused).contains("invalid FUSOR_RIG_SIGNIN"));
+        let path = dir.join("settings.json");
+        let mut settings = json_out(&fs::read(&path).unwrap());
+        settings["providers"]["openai"]
+            .as_object_mut()
+            .unwrap()
+            .remove("baseUrl");
+        fs::write(path, settings.to_string()).unwrap();
+        let file = dir.join("chatgpt-auth.json");
+        let record = json!({
+            "version":1, "issuer":"https://auth.openai.com", "state":"signed_in",
+            "account":{"sub":"fake-sub","email":null}, "clients":{"fake-sub":"fake-client"},
+            "pending_client":null, "plan_usage":true, "notice_shown":false,
+            "tokens":{"access_token":ACCESS, "refresh_token":REFRESH,
+                "scope":"chatgpt.tokens.use.direct", "expires_at":"2099-01-01T00:00:00Z",
+                "earliest_refresh_at":"2099-01-01T00:00:00Z", "refresh_issued_at":"2026-01-01T00:00:00Z"}
+        });
+        let mut private = fs::OpenOptions::new();
+        private.write(true).create_new(true).mode(0o600);
+        serde_json::to_writer(private.open(file).unwrap(), &record).unwrap();
+        record
+    }
+
+    fn delegate_once(env: &Env, cancel: bool) {
+        env.permissions(&[&format!("Bash({CHECK})")], &[]);
+        env.script(vec![(
+            LEAD,
+            vec![
+                plan_add("p1", "the change"),
+                delegate("d1", "s1", &brief(&["a.txt"], &[CHECK], false)),
+                end("done"),
+            ],
+        )]);
+        // Wait for the pause event in the lead's request, whichever turn carries it.
+        if cancel {
+            let cancel = tool_call(
+                "cancel",
+                "Delegate",
+                json!({"action":"cancel","task":"t1","reason":"doing it here"}),
+                cheap(),
+            );
+            env.rt.block_on(
+                wiremock::Mock::given(wiremock::matchers::body_string_contains("plan_limit"))
+                    .respond_with(
+                        wiremock::ResponseTemplate::new(200)
+                            .set_body_raw(cancel, "text/event-stream"),
+                    )
+                    .up_to_n_times(1)
+                    .with_priority(1)
+                    .mount(&env.mock),
+            );
+        }
+    }
+
+    fn run_case(scenario: &str, code: i32, stop: &str) -> Value {
+        let env = fix_repo();
+        let record = fake_home(&env);
+        let mut cmd = env.fusor_std();
+        let lead = scenario == "lead-limit";
+        if lead {
+            cmd.env("OPENAI_API_KEY", common::OPENAI_TEST_KEY);
+            cmd.args(["--no-delegate", "--model", MODEL]);
+        } else {
+            delegate_once(&env, scenario == "cancelled-limit");
+            cmd.args(["--land", "hold"]);
+        }
+        let out = cmd
+            .env("FUSOR_RIG_SIGNIN", scenario)
+            .stdin(Stdio::null())
+            .args(["-p", PROMPT, "--trust", "--output-format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", trace(&env, &out));
+        let err = stderr(&out);
+        let v = json_out(&out.stdout);
+        let id = v["session_id"].as_str().unwrap();
+        let expected =
+            format!("fusor: ChatGPT plan limit reached; {stop}; then fusor --resume {id}.");
+        for line in [
+            "fusor: ChatGPT plan turns are outside dollar budgets. Set a limit for Fusor at https://chatgpt.com/settings/usage.",
+            "fusor: Turns on your ChatGPT plan use your plan's allowance. If you allowed it in ChatGPT, they can also spend your credits. Fusor cannot show what they cost; dollar budgets do not count them.",
+            &expected,
+        ] {
+            assert_eq!(err.lines().filter(|l| *l == line).count(), 1, "{err}");
+        }
+        assert_eq!(err.matches("ChatGPT plan limit reached").count(), 1);
+        assert!(!err.contains('?') && !err.contains("not now"));
+        assert_eq!(err.contains("--openai-auth"), lead);
+        assert_eq!(
+            json_out(&fs::read(env.fusor_dir().join("chatgpt-auth.json")).unwrap()),
+            record
+        );
+        assert!(env.openai_requests().is_empty());
+        assert!(v["fusor"]["cost_by_model"].get(MODEL).is_none());
+        let journal = journal(&env);
+        assert!(entries(&journal, "plan_access_answer").is_empty());
+        assert_eq!(env.child_dirs().len(), usize::from(!lead));
+        let mut captured = format!("{err}{v}{journal:?}{:?}", env.requests_for(LEAD));
+        for (dir, _) in env.metas() {
+            captured.push_str(&fs::read_to_string(dir.join("log.jsonl")).unwrap());
+        }
+        for secret in [ACCESS, REFRESH, common::TEST_KEY, common::OPENAI_TEST_KEY] {
+            assert!(!captured.contains(secret));
+        }
+        let dir = if lead {
+            env.lead_dir()
+        } else {
+            env.child_dirs().remove(0)
+        };
+        let log = read_log(&dir);
+        let turns = events(&log, "model_turn");
+        let failures = events(&log, "provider_error");
+        assert_eq!(turns.len(), usize::from(!lead));
+        assert_eq!(failures.len(), 1);
+        for event in turns.iter().chain(&failures) {
+            assert_eq!(event["billing"], "plan");
+        }
+        v["fusor"].clone()
+    }
+
+    #[test]
+    fn plan_process_lead_limit_exits_four() {
+        let f = run_case(
+            "lead-limit",
+            4,
+            "the lead is paused. To continue: buy usage at \
+            https://chatgpt.com/settings/usage, or pass --openai-auth api-key",
+        );
+        assert_eq!(
+            f["plan_access"],
+            json!({"stopped":"plan_limit","tasks":[],"lead":true})
+        );
+    }
+
+    fn delegated(scenario: &str, code: i32, state: &str) -> Value {
+        let f = run_case(
+            scenario,
+            code,
+            &format!(
+                "task t1 {state} and the lead is carrying on \
+            without the sidekick. To use the sidekick again: buy usage at \
+            https://chatgpt.com/settings/usage, or set sidekick.model"
+            ),
+        );
+        assert_eq!(
+            f["plan_access"],
+            json!({"stopped":"plan_limit","tasks":["t1"]})
+        );
+        assert_eq!(f["plan_usage"][MODEL]["turns"], 1);
+        assert_eq!(f["outcome"]["kind"], "completed");
+        f["outcome"]["left"]["paused"].clone()
+    }
+
+    #[test]
+    fn plan_process_sidekick_pause_exits_seven() {
+        let left = delegated("sidekick-limit", 7, "is paused");
+        assert_eq!(left[0]["task"], "t1");
+        assert_eq!(left[0]["error_class"], "plan_limit");
+    }
+
+    #[test]
+    fn plan_process_cancelled_pause_keeps_exit_zero() {
+        assert_eq!(
+            delegated("cancelled-limit", 0, "paused (since cancelled)"),
+            json!([])
+        );
+    }
+}

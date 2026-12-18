@@ -172,7 +172,7 @@ mod tests {
         store::forget(&home).unwrap();
         assert_eq!(fs::read(&path).unwrap(), written);
         assert_eq!(load_or_create(&home).unwrap(), id);
-        assert_eq!(files(&home), [store::LOCK_FILE, "host-id"]);
+        assert_eq!(files(&home), ["host-id"]);
 
         fs::write(&path, &id).unwrap();
         assert_eq!(load_or_create(&home).unwrap(), id);

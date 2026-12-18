@@ -403,7 +403,7 @@ impl App {
             KeyCode::Char('o') if ctrl => self.transcript.toggle(&mut self.tools),
             KeyCode::Char(c) if !ctrl => self.editor.insert(c),
             KeyCode::Tab => {
-                if let Some(t) = commands::complete(self.editor.text()) {
+                if let Some(t) = commands::complete(self) {
                     self.editor.set(&t);
                 }
             }
@@ -1109,7 +1109,7 @@ impl App {
         if self.approvals.current().is_some() || self.quit_dialog.is_some() || self.overlay_open() {
             return Vec::new();
         }
-        commands::popup(self.editor.text())
+        commands::popup(self)
     }
 
     /// Whether y and Esc answer a task on the current prompt.

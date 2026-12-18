@@ -18,6 +18,7 @@ use fusor_tui::{Banner, Input, PendingWork, Resumed, TuiLaunch, TuiText};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
+use crate::access::{self, Access};
 use crate::headless::{self, RunArgs};
 use crate::launch::{self, LaunchMode};
 use crate::prechat::{Asker, Prechat};
@@ -94,7 +95,7 @@ pub fn run(mut args: RunArgs) -> u8 {
         return code;
     }
     if matches!(target, Target::Pick)
-        && let Err(code) = picker_usage(&process, args.model.as_deref())
+        && let Err(code) = picker_usage(&process, args.model.as_deref(), args.openai_auth)
     {
         return code;
     }
@@ -110,7 +111,7 @@ pub fn run(mut args: RunArgs) -> u8 {
     let mut key_before = false;
     let loaded = matches!(pre.folder, Some(crate::first_run::Folder::With(_)));
     let code = loop {
-        let resume = match rt.block_on(find(target, args.model.as_deref(), loaded, &mut input)) {
+        let resume = match rt.block_on(find(target, &args, loaded, &mut input)) {
             Ok(Some(id)) => Some(id),
             Ok(None) if matches!(target, Target::New) => None,
             // The picker was cancelled, or offered nothing. No launch follows, so the
@@ -163,7 +164,7 @@ pub fn run(mut args: RunArgs) -> u8 {
 /// The session `target` names: `None` for a new one, or when the person cancels the picker.
 async fn find(
     target: Target,
-    model_flag: Option<&str>,
+    args: &RunArgs,
     loaded: bool,
     input: &mut Input,
 ) -> Result<Option<SessionId>, u8> {
@@ -171,7 +172,15 @@ async fn find(
         Target::New => Ok(None),
         Target::Id(id) => Ok(Some(id)),
         Target::Latest | Target::Pick => {
-            find_in(&Process::here()?, target, model_flag, loaded, input).await
+            find_in(
+                &Process::here()?,
+                target,
+                args.model.as_deref(),
+                args.openai_auth,
+                loaded,
+                input,
+            )
+            .await
         }
     }
 }
@@ -180,6 +189,7 @@ async fn find_in(
     process: &Process,
     target: Target,
     model_flag: Option<&str>,
+    auth: Option<Access>,
     loaded: bool,
     input: &mut Input,
 ) -> Result<Option<SessionId>, u8> {
@@ -202,7 +212,7 @@ async fn find_in(
         };
     }
     let (keys, scanner) = launch::keys_and_scanner(process);
-    let selection = picker_selection(process, &keys, &scanner)?;
+    let selection = picker_selection(process, &keys, &scanner, auth)?;
     let provider = model_flag
         .map(|name| picker_provider(name, &keys, &selection))
         .transpose()
@@ -239,15 +249,23 @@ async fn find_in(
 /// The usage errors `find` reports for the picker, which read nothing from the folder: a
 /// `--model` that names no provider, and a price table that cannot be read. `run` asks
 /// before the trust question, so they still come first.
-fn picker_usage(process: &Process, model_flag: Option<&str>) -> Result<(), u8> {
+fn picker_usage(
+    process: &Process,
+    model_flag: Option<&str>,
+    auth: Option<Access>,
+) -> Result<(), u8> {
     let usage = |e: String| {
         eprintln!("fusor: {e}");
         exit::USAGE
     };
     if let Some(name) = model_flag {
         let (keys, scanner) = launch::keys_and_scanner(process);
-        picker_provider(name, &keys, &picker_selection(process, &keys, &scanner)?)
-            .map_err(|e| usage(e.to_string()))?;
+        picker_provider(
+            name,
+            &keys,
+            &picker_selection(process, &keys, &scanner, auth)?,
+        )
+        .map_err(|e| usage(e.to_string()))?;
     }
     stats::prices(&process.paths.fusor_dir).map_err(usage)?;
     Ok(())
@@ -258,13 +276,18 @@ fn picker_selection(
     process: &Process,
     keys: &headless::ProviderKeys,
     scanner: &fusor_secrets::Scanner,
+    auth: Option<Access>,
 ) -> Result<crate::access::Selection, u8> {
     use fusor_config::{TrustState, load_settings};
-    crate::access::for_launch(&process.paths, keys, scanner, || {
-        load_settings(&process.paths, &process.fs, TrustState::Untrusted, None)
-            .0
-            .openai_settings()
-    })
+    let (settings, _) = load_settings(&process.paths, &process.fs, TrustState::Untrusted, None);
+    access::with_backend(
+        &process.paths,
+        keys,
+        scanner,
+        auth,
+        settings.openai_settings(),
+        access::installed().as_deref(),
+    )
     .map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
@@ -531,15 +554,16 @@ mod tests {
             let (settings, _) =
                 load_settings(&process.paths, &process.fs, TrustState::Untrusted, None);
             let (keys, scanner) = launch::keys_and_scanner(&process);
-            let selection = picker_selection(&process, &keys, &scanner).unwrap();
+            let selection = picker_selection(&process, &keys, &scanner, None).unwrap();
             let available = selection.available(&keys);
             for (flag, provider, name) in [
                 ("default", lead, profile),
                 ("openai:gpt-6-luna", OpenAi, "generic"),
             ] {
-                picker_usage(&process, Some(flag)).unwrap();
+                picker_usage(&process, Some(flag), None).unwrap();
                 let mut input = Input::default();
-                let picked = find_in(&process, Target::Pick, Some(flag), true, &mut input).await;
+                let picked =
+                    find_in(&process, Target::Pick, Some(flag), None, true, &mut input).await;
                 assert_eq!(picked, Ok(None));
                 assert_eq!(picker_provider(flag, &keys, &selection).unwrap(), provider);
                 for delegate in [false, true] {
@@ -564,7 +588,7 @@ mod tests {
                     assert_eq!(p.name, name);
                 }
             }
-            assert_eq!(picker_usage(&process, Some("unknown:x")), Err(2));
+            assert_eq!(picker_usage(&process, Some("unknown:x"), None), Err(2));
         }
     }
 

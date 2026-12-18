@@ -548,7 +548,16 @@ async fn sidekick_brings_back_a_dismissed_prompt_only_with_plan_hooks() {
     assert!(c.app.notice.as_ref().unwrap().contains("unknown command"));
     hooks(&mut c);
     c.send("/help");
-    assert!(!c.screen().contains("/sidekick"));
+    let entry = ("/sidekick", "bring back the ChatGPT plan prompt");
+    assert!(c.screen().contains(&format!("{:<13} {}", entry.0, entry.1)));
+    for name in ["/login", "/logout"] {
+        c.send(name);
+        assert!(c.app.notice.as_ref().unwrap().contains("unknown command"));
+    }
+    c.type_str("/si");
+    assert_eq!(c.app.popup(), [entry]);
+    press(&mut c, Tab);
+    assert_eq!(c.app.editor.take(), "/sidekick ");
     c.send("/sidekick");
     plain(&mut c);
     usage(&mut c);
@@ -866,8 +875,13 @@ fn only_the_confirmed_answer_moves_openai_to_the_key() {
             "launch.openai_key.is_some(),",
         ]
     );
-    assert_eq!(launch.matches("key_provider(").count(), 2); // definition and call
-    assert!(!launch.contains("plan: None") || launch.contains("key_provider(None,"));
+    let calls: usize = files
+        .iter()
+        .filter(|(p, _)| p.starts_with("fusor-code/src/") && !p.contains("/chatgpt/"))
+        .map(|(_, src)| compact(src).matches("key_provider(").count())
+        .sum();
+    assert_eq!(calls, 2); // definition and sole call
+    assert!(compact(launch).contains("key_provider(source.as_ref(),&keys,settings,scanner)"));
 
     assert_eq!(session.matches("self.provider = ").count(), 1);
     assert!(body(session, "fn set_provider(").contains("self.provider = self.access.over("));

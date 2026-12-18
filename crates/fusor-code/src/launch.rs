@@ -352,7 +352,7 @@ pub(crate) struct Launch {
     pub deps: SessionDeps,
     pub cfg: LeadConfig,
     pub providers: fusor_tui::LeadProviders,
-    /// The ChatGPT token source when OpenAI runs on plan access. Step 5 sets it.
+    /// The ChatGPT token source shared with the checked plan provider.
     pub plan: Option<PlanSource>,
     /// Builds the OpenAI provider on the API key. Present only on a launch with plan
     /// access and an OpenAI key. Called only if the person chooses the key at the
@@ -499,19 +499,29 @@ async fn prepare_resuming(
     resume: Option<SessionId>,
     asker: Option<Asker<'_>>,
 ) -> Result<Launch, u8> {
-    prepare_with(
+    let backend = access::installed();
+    prepare_access(
         launch,
         args,
         kind,
         resume,
         asker,
         |p, settings, keys, scanner| {
-            access::for_launch(&p.paths, keys, scanner, || settings.openai_settings())
+            access::with_backend(
+                &p.paths,
+                keys,
+                scanner,
+                args.openai_auth,
+                settings.openai_settings(),
+                backend.as_deref(),
+            )
         },
+        backend.as_deref(),
     )
     .await
 }
 
+#[cfg(test)]
 async fn prepare_with(
     launch: Process,
     args: &RunArgs,
@@ -520,10 +530,7 @@ async fn prepare_with(
     asker: Option<Asker<'_>>,
     select: impl FnOnce(&Process, &MergedSettings, &ProviderKeys, &Scanner) -> Result<Selection, String>,
 ) -> Result<Launch, u8> {
-    // No opener is installed until launch can hand the source to drive/chat.
-    let (run, source) = prepare_access(launch, args, kind, resume, asker, select, None).await?;
-    debug_assert!(source.is_none());
-    Ok(run)
+    prepare_access(launch, args, kind, resume, asker, select, None).await
 }
 
 struct Preparation<'a> {
@@ -541,22 +548,18 @@ pub(crate) async fn prepare_access(
     asker: Option<Asker<'_>>,
     select: impl FnOnce(&Process, &MergedSettings, &ProviderKeys, &Scanner) -> Result<Selection, String>,
     backend: Option<&dyn access::Backend>,
-) -> Result<(Launch, Option<PlanSource>), u8> {
+) -> Result<Launch, u8> {
     let mut access = Preparation {
         backend,
         opened: None,
     };
     let run = assemble(launch, args, kind, resume, asker, select, &mut access).await;
-    let source = access.opened.map(|o| o.source);
-    match run {
-        Ok(run) => Ok((run, source)),
-        Err(code) => {
-            if source.is_some() {
-                crate::headless::finish_plan(source).await;
-            }
-            Err(code)
-        }
+    if run.is_err()
+        && let Some(opened) = access.opened
+    {
+        crate::headless::finish_plan(Some(opened.source)).await;
     }
+    run
 }
 
 async fn assemble(
@@ -1044,7 +1047,7 @@ async fn assemble(
     }
     let used = checked_providers(&selection, &model, sidekick.as_ref()).map_err(stop)?;
     let opened = preparing.opened.as_ref();
-    let (keys, openai_key) = split_keys(&selection, opened, keys, &settings, &scanner);
+    let (keys, openai_key, source) = split_keys(&selection, opened, keys, &settings, &scanner);
     #[cfg(all(feature = "test-rig", debug_assertions))]
     let mut used = used;
     let mut providers = Providers::new();
@@ -1482,7 +1485,7 @@ async fn assemble(
     Ok(Launch {
         deps,
         cfg,
-        plan: None,
+        plan: source,
         openai_key,
         providers: fusor_tui::LeadProviders {
             keyed,
@@ -1697,13 +1700,15 @@ fn split_keys(
     keys: ProviderKeys,
     settings: &MergedSettings,
     scanner: &Arc<Scanner>,
-) -> (ProviderKeys, Option<KeyProvider>) {
-    if selection.uses_plan(ProviderId::OpenAi) {
-        selection.plan_keys(opened, keys, settings, scanner)
+) -> (ProviderKeys, Option<KeyProvider>, Option<PlanSource>) {
+    let source = opened.map(|o| o.source.clone());
+    let spare = key_provider(source.as_ref(), &keys, settings, scanner);
+    let keys = if selection.uses_plan(ProviderId::OpenAi) {
+        keys.without_openai()
     } else {
-        let spare = key_provider(None, &keys, settings, scanner);
-        (keys, spare)
-    }
+        keys
+    };
+    (keys, spare, source)
 }
 
 /// A launch without plan access must not keep another copy of the key.
@@ -2193,8 +2198,9 @@ pub(crate) mod tests {
         ] {
             let selection = scripted(record, true, &["gpt-6-luna"]);
             let (keys, scanner) = keys_and_scanner(&p);
-            let (keys, spare) = split_keys(&selection, opened, keys, &settings, &scanner);
+            let (keys, spare, selected) = split_keys(&selection, opened, keys, &settings, &scanner);
             assert_eq!(spare.is_some(), opened.is_some());
+            assert_eq!(selected.is_some(), opened.is_some());
             let direct = !selection.uses_plan(OpenAi);
             assert_eq!(keys.get(OpenAi), direct.then_some(SWITCH_KEY));
             assert_eq!(keys.available().contains(&OpenAi), direct);
@@ -2218,32 +2224,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn the_public_entry_points_are_closed() {
+    async fn only_the_selected_launch_builds_plan_access() {
         use std::os::unix::fs::DirBuilderExt;
 
-        assert!(crate::access::installed().is_none());
-        assert_eq!(fusor_store::SCHEMA_VERSION, 2);
-        let parse_error = |args: &[&str]| {
-            crate::Cli::try_parse_from(std::iter::once("fusor").chain(args.iter().copied()))
-                .err()
-                .expect("not a run")
+        use crate::Command::{Login, Logout};
+        assert!(access::installed().is_some());
+        assert_eq!(fusor_store::SCHEMA_VERSION, 3);
+        let parse = |argv: &[&str]| {
+            crate::Cli::try_parse_from(std::iter::once("fusor").chain(argv.iter().copied()))
         };
         assert_eq!(
-            parse_error(&["--help"]).to_string(),
+            parse(&["--help"]).err().unwrap().to_string(),
             include_str!("../tests/fixtures/closed-help.txt")
         );
-        for form in [
-            &["login"][..],
-            &["login", "--status"],
-            &["logout"],
-            &["logout", "--forget"],
-            &["--openai-auth", "chatgpt"],
-            &["--openai-auth", "api-key"],
+        for (login, logout, option) in [
+            (&["login"][..], &["logout"][..], false),
+            (&["login", "--status"], &["logout", "--forget"], true),
         ] {
-            assert_eq!(parse_error(form).exit_code(), 2, "{form:?}");
+            assert!(matches!(parse(login).unwrap().command, Some(Login(a)) if a.status == option));
+            assert!(
+                matches!(parse(logout).unwrap().command, Some(Logout(a)) if a.forget == option)
+            );
+        }
+        for form in [
+            &["--openai-auth", "apiKey"][..],
+            &["--openai-auth", "api-key", "login"],
+            &["logout", "--openai-auth", "chatgpt"],
+            &["login", "--device"],
+        ] {
+            assert_eq!(parse(form).err().unwrap().exit_code(), 2);
         }
 
-        // Even a sign-in that would stop plan launch leaves a real key launch alone.
         let f = Fixture::new();
         let dir = f.process().paths.fusor_dir;
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -2255,11 +2266,18 @@ pub(crate) mod tests {
         })
         .to_string();
         crate::credentials::write_whole(&file, ended.as_bytes(), 0o600).unwrap();
-        for mode in [LaunchMode::Interactive, LaunchMode::Print] {
+        let key_setting = r#"{"providers":{"openai":{"auth":"apiKey"}}}"#;
+        let project = f.repo_path().join(".fusor");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("settings.json"), key_setting).unwrap();
+        let process = || {
             let mut process = f.process();
             process
                 .env
                 .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            process
+        };
+        for mode in [LaunchMode::Interactive, LaunchMode::Print] {
             let flags = args(&[
                 "-p",
                 "hi",
@@ -2268,7 +2286,16 @@ pub(crate) mod tests {
                 "--model",
                 "openai:gpt-6-luna",
             ]);
-            let launch = prepare_in(process, &flags, mode).await.unwrap();
+            // A trusted folder's choice cannot override an ended sign-in.
+            assert_eq!(prepare_in(process(), &flags, mode).await.err(), Some(2));
+            let other = args(&["-p", "hi", "--trust", "--no-delegate"]);
+            let dormant = prepare_in(process(), &other, mode).await.unwrap();
+            let Launch { plan: blocked, .. } = dormant;
+            assert!(blocked.is_none() && dormant.openai_key.is_none());
+            assert!((dormant.providers.build)(ProviderId::OpenAi).is_err());
+            let mut flags = flags;
+            flags.openai_auth = args(&["--openai-auth", "api-key"]).openai_auth;
+            let launch = prepare_in(process(), &flags, mode).await.unwrap();
             assert_eq!(launch.deps.provider.id(), ProviderId::OpenAi);
             let Launch {
                 plan: source,
@@ -2278,14 +2305,10 @@ pub(crate) mod tests {
             assert!(source.is_none() && openai_key.is_none());
             assert_eq!(fs::read_to_string(&file).unwrap(), ended);
         }
-        let mut solo = f.process();
+        let mut solo = process();
         solo.env.remove("ANTHROPIC_API_KEY");
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"providers":{"openai":{"auth":"chatgpt"}}}"#,
-        )
-        .unwrap();
-        solo.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+        let settings = dir.join("settings.json");
+        fs::write(&settings, key_setting).unwrap();
         let flags = args(&["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"]);
         let keyed = prepare_in(solo, &flags, LaunchMode::Interactive)
             .await
@@ -2294,6 +2317,11 @@ pub(crate) mod tests {
             keyed.deps.provider.access(),
             fusor_provider::Access::Metered
         );
+        let mut forced = flags;
+        forced.openai_auth = args(&["--openai-auth", "chatgpt"]).openai_auth;
+        let run = prepare_in(process(), &forced, LaunchMode::Interactive).await;
+        assert_eq!(run.err(), Some(2));
+        assert_eq!(fs::read_to_string(settings).unwrap(), key_setting);
         assert_eq!(fs::read_to_string(&file).unwrap(), ended);
     }
 

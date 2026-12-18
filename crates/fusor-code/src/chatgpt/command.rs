@@ -185,7 +185,7 @@ impl<'a> Commands<'a> {
     }
 
     fn stored(&self, grant: SignedIn) -> Outcome {
-        let name = account(grant.email.as_deref(), Some(&grant.sub));
+        let name = account(grant.claims.email.as_deref(), Some(&grant.claims.sub));
         let mut text = format!("Signed in as {name}.");
         if self.home.auth == OpenAiAuthChoice::ApiKey {
             text.push('\n');
@@ -569,6 +569,77 @@ mod tests {
             browse(&page, browser).await;
         };
         tokio::join!(sign_in, browser).0
+    }
+
+    #[test]
+    fn login_status_leaves_a_schema_2_home_untouched() {
+        const CHILD: &str = "FUSOR_TEST_LOGIN_STATUS";
+        if env::var_os(CHILD).is_some() {
+            let Cli::Login(args) = parse("login --status") else {
+                unreachable!()
+            };
+            process::exit(args.run().into());
+        }
+        let home = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let dir = home.path().join(".fusor");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let root = dir.join("store.json");
+        let old = br#"{"schema":2}"#;
+        fs::write(&root, old).unwrap();
+        let child = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("FUSOR_HOME", &dir)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stdout).contains("ChatGPT sign-in: no record"));
+        assert_eq!(fs::read(root).unwrap(), old);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn fusor_login_opens_the_store_and_migrates_it() {
+        let (_home, launch, fake) = fixture().await;
+        let cmd = Commands::new(&launch);
+        let dir = &launch.paths.fusor_dir;
+        let root = dir.join("store.json");
+        let marker = || fs::read_to_string(&root).unwrap();
+        fs::write(&root, r#"{"schema":4}"#).unwrap();
+        let blocked = cmd
+            .run_login(args(), fake.client(), true, |_, _| panic!(), never)
+            .await;
+        assert_eq!(blocked.0, 1);
+        assert!(blocked.1.starts_with("fusor: session store schema 4"));
+        let discovery = "/.well-known/openid-configuration";
+        assert_eq!(fake.requests_to(discovery).await, 0);
+        assert_eq!(marker(), r#"{"schema":4}"#);
+        fs::write(&root, r#"{"schema":2}"#).unwrap();
+        assert_eq!(cmd.status().0, 0);
+        assert_eq!(marker(), r#"{"schema":2}"#);
+        let mut shown = false;
+        let show = |page: &str, _| {
+            assert!(page.lines().last().unwrap().starts_with(&fake.uri()));
+            assert_eq!(marker(), r#"{"schema":3}"#);
+            assert!(!store::path(dir).exists());
+            shown = true;
+            false
+        };
+        let stopped = cmd
+            .run_login(args(), fake.client(), true, show, never)
+            .await;
+        assert!(shown && stopped.0 == 1);
     }
 
     #[tokio::test]
