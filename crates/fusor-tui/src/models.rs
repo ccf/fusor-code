@@ -1019,7 +1019,13 @@ impl Warning {
             target,
             size: facts.size,
             tier,
-            estimate: price.and_then(|p| estimate(p, tier, facts.size)),
+            estimate: if target.provider == ProviderId::OpenAi
+                && ctl.openai_label() == crate::OpenAiLabel::Plan
+            {
+                None
+            } else {
+                price.and_then(|p| estimate(p, tier, facts.size))
+            },
             limit: price.and_then(|p| facts.too_large(target, p)),
             waiting: facts.waiting,
             waits: false,

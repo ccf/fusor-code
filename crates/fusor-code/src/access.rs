@@ -1,17 +1,17 @@
 //! OpenAI access for one launch. Selection uses only the person's inputs and
-//! the local sign-in snapshot. It never opens a provider or falls back on error.
+//! the local sign-in snapshot. Preparation checks the selected plan separately.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use fusor_config::{ConfigPaths, OpenAiAuthChoice, OpenAiSettings};
+use fusor_config::{ConfigPaths, MergedSettings, OpenAiAuthChoice, OpenAiSettings};
 use fusor_protocol::{ErrorClass, ModelRef, ProviderId, Timestamp};
 use fusor_provider::{Provider, ProviderError};
 use fusor_secrets::Scanner;
 
 use crate::headless::ProviderKeys;
-use crate::launch::OpenedPlan;
+use crate::launch::{self, KeyProvider, OpenedPlan};
 use crate::output::SignInFix;
 
 pub(crate) trait Backend: Send + Sync {
@@ -103,7 +103,17 @@ pub(crate) fn for_launch(
     scanner: &Scanner,
     home: impl FnOnce() -> OpenAiSettings,
 ) -> Result<Selection, String> {
-    let (settings, snapshot) = match installed() {
+    with_backend(paths, keys, scanner, home, installed().as_deref())
+}
+
+pub(crate) fn with_backend(
+    paths: &ConfigPaths,
+    keys: &ProviderKeys,
+    scanner: &Scanner,
+    home: impl FnOnce() -> OpenAiSettings,
+    backend: Option<&dyn Backend>,
+) -> Result<Selection, String> {
+    let (settings, snapshot) = match backend {
         None => (OpenAiSettings::default(), Ok(Snapshot::missing())),
         Some(b) => (home(), b.snapshot(&paths.fusor_dir, scanner)),
     };
@@ -117,6 +127,67 @@ pub(crate) fn for_launch(
 }
 
 impl Selection {
+    /// Failed checks stay on the selection for a later /model. Only hand
+    /// a checked client to launch, even when neither initial role is direct.
+    pub async fn open_checked(
+        &mut self,
+        backend: &dyn Backend,
+        dir: &Path,
+        scanner: &Arc<Scanner>,
+    ) -> Option<OpenedPlan> {
+        let sub = self.launch_sub()?;
+        let opened = match backend.open_plan(dir, scanner, sub, self.base_url_set) {
+            Ok(opened) => opened,
+            Err(reason) => {
+                self.models = Some(Err(reason));
+                return None;
+            }
+        };
+        self.check_models(opened.provider.as_ref(), scanner, || {
+            backend.snapshot(dir, scanner)?;
+            Ok(opened.source.sign_in_fix())
+        })
+        .await;
+        if matches!(self.models, Some(Ok(_))) {
+            Some(opened)
+        } else {
+            crate::headless::finish_plan(Some(opened.source)).await;
+            None
+        }
+    }
+
+    pub fn blocked_reason(&self) -> Option<String> {
+        self.local_stop()
+            .map(|stop| stop_text(stop, self.has_key))
+            .or_else(|| self.models.as_ref()?.as_ref().err().cloned())
+    }
+
+    /// Only the confirmed-answer hook may retain a direct key on a plan launch.
+    pub fn plan_keys(
+        &self,
+        opened: Option<&OpenedPlan>,
+        keys: ProviderKeys,
+        settings: &MergedSettings,
+        scanner: &Arc<Scanner>,
+    ) -> (ProviderKeys, Option<KeyProvider>) {
+        debug_assert!(self.uses_plan(ProviderId::OpenAi));
+        let spare = launch::key_provider(opened.map(|o| &o.source), &keys, settings, scanner);
+        (keys.without_openai(), spare)
+    }
+
+    pub fn label(&self) -> fusor_tui::OpenAiLabel {
+        use fusor_tui::OpenAiLabel::*;
+        match self.access {
+            Some(Access::ChatGpt) => Plan,
+            Some(Access::ApiKey)
+                if matches!(self.snapshot.state, SignIn::SignedIn | SignIn::Ended) =>
+            {
+                Key
+            }
+            _ => Plain,
+        }
+    }
+
     pub fn uses_plan(&self, provider: ProviderId) -> bool {
         provider == ProviderId::OpenAi && self.access == Some(Access::ChatGpt)
     }

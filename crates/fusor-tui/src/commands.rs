@@ -14,10 +14,10 @@ use fusor_provider::{Destination, Provider};
 use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::{ModeSwitch, Supervisor};
 
-use crate::TuiText;
 use crate::app::App;
 use crate::models::{PICKER_FLOOR, Picker, Warning};
 use crate::status::SANDBOX;
+use crate::{OpenAiLabel, TuiText};
 
 pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 
@@ -53,6 +53,15 @@ pub struct Controls {
 }
 
 impl Controls {
+    /// The confirmed session key overrides the launch choice, just as in `lead_provider`.
+    pub(crate) fn openai_label(&self) -> OpenAiLabel {
+        if self.openai_key.is_some() {
+            OpenAiLabel::Key
+        } else {
+            self.providers.openai_label
+        }
+    }
+
     fn lead_provider(&self, p: ProviderId) -> Result<Arc<dyn Provider>, String> {
         if p == ProviderId::OpenAi
             && let Some(key) = &self.openai_key
@@ -294,6 +303,13 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
         };
         return refuse(app, e);
     }
+    if next.provider == ProviderId::OpenAi
+        && !app.plan_prompt.key_chosen()
+        && let Some(check) = &ctl.providers.check_model
+        && let Err(why) = check(&next)
+    {
+        return refuse(app, why);
+    }
     if ctl.switch.prices().lookup_ref(&next).is_none() {
         return request_change(app, next, Change::Skipped);
     }
@@ -531,12 +547,12 @@ fn status(app: &mut App) {
     lines.push(SANDBOX.into());
     lines.push(format!(
         "code goes to: {}",
-        (ctl.text.destinations)(&ctl.model, ctl.sidekick.as_ref())
+        (ctl.text.destinations)(&ctl.model, ctl.sidekick.as_ref(), ctl.openai_label())
     ));
     if let Some(next) = waiting.filter(|m| Destination::of(m) != Destination::of(&ctl.model)) {
         lines.push(format!(
             "code will go to: {}",
-            (ctl.text.destinations)(&next, ctl.sidekick.as_ref())
+            (ctl.text.destinations)(&next, ctl.sidekick.as_ref(), ctl.openai_label())
         ));
     }
     lines.extend(crate::plan_prompt::status_lines(app));

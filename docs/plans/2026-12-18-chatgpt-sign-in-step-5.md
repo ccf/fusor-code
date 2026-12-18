@@ -917,6 +917,7 @@ key. Close older copies before upgrading. Logout does not downgrade.
    Retain the issuer and origin guards. Update the old `key_provider(None,`
    condition in the confirmed-answer test to require the source-aware
    call. Keep its private hook and sole confirmed switch assertions.
+   The rewritten guard must count `key_provider(` across all of `fusor-code/src/` outside `chatgpt/`.
 4. Remove the temporary allowances, including the one on `mod chatgpt`.
    Drop unused `Listener::wait`. Move test-only `refresh::refresh` and
    `TokenError::is_transient` into the existing trailing test modules

@@ -3055,11 +3055,174 @@ fn check_record(e: &Env, c: &Chat<TestBackend>, asked: bool, dollars: Option<Dec
 
 const TO_LUNA: &str = "/model openai:gpt-6-luna";
 
+#[tokio::test]
+async fn a_key_change_keeps_the_warning_and_estimate() {
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    l.deps.provider = Arc::new(FakeProvider::new(vec![warning_turn()]));
+    l.providers.add_fake(Arc::new(
+        FakeProvider::new(vec![end("second")]).with_id(OpenAi),
+    ));
+    let mut c = answered(l).await;
+    c.send(TO_LUNA);
+    c.app.pause();
+    assert_eq!(
+        rendered(&c.app, 80, 10),
+        [
+            "Change the lead to GPT-6 Luna?",
+            "GPT-6 Luna may have no cache here: its first request may re-read everything.",
+            "",
+            "  History    30,021 tokens at $0.25 per million (12h cache write)",
+            "  Estimate   under $0.01 at this size; more if this turn adds to it",
+            "  When       at the start of the next turn",
+            SENT_TO_LUNA,
+            WARNING[7],
+            "",
+            WARNING[9],
+        ]
+    );
+    confirm(&mut c);
+    assert!(c.app.status_line().contains("GPT-6 Luna next turn"));
+    c.send("second");
+    c.idle().await;
+    assert!(e.store.read_log(&c.id).unwrap().iter().any(|r| matches!(
+        &r.event, LogEvent::ModelSwitch { to, confirmed: true, estimate_usd: Some(d), .. }
+        if *to == model(OpenAi, LUNA) && *d == Decimal::new(750525, 8)
+    )));
+    c.quit().await;
+}
+
 fn confirm(c: &mut Chat<TestBackend>) {
     assert!(c.app.warning.is_some());
     c.app.pause();
     press(c, KeyCode::Enter);
     assert!(c.app.warning.is_none());
+}
+
+#[tokio::test]
+async fn a_plan_refusal_applies_to_typed_and_picked_direct_models() {
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    l.providers.openai_label = crate::OpenAiLabel::Plan;
+    l.providers.check_model = Some(Arc::new(|_| Err("not listed".into())));
+    let mut c = chat(l);
+    c.send(TO_LUNA);
+    assert_eq!(c.app.notice.as_deref(), Some("not switched: not listed"));
+    c.send("/model");
+    for _ in 0..4 {
+        press(&mut c, KeyCode::Down);
+    }
+    press(&mut c, KeyCode::Enter);
+    assert_eq!(
+        c.app.picker.as_ref().unwrap().refusal.as_deref(),
+        Some("not switched: not listed")
+    );
+    assert!(c.app.warning.is_none() && c.app.ctl.as_ref().unwrap().waiting().is_none());
+    press(&mut c, KeyCode::Esc);
+    c.send("/model openrouter:openai/gpt-6-luna");
+    assert!(
+        c.live_region()
+            .contains("OpenAI through OpenRouter as well, from the next turn")
+    );
+    press(&mut c, KeyCode::Esc);
+    c.quit().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn switching_from_the_plan_to_anthropic_shows_and_records_the_estimate() {
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    l.cfg.model = model(OpenAi, LUNA);
+    l.deps.provider = Arc::new(
+        FakeProvider::new(vec![warning_turn()])
+            .with_id(OpenAi)
+            .on_plan(),
+    );
+    l.providers.openai_label = crate::OpenAiLabel::Plan;
+    l.providers
+        .add_fake(Arc::new(FakeProvider::new(vec![end("second")])));
+    let mut c = answered(l).await;
+    c.send(CHANGE);
+    assert!(
+        c.live_region()
+            .contains("Estimate   about $0.12 at this size")
+    );
+    confirm(&mut c);
+    c.send("second");
+    c.idle().await;
+    check_record(&e, &c, true, Some(Decimal::new(120_084, 6)));
+    c.quit().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn the_destinations_line_names_the_access() {
+    use KeyCode::{Char, Enter, Tab};
+    use fusor_protocol::{journal::PlanCause::PlanLimit, task::TaskId};
+    for paid in [false, true] {
+        let e = env();
+        let mut l = wide_launch(&e, &ALL);
+        l.deps.provider = Arc::new(FakeProvider::new(vec![warning_turn()]));
+        l.providers.add_fake(Arc::new(
+            FakeProvider::new(vec![end("plan")])
+                .with_id(OpenAi)
+                .on_plan(),
+        ));
+        l.providers.openai_label = crate::OpenAiLabel::Plan;
+        l.providers.check_model = Some(Arc::new(move |m| {
+            assert!(!paid);
+            assert_eq!(*m, model(OpenAi, LUNA));
+            Ok(())
+        }));
+        l.plan_hooks = Some(crate::PlanHooks::new(
+            Arc::new(|| None),
+            Some(Arc::new(|| {
+                Ok(Arc::new(
+                    FakeProvider::new(vec![end("paid")]).with_id(OpenAi),
+                ))
+            })),
+        ));
+        l.text.destinations = |lead, _, label| format!("{lead} via {label:?}");
+        let mut c = answered(l).await;
+        if paid {
+            c.app.on_plan_stops(fusor_supervisor::PlanStops {
+                seq: 1,
+                stops: vec![(TaskId(1), PlanLimit)],
+                ..Default::default()
+            });
+            for key in [Tab, Char('k'), Char('y'), Enter] {
+                c.app.pause();
+                press(&mut c, key);
+            }
+            assert!(c.app.plan_prompt.key_chosen());
+        }
+        c.send(TO_LUNA);
+        assert!(c.app.ctl.as_ref().unwrap().plan_provider.is_none());
+        let warning = c.live_region();
+        assert!(warning.contains(SENT_TO_LUNA));
+        assert_eq!(warning.contains("cost unknown"), !paid);
+        assert_eq!(warning.contains('$'), paid);
+        confirm(&mut c);
+        let label = if paid { "Key" } else { "Plan" };
+        c.send("/status");
+        assert!(has(
+            &c.committed(),
+            &format!("code will go to: openai:{LUNA} via {label}")
+        ));
+        c.send("next");
+        c.idle().await;
+        c.send("/status");
+        assert!(has(
+            &c.committed(),
+            &format!("code goes to: openai:{LUNA} via {label}")
+        ));
+        assert!(e.store.read_log(&c.id).unwrap().iter().any(|r| matches!(
+            &r.event, LogEvent::ModelSwitch { confirmed: true, estimate_usd, .. }
+            if *estimate_usd == paid.then_some(Decimal::new(750525, 8))
+        )));
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

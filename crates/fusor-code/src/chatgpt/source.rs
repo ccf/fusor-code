@@ -596,8 +596,671 @@ mod tests {
         }
     }
 
+    use crate::access::{self, Backend};
+    use crate::chatgpt::bridge::Bridge;
+    use crate::launch::{self, LaunchMode, OpenedPlan, tests::Fixture};
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct Local {
+        f: Fixture,
+        r: Rig,
+        responses: FakeResponses,
+        opened: Mutex<Option<OpenedPlan>>,
+        scanner: Mutex<Option<Arc<Scanner>>>,
+    }
+
+    impl OpenedPlan {
+        pub(crate) async fn for_key_test() -> Self {
+            let r = Rig::start(IN_DATE).await;
+            let provider = r.provider(&FakeResponses::start().await);
+            Self {
+                provider,
+                source: r.source,
+            }
+        }
+    }
+
+    impl Backend for Local {
+        fn snapshot(&self, dir: &Path, scanner: &Scanner) -> Result<access::Snapshot, String> {
+            Bridge.snapshot(dir, scanner)
+        }
+
+        fn open_plan(
+            &self,
+            dir: &Path,
+            scanner: &Arc<Scanner>,
+            sub: &str,
+            base: bool,
+        ) -> Result<OpenedPlan, String> {
+            assert!(dir.join("store.json").is_file() && !base && sub == SUB);
+            assert!(
+                self.scanner
+                    .lock()
+                    .unwrap()
+                    .replace(scanner.clone())
+                    .is_none()
+            );
+            let source = PlanSource::new(dir, Arc::new(self.r.fake.client()), scanner, sub);
+            let (provider, source) = wrap(source, scanner, |s| {
+                OpenAiProvider::plan_at_loopback(self.responses.uri().parse().unwrap(), s)
+            });
+            *self.opened.lock().unwrap() = Some(OpenedPlan {
+                provider: provider.clone(),
+                source: source.clone(),
+            });
+            Ok(OpenedPlan { provider, source })
+        }
+    }
+
+    const MODEL: &str = "openai:gpt-6-luna";
+    const SPARE: &str = "fake-environment-key";
+    impl Local {
+        async fn new() -> Self {
+            let responses = FakeResponses::start().await;
+            responses
+                .models(json!({"data":[{"id":"gpt-6-luna"}]}))
+                .await;
+            Self {
+                f: Fixture::new(),
+                r: Rig::start(IN_DATE).await,
+                responses,
+                opened: Mutex::default(),
+                scanner: Mutex::default(),
+            }
+        }
+
+        fn process(&self) -> crate::Launch {
+            let mut p = self.f.process();
+            p.paths.fusor_dir = self.r.dir.path().into();
+            p.env.insert("OPENAI_API_KEY".into(), SPARE.into());
+            p
+        }
+
+        async fn run(
+            &self,
+            flags: &[&str],
+            resume: Option<fusor_store::SessionId>,
+        ) -> Result<(launch::Launch, Option<PlanSource>), u8> {
+            self.prepare(self.process(), flags, resume, None).await
+        }
+
+        async fn prepare(
+            &self,
+            p: crate::Launch,
+            flags: &[&str],
+            resume: Option<fusor_store::SessionId>,
+            mut asker: Option<crate::prechat::Asker<'_>>,
+        ) -> Result<(launch::Launch, Option<PlanSource>), u8> {
+            use clap::Parser;
+            let args = crate::Cli::parse_from(
+                ["fusor", "--trust"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .run;
+            let kind = if args.print.is_some() {
+                LaunchMode::Print
+            } else {
+                LaunchMode::Interactive
+            };
+            self.scanner.lock().unwrap().take();
+            self.opened.lock().unwrap().take();
+            if let Some(a) = &mut asker {
+                a.pre.folder = Some(crate::first_run::unattended(&p, &args)?);
+            }
+            launch::prepare_access(
+                p,
+                &args,
+                kind,
+                resume,
+                asker,
+                |p, s, k, scanner| {
+                    access::with_backend(&p.paths, k, scanner, || s.openai_settings(), Some(self))
+                },
+                Some(self),
+            )
+            .await
+        }
+    }
+
+    fn clean(text: &str) {
+        for token in [OLD_ACCESS, OLD_REFRESH, ACCESS, REFRESH, SPARE] {
+            assert!(!text.contains(token));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_preparation_drains_the_checked_source() {
+        let b = Local::new().await;
+        b.r.write(&signed_in(DUE));
+        // The old token still serves the list after a failed early rotation.
+        // Hold the revocation until the unlisted model has closed the source.
+        let tmp = store::tmp_path(b.r.dir.path());
+        b.r.fake
+            .token_answer_after(move || fs::create_dir(&tmp).unwrap(), b.r.grant())
+            .await;
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let (tx, mut arrived) = tokio::sync::mpsc::channel(1);
+        b.r.fake
+            .revocation_answer_after(
+                move || {
+                    tx.try_send(()).unwrap();
+                    wait.lock().unwrap().recv_timeout(WAIT).unwrap();
+                },
+                200,
+            )
+            .await;
+        let launch = b.run(&["--no-delegate", "--model", "openai:not-listed"], None);
+        let tail = async {
+            arrived.recv().await.unwrap();
+            let source = b.opened.lock().unwrap().as_ref().unwrap().source.clone();
+            while !source.0.tasks().closed {
+                tokio::task::yield_now().await;
+            }
+            sent(&b.responses, &[OLD_ACCESS]).await;
+            release.send(()).unwrap();
+        };
+        timeout(WAIT, async {
+            let mut launch = std::pin::pin!(launch);
+            tokio::select! {
+                _ = &mut launch => panic!("returned before the refresh finished"),
+                () = tail => assert_eq!(launch.await.err(), Some(2)),
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_chat_prepares_a_later_plan_lead_and_a_failure_cannot_recover_a_key() {
+        use ProviderId::OpenAi;
+        let mut b = Local::new().await;
+        let (print, source) = b
+            .run(&["-p", "hello", "--no-delegate"], None)
+            .await
+            .unwrap();
+        assert!(source.is_none() && print.openai_key.is_none());
+        assert!((print.providers.build)(OpenAi).is_err());
+        assert!(b.responses.bodies().await.is_empty());
+        assert_eq!(
+            b.run(
+                &[
+                    "-p",
+                    "hi",
+                    "--land",
+                    "hold",
+                    "--model",
+                    MODEL,
+                    "--sidekick-model",
+                    "bogus:no-such-provider"
+                ],
+                None
+            )
+            .await
+            .err(),
+            Some(2)
+        );
+        sent(&b.responses, &[OLD_ACCESS]).await;
+        let (chat, source) = b.run(&["--no-delegate"], None).await.unwrap();
+        assert_eq!(chat.providers.openai_label, fusor_tui::OpenAiLabel::Plan);
+        let check = chat
+            .providers
+            .check_model
+            .as_ref()
+            .expect("plan model check");
+        let mut model = fusor_protocol::ModelRef {
+            provider: OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        check(&model).unwrap();
+        model.model = "gpt-6-sol".into();
+        assert_eq!(
+            check(&model).unwrap_err(),
+            "Your ChatGPT plan does not list lead gpt-6-sol. Available models: gpt-6-luna."
+        );
+        let client = (chat.providers.build)(OpenAi).unwrap();
+        assert_eq!(client.access(), fusor_provider::Access::Plan);
+        assert!(Arc::ptr_eq(
+            &client,
+            &(chat.providers.build)(OpenAi).unwrap()
+        ));
+        assert_eq!(chat.first_run.notes, launch::PLAN_NOTICES);
+        assert!(source.unwrap().drain(WAIT).await);
+        b.r.write(&without_plan());
+        let (blocked, source) = b.run(&["--no-delegate"], None).await.unwrap();
+        assert!(source.is_none() && blocked.openai_key.is_none());
+        assert!(!blocked.providers.keyed.contains(&OpenAi));
+        assert_eq!(
+            (blocked.providers.build)(OpenAi).err().unwrap(),
+            access::stop_text(access::Stop::NoUsage, true)
+        );
+        sent(&b.responses, &[OLD_ACCESS, OLD_ACCESS]).await;
+        b.r.write(&signed_in(IN_DATE));
+        b.responses = FakeResponses::start().await;
+        let (failed, source) = b.run(&["--no-delegate"], None).await.unwrap();
+        assert!(source.is_none() && failed.openai_key.is_none());
+        let why = (failed.providers.build)(OpenAi).err().unwrap();
+        assert!(why.contains("Could not check the ChatGPT plan model list"));
+        assert!(
+            b.opened
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .source
+                .0
+                .tasks()
+                .closed
+        );
+        sent(&b.responses, &[OLD_ACCESS]).await;
+    }
+
+    #[tokio::test]
+    async fn print_checks_the_solo_candidate_before_suggesting_it() {
+        let b = Local::new().await;
+        let mut p = b.process();
+        p.env.remove("ANTHROPIC_API_KEY");
+        p.env.remove("OPENAI_API_KEY");
+        let run = b
+            .prepare(p, &["-p", "hi", "--no-delegate"], None, None)
+            .await;
+        assert_eq!(run.err(), Some(2));
+        sent(&b.responses, &[OLD_ACCESS]).await;
+        let opened = b.opened.lock().unwrap().take().unwrap();
+        assert!(opened.source.0.tasks().closed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_tool_environment_carries_a_token() {
+        let b = Local::new().await;
+        let p = b.process();
+        // Write the child's own argv and environment before log redaction.
+        fs::write(
+            p.paths.cwd.join("probe.sh"),
+            r#"
+{ printf 'argv=<%s>\n' "$0" "$@"; env; } > "$HOME/probe-$1"
+if [ "$1" = after ]; then echo fixed > README.md; fi
+"#,
+        )
+        .unwrap();
+        fs::write(
+            p.paths.fusor_dir.join("settings.json"),
+            r#"{"permissions":{"allow":["Bash(sh probe.sh *)"]}}"#,
+        )
+        .unwrap();
+        let call = |id, name, args: serde_json::Value| {
+            let item = json!({"type":"response.output_item.done","output_index":0,"item":{
+                "type":"function_call","name":name,"call_id":id,"arguments":args.to_string()}});
+            let end = json!({"type":"response.completed","response":{"usage":{}}});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("data: {item}\n\ndata: {end}\n\n"),
+                "text/event-stream",
+            )
+        };
+        let bash = |arg| call(arg, "Bash", json!({"command":format!("sh probe.sh {arg}")}));
+        let report =
+            json!({"claimed_status":"done","findings":[],"open_questions":[],"notes":"done"});
+        // Reject the request between the two commands to force a real rotation.
+        b.responses
+            .answers(vec![
+                bash("before"),
+                ResponseTemplate::new(401),
+                bash("after"),
+                call("report", "Report", report),
+            ])
+            .await;
+        b.r.fake.token_answers(vec![b.r.grant()]).await;
+
+        // In print mode only the default sidekick needs the plan list.
+        let (run, source) = b.run(&["-p", "hi", "--land", "hold"], None).await.unwrap();
+        assert_eq!(run.deps.provider.id(), ProviderId::Anthropic);
+        assert_eq!(run.deps.provider.access(), fusor_provider::Access::Metered);
+        assert_eq!(run.sidekick.as_ref().unwrap().to_string(), MODEL);
+        assert!(run.openai_key.is_some());
+        sent(&b.responses, &[OLD_ACCESS]).await;
+        let sup = run.sup.as_ref().unwrap();
+        let ctx = fusor_tools::ToolCtx::new(
+            p.paths.cwd,
+            p.paths.home.clone(),
+            p.paths.fusor_dir,
+            run.store.clone(),
+            run.deps.session.as_ref().unwrap().lock().clone(),
+            run.cancel.clone(),
+        )
+        .with_parent_env(p.env);
+        let brief = json!({"kind":"edit","goal":"fix README.md","files":["README.md"],
+            "constraints":[],"may_edit_tests":false,"capabilities":{},"budget":{"usd_cents":100,"wall_clock_s":60},
+            "acceptance":[{"command":"sh probe.sh gate","timeout_s":30}]});
+        for (name, input) in [
+            ("Bash", json!({"command":"sh probe.sh lead"})),
+            ("Plan", json!({"action":"add","text":"fix README.md"})),
+            (
+                "Delegate",
+                json!({"action":"start","step":"s1","brief":brief}),
+            ),
+        ] {
+            let out = run.deps.tools.get(name).unwrap().call(input, &ctx).await;
+            assert!(!out.is_error, "{}", out.content);
+        }
+        let inbox = run.deps.inbox.as_ref().unwrap();
+        timeout(
+            Duration::from_secs(30),
+            inbox.wait(fusor_agent::Pause::EndTurn, &run.cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(sup.task_rows()[0].on_plan);
+        sup.end_run(fusor_supervisor::RunEnd::Quit).await;
+        assert!(source.unwrap().drain(WAIT).await);
+        b.r.rotated();
+        assert_eq!(b.r.refreshes().await, 1);
+        sent(
+            &b.responses,
+            &[OLD_ACCESS, OLD_ACCESS, OLD_ACCESS, ACCESS, ACCESS],
+        )
+        .await;
+        for (arg, mark) in [
+            ("lead", ""),
+            ("before", "t1"),
+            ("after", "t1"),
+            ("gate", "g"),
+        ] {
+            let raw = fs::read_to_string(p.paths.home.join(format!("probe-{arg}"))).unwrap();
+            clean(&raw);
+            assert!(raw.starts_with(&format!("argv=<probe.sh>\nargv=<{arg}>\n")));
+            assert!(raw.lines().any(|l| l.starts_with("PATH=")));
+            if !mark.is_empty() {
+                assert!(raw.contains(&format!("FUSOR_TASK={}/{mark}", sup.session_id())));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn later_chats_keep_plan_notices_in_the_transcript_only() {
+        use crate::prechat::{Asker, Prechat};
+        use std::process::{Command, Stdio};
+        // Prechat takes its saved terminal settings from stdin.
+        const CHILD: &str = "FUSOR_TEST_CHAT_NOTICES";
+        if std::env::var_os(CHILD).is_none() {
+            let mut script = Command::new("script");
+            let run = r#"exec "$TEST_EXE" --exact "$FUSOR_TEST_CHAT_NOTICES" --nocapture"#;
+            #[cfg(target_os = "macos")]
+            script.args(["-q", "/dev/null", "sh", "-c", run]);
+            #[cfg(target_os = "linux")]
+            script.args(["-qec", run, "/dev/null"]);
+            let mut child = script
+                .env("SHELL", "/bin/sh")
+                .env("TEST_EXE", std::env::current_exe().unwrap())
+                .env(CHILD, std::thread::current().name().unwrap())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _input = child.stdin.take();
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            let (first, later) = text.split_once("first chat done").expect("first chat");
+            assert!(
+                out.status.success() && later.contains("later chats done"),
+                "{text}"
+            );
+            for line in launch::PLAN_NOTICES {
+                assert_eq!(first.matches(&format!("fusor: {line}")).count(), 1);
+                assert!(!later.contains(line), "{later}");
+            }
+            return;
+        }
+        let b = Local::new().await;
+        let mut pre = Prechat::new().unwrap();
+        let mut input = fusor_tui::Input::default();
+        let mut first = None;
+        for chat in 0..3 {
+            let asker = Asker {
+                pre: &mut pre,
+                input: &mut input,
+            };
+            let resume = if chat == 2 { first } else { None };
+            let (run, source) = b
+                .prepare(
+                    b.process(),
+                    &["--no-delegate", "--model", MODEL],
+                    resume,
+                    Some(asker),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run.first_run.notes, launch::PLAN_NOTICES);
+            assert_eq!(run.resumed, chat == 2);
+            crate::headless::finish_plan(source).await;
+            if chat == 0 {
+                first = Some(*run.deps.session.as_ref().unwrap().id());
+                println!("first chat done");
+            }
+            pre.first_chat = false;
+        }
+        println!("later chats done");
+    }
+
+    #[tokio::test]
+    async fn an_unattended_run_does_not_mark_the_notice_shown() {
+        use crate::headless::{OutputFormat, drive, finish_plan};
+        const CHILD: &str = "FUSOR_TEST_NOTICES";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "chatgpt::source::tests::an_unattended_run_does_not_mark_the_notice_shown",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            clean(&err);
+            clean(&stdout);
+            assert!(out.status.success(), "{err}");
+            for line in launch::PLAN_NOTICES {
+                assert_eq!(err.matches(&format!("fusor: {line}\n")).count(), 4);
+                assert!(!stdout.contains(line));
+            }
+            assert_eq!(
+                err.matches("fusor: sending code to openai (lead gpt-6-luna, ChatGPT plan)")
+                    .count(),
+                4
+            );
+            let results: Vec<_> = stdout.lines().filter(|s| s.starts_with('{')).collect();
+            assert_eq!(results.len(), 4, "{stdout}");
+            assert!(results.iter().all(|s| !s.contains("notice")));
+            return;
+        }
+        let b = Local::new().await;
+        b.responses
+            .answers(vec![FakeResponses::completed(); 4])
+            .await;
+        for notice_shown in [false, true] {
+            b.r.write(&Record {
+                notice_shown,
+                ..signed_in(IN_DATE)
+            });
+            let before = b.r.bytes();
+            for _ in 0..2 {
+                let (run, source) = b
+                    .run(&["-p", "hello", "--model", MODEL, "--no-delegate"], None)
+                    .await
+                    .unwrap();
+                let store = run.store.clone();
+                let id = *run.deps.session.as_ref().unwrap().id();
+                let code = drive(run, OutputFormat::Json).await;
+                finish_plan(source).await;
+                assert_eq!(code, 0);
+                assert!(before == b.r.bytes());
+                let log = fs::read_to_string(store.log_path(&id)).unwrap();
+                clean(&log);
+                assert!(!log.contains("ChatGPT plan turns"));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_plan_client_serves_the_list_both_roles_and_the_picker() {
+        use fusor_provider::Access;
+        let b = Local::new().await;
+        let limit = ResponseTemplate::new(429)
+            .set_body_json(json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}}));
+        b.responses
+            .answers(vec![FakeResponses::completed(), limit.clone(), limit])
+            .await;
+        b.r.fake.token_answers(vec![b.r.grant()]).await;
+        let mut resume = None;
+        for restarted in [false, true] {
+            let (run, source) = b
+                .run(&["--model", MODEL, "--sidekick-model", MODEL], resume)
+                .await
+                .unwrap();
+            let source = source.unwrap();
+            assert_eq!(run.first_run.notes, launch::PLAN_NOTICES);
+            let opened = b.opened.lock().unwrap().take().unwrap();
+            assert!(Arc::ptr_eq(&source.0, &opened.source.0));
+            assert!(!source.0.tasks().closed);
+            let scanner = run.deps.scanner.as_ref().unwrap();
+            assert!(Arc::ptr_eq(
+                scanner,
+                b.scanner.lock().unwrap().as_ref().unwrap()
+            ));
+            assert!(run.openai_key.is_some() && run.providers.keyed.contains(&ProviderId::OpenAi));
+            for client in [
+                run.deps.provider.clone(),
+                (run.providers.build)(ProviderId::OpenAi).unwrap(),
+            ] {
+                assert!(Arc::ptr_eq(&client, &opened.provider));
+                assert_eq!(client.access(), Access::Plan);
+            }
+            let lead = run.deps.session.as_ref().unwrap();
+            let id = *lead.id();
+            let sup = run.sup.as_ref().unwrap();
+            if !restarted {
+                sent(&b.responses, &[OLD_ACCESS]).await;
+                b.r.write(&signed_in(DUE));
+                complete(run.deps.provider.as_ref()).await.unwrap();
+                b.r.rotated();
+                for secret in [OLD_ACCESS, OLD_REFRESH, ACCESS, REFRESH, SPARE] {
+                    assert!(!scanner.known_hits(secret).is_empty());
+                    assert!(sup.human_message(secret).is_err());
+                }
+                let ctx = fusor_tools::ToolCtx::new(
+                    run.deps.cwd.clone(),
+                    b.f.process().paths.home,
+                    b.r.dir.path().into(),
+                    run.store.clone(),
+                    lead.lock().clone(),
+                    run.cancel.clone(),
+                );
+                let brief = json!({"kind":"query","goal":"Read README.md","files":["README.md"],
+                    "constraints":[],"acceptance":[],"may_edit_tests":false,"capabilities":{},
+                    "budget":{"usd_cents":100,"wall_clock_s":60}});
+                for (name, input) in [
+                    ("Plan", json!({"action":"add","text":"Read README.md"})),
+                    (
+                        "Delegate",
+                        json!({"action":"start","step":"s1","brief":brief}),
+                    ),
+                ] {
+                    let out = run.deps.tools.get(name).unwrap().call(input, &ctx).await;
+                    assert!(!out.is_error, "{}", out.content);
+                }
+            }
+            let inbox = run.deps.inbox.as_ref().unwrap();
+            timeout(
+                Duration::from_secs(30),
+                inbox.wait(fusor_agent::Pause::EndTurn, &run.cancel),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let row = &sup.task_rows()[0];
+            assert!(row.on_plan && row.paused == Some(ErrorClass::PlanLimit));
+            if !restarted {
+                sent(&b.responses, &[OLD_ACCESS, ACCESS, ACCESS]).await;
+            }
+            sup.end_run(fusor_supervisor::RunEnd::Quit).await;
+            if restarted {
+                b.r.write(&other_account());
+                paused(&complete(opened.provider.as_ref()).await.unwrap_err());
+            }
+            assert!(source.drain(WAIT).await);
+            let store = run.store.clone();
+            drop(run);
+            launch::tests::wait_for_lead_lock(&store, &id).await;
+            clean(&format!("{:?}", store.read_journal(&id).unwrap()));
+            for child in store.children(&id).unwrap().ids {
+                clean(&fs::read_to_string(store.log_path(&child)).unwrap());
+            }
+            resume = Some(id);
+        }
+        assert_eq!(b.r.refreshes().await, 1);
+        sent(&b.responses, &[OLD_ACCESS, ACCESS, ACCESS, ACCESS, ACCESS]).await;
+        for body in b.responses.bodies().await {
+            clean(&String::from_utf8_lossy(&body));
+        }
+    }
+
     fn token(result: Result<SecretString, PlanStop>, expected: &str) {
         assert!(result.unwrap().expose_secret() == expected);
+    }
+
+    #[tokio::test]
+    async fn a_record_is_learned_before_the_first_input_or_request() {
+        use crate::access::{Access, Backend, select};
+        use crate::chatgpt::bridge::Bridge;
+        use fusor_agent::check_input;
+        let r = Rig::start(IN_DATE).await;
+        let responses = FakeResponses::start().await;
+        for choice in [None, Some(Access::ApiKey)] {
+            for record in [signed_in(IN_DATE), without_plan()] {
+                r.write(&record);
+                let scanner = Arc::new(Scanner::empty());
+                let snapshot = Bridge.snapshot(r.dir.path(), &scanner);
+                let selection = select(choice, Default::default(), snapshot, true).unwrap();
+                let inner: Arc<dyn Provider> = if selection.uses_plan(ProviderId::OpenAi) {
+                    r.provider(&responses)
+                } else {
+                    Arc::new(OpenAiProvider::new(
+                        responses.uri().parse().unwrap(),
+                        "fake-key".into(),
+                    ))
+                };
+                let lead = ScanningProvider {
+                    inner,
+                    scanner: scanner.clone(),
+                };
+                let sidekick = ScanningProvider {
+                    inner: lead.inner.clone(),
+                    scanner: scanner.clone(),
+                };
+                for (value, kind) in [
+                    (OLD_ACCESS, "chatgpt access token"),
+                    (OLD_REFRESH, "chatgpt refresh token"),
+                ] {
+                    assert!(check_input(&scanner, value).is_err());
+                    let mut req = request();
+                    req.system.push(SystemBlock {
+                        text: value.into(),
+                        cache: false,
+                    });
+                    for role in [&lead, &sidekick] {
+                        let err = role.stream(&req).await.err().unwrap();
+                        assert!(err.class == ErrorClass::Invalid && err.message.contains(kind));
+                        assert!(!err.message.contains(value));
+                    }
+                }
+            }
+        }
+        assert!(responses.bodies().await.is_empty());
+        r.no_requests().await;
     }
 
     #[tokio::test]

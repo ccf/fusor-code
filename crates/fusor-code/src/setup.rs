@@ -22,7 +22,7 @@ use crate::credentials::{self, CredentialsError, Keys};
 use crate::defaults::{NotSaved, write_models};
 use crate::headless::{built, destinations, key_var};
 use crate::launch::build_provider;
-use crate::{Launch, exit, output, stats};
+use crate::{Launch, access, exit, output, stats};
 
 /// The providers setup asks about, in order.
 const PROVIDERS: [ProviderId; 3] = [
@@ -356,6 +356,28 @@ pub(crate) fn key_step(
     outcome
 }
 
+/// Setup tests keys, but a direct role may use the plan at the next launch.
+/// Project that choice once, without opening a client or fetching the list.
+fn projected_destinations(
+    lead: &ModelRef,
+    sidekick: &ModelRef,
+    select: impl FnOnce() -> Result<access::Selection, String>,
+) -> Result<String, String> {
+    let label = if [lead, sidekick]
+        .iter()
+        .any(|m| m.provider == ProviderId::OpenAi)
+    {
+        let selection = select()?;
+        if let Some(stop) = selection.local_stop() {
+            return Err(access::stop_text(stop, selection.has_key));
+        }
+        selection.label()
+    } else {
+        fusor_tui::OpenAiLabel::Plain
+    };
+    Ok(destinations(lead, Some(sidekick), label))
+}
+
 pub fn run(non_interactive: bool) -> u8 {
     let launch = match Launch::here() {
         Ok(l) => l,
@@ -571,6 +593,23 @@ pub fn run(non_interactive: bool) -> u8 {
     };
     let (lead, write_lead) = resolve(0, "lead");
     let (sidekick, write_sidekick) = resolve(1, "sidekick");
+    let project = || {
+        // Include keys just saved. The key step already reported any read error.
+        let saved = access::installed()
+            .and_then(|_| credentials::load(fusor_dir).ok())
+            .unwrap_or(stored);
+        let keys = crate::headless::provider_keys(&launch.env, &saved);
+        access::for_launch(paths, &keys, &fusor_secrets::Scanner::empty(), || {
+            settings.openai_settings()
+        })
+    };
+    let where_to = match projected_destinations(&lead, &sidekick, project) {
+        Ok(line) => line,
+        Err(reason) => {
+            eprintln!("fusor: {reason}");
+            return exit::FAILED;
+        }
+    };
     if !moves.is_empty() {
         let agreed = !non_interactive && {
             for (saved, _) in &moves {
@@ -587,9 +626,8 @@ pub fn run(non_interactive: bool) -> u8 {
                 .map(|(saved, new)| format!("the {} with {new}", saved.role))
                 .collect();
             confirm(&format!(
-                "Replace {}? Code would then go to: {}. [y/N] ",
-                changes.join(" and "),
-                destinations(&lead, Some(&sidekick))
+                "Replace {}? Code would then go to: {where_to}. [y/N] ",
+                changes.join(" and ")
             ))
         };
         if !agreed {
@@ -694,7 +732,7 @@ pub fn run(non_interactive: bool) -> u8 {
     }
 
     // Say where code goes.
-    println!("Code goes to: {}", destinations(&lead, Some(&sidekick)));
+    println!("Code goes to: {where_to}");
     match prices {
         Ok(prices) => {
             println!("Prices: {}", stats::prices_as_of(&prices));
@@ -829,6 +867,42 @@ fn confirm(question: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_destinations_line_names_the_access() {
+        use crate::access::{Access, Snapshot, select, tests::signed_in};
+
+        let lead = ModelRef {
+            provider: ProviderId::Anthropic,
+            model: "claude-opus-5-5".into(),
+        };
+        let direct = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        let show = |choice, snapshot| {
+            projected_destinations(&lead, &direct, || {
+                Ok(select(choice, Default::default(), Ok(snapshot), true).unwrap())
+            })
+        };
+        for (choice, snapshot, suffix) in [
+            (None, Snapshot::missing(), ""),
+            (None, signed_in(), ", ChatGPT plan"),
+            (Some(Access::ApiKey), signed_in(), ", API key"),
+        ] {
+            assert_eq!(
+                show(choice, snapshot).unwrap(),
+                format!("anthropic (lead claude-opus-5-5), openai (sidekick gpt-6-luna{suffix})")
+            );
+        }
+        let mut blocked = signed_in();
+        blocked.plan_usage = false;
+        assert_eq!(
+            show(None, blocked).unwrap_err(),
+            crate::access::stop_text(crate::access::Stop::NoUsage, true)
+        );
+        assert!(projected_destinations(&lead, &lead, || unreachable!()).is_ok());
+    }
 
     #[derive(Default)]
     struct Script {
