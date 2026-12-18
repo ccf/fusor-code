@@ -445,6 +445,34 @@ fn setsid_escapee_is_found_and_killed_before_capture() {
     assert!(gone(p, Duration::from_secs(2)));
 }
 
+/// Start `/bin/sleep` outside the task directory and group, keeping stdout and stderr.
+/// The launcher must not exit until the child has left its group. The child sends its
+/// pid after `setsid`, and exec closes the private pipe. An empty reply is a failure.
+fn detached_sleep(seconds: u32) -> Vec<String> {
+    let script = r#"
+        pipe(my $reader, my $writer) or die $!;
+        defined(my $pid = fork) or die $!;
+        if (!$pid) {
+            close $reader;
+            POSIX::setsid() > 0 or die $!;
+            chdir "/" or die $!;
+            syswrite($writer, "$$") or die $!;
+            exec "/bin/sleep", $ARGV[0] or die $!;
+        }
+        close $writer;
+        local $/;
+        <$reader> eq "$pid" or die "escapee did not report ready";
+        print "$pid\n";
+    "#;
+    vec![
+        "perl".into(),
+        "-MPOSIX".into(),
+        "-e".into(),
+        script.into(),
+        seconds.to_string(),
+    ]
+}
+
 /// Apple's own binaries hide their environment on macOS, so only the descriptor mark shows
 /// there; on Linux both marks do.
 #[test]
@@ -454,14 +482,9 @@ fn platform_binary_escapee_is_killed_by_its_descriptor_mark() {
     let mark = format!("{}/t1", unique_session());
     let m = Arc::new(TaskMark::create(&root, &run, &mark).unwrap());
     let env = sidekick_env(&process_env(), &run, &mark, false);
-    // `/bin/sleep` in a session of its own outside the directory; the shell waits until it
-    // has left the shell's group, so the command's end does not take it along.
-    let script = "(cd / && exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sleep 60) \
-                  >/dev/null 2>&1 </dev/null & p=$!; echo $p; \
-                  while [ \"$(ps -o pgid= -p $p | tr -d ' ')\" = \"$$\" ]; do sleep 0.01; done";
     let out = run.parent().unwrap().join("out");
     let outcome = exec(ExecSpec {
-        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        argv: detached_sleep(60),
         cwd: run.clone(),
         env,
         timeout: Duration::from_secs(20),
@@ -533,6 +556,10 @@ const NO_CGROUP: &str = "this test pins plan 1's rule";
 #[test]
 fn escapee_that_drops_both_marks_is_reported_not_killed() {
     let _s = serial();
+    check_dropped_marks(None);
+}
+
+fn check_dropped_marks(held: Option<Held250>) {
     let (_t, root, run) = tasks_root("t1");
     let mark = format!("{}/t1", unique_session());
     // Without a cgroup, whatever this machine allows: this pins plan 1's rule, which stays
@@ -545,6 +572,7 @@ fn escapee_that_drops_both_marks_is_reported_not_killed() {
         ..Escape::default()
     };
     let p = spawn_escapee(&run, &env, Some(&m), how);
+    drop(held);
 
     let reaped = kill_marked_in(&run, &mark, &[&m]);
     let alive = !gone(p, Duration::ZERO);
@@ -558,6 +586,30 @@ fn escapee_that_drops_both_marks_is_reported_not_killed() {
     assert_eq!(f.marked, None);
     assert!(alive, "a process with neither mark was killed");
     assert!(gone(p, Duration::from_secs(2)));
+}
+
+/// Run a test that changes the descriptor table or its limit in its own process. The
+/// `serial` lock alone cannot protect it: a `#[tokio::test]` builds its runtime before
+/// taking the lock. While the spawn-pipe test fills the low slots, that runtime can get
+/// 250 and keep it open while another test tries to take it.
+fn in_fd_child(name: &str) -> bool {
+    const CHILD: &str = "FUSOR_TEST_FD_CHILD";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return true;
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    // An --exact filter that matched no test would also exit successfully.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "child test {name} failed\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
 }
 
 /// Descriptor 250 taken by a test, closed when the test ends, a panic included, so a
@@ -588,27 +640,12 @@ impl Drop for Held250 {
 #[test]
 fn escapee_drops_a_mark_that_moved_off_descriptor_250() {
     let _s = serial();
+    if !in_fd_child("escapee_drops_a_mark_that_moved_off_descriptor_250") {
+        return;
+    }
     // With 250 taken in this process, Fusor puts the mark on another descriptor. An
     // escapee that closes what it inherited has still dropped it, and is spared.
-    let held = Held250::take();
-    let (_t, root, run) = tasks_root("t1");
-    let mark = format!("{}/t1", unique_session());
-    let m = Arc::new(TaskMark::create_in(&root, &run, &mark, Err(NO_CGROUP)).unwrap());
-    let env = sidekick_env(&process_env(), &run, &mark, false);
-    let how = Escape {
-        scrub: true,
-        close_mark: true,
-        ..Escape::default()
-    };
-    let p = spawn_escapee(&run, &env, Some(&m), how);
-    drop(held);
-
-    let reaped = kill_marked_in(&run, &mark, &[&m]);
-    let alive = !gone(p, Duration::ZERO);
-    let _ = kill_process(pid(p), Signal::KILL);
-    assert!(reaped.killed.is_empty(), "{reaped:?}");
-    assert!(alive, "a process with neither mark was killed");
-    assert!(gone(p, Duration::from_secs(2)));
+    check_dropped_marks(Some(Held250::take()));
 }
 
 #[test]
@@ -682,6 +719,9 @@ fn descriptor_mark_alone_finds_the_escapee() {
 #[test]
 fn the_mark_moves_below_a_descriptor_limit_of_250() {
     let _s = serial();
+    if !in_fd_child("the_mark_moves_below_a_descriptor_limit_of_250") {
+        return;
+    }
     // SAFETY: getrlimit and setrlimit on this process's own limit, restored below.
     let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0);
@@ -700,6 +740,9 @@ fn the_mark_moves_below_a_descriptor_limit_of_250() {
 #[test]
 fn the_mark_moves_when_fusor_holds_descriptor_250() {
     let _s = serial();
+    if !in_fd_child("the_mark_moves_when_fusor_holds_descriptor_250") {
+        return;
+    }
     let held = Held250::take();
     // A marked command still sees Fusor's descriptor 250 (here `/dev/null`, inherited because
     // dup2 cleared close-on-exec), not the marker on top of it.
@@ -740,6 +783,9 @@ fn the_mark_moves_when_fusor_holds_descriptor_250() {
 #[test]
 fn a_spawn_error_is_reported_when_the_spawn_pipe_lands_on_250() {
     let _s = serial();
+    if !in_fd_child("a_spawn_error_is_reported_when_the_spawn_pipe_lands_on_250") {
+        return;
+    }
     let (_t, root, run) = tasks_root("t1");
     let m = Arc::new(TaskMark::create(&root, &run, "s/t1").unwrap());
     // Fill every free descriptor below 250 but a window just under it, for a range of window
@@ -1126,10 +1172,8 @@ async fn local_exec_cap_does_not_wait_on_an_escapee_holding_the_pipe() {
     let log = dir.join("out.log");
     // A process in a session of its own keeps the pipe's write end after the command ends,
     // so the pipe never reaches its end while it lives.
-    let script = "perl -MPOSIX -e 'POSIX::setsid(); sleep 300' </dev/null & echo $!; \
-                  p=$!; while [ \"$(ps -o pgid= -p $p | tr -d ' ')\" = \"$$\" ]; do sleep 0.01; done";
     let spec = ExecSpec {
-        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        argv: detached_sleep(300),
         cwd: dir.clone(),
         env: process_env(),
         timeout: Duration::from_secs(60),
