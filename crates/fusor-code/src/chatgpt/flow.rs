@@ -2980,12 +2980,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_probe_recognises_sse_without_a_content_type() {
+    async fn the_probe_reports_a_completed_stream_without_a_content_type() {
+        let body = "event: response.created\ndata: {\"type\":\"response.created\"}\n\n\
+            event: response.completed\ndata: {\"type\":\"response.completed\",\
+            \"response\":{\"model\":\"luna-snapshot\",\"usage\":{}}}\n\n";
+        let answer = ResponseTemplate::new(200).set_body_bytes(body);
+        check_diagnostic(
+            Some(answer),
+            Ok(()),
+            "response model: luna-snapshot\nrequest accept: text/event-stream\n\
+            response content-type: none\n",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_recognises_sse_with_a_wrong_or_empty_content_type() {
         let body = "event: creation\r\ndata: {\"type\":\"response.created\",\r\n\
             data: \"text\":\"private reply\"}\r\n\r\nevent: later\ndata: {}\n\n";
-        let answer = ResponseTemplate::new(200).set_body_bytes(body);
+        let answer = ResponseTemplate::new(200).set_body_raw(body, "text/plain");
         let lines = format!(
-            "{SENT}{INVALID_200}response content-type: none\ninvalid at: content type\n\
+            "{SENT}{INVALID_200}response content-type: text/plain\ninvalid at: content type\n\
             body bytes: {}\nbody looks like HTML: no\nbody looks like SSE: yes\n\
             SSE event: creation\nSSE data type: response.created\n",
             body.len()
@@ -3100,9 +3115,9 @@ mod tests {
     #[tokio::test]
     async fn the_probe_scrubs_sse_names_even_after_an_empty_event() {
         let body = format!("event: {ACCESS}\ndata: {{\"type\":\"{REFRESH}\"}}\n\n");
-        let answer = ResponseTemplate::new(200).set_body_bytes(body.as_bytes());
+        let answer = ResponseTemplate::new(200).set_body_raw(body.as_bytes(), "text/plain");
         let lines = format!(
-            "{SENT}{INVALID_200}response content-type: none\ninvalid at: content type\n\
+            "{SENT}{INVALID_200}response content-type: text/plain\ninvalid at: content type\n\
             body bytes: {}\nbody looks like HTML: no\nbody looks like SSE: yes\n\
             SSE event: [redacted]\nSSE data type: [redacted]\n",
             body.len()
@@ -3191,7 +3206,8 @@ mod tests {
         check_diagnostic(
             Some(probe_stream(&[done])),
             Ok(()),
-            "response model: luna-snapshot\nrequest accept: text/event-stream\n",
+            "response model: luna-snapshot\nrequest accept: text/event-stream\n\
+            response content-type: text/event-stream\n",
         )
         .await;
     }
@@ -3323,12 +3339,15 @@ mod tests {
             let mut reported = false;
             let report = |text: &str| {
                 assert!(!path.exists());
-                let summary = if matches!(stop, "response" | "finish") {
-                    text.strip_suffix("request accept: text/event-stream\n")
-                        .expect("the inference request went out")
-                } else {
-                    text
+                let headers = match stop {
+                    "response" => "request accept: text/event-stream\n",
+                    "finish" => {
+                        "request accept: text/event-stream\n\
+                        response content-type: text/event-stream\n"
+                    }
+                    _ => "",
                 };
+                let summary = text.strip_suffix(headers).expect("expected stream headers");
                 assert_eq!(summary.lines().count(), 5);
                 reported = true;
                 Ok(())
@@ -3637,6 +3656,10 @@ mod tests {
             }
             if let Some(accept) = &facts.request_accept {
                 line("request accept", &text.message(accept));
+            }
+            if facts.completed_usage.is_some() {
+                let content_type = facts.content_type.as_deref().unwrap_or("none");
+                line("response content-type", &text.message(content_type));
             }
             let Some(elapsed) = self.failed_after else {
                 return report;
