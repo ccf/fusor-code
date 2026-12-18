@@ -16,7 +16,7 @@ fn check_missing(dir: &Path) -> Result<Snapshot, String> {
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Snapshot::missing()),
         Err(error) => Err(StoreError::Io { path, error }.to_string()),
-        Ok(meta) if !meta.is_file() => Err(StoreError::Damaged { path }.to_string()),
+        Ok(meta) if !meta.is_file() => Err(store::non_regular(dir, &meta).to_string()),
         Ok(_) => Err("The ChatGPT sign-in changed. Try again.".into()),
     }
 }
@@ -195,6 +195,23 @@ mod tests {
         fs::create_dir(&file).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
         unreadable("logout --forget");
+    }
+
+    #[test]
+    fn a_directory_that_appears_during_load_gets_the_same_remedy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = store::path(dir.path());
+        fs::create_dir(&file).unwrap();
+        fs::write(file.join("keep"), "untouched").unwrap();
+        let remedy = check_missing(dir.path()).err().unwrap();
+        assert!(remedy.contains("directory with contents"));
+        assert_eq!(
+            Bridge
+                .snapshot(dir.path(), &Scanner::empty())
+                .err()
+                .unwrap(),
+            remedy
+        );
     }
 
     #[test]

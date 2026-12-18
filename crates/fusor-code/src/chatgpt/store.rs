@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use fusor_git::{TasksRoot, task_fs};
 use fusor_protocol::Timestamp;
 use serde_json::{Map, Value, json};
 
@@ -80,6 +81,7 @@ pub(crate) enum StoreError {
     Exposed { path: PathBuf, mode: u32 },
     Newer { path: PathBuf, version: u64 },
     Damaged { path: PathBuf },
+    DirectoryWithContents { path: PathBuf },
     ForeignIssuer { path: PathBuf },
     LockTimeout { path: PathBuf, waited: Duration },
     Io { path: PathBuf, error: io::Error },
@@ -110,6 +112,11 @@ impl fmt::Display for StoreError {
                 "{} is damaged. To sign in again, run fusor logout --forget, then fusor login",
                 path.display()
             ),
+            Self::DirectoryWithContents { path } => write!(
+                f,
+                "{} is a directory with contents. Remove the directory yourself before signing in again.",
+                path.display()
+            ),
             Self::ForeignIssuer { path } => write!(
                 f,
                 "{} belongs to another issuer. To sign in again, run fusor logout --forget, then fusor login",
@@ -126,6 +133,22 @@ impl fmt::Display for StoreError {
     }
 }
 
+/// Only a directory with contents needs manual removal. Anchor the lookup
+/// in the Fusor home so a link swapped in at the record name is never followed.
+pub(super) fn non_regular(fusor_dir: &Path, meta: &fs::Metadata) -> StoreError {
+    let path = path(fusor_dir);
+    if !meta.is_dir() {
+        return StoreError::Damaged { path };
+    }
+    match TasksRoot::open(fusor_dir)
+        .and_then(|root| task_fs::read_dir_names(&root, &root.path().join(FILE)))
+    {
+        Ok(names) if names.is_empty() => StoreError::Damaged { path },
+        Ok(_) => StoreError::DirectoryWithContents { path },
+        Err(error) => StoreError::Io { path, error },
+    }
+}
+
 /// Check permissions on the same file we read, even if a writer renames a
 /// replacement into place. A plain load never touches the temporary.
 pub(crate) fn load(fusor_dir: &Path) -> Result<Option<Record>, StoreError> {
@@ -138,10 +161,11 @@ pub(crate) fn load(fusor_dir: &Path) -> Result<Option<Record>, StoreError> {
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io(e)),
-        Ok(meta) if !meta.is_file() => return Err(StoreError::Damaged { path }),
+        Ok(meta) if !meta.is_file() => return Err(non_regular(fusor_dir, &meta)),
         Ok(_) => {}
     }
-    let opened = File::open(&path);
+    let opened = TasksRoot::open(fusor_dir)
+        .and_then(|root| task_fs::open_read(&root, root.path(), Path::new(FILE)));
     let metadata = match &opened {
         Ok(file) => file.metadata(),
         // The owner may lack read permission while others have it.
@@ -149,7 +173,7 @@ pub(crate) fn load(fusor_dir: &Path) -> Result<Option<Record>, StoreError> {
     }
     .map_err(io)?;
     if !metadata.is_file() {
-        return Err(StoreError::Damaged { path });
+        return Err(non_regular(fusor_dir, &metadata));
     }
     let mode = metadata.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
@@ -447,12 +471,27 @@ impl Locked {
     }
 
     /// Discard even an unreadable record under the lock already held, keeping the
-    /// host ID and the lock file. Try both files before reporting the first failure.
+    /// host ID and the lock file. Leave the temporary alone if the record is
+    /// a directory with contents.
     pub(crate) fn forget(self) -> Result<bool, StoreError> {
-        let tmp = remove_if_present(tmp_path(&self.fusor_dir));
-        let record = remove_if_present(path(&self.fusor_dir));
-        tmp?;
-        record
+        let path = path(&self.fusor_dir);
+        // Neither operation follows links. Only remove_dir decides emptiness,
+        // so even a file added since the last load is protected.
+        let removal = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => fs::remove_dir(&path),
+            Ok(_) => fs::remove_file(&path),
+            Err(error) => Err(error),
+        };
+        let removed = match removal {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                return Err(StoreError::DirectoryWithContents { path });
+            }
+            Err(error) => return Err(StoreError::Io { path, error }),
+        };
+        remove_if_present(tmp_path(&self.fusor_dir))?;
+        Ok(removed)
     }
 
     /// Return the removed tokens so the caller can compare them to the ones it revoked.
@@ -721,6 +760,75 @@ mod tests {
             assert!(!tmp_path(home).exists());
             assert!(lock_path(home).exists());
         }
+    }
+
+    #[test]
+    fn forget_unlinks_special_entries_and_removes_an_empty_record_directory() {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        // Keep the socket name within the Unix path limit even with a long TMPDIR.
+        let dir = TempDir::new_in("/tmp").unwrap();
+        let home = dir.path();
+        let file = path(home);
+        let removed = || {
+            let root = home.to_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let remedy = load(&root).err().unwrap().to_string();
+                assert!(remedy.contains("fusor logout --forget"));
+                tx.send(forget(&root)).unwrap();
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_secs(3))
+                    .expect("forget blocked")
+                    .unwrap()
+            );
+            assert_eq!(
+                file.symlink_metadata().unwrap_err().kind(),
+                io::ErrorKind::NotFound
+            );
+        };
+        let elsewhere = TempDir::new().unwrap();
+        let target = elsewhere.path().join("keep");
+        symlink(&target, &file).unwrap();
+        removed();
+        fs::write(&target, "untouched").unwrap();
+        symlink(&target, &file).unwrap();
+        removed();
+        symlink(elsewhere.path(), &file).unwrap();
+        removed();
+        assert_eq!(fs::read_to_string(target).unwrap(), "untouched");
+        let _socket = UnixListener::bind(&file).unwrap();
+        removed();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        removed();
+        fs::create_dir(&file).unwrap();
+        removed();
+    }
+
+    #[test]
+    fn a_record_directory_with_contents_is_left_for_the_person_to_remove() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let file = path(home);
+        fs::create_dir(&file).unwrap();
+        let child = file.join(".keep");
+        fs::write(&child, "untouched").unwrap();
+        plant(&tmp_path(home), "stray", 0o600);
+        let read = load(home).err().unwrap().to_string();
+        let refused = forget(home).unwrap_err().to_string();
+        assert_eq!(fs::read_to_string(child).unwrap(), "untouched");
+        assert_eq!(fs::read_to_string(tmp_path(home)).unwrap(), "stray");
+        assert_eq!(read, refused);
+        assert!(read.contains(&file.display().to_string()));
+        assert!(read.contains("directory with contents") && read.contains("Remove"));
+        assert!(!read.contains("--forget") && !read.contains(".keep"));
     }
 
     #[test]
