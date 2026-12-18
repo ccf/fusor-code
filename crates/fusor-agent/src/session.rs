@@ -13,7 +13,7 @@ use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, CacheIntent, CacheTier, CompactionReason, ContentBlock, Decision, Effort,
+    AgentRole, Billing, CacheIntent, CacheTier, CompactionReason, ContentBlock, Decision, Effort,
     ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId,
     RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Timestamp, ToolSpec,
     UndeliveredEvent, Usage, timestamp,
@@ -25,7 +25,7 @@ use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceError, PriceTable, turn_cost};
 use fusor_provider::retry::{Clock, RateLimitWaits, RetryPolicy, with_retries};
 use fusor_provider::{
-    Destination, ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock,
+    Access, Destination, ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock,
 };
 use fusor_secrets::Scanner;
 use fusor_store::{LiveLock, SessionId, SessionStore, StoreError};
@@ -400,8 +400,8 @@ struct PendingSwitch {
     keep_threshold: bool,
 }
 
-/// Where to resend the same history after an overflow, or after an HTTP refusal at a new
-/// destination that the session does not retry.
+/// Where to resend the same history after an overflow, or after a plan stop
+/// or non-retryable HTTP refusal at a new destination.
 struct Undo {
     model: ModelRef,
     provider: Arc<dyn Provider>,
@@ -481,9 +481,39 @@ impl ModelSwitch {
     }
 }
 
+/// Moves a running lead's requests at one provider to the key client for the
+/// rest of this session. Only the person's answer at the plan limit does this.
+#[derive(Clone, Default)]
+pub struct AccessSwitch {
+    key: Arc<Mutex<Option<Arc<dyn Provider>>>>,
+    on_plan: Arc<AtomicBool>,
+}
+
+impl AccessSwitch {
+    /// Keep the chosen client even while the lead is at another provider.
+    pub fn to_key(&self, provider: Arc<dyn Provider>) {
+        guard(&self.key).get_or_insert(provider);
+    }
+
+    /// Whether the lead's current provider reports plan access.
+    pub fn on_plan(&self) -> bool {
+        self.on_plan.load(Ordering::Relaxed)
+    }
+
+    fn over(&self, given: Arc<dyn Provider>) -> Arc<dyn Provider> {
+        self.due(&given).unwrap_or(given)
+    }
+
+    fn due(&self, current: &Arc<dyn Provider>) -> Option<Arc<dyn Provider>> {
+        let key = guard(&self.key).clone()?;
+        (key.id() == current.id() && !Arc::ptr_eq(&key, current)).then_some(key)
+    }
+}
+
 /// A lead session. It holds the session's live lock until it and every tool context drop.
 pub struct Session {
     provider: Arc<dyn Provider>,
+    access: AccessSwitch,
     tools: ToolRegistry,
     policy: Policy,
     store: Arc<SessionStore>,
@@ -696,6 +726,10 @@ impl Session {
             prefix_len: size::prefix_len(&system, &specs),
             system,
             specs,
+            access: AccessSwitch {
+                on_plan: Arc::new(AtomicBool::new(deps.provider.access() == Access::Plan)),
+                ..AccessSwitch::default()
+            },
             provider: deps.provider,
             tools: deps.tools,
             policy: deps.policy,
@@ -852,6 +886,11 @@ impl Session {
         self.switch.clone()
     }
 
+    /// A handle for moving this session to the key while it runs.
+    pub fn access_switch(&self) -> AccessSwitch {
+        self.access.clone()
+    }
+
     /// Reads the directory the tools resolve relative paths against while the session runs.
     pub fn tool_cwd(&self) -> Arc<dyn Fn() -> PathBuf + Send + Sync> {
         let cwd = self.ctx.cwd.clone();
@@ -933,7 +972,9 @@ impl Session {
                     .await?
                 {
                     Compacted::Interrupted => return Ok(ControlFlow::Break(())),
-                    Compacted::Rejected => why = SwitchDrop::CompactionFailed,
+                    Compacted::Rejected | Compacted::PlanStopped(_) => {
+                        why = SwitchDrop::CompactionFailed;
+                    }
                     Compacted::Accepted => {
                         size = self.history_size();
                         why = SwitchDrop::StillTooLarge;
@@ -971,12 +1012,30 @@ impl Session {
         Ok(ControlFlow::Continue(()))
     }
 
+    /// Every client change passes here so neither a queued choice nor an undo
+    /// can put this provider back on the plan after the person chose the key.
+    fn set_provider(&mut self, given: Arc<dyn Provider>) {
+        self.provider = self.access.over(given);
+        self.access
+            .on_plan
+            .store(self.provider.access() == Access::Plan, Ordering::Relaxed);
+    }
+
+    /// A summary and an ordinary request can run in the same pass. Check
+    /// before each send, keeping one client for the whole retry group.
+    fn apply_pending_key(&mut self) {
+        if let Some(key) = self.access.due(&self.provider) {
+            self.set_provider(key);
+        }
+    }
+
     /// Install the client for a change or an undo, retaining the previous one for the trial.
     fn switch_provider(&mut self, provider: Option<Arc<dyn Provider>>) -> Arc<dyn Provider> {
-        match provider {
-            Some(client) => std::mem::replace(&mut self.provider, client),
-            None => self.provider.clone(),
+        let previous = self.provider.clone();
+        if let Some(client) = provider {
+            self.set_provider(client);
         }
+        previous
     }
 
     /// Applying a change and undoing one both update the same settings and write a record.
@@ -1156,6 +1215,7 @@ impl Session {
                 }
             }
             self.flush()?;
+            self.apply_pending_key();
             if self.switch_before_request(resent).await?.is_break() {
                 continue;
             }
@@ -1204,6 +1264,8 @@ impl Session {
             // The last failed attempt's class, which the retry's boundary event carries.
             let failed: Mutex<Option<ErrorClass>> = Mutex::new(None);
             let turn = self.turn.clone();
+            self.apply_pending_key();
+            let access = self.provider.access();
             let sent = {
                 let (store, lock, price, spend, meter, scanner, live) = (
                     &self.store,
@@ -1226,11 +1288,8 @@ impl Session {
                         return ControlFlow::Break(());
                     }
                     *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.class.clone());
-                    if let Some(u) = &e.usage {
-                        let cost = turn_cost(price, u);
-                        *spend += cost;
-                        meter.charge_with_usage(cost, Some(u));
-                    }
+                    let (_, billing) =
+                        charge_attempt(access, price, e.usage.as_ref(), spend, meter);
                     let ev = LogEvent::ProviderError {
                         class: e.class.clone(),
                         attempt,
@@ -1244,7 +1303,7 @@ impl Session {
                                 .take(PROVIDER_MESSAGE_CHARS)
                                 .collect(),
                         ),
-                        billing: None,
+                        billing,
                     };
                     if let Err(err) = store.append(lock, &ev) {
                         halted = Some(Halt::Log(err));
@@ -1332,7 +1391,7 @@ impl Session {
                 (Ok((_, usage, _)), Some(Halt::Log(e))) => {
                     // Unreachable while a log failure breaks the retries, but a paid
                     // response is charged before the error ends the run.
-                    self.charge(&usage);
+                    self.charge(access, Some(&usage));
                     return Err(e);
                 }
                 (_, Some(Halt::Log(e))) => return Err(e),
@@ -1352,13 +1411,16 @@ impl Session {
                     resend = true;
                     continue;
                 }
-                // The refused attempt was charged at the new price. Resend on the model
-                // that last answered, without asking the new one for a summary.
+                // Resend on the model that last answered. A plan stop can arrive
+                // during refresh or streaming without an HTTP status.
                 (Err(e), None)
                     if let Some(undo) = self.trial.take_if(|undo| {
                         let crossed =
                             Destination::of(&undo.model) != Destination::of(&self.cfg.model);
-                        e.class == ErrorClass::ContextOverflow || (crossed && strands(&e))
+                        let plan_stop =
+                            matches!(e.class, ErrorClass::PlanLimit | ErrorClass::SignInEnded);
+                        e.class == ErrorClass::ContextOverflow
+                            || (crossed && (plan_stop || strands(&e)))
                     }) =>
                 {
                     let request = SwitchRequest {
@@ -1388,6 +1450,15 @@ impl Session {
                             continue;
                         }
                         Compacted::Rejected => return Ok(stopped_by(e.class)),
+                        // The summary never ran. The next overflow gets its own attempt.
+                        Compacted::PlanStopped(class) => {
+                            self.overflowed = false;
+                            if let Some(o) = self.plan_stop(class, cancel).await {
+                                return Ok(o);
+                            }
+                            resend = true;
+                            continue;
+                        }
                         // Ended or paused at the loop's top. The attempt never finished, so
                         // the next overflow gets its own.
                         Compacted::Interrupted => {
@@ -1396,19 +1467,29 @@ impl Session {
                         }
                     }
                 }
+                // A refused trial at a new destination has already been undone above.
+                (Err(e), None)
+                    if matches!(e.class, ErrorClass::SignInEnded | ErrorClass::PlanLimit) =>
+                {
+                    if let Some(o) = self.plan_stop(e.class, cancel).await {
+                        return Ok(o);
+                    }
+                    resend = true;
+                    continue;
+                }
                 (Err(e), None) => return Ok(stopped_by(e.class)),
             };
             let duration_ms = millis(self.clock.now(), started);
 
             // Charged before anything below can fail, so a paid turn always counts.
-            let cost = self.charge(&usage);
+            let (cost, billing) = self.charge(access, Some(&usage));
             self.turns += 1;
             self.prompt_tokens = usage.prompt_tokens();
             self.last_ok = req.messages.len();
             self.prefix_unmeasured = false;
             self.overflowed = false;
             self.trial = None;
-            let request = self.request_meta(&req)?;
+            let request = self.request_meta(&req, access)?;
             self.history.push(message.clone());
             self.origins.push(Some(Destination::of(&self.cfg.model)));
             self.publish_size();
@@ -1420,7 +1501,7 @@ impl Session {
                 cost_usd: cost,
                 stop: stop.clone(),
                 duration_ms,
-                billing: None,
+                billing,
             })?;
             self.show(LiveEvent::TurnDone {
                 usage,
@@ -1471,6 +1552,24 @@ impl Session {
         }
     }
 
+    /// A plan stop on the request itself or on an overflow summary. Only a lead in
+    /// a chat waits for the person. `None` sends the same request again.
+    async fn plan_stop(
+        &mut self,
+        class: ErrorClass,
+        cancel: &CancellationToken,
+    ) -> Option<TurnOutcome> {
+        let stop = stopped_by(class.clone());
+        if self.cfg.role != AgentRole::Lead || self.policy.unattended {
+            return Some(stop);
+        }
+        // The person may have chosen the key while this request was in flight.
+        if self.access.due(&self.provider).is_some() {
+            return None;
+        }
+        self.pause(Pause::PlanStopped(class), stop, cancel).await
+    }
+
     /// Waits on the inbox for `why`. `None` when it resumed the session, with its events
     /// queued for the next user message; otherwise the outcome to end with: `stop`, or
     /// `Interrupted` if `cancel` fired. Without an inbox, always `stop`.
@@ -1486,7 +1585,7 @@ impl Session {
         let Some(inbox) = self.inbox.clone() else {
             return Some(stop);
         };
-        // An interrupt from here on is for the turn a resume starts.
+        // Except at a plan stop, an interrupt here is for the turn a resume starts.
         if let Some(i) = &self.interrupt {
             i.disarm();
         }
@@ -1504,6 +1603,12 @@ impl Session {
                 }
                 Some(ev) => {
                     self.queue_events(ev);
+                    // Esc while idle at a plan stop cannot cancel the resend.
+                    if matches!(why, Pause::PlanStopped(_))
+                        && let Some(i) = &self.interrupt
+                    {
+                        i.clear();
+                    }
                     // What follows is a new turn, with a fresh interrupt.
                     self.arm(cancel);
                     self.show(LiveEvent::Resumed);
@@ -1603,12 +1708,8 @@ impl Session {
         Ok(())
     }
 
-    /// Charges a request to this session's spend and its meter.
-    fn charge(&mut self, usage: &Usage) -> Decimal {
-        let usd = turn_cost(&self.price, usage);
-        self.spend += usd;
-        self.meter.charge_with_usage(usd, Some(usage));
-        usd
+    fn charge(&mut self, access: Access, usage: Option<&Usage>) -> (Decimal, Option<Billing>) {
+        charge_attempt(access, &self.price, usage, &mut self.spend, &self.meter)
     }
 
     /// Summarizes the first `n` history messages in one model turn on the session's own
@@ -1622,7 +1723,7 @@ impl Session {
     /// A failure keeps the history and stops threshold compaction for the session, unless
     /// a person requested the summary or the request failed with a retryable error (a rate
     /// limit, an overload or a dropped connection). Each cycle makes one attempt.
-    /// A failed request is a failed compaction. The turn's signal, which
+    /// A plan stop leaves compaction enabled. The turn's signal, which
     /// the run's cancel and the person's interrupt both fire, ends it unfinished.
     async fn compact(
         &mut self,
@@ -1660,6 +1761,8 @@ impl Session {
         };
         let started = self.clock.now();
         let turn = self.turn.clone();
+        self.apply_pending_key();
+        let access = self.provider.access();
         // Not shown live: the summary is not the model's answer to anyone.
         let sent = tokio::select! {
             biased;
@@ -1678,9 +1781,7 @@ impl Session {
                     retry_action(&e.class),
                     RetryAction::Backoff | RetryAction::WaitFor(_)
                 );
-                if let Some(u) = &e.usage {
-                    self.charge(u);
-                }
+                let (_, billing) = self.charge(access, e.usage.as_ref());
                 self.log(&LogEvent::ProviderError {
                     class: e.class.clone(),
                     attempt: 1,
@@ -1694,21 +1795,25 @@ impl Session {
                             .take(PROVIDER_MESSAGE_CHARS)
                             .collect(),
                     ),
-                    billing: None,
+                    billing,
                 })?;
+                if matches!(e.class, ErrorClass::SignInEnded | ErrorClass::PlanLimit) {
+                    self.show(LiveEvent::CompactionDone { accepted: false });
+                    return Ok(Compacted::PlanStopped(e.class));
+                }
                 None
             }
             Ok((stop, usage, message)) => {
-                let cost = self.charge(&usage);
+                let (cost, billing) = self.charge(access, Some(&usage));
                 self.log(&LogEvent::ModelTurn {
                     model: req.model.clone(),
-                    request: self.request_meta(&req)?,
+                    request: self.request_meta(&req, access)?,
                     message: message.clone(),
                     usage,
                     cost_usd: cost,
                     stop: stop.clone(),
                     duration_ms: millis(self.clock.now(), started),
-                    billing: None,
+                    billing,
                 })?;
                 self.show(LiveEvent::TurnDone {
                     usage,
@@ -2263,12 +2368,19 @@ impl Session {
     }
 
     /// Record the request that was sent, even if a model switch is pending.
-    fn request_meta(&self, req: &ModelRequest) -> Result<RequestMeta, StoreError> {
+    fn request_meta(&self, req: &ModelRequest, access: Access) -> Result<RequestMeta, StoreError> {
+        let (cache_tier, max_tokens) = match access {
+            Access::Metered => (
+                family(self.cfg.model.provider, &req.model).resolve(req.cache_intent),
+                Some(req.max_tokens),
+            ),
+            Access::Plan => (CacheTier::Auto, None),
+        };
         Ok(RequestMeta {
             effort: req.effort,
             cache_intent: req.cache_intent,
-            cache_tier: family(self.cfg.model.provider, &req.model).resolve(req.cache_intent),
-            max_tokens: Some(req.max_tokens),
+            cache_tier,
+            max_tokens,
             prefix: self.store.put_blob(&self.lock, &prefix_bytes(req))?,
             message_count: u32::try_from(req.messages.len()).unwrap_or(u32::MAX),
         })
@@ -2388,12 +2500,47 @@ fn place_system(
     }
 }
 
+fn billed(access: Access, price: &ModelPrice, usage: &Usage) -> (Decimal, Option<Billing>) {
+    match access {
+        Access::Metered => (turn_cost(price, usage), None),
+        Access::Plan => (Decimal::ZERO, Some(Billing::Plan)),
+    }
+}
+
+/// The task list counts tokens even on the plan. A failed plan attempt without
+/// token counts still marks every meter, just as it marks the log.
+fn charge_attempt(
+    access: Access,
+    price: &ModelPrice,
+    usage: Option<&Usage>,
+    spend: &mut Decimal,
+    meter: &SpendMeter,
+) -> (Decimal, Option<Billing>) {
+    let (cost, billing) = match usage {
+        Some(u) => billed(access, price, u),
+        None => (
+            Decimal::ZERO,
+            (access == Access::Plan).then_some(Billing::Plan),
+        ),
+    };
+    if billing.is_some() {
+        meter.mark_plan();
+    }
+    if usage.is_some() {
+        *spend += cost;
+        meter.charge_with_usage(cost, usage);
+    }
+    (cost, billing)
+}
+
 /// How a compaction ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Compacted {
     Accepted,
     /// The history is kept.
     Rejected,
+    /// The summary could not run until the person restores access.
+    PlanStopped(ErrorClass),
     /// `cancel` fired.
     Interrupted,
 }

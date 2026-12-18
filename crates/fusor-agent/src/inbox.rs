@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use fusor_protocol::ErrorClass;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -47,6 +48,9 @@ pub enum Pause {
     Deadline,
     /// The supervisor can wait out a sidekick's rate limit and retry the same request.
     RateLimited { retry_after: Option<Duration> },
+    /// A lead on the plan stopped for `sign_in_ended` or `plan_limit`. The wait
+    /// returns events to send with the same request again.
+    PlanStopped(ErrorClass),
     /// The person interrupted the turn (Ruling T6). Calls left unanswered have an
     /// "interrupted by the user" result; the session goes on if the wait returns events.
     Interrupted,
