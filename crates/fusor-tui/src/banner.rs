@@ -350,6 +350,11 @@ impl Opening {
     }
 }
 
+// The reader of the README's startup picture, shared with the terminal rig.
+#[cfg(test)]
+#[path = "../tests/terminal/picture.rs"]
+mod picture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,11 +599,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_readme_logo_is_the_launch_banner() {
+    // The README opens with a picture of Fusor starting, built from captures of the
+    // real program. Its last frame must match the resting banner and both status rows.
+    #[tokio::test]
+    async fn the_readme_logo_is_the_launch_banner() {
+        use super::picture::{WIDTH, resting_rows};
+        use crate::tests::{chat, env, launch};
+        use fusor_agent::FakeProvider;
+        use std::sync::Arc;
+
         let readme = include_str!("../../../README.md");
-        let (_, block) = readme.split_once("```text\n").unwrap();
-        let (logo, _) = block.split_once("\n```").unwrap();
-        assert_eq!(logo, format!("{}\n\n{TAG}", ROWS.join("\n")));
+        assert!(readme.contains(r#"<img src="docs/assets/fusor-startup.svg""#));
+        assert!(
+            !readme.contains('█'),
+            "the logo is drawn once, in the picture"
+        );
+
+        let svg = include_str!("../../../docs/assets/fusor-startup.svg");
+        // GitHub shows a README's pictures through a proxy that plays only a picture
+        // with nothing to fetch and nothing to run.
+        for banned in [
+            "<script",
+            "href",
+            "url(",
+            "@import",
+            "@font-face",
+            "<foreignObject",
+        ] {
+            assert!(!svg.contains(banned), "{banned}");
+        }
+        assert!(svg.contains("prefers-reduced-motion"));
+
+        // The wordmark is drawn as rectangles and the rest as text. Both are read back
+        // cell by cell, so a banner that drifts from `frame` fails here.
+        let rows = resting_rows(svg);
+        let banner = frame(None, WIDTH, env!("CARGO_PKG_VERSION"), "~/src/app");
+        // The wordmark, tagline and version, including the blank rows between them.
+        for (r, line) in banner.iter().enumerate().take(10) {
+            assert_eq!(rows[r], line.to_string().trim_end(), "row {r}");
+        }
+        assert_eq!(svg.matches("Fusor Code").count(), 1);
+
+        let e = env();
+        let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+        c.app.status.delegating = true;
+        assert_eq!(rows[19..21], c.app.status_rows(WIDTH));
+        c.quit().await;
     }
 }

@@ -56,8 +56,10 @@ help@crates.io to raise the new-crate limit before the first release.
 1. Choose a version such as `0.1.0`. In the root `Cargo.toml`, update
    `workspace.package.version` and every local dependency version to match.
 2. Run `cargo build --workspace --tests` to refresh `Cargo.lock`. Run
-   `node npm/stage.js 0.1.0` to refresh the four manifests. Review the diff
-   and land the changes through a pull request.
+   `node npm/stage.js 0.1.0` to refresh the four manifests. Regenerate the
+   [README's startup picture](assets/startup-picture/README.md) with
+   `python3 -B docs/assets/startup-picture/capture.py`. Review the diff and
+   land the changes through a pull request.
 3. In **Actions → Release → Run workflow**, select the release branch and
    leave **dry-run** checked. A branch can only run a dry run. A tag must
    match the workspace version even in a dry run.
