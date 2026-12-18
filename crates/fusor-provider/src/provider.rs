@@ -189,11 +189,54 @@ pub(crate) fn data_ids(v: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Only facts the sign-in check loses in normal list and usage decoding.
+#[cfg(feature = "test-util")]
+pub(crate) mod probe {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Default)]
+    pub struct PlanFacts {
+        pub shape: Option<&'static str>,
+        /// None until a response.completed event, even if an incomplete event had usage.
+        pub completed_usage: Option<bool>,
+    }
+
+    tokio::task_local! {
+        static FACTS: Cell<PlanFacts>;
+    }
+
+    pub async fn observe_plan<F: Future>(future: F) -> (F::Output, PlanFacts) {
+        FACTS
+            .scope(Cell::default(), async {
+                (future.await, FACTS.with(Cell::get))
+            })
+            .await
+    }
+
+    pub(crate) fn record(update: impl FnOnce(&mut PlanFacts)) {
+        let _ = FACTS.try_with(|slot| {
+            let mut facts = slot.get();
+            update(&mut facts);
+            slot.set(facts);
+        });
+    }
+}
+
 /// OpenAI's usual list takes precedence, even when it is empty.
 pub(crate) fn model_ids(v: &serde_json::Value) -> Vec<String> {
     if v["data"].is_array() {
+        #[cfg(feature = "test-util")]
+        probe::record(|facts| facts.shape = Some("data[].id"));
         return data_ids(v);
     }
+    #[cfg(feature = "test-util")]
+    probe::record(|facts| {
+        facts.shape = Some(if v["models"].is_array() {
+            "models[].slug"
+        } else {
+            "unrecognised"
+        });
+    });
     v["models"]
         .as_array()
         .into_iter()

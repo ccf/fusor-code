@@ -481,9 +481,11 @@ Usage on response.completed: <yes|no|no completed response|not checked>
 
 Report the required verified claim names and presence of `email` and
 `email_verified`, never values. With usage granted, open the normal
-scanned provider and call `check`. Use `pairing::SIDEKICK` if listed,
-otherwise the first safe listed slug solely for this probe. With none,
-skip the POST. Send `Reply with OK.` with no tools or project content.
+scanned provider and call `check`. Send the probe only to `pairing::SIDEKICK`.
+If it is not listed, skip the POST and report that it is not listed and
+that usage was not checked: the check never sends a request to a model
+the person did not expect. Send `Reply with OK.` with no tools or project
+content.
 Consume the stream to completion. Use `std::future::poll_fn` on the boxed
 stream. Do not print the reply.
 
@@ -1113,6 +1115,9 @@ node --test npm/*.test.js
    signals at confirmation, a specific sharing-refusal hint and the
    explanatory `--device` form. Until then an external kill may interrupt
    cleanup, refusals retain their current hints and device login is unavailable.
+   Signal cleanup also covers revoking an unstored grant if the terminal
+   closes or an interrupt arrives between the browser's return and the
+   account question in `fusor login`.
 7. **Further secret protection, full captures and guides.** Extend the
    protection against echoed secrets and indirect file imports, expand the
    key-run matrix and publish the long guides. Until then the existing

@@ -13,6 +13,8 @@ mod headless;
 mod land_cmd;
 mod launch;
 mod launch_plan;
+#[allow(dead_code)] // Sign-in commands are registered in 5f.
+mod login;
 mod no_files;
 mod output;
 mod prechat;

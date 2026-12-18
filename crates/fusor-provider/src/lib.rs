@@ -17,5 +17,7 @@ pub mod retry;
 mod view;
 
 pub use destination::Destination;
+#[cfg(feature = "test-util")]
+pub use provider::probe::{PlanFacts, observe_plan};
 pub use provider::{Access, ModelRequest, Provider, ProviderError, StreamEvent, SystemBlock};
 pub use providers::{MissingProvider, Providers};

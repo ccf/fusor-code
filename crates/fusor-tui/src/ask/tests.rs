@@ -205,6 +205,50 @@ fn enter_with_no_row_marked_does_nothing() {
 }
 
 #[test]
+fn the_account_list_requires_a_fresh_mark_and_enter() {
+    let mut question = question(None);
+    question.text = vec![
+        "Signed in to ChatGPT as first@example.test.".into(),
+        "Is this your account?".into(),
+    ];
+    question.rows.truncate(2);
+    question.rows[0].label = "Yes, keep this sign-in".into();
+    question.rows[1].label = "No, discard it".into();
+    question.footer = "No row is marked. Press ↑ ↓ or 1 to 2, then Enter.".into();
+    let now = Instant::now();
+    let at = |t| now + ms(t);
+    let mut asking = Asking::new(question, now);
+    assert_eq!(mark(&asking), None);
+    assert_eq!(press(&mut asking, Char('y'), at(1100)), Wait);
+    assert_eq!(press(&mut asking, Enter, at(1200)), Wait);
+
+    let paste = Event::Paste("1\r".into());
+    let repeat = key_of(Char('1'), KeyEventKind::Repeat);
+    assert_eq!(asking.on_event(&paste, at(1300)), Wait);
+    assert_eq!(press(&mut asking, Down, at(2200)), Wait);
+    assert_eq!(asking.on_event(&repeat, at(3300)), Wait);
+    assert_eq!(press(&mut asking, Down, at(4200)), Wait);
+    assert_eq!(asking.on_event(&key(Char('1')), at(5300)), Wait);
+    assert_eq!(asking.on_event(&key(Enter), at(5349)), Wait);
+    assert_eq!(asking.on_tick(at(5400)), Wait);
+    assert_eq!(mark(&asking), None);
+
+    // Hide just one line, then restore the list. It must get a new quiet second.
+    let height = asking.height(80);
+    for (rows, visible, t) in [(height - 1, false, 5500), (height, true, 6600)] {
+        assert_eq!(asking.on_event(&Event::Resize(80, rows), at(t)), Redraw);
+        assert_eq!(asking.fits(80, rows), visible);
+        asking.lines(visible);
+        asking.settle(at(t));
+        assert_eq!(press(&mut asking, Char('1'), at(t + 900)), Wait);
+    }
+    assert_eq!(mark(&asking), None);
+    assert_eq!(press(&mut asking, Char('1'), at(8500)), Redraw);
+    assert_eq!(mark(&asking), Some(0));
+    assert_eq!(press(&mut asking, Enter, at(8600)), Done(Chosen(0)));
+}
+
+#[test]
 fn a_digit_moves_the_mark_and_chooses_nothing() {
     let now = Instant::now();
     let mut asking = Asking::new(question(Some(0)), now);
