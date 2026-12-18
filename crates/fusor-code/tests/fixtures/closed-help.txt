@@ -1,0 +1,52 @@
+Fusor: a terminal coding agent where a frontier lead model delegates token-heavy work to cheaper sidekick models
+
+Usage: fusor [OPTIONS]
+       fusor <COMMAND>
+
+Commands:
+  trust   Trust a project (its root, found from DIR or the working directory) and everything below it, so Fusor may load its config and run in it
+  stats   Token usage, cost and cache behaviour of a session
+  setup   Find or ask for provider keys, test each, pick the lead and sidekick pairing, and show where code will be sent
+  config  Configuration commands
+  land    This repo's landings across its sessions, addressed as `<session-tag>/L<n>`
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -p, --print [<PROMPT>]
+          Run one prompt unattended and print the result. The prompt is read from stdin when it is not given and stdin is not a terminal
+      --land <LAND>
+          Where delegated work lands in `-p` mode. After final gates, `in-place` writes it into the working tree and `hold` keeps it for `fusor land apply` [possible values: in-place, hold]
+      --no-delegate
+          Run the lead alone. It edits the working tree directly and needs no `--land`
+      --sidekick-model <ID>
+          The sidekick model, an alias or `provider:model` (default: the `sidekick.model` setting, else the default pairing's sidekick)
+      --approve-exec-config
+          Approve executable-config changes (build scripts, hooks, CI config) up front, so an unattended run merges and lands them. For eval and CI runs only; needs -p. Deny rules, removed tests and gate overrides still stop it
+      --output-format <OUTPUT_FORMAT>
+          text: the final message. json: one result object. stream-json: one line per session log event as it is written, then the result object [default: text] [possible values: text, json, stream-json]
+      --model <MODEL>
+          The lead model, an alias or `provider:model` (default: the `lead.model` setting, else the `model` setting, else the default pairing's lead)
+      --effort <EFFORT>
+          The lead's per-request reasoning effort (default: the `effortLevel` setting, else the level's) [possible values: low, medium, high, xhigh, max]
+      --level <LEVEL>
+          standard or max: the pairing profile's level, which sets both models' efforts and the delegation limits (default: the `profile.level` setting, else standard)
+      --max-turns <MAX_TURNS>
+          Stop after this many model turns
+      --max-budget-usd <MAX_BUDGET_USD>
+          Stop before a request once the session has spent this many US dollars
+      --permission-mode <PERMISSION_MODE>
+          default, acceptEdits, plan, dontAsk or bypassPermissions (ASCII case ignored)
+      --settings <FILE>
+          A settings file applied over user and project settings
+      --trust [<PATH>]
+          Trust the project for this run only. PATH can name the project or a parent
+      --no-trust
+          Run the lead alone without this folder's settings or instructions, even if trusted
+  -c, --continue
+          Continue the most recent session started in this folder
+  -r, --resume [<ID>]
+          Resume a session: the one with this id, or one chosen from this folder's sessions
+  -h, --help
+          Print help
+  -V, --version
+          Print version

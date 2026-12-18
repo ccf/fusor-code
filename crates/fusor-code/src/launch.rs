@@ -340,6 +340,13 @@ pub(crate) type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answ
 
 pub(crate) type KeyProvider = Arc<dyn Fn() -> Result<Arc<dyn Provider>, String> + Send + Sync>;
 
+/// The scanned provider and its source belong to the same launch.
+#[allow(dead_code)] // Used once the sign-in backend is installed.
+pub(crate) struct OpenedPlan {
+    pub provider: Arc<dyn Provider>,
+    pub source: PlanSource,
+}
+
 /// Everything decided before the lead session starts.
 pub(crate) struct Launch {
     pub deps: SessionDeps,
@@ -1729,6 +1736,128 @@ mod tests {
 
     const DEPLOY: &str = "fake-deployment-value-for-the-switch-scan";
     const SWITCH_KEY: &str = "fake-switch-api-key-only-for-tests";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_public_entry_points_are_closed() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        assert!(crate::access::installed().is_none());
+        assert_eq!(fusor_store::SCHEMA_VERSION, 2);
+        let parse_error = |args: &[&str]| {
+            crate::Cli::try_parse_from(std::iter::once("fusor").chain(args.iter().copied()))
+                .err()
+                .expect("not a run")
+        };
+        assert_eq!(
+            parse_error(&["--help"]).to_string(),
+            include_str!("../tests/fixtures/closed-help.txt")
+        );
+        for form in [
+            &["login"][..],
+            &["login", "--status"],
+            &["logout"],
+            &["logout", "--forget"],
+            &["--openai-auth", "chatgpt"],
+            &["--openai-auth", "api-key"],
+        ] {
+            assert_eq!(parse_error(form).exit_code(), 2, "{form:?}");
+        }
+
+        // Even a sign-in that would stop plan launch leaves a real key launch alone.
+        let f = Fixture::new();
+        let dir = f.process().paths.fusor_dir;
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let file = dir.join("chatgpt-auth.json");
+        let ended = json!({
+            "version": 1, "issuer": "https://auth.openai.com", "state": "ended",
+            "account": {"sub": "fake-user", "email": null}, "clients": {},
+            "pending_client": null, "plan_usage": true, "notice_shown": false, "tokens": null
+        })
+        .to_string();
+        crate::credentials::write_whole(&file, ended.as_bytes(), 0o600).unwrap();
+        for mode in [LaunchMode::Interactive, LaunchMode::Print] {
+            let mut process = f.process();
+            process
+                .env
+                .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let flags = args(&[
+                "-p",
+                "hi",
+                "--trust",
+                "--no-delegate",
+                "--model",
+                "openai:gpt-6-luna",
+            ]);
+            let launch = prepare_in(process, &flags, mode).await.unwrap();
+            assert_eq!(launch.deps.provider.id(), ProviderId::OpenAi);
+            let Launch {
+                plan: source,
+                openai_key,
+                ..
+            } = launch;
+            assert!(source.is_none() && openai_key.is_none());
+            assert_eq!(fs::read_to_string(&file).unwrap(), ended);
+        }
+    }
+
+    #[test]
+    fn a_repository_cannot_choose_the_access() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        use crate::credentials::{self, Keys};
+
+        let f = Fixture::new();
+        let mut process = f.process();
+        let paths = &mut process.paths;
+        paths.fusor_dir = f.home.path().join("custom-fusor-home");
+        let managed = f.home.path().join("managed");
+        paths.managed_dir = Some(managed.clone());
+        let flag = paths.cwd.join("settings-flag.json");
+        for file in PROJECT_SETTINGS_FILES
+            .map(|(_, rel)| paths.project_root.join(rel))
+            .into_iter()
+            .chain([
+                managed.join("managed-settings.json"),
+                paths.claude_dir.join("settings.json"),
+                flag.clone(),
+            ])
+        {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let injected = json!({
+                "providers": {"openai": {"apiKey":"fake-folder", "auth":"chatgpt"}},
+                "env": {"OPENAI_API_KEY":"fake-env"}, "apiKeyHelper":"fake-helper"
+            });
+            fs::write(file, injected.to_string()).unwrap();
+        }
+        let dir = paths.fusor_dir.clone();
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        for trust in [TrustState::Trusted, TrustState::Untrusted] {
+            let (settings, _) = load_settings(&process.paths, &process.fs, trust, Some(&flag));
+            for (stored, env, expected) in [
+                ("", "", None),
+                ("fake-stored", "", Some("fake-stored")),
+                ("fake-stored", SWITCH_KEY, Some(SWITCH_KEY)),
+            ] {
+                credentials::store(&dir, &Keys([(ProviderId::OpenAi, stored.into())].into()))
+                    .unwrap();
+                process.env.insert("OPENAI_API_KEY".into(), env.into());
+                let (keys, _) = keys_and_scanner(&process);
+                let key = keys.get(ProviderId::OpenAi);
+                assert_eq!(key, expected);
+                let selected = crate::access::select(
+                    None,
+                    settings.openai_settings(),
+                    Ok(crate::access::Snapshot::missing()),
+                    key.is_some(),
+                )
+                .unwrap();
+                assert_eq!(
+                    selected.access,
+                    expected.map(|_| crate::access::Access::ApiKey)
+                );
+            }
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_key_launch_builds_no_key_provider() {

@@ -15,6 +15,7 @@
 
 pub(crate) mod store;
 
+pub(crate) mod bridge;
 pub(crate) mod flow;
 pub(crate) mod host;
 pub(crate) mod idtoken;

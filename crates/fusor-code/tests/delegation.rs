@@ -3,6 +3,8 @@
 //! the lead and the sidekick each from its own script, matched on the request's `model`.
 
 mod common;
+#[path = "fixtures/key_runs.rs"]
+mod key_runs;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -2297,4 +2299,71 @@ fn p_lead_overrides_routing_advice_with_a_reason() {
     let stats = env.fusor().args(["stats", "last"]).output().unwrap();
     let text = String::from_utf8_lossy(&stats.stdout);
     assert!(text.contains("Routing overrides: 1"), "{text}");
+}
+
+#[test]
+fn a_key_run_keeps_its_bytes() {
+    use std::sync::{Mutex, mpsc};
+    use wiremock::{Mock, Request, ResponseTemplate, matchers::path};
+
+    let env = Env::git(&[]);
+    let mut query = brief(&["README.md"], &[], false);
+    query["kind"] = json!("query");
+    query["goal"] = json!("What is the greeting?");
+    let replies = [
+        plan_add("p1", "Read the greeting"),
+        delegate("d1", "s1", &query),
+        end("waiting"),
+        end("hello"),
+    ];
+    let lead = Mutex::new(replies.into_iter().enumerate());
+    let report = json!({
+        "claimed_status": "done", "open_questions": [], "notes": "found it",
+        "findings": [{"path":"README.md", "start_line":1, "end_line":1, "quote":"hello"}]
+    });
+    let side = openai_tool_call("report", "Report", report, openai_usage(100, 10, 5, 1));
+    // Deliver the report only after the lead has sent its third request.
+    // Otherwise a very fast sidekick could deliver before that turn begins.
+    let (sent, waiting) = mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    env.rt.block_on(async {
+        Mock::given(path("/v1/messages"))
+            .respond_with(move |_: &Request| {
+                let (index, reply) = lead.lock().unwrap().next().unwrap();
+                if index == 2 {
+                    sent.send(()).unwrap();
+                }
+                ResponseTemplate::new(200).set_body_raw(reply.body, "text/event-stream")
+            })
+            .mount(&env.mock)
+            .await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(move |_: &Request| {
+                waiting
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+                ResponseTemplate::new(200).set_body_raw(side.clone(), "text/event-stream")
+            })
+            .mount(&env.openai)
+            .await;
+    });
+    let out = key_runs::command(&env, "json")
+        .args([
+            "-p",
+            "Read the greeting",
+            "--land",
+            "in-place",
+            "--model",
+            "anthropic:claude-opus-5-5",
+            "--sidekick-model",
+            "openai:gpt-6-luna",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert_eq!(env.child_dirs().len(), 1);
+    assert!(!journal(&env).is_empty());
+    key_runs::check(&env, &out, "json");
 }
