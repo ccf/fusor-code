@@ -287,6 +287,15 @@ pub(crate) struct ProviderKeys {
 }
 
 impl ProviderKeys {
+    /// Consume the original set. A cache miss must find neither the winning
+    /// OpenAI key nor any credential it shadowed in the scanner inputs.
+    pub(crate) fn without_openai(mut self) -> Self {
+        self.keys.retain(|(id, _)| *id != ProviderId::OpenAi);
+        self.found
+            .retain(|(name, _)| *name != key_var(ProviderId::OpenAi).0);
+        self
+    }
+
     /// `provider`'s key, if one was set.
     pub(crate) fn get(&self, provider: ProviderId) -> Option<&str> {
         self.keys
@@ -353,13 +362,24 @@ pub(crate) fn cache_intent(
 
 /// Where the run sends code, one provider each: `anthropic (lead claude-opus-5-5), openai
 /// (sidekick gpt-6-luna)`, or both roles under one provider when they share it.
-pub(crate) fn destinations(lead: &ModelRef, sidekick: Option<&ModelRef>) -> String {
+pub(crate) fn destinations(
+    lead: &ModelRef,
+    sidekick: Option<&ModelRef>,
+    label: fusor_tui::OpenAiLabel,
+) -> String {
     let mut by: Vec<(ProviderId, Vec<String>)> = Vec::new();
     for (role, m) in std::iter::once(("lead", lead)).chain(sidekick.map(|m| ("sidekick", m))) {
         let entry = format!("{role} {}", m.model);
         match by.iter_mut().find(|(p, _)| *p == m.provider) {
             Some((_, roles)) => roles.push(entry),
             None => by.push((m.provider, vec![entry])),
+        }
+    }
+    if let Some((_, roles)) = by.iter_mut().find(|(id, _)| *id == ProviderId::OpenAi) {
+        match label {
+            fusor_tui::OpenAiLabel::Plain => (),
+            fusor_tui::OpenAiLabel::Plan => roles.push("ChatGPT plan".into()),
+            fusor_tui::OpenAiLabel::Key => roles.push("API key".into()),
         }
     }
     by.iter()
@@ -997,7 +1017,7 @@ pub(crate) fn reconcile_notes(r: &ReconcileReport) -> Vec<String> {
     out
 }
 
-async fn drive(launch: Launch, format: OutputFormat) -> u8 {
+pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let openai_key = launch.openai_key.is_some();
     let Launch {
         deps,
@@ -2276,6 +2296,42 @@ mod tests {
         assert_eq!(names, m0);
         // The lead session was made before the snapshot, and the M0 path runs in it.
         assert!(d.lead.is_some());
+    }
+
+    #[test]
+    fn the_destinations_line_names_the_access() {
+        use fusor_tui::OpenAiLabel::*;
+        let direct = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        let routed = ModelRef {
+            provider: ProviderId::OpenRouter,
+            model: "openai/gpt-6-luna".into(),
+        };
+        for (label, suffix) in [(Plain, ""), (Plan, ", ChatGPT plan"), (Key, ", API key")] {
+            let show = |lead, sidekick| destinations(lead, sidekick, label);
+            assert_eq!(
+                show(&direct, None),
+                format!("openai (lead gpt-6-luna{suffix})")
+            );
+            assert_eq!(
+                show(&direct, Some(&direct)),
+                format!("openai (lead gpt-6-luna, sidekick gpt-6-luna{suffix})")
+            );
+            assert_eq!(
+                show(&routed, Some(&direct)),
+                format!(
+                    "openrouter (lead openai/gpt-6-luna), openai (sidekick gpt-6-luna{suffix})"
+                )
+            );
+            assert_eq!(
+                show(&direct, Some(&routed)),
+                format!(
+                    "openai (lead gpt-6-luna{suffix}), openrouter (sidekick openai/gpt-6-luna)"
+                )
+            );
+        }
     }
 
     #[test]

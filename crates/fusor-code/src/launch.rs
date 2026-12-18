@@ -342,7 +342,6 @@ pub(crate) type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answ
 pub(crate) type KeyProvider = Arc<dyn Fn() -> Result<Arc<dyn Provider>, String> + Send + Sync>;
 
 /// The scanned provider and its source belong to the same launch.
-#[allow(dead_code)] // Used once the sign-in backend is installed.
 pub(crate) struct OpenedPlan {
     pub provider: Arc<dyn Provider>,
     pub source: PlanSource,
@@ -521,6 +520,54 @@ async fn prepare_with(
     asker: Option<Asker<'_>>,
     select: impl FnOnce(&Process, &MergedSettings, &ProviderKeys, &Scanner) -> Result<Selection, String>,
 ) -> Result<Launch, u8> {
+    // No opener is installed until launch can hand the source to drive/chat.
+    let (run, source) = prepare_access(launch, args, kind, resume, asker, select, None).await?;
+    debug_assert!(source.is_none());
+    Ok(run)
+}
+
+struct Preparation<'a> {
+    backend: Option<&'a dyn access::Backend>,
+    opened: Option<OpenedPlan>,
+}
+
+/// Keep ownership outside every fallible step, including the final role
+/// checks and the creation or reopening of the session.
+pub(crate) async fn prepare_access(
+    launch: Process,
+    args: &RunArgs,
+    kind: LaunchMode,
+    resume: Option<SessionId>,
+    asker: Option<Asker<'_>>,
+    select: impl FnOnce(&Process, &MergedSettings, &ProviderKeys, &Scanner) -> Result<Selection, String>,
+    backend: Option<&dyn access::Backend>,
+) -> Result<(Launch, Option<PlanSource>), u8> {
+    let mut access = Preparation {
+        backend,
+        opened: None,
+    };
+    let run = assemble(launch, args, kind, resume, asker, select, &mut access).await;
+    let source = access.opened.map(|o| o.source);
+    match run {
+        Ok(run) => Ok((run, source)),
+        Err(code) => {
+            if source.is_some() {
+                crate::headless::finish_plan(source).await;
+            }
+            Err(code)
+        }
+    }
+}
+
+async fn assemble(
+    launch: Process,
+    args: &RunArgs,
+    kind: LaunchMode,
+    resume: Option<SessionId>,
+    asker: Option<Asker<'_>>,
+    select: impl FnOnce(&Process, &MergedSettings, &ProviderKeys, &Scanner) -> Result<Selection, String>,
+    preparing: &mut Preparation<'_>,
+) -> Result<Launch, u8> {
     let print = kind == LaunchMode::Print;
     // `-p` takes its prompt from the command line or stdin; the interactive session from the
     // person, once it runs.
@@ -646,7 +693,7 @@ async fn prepare_with(
         eprintln!("fusor: {reason}");
         exit::USAGE
     };
-    let selection = select(&launch, &settings, &access.0, &access.1).map_err(stop)?;
+    let mut selection = select(&launch, &settings, &access.0, &access.1).map_err(stop)?;
     let open_store = || {
         SessionStore::open(&paths.fusor_dir).map_err(|e| {
             eprintln!("fusor: {e}");
@@ -707,6 +754,48 @@ async fn prepare_with(
     let sidekick_flag = args.sidekick_model.as_deref();
     // Read once: a folder's `model` leads only when it has a price.
     let prices = stats::prices(&paths.fusor_dir);
+    // A folder can change a model, never its destination. Resolve just the
+    // personal destinations before deciding whether print needs a list.
+    let print_needs_list = || {
+        let available = selection.available(&access.0);
+        let choose = |delegate| {
+            choose_models(
+                lead_flag,
+                sidekick_flag,
+                delegate,
+                &settings,
+                &launch.env,
+                &available,
+                &|_| false,
+            )
+        };
+        // As in launch_plan, a malformed sidekick must not mask the lead.
+        match choose(false) {
+            Ok(m) => {
+                selection.uses_plan(m.lead.model.provider)
+                    || (may_delegate
+                        && choose(true).is_ok_and(|pair| {
+                            pair.sidekick
+                                .is_some_and(|m| selection.uses_plan(m.provider))
+                        }))
+            }
+            // The planner checks the solo lead before it can suggest it.
+            Err(crate::headless::ModelError::NoPairing(_)) => true,
+            Err(_) => false,
+        }
+    };
+    let mut early_store = None;
+    if let Some(backend) = preparing.backend
+        && selection.launch_sub().is_some()
+        && (!print || print_needs_list())
+    {
+        if resumed.is_none() {
+            early_store = Some(open_store()?);
+        }
+        preparing.opened = selection
+            .open_checked(backend, &paths.fusor_dir, &access.1)
+            .await;
+    }
     let ctx = crate::launch_plan::Interactive {
         launch: &launch,
         selection: &selection,
@@ -954,11 +1043,19 @@ async fn prepare_with(
         }
     }
     let used = checked_providers(&selection, &model, sidekick.as_ref()).map_err(stop)?;
+    let opened = preparing.opened.as_ref();
+    let (keys, openai_key) = split_keys(&selection, opened, keys, &settings, &scanner);
     #[cfg(all(feature = "test-rig", debug_assertions))]
     let mut used = used;
     let mut providers = Providers::new();
+    if let Some(opened) = opened {
+        providers = providers.with(opened.provider.clone());
+    }
     #[cfg(all(feature = "test-rig", debug_assertions))]
-    let scripted = if !print && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER") {
+    let scripted = if !print
+        && !selection.uses_plan(ProviderId::OpenAi)
+        && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER")
+    {
         // The terminal rig runs without keys and never constructs a network client.
         used.clear();
         providers = providers.with(scripted_provider(path, model.provider, &scanner));
@@ -967,11 +1064,12 @@ async fn prepare_with(
         false
     };
     for p in &used {
-        // Plan client assembly is still closed. Never send a plan role to a key builder.
+        // Never send a plan role to a key builder, even on a cache miss.
         if selection.uses_plan(*p) {
-            return Err(stop(
-                "ChatGPT plan access is unavailable. Run fusor login.".into(),
-            ));
+            if providers.get(*p).is_err() {
+                return Err(stop(UNAVAILABLE.into()));
+            }
+            continue;
         }
         if let Err(e) = provider_key(*p, &keys) {
             eprintln!("fusor: {e}");
@@ -1013,8 +1111,8 @@ async fn prepare_with(
         eprintln!("fusor: {line}");
         left_out.push(line);
     }
-    let store = Arc::new(match resumed {
-        Some((store, _, _)) => store,
+    let store = Arc::new(match resumed.map(|(s, _, _)| s).or(early_store) {
+        Some(store) => store,
         None => open_store()?,
     });
     // Listening before any session or sidekick exists, so an early signal still ends the
@@ -1040,12 +1138,11 @@ async fn prepare_with(
         asker.pre.hand_over();
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
-    for p in &used {
-        let client = configured_provider(*p, &keys, &settings, &scanner).map_err(|e| {
-            eprintln!("fusor: {e}");
-            exit::USAGE
-        })?;
-        providers = providers.with(client);
+    providers = prepare_clients(providers, used, &keys, &settings, &scanner).map_err(stop)?;
+    if opened.is_some() {
+        for line in PLAN_NOTICES {
+            eprintln!("fusor: {line}");
+        }
     }
     let lead_note = cache_note(&settings, &model);
     if print {
@@ -1054,7 +1151,7 @@ async fn prepare_with(
         }
         eprintln!(
             "fusor: sending code to {}",
-            destinations(&model, sidekick.as_ref())
+            destinations(&model, sidekick.as_ref(), selection.label())
         );
         if let (Some(label), Some(m)) = (models.label, &sidekick) {
             eprintln!("fusor: the sidekick is {}, the {label}", m.model);
@@ -1361,9 +1458,9 @@ async fn prepare_with(
     let update_check = update_check && !launch.env.contains_key("FUSOR_FAKE_PROVIDER");
     let switch_prices = prices.clone();
     // Delegation has its own copy. Only the lead's map can gain clients from here on.
-    let mut keyed = keys.available();
-    let blocked = selection.uses_plan(ProviderId::OpenAi);
-    if blocked {
+    let mut keyed = selection.available(&keys);
+    let on_plan = selection.uses_plan(ProviderId::OpenAi);
+    if on_plan && opened.is_none() {
         keyed.remove(&ProviderId::OpenAi);
     }
     #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -1380,22 +1477,29 @@ async fn prepare_with(
         keyed
     };
     let clients = Mutex::new(providers);
+    let blocked = selection.blocked_reason();
     Ok(Launch {
         deps,
         cfg,
         plan: None,
-        openai_key: key_provider(None, &keys, &settings, &scanner),
+        openai_key,
         providers: fusor_tui::LeadProviders {
             keyed,
+            openai_label: selection.label(),
+            check_model: if on_plan {
+                Some(Arc::new(move |m| selection.check_role("lead", m)))
+            } else {
+                None
+            },
             build: {
                 let settings = settings.clone();
                 Arc::new(move |id| {
-                    if blocked && id == ProviderId::OpenAi {
-                        return Err("ChatGPT plan access is unavailable. Run fusor login.".into());
-                    }
                     let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
                     if let Ok(client) = clients.get(id) {
                         return Ok(client);
+                    }
+                    if on_plan && id == ProviderId::OpenAi {
+                        return Err(blocked.clone().unwrap_or_else(|| UNAVAILABLE.into()));
                     }
                     #[cfg(all(feature = "test-rig", debug_assertions))]
                     if scripted {
@@ -1456,6 +1560,9 @@ async fn prepare_with(
                 first_run.notes.splice(0..0, warning);
             }
             first_run.notes.extend(left_out);
+            if !print && opened.is_some() {
+                first_run.notes.extend(PLAN_NOTICES.map(str::to_owned));
+            }
             first_run
                 .notes
                 .extend(mode_note.into_iter().chain(moved_note).chain(cost_lines));
@@ -1583,6 +1690,21 @@ fn provider_key(provider: ProviderId, keys: &ProviderKeys) -> Result<&str, Strin
     keys.get(provider).ok_or_else(|| missing_key(provider))
 }
 
+fn split_keys(
+    selection: &Selection,
+    opened: Option<&OpenedPlan>,
+    keys: ProviderKeys,
+    settings: &MergedSettings,
+    scanner: &Arc<Scanner>,
+) -> (ProviderKeys, Option<KeyProvider>) {
+    if selection.uses_plan(ProviderId::OpenAi) {
+        selection.plan_keys(opened, keys, settings, scanner)
+    } else {
+        let spare = key_provider(None, &keys, settings, scanner);
+        (keys, spare)
+    }
+}
+
 /// A launch without plan access must not keep another copy of the key.
 pub(crate) fn key_provider(
     source: Option<&PlanSource>,
@@ -1598,6 +1720,27 @@ pub(crate) fn key_provider(
     Some(Arc::new(move || {
         scanned_provider(id, base_url.clone(), key.clone(), false, &scanner)
     }))
+}
+
+const UNAVAILABLE: &str = "ChatGPT plan access is unavailable. Run fusor login.";
+pub(crate) const PLAN_NOTICES: [&str; 2] = [
+    "ChatGPT plan turns are outside dollar budgets. Set a limit for Fusor at https://chatgpt.com/settings/usage.",
+    "Turns on your ChatGPT plan use your plan's allowance. If you allowed it in ChatGPT, they can also spend your credits. Fusor cannot show what they cost; dollar budgets do not count them.",
+];
+
+fn prepare_clients(
+    mut providers: Providers,
+    used: Vec<ProviderId>,
+    keys: &ProviderKeys,
+    settings: &MergedSettings,
+    scanner: &Arc<Scanner>,
+) -> Result<Providers, String> {
+    for id in used {
+        if providers.get(id).is_err() {
+            providers = providers.with(configured_provider(id, keys, settings, scanner)?);
+        }
+    }
+    Ok(providers)
 }
 
 /// Launch and a later change use the same keys, user settings and secret scanner.
@@ -1682,7 +1825,7 @@ fn print_prompt(given: Option<String>) -> Result<String, u8> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
@@ -1725,14 +1868,14 @@ mod tests {
 
     /// A trusted-for-the-run git repo with one commit, a Fusor home and a tasks root, each
     /// in its own temporary directory, and a launch environment that points at them.
-    struct Fixture {
+    pub(crate) struct Fixture {
         home: TempDir,
         repo: TempDir,
         tasks: TempDir,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let f = Self {
                 home: TempDir::new().unwrap(),
                 repo: TempDir::new().unwrap(),
@@ -1767,7 +1910,7 @@ mod tests {
             fs::canonicalize(self.repo.path()).unwrap()
         }
 
-        fn process(&self) -> Process {
+        pub(crate) fn process(&self) -> Process {
             let path = |p: &Path| fs::canonicalize(p).unwrap().display().to_string();
             let env = BTreeMap::from([
                 ("HOME".to_owned(), path(self.home.path())),
@@ -2023,6 +2166,52 @@ mod tests {
     const DEPLOY: &str = "fake-deployment-value-for-the-switch-scan";
     const SWITCH_KEY: &str = "fake-switch-api-key-only-for-tests";
 
+    #[tokio::test]
+    async fn a_plan_builder_has_no_openai_key() {
+        use ProviderId::OpenAi;
+        let f = Fixture::new();
+        let mut p = f.process();
+        p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+        let dir = &p.paths.fusor_dir;
+        fs::create_dir_all(dir).unwrap();
+        crate::credentials::store(
+            dir,
+            &crate::credentials::Keys([(OpenAi, DEPLOY.into())].into()),
+        )
+        .unwrap();
+        let (settings, _) = load_settings(&p.paths, &p.fs, TrustState::Trusted, None);
+        let source = OpenedPlan::for_key_test().await;
+        for (record, opened) in [
+            (signed_in(), Some(&source)),
+            (signed_in(), None),
+            (Snapshot::missing(), None),
+        ] {
+            let selection = scripted(record, true, &["gpt-6-luna"]);
+            let (keys, scanner) = keys_and_scanner(&p);
+            let (keys, spare) = split_keys(&selection, opened, keys, &settings, &scanner);
+            assert_eq!(spare.is_some(), opened.is_some());
+            let direct = !selection.uses_plan(OpenAi);
+            assert_eq!(keys.get(OpenAi), direct.then_some(SWITCH_KEY));
+            assert_eq!(keys.available().contains(&OpenAi), direct);
+            assert!(keys.get(ProviderId::Anthropic).is_some());
+            for value in [SWITCH_KEY, DEPLOY] {
+                assert_eq!(keys.secrets().contains(&("OPENAI_API_KEY", value)), direct);
+                assert!(!scanner.known_hits(value).is_empty());
+            }
+            // A new caller on a cache miss doesn't even have to know about access.
+            assert_eq!(
+                configured_provider(OpenAi, &keys, &settings, &scanner).is_ok(),
+                direct
+            );
+            let empty = Providers::new();
+            assert_eq!(
+                prepare_clients(empty, vec![OpenAi], &keys, &settings, &scanner).is_ok(),
+                direct
+            );
+        }
+        crate::headless::finish_plan(Some(source.source)).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_public_entry_points_are_closed() {
         use std::os::unix::fs::DirBuilderExt;
@@ -2160,6 +2349,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn key_only_scanners_keep_both_key_sources_out_of_the_picker() {
+        use crate::credentials::{Keys, store};
+        let f = Fixture::new();
+        let mut p = f.process();
+        let mut run = prepare_in(
+            p,
+            &args(&["--trust", "--no-delegate"]),
+            LaunchMode::Interactive,
+        )
+        .await
+        .unwrap();
+        run.deps.provider = fake_lead(1);
+        Session::new(run.deps, run.cfg)
+            .unwrap()
+            .run(format!("hello {DEPLOY} {SWITCH_KEY}"), run.cancel)
+            .await;
+        p = f.process();
+        p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+        store(
+            &p.paths.fusor_dir,
+            &Keys([(ProviderId::OpenAi, DEPLOY.into())].into()),
+        )
+        .unwrap();
+        let (_, scanner) = keys_and_scanner(&p);
+        let choices = fusor_tui::resume::choices(
+            &run.store,
+            &p.paths.project_root,
+            &scanner,
+            &run.prices,
+            None,
+            true,
+        );
+        let prompt = &choices[0].prompt;
+        assert!(
+            prompt.starts_with("hello ")
+                && !prompt.contains(DEPLOY)
+                && !prompt.contains(SWITCH_KEY)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2984,7 +3214,7 @@ mod tests {
         );
     }
 
-    async fn wait_for_lead_lock(store: &SessionStore, id: &SessionId) {
+    pub(crate) async fn wait_for_lead_lock(store: &SessionStore, id: &SessionId) {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while store.lock_session(id).unwrap().is_none() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;

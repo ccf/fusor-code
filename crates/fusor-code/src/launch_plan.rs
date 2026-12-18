@@ -498,7 +498,17 @@ async fn settle(
         }
         let statuses = outcome.providers.values();
         if only.is_some() || statuses.clone().any(|s| matches!(s, KeyStatus::Usable(_))) {
-            *access = launch::keys_and_scanner(launch);
+            if ctx.selection.snapshot.state == crate::access::SignIn::Missing {
+                *access = launch::keys_and_scanner(launch);
+            } else {
+                // Keep the checked client's scanner and the tokens learned at
+                // snapshot time, including when the key overrides a sign-in.
+                access.0 =
+                    crate::headless::provider_keys(&launch.env, &crate::headless::stored_keys(dir));
+                for (name, value) in access.0.secrets() {
+                    access.1.learn(name, value);
+                }
+            }
             continue;
         }
         io.say(if statuses.clone().any(|s| matches!(s, KeyStatus::Unreachable)) {
@@ -1128,6 +1138,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn key_only_scanners_keep_both_key_sources() {
+        let mut chat = Chat::new(&[Anthropic], &["fake-key-entered"]);
+        let stored = "fake-shadowed-key";
+        fs::create_dir_all(&chat.launch.paths.fusor_dir).unwrap();
+        credentials::store(
+            &chat.launch.paths.fusor_dir,
+            &Keys([(Anthropic, stored.into())].into()),
+        )
+        .unwrap();
+        chat.access = keys_and_scanner(&chat.launch);
+        let winner = &chat.launch.env["ANTHROPIC_API_KEY"];
+        assert_eq!(chat.access.0.get(Anthropic), Some(winner.as_str()));
+        for value in [winner.as_str(), stored] {
+            assert!(!chat.access.1.known_hits(value).is_empty());
+        }
+        chat.lead = Some(LUNA);
+        chat.io.answer = Some(Answer::Row(1));
+        chat.run().await.unwrap();
+        assert_eq!(chat.access.0.get(OpenAi), Some("fake-key-entered"));
+        for (_, value) in chat.access.0.secrets() {
+            assert!(!chat.access.1.redact(value).text.contains(value));
+        }
+    }
+
+    #[tokio::test]
     async fn with_no_key_the_key_step_runs_and_the_launch_goes_on() {
         for named in [false, true] {
             let mut chat = Chat::new(&[], &[KEY, "", ""]);
@@ -1551,6 +1586,19 @@ mod tests {
         let mut chat = Chat::new(keys, &[KEY]);
         chat.selection = access::tests::scripted(snapshot, keys.contains(&OpenAi), list);
         chat
+    }
+
+    #[tokio::test]
+    async fn a_later_key_entry_keeps_the_checked_scanner() {
+        let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
+        let scanner = chat.access.1.clone();
+        scanner.learn("chatgpt refresh token", "fake-old-refresh");
+        chat.io.answer = Some(Answer::Row(1));
+        chat.run().await.unwrap();
+        assert!(Arc::ptr_eq(&scanner, &chat.access.1));
+        for value in [KEY, "fake-old-refresh"] {
+            assert!(!scanner.known_hits(value).is_empty());
+        }
     }
 
     #[tokio::test]

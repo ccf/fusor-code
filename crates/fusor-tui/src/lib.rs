@@ -71,6 +71,14 @@ use crate::status::Status;
 /// The approval requests the session sends, each with its answer's sender.
 pub type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>;
 
+/// The access to name in the direct OpenAI destination group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAiLabel {
+    Plain,
+    Plan,
+    Key,
+}
+
 /// Text `fusor-code` formats, passed in so this crate need not depend on it.
 #[derive(Clone, Copy)]
 pub struct TuiText {
@@ -86,19 +94,23 @@ pub struct TuiText {
     /// `/cost`: the session's cost per `provider:model`, as `-p`'s cost line has it.
     pub cost: fn(&SessionStore, &SessionId, &PriceTable) -> String,
     /// Where code goes, per provider, for the lead's model and the sidekicks', as `-p` says it.
-    pub destinations: fn(&ModelRef, Option<&ModelRef>) -> String,
+    pub destinations: fn(&ModelRef, Option<&ModelRef>, OpenAiLabel) -> String,
     /// What reconcile did, one line per session (Ruling T16).
     pub reconcile_notes: fn(&ReconcileReport) -> Vec<String>,
 }
 
 type BuildProvider = Arc<dyn Fn(ProviderId) -> Result<Arc<dyn Provider>, String> + Send + Sync>;
+type CheckModel = Arc<dyn Fn(&ModelRef) -> Result<(), String> + Send + Sync>;
 type KeyProvider = Arc<dyn Fn() -> Result<Arc<dyn Provider>, String> + Send + Sync>;
 
 /// The provider clients a change of the lead may use.
 #[derive(Clone)]
 pub struct LeadProviders {
-    /// The providers with a key at launch.
+    /// Providers with a key or usable plan access at launch.
     pub keyed: BTreeSet<ProviderId>,
+    pub openai_label: OpenAiLabel,
+    /// Checks the launch's plan model list without another request.
+    pub check_model: Option<CheckModel>,
     /// Reuse launch's client or build it once on demand.
     pub build: BuildProvider,
 }

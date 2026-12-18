@@ -163,6 +163,8 @@ pub(crate) fn launch(
 pub(crate) fn no_providers() -> LeadProviders {
     LeadProviders {
         keyed: BTreeSet::new(),
+        openai_label: OpenAiLabel::Plain,
+        check_model: None,
         build: Arc::new(|id| {
             let (var, name) = match id {
                 ProviderId::Anthropic => ("ANTHROPIC_API_KEY", "Anthropic"),
@@ -194,7 +196,7 @@ pub(crate) fn test_text() -> TuiText {
         },
         stats: |_, id, _| format!("stats for {id}\nmodel  input  output"),
         cost: |_, _, _| "cost $0.01: lead anthropic:claude-opus-5-5 $0.01".into(),
-        destinations: |lead, _| format!("{} (lead {})", lead.provider, lead.model),
+        destinations: |lead, _, _| format!("{} (lead {})", lead.provider, lead.model),
         reconcile_notes: |_| Vec::new(),
     }
 }

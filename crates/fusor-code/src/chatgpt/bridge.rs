@@ -22,11 +22,17 @@ fn check_missing(dir: &Path) -> Result<Snapshot, String> {
 }
 
 impl Backend for Bridge {
-    fn snapshot(&self, dir: &Path, _scanner: &Scanner) -> Result<Snapshot, String> {
+    fn snapshot(&self, dir: &Path, scanner: &Scanner) -> Result<Snapshot, String> {
         // A plain unlocked read is safe because writers replace the whole file atomically.
         let Some(record) = store::load(dir).map_err(|error| error.to_string())? else {
             return check_missing(dir);
         };
+        // A first prompt is scanned before the provider asks for its bearer.
+        // A key override may never ask for one at all.
+        if let Some(tokens) = &record.tokens {
+            scanner.learn("chatgpt access token", &tokens.access_token);
+            scanner.learn("chatgpt refresh token", &tokens.refresh_token);
+        }
         let state = match record.state {
             State::None => SignIn::None,
             State::SignedOut => SignIn::SignedOut,
