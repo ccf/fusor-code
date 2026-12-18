@@ -1,14 +1,18 @@
 //! OpenAI access for one launch. Selection uses only the person's inputs and
 //! the local sign-in snapshot. It never opens a provider or falls back on error.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use fusor_config::{ConfigPaths, OpenAiAuthChoice, OpenAiSettings};
-use fusor_protocol::Timestamp;
+use fusor_protocol::{ErrorClass, ModelRef, ProviderId, Timestamp};
+use fusor_provider::{Provider, ProviderError};
 use fusor_secrets::Scanner;
 
+use crate::headless::ProviderKeys;
 use crate::launch::OpenedPlan;
+use crate::output::SignInFix;
 
 pub(crate) trait Backend: Send + Sync {
     fn snapshot(&self, dir: &Path, scanner: &Scanner) -> Result<Snapshot, String>;
@@ -79,9 +83,123 @@ pub(crate) struct Selection {
     pub has_key: bool,
     pub base_url_set: bool,
     pub snapshot: Snapshot,
+    models: Option<Result<(Vec<String>, Scanner), String>>,
+}
+
+const LIST_FAILED: &str = "Could not check the ChatGPT plan model list. Try again later.";
+
+fn safe_slug(id: &str, scanner: &Scanner) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        && scanner.scan(id).is_empty()
+}
+
+/// With no installed backend, read neither access settings nor a record.
+pub(crate) fn for_launch(
+    paths: &ConfigPaths,
+    keys: &ProviderKeys,
+    scanner: &Scanner,
+    home: impl FnOnce() -> OpenAiSettings,
+) -> Result<Selection, String> {
+    let (settings, snapshot) = match installed() {
+        None => (OpenAiSettings::default(), Ok(Snapshot::missing())),
+        Some(b) => (home(), b.snapshot(&paths.fusor_dir, scanner)),
+    };
+    select(
+        None,
+        settings,
+        snapshot,
+        keys.get(ProviderId::OpenAi).is_some(),
+    )
+    .map_err(|e| e.message(paths))
 }
 
 impl Selection {
+    pub fn uses_plan(&self, provider: ProviderId) -> bool {
+        provider == ProviderId::OpenAi && self.access == Some(Access::ChatGpt)
+    }
+
+    pub fn available(&self, keys: &ProviderKeys) -> BTreeSet<ProviderId> {
+        let mut available = keys.available();
+        // Even a blocked plan must win the direct pairing before it stops.
+        if self.uses_plan(ProviderId::OpenAi) {
+            available.insert(ProviderId::OpenAi);
+        }
+        available
+    }
+
+    /// Check the scanned client once per launch. Keep failures too, so that a
+    /// later role or a new answer cannot turn a refusal into a different payer.
+    /// On SignInEnded the caller supplies the source's fix or the store's own error.
+    pub async fn check_models(
+        &mut self,
+        provider: &dyn Provider,
+        scanner: &Scanner,
+        ended: impl FnOnce() -> Result<SignInFix, String>,
+    ) {
+        if self.launch_sub().is_some() && self.models.is_none() {
+            self.record_models(provider.check().await, scanner, ended);
+        }
+    }
+
+    fn record_models(
+        &mut self,
+        result: Result<Option<Vec<String>>, ProviderError>,
+        scanner: &Scanner,
+        ended: impl FnOnce() -> Result<SignInFix, String>,
+    ) {
+        self.models = Some(match result {
+            Ok(Some(ids)) if ids.iter().all(|id| safe_slug(id, scanner)) => {
+                Ok((ids, scanner.clone()))
+            }
+            Err(e) if e.class == ErrorClass::PlanLimit => Err(
+                "ChatGPT plan limit reached. Manage usage: https://chatgpt.com/settings/usage."
+                    .into(),
+            ),
+            Err(e) if e.class == ErrorClass::SignInEnded => Err(match ended() {
+                Err(remedy) => remedy,
+                Ok(SignInFix::Reconsent) => stop_text(Stop::NoUsage, self.has_key),
+                Ok(SignInFix::OtherAccount) => {
+                    "The ChatGPT account changed. Start a new session.".into()
+                }
+                Ok(SignInFix::Login) => stop_text(Stop::Ended, self.has_key),
+            }),
+            _ => Err(LIST_FAILED.into()),
+        });
+    }
+
+    pub fn check_role(&self, role: &str, model: &ModelRef) -> Result<(), String> {
+        if !self.uses_plan(model.provider) {
+            return Ok(());
+        }
+        if let Some(stop) = self.local_stop() {
+            return Err(stop_text(stop, self.has_key));
+        }
+        let (ids, scanner) = self
+            .models
+            .as_ref()
+            .ok_or(LIST_FAILED)?
+            .as_ref()
+            .map_err(String::clone)?;
+        let slug = &model.model;
+        if !safe_slug(slug, scanner) || ids.iter().any(|id| !scanner.scan(id).is_empty()) {
+            return Err(LIST_FAILED.into());
+        }
+        if ids.contains(slug) {
+            return Ok(());
+        }
+        let list = if ids.is_empty() {
+            "none".into()
+        } else {
+            ids.join(", ")
+        };
+        Err(format!(
+            "Your ChatGPT plan does not list {role} {slug}. Available models: {list}."
+        ))
+    }
+
     pub fn launch_sub(&self) -> Option<&str> {
         if self.access == Some(Access::ChatGpt)
             && self.snapshot.state == SignIn::SignedIn
@@ -204,24 +322,260 @@ pub(crate) fn select(
         has_key,
         base_url_set: home.base_url_set,
         snapshot,
+        models: None,
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     use super::*;
     use fusor_config::{StdFs, TrustState, load_settings};
 
-    fn signed_in() -> Snapshot {
+    pub(crate) fn signed_in() -> Snapshot {
         Snapshot {
             state: SignIn::SignedIn,
             sub: Some("test-sub".into()),
             plan_usage: true,
             usable_client: true,
             ..Snapshot::missing()
+        }
+    }
+
+    pub(crate) fn scripted(snapshot: Snapshot, has_key: bool, list: &[&str]) -> Selection {
+        let mut s = select(None, Default::default(), Ok(snapshot), has_key).unwrap();
+        s.record_models(
+            Ok(Some(list.iter().map(|s| s.to_string()).collect())),
+            &Scanner::empty(),
+            || unreachable!(),
+        );
+        s
+    }
+
+    fn direct(slug: &str) -> ModelRef {
+        ModelRef {
+            provider: ProviderId::OpenAi,
+            model: slug.into(),
+        }
+    }
+
+    fn selected(has_key: bool) -> Selection {
+        select(None, OpenAiSettings::default(), Ok(signed_in()), has_key).unwrap()
+    }
+
+    #[test]
+    fn the_launch_stop_offers_the_key_only_when_one_is_present() {
+        use crate::{credentials, headless::provider_keys};
+        use ProviderId::OpenAi;
+        let (_home, _, paths) = home_settings();
+        let lead = direct("gpt-6-luna");
+        for (environment, saved, present) in [
+            (Some("fake-env-key"), "", true),
+            (None, "fake-file-key", true),
+            (Some(""), "", false),
+            (None, "", false),
+        ] {
+            let env = environment
+                .map(|k| ("OPENAI_API_KEY".into(), k.into()))
+                .into_iter()
+                .collect();
+            credentials::store(
+                &paths.fusor_dir,
+                &credentials::Keys([(OpenAi, saved.into())].into()),
+            )
+            .unwrap();
+            let keys = provider_keys(&env, &credentials::load(&paths.fusor_dir).unwrap());
+            let key = keys.get(OpenAi).is_some();
+            assert_eq!(key, present);
+            let suffix = if present {
+                ", or pass --openai-auth api-key to use your API key."
+            } else {
+                "."
+            };
+            let mut ended = signed_in();
+            ended.state = SignIn::Ended;
+            let mut dropped = signed_in();
+            dropped.usable_client = false;
+            let mut withdrawn = signed_in();
+            withdrawn.plan_usage = false;
+            let login = "ChatGPT sign-in ended. Run fusor login";
+            for (snapshot, text) in [
+                (Snapshot::missing(), "No ChatGPT sign-in. Run fusor login"),
+                (ended, login),
+                (dropped, login),
+                (
+                    withdrawn,
+                    "ChatGPT sign-in does not include plan usage. Run fusor login --reconsent",
+                ),
+            ] {
+                let s =
+                    select(Some(Access::ChatGpt), Default::default(), Ok(snapshot), key).unwrap();
+                assert_eq!(s.check_role("lead", &lead), Err(format!("{text}{suffix}")));
+            }
+            let mut s = selected(key);
+            s.base_url_set = true;
+            let set = if present {
+                ""
+            } else {
+                "set an OpenAI API key and "
+            };
+            assert_eq!(
+                s.check_role("lead", &lead),
+                Err(format!(
+                    "providers.openai.baseUrl is set, and a ChatGPT plan request goes only to https://api.openai.com. Remove the setting, or {set}pass --openai-auth api-key to keep the gateway on the key."
+                ))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_access_with_any_base_url_set_refuses_to_launch() {
+        use serde_json::json;
+        let (home, fs, mut paths) = home_settings();
+        paths.project_root = home.path().join("repo");
+        let folder = paths.project_root.join(".fusor");
+        std::fs::create_dir_all(&folder).unwrap();
+        let model = direct("gpt-6-luna");
+        let gateway = |url| json!({"providers":{"openai":{"baseUrl":url}}});
+        for url in [
+            json!(false),
+            json!(null),
+            json!("?"),
+            json!("https://api.openai.com"),
+            json!("https://example.test"),
+        ] {
+            for personal in [true, false] {
+                for (dir, set) in [(&paths.fusor_dir, personal), (&folder, !personal)] {
+                    let value = if set {
+                        gateway(url.clone())
+                    } else {
+                        json!({"providers":{"openai":{}}})
+                    };
+                    std::fs::write(dir.join("settings.json"), value.to_string()).unwrap();
+                }
+                let settings = load_settings(&paths, &fs, TrustState::Trusted, None).0;
+                let mut s =
+                    select(None, settings.openai_settings(), Ok(signed_in()), true).unwrap();
+                assert_eq!(s.launch_sub().is_none(), personal);
+                if personal {
+                    let (server, client) = list_server(json!({})).await;
+                    s.check_models(client.as_ref(), &Scanner::empty(), || unreachable!())
+                        .await;
+                    assert_eq!(
+                        s.check_role("lead", &model),
+                        Err(stop_text(Stop::BaseUrl, true))
+                    );
+                    assert!(server.received_requests().await.unwrap().is_empty());
+                }
+            }
+        }
+    }
+
+    async fn list_server(body: serde_json::Value) -> (wiremock::MockServer, Arc<dyn Provider>) {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let client = crate::launch::build_provider(
+            ProviderId::OpenAi,
+            Some(server.uri().parse().unwrap()),
+            "fake-list-key".into(),
+            false,
+        )
+        .unwrap();
+        let scanned = fusor_agent::ScanningProvider {
+            inner: client,
+            scanner: Arc::new(Scanner::empty()),
+        };
+        (server, Arc::new(scanned))
+    }
+
+    #[tokio::test]
+    async fn a_model_the_plan_does_not_list_stops_launch_with_the_list() {
+        use serde_json::json;
+        let scanner = Scanner::empty();
+        scanner.learn("test", "private-model-id");
+        let lead = direct("gpt-6-luna");
+        let other = direct("gpt-6");
+        for (body, list) in [
+            (
+                json!({"data":[{"id":"z"},{"id":"gpt-6-luna"}],"models":[{"slug":"gpt-6","visibility":"list"}]}),
+                Some("z, gpt-6-luna"),
+            ),
+            (
+                json!({"models":[{"slug":"gpt-6-luna","visibility":"list"},{"slug":"gpt-6","visibility":"hide"}]}),
+                Some("gpt-6-luna"),
+            ),
+            (json!({"data":[]}), Some("none")),
+            (
+                json!({"data":[{"id":"gpt-6-luna"},{"id":"bad\nslug"}]}),
+                None,
+            ),
+            (json!({"data":[{"id":"private-model-id"}]}), None),
+        ] {
+            let (server, client) = list_server(body).await;
+            let mut s = selected(true);
+            for _ in 0..2 {
+                s.check_models(client.as_ref(), &scanner, || unreachable!())
+                    .await;
+            }
+            assert_eq!(
+                s.check_role("lead", &lead).is_ok(),
+                matches!(list, Some(ids) if ids != "none")
+            );
+            let expected = list.map_or_else(
+                || LIST_FAILED.to_owned(),
+                |ids| {
+                    format!(
+                        "Your ChatGPT plan does not list sidekick gpt-6. Available models: {ids}."
+                    )
+                },
+            );
+            assert_eq!(s.check_role("sidekick", &other), Err(expected));
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+        let mut s = selected(true);
+        let provider = fusor_agent::FakeProvider::new(vec![])
+            .with_id(ProviderId::OpenAi)
+            .on_plan();
+        s.check_models(&provider, &scanner, || unreachable!()).await;
+        assert_eq!(s.check_role("lead", &lead), Err(LIST_FAILED.into()));
+        assert!(provider.requests().is_empty());
+    }
+
+    #[test]
+    fn list_errors_never_become_key_failures_or_expose_the_response() {
+        use ErrorClass::{Dropped, PlanLimit, SignInEnded};
+        use SignInFix::{Login, OtherAccount, Reconsent};
+        let lead = direct("gpt-6-luna");
+        let limit = "ChatGPT plan limit reached. Manage usage: https://chatgpt.com/settings/usage.";
+        let changed = "The ChatGPT account changed. Start a new session.";
+        let remedy = "test record: error reading the file";
+        for (class, fix, expected) in [
+            (Dropped, Ok(Login), LIST_FAILED.into()),
+            (PlanLimit, Ok(Login), limit.into()),
+            (SignInEnded, Ok(Login), stop_text(Stop::Ended, true)),
+            (SignInEnded, Ok(Reconsent), stop_text(Stop::NoUsage, true)),
+            (SignInEnded, Ok(OtherAccount), changed.into()),
+            (SignInEnded, Err(remedy.into()), remedy.into()),
+        ] {
+            let mut s = selected(true);
+            let error = ProviderError {
+                class,
+                status: None,
+                message: "private".into(),
+                usage: None,
+            };
+            s.record_models(Err(error), &Scanner::empty(), || fix);
+            assert_eq!(s.check_role("lead", &lead), Err(expected));
         }
     }
 

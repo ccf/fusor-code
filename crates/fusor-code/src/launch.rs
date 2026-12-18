@@ -36,12 +36,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use crate::access::{self, Selection};
 use crate::chatgpt::source::PlanSource;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
     DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_intent, cancel_on_signals,
-    choose_models, destinations, has_price, key_var, parse_budget, policy_loader, provider_keys,
-    run_limits, run_profile, start_delegation, stored_keys, unused_folder_model,
+    choose_models, destinations, key_var, parse_budget, policy_loader, provider_keys, run_limits,
+    run_profile, start_delegation, stored_keys, unused_folder_model,
 };
 use crate::prechat::Asker;
 use crate::{Launch as Process, exit, first_run, stats};
@@ -482,6 +483,27 @@ async fn prepare_resuming(
     resume: Option<SessionId>,
     asker: Option<Asker<'_>>,
 ) -> Result<Launch, u8> {
+    prepare_with(
+        launch,
+        args,
+        kind,
+        resume,
+        asker,
+        |p, settings, keys, scanner| {
+            access::for_launch(&p.paths, keys, scanner, || settings.openai_settings())
+        },
+    )
+    .await
+}
+
+async fn prepare_with(
+    launch: Process,
+    args: &RunArgs,
+    kind: LaunchMode,
+    resume: Option<SessionId>,
+    asker: Option<Asker<'_>>,
+    select: impl FnOnce(&Process, &MergedSettings, &ProviderKeys, &Scanner) -> Result<Selection, String>,
+) -> Result<Launch, u8> {
     let print = kind == LaunchMode::Print;
     // `-p` takes its prompt from the command line or stdin; the interactive session from the
     // person, once it runs.
@@ -603,6 +625,11 @@ async fn prepare_resuming(
     // The keys decide the default pairing, so they are found first: the environment's,
     // then the credentials file's (Ruling P8).
     let mut access = keys_and_scanner(&launch);
+    let stop = |reason: String| {
+        eprintln!("fusor: {reason}");
+        exit::USAGE
+    };
+    let selection = select(&launch, &settings, &access.0, &access.1).map_err(stop)?;
     let open_store = || {
         SessionStore::open(&paths.fusor_dir).map_err(|e| {
             eprintln!("fusor: {e}");
@@ -663,7 +690,16 @@ async fn prepare_resuming(
     let sidekick_flag = args.sidekick_model.as_deref();
     // Read once: a folder's `model` leads only when it has a price.
     let prices = stats::prices(&paths.fusor_dir);
-    let priced = |m: &ModelRef| has_price(&prices, m);
+    let ctx = crate::launch_plan::Interactive {
+        launch: &launch,
+        selection: &selection,
+        settings: &settings,
+        flags: (lead_flag, sidekick_flag),
+        prices: &prices,
+        may_delegate,
+        recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
+        draws: asker.is_some() && first_run::can_ask(launch.env.get("TERM").map(String::as_str)),
+    };
     // A launch that stops over its models first names a folder's `model` it did not use.
     let usage = |e: &str, keys: &ProviderKeys| {
         let lead_alone = choose_models(
@@ -672,8 +708,8 @@ async fn prepare_resuming(
             false,
             &settings,
             &launch.env,
-            &keys.available(),
-            &priced,
+            &selection.available(keys),
+            &|m| ctx.eligible(m),
         );
         if let Some(file) = unused_model_on_error(lead_flag, &settings, lead_alone) {
             say_refused_model("model", file);
@@ -682,7 +718,7 @@ async fn prepare_resuming(
         exit::USAGE
     };
     let plan_for = |keys: &ProviderKeys| {
-        let available = keys.available();
+        let available = selection.available(keys);
         #[cfg(all(feature = "test-rig", debug_assertions))]
         let skip = !print && launch.env.contains_key("FUSOR_RIG_SKIP_KEYS");
         #[cfg(all(feature = "test-rig", debug_assertions))]
@@ -691,21 +727,13 @@ async fn prepare_resuming(
         } else {
             available
         };
-        crate::launch_plan::plan(
-            (lead_flag, sidekick_flag),
-            &settings,
-            &launch,
-            &available,
-            &prices,
-            may_delegate,
-            |p| {
-                #[cfg(all(feature = "test-rig", debug_assertions))]
-                if skip {
-                    return Ok(());
-                }
-                provider_key(p, keys).map(|_| ())
-            },
-        )
+        crate::launch_plan::plan(&ctx, &available, |p| {
+            #[cfg(all(feature = "test-rig", debug_assertions))]
+            if skip {
+                return Ok(());
+            }
+            provider_key(p, keys).map(|_| ())
+        })
         .map_err(|e| usage(&e, keys))
     };
     let mut asker = asker;
@@ -714,15 +742,6 @@ async fn prepare_resuming(
     // with it redirected the person would be asked for a key they cannot see asked for.
     let can_ask = std::io::stderr().is_terminal();
     let models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
-        let ctx = crate::launch_plan::Interactive {
-            launch: &launch,
-            settings: &settings,
-            flags: (lead_flag, sidekick_flag),
-            prices: &prices,
-            may_delegate,
-            recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
-            draws: first_run::can_ask(launch.env.get("TERM").map(String::as_str)),
-        };
         let first_chat = asker.pre.first_chat;
         let (models, note) =
             crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
@@ -752,10 +771,16 @@ async fn prepare_resuming(
             }
             // The chat needs no answer to start a lead alone.
             Plan::LeadAlone(models) if !print => {
-                solo_note = Some(crate::launch_plan::LEAD_ALONE);
+                solo_note = Some(crate::launch_plan::alone(&selection));
                 models
             }
             Plan::LeadAlone(models) => {
+                if selection.uses_plan(models.lead.model.provider) {
+                    return Err(usage(&format!(
+                        "{} leads, but no default sidekick is available. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.",
+                        models.lead.model
+                    )));
+                }
                 let error = ModelError::NoSidekick {
                     lead: models.lead.model,
                 };
@@ -798,7 +823,7 @@ async fn prepare_resuming(
         &settings,
         &model,
         models.sidekick.as_ref(),
-        &keys.available(),
+        &selection.available(&keys),
     );
     let level = profile.level(level_name);
     let effort = args
@@ -911,6 +936,10 @@ async fn prepare_resuming(
             return Err(exit::USAGE);
         }
     }
+    selection.check_role("lead", &model).map_err(stop)?;
+    if let Some(m) = &sidekick {
+        selection.check_role("sidekick", m).map_err(stop)?;
+    }
     // Only the providers the lead and the sidekick use are built, and each needs its key.
     let mut used = vec![model.provider];
     if let Some(m) = &sidekick
@@ -929,6 +958,12 @@ async fn prepare_resuming(
         false
     };
     for p in &used {
+        // Plan client assembly is still closed. Never send a plan role to a key builder.
+        if selection.uses_plan(*p) {
+            return Err(stop(
+                "ChatGPT plan access is unavailable. Run fusor login.".into(),
+            ));
+        }
         if let Err(e) = provider_key(*p, &keys) {
             eprintln!("fusor: {e}");
             return Err(exit::USAGE);
@@ -1317,7 +1352,11 @@ async fn prepare_resuming(
     let update_check = update_check && !launch.env.contains_key("FUSOR_FAKE_PROVIDER");
     let switch_prices = prices.clone();
     // Delegation has its own copy. Only the lead's map can gain clients from here on.
-    let keyed = keys.available();
+    let mut keyed = keys.available();
+    let blocked = selection.uses_plan(ProviderId::OpenAi);
+    if blocked {
+        keyed.remove(&ProviderId::OpenAi);
+    }
     #[cfg(all(feature = "test-rig", debug_assertions))]
     let keyed = if scripted {
         let mut ids = std::collections::BTreeSet::from([cfg.model.provider]);
@@ -1342,6 +1381,9 @@ async fn prepare_resuming(
             build: {
                 let settings = settings.clone();
                 Arc::new(move |id| {
+                    if blocked && id == ProviderId::OpenAi {
+                        return Err("ChatGPT plan access is unavailable. Run fusor login.".into());
+                    }
                     let mut clients = clients.lock().unwrap_or_else(|e| e.into_inner());
                     if let Ok(client) = clients.get(id) {
                         return Ok(client);
@@ -1734,6 +1776,164 @@ mod tests {
         }
     }
 
+    use crate::access::{
+        SignIn, Snapshot,
+        tests::{scripted, signed_in},
+    };
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_stop_precedes_resumed_work() {
+        use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId};
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let store = SessionStore::open(&f.process().paths.fusor_dir).unwrap();
+        let base_sha = store
+            .read_journal(&id)
+            .unwrap()
+            .into_iter()
+            .find_map(|r| match r.entry {
+                JournalEntry::SessionInit { base, .. } => Some(base),
+                _ => None,
+            })
+            .unwrap();
+        // Reconciliation would park this orphaned claim and restart the task.
+        let task = TaskId(1);
+        let entry = JournalEntry::TaskClaimed {
+            task,
+            envelope: TaskEnvelope {
+                task_id: task,
+                base_sha,
+                plan_ref: PlanRef {
+                    step: StepId(1),
+                    version: 1,
+                },
+            },
+            brief: serde_json::from_value(json!({
+                "kind":"query","goal":"Read README.md","files":["README.md"],
+                "constraints":[],"acceptance":[],"may_edit_tests":false,"capabilities":{},
+                "budget":{"usd_cents":100,"wall_clock_s":60}
+            }))
+            .unwrap(),
+        };
+        store
+            .journal_append(&store.lock_session(&id).unwrap().unwrap(), &entry)
+            .unwrap();
+        let before = store.read_journal(&id).unwrap();
+        let mut ended = signed_in();
+        ended.state = SignIn::Ended;
+        for (choice, solo) in [
+            (Ok(scripted(ended, true, &[])), false),
+            (Ok(scripted(signed_in(), true, &["other"])), false),
+            (Err("damaged record at the test path".into()), true),
+        ] {
+            let mut process = f.process();
+            process
+                .env
+                .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let mut flags = args(&["--trust"]);
+            flags.no_delegate = solo;
+            let result = prepare_with(
+                process,
+                &flags,
+                LaunchMode::Interactive,
+                Some(id),
+                None,
+                |_, _, _, _| choice,
+            )
+            .await;
+            assert_eq!(result.err(), Some(2));
+            assert_eq!(store.read_journal(&id).unwrap(), before);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn key_only_planning_is_equivalent() {
+        let f = Fixture::new();
+        let process = || {
+            let mut p = f.process();
+            p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            p
+        };
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            for delegate in [true, false] {
+                let flag = if delegate { "--land" } else { "--no-delegate" };
+                let mut argv = vec!["--trust", "-p", "hi", flag];
+                if delegate {
+                    argv.push("hold");
+                }
+                let mut resume = None;
+                for resuming in [false, true] {
+                    let run = prepare_resuming(process(), &args(&argv), kind, resume)
+                        .await
+                        .unwrap();
+                    assert_eq!(run.resumed, resuming);
+                    assert_eq!(run.cfg.model.to_string(), "anthropic:claude-opus-5-5");
+                    assert_eq!(
+                        run.sidekick.as_ref().map(ToString::to_string),
+                        delegate.then(|| "openai:gpt-6-luna".into())
+                    );
+                    assert_eq!(run.profile, "opus-luna@2/standard");
+                    assert_eq!(run.sup.is_some(), delegate);
+                    assert!(run.first_run.notes.is_empty());
+                    let id = *run.deps.session.as_ref().unwrap().id();
+                    let store = run.store.clone();
+                    run.cancel.cancel();
+                    drop(run);
+                    wait_for_lead_lock(&store, &id).await;
+                    resume = Some(id);
+                }
+                argv.extend(["--model", "local:unknown"]);
+                assert_eq!(
+                    prepare_in(process(), &args(&argv), kind).await.err(),
+                    Some(2)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_chatgpt_without_a_sign_in_stops_launch_and_picks_no_other_sidekick() {
+        let f = Fixture::new();
+        let mut process = f.process();
+        process
+            .env
+            .insert("OPENROUTER_API_KEY".into(), "fake-routed-key".into());
+        let dir = &process.paths.fusor_dir;
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"providers":{"openai":{"auth":"chatgpt"}}}"#,
+        )
+        .unwrap();
+        let flags = args(&["--trust", "-p", "hi", "--land", "hold"]);
+        let missing = |_: &Process, s: &MergedSettings, _: &ProviderKeys, _: &Scanner| {
+            Ok(access::select(None, s.openai_settings(), Ok(Snapshot::missing()), false).unwrap())
+        };
+        let stopped = prepare_with(process, &flags, LaunchMode::Print, None, None, missing).await;
+        assert_eq!(stopped.err(), Some(exit::USAGE));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_alone_needs_a_named_lead_and_no_delegation_in_print_mode() {
+        let f = Fixture::new();
+        for named in [false, true] {
+            let mut process = f.process();
+            process.env.remove("ANTHROPIC_API_KEY");
+            let mut flags = args(&["--trust", "-p", "hi", "--land", "hold"]);
+            flags.model = named.then(|| "openai:gpt-6-luna".into());
+            let result = prepare_with(
+                process,
+                &flags,
+                LaunchMode::Print,
+                None,
+                None,
+                |_, _, _, _| Ok(scripted(signed_in(), false, &["gpt-6-luna"])),
+            )
+            .await;
+            assert_eq!(result.err(), Some(exit::USAGE));
+        }
+    }
+
     const DEPLOY: &str = "fake-deployment-value-for-the-switch-scan";
     const SWITCH_KEY: &str = "fake-switch-api-key-only-for-tests";
 
@@ -1798,6 +1998,23 @@ mod tests {
             assert!(source.is_none() && openai_key.is_none());
             assert_eq!(fs::read_to_string(&file).unwrap(), ended);
         }
+        let mut solo = f.process();
+        solo.env.remove("ANTHROPIC_API_KEY");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"providers":{"openai":{"auth":"chatgpt"}}}"#,
+        )
+        .unwrap();
+        solo.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+        let flags = args(&["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"]);
+        let keyed = prepare_in(solo, &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(
+            keyed.deps.provider.access(),
+            fusor_provider::Access::Metered
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), ended);
     }
 
     #[test]

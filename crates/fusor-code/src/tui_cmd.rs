@@ -3,6 +3,7 @@
 //! reopen an earlier lead session of this folder, including its tasks and held landings
 //! when delegation starts.
 
+use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
@@ -167,18 +168,26 @@ async fn find(
     loaded: bool,
     input: &mut Input,
 ) -> Result<Option<SessionId>, u8> {
-    let (store, process) = match target {
-        Target::New => return Ok(None),
-        Target::Id(id) => return Ok(Some(id)),
+    match target {
+        Target::New => Ok(None),
+        Target::Id(id) => Ok(Some(id)),
         Target::Latest | Target::Pick => {
-            let process = Process::here()?;
-            let store = SessionStore::open(&process.paths.fusor_dir).map_err(|e| {
-                eprintln!("fusor: {e}");
-                exit::FAILED
-            })?;
-            (store, process)
+            find_in(&Process::here()?, target, model_flag, loaded, input).await
         }
-    };
+    }
+}
+
+async fn find_in(
+    process: &Process,
+    target: Target,
+    model_flag: Option<&str>,
+    loaded: bool,
+    input: &mut Input,
+) -> Result<Option<SessionId>, u8> {
+    let store = SessionStore::open(&process.paths.fusor_dir).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::FAILED
+    })?;
     let root = &process.paths.project_root;
     if matches!(target, Target::Latest) {
         return match fusor_tui::resume::latest(&store, root) {
@@ -193,9 +202,10 @@ async fn find(
             }
         };
     }
-    let (keys, scanner) = launch::keys_and_scanner(&process);
+    let (keys, scanner) = launch::keys_and_scanner(process);
+    let available = picker_available(process, &keys, &scanner)?;
     let provider = model_flag
-        .map(|name| picker_provider(name, &keys))
+        .map(|name| picker_provider(name, &available))
         .transpose()
         .map_err(|e| {
             eprintln!("fusor: {e}");
@@ -236,22 +246,42 @@ fn picker_usage(process: &Process, model_flag: Option<&str>) -> Result<(), u8> {
         exit::USAGE
     };
     if let Some(name) = model_flag {
-        let (keys, _) = launch::keys_and_scanner(process);
-        picker_provider(name, &keys).map_err(|e| usage(e.to_string()))?;
+        let (keys, scanner) = launch::keys_and_scanner(process);
+        picker_provider(name, &picker_available(process, &keys, &scanner)?)
+            .map_err(|e| usage(e.to_string()))?;
     }
     stats::prices(&process.paths.fusor_dir).map_err(usage)?;
     Ok(())
+}
+
+/// Local only. Actual launch takes a fresh snapshot after the picker closes.
+fn picker_available(
+    process: &Process,
+    keys: &headless::ProviderKeys,
+    scanner: &fusor_secrets::Scanner,
+) -> Result<BTreeSet<ProviderId>, u8> {
+    use fusor_config::{TrustState, load_settings};
+    crate::access::for_launch(&process.paths, keys, scanner, || {
+        load_settings(&process.paths, &process.fs, TrustState::Untrusted, None)
+            .0
+            .openai_settings()
+    })
+    .map(|s| s.available(keys))
+    .map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::USAGE
+    })
 }
 
 /// Only an explicit --model constrains the picker. Alias overrides can change
 /// the model id but never its provider.
 fn picker_provider(
     name: &str,
-    keys: &headless::ProviderKeys,
+    available: &BTreeSet<ProviderId>,
 ) -> Result<ProviderId, headless::ModelError> {
     Ok(match choose_ref(name, &|_| None)? {
         Chosen::Model { model, .. } => model.provider,
-        Chosen::Default | Chosen::OpusPlan => default_pairing(&keys.available())?.lead.provider,
+        Chosen::Default | Chosen::OpusPlan => default_pairing(available)?.lead.provider,
     })
 }
 
@@ -463,6 +493,66 @@ mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn key_only_resume_and_profile_are_unchanged() {
+        use ProviderId::{Anthropic, OpenAi, OpenRouter};
+        use fusor_config::{ConfigPaths, StdFs, TrustState, load_settings};
+        let home = tempfile::tempdir().unwrap();
+        for (ids, lead, profile) in [
+            (&[Anthropic, OpenAi][..], Anthropic, "opus-luna"),
+            (&[OpenRouter, OpenAi], OpenRouter, "opus-luna-openrouter"),
+            (&[Anthropic], Anthropic, "opus-haiku"),
+        ] {
+            let mut env = std::collections::BTreeMap::from([(
+                "HOME".into(),
+                home.path().display().to_string(),
+            )]);
+            for &id in ids {
+                env.insert(headless::key_var(id).0.into(), format!("{id}-test-key"));
+            }
+            let fs = StdFs::new(&env);
+            let mut paths = ConfigPaths::from_env(&env, home.path(), &fs);
+            paths.managed_dir = None;
+            let process = Process { env, fs, paths };
+            let (settings, _) =
+                load_settings(&process.paths, &process.fs, TrustState::Untrusted, None);
+            let (keys, scanner) = launch::keys_and_scanner(&process);
+            let available = picker_available(&process, &keys, &scanner).unwrap();
+            for (flag, provider, name) in [
+                ("default", lead, profile),
+                ("openai:gpt-6-luna", OpenAi, "generic"),
+            ] {
+                picker_usage(&process, Some(flag)).unwrap();
+                let mut input = Input::default();
+                let picked = find_in(&process, Target::Pick, Some(flag), true, &mut input).await;
+                assert_eq!(picked, Ok(None));
+                assert_eq!(picker_provider(flag, &available).unwrap(), provider);
+                for delegate in [false, true] {
+                    let models = headless::choose_models(
+                        Some(flag),
+                        None,
+                        delegate,
+                        &settings,
+                        &process.env,
+                        &available,
+                        &|_| true,
+                    )
+                    .unwrap();
+                    assert_eq!(models.lead.model.provider, provider);
+                    let (p, _) = headless::run_profile(
+                        None,
+                        &settings,
+                        &models.lead.model,
+                        models.sidekick.as_ref(),
+                        &available,
+                    );
+                    assert_eq!(p.name, name);
+                }
+            }
+            assert_eq!(picker_usage(&process, Some("unknown:x")), Err(2));
+        }
+    }
 
     /// `/clear` and `/resume` go round the one relaunch loop: a new session, or the picker.
     #[test]

@@ -123,7 +123,7 @@ impl From<NoPairing> for ModelError {
 /// fall back to the pairing's lead too. A bare Claude model from `model` goes through
 /// OpenRouter when only an OpenRouter key (of Anthropic's and OpenRouter's) is present.
 /// The sidekick, resolved only when `delegate`, is `--sidekick-model`, else
-/// `sidekick.model`, else the pairing's sidekick. `available` is the providers with a key.
+/// `sidekick.model`, else the pairing's sidekick. `available` includes selected plan access.
 /// An alias's override variable counts only from the user-level settings `env` or, failing
 /// that, the process environment.
 pub(crate) fn choose_models(
@@ -133,7 +133,7 @@ pub(crate) fn choose_models(
     settings: &MergedSettings,
     env: &BTreeMap<String, String>,
     available: &BTreeSet<ProviderId>,
-    priced: &dyn Fn(&ModelRef) -> bool,
+    eligible: &dyn Fn(&ModelRef) -> bool,
 ) -> Result<Models, ModelError> {
     let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
     let pairing = || default_pairing(available);
@@ -183,7 +183,7 @@ pub(crate) fn choose_models(
     {
         if let Ok(candidate) = resolve(Some(&name))
             && Destination::of(&candidate.model) == Destination::of(&lead.model)
-            && priced(&candidate.model)
+            && eligible(&candidate.model)
         {
             lead = candidate;
             folder_model = Some(file);

@@ -121,6 +121,7 @@ fn names(places: &[Destination]) -> String {
 }
 
 fn offers(
+    selection: &crate::access::Selection,
     available: &BTreeSet<ProviderId>,
     prices: &PriceTable,
     lead: &ModelRef,
@@ -130,8 +131,15 @@ fn offers(
     in_use: bool,
 ) -> (Vec<Offer>, Option<usize>) {
     let mut pairs = pairings(available);
+    let runnable = |m: &ModelRef| {
+        available.contains(&m.provider)
+            && prices.require_ref(m).is_ok()
+            && selection.check_role("model", m).is_ok()
+    };
+    if selection.uses_plan(ProviderId::OpenAi) {
+        pairs.retain(|pair| runnable(&pair.lead) && runnable(&pair.sidekick));
+    }
     let recommended = !pairs.is_empty();
-    let runnable = |m: &ModelRef| available.contains(&m.provider) && prices.lookup_ref(m).is_some();
     let mut used = vec![Destination::of(lead)];
     let mut active = None;
     if let Some(sidekick) = sidekick.filter(|m| runnable(lead) && runnable(m)) {
@@ -263,7 +271,7 @@ pub(crate) async fn ask_defaults(
     };
     let sidekick = models.sidekick.clone().or_else(|| own(true)?.sidekick);
     let in_use = models.folder_model.is_none();
-    let (offers, marked) = offers(available, prices, &lead, sidekick, in_use);
+    let (offers, marked) = offers(ctx.selection, available, prices, &lead, sidekick, in_use);
     if offers.is_empty() {
         return Ok(None);
     }
@@ -615,6 +623,7 @@ mod tests {
         delegate: bool,
         first_chat: bool,
         draws: bool,
+        selection: crate::access::Selection,
     }
 
     impl Chat {
@@ -639,6 +648,11 @@ mod tests {
                 delegate: true,
                 first_chat: true,
                 draws: true,
+                selection: crate::access::tests::scripted(
+                    crate::access::Snapshot::missing(),
+                    keys.contains(&OpenAi),
+                    &[],
+                ),
             }
         }
 
@@ -656,7 +670,9 @@ mod tests {
             let launch = &self.launch;
             let mut access = keys_and_scanner(launch);
             let (settings, _) = load_settings(&launch.paths, &launch.fs, TrustState::Trusted, None);
+            let selection = &self.selection;
             let ctx = Interactive {
+                selection,
                 launch,
                 settings: &settings,
                 flags: self.flags,
@@ -671,19 +687,11 @@ mod tests {
                 ctx,
                 &mut access,
                 |keys| {
-                    plan(
-                        self.flags,
-                        &settings,
-                        launch,
-                        &keys.available(),
-                        &self.prices,
-                        self.delegate,
-                        |p| {
-                            keys.get(p)
-                                .map(|_| ())
-                                .ok_or_else(|| format!("missing {p}"))
-                        },
-                    )
+                    plan(&ctx, &selection.available(keys), |p| {
+                        keys.get(p)
+                            .map(|_| ())
+                            .ok_or_else(|| format!("missing {p}"))
+                    })
                     .map_err(|_| 2)
                 },
                 self.first_chat,
@@ -1010,6 +1018,37 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
         let mut chat = Chat::new(&[OpenAi]);
         chat.file(SETTINGS, json!({"lead":{"model":LUNA}}));
         chat.run([]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_listed_plan_models_can_be_saved_as_defaults() {
+        use crate::access::tests::{scripted, signed_in};
+        for listed in [false, true] {
+            let mut chat = Chat::new(&[Anthropic, OpenRouter]);
+            chat.delegate = false;
+            chat.selection = scripted(
+                signed_in(),
+                false,
+                if listed { &["gpt-6-luna"] } else { &[] },
+            );
+            let answers = std::iter::once(Row(0)).chain((!listed).then_some(Row(0)));
+            assert!(chat.run(answers).await.unwrap().sidekick.is_none());
+            let rows = &chat.io.questions[0].rows;
+            assert_eq!(rows.len(), if listed { 4 } else { 3 });
+            assert_eq!(rows[0].label.contains("through OpenRouter"), !listed);
+            let (lead, sidekick) = if listed {
+                (OPUS, LUNA)
+            } else {
+                (
+                    "openrouter:anthropic/claude-opus-5.5",
+                    "openrouter:openai/gpt-6-luna",
+                )
+            };
+            assert_eq!(
+                chat.saved(),
+                json!({"lead":{"model":lead},"sidekick":{"model":sidekick}})
+            );
+        }
     }
 
     #[tokio::test]
