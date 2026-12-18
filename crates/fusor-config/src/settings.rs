@@ -538,6 +538,42 @@ struct CachePin {
     named: Option<CacheTier>,
 }
 
+/// The user's `providers.openai.auth`. Only an absent setting leaves the choice automatic.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OpenAiAuthChoice {
+    #[default]
+    Auto,
+    ChatGpt,
+    ApiKey,
+    Invalid,
+}
+
+/// OpenAI access settings from the user's Fusor file alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OpenAiSettings {
+    pub auth: OpenAiAuthChoice,
+    /// Even a null or invalid `baseUrl` prevents plan access.
+    pub base_url_set: bool,
+}
+
+impl OpenAiSettings {
+    fn read(value: &Map<String, Value>) -> Self {
+        let Some(openai) = value.get("providers").and_then(|p| p.get("openai")) else {
+            return Self::default();
+        };
+        let auth = match openai.get("auth") {
+            None => OpenAiAuthChoice::Auto,
+            Some(Value::String(s)) if s == "chatgpt" => OpenAiAuthChoice::ChatGpt,
+            Some(Value::String(s)) if s == "apiKey" => OpenAiAuthChoice::ApiKey,
+            Some(_) => OpenAiAuthChoice::Invalid,
+        };
+        Self {
+            auth,
+            base_url_set: openai.get("baseUrl").is_some(),
+        }
+    }
+}
+
 /// The merged settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedSettings {
@@ -555,6 +591,7 @@ pub struct MergedSettings {
     /// the first one that is present and is not one.
     own_default_mode: Option<String>,
     cache_pins: BTreeMap<String, CachePin>,
+    openai: OpenAiSettings,
 }
 
 impl MergedSettings {
@@ -669,6 +706,11 @@ impl MergedSettings {
     pub fn auto_compact_window(&self) -> Option<u64> {
         let w = self.value.get("autoCompactWindow")?.as_u64()?;
         Some(w.clamp(AUTO_COMPACT_WINDOW.0, AUTO_COMPACT_WINDOW.1))
+    }
+
+    /// The home file's access settings before malformed endpoints were removed.
+    pub fn openai_settings(&self) -> OpenAiSettings {
+        self.openai
     }
 
     /// From `providers.anthropic.baseUrl`, honoured only from `~/.fusor/settings.json`.
@@ -879,6 +921,7 @@ pub fn load_settings(
 
     let mut layers = Vec::new();
     let mut cache_pins = BTreeMap::new();
+    let mut openai = OpenAiSettings::default();
     for (scope, file, base_dir) in files {
         let Some(mut value) = read_object(fs, &file, scope, &mut report) else {
             continue;
@@ -886,6 +929,9 @@ pub fn load_settings(
         let bad_mode = (!scope.is_repo())
             .then(|| unreadable_mode(&value))
             .flatten();
+        if scope == Scope::FusorUser {
+            openai = OpenAiSettings::read(&value);
+        }
         sanitise(&mut value, scope, &file, &mut report);
         if scope == Scope::FusorUser {
             cache_pins = read_cache_pins(&mut value, &file, &mut report);
@@ -898,7 +944,9 @@ pub fn load_settings(
             bad_mode,
         });
     }
-    (merge(layers, cache_pins), report)
+    let mut merged = merge(layers, cache_pins);
+    merged.openai = openai;
+    (merged, report)
 }
 
 fn managed_drop_ins(fs: &dyn ReadFs, dir: &Path, report: &mut ParseReport) -> Vec<PathBuf> {
@@ -1583,6 +1631,7 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
         // A mode one of the person's files names stands over one that cannot be read.
         own_default_mode: own_default_mode.or(own_bad_mode),
         cache_pins,
+        openai: OpenAiSettings::default(),
     }
 }
 
@@ -1680,6 +1729,7 @@ mod tests {
             own_model: None,
             own_default_mode: None,
             cache_pins: BTreeMap::new(),
+            openai: OpenAiSettings::default(),
         }
     }
 
@@ -1736,6 +1786,7 @@ mod tests {
             own_model: None,
             own_default_mode: None,
             cache_pins: BTreeMap::new(),
+            openai: OpenAiSettings::default(),
         };
         let default = Duration::from_secs(DEFAULT_MAX_WAIT_MINUTES * 60);
         assert_eq!(
@@ -1800,6 +1851,7 @@ mod tests {
                 own_model: None,
                 own_default_mode: None,
                 cache_pins: BTreeMap::new(),
+                openai: OpenAiSettings::default(),
             }
         };
         for scope in [

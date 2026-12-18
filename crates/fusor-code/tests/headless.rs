@@ -1,6 +1,8 @@
 //! `fusor -p`: arguments, output formats, exit codes, limits and signals.
 
 mod common;
+#[path = "fixtures/key_runs.rs"]
+mod key_runs;
 
 use std::fs;
 use std::time::{Duration, Instant};
@@ -1911,4 +1913,50 @@ fn p_reports_profile_and_level() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     assert!(env.requests().is_empty());
+}
+
+#[test]
+fn a_key_run_keeps_its_bytes() {
+    use wiremock::{Mock, ResponseTemplate, matchers::path};
+
+    for (format, code) in [("text", 0), ("stream-json", 4)] {
+        let env = Env::new();
+        if code == 0 {
+            env.script_openai(vec![
+                openai_end_turn("hello", openai_usage(100, 10, 5, 1)).into(),
+            ]);
+        } else {
+            env.rt.block_on(
+                Mock::given(path("/v1/responses"))
+                    .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                        "error": {"message": "key rejected", "code": "invalid_api_key"}
+                    })))
+                    .mount(&env.openai),
+            );
+        }
+        let out = key_runs::command(&env, format)
+            .env_remove("ANTHROPIC_API_KEY")
+            .args([
+                "-p",
+                "say hello",
+                "--no-delegate",
+                "--model",
+                "openai:gpt-6-luna",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert!(env.requests().is_empty());
+        assert_eq!(env.openai_requests().len(), 1);
+        if format == "stream-json" {
+            let log = fs::read(env.lead_dir().join("log.jsonl")).unwrap();
+            let result = out
+                .stdout
+                .strip_prefix(log.as_slice())
+                .expect("stream starts with the entire log");
+            assert!(!log.is_empty());
+            assert_eq!(result.iter().filter(|&&b| b == b'\n').count(), 1);
+        }
+        key_runs::check(&env, &out, format);
+    }
 }

@@ -1,5 +1,7 @@
 //! The `fusor` command-line interface.
 
+#[allow(dead_code)] // Installed only when sign-in reaches the CLI.
+mod access;
 mod config_cmd;
 
 #[allow(dead_code)] // Step 5 wires sign-in into the CLI and removes this allowance.

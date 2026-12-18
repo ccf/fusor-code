@@ -648,6 +648,191 @@ fn fusor_keys_are_known_and_typed() {
 }
 
 #[test]
+fn home_access_preserves_key_settings() {
+    use fusor_protocol::{CacheIntent, CacheTier};
+
+    let t = Tree::new();
+    let home = t.fusor_user();
+    let folder = t.project();
+    const ALIAS: &str = "ANTHROPIC_DEFAULT_SONNET_MODEL";
+    let providers = json!({
+        "anthropic": {"baseUrl": "https://a.example"},
+        "openai": {"baseUrl": "http://o.example/v1", "cacheTtl": "12h"},
+        "openrouter": {"cacheTtl": "short"}
+    });
+    write(
+        &home,
+        json!({"providers": providers, "env": {ALIAS: "claude-home"}}),
+    );
+    write(
+        &folder,
+        json!({"model": "sonnet", "env": {ALIAS: "claude-repo"}}),
+    );
+    write(&t.user(), json!({"env": {ALIAS: "claude-compat"}}));
+    let (merged, report) = load(&t, None);
+    assert_eq!(
+        merged.value,
+        json!({
+            "model": "sonnet", "providers": providers, "env": {ALIAS: "claude-home"}
+        })
+    );
+    let mut sources = BTreeMap::from([("/model".to_string(), (Scope::Project, folder.clone()))]);
+    for pointer in [
+        "/env",
+        "/env/ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "/providers",
+        "/providers/anthropic",
+        "/providers/anthropic/baseUrl",
+        "/providers/openai",
+        "/providers/openai/baseUrl",
+        "/providers/openai/cacheTtl",
+        "/providers/openrouter",
+        "/providers/openrouter/cacheTtl",
+    ] {
+        sources.insert(pointer.into(), (Scope::FusorUser, home.clone()));
+    }
+    assert_eq!(merged.sources, sources);
+    assert_eq!(
+        report,
+        ParseReport {
+            refused_repo_keys: vec![key(&folder, &format!("/env/{ALIAS}"))],
+            ..Default::default()
+        }
+    );
+    assert_eq!(merged.user_env(ALIAS).as_deref(), Some("claude-home"));
+    assert_eq!(merged.cache_intent("openai"), Some(CacheIntent::Long));
+    assert_eq!(merged.pinned_cache_tier("openai"), Some(CacheTier::H12));
+    assert_eq!(merged.cache_intent("openrouter"), Some(CacheIntent::Short));
+    assert_eq!(merged.pinned_cache_tier("openrouter"), None);
+    assert_eq!(
+        merged.provider_base_url().unwrap().as_str(),
+        "https://a.example/"
+    );
+    assert_eq!(
+        merged.base_url("openai").unwrap().as_str(),
+        "http://o.example/v1"
+    );
+    assert_eq!(merged.base_url("openrouter"), None);
+}
+
+#[test]
+fn a_repository_cannot_choose_the_access() {
+    use fusor_config::{OpenAiAuthChoice, OpenAiSettings, PROJECT_SETTINGS_FILES};
+
+    let t = Tree::new();
+    let injected = json!({
+        "providers": {"openai": {
+            "auth": "chatgpt", "baseUrl": "https://folder.example",
+            "apiKey": "sk-test-folder", "login": true, "answer": "yes"
+        }},
+        "apiKeyHelper": "folder-helper",
+        "env": {"OPENAI_API_KEY": "sk-test-folder", "OPENAI_BASE_URL": "https://folder.example"},
+        "login": true, "answer": "yes"
+    });
+    let files = PROJECT_SETTINGS_FILES
+        .map(|(_, path)| t.repo.join(path))
+        .into_iter()
+        .chain([
+            t.managed_file(),
+            t.managed.join("managed-settings.d/10-openai.json"),
+            t.user(),
+            t.flag(),
+        ]);
+    for file in files {
+        write(&file, injected.clone());
+        let flag = (file == t.flag()).then_some(file.as_path());
+        for trust in [TrustState::Trusted, TrustState::Untrusted] {
+            for (home, auth) in [
+                (json!({}), OpenAiAuthChoice::Auto),
+                (
+                    json!({"providers": {"openai": {"auth": "apiKey"}}}),
+                    OpenAiAuthChoice::ApiKey,
+                ),
+            ] {
+                write(&t.fusor_user(), home.clone());
+                let (merged, report) = load_settings(&t.paths(), &std_fs(), trust, flag);
+                assert!(report.file_errors.is_empty(), "{report:?}");
+                assert_eq!(
+                    merged.openai_settings(),
+                    OpenAiSettings {
+                        auth,
+                        base_url_set: false,
+                    },
+                    "{file:?} {trust:?}"
+                );
+                assert_eq!(merged.base_url("openai"), None);
+                assert_eq!(merged.value.get("providers"), home.get("providers"));
+                assert!(merged.value.get("login").is_none());
+                assert!(merged.value.get("answer").is_none());
+                if file.starts_with(&t.repo) {
+                    assert!(merged.value.get("apiKeyHelper").is_none());
+                    assert!(merged.value.get("env").is_none());
+                }
+            }
+        }
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn raw_home_url_presence_survives_validation() {
+    use fusor_config::OpenAiAuthChoice::{ChatGpt, Invalid};
+
+    let t = Tree::new();
+    let settings = |value: Value| json!({"providers": {"openai": value}});
+    write(
+        &t.fusor_project(),
+        settings(json!({"baseUrl": "https://folder.example"})),
+    );
+    for (value, parsed) in [
+        (json!(null), None),
+        (json!(false), None),
+        (json!({}), None),
+        (json!(""), None),
+        (json!("not a url"), None),
+        (json!("file:///tmp"), None),
+        (
+            json!("https://api.openai.com"),
+            Some("https://api.openai.com/"),
+        ),
+        (
+            json!("http://proxy.example/v1"),
+            Some("http://proxy.example/v1"),
+        ),
+    ] {
+        write(
+            &t.fusor_user(),
+            settings(json!({"auth": "chatgpt", "baseUrl": value})),
+        );
+        let (merged, report) = load(&t, None);
+        assert!(merged.openai_settings().base_url_set, "{value}");
+        assert_eq!(merged.openai_settings().auth, ChatGpt);
+        assert_eq!(
+            merged.base_url("openai").as_ref().map(|u| u.as_str()),
+            parsed
+        );
+        assert_eq!(report.file_errors.len(), usize::from(parsed.is_none()));
+        assert_eq!(
+            report.refused_repo_keys,
+            [key(&t.fusor_project(), "/providers/openai/baseUrl")]
+        );
+    }
+    for auth in [
+        json!("ChatGPT"),
+        json!("api-key"),
+        json!(null),
+        json!(1),
+        json!({}),
+    ] {
+        write(&t.fusor_user(), settings(json!({"auth": auth})));
+        let (merged, report) = load(&t, None);
+        assert_eq!(merged.openai_settings().auth, Invalid, "{auth}");
+        assert!(!merged.openai_settings().base_url_set);
+        assert!(report.file_errors.is_empty());
+    }
+}
+
+#[test]
 fn provider_base_url_comes_from_fusor_user_only() {
     let t = Tree::new();
     let providers = |url: &str| json!({ "providers": { "anthropic": { "baseUrl": url } } });
