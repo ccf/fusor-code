@@ -853,7 +853,7 @@ struct Router {
 #[async_trait]
 impl Provider for Router {
     fn id(&self) -> ProviderId {
-        ProviderId::Anthropic
+        self.lead.id()
     }
 
     /// The lead's access. The method has no request to route by, so it answers for the
@@ -1017,7 +1017,19 @@ pub(crate) async fn delegating_at(
         )
         .unwrap(),
     );
-    let meta = lead_cfg(true).meta(
+    let mut cfg = lead_cfg(true);
+    let mut side_model = model(SIDEKICK);
+    let mut table = prices();
+    if router.id() == ProviderId::OpenAi {
+        use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+        cfg.model = ModelRef {
+            provider: router.id(),
+            model: "gpt-6-luna".into(),
+        };
+        side_model = cfg.model.clone();
+        table = load_price_table(BUILTIN_PRICES, None).unwrap();
+    }
+    let meta = cfg.meta(
         &fx.user,
         &fx.user,
         false,
@@ -1057,7 +1069,7 @@ pub(crate) async fn delegating_at(
             tasks_dir: fx.tasks.clone(),
         },
         providers: Providers::new().with(router.clone()),
-        prices: prices(),
+        prices: table.clone(),
         base_policy: policy.clone(),
         reload_policy: Arc::new(move || Ok(p.clone())) as ReloadPolicy,
         reviewer: None,
@@ -1071,7 +1083,7 @@ pub(crate) async fn delegating_at(
             ..Limits::default()
         },
         sidekick: SidekickConfig {
-            model: model(SIDEKICK),
+            model: side_model,
             effort: Effort::Medium,
             cache_intent: fusor_protocol::CacheIntent::Long,
             keep_remote: false,
@@ -1110,7 +1122,7 @@ pub(crate) async fn delegating_at(
             .fold(ToolRegistry::m0_default(), |r, t| r.with(t)),
         policy,
         store: fx.store.clone(),
-        prices: prices(),
+        prices: table,
         instructions: vec![],
         on_demand: None,
         groups: Arc::new(ProcessGroups::new()),
@@ -1137,7 +1149,7 @@ pub(crate) async fn delegating_at(
     };
     let l = TuiLaunch {
         deps,
-        cfg: lead_cfg(true),
+        cfg,
         plan_hooks: None,
         providers: crate::tests::no_providers(),
         requests: Some(requests),
@@ -1601,6 +1613,78 @@ async fn after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again(
     .await;
     assert_eq!(sup.plan_stops().seq, 2);
     assert!(panel_row(&mut c, "t1").unwrap().contains("paused:"));
+    c.quit().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_key_choice_moves_new_delegation_and_a_paused_lead() {
+    use crate::tests::limit;
+    use ProviderId::OpenAi;
+    use fusor_protocol::journal::{PlanAnswer::UseKey, PlanCause::PlanLimit};
+
+    let fx = fixture();
+    let b = brief(TaskKind::Query, "find the readme", &[]);
+    let mut script = delegate(&b);
+    script.push(limit());
+    let lead = Arc::new(FakeProvider::new(script).with_id(OpenAi).on_plan());
+    let side = Arc::new(FakeProvider::new(vec![limit()]).with_id(OpenAi).on_plan());
+    let (mut l, sup) = delegating(&fx, lead.clone(), side.clone(), None).await;
+    let add = json!({"action":"add","text":"check again"});
+    let start = json!({"action":"start","step":"s2","brief":b});
+    let paid = Arc::new(
+        FakeProvider::new(vec![
+            call("p2", "Plan", add),
+            call("d2", "Delegate", start),
+            end("looking"),
+            end("found"),
+        ])
+        .with_id(OpenAi),
+    );
+    let next =
+        Arc::new(FakeProvider::new(vec![call("r", "Report", report("done"))]).with_id(OpenAi));
+    let client = Arc::new(Router {
+        lead: paid.clone(),
+        sidekick: next.clone(),
+    });
+    l.sidekick = Some(l.cfg.model.clone());
+    l.plan_hooks = Some(crate::PlanHooks {
+        cause: Arc::new(|| None),
+        key: Some(Arc::new(move || Ok(client.clone()))),
+    });
+    let mut c = crate::tests::chat_sized(l, 160, 30);
+    c.send("check the files");
+    c.pump_until(|c| {
+        c.app.plan_prompt.lead_paused() == Some(PlanLimit)
+            && panel_row(c, "t1").is_some_and(|r| r.contains("paused: ChatGPT plan limit reached"))
+            && c.live_region().contains("[k] use my API key")
+    })
+    .await;
+    for code in [KeyCode::Tab, KeyCode::Char('k'), KeyCode::Char('y')] {
+        c.app.pause();
+        c.on_event(key(code));
+        c.draw().unwrap();
+    }
+    c.pump_until(|c| panel_row(c, "t2").is_some_and(|r| r.contains("Delivered")))
+        .await;
+    assert!(
+        journal(&fx, &sup).contains(&JournalEntry::PlanAccessAnswer {
+            cause: PlanLimit,
+            answer: UseKey,
+        })
+    );
+    assert!(has(
+        &c.committed(),
+        "Task t1 stays paused. The lead may cancel it and delegate again."
+    ));
+    assert_eq!(
+        sup.run_report().paused,
+        [(TaskId(1), ErrorClass::PlanLimit)]
+    );
+    assert_eq!(lead.requests().len(), 3);
+    assert_eq!(side.requests().len(), 1);
+    assert!(paid.requests().len() >= 2);
+    assert_eq!(next.requests().len(), 1);
     c.quit().await;
 }
 

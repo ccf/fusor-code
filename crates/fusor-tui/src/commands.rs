@@ -5,12 +5,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use fusor_agent::{ModelSwitch, SwitchRequest};
+use fusor_agent::{AccessSwitch, ModelSwitch, SwitchRequest};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{ModelRef, ProviderId};
-use fusor_provider::Destination;
 use fusor_provider::models::parse_model_ref;
+use fusor_provider::{Destination, Provider};
 use fusor_store::{LiveLock, SessionStore};
 use fusor_supervisor::{ModeSwitch, Supervisor};
 
@@ -29,6 +29,8 @@ pub struct Controls {
     pub plan_provider: Option<ProviderId>,
     pub plan_hooks: Option<crate::PlanHooks>,
     pub switch: ModelSwitch,
+    pub access: AccessSwitch,
+    pub openai_key: Option<Arc<dyn Provider>>,
     pub providers: crate::LeadProviders,
     pub tool_cwd: ToolCwd,
     /// The supervisor, which switches the mode for the lead and later tasks and journals it.
@@ -51,6 +53,15 @@ pub struct Controls {
 }
 
 impl Controls {
+    fn lead_provider(&self, p: ProviderId) -> Result<Arc<dyn Provider>, String> {
+        if p == ProviderId::OpenAi
+            && let Some(key) = &self.openai_key
+        {
+            return Ok(key.clone());
+        }
+        (self.providers.build)(p)
+    }
+
     pub fn record(&self, e: &JournalEntry) -> Result<(), String> {
         let Some(sup) = &self.sup else {
             let saved = self.store.journal_append(&self.lock, e);
@@ -289,7 +300,7 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
     let crosses = Destination::of(&next) != Destination::of(&ctl.model);
     if crosses || (app.status.context.is_some() && ctl.switch.size() >= 20_000) {
         // Refuse before asking. Launch retains the client for the answer.
-        if let Err(e) = (ctl.providers.build)(next.provider) {
+        if let Err(e) = ctl.lead_provider(next.provider) {
             return refuse(app, e);
         }
         app.plan_prompt.leave_front();
@@ -314,7 +325,7 @@ pub(crate) fn request_change(app: &mut App, next: ModelRef, answer: Change) {
     let provider = if ctl.switch.prices().lookup_ref(&next).is_none() {
         None
     } else {
-        match (ctl.providers.build)(next.provider) {
+        match ctl.lead_provider(next.provider) {
             Ok(client) => {
                 if client.access() == fusor_provider::Access::Plan {
                     ctl.plan_provider = Some(next.provider);

@@ -349,7 +349,8 @@ impl App {
             && !self.landings.confirming_revert()
             && self.plan_prompt.takes_key(&key, completing)
         {
-            let (took, act) = self.plan_prompt.on_key(key, quiet);
+            let offer = plan_prompt::offers_key(self);
+            let (took, act) = self.plan_prompt.on_key(key, quiet, offer);
             if let Some(act) = act {
                 plan_prompt::run(self, act);
             }

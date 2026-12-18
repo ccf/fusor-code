@@ -293,6 +293,9 @@ async fn chat(
         Err(code) => return (code, None),
     };
     let plan = launch.plan.clone();
+    let plan_hooks = plan
+        .as_ref()
+        .map(|s| crate::chatgpt::source::plan_hooks(s, launch.openai_key.clone()));
     // Keep even an in-flight check across /clear and /resume.
     let mut updates = match notices {
         Some(rx) if launch.update_check => rx.clone(),
@@ -313,7 +316,7 @@ async fn chat(
         deps: launch.deps,
         cfg: launch.cfg,
         providers: launch.providers,
-        plan_hooks: None,
+        plan_hooks,
         requests: launch.requests,
         sup: launch.sup,
         cancel: launch.cancel,

@@ -18,6 +18,7 @@ use tokio::time::timeout;
 use super::flow::Ctx;
 use super::issuer::{Issuer, IssuerClient};
 use super::refresh::{Access, Ended, RefreshError, Why, refresh_with_tail, stored};
+use crate::launch::KeyProvider;
 
 pub(crate) const COOL_DOWN: Duration = Duration::from_secs(45);
 // One issuer request (30 seconds) plus five seconds for the write.
@@ -341,6 +342,25 @@ impl PlanTokenSource for PlanSource {
 
     async fn replace(&self, rejected: &SecretString) -> Result<SecretString, PlanStop> {
         self.get(Some(rejected.clone())).await
+    }
+}
+
+pub(crate) fn plan_hooks(source: &PlanSource, key: Option<KeyProvider>) -> fusor_tui::PlanHooks {
+    use fusor_tui::SignInCause;
+
+    let source = source.clone();
+    fusor_tui::PlanHooks {
+        cause: Arc::new(move || {
+            source.cause().map(|cause| match cause {
+                Cause::NotSignedIn => SignInCause::NotSignedIn,
+                Cause::OtherAccount => SignInCause::OtherAccount,
+                Cause::Refused => SignInCause::Refused,
+                Cause::ClientDropped => SignInCause::ClientDropped,
+                Cause::PlanUsageWithdrawn => SignInCause::PlanUsageWithdrawn,
+                Cause::Unreadable => SignInCause::Unreadable,
+            })
+        }),
+        key,
     }
 }
 
@@ -968,6 +988,68 @@ mod tests {
         ));
         assert_eq!(r.source.cause(), Some(Cause::Refused));
         assert!(r.record().state == State::Ended);
+    }
+
+    #[tokio::test]
+    async fn the_hooks_report_the_sources_cause_as_a_closed_value() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use fusor_tui::SignInCause as Why;
+
+        let r = Rig::start(IN_DATE).await;
+        assert!(super::plan_hooks(&r.source, None).key.is_none());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider: Arc<dyn Provider> =
+            Arc::new(fusor_agent::FakeProvider::default().with_id(ProviderId::OpenAi));
+        let key = {
+            let calls = calls.clone();
+            let provider = provider.clone();
+            Arc::new(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(provider.clone())
+            })
+        };
+        let hooks = super::plan_hooks(&r.source, Some(key));
+        let ended = Record {
+            state: State::Ended,
+            ..signed_out()
+        };
+        let mut dropped = ended.clone();
+        dropped.clients.remove(SUB);
+        for (record, why) in [
+            (Some(signed_out()), Why::NotSignedIn),
+            (Some(ended), Why::Refused),
+            (Some(dropped), Why::ClientDropped),
+            (Some(empty_record()), Why::NotSignedIn),
+            (None, Why::NotSignedIn),
+            (Some(other_account()), Why::OtherAccount),
+            (Some(without_plan()), Why::PlanUsageWithdrawn),
+        ] {
+            match record {
+                Some(record) => r.write(&record),
+                None => fs::remove_file(store::path(r.dir.path())).unwrap(),
+            }
+            assert!(matches!(
+                r.source.current().await,
+                Err(PlanStop::SignInEnded)
+            ));
+            assert_eq!((hooks.cause)(), Some(why));
+        }
+        let path = store::path(r.dir.path());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            r.source.current().await,
+            Err(PlanStop::SignInEnded)
+        ));
+        assert_eq!((hooks.cause)(), Some(Why::Unreadable));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        r.write(&signed_in(IN_DATE));
+        token(r.source.current().await, OLD_ACCESS);
+        assert_eq!((hooks.cause)(), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(Arc::ptr_eq(&hooks.key.unwrap()().unwrap(), &provider));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        r.no_requests().await;
     }
 
     #[tokio::test]
@@ -1691,13 +1773,17 @@ mod tests {
     fn nothing_at_launch_builds_plan_access_yet() {
         // Every line outside this module that names it or reads the launch
         // field. A new one must be added here deliberately.
-        const MENTIONS: [(&str, &str); 4] = [
+        const MENTIONS: [(&str, &str); 5] = [
             ("headless.rs", "let plan = launch.plan.clone();"),
             (
                 "headless.rs",
                 "use crate::chatgpt::source::{DRAIN_WAIT, PlanSource, drain_plan};",
             ),
             ("launch.rs", "use crate::chatgpt::source::PlanSource;"),
+            (
+                "tui_cmd.rs",
+                ".map(|s| crate::chatgpt::source::plan_hooks(s, launch.openai_key.clone()));",
+            ),
             ("tui_cmd.rs", "let plan = launch.plan.clone();"),
         ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

@@ -1,7 +1,8 @@
 //! One prompt per cause, in the order raised. Only a person's key can answer.
 use std::sync::Arc;
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use fusor_protocol::ProviderId;
 use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause, PlanCause::*};
 use fusor_protocol::task::TaskId;
 use fusor_supervisor::PlanStops;
@@ -9,6 +10,39 @@ use fusor_supervisor::PlanStops;
 use crate::SignInCause;
 use crate::app::App;
 use crate::chat_inbox::PlanGo;
+
+pub const CONFIRM_ROW: &str = "Use your API key, metered?  [y]es [n]o";
+pub const CONFIRM_NOTE: &str = "Use your OpenAI API key for the rest of this session? It is metered: \
+    OpenAI bills the key per token, and dollar budgets count it. For a lasting change set \
+    providers.openai.auth to \"apiKey\" in ~/.fusor/settings.json.";
+
+pub fn offers_key(app: &App) -> bool {
+    let Some(ctl) = &app.ctl else { return false };
+    ctl.plan_hooks.as_ref().is_some_and(|h| h.key.is_some())
+        && std::iter::once(&ctl.model).chain(&ctl.sidekick).all(|m| {
+            m.provider != ProviderId::OpenAi || ctl.switch.prices().lookup_ref(m).is_some()
+        })
+}
+
+pub fn withdraw_confirm(app: &mut App) {
+    app.plan_prompt.leave_front();
+    app.transcript.aside_note(
+        "The API key confirmation does not fit in this window, so it was closed. \
+        Nothing changed. Make the window larger, then press Tab and k.",
+    );
+}
+
+fn key_note(paused: Option<TaskId>) -> String {
+    let mut note =
+        "OpenAI requests now use your API key for the rest of this session. They are metered."
+            .to_owned();
+    if let Some(id) = paused {
+        note.push_str(&format!(
+            " Task {id} stays paused. The lead may cancel it and delegate again."
+        ));
+    }
+    note
+}
 
 fn remedy(why: Option<SignInCause>) -> &'static str {
     match why {
@@ -23,7 +57,7 @@ fn remedy(why: Option<SignInCause>) -> &'static str {
 pub enum Raised {
     New(PlanCause, bool, Option<SignInCause>),
     Changed(&'static str),
-    Late(TaskId),
+    Late(TaskId, PlanCause),
 }
 
 pub fn note(raised: &Raised) -> String {
@@ -34,7 +68,16 @@ pub fn note(raised: &Raised) -> String {
     };
     match raised {
         Raised::Changed(line) => line.to_string(),
-        Raised::Late(id) => format!("Task {id} paused on the ChatGPT plan."),
+        Raised::Late(id, cause) => {
+            let why = match cause {
+                PlanLimit => "ChatGPT plan limit reached",
+                SignInEnded => "ChatGPT sign-in ended",
+            };
+            format!(
+                "Task {id} was still on your ChatGPT plan and has paused ({why}). \
+                New tasks use your API key. The lead may cancel it and delegate again."
+            )
+        }
         Raised::New(SignInEnded, _, why) => {
             format!("ChatGPT sign-in ended. {lead} {}", remedy(*why))
         }
@@ -50,6 +93,8 @@ pub fn note(raised: &Raised) -> String {
 pub enum Act {
     NotNow(PlanCause),
     TryAgain(PlanCause),
+    Confirm,
+    UseKey(PlanCause),
 }
 
 #[derive(Default, PartialEq)]
@@ -58,6 +103,7 @@ enum Focus {
     Out,
     Row,
     Usage,
+    Confirm,
 }
 
 struct Slot {
@@ -73,6 +119,7 @@ pub struct PlanPrompt {
     // Missing means never raised (or reset by a successful retry).
     slots: Vec<Slot>,
     focus: Focus,
+    pub confirm_drawn: bool,
     seen: u64,
     on_key: bool,
     trying_again: bool,
@@ -103,6 +150,11 @@ impl PlanPrompt {
 
     pub fn on_lead_stop(&mut self, cause: PlanCause, why: Option<SignInCause>) -> Option<Raised> {
         self.go.pause_shown(cause);
+        // The task's answer may have preceded this event and had a
+        // different cause. Release this wait on its own cause.
+        if self.key_chosen() {
+            self.go.give(cause);
+        }
         self.stop(cause, None, why)
     }
 
@@ -113,7 +165,7 @@ impl PlanPrompt {
         why: Option<SignInCause>,
     ) -> Option<Raised> {
         if self.key_chosen() {
-            return task.map(Raised::Late);
+            return task.map(|id| Raised::Late(id, cause));
         }
         let why = why.filter(|_| cause == SignInEnded);
         if let Some(slot) = self.slots.iter_mut().find(|s| s.cause == cause) {
@@ -146,13 +198,25 @@ impl PlanPrompt {
         self.slots.iter().find(|s| !s.dismissed)
     }
 
+    #[cfg(test)]
     pub fn row(&self) -> Option<String> {
+        self.row_with_offer(false)
+    }
+
+    pub fn row_with_offer(&self, offer: bool) -> Option<String> {
         let slot = self.pending()?;
+        if self.confirming() {
+            return Some(CONFIRM_ROW.into());
+        }
         if self.focus == Focus::Usage {
             return Some("Buy usage or raise the limit at https://chatgpt.com/settings/usage  [t] I have, try again [n]ot now".into());
         }
         let (label, buy) = match slot.cause {
             SignInEnded => (format!("ChatGPT sign-in ended. {}", remedy(slot.why)), ""),
+            PlanLimit if offer => (
+                "ChatGPT plan limit reached.".into(),
+                "[b]uy more usage [k] use my API key ",
+            ),
             PlanLimit => ("ChatGPT plan limit reached.".into(), "[b]uy more usage "),
         };
         let tab = if self.in_front() { "" } else { "Tab: " };
@@ -166,16 +230,22 @@ impl PlanPrompt {
 
     pub fn leave_front(&mut self) {
         self.focus = Focus::Out;
+        self.confirm_drawn = false;
+    }
+
+    pub fn confirming(&self) -> bool {
+        self.focus == Focus::Confirm
     }
 
     pub fn takes_key(&self, key: &KeyEvent, completing: bool) -> bool {
         self.pending().is_some() && (self.in_front() || (!completing && key.code == KeyCode::Tab))
     }
 
-    pub fn on_key(&mut self, key: KeyEvent, quiet: bool) -> (bool, Option<Act>) {
+    pub fn on_key(&mut self, key: KeyEvent, quiet: bool, offer: bool) -> (bool, Option<Act>) {
         use KeyCode::*;
         // App counts even a swallowed key, so a burst after Tab keeps restarting the pause.
-        if !quiet && self.takes_key(&key, false) {
+        let decline = self.confirming() && matches!(key.code, Enter | Esc | Char('n'));
+        if !quiet && !decline && self.takes_key(&key, false) {
             return (true, None);
         }
         let Some(slot) = self.slots.iter_mut().find(|s| !s.dismissed) else {
@@ -183,7 +253,10 @@ impl PlanPrompt {
         };
         let cause = slot.cause;
         match key.code {
-            Tab => self.focus = Focus::Row,
+            Tab => {
+                self.leave_front();
+                self.focus = Focus::Row;
+            }
             Enter | Esc | Char('n') if self.focus != Focus::Out => {
                 slot.dismissed = true;
                 self.leave_front();
@@ -194,6 +267,19 @@ impl PlanPrompt {
             }
             Char('t') if self.focus == Focus::Usage => {
                 return (true, Some(Act::TryAgain(cause)));
+            }
+            Char('k') if cause == PlanLimit && self.focus == Focus::Row && offer => {
+                if key.kind == KeyEventKind::Press && key.modifiers.is_empty() {
+                    self.focus = Focus::Confirm;
+                    self.confirm_drawn = false;
+                    return (true, Some(Act::Confirm));
+                }
+            }
+            Char('y') if self.focus == Focus::Confirm => {
+                if self.confirm_drawn && key.kind == KeyEventKind::Press && key.modifiers.is_empty()
+                {
+                    return (true, Some(Act::UseKey(cause)));
+                }
             }
             _ => {
                 self.leave_front();
@@ -233,12 +319,60 @@ impl PlanPrompt {
 }
 
 pub fn run(app: &mut App, act: Act) {
-    let Some(ctl) = &app.ctl else { return };
-    let p = &mut app.plan_prompt;
     let (cause, answer) = match act {
+        Act::Confirm => return app.transcript.aside_note(CONFIRM_NOTE),
+        Act::UseKey(cause) => {
+            if !offers_key(app) {
+                app.notice = Some("The API key is no longer available for these models. OpenAI stays on your ChatGPT plan.".into());
+                return;
+            }
+            let Some(ctl) = &mut app.ctl else { return };
+            let Some(build_key) = ctl.plan_hooks.as_ref().and_then(|h| h.key.as_ref()) else {
+                return;
+            };
+            let provider = match build_key() {
+                Ok(provider) => provider,
+                Err(e) => {
+                    app.notice = Some(format!(
+                        "Could not use the API key: {e}. OpenAI stays on your ChatGPT plan."
+                    ));
+                    return;
+                }
+            };
+            let recorded = match &ctl.sup {
+                Some(sup) => sup.use_openai_key(cause, provider.clone()),
+                None => ctl.record(&JournalEntry::PlanAccessAnswer {
+                    cause,
+                    answer: PlanAnswer::UseKey,
+                }),
+            };
+            if recorded.is_err() {
+                app.notice =
+                    Some("Could not record the choice. OpenAI stays on your ChatGPT plan.".into());
+                return;
+            }
+            ctl.access.to_key(provider.clone());
+            ctl.openai_key = Some(provider);
+            ctl.plan_provider = None;
+            let p = &mut app.plan_prompt;
+            p.on_key = true;
+            p.slots.clear();
+            p.leave_front();
+            p.go.give(p.lead_paused().unwrap_or(cause));
+            app.notice = None;
+            let paused = ctl.sup.as_ref().and_then(|sup| {
+                sup.run_report()
+                    .paused
+                    .into_iter()
+                    .find_map(|(id, class)| PlanCause::of(&class).map(|_| id))
+            });
+            return app.transcript.aside_note(&key_note(paused));
+        }
         Act::NotNow(c) => (c, PlanAnswer::NotNow),
         Act::TryAgain(c) => (c, PlanAnswer::TryAgain),
     };
+    let Some(ctl) = &app.ctl else { return };
+    let p = &mut app.plan_prompt;
     let result = match (&ctl.sup, answer) {
         (Some(sup), PlanAnswer::TryAgain) => sup.reopen_plan_delegation(cause, answer),
         _ => ctl.record(&JournalEntry::PlanAccessAnswer { cause, answer }),
@@ -264,6 +398,12 @@ pub fn status_lines(app: &App) -> Vec<String> {
     let mut lines = Vec::new();
     if app.ctl.as_ref().is_some_and(|c| c.plan_hooks.is_some()) {
         let p = &app.plan_prompt;
+        if p.key_chosen() {
+            return vec![
+                "ChatGPT plan: limit reached; you chose your API key for the rest of this session"
+                    .into(),
+            ];
+        }
         for (cause, label) in [(PlanLimit, "limit reached"), (SignInEnded, "sign-in ended")] {
             let answer = match p.slots.iter().find(|s| s.cause == cause) {
                 Some(s) if s.dismissed => "not now",

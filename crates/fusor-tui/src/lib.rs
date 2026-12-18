@@ -90,6 +90,7 @@ pub struct TuiText {
 }
 
 type BuildProvider = Arc<dyn Fn(ProviderId) -> Result<Arc<dyn Provider>, String> + Send + Sync>;
+type KeyProvider = Arc<dyn Fn() -> Result<Arc<dyn Provider>, String> + Send + Sync>;
 
 /// The provider clients a change of the lead may use.
 #[derive(Clone)]
@@ -123,6 +124,7 @@ pub enum SignInCause {
 /// Absent when the session did not launch on the plan.
 pub struct PlanHooks {
     pub cause: Arc<dyn Fn() -> Option<SignInCause> + Send + Sync>,
+    pub key: Option<KeyProvider>,
 }
 
 /// Everything the chat needs, built by `fusor-code`'s launch.
@@ -775,6 +777,8 @@ impl<B: Backend + Clone> Chat<B> {
             plan_provider,
             plan_hooks,
             switch: session.model_switch(),
+            access: session.access_switch(),
+            openai_key: None,
             providers,
             tool_cwd: session.tool_cwd(),
             sup: sup.clone(),
@@ -924,6 +928,7 @@ impl<B: Backend + Clone> Chat<B> {
             }
             Event::Paste(text) => self.app.on_paste(&text),
             Event::Resize(..) => {
+                self.app.plan_prompt.confirm_drawn = false;
                 if let Some(warning) = &mut self.app.warning {
                     warning.drawn = false;
                 }
@@ -941,10 +946,22 @@ impl<B: Backend + Clone> Chat<B> {
     /// Writes the finished rows above the live region, then draws it, after the bell when a
     /// prompt asks for it.
     fn draw(&mut self) -> std::io::Result<()> {
+        let visible = std::mem::take(&mut self.app.plan_prompt.confirm_drawn);
         if let Some(warning) = &self.app.warning {
             warning.before_draw();
         }
         let result = self.draw_frame();
+        // Include the synchronized flush. Start the same quiet second as the
+        // model warning when the question first appears or returns after resize.
+        if result.is_ok()
+            && self.app.plan_prompt.confirming()
+            && render::confirm_fits(&self.app, self.term.get_frame().area())
+        {
+            self.app.plan_prompt.confirm_drawn = true;
+            if !visible {
+                self.app.warning_visible();
+            }
+        }
         if let Some(warning) = &mut self.app.warning {
             if result.is_err() {
                 // What the draw wrote above the area may not have reached the screen.
@@ -1089,6 +1106,9 @@ impl<B: Backend + Clone> Chat<B> {
             self.app.announce_prompt();
         } else if self.app.approvals.current().is_none() {
             models::announce(&mut self.app, area);
+        }
+        if self.app.plan_prompt.confirming() && !render::confirm_fits(&self.app, area) {
+            plan_prompt::withdraw_confirm(&mut self.app);
         }
         self.flush_transcript(area.width)?;
         let app = &self.app;
