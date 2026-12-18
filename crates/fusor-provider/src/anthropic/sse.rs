@@ -42,10 +42,17 @@ fn invalid(message: impl Into<Box<str>>) -> ProviderError {
 pub(crate) struct Decoder {
     buf: Vec<u8>,
     data: Option<String>,
+    // The plan probe needs the wire name even when the data isn't JSON.
+    #[cfg(feature = "test-util")]
+    name: Option<String>,
+    #[cfg(feature = "test-util")]
+    pub(crate) names: VecDeque<Option<String>>,
 }
 
 impl Decoder {
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, ProviderError> {
+        #[cfg(feature = "test-util")]
+        self.names.clear();
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(end) = self.buf.iter().position(|&b| b == b'\n') {
@@ -55,7 +62,18 @@ impl Decoder {
                 line.pop();
             }
             let line = String::from_utf8(line).map_err(|_| invalid("event stream is not UTF-8"))?;
+            #[cfg(feature = "test-util")]
+            if let Some(value) = line.strip_prefix("event:") {
+                self.name = Some(value.strip_prefix(' ').unwrap_or(value).to_owned());
+            }
             if line.is_empty() {
+                #[cfg(feature = "test-util")]
+                {
+                    let name = self.name.take().filter(|s| !s.is_empty());
+                    if self.data.is_some() {
+                        self.names.push_back(name);
+                    }
+                }
                 out.extend(self.data.take());
             } else if let Some(value) = line.strip_prefix("data:") {
                 let value = value.strip_prefix(' ').unwrap_or(value);
