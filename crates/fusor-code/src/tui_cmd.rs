@@ -313,6 +313,7 @@ async fn chat(
         deps: launch.deps,
         cfg: launch.cfg,
         providers: launch.providers,
+        plan_hooks: None,
         requests: launch.requests,
         sup: launch.sup,
         cancel: launch.cancel,

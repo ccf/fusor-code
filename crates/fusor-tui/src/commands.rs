@@ -27,6 +27,7 @@ pub struct Controls {
     pub model: ModelRef,
     /// Launch caches one client per provider. Keep its access across switches and undos.
     pub plan_provider: Option<ProviderId>,
+    pub plan_hooks: Option<crate::PlanHooks>,
     pub switch: ModelSwitch,
     pub providers: crate::LeadProviders,
     pub tool_cwd: ToolCwd,
@@ -50,6 +51,20 @@ pub struct Controls {
 }
 
 impl Controls {
+    pub fn record(&self, e: &JournalEntry) -> Result<(), String> {
+        let Some(sup) = &self.sup else {
+            let saved = self.store.journal_append(&self.lock, e);
+            return saved.map(|_| ()).map_err(|e| e.to_string());
+        };
+        match e {
+            JournalEntry::PlanAccessStopped { cause, .. } => sup.record_lead_plan_stop(*cause),
+            JournalEntry::PlanAccessAnswer { cause, answer } => {
+                sup.record_plan_answer(*cause, *answer)
+            }
+            _ => Err("expected a plan stop or answer".into()),
+        }
+    }
+
     /// The change the session has yet to make, read from the session each time: a copy
     /// kept here could disagree with it for good. A request for the model in use is none.
     pub fn waiting(&self) -> Option<ModelRef> {
@@ -156,6 +171,9 @@ pub fn run(app: &mut App, line: &str) {
         "/cost" => cost(app),
         "/stats" => stats(app),
         "/status" => status(app),
+        "/sidekick" if app.ctl.as_ref().is_some_and(|c| c.plan_hooks.is_some()) => {
+            crate::plan_prompt::bring_back(app)
+        }
         "/land" => land(app),
         "/clear" => clear(app),
         "/resume" => resume(app),
@@ -212,6 +230,7 @@ fn model(app: &mut App, arg: &str) {
         if app.rows < PICKER_FLOOR {
             app.note_picker_floor();
         } else {
+            app.plan_prompt.leave_front();
             app.picker = Some(Picker::open(ctl));
             app.wait_out_enter();
         }
@@ -273,6 +292,7 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
         if let Err(e) = (ctl.providers.build)(next.provider) {
             return refuse(app, e);
         }
+        app.plan_prompt.leave_front();
         app.warning = Some(Warning::new(next));
         app.wait_out_enter();
         return;
@@ -508,6 +528,7 @@ fn status(app: &mut App) {
             (ctl.text.destinations)(&next, ctl.sidekick.as_ref())
         ));
     }
+    lines.extend(crate::plan_prompt::status_lines(app));
     notes(app, &lines);
 }
 

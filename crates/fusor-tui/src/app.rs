@@ -24,6 +24,7 @@ use crate::commands::{self, Controls};
 use crate::complete::Files;
 use crate::editor::{Editor, History};
 use crate::models;
+use crate::plan_prompt;
 use crate::status::{Hint, Status};
 use crate::tool_rows::ToolRows;
 use crate::transcript::{Kind, Row, Transcript};
@@ -128,6 +129,7 @@ pub struct App {
     pub panel: crate::panel::Panel,
     /// The session's landings, a held one as a prompt row.
     pub landings: crate::landings::LandingView,
+    pub plan_prompt: crate::plan_prompt::PlanPrompt,
     /// A landing a resolve just found still held: its outcome line said so, so the journal's
     /// note of the same hold is not written again.
     said_held: Option<fusor_protocol::journal::LandingId>,
@@ -189,6 +191,7 @@ impl App {
             delegating: false,
             panel: crate::panel::Panel::default(),
             landings: crate::landings::LandingView::default(),
+            plan_prompt: Default::default(),
             said_held: None,
             scanner,
             user,
@@ -280,7 +283,15 @@ impl App {
             && typing(Some(at), now)
         {
             self.closed_by = Some((at, code, c));
+            self.plan_prompt.leave_front();
             return;
+        }
+        if ctrl
+            || self.quit_dialog.is_some()
+            || self.approvals.current().is_some()
+            || self.overlay_open()
+        {
+            self.plan_prompt.leave_front();
         }
         let chord = std::mem::take(&mut self.chord);
         let armed = std::mem::take(&mut self.quit_armed);
@@ -327,12 +338,27 @@ impl App {
         }
         // The command or file popup comes before a held landing.
         if !ctrl && self.files.key(&mut self.editor, key.code) {
+            self.plan_prompt.leave_front();
             return;
         }
         if ctrl || !matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace) {
             self.files.close();
         }
         let completing = key.code == KeyCode::Tab && self.editor.text().starts_with('/');
+        if !ctrl
+            && !self.landings.confirming_revert()
+            && self.plan_prompt.takes_key(&key, completing)
+        {
+            let (took, act) = self.plan_prompt.on_key(key, quiet);
+            if let Some(act) = act {
+                plan_prompt::run(self, act);
+            }
+            if took {
+                self.landings.clear_focus();
+                return;
+            }
+        }
+        self.plan_prompt.leave_front();
         if !ctrl && !completing && self.landings.takes_key(&key, now) {
             let (took, lines) = self.landings.on_key(key);
             if !lines.is_empty() {
@@ -458,6 +484,43 @@ impl App {
         }
     }
 
+    fn lead_stopped(&mut self, class: ErrorClass) {
+        use fusor_protocol::journal::{JournalEntry, PlanCause};
+        let Some(cause) = PlanCause::of(&class) else {
+            return;
+        };
+        let why = self.sign_in_cause(cause == PlanCause::SignInEnded);
+        if let Some(raised) = self.plan_prompt.on_lead_stop(cause, why) {
+            self.plan_note(raised);
+        }
+        let mut notice = self.plan_prompt.notice(cause);
+        let tasks = vec![];
+        let stop = JournalEntry::PlanAccessStopped { cause, tasks };
+        if let Some(ctl) = &self.ctl
+            && let Err(e) = ctl.record(&stop)
+        {
+            notice.push_str(&format!(" Journal write failed: {e}"));
+        }
+        self.notice = Some(notice);
+    }
+
+    pub fn on_plan_stops(&mut self, view: fusor_supervisor::PlanStops) {
+        let why = self.sign_in_cause(self.plan_prompt.new_sign_in(&view));
+        for raised in self.plan_prompt.on_stops(&view, why) {
+            self.plan_note(raised);
+        }
+    }
+
+    fn sign_in_cause(&self, needed: bool) -> Option<crate::SignInCause> {
+        let hooks = self.ctl.as_ref()?.plan_hooks.as_ref()?;
+        if needed { (hooks.cause)() } else { None }
+    }
+
+    fn plan_note(&mut self, raised: plan_prompt::Raised) {
+        self.transcript.aside_note(&plan_prompt::note(&raised));
+        self.bell |= quiet_long_enough(self.last_key, Instant::now());
+    }
+
     /// A resolve of a held landing finished: the transcript says how.
     pub fn on_resolved(&mut self, done: &crate::landings::Resolved) {
         let line = self.landings.resolved(done);
@@ -511,6 +574,7 @@ impl App {
     }
 
     fn prompt_shown(&mut self, now: Instant) {
+        self.plan_prompt.leave_front();
         self.landings.clear_focus();
         if quiet_long_enough(self.last_key, now) {
             self.bell = true;
@@ -658,6 +722,7 @@ impl App {
     /// Pasted text goes into the editor as typed text, its newlines kept; nothing is sent.
     /// Into a prompt's comment it goes on one line. A visible filter takes printable text.
     pub fn on_paste(&mut self, text: &str) {
+        self.plan_prompt.leave_front();
         self.landings.clear_focus();
         // A paste is typing: a prompt that appears next, or one waiting for a pause, waits on.
         let now = Instant::now();
@@ -733,7 +798,7 @@ impl App {
             }
             // "Would stop here": the lead is idle unless a message is already waiting for it.
             // Nothing is drawn for the pause itself, since most pauses end the run at once.
-            LiveEvent::Paused(Pause::EndTurn) => {
+            LiveEvent::Paused(why @ (Pause::EndTurn | Pause::PlanStopped(_))) => {
                 self.transcript.finish();
                 self.interrupting = false;
                 if let Some(text) = self.send_after.take() {
@@ -747,6 +812,9 @@ impl App {
                     self.interrupt.clear();
                 }
                 // Otherwise the queued messages are the lead's next.
+                if let Pause::PlanStopped(class) = why {
+                    self.lead_stopped(class);
+                }
             }
             // The lead got them: it works on them, whether it took them at a tool boundary or
             // as it waited.
@@ -789,7 +857,15 @@ impl App {
             // Other pauses have no corresponding end-of-turn record in the log.
             LiveEvent::Paused(_) => self.transcript.block_done(),
             // A new turn: the person's messages, or a task's result, resumed the lead.
-            LiveEvent::Resumed => self.busy = true,
+            LiveEvent::Resumed => {
+                if let Some(cause) = self.plan_prompt.lead_paused()
+                    && self.notice == Some(self.plan_prompt.notice(cause))
+                {
+                    self.notice = None;
+                }
+                self.plan_prompt.on_lead_resumed();
+                self.busy = true;
+            }
             // The supervisor refused them: back to the editor, before any draft, with why.
             LiveEvent::Refused {
                 texts,
@@ -1072,6 +1148,12 @@ impl App {
         }
         if let Some(s) = crate::quit::state(self) {
             return Some(s);
+        }
+        if self.plan_prompt.in_front() {
+            return Some(&[
+                ("ChatGPT plan:", " choose a letter · Esc: not now"),
+                ("", "Esc: not now"),
+            ]);
         }
         if self.files.open() {
             return Some(&[

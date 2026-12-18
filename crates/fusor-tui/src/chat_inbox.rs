@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use fusor_agent::{Inbox, LeadEvent, LiveEvent, Pause, SafePoint};
+use fusor_protocol::journal::PlanCause;
 use fusor_supervisor::Supervisor;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -85,6 +86,67 @@ pub enum UserInput {
     Quit,
 }
 
+/// A go-ahead given after the lead stops, possibly before it starts waiting.
+#[derive(Default)]
+pub struct PlanGo {
+    waits: std::sync::Mutex<PlanWaits>,
+    wake: Notify,
+}
+
+// The lead emits one ordered PlanStopped event per wait, before entering it.
+// The chat may see that event before the wait starts or after it has ended.
+#[derive(Default)]
+struct PlanWaits {
+    shown: u64,
+    paused: Option<PlanCause>,
+    finished: u64,
+    // One slot for wait finished + 1, whether it has started yet or not.
+    given: Option<PlanCause>,
+}
+
+impl PlanGo {
+    pub(crate) fn pause_shown(&self, cause: PlanCause) {
+        let mut waits = self.lock();
+        waits.shown += 1;
+        waits.paused = Some(cause);
+    }
+
+    pub(crate) fn resume_shown(&self) {
+        self.lock().paused = None;
+    }
+
+    pub(crate) fn lead_paused(&self) -> Option<PlanCause> {
+        self.lock().paused
+    }
+
+    pub fn give(&self, cause: PlanCause) {
+        let mut waits = self.lock();
+        // A task's prompt can give an early answer when no lead pause is shown.
+        // An answer to a displayed pause belongs only to that particular wait.
+        if waits.paused.is_some() && waits.shown != waits.finished + 1 {
+            return;
+        }
+        waits.given = Some(cause);
+        drop(waits);
+        self.wake.notify_waiters();
+    }
+
+    fn finish_wait(&self) {
+        let mut waits = self.lock();
+        waits.given = None;
+        waits.finished += 1;
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PlanWaits> {
+        self.waits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_given(&self) -> bool {
+        self.lock().given.is_some()
+    }
+}
+
 /// Wraps the supervisor's inbox, or none, and when the lead ends its turn, or the person
 /// interrupts it, waits for the person's next message instead of ending the session. `/quit`
 /// (or a closed channel) ends it normally. Messages sent while the lead works go through
@@ -94,6 +156,7 @@ pub struct ChatInbox {
     sup: Option<Arc<Supervisor>>,
     user: Mutex<mpsc::UnboundedReceiver<UserInput>>,
     steer: Arc<Steering>,
+    plan_go: Arc<PlanGo>,
     /// The session's live events, where a refused message is told, in order with the rest.
     live: Option<mpsc::UnboundedSender<LiveEvent>>,
 }
@@ -110,6 +173,7 @@ impl ChatInbox {
             sup,
             user: Mutex::new(rx),
             steer: Arc::default(),
+            plan_go: Arc::default(),
             live: None,
         };
         (inbox, tx)
@@ -148,6 +212,37 @@ impl ChatInbox {
     /// The queue of messages sent while the lead works.
     pub fn steering(&self) -> Arc<Steering> {
         self.steer.clone()
+    }
+
+    /// Lets the chat resume the lead after a plan stop.
+    pub fn plan_go(&self) -> Arc<PlanGo> {
+        self.plan_go.clone()
+    }
+
+    async fn wait_for_plan(
+        &self,
+        cause: PlanCause,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<LeadEvent>> {
+        loop {
+            // Register first so no answer is lost. A wake only asks us to check
+            // again: a late answer for a different stop must be discarded.
+            let wake = self.plan_go.wake.notified();
+            tokio::pin!(wake);
+            wake.as_mut().enable();
+            if self.plan_go.lock().given.take() == Some(cause) {
+                return Some(Vec::new());
+            }
+            let texts = tokio::select! {
+                _ = wake => continue,
+                texts = self.next_or_queued(cancel) => texts?,
+            };
+            let events = self.deliver(texts, cancel).await?;
+            if !events.is_empty() {
+                return Some(events);
+            }
+            // The supervisor refused all the messages. Keep waiting for the person.
+        }
     }
 
     /// The person's first message, which starts the session's run, journalled when there is
@@ -245,6 +340,11 @@ impl Inbox for ChatInbox {
     }
 
     async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+        if let Pause::PlanStopped(class) = why {
+            let result = self.wait_for_plan(PlanCause::of(&class)?, cancel).await;
+            self.plan_go.finish_wait();
+            return result;
+        }
         let interrupted = why == Pause::Interrupted;
         let turn_over = why == Pause::EndTurn || interrupted;
         // Anything but the end of a turn ends as the inner inbox says.
@@ -290,6 +390,108 @@ impl Inbox for ChatInbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusor_protocol::ErrorClass;
+    use futures::FutureExt;
+    use tokio::time::{Duration, timeout};
+
+    const STOP: Pause = Pause::PlanStopped(ErrorClass::PlanLimit);
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn a_plan_stop_waits_for_the_go_ahead_a_message_or_a_quit() {
+        let (inbox, tx) = ChatInbox::new(None, None);
+        let cancel = CancellationToken::new();
+        let mut waiting = inbox.wait(STOP, &cancel);
+        assert!((&mut waiting).now_or_never().is_none());
+        inbox.plan_go().give(PlanCause::PlanLimit);
+        assert_eq!(timeout(LIMIT, waiting).await.unwrap(), Some(vec![]));
+        assert!(!inbox.plan_go().is_given());
+        tx.send(UserInput::Message("again".into())).unwrap();
+        assert_eq!(
+            inbox.wait(STOP, &cancel).await,
+            Some(vec![LeadEvent::human("again")])
+        );
+        tx.send(UserInput::Quit).unwrap();
+        assert_eq!(inbox.wait(STOP, &cancel).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_plan_stop_takes_messages_queued_while_the_lead_worked() {
+        let (inbox, _tx) = ChatInbox::new(None, None);
+        let cancel = CancellationToken::new();
+        inbox.steering().push("queued".into());
+        let got = timeout(LIMIT, inbox.wait(STOP, &cancel)).await.unwrap();
+        assert_eq!(got, Some(vec![LeadEvent::human("queued")]));
+    }
+
+    #[tokio::test]
+    async fn a_go_ahead_given_just_before_the_wait_is_not_lost() {
+        let (inbox, tx) = ChatInbox::new(None, None);
+        let cancel = CancellationToken::new();
+        inbox.plan_go().give(PlanCause::PlanLimit);
+        let got = timeout(LIMIT, inbox.wait(STOP, &cancel)).await.unwrap();
+        assert_eq!(got, Some(vec![]));
+        let mut second = inbox.wait(STOP, &cancel);
+        assert!((&mut second).now_or_never().is_none());
+        tx.send(UserInput::Quit).unwrap();
+        assert_eq!(second.await, None);
+    }
+
+    #[tokio::test]
+    async fn a_limit_go_ahead_never_releases_a_sign_in_wait() {
+        let (inbox, tx) = ChatInbox::new(None, None);
+        let cancel = CancellationToken::new();
+        let go = inbox.plan_go();
+        for early in [true, false] {
+            let mut waiting = inbox.wait(Pause::PlanStopped(ErrorClass::SignInEnded), &cancel);
+            if !early {
+                assert!((&mut waiting).now_or_never().is_none());
+            }
+            go.give(PlanCause::PlanLimit);
+            assert!((&mut waiting).now_or_never().is_none());
+            assert!(!go.is_given());
+            tx.send(UserInput::Message("again".into())).unwrap();
+            let got = timeout(LIMIT, waiting).await.unwrap();
+            assert_eq!(got, Some(vec![LeadEvent::human("again")]));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn the_lead_does_not_hang_when_the_answer_lands_between_its_stop_and_its_wait() {
+        use crate::tests::{end, env, launch, limit};
+        use fusor_agent::{FakeProvider, Session, TurnOutcome};
+
+        struct Gap(ChatInbox);
+        #[async_trait]
+        impl Inbox for Gap {
+            async fn at_safe_point(&self) -> SafePoint {
+                self.0.at_safe_point().await
+            }
+
+            async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+                if why != STOP {
+                    return None;
+                }
+                self.0.plan_go().give(PlanCause::PlanLimit);
+                self.0.wait(why, cancel).await
+            }
+        }
+        let e = env();
+        let fake = Arc::new(FakeProvider::new(vec![limit(), end("done")]).on_plan());
+        let mut l = launch(&e, fake.clone(), None);
+        let (inbox, _tx) = ChatInbox::new(None, None);
+        l.deps.inbox = Some(Arc::new(Gap(inbox)));
+        let mut session = Session::new(l.deps, l.cfg).unwrap();
+        let run = session.run("first".into(), l.cancel);
+        assert!(matches!(
+            timeout(LIMIT, run).await.unwrap(),
+            TurnOutcome::Completed { .. }
+        ));
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].messages, requests[1].messages);
+    }
 
     #[tokio::test]
     async fn end_of_turn_waits_for_the_next_message_and_quit_ends() {

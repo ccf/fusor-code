@@ -138,6 +138,7 @@ pub(crate) fn launch(
         deps,
         cfg,
         providers: no_providers(),
+        plan_hooks: None,
         requests: Some(requests),
         sup: None,
         cancel: CancellationToken::new(),
@@ -236,6 +237,15 @@ pub(crate) fn turn(
 
 pub(crate) fn end(s: &str) -> Result<ScriptedTurn, ProviderError> {
     turn(vec![text(s)], StopReason::EndTurn)
+}
+
+pub(crate) fn limit() -> Result<ScriptedTurn, ProviderError> {
+    Err(ProviderError {
+        class: fusor_protocol::ErrorClass::PlanLimit,
+        status: None,
+        message: "scripted limit".into(),
+        usage: None,
+    })
 }
 
 pub(crate) fn rows(buf: &ratatui::buffer::Buffer) -> Vec<String> {
@@ -1316,11 +1326,11 @@ fn key(code: KeyCode) -> Event {
     Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
-fn ctrl(c: char) -> Event {
+pub(crate) fn ctrl(c: char) -> Event {
     Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
 }
 
-fn read_call(id: &str) -> ContentBlock {
+pub(crate) fn read_call(id: &str) -> ContentBlock {
     ContentBlock::ToolUse {
         id: id.into(),
         name: "Read".into(),
@@ -1330,7 +1340,7 @@ fn read_call(id: &str) -> ContentBlock {
 }
 
 /// The texts of the last message of request `n`.
-fn last_texts(reqs: &[fusor_provider::ModelRequest], n: usize) -> Vec<String> {
+pub(crate) fn last_texts(reqs: &[fusor_provider::ModelRequest], n: usize) -> Vec<String> {
     reqs[n]
         .messages
         .last()

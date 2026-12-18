@@ -153,6 +153,10 @@ impl LandingView {
         self.focused = false;
     }
 
+    pub(crate) fn confirming_revert(&self) -> bool {
+        self.confirm.is_some()
+    }
+
     /// Whether the row takes `key` now: a revert is waiting for its answer, the row is in
     /// front, or the key is the Tab that puts it there, pressed not while the row had just
     /// appeared mid-typing.

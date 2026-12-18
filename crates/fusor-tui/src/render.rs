@@ -197,6 +197,21 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         .row()
         .map_or_else(Vec::new, |r| wrap(&r, area.width));
 
+    let mut lines = Vec::new();
+    if prompt.is_none()
+        && dialog.is_none()
+        && let Some(row) = app.plan_prompt.row()
+    {
+        let c = app.palette();
+        // Only the first sentence names a cause. The usage step is all hints.
+        let (cause, hints) = row.split_at(row.find(". ").map_or(0, |i| i + 1));
+        let line = Line::from(vec![
+            Span::styled(cause, c.attention),
+            Span::styled(hints, c.label),
+        ]);
+        lines = wrap_line(&line, area.width, "");
+    }
+
     // An approval replaces both the editor and its controls.
     let extra = if prompt.is_some() {
         0
@@ -215,10 +230,19 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     };
     // Optional rows must leave room for the unpacked list and its landing hint.
     let mut chat_rows = chat.len();
-    if !popup.is_empty() || app.files.open() {
+    let menu = !popup.is_empty() || app.files.open();
+    if menu {
         chat_rows += landing.len() + popup.len().saturating_sub(packed.len());
     }
-    let (status, border) = render_status(app, frame, input, extra, chat_rows);
+    // Keep the prompt and every control below it ahead of the task list.
+    let (reserved, controls) = if lines.is_empty() {
+        (input, extra)
+    } else {
+        let held = if menu { landing.len() } else { 0 };
+        chat_rows -= held;
+        (input + lines.len() + extra + held, 0)
+    };
+    let (status, border) = render_status(app, frame, reserved, controls, chat_rows);
     let mut available = area.height - status.height - 2 * border;
     if let Some(body) = prompt {
         return render_prompt(
@@ -248,7 +272,10 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
         height: editor.y - first,
         ..area
     };
-    let mut lines = Vec::new();
+    let mut popup_room = usize::from(content.height);
+    if !lines.is_empty() {
+        popup_room = popup_room.saturating_sub(lines.len() + landing.len());
+    }
     // The quit dialog takes the place of the landing row and the popup (Ruling T13).
     if let Some((selected, mut rows)) = dialog {
         let room = usize::from(content.height);
@@ -274,7 +301,7 @@ pub fn render_cursor(app: &App, frame: &mut Frame) -> Option<u16> {
     }
     // The commands that complete what is typed, nearest the editor.
     let cyan = Style::new().fg(Color::Cyan);
-    if popup.len() > usize::from(content.height) {
+    if popup.len() > popup_room {
         for row in packed {
             lines.push(Line::styled(row, cyan));
         }
@@ -748,6 +775,31 @@ mod tests {
         let mut term = ratatui::Terminal::new(TestBackend::new(80, height)).unwrap();
         term.draw(|frame| render(app, frame)).unwrap();
         term
+    }
+
+    #[test]
+    fn a_wrapped_plan_prompt_displaces_tasks_and_keeps_the_draft() {
+        use crate::panel::tests::row;
+        use fusor_protocol::{journal::PlanCause, task::TaskState};
+
+        let (mut a, _rx) = app(&env());
+        a.editor.set("draft");
+        a.colour_enabled = true;
+        let tasks = (1..=6).map(|id| row(id, TaskState::Running)).collect();
+        a.on_tasks(tasks, vec![]);
+        a.plan_prompt.on_lead_stop(PlanCause::PlanLimit, None);
+        let mut term = ratatui::Terminal::new(TestBackend::new(41, 6)).unwrap();
+        term.draw(|f| render(&a, f)).unwrap();
+        let buf = term.backend().buffer();
+        let screen = rows(buf);
+        assert_eq!(screen[..2].concat(), a.plan_prompt.row().unwrap());
+        assert_eq!(screen[2], "› draft");
+        assert_eq!(screen[5], "… 6 more");
+        for (x, style) in [(0, a.palette().attention), (29, a.palette().label)] {
+            assert_eq!(Some(buf[(x, 0)].fg), style.fg);
+            assert!(!buf[(x, 0)].modifier.contains(Modifier::DIM));
+        }
+        assert_eq!(rows(draw(&a, 2).backend().buffer())[0], "› draft");
     }
 
     #[test]

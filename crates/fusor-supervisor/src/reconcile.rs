@@ -42,14 +42,15 @@ use crate::landing::{Landings, SettledIntent};
 use crate::machine::{self, Counters, Cx, Event};
 use crate::queue::{MergeQueue, QueueDeps};
 
-/// A lead can journal folder trust and modes without delegating. Any other record
+/// A lead can journal folder trust, modes and plan access without delegating. Any other record
 /// requires the supervisor's history, even if its SessionInit is missing.
 pub fn has_supervisor_records(journal: &[JournalRecord]) -> bool {
-    journal.iter().any(|r| {
-        !matches!(
-            r.entry,
-            JournalEntry::ModeChanged { .. } | JournalEntry::FolderFiles { .. }
-        )
+    journal.iter().any(|r| match &r.entry {
+        JournalEntry::ModeChanged { .. }
+        | JournalEntry::FolderFiles { .. }
+        | JournalEntry::PlanAccessAnswer { .. } => false,
+        JournalEntry::PlanAccessStopped { tasks, .. } => !tasks.is_empty(),
+        _ => true,
     })
 }
 

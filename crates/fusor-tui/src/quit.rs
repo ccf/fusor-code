@@ -238,6 +238,7 @@ pub(crate) fn request(app: &mut App, after: After) {
     }
     let (tasks, held) = (app.panel.live(), app.landings.held_ids().len());
     if app.delegating && (tasks > 0 || held > 0) {
+        app.plan_prompt.leave_front();
         app.quit_dialog = Some(QuitDialog {
             after,
             selected: 0,

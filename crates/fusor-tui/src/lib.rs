@@ -19,6 +19,7 @@ mod markdown;
 mod models;
 mod palette;
 mod panel;
+mod plan_prompt;
 mod quit;
 mod render;
 pub mod resume;
@@ -108,11 +109,28 @@ pub struct FirstRun {
     pub told: Option<mpsc::UnboundedReceiver<String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignInCause {
+    NotSignedIn,
+    OtherAccount,
+    Refused,
+    ClientDropped,
+    PlanUsageWithdrawn,
+    Unreadable,
+}
+
+/// What the chat needs to ask about plan access, built by `fusor-code`.
+/// Absent when the session did not launch on the plan.
+pub struct PlanHooks {
+    pub cause: Arc<dyn Fn() -> Option<SignInCause> + Send + Sync>,
+}
+
 /// Everything the chat needs, built by `fusor-code`'s launch.
 pub struct TuiLaunch {
     pub deps: SessionDeps,
     pub cfg: LeadConfig,
     pub providers: LeadProviders,
+    pub plan_hooks: Option<PlanHooks>,
     /// The approval requests, the lead's and the supervisor's.
     pub requests: Option<Requests>,
     /// The supervisor, when the session delegates.
@@ -601,6 +619,7 @@ impl<B: Backend + Clone> Chat<B> {
             mut deps,
             cfg,
             providers,
+            plan_hooks,
             requests,
             sup,
             cancel,
@@ -670,6 +689,7 @@ impl<B: Backend + Clone> Chat<B> {
             history,
         );
         let mut app = app;
+        app.plan_prompt.go = inbox.plan_go();
         app.delegating = delegating;
         app.update_notice = update_notice;
         // A resumed session's earlier conversation goes into the scrollback first.
@@ -753,6 +773,7 @@ impl<B: Backend + Clone> Chat<B> {
         app.ctl = Some(commands::Controls {
             model,
             plan_provider,
+            plan_hooks,
             switch: session.model_switch(),
             providers,
             tool_cwd: session.tool_cwd(),
@@ -835,6 +856,9 @@ impl<B: Backend + Clone> Chat<B> {
             let (rows, notes, accepting) = w.poll();
             self.app.status.delegating = accepting;
             self.app.on_tasks(rows, notes);
+        }
+        if let Some(sup) = &self.sup {
+            self.app.on_plan_stops(sup.plan_stops());
         }
     }
 
