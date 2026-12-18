@@ -107,6 +107,7 @@ pub(crate) struct Options {
     pub(crate) switch: bool,
     pub(crate) reconsent: bool,
     pub(crate) port: Option<u16>,
+    pub(crate) no_browser: bool,
 }
 
 /// Supply a sender only when the terminal can ask. Dropping either end declines.
@@ -181,6 +182,9 @@ impl ConfirmAccount {
 pub(crate) struct SignedIn {
     pub(crate) sub: String,
     pub(crate) email: Option<String>,
+    // Evidence for the owner's check. Neither flag goes into the record.
+    pub(crate) email_present: bool,
+    pub(crate) email_verified: Option<bool>,
     // False when the record already named this account or held a client ID for it.
     pub(crate) new_account: bool,
     pub(crate) plan_usage: bool,
@@ -200,6 +204,7 @@ pub(crate) enum SignInError {
     NoClientId,
     OtherClient,
     OtherAccount,
+    Presentation,
     NeedsTerminal,
     AccountChanged,
     Declined {
@@ -226,6 +231,7 @@ impl fmt::Display for SignInError {
             OtherAccount => f.write_str(
                 "another account signed in. Use fusor login --switch to change accounts",
             ),
+            Presentation => f.write_str("Could not show the sign-in page."),
             NeedsTerminal => f.write_str("fusor login needs a terminal to confirm the account."),
             AccountChanged => {
                 f.write_str("The ChatGPT account changed during sign-in. Run fusor login again.")
@@ -341,7 +347,7 @@ fn clear_pending(lock: &store::Locked, id: &str) -> Result<(), StoreError> {
 pub(crate) async fn sign_in(
     ctx: &Ctx<'_>,
     options: &Options,
-    present: impl FnOnce(&str),
+    present: impl FnOnce(&str, bool) -> bool,
     confirm: Option<Confirmation>,
 ) -> Result<SignedIn, SignInError> {
     sign_in_within(
@@ -358,7 +364,7 @@ pub(crate) async fn sign_in(
 async fn sign_in_within(
     ctx: &Ctx<'_>,
     options: &Options,
-    present: impl FnOnce(&str),
+    present: impl FnOnce(&str, bool) -> bool,
     confirm: Option<Confirmation>,
     limits: &Limits,
     now: impl Fn() -> Timestamp + Send + 'static,
@@ -387,9 +393,12 @@ async fn sign_in_within(
         nonce: random::public32().map_err(|_| Random)?,
         verifier: random::verifier(scanner).map_err(|_| Random)?,
     };
-    present(&authorise_url(
-        endpoints, &choice, &host, &redirect, &attempt, consent,
-    ));
+    scanner.learn("chatgpt state", &attempt.state);
+    scanner.learn("chatgpt nonce", &attempt.nonce);
+    let url = authorise_url(endpoints, &choice, &host, &redirect, &attempt, consent);
+    if !present(&url, options.no_browser) {
+        return Err(Presentation);
+    }
     let callback = listener
         .wait_within(&attempt.state, limits)
         .await
@@ -600,6 +609,8 @@ async fn finish(
             let result = SignedIn {
                 sub,
                 email: claims.email,
+                email_present: claims.email_present,
+                email_verified: claims.email_verified,
                 new_account,
                 plan_usage,
                 old_tokens_revoked: None,
@@ -672,7 +683,9 @@ pub(super) async fn sign_out_within(
     lock_wait: Duration,
 ) -> Result<SignOut, StoreError> {
     let dir = ctx.fusor_dir;
-    let Some(record) = store::load(dir)?.filter(|r| r.state != State::None) else {
+    let Some(record) =
+        store::load(dir)?.filter(|r| !matches!(r.state, State::None | State::SignedOut))
+    else {
         return Ok(SignOut::NoSignIn);
     };
     let client = Arc::clone(ctx.client);
@@ -898,6 +911,7 @@ mod tests {
             switch,
             reconsent: false,
             port: Some(0),
+            no_browser: false,
         }
     }
 
@@ -1077,7 +1091,7 @@ mod tests {
                 });
             }
             let (send, recv) = tokio::sync::oneshot::channel::<String>();
-            let present = move |url: &str| send.send(url.to_owned()).unwrap();
+            let present = move |url: &str, _| send.send(url.to_owned()).is_ok();
             let login = sign_in_within(
                 &ctx,
                 &options,
@@ -1470,7 +1484,11 @@ mod tests {
                 client: &Arc::new(r.fake.client()),
             };
             let mut presentations = 0;
-            let error = sign_in(&ctx, &options(switch), |_| presentations += 1, None)
+            let present = |_: &str, _| {
+                presentations += 1;
+                true
+            };
+            let error = sign_in(&ctx, &options(switch), present, None)
                 .await
                 .err()
                 .unwrap();
@@ -2128,7 +2146,7 @@ mod tests {
         ] {
             fs::write(r.file(), &text).unwrap();
             fs::set_permissions(r.file(), fs::Permissions::from_mode(mode)).unwrap();
-            let never = |_: &str| panic!("presented an unreadable sign-in");
+            let never = |_: &str, _| panic!("presented an unreadable sign-in");
             let result = sign_in_within(
                 &ctx,
                 &options,
@@ -2663,5 +2681,253 @@ mod tests {
             );
             assert!(r.fake.revocation_bodies().await.is_empty());
         }
+    }
+
+    use fusor_provider::{Provider, pairing::SIDEKICK};
+
+    #[tokio::test]
+    async fn the_probe_distinguishes_an_empty_usage_object_from_no_usage() {
+        use crate::chatgpt::{fake::FakeResponses, source::PlanSource};
+        use fusor_provider::openai::OpenAiProvider;
+
+        let mut record = signed_in();
+        record.tokens.as_mut().unwrap().expires_at = Timestamp::now() + SignedDuration::hours(1);
+        let r = Rig::start(Some(record)).await;
+        let source = PlanSource::new(r.dir.path(), Arc::new(r.fake.client()), &r.scanner, "first");
+        let data = json!({"data":[{"id":"first-model"},{"id":SIDEKICK}]});
+        let models = json!({"models":[{"slug":"alternate","visibility":"list"}]});
+        let unsafe_ids = json!({"data":[{"id":"bad\nslug"},{"id":"fake-old-access"}]});
+        for (list, event, response, usage) in [
+            (&data, "completed", json!({"usage":{}}), Some(true)),
+            (&models, "completed", json!({}), Some(false)),
+            (&data, "incomplete", json!({"usage":{}}), None),
+            (&models, "failed", json!({"usage":{}}), None),
+            (&unsafe_ids, "", json!({}), None),
+        ] {
+            let fake = FakeResponses::start().await;
+            fake.models(list.clone()).await;
+            let value = json!({"type":format!("response.{event}"), "response":response});
+            let raw = format!("data: {value}\n\n");
+            let stream = ResponseTemplate::new(200).set_body_raw(raw, "text/event-stream");
+            fake.answers(vec![stream]).await;
+            let base = fake.uri().parse().unwrap();
+            let provider = OpenAiProvider::plan_at_loopback(base, Arc::new(source.clone()));
+            let mut probe = Probe::default();
+            let result = probe.run(&provider, &r.scanner).await;
+            assert_eq!(probe.facts.completed_usage, usage);
+            let report = probe.report(true, false);
+            assert_eq!(report.lines().count(), 5);
+            assert!(report.starts_with("Claims present: iss, aud, exp, nonce, sub, email\n"));
+            let data = list.get("data").is_some();
+            let shape = if data { "data[].id" } else { "models[].slug" };
+            assert_eq!(probe.facts.shape, Some(shape));
+            let bodies = fake.bodies().await;
+            if event.is_empty() {
+                assert_eq!(bodies.len(), 1);
+                assert!(probe.slugs.is_empty());
+                continue;
+            }
+            assert_eq!(result.is_err(), event != "completed");
+            assert_eq!(bodies.len(), 2);
+            let request: Value = serde_json::from_slice(&bodies[1]).unwrap();
+            assert_eq!(request["model"], if data { SIDEKICK } else { "alternate" });
+            assert!(request.to_string().contains("Reply with OK."));
+        }
+    }
+
+    #[test]
+    fn the_probe_refuses_a_temporary_directory_under_the_fusor_home_even_through_a_link() {
+        let home = tempfile::tempdir().unwrap();
+        let alias = home.path().join("alias");
+        std::os::unix::fs::symlink(home.path(), &alias).unwrap();
+        let nested = tempfile::tempdir_in(home.path()).unwrap();
+        assert!(outside(nested.path(), &alias).is_err());
+        assert!(outside(&alias, home.path()).is_err());
+        assert!(outside(home.path(), nested.path()).is_ok());
+    }
+
+    type Stage = Result<(), &'static str>;
+
+    #[derive(Default)]
+    struct Probe {
+        facts: fusor_provider::PlanFacts,
+        slugs: Vec<String>,
+    }
+
+    impl Probe {
+        fn sidekick(&self) -> Option<&String> {
+            self.slugs.iter().find(|s| *s == SIDEKICK)
+        }
+
+        async fn run(&mut self, provider: &dyn Provider, scanner: &Scanner) -> Stage {
+            use fusor_protocol::{CacheIntent, ContentBlock, Effort, Message, Role};
+
+            let (result, facts) = fusor_provider::observe_plan(async {
+                let Some(ids) = provider.check().await.map_err(|_| "model list")? else {
+                    return Err("model list");
+                };
+                self.slugs = ids
+                    .into_iter()
+                    .filter(|s| {
+                        (1..=128).contains(&s.len())
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+                            && scanner.scan(s).is_empty()
+                    })
+                    .collect();
+                let Some(model) = self.sidekick().or_else(|| self.slugs.first()) else {
+                    return Ok(());
+                };
+                let request = fusor_provider::ModelRequest {
+                    model: model.clone(),
+                    system: vec![],
+                    messages: vec![Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: "Reply with OK.".into(),
+                            extra: Default::default(),
+                        }],
+                    }],
+                    origins: vec![],
+                    tools: vec![],
+                    max_tokens: 32,
+                    effort: Effort::Low,
+                    cache_intent: CacheIntent::Short,
+                    session_key: None,
+                };
+                let mut stream = provider.stream(&request).await.map_err(|_| "request")?;
+                while let Some(event) =
+                    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+                {
+                    event.map_err(|_| "response")?;
+                }
+                Ok(())
+            })
+            .await;
+            self.facts = facts;
+            result?;
+            if !self.slugs.is_empty() && facts.completed_usage.is_none() {
+                return Err("incomplete response");
+            }
+            Ok(())
+        }
+
+        // No identity, reply, request URL, headers or error text enters this writer.
+        fn report(&self, email: bool, verification: bool) -> String {
+            let mut claims = vec!["iss", "aud", "exp", "nonce", "sub"];
+            claims.extend(email.then_some("email"));
+            claims.extend(verification.then_some("email_verified"));
+            let yes = |flag| if flag { "yes" } else { "no" };
+            let unchecked = "not checked";
+            let shape = self.facts.shape.unwrap_or(unchecked);
+            let (slugs, sidekick) = match self.facts.shape {
+                None => (unchecked.into(), unchecked),
+                Some(_) if self.slugs.is_empty() => ("none".into(), "no"),
+                Some(_) => (self.slugs.join(", "), yes(self.sidekick().is_some())),
+            };
+            let usage = match self.facts.completed_usage {
+                Some(present) => yes(present),
+                None if self.slugs.is_empty() => unchecked,
+                None => "no completed response",
+            };
+            format!(
+                "Claims present: {}\nModel list shape: {shape}\nListed slugs: {slugs}\n\
+                Default sidekick listed: {sidekick}\nUsage on response.completed: {usage}\n",
+                claims.join(", ")
+            )
+        }
+    }
+
+    fn outside(candidate: &Path, home: &Path) -> Stage {
+        if matches!(fs::symlink_metadata(home), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Ok(());
+        }
+        let real = home.canonicalize().map_err(|_| "home")?;
+        let candidate = candidate.canonicalize().map_err(|_| "temp path")?;
+        if candidate.starts_with(real) {
+            return Err("temporary directory inside Fusor home");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "real ChatGPT sign-in and one potentially billable request, in a private terminal"]
+    async fn owner_checks_chatgpt_plan() -> Stage {
+        use std::env;
+        if !crate::login::can_ask() {
+            return Err("terminal");
+        }
+        let temp = env::temp_dir().canonicalize().map_err(|_| "temp path")?;
+        let home = env::home_dir().ok_or("home")?.join(".fusor");
+        let check = |path: &Path| -> Stage {
+            outside(path, &home)?;
+            if let Some(dir) = env::var_os("FUSOR_HOME").filter(|d| !d.is_empty()) {
+                outside(path, Path::new(&dir))?;
+            }
+            Ok(())
+        };
+        check(&temp)?;
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(temp)
+            .map_err(|_| "temporary home")?;
+        check(dir.path())?;
+        let result = live_check(dir.path()).await;
+        dir.close().map_err(|_| "remove temporary home")?;
+        result
+    }
+
+    async fn live_check(fusor_dir: &Path) -> Stage {
+        use crate::chatgpt::{command::authenticate, issuer::Issuer, source};
+        use crate::login;
+        use io::Write;
+
+        fusor_store::SessionStore::open(fusor_dir).map_err(|_| "store")?;
+        let client = Arc::new(IssuerClient::new(Issuer::openai()).map_err(|_| "issuer")?);
+        let scanner = Arc::new(Scanner::empty());
+        let ctx = Ctx {
+            fusor_dir,
+            client: &client,
+            scanner: &scanner,
+        };
+        let mut options = options(false);
+        options.port = None;
+        options.no_browser = true;
+        let home = Default::default();
+        let show = login::present;
+        let grant = authenticate(&ctx, &options, home, false, true, show, login::confirm)
+            .await
+            .map_err(|_| "sign-in")?;
+        scanner.learn("ChatGPT subject", &grant.sub);
+        let mut probe = Probe::default();
+        let result = if !grant.plan_usage {
+            Ok(())
+        } else if let Ok((provider, source)) =
+            source::plan_openai(fusor_dir, &scanner, &grant.sub, false)
+        {
+            let result = probe.run(provider.as_ref(), &scanner).await;
+            if source::drain_plan(Some(source), || {}).await {
+                result
+            } else {
+                Err("drain")
+            }
+        } else {
+            Err("provider")
+        };
+        let cleanup = sign_out(&ctx).await;
+        probe.slugs.retain(|s| scanner.scan(s).is_empty());
+        let report = probe.report(grant.email_present, grant.email_verified.is_some());
+        io::stdout()
+            .write_all(report.as_bytes())
+            .map_err(|_| "report")?;
+        if !matches!(
+            cleanup,
+            Ok(SignOut::Removed {
+                revoked: Some(true)
+            })
+        ) {
+            return Err("sign-out");
+        }
+        result
     }
 }

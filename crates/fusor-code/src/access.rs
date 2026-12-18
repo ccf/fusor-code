@@ -96,6 +96,56 @@ impl Selection {
     }
 }
 
+pub(crate) enum Stop {
+    Missing,
+    Ended,
+    NoUsage,
+    BaseUrl,
+}
+
+impl Selection {
+    pub fn local_stop(&self) -> Option<Stop> {
+        if self.access != Some(Access::ChatGpt) {
+            return None;
+        }
+        match self.snapshot.state {
+            SignIn::Missing | SignIn::None | SignIn::SignedOut => Some(Stop::Missing),
+            SignIn::Ended => Some(Stop::Ended),
+            SignIn::SignedIn if !self.snapshot.usable_client => Some(Stop::Ended),
+            SignIn::SignedIn if !self.snapshot.plan_usage => Some(Stop::NoUsage),
+            SignIn::SignedIn if self.base_url_set => Some(Stop::BaseUrl),
+            SignIn::SignedIn => None,
+        }
+    }
+}
+
+pub(crate) fn key_clause(has_key: bool) -> &'static str {
+    if has_key {
+        ", or pass --openai-auth api-key to use your API key."
+    } else {
+        "."
+    }
+}
+
+pub(crate) fn stop_text(reason: Stop, has_key: bool) -> String {
+    let line = match reason {
+        Stop::Missing => "No ChatGPT sign-in. Run fusor login",
+        Stop::Ended => "ChatGPT sign-in ended. Run fusor login",
+        Stop::NoUsage => "ChatGPT sign-in does not include plan usage. Run fusor login --reconsent",
+        Stop::BaseUrl => {
+            let set = if has_key {
+                ""
+            } else {
+                "set an OpenAI API key and "
+            };
+            return format!(
+                "providers.openai.baseUrl is set, and a ChatGPT plan request goes only to https://api.openai.com. Remove the setting, or {set}pass --openai-auth api-key to keep the gateway on the key."
+            );
+        }
+    };
+    format!("{line}{}", key_clause(has_key))
+}
+
 #[derive(Debug)]
 pub(crate) enum SelectError {
     Unreadable(String),
