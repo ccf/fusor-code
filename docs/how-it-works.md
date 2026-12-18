@@ -234,8 +234,9 @@ delegation limits and the routing rules for two levels:
 Every pair gets the same instructions today. The profiles differ only in the sidekick's
 effort at the max level.
 
-Only the Anthropic path has run against a live key so far. The OpenAI and OpenRouter paths,
-which the default sidekick uses, are tested only against a mock server. See
+Only the Anthropic path has run against a live key so far. A ChatGPT sign-in and one plan
+request have run against the live service, but no whole session on a plan has. The OpenAI
+key and OpenRouter paths are tested only against a mock server. See
 [Status](../README.md#status).
 
 [Back to the README](../README.md)

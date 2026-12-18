@@ -9,7 +9,7 @@ frontier lead model plans the work, reviews the results and talks to you. A chea
 sidekick model does the legwork: searching, editing and running the tests.
 
 > [!NOTE]
-> Fusor is at version 0.3.0, an early release for macOS and Linux. Lines marked
+> Fusor is at version 0.4.0, an early release for macOS and Linux. Lines marked
 > <sup>soon</sup> describe planned features. See [Status](#status).
 
 ## Install
@@ -61,7 +61,7 @@ Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, wi
   rules as they are.
 - **Cost per model, waste included.** `fusor stats last` shows metered costs and what
   discarded attempts cost.
-- **Continue with ChatGPT (unreleased).** Use `fusor login` to sign in with your
+- **Continue with ChatGPT.** Use `fusor login` to sign in with your
   ChatGPT plan without an OpenAI API key.
 - **Named pairs, and a new sidekick mid-session.** <sup>soon</sup> Pick `opus+luna`, or
   change either model in the chat.
@@ -119,25 +119,25 @@ independent open-source implementation and is not affiliated with it.
     <th align="left">Runs as</th>
   </tr>
   <tr>
-    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/claude-dark.svg"><img src="docs/assets/providers/claude.svg" width="24" height="24" alt="Claude"></picture></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/anthropic-dark.svg"><img src="docs/assets/providers/anthropic.svg" width="24" height="24" alt="Anthropic"></picture></td>
     <td><b>Claude</b><br>Anthropic</td>
     <td><code>ANTHROPIC_API_KEY</code></td>
     <td>lead, sidekick</td>
   </tr>
   <tr>
-    <td></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/openai-dark.svg"><img src="docs/assets/providers/openai.svg" width="24" height="24" alt="OpenAI"></picture></td>
     <td><b>ChatGPT</b><br>OpenAI</td>
-    <td><b>Continue with ChatGPT</b> (unreleased)<br><code>fusor login</code> uses your ChatGPT plan<br>or <code>OPENAI_API_KEY</code></td>
+    <td><b>Continue with ChatGPT</b><br><code>fusor login</code> uses your ChatGPT plan<br>or <code>OPENAI_API_KEY</code></td>
     <td>lead, sidekick</td>
   </tr>
   <tr>
-    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/gemini-dark.svg"><img src="docs/assets/providers/gemini.svg" width="24" height="24" alt="Gemini"></picture></td>
+    <td align="center"><img src="docs/assets/providers/gemini.svg" width="24" height="24" alt="Gemini"></td>
     <td><b>Gemini</b><br>Google</td>
     <td>API key <sup>soon</sup></td>
     <td>lead, sidekick <sup>soon</sup></td>
   </tr>
   <tr>
-    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/openrouter-dark.svg"><img src="docs/assets/providers/openrouter.svg" width="24" height="24" alt="OpenRouter"></picture></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/openrouter-dark.svg"><img src="docs/assets/providers/openrouter.svg" width="24" height="17" alt="OpenRouter"></picture></td>
     <td><b>OpenRouter</b></td>
     <td><code>OPENROUTER_API_KEY</code></td>
     <td>lead, sidekick, both on one key</td>
@@ -244,13 +244,14 @@ and its allow rules apply only once you trust the project. Read
 
 ## Status
 
-The current release is 0.3.0. It supports interactive chat, unattended runs, delegation
+The current release is 0.4.0. It supports interactive chat, unattended runs, delegation
 and landings on macOS on Apple silicon and on Linux. On a first run, Fusor asks for a
 key if it finds none and offers default models when a pair can run. You can choose
 to have it remember a trusted folder. Lines marked <sup>soon</sup> are not in a release yet.
 
-Only the Anthropic path has been run against a live key so far; the OpenAI and OpenRouter
-paths are covered only by tests against a mock server. Expect breaking changes between 0.x
+Only the Anthropic path has been run against a live key so far. A ChatGPT sign-in and one
+plan request have been run against the live service, but no whole session on a plan has.
+The OpenAI key and OpenRouter paths are covered only by tests against a mock server. Expect breaking changes between 0.x
 releases; [CHANGELOG.md](CHANGELOG.md) lists what each release changes and its known limits.
 
 ## Docs
@@ -269,5 +270,6 @@ releases; [CHANGELOG.md](CHANGELOG.md) lists what each release changes and its k
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
-Claude, ChatGPT, Gemini, OpenRouter and their logos are trademarks of their owners. They
-are shown here only to say which services Fusor works with.
+Anthropic, Claude, OpenAI, ChatGPT, Google, Gemini, OpenRouter and their logos are
+trademarks of their owners. They are shown here only to say which services Fusor works
+with.
