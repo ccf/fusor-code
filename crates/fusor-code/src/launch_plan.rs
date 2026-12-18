@@ -48,8 +48,8 @@ pub(crate) struct Cannot {
     pub why: Why,
     /// The file that supplied the name, unless it was the user's Fusor settings.
     pub source: Option<PathBuf>,
-    /// The existing diagnostic for unattended runs.
-    pub today: String,
+    /// The ordinary diagnostic, before the plan-only advice in `remedy`.
+    today: String,
 }
 
 /// `prices` is the table as it loaded. A table that cannot be read is reported only once
@@ -129,21 +129,15 @@ pub(crate) fn plan(
     let mut models = match chosen {
         Ok(models) => models,
         Err(ModelError::NoPairing(e)) => {
-            let today = if selection.uses_plan(ProviderId::OpenAi) {
-                let solo = solo_model();
-                ctx.check_plan("lead", &solo)?;
-                format!(
-                    "{PLAN_ALONE} Name a lead with --model {solo} and pass --no-delegate, or add an Anthropic key."
-                )
-            } else {
-                e.to_string()
-            };
+            if selection.uses_plan(ProviderId::OpenAi) {
+                ctx.check_plan("lead", &solo_model())?;
+            }
             return Ok(Plan::Cannot(Cannot {
                 which: Which::NoFusion,
                 model: None,
                 why: Why::NoKey(ProviderId::Anthropic),
                 source: None,
-                today,
+                today: e.to_string(),
             }));
         }
         Err(e) => return Err(e.to_string()),
@@ -288,6 +282,21 @@ pub(crate) const LEAD_ALONE: DelegationNote = (
 );
 
 const PLAN_ALONE: &str = "With a ChatGPT plan alone, no default fusion can run.";
+
+impl Cannot {
+    pub fn remedy(self, selection: &Selection, no_delegate: bool) -> String {
+        if self.which != Which::NoFusion || !selection.uses_plan(ProviderId::OpenAi) {
+            return self.today;
+        }
+        let solo = solo_model();
+        let flag = if no_delegate {
+            ""
+        } else {
+            " and pass --no-delegate"
+        };
+        format!("{PLAN_ALONE} Name a lead with --model {solo}{flag}, or add an Anthropic key.")
+    }
+}
 
 fn solo_model() -> ModelRef {
     ModelRef {
@@ -434,7 +443,7 @@ async fn settle(
             // The question cannot be drawn here, so the launch stops as one that cannot
             // ask does, with the same line.
             Plan::Cannot(c) if !available.is_empty() && !ctx.draws => {
-                io.say(&format!("fusor: {}", c.today));
+                io.say(&format!("fusor: {}", c.remedy(ctx.selection, false)));
                 return Err(exit::USAGE);
             }
             Plan::Cannot(c) if !available.is_empty() => {

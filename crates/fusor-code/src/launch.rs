@@ -843,12 +843,12 @@ async fn assemble(
         .map_err(|e| usage(&e, keys))
     };
     let mut asker = asker;
+    let first_chat = asker.as_ref().is_none_or(|a| a.pre.first_chat);
     let mut solo_note = None;
     // The chat has stdin and stdout on a terminal. A prompt also needs stderr there:
     // with it redirected the person would be asked for a key they cannot see asked for.
     let can_ask = std::io::stderr().is_terminal();
     let models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
-        let first_chat = asker.pre.first_chat;
         let (models, note) =
             crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
                 .await?;
@@ -892,7 +892,7 @@ async fn assemble(
                 };
                 return Err(usage(&error.to_string()));
             }
-            Plan::Cannot(c) => return Err(usage(&c.today)),
+            Plan::Cannot(c) => return Err(usage(&c.remedy(&selection, print && args.no_delegate))),
         }
     };
     let (keys, scanner) = access;
@@ -1139,7 +1139,8 @@ async fn assemble(
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
     providers = prepare_clients(providers, used, &keys, &settings, &scanner).map_err(stop)?;
-    if opened.is_some() {
+    // Only the first chat clears these lines. Later chats show the notes directly.
+    if opened.is_some() && (print || first_chat) {
         for line in PLAN_NOTICES {
             eprintln!("fusor: {line}");
         }
@@ -2068,11 +2069,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_sign_in_alone_needs_a_named_lead_and_no_delegation_in_print_mode() {
         let f = Fixture::new();
-        for named in [false, true] {
+        for options in [
+            &["--land", "hold"][..],
+            &["--land", "hold", "--model", "openai:gpt-6-luna"],
+            &["--no-delegate"],
+        ] {
             let mut process = f.process();
             process.env.remove("ANTHROPIC_API_KEY");
-            let mut flags = args(&["--trust", "-p", "hi", "--land", "hold"]);
-            flags.model = named.then(|| "openai:gpt-6-luna".into());
+            let flags = args(&[&["--trust", "-p", "hi"][..], options].concat());
             let result = prepare_with(
                 process,
                 &flags,
@@ -2158,6 +2162,7 @@ pub(crate) mod tests {
             [
                 "fusor: With a ChatGPT plan alone, no default fusion can run. Name a lead with --model openai:gpt-6-luna and pass --no-delegate, or add an Anthropic key.",
                 "fusor: openai:gpt-6-luna leads, but no default sidekick is available. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.",
+                "fusor: With a ChatGPT plan alone, no default fusion can run. Name a lead with --model openai:gpt-6-luna, or add an Anthropic key.",
                 &format!("fusor: {}", access::stop_text(access::Stop::Missing, false)),
             ]
         );

@@ -3130,6 +3130,33 @@ async fn a_plan_refusal_applies_to_typed_and_picked_direct_models() {
 
 #[cfg(debug_assertions)]
 #[tokio::test]
+async fn switching_from_the_plan_to_anthropic_shows_and_records_the_estimate() {
+    let e = env();
+    let mut l = wide_launch(&e, &ALL);
+    l.cfg.model = model(OpenAi, LUNA);
+    l.deps.provider = Arc::new(
+        FakeProvider::new(vec![warning_turn()])
+            .with_id(OpenAi)
+            .on_plan(),
+    );
+    l.providers.openai_label = crate::OpenAiLabel::Plan;
+    l.providers
+        .add_fake(Arc::new(FakeProvider::new(vec![end("second")])));
+    let mut c = answered(l).await;
+    c.send(CHANGE);
+    assert!(
+        c.live_region()
+            .contains("Estimate   about $0.12 at this size")
+    );
+    confirm(&mut c);
+    c.send("second");
+    c.idle().await;
+    check_record(&e, &c, true, Some(Decimal::new(120_084, 6)));
+    c.quit().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
 async fn the_destinations_line_names_the_access() {
     use KeyCode::{Char, Enter, Tab};
     use fusor_protocol::{journal::PlanCause::PlanLimit, task::TaskId};

@@ -670,15 +670,29 @@ mod tests {
             }
         }
 
+        fn process(&self) -> crate::Launch {
+            let mut p = self.f.process();
+            p.paths.fusor_dir = self.r.dir.path().into();
+            p.env.insert("OPENAI_API_KEY".into(), SPARE.into());
+            p
+        }
+
         async fn run(
             &self,
             flags: &[&str],
             resume: Option<fusor_store::SessionId>,
         ) -> Result<(launch::Launch, Option<PlanSource>), u8> {
+            self.prepare(self.process(), flags, resume, None).await
+        }
+
+        async fn prepare(
+            &self,
+            p: crate::Launch,
+            flags: &[&str],
+            resume: Option<fusor_store::SessionId>,
+            mut asker: Option<crate::prechat::Asker<'_>>,
+        ) -> Result<(launch::Launch, Option<PlanSource>), u8> {
             use clap::Parser;
-            let mut p = self.f.process();
-            p.paths.fusor_dir = self.r.dir.path().into();
-            p.env.insert("OPENAI_API_KEY".into(), SPARE.into());
             let args = crate::Cli::parse_from(
                 ["fusor", "--trust"]
                     .into_iter()
@@ -692,12 +706,15 @@ mod tests {
             };
             self.scanner.lock().unwrap().take();
             self.opened.lock().unwrap().take();
+            if let Some(a) = &mut asker {
+                a.pre.folder = Some(crate::first_run::unattended(&p, &args)?);
+            }
             launch::prepare_access(
                 p,
                 &args,
                 kind,
                 resume,
-                None,
+                asker,
                 |p, s, k, scanner| {
                     access::with_backend(&p.paths, k, scanner, || s.openai_settings(), Some(self))
                 },
@@ -787,6 +804,22 @@ mod tests {
         );
         sent(&b.responses, &[OLD_ACCESS]).await;
         let (chat, source) = b.run(&["--no-delegate"], None).await.unwrap();
+        assert_eq!(chat.providers.openai_label, fusor_tui::OpenAiLabel::Plan);
+        let check = chat
+            .providers
+            .check_model
+            .as_ref()
+            .expect("plan model check");
+        let mut model = fusor_protocol::ModelRef {
+            provider: OpenAi,
+            model: "gpt-6-luna".into(),
+        };
+        check(&model).unwrap();
+        model.model = "gpt-6-sol".into();
+        assert_eq!(
+            check(&model).unwrap_err(),
+            "Your ChatGPT plan does not list lead gpt-6-sol. Available models: gpt-6-luna."
+        );
         let client = (chat.providers.build)(OpenAi).unwrap();
         assert_eq!(client.access(), fusor_provider::Access::Plan);
         assert!(Arc::ptr_eq(
@@ -822,6 +855,193 @@ mod tests {
                 .closed
         );
         sent(&b.responses, &[OLD_ACCESS]).await;
+    }
+
+    #[tokio::test]
+    async fn print_checks_the_solo_candidate_before_suggesting_it() {
+        let b = Local::new().await;
+        let mut p = b.process();
+        p.env.remove("ANTHROPIC_API_KEY");
+        p.env.remove("OPENAI_API_KEY");
+        let run = b
+            .prepare(p, &["-p", "hi", "--no-delegate"], None, None)
+            .await;
+        assert_eq!(run.err(), Some(2));
+        sent(&b.responses, &[OLD_ACCESS]).await;
+        let opened = b.opened.lock().unwrap().take().unwrap();
+        assert!(opened.source.0.tasks().closed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_tool_environment_carries_a_token() {
+        let b = Local::new().await;
+        let p = b.process();
+        // Write the child's own argv and environment before log redaction.
+        fs::write(
+            p.paths.cwd.join("probe.sh"),
+            r#"
+{ printf 'argv=<%s>\n' "$0" "$@"; env; } > "$HOME/probe-$1"
+if [ "$1" = after ]; then echo fixed > README.md; fi
+"#,
+        )
+        .unwrap();
+        fs::write(
+            p.paths.fusor_dir.join("settings.json"),
+            r#"{"permissions":{"allow":["Bash(sh probe.sh *)"]}}"#,
+        )
+        .unwrap();
+        let call = |id, name, args: serde_json::Value| {
+            let item = json!({"type":"response.output_item.done","output_index":0,"item":{
+                "type":"function_call","name":name,"call_id":id,"arguments":args.to_string()}});
+            let end = json!({"type":"response.completed","response":{"usage":{}}});
+            ResponseTemplate::new(200).set_body_raw(
+                format!("data: {item}\n\ndata: {end}\n\n"),
+                "text/event-stream",
+            )
+        };
+        let bash = |arg| call(arg, "Bash", json!({"command":format!("sh probe.sh {arg}")}));
+        let report =
+            json!({"claimed_status":"done","findings":[],"open_questions":[],"notes":"done"});
+        // Reject the request between the two commands to force a real rotation.
+        b.responses
+            .answers(vec![
+                bash("before"),
+                ResponseTemplate::new(401),
+                bash("after"),
+                call("report", "Report", report),
+            ])
+            .await;
+        b.r.fake.token_answers(vec![b.r.grant()]).await;
+
+        // In print mode only the default sidekick needs the plan list.
+        let (run, source) = b.run(&["-p", "hi", "--land", "hold"], None).await.unwrap();
+        assert_eq!(run.deps.provider.id(), ProviderId::Anthropic);
+        assert_eq!(run.deps.provider.access(), fusor_provider::Access::Metered);
+        assert_eq!(run.sidekick.as_ref().unwrap().to_string(), MODEL);
+        assert!(run.openai_key.is_some());
+        sent(&b.responses, &[OLD_ACCESS]).await;
+        let sup = run.sup.as_ref().unwrap();
+        let ctx = fusor_tools::ToolCtx::new(
+            p.paths.cwd,
+            p.paths.home.clone(),
+            p.paths.fusor_dir,
+            run.store.clone(),
+            run.deps.session.as_ref().unwrap().lock().clone(),
+            run.cancel.clone(),
+        )
+        .with_parent_env(p.env);
+        let brief = json!({"kind":"edit","goal":"fix README.md","files":["README.md"],
+            "constraints":[],"may_edit_tests":false,"capabilities":{},"budget":{"usd_cents":100,"wall_clock_s":60},
+            "acceptance":[{"command":"sh probe.sh gate","timeout_s":30}]});
+        for (name, input) in [
+            ("Bash", json!({"command":"sh probe.sh lead"})),
+            ("Plan", json!({"action":"add","text":"fix README.md"})),
+            (
+                "Delegate",
+                json!({"action":"start","step":"s1","brief":brief}),
+            ),
+        ] {
+            let out = run.deps.tools.get(name).unwrap().call(input, &ctx).await;
+            assert!(!out.is_error, "{}", out.content);
+        }
+        let inbox = run.deps.inbox.as_ref().unwrap();
+        timeout(
+            Duration::from_secs(30),
+            inbox.wait(fusor_agent::Pause::EndTurn, &run.cancel),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(sup.task_rows()[0].on_plan);
+        sup.end_run(fusor_supervisor::RunEnd::Quit).await;
+        assert!(source.unwrap().drain(WAIT).await);
+        b.r.rotated();
+        assert_eq!(b.r.refreshes().await, 1);
+        sent(
+            &b.responses,
+            &[OLD_ACCESS, OLD_ACCESS, OLD_ACCESS, ACCESS, ACCESS],
+        )
+        .await;
+        for (arg, mark) in [
+            ("lead", ""),
+            ("before", "t1"),
+            ("after", "t1"),
+            ("gate", "g"),
+        ] {
+            let raw = fs::read_to_string(p.paths.home.join(format!("probe-{arg}"))).unwrap();
+            clean(&raw);
+            assert!(raw.starts_with(&format!("argv=<probe.sh>\nargv=<{arg}>\n")));
+            assert!(raw.lines().any(|l| l.starts_with("PATH=")));
+            if !mark.is_empty() {
+                assert!(raw.contains(&format!("FUSOR_TASK={}/{mark}", sup.session_id())));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn later_chats_keep_plan_notices_in_the_transcript_only() {
+        use crate::prechat::{Asker, Prechat};
+        use std::process::{Command, Stdio};
+        // Prechat takes its saved terminal settings from stdin.
+        const CHILD: &str = "FUSOR_TEST_CHAT_NOTICES";
+        if std::env::var_os(CHILD).is_none() {
+            let mut script = Command::new("script");
+            let run = r#"exec "$TEST_EXE" --exact "$FUSOR_TEST_CHAT_NOTICES" --nocapture"#;
+            #[cfg(target_os = "macos")]
+            script.args(["-q", "/dev/null", "sh", "-c", run]);
+            #[cfg(target_os = "linux")]
+            script.args(["-qec", run, "/dev/null"]);
+            let mut child = script
+                .env("SHELL", "/bin/sh")
+                .env("TEST_EXE", std::env::current_exe().unwrap())
+                .env(CHILD, std::thread::current().name().unwrap())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let _input = child.stdin.take();
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            let (first, later) = text.split_once("first chat done").expect("first chat");
+            assert!(
+                out.status.success() && later.contains("later chats done"),
+                "{text}"
+            );
+            for line in launch::PLAN_NOTICES {
+                assert_eq!(first.matches(&format!("fusor: {line}")).count(), 1);
+                assert!(!later.contains(line), "{later}");
+            }
+            return;
+        }
+        let b = Local::new().await;
+        let mut pre = Prechat::new().unwrap();
+        let mut input = fusor_tui::Input::default();
+        let mut first = None;
+        for chat in 0..3 {
+            let asker = Asker {
+                pre: &mut pre,
+                input: &mut input,
+            };
+            let resume = if chat == 2 { first } else { None };
+            let (run, source) = b
+                .prepare(
+                    b.process(),
+                    &["--no-delegate", "--model", MODEL],
+                    resume,
+                    Some(asker),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run.first_run.notes, launch::PLAN_NOTICES);
+            assert_eq!(run.resumed, chat == 2);
+            crate::headless::finish_plan(source).await;
+            if chat == 0 {
+                first = Some(*run.deps.session.as_ref().unwrap().id());
+                println!("first chat done");
+            }
+            pre.first_chat = false;
+        }
+        println!("later chats done");
     }
 
     #[tokio::test]
