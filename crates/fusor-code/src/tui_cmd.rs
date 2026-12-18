@@ -3,7 +3,6 @@
 //! reopen an earlier lead session of this folder, including its tasks and held landings
 //! when delegation starts.
 
-use std::collections::BTreeSet;
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
@@ -203,9 +202,9 @@ async fn find_in(
         };
     }
     let (keys, scanner) = launch::keys_and_scanner(process);
-    let available = picker_available(process, &keys, &scanner)?;
+    let selection = picker_selection(process, &keys, &scanner)?;
     let provider = model_flag
-        .map(|name| picker_provider(name, &available))
+        .map(|name| picker_provider(name, &keys, &selection))
         .transpose()
         .map_err(|e| {
             eprintln!("fusor: {e}");
@@ -247,7 +246,7 @@ fn picker_usage(process: &Process, model_flag: Option<&str>) -> Result<(), u8> {
     };
     if let Some(name) = model_flag {
         let (keys, scanner) = launch::keys_and_scanner(process);
-        picker_provider(name, &picker_available(process, &keys, &scanner)?)
+        picker_provider(name, &keys, &picker_selection(process, &keys, &scanner)?)
             .map_err(|e| usage(e.to_string()))?;
     }
     stats::prices(&process.paths.fusor_dir).map_err(usage)?;
@@ -255,18 +254,17 @@ fn picker_usage(process: &Process, model_flag: Option<&str>) -> Result<(), u8> {
 }
 
 /// Local only. Actual launch takes a fresh snapshot after the picker closes.
-fn picker_available(
+fn picker_selection(
     process: &Process,
     keys: &headless::ProviderKeys,
     scanner: &fusor_secrets::Scanner,
-) -> Result<BTreeSet<ProviderId>, u8> {
+) -> Result<crate::access::Selection, u8> {
     use fusor_config::{TrustState, load_settings};
     crate::access::for_launch(&process.paths, keys, scanner, || {
         load_settings(&process.paths, &process.fs, TrustState::Untrusted, None)
             .0
             .openai_settings()
     })
-    .map(|s| s.available(keys))
     .map_err(|e| {
         eprintln!("fusor: {e}");
         exit::USAGE
@@ -277,11 +275,14 @@ fn picker_available(
 /// the model id but never its provider.
 fn picker_provider(
     name: &str,
-    available: &BTreeSet<ProviderId>,
+    keys: &headless::ProviderKeys,
+    selection: &crate::access::Selection,
 ) -> Result<ProviderId, headless::ModelError> {
     Ok(match choose_ref(name, &|_| None)? {
         Chosen::Model { model, .. } => model.provider,
-        Chosen::Default | Chosen::OpusPlan => default_pairing(available)?.lead.provider,
+        Chosen::Default | Chosen::OpusPlan => {
+            default_pairing(&selection.available(keys))?.lead.provider
+        }
     })
 }
 
@@ -494,6 +495,18 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn picker_counts_a_sign_in_without_an_openai_key() {
+        use crate::access::tests::{scripted, signed_in};
+        use ProviderId::{Anthropic, OpenRouter};
+        let stored = crate::credentials::Keys(
+            [(Anthropic, "fake-a".into()), (OpenRouter, "fake-r".into())].into(),
+        );
+        let keys = headless::provider_keys(&Default::default(), &stored);
+        let plan = scripted(signed_in(), false, &[]);
+        assert_eq!(picker_provider("default", &keys, &plan).unwrap(), Anthropic);
+    }
+
     #[tokio::test]
     async fn key_only_resume_and_profile_are_unchanged() {
         use ProviderId::{Anthropic, OpenAi, OpenRouter};
@@ -518,7 +531,8 @@ mod tests {
             let (settings, _) =
                 load_settings(&process.paths, &process.fs, TrustState::Untrusted, None);
             let (keys, scanner) = launch::keys_and_scanner(&process);
-            let available = picker_available(&process, &keys, &scanner).unwrap();
+            let selection = picker_selection(&process, &keys, &scanner).unwrap();
+            let available = selection.available(&keys);
             for (flag, provider, name) in [
                 ("default", lead, profile),
                 ("openai:gpt-6-luna", OpenAi, "generic"),
@@ -527,7 +541,7 @@ mod tests {
                 let mut input = Input::default();
                 let picked = find_in(&process, Target::Pick, Some(flag), true, &mut input).await;
                 assert_eq!(picked, Ok(None));
-                assert_eq!(picker_provider(flag, &available).unwrap(), provider);
+                assert_eq!(picker_provider(flag, &keys, &selection).unwrap(), provider);
                 for delegate in [false, true] {
                     let models = headless::choose_models(
                         Some(flag),

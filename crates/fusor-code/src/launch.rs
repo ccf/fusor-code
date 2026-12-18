@@ -475,6 +475,23 @@ pub(crate) fn flag_mode(args: &RunArgs) -> Result<Option<PermissionMode>, u8> {
     })
 }
 
+/// Validate the final answers before building any provider or restarting a task.
+fn checked_providers(
+    selection: &Selection,
+    lead: &ModelRef,
+    sidekick: Option<&ModelRef>,
+) -> Result<Vec<ProviderId>, String> {
+    selection.check_role("lead", lead)?;
+    let mut used = vec![lead.provider];
+    if let Some(m) = sidekick {
+        selection.check_role("sidekick", m)?;
+        if m.provider != lead.provider {
+            used.push(m.provider);
+        }
+    }
+    Ok(used)
+}
+
 /// [`prepare_in`], continuing the session `resume` when it is given.
 async fn prepare_resuming(
     launch: Process,
@@ -936,17 +953,9 @@ async fn prepare_with(
             return Err(exit::USAGE);
         }
     }
-    selection.check_role("lead", &model).map_err(stop)?;
-    if let Some(m) = &sidekick {
-        selection.check_role("sidekick", m).map_err(stop)?;
-    }
-    // Only the providers the lead and the sidekick use are built, and each needs its key.
-    let mut used = vec![model.provider];
-    if let Some(m) = &sidekick
-        && m.provider != model.provider
-    {
-        used.push(m.provider);
-    }
+    let used = checked_providers(&selection, &model, sidekick.as_ref()).map_err(stop)?;
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    let mut used = used;
     let mut providers = Providers::new();
     #[cfg(all(feature = "test-rig", debug_assertions))]
     let scripted = if !print && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER") {
@@ -1932,6 +1941,83 @@ mod tests {
             .await;
             assert_eq!(result.err(), Some(exit::USAGE));
         }
+    }
+
+    #[test]
+    fn final_roles_are_checked_before_collecting_providers() {
+        let s = scripted(signed_in(), true, &["listed"]);
+        let model = |name: &str| ModelRef {
+            provider: ProviderId::OpenAi,
+            model: name.into(),
+        };
+        let (valid, bad) = (model("listed"), model("other"));
+        for (lead, sidekick, role) in [(&bad, &valid, "lead"), (&valid, &bad, "sidekick")] {
+            let result = checked_providers(&s, lead, Some(sidekick));
+            assert_eq!(result.unwrap_err(), s.check_role(role, &bad).unwrap_err());
+        }
+        assert_eq!(
+            checked_providers(&s, &valid, Some(&valid)),
+            Ok(vec![ProviderId::OpenAi])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plan_selection_blocks_the_key_builder_and_keeps_the_profile() {
+        use ProviderId::OpenAi;
+        let f = Fixture::new();
+        for (direct, spare) in [(true, true), (false, true), (false, false)] {
+            let mut p = f.process();
+            if spare {
+                p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            }
+            let mut flags = args(&["--trust", "-p", "hi", "--no-delegate"]);
+            let mut record = signed_in();
+            if direct {
+                flags.model = Some("openai:gpt-6-luna".into());
+            } else if spare {
+                record.state = SignIn::Ended;
+            }
+            let select = scripted(record, spare, &["gpt-6-luna"]);
+            let run = prepare_with(p, &flags, LaunchMode::Print, None, None, |_, _, _, _| {
+                Ok(select)
+            })
+            .await;
+            if direct {
+                assert_eq!(run.err(), Some(exit::USAGE));
+            } else {
+                let run = run.unwrap();
+                assert_eq!(run.cfg.model.provider, ProviderId::Anthropic);
+                assert_eq!(run.profile, "opus-luna@2/standard");
+                assert!(!run.providers.keyed.contains(&OpenAi));
+                assert!((run.providers.build)(OpenAi).is_err());
+                run.cancel.cancel();
+            }
+        }
+    }
+
+    #[test]
+    fn print_stops_give_the_plan_remedy_once() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--nocapture", "--test-threads=1", "--exact"])
+            .arg("launch::tests::auth_chatgpt_without_a_sign_in_stops_launch_and_picks_no_other_sidekick")
+            .arg("launch::tests::a_sign_in_alone_needs_a_named_lead_and_no_delegation_in_print_mode")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("set OPENAI_API_KEY"));
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|l| !l.starts_with("fusor: trusting "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "fusor: With a ChatGPT plan alone, no default fusion can run. Name a lead with --model openai:gpt-6-luna and pass --no-delegate, or add an Anthropic key.",
+                "fusor: openai:gpt-6-luna leads, but no default sidekick is available. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.",
+                &format!("fusor: {}", access::stop_text(access::Stop::Missing, false)),
+            ]
+        );
     }
 
     const DEPLOY: &str = "fake-deployment-value-for-the-switch-scan";

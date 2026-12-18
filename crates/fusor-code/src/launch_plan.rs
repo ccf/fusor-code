@@ -1590,6 +1590,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocked_solo_and_first_chat_stop_before_any_question() {
+        for named in [false, true] {
+            let keys: &[_] = if named { &[Anthropic] } else { &[] };
+            let mut s = signed_in();
+            s.state = SignIn::Ended;
+            let mut chat = on_plan(keys, s, &[SIDEKICK]);
+            chat.delegate = false;
+            chat.first_chat = true;
+            if named {
+                chat.file(SAVED, json!({"lead":{"model":LUNA}}));
+            }
+            assert_eq!(chat.run().await.err(), Some(2));
+            assert!(chat.io.questions.is_empty() && chat.io.prompts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restored_plan_lead_needs_no_key_and_cannot_be_replaced() {
+        for usable in [true, false] {
+            let mut s = signed_in();
+            s.plan_usage = usable;
+            let mut chat = on_plan(&[Anthropic], s, &[SIDEKICK]);
+            chat.delegate = false;
+            chat.io.models = Some(Answered {
+                lead: luna(),
+                sidekick: None,
+            });
+            if usable {
+                assert_eq!(chat.run().await.unwrap().0.lead.model, luna());
+            } else {
+                let reason = access::stop_text(access::Stop::NoUsage, false);
+                chat.stopped(&format!("fusor: {reason}")).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_launch_question_omits_unlisted_plan_models() {
+        for listed in [true, false] {
+            let mut chat = on_plan(
+                &[Anthropic],
+                signed_in(),
+                if listed { &[SIDEKICK] } else { &[] },
+            );
+            chat.lead = Some("local:unknown");
+            let q = chat.question().await;
+            assert_eq!(q.rows.iter().any(|r| r.label.contains("Luna")), listed);
+            assert!(q.rows.iter().any(|r| r.label.contains("Haiku")));
+        }
+    }
+
+    #[tokio::test]
     async fn claude_by_key_pairs_with_a_plan_sidekick() {
         for (keys, lead, sidekick, name) in [
             (&[Anthropic][..], Anthropic, OpenAi, "opus-luna"),

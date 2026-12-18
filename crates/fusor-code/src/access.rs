@@ -140,6 +140,10 @@ impl Selection {
         ended: impl FnOnce() -> Result<SignInFix, String>,
     ) {
         if self.launch_sub().is_some() && self.models.is_none() {
+            if provider.access() != fusor_provider::Access::Plan {
+                self.models = Some(Err(LIST_FAILED.into()));
+                return;
+            }
             self.record_models(provider.check().await, scanner, ended);
         }
     }
@@ -151,8 +155,14 @@ impl Selection {
         ended: impl FnOnce() -> Result<SignInFix, String>,
     ) {
         self.models = Some(match result {
-            Ok(Some(ids)) if ids.iter().all(|id| safe_slug(id, scanner)) => {
-                Ok((ids, scanner.clone()))
+            Ok(Some(mut ids)) => {
+                let empty = ids.is_empty();
+                ids.retain(|id| safe_slug(id, scanner));
+                if !empty && ids.is_empty() {
+                    Err(LIST_FAILED.into())
+                } else {
+                    Ok((ids, scanner.clone()))
+                }
             }
             Err(e) if e.class == ErrorClass::PlanLimit => Err(
                 "ChatGPT plan limit reached. Manage usage: https://chatgpt.com/settings/usage."
@@ -184,8 +194,8 @@ impl Selection {
             .as_ref()
             .map_err(String::clone)?;
         let slug = &model.model;
-        if !safe_slug(slug, scanner) || ids.iter().any(|id| !scanner.scan(id).is_empty()) {
-            return Err(LIST_FAILED.into());
+        if !safe_slug(slug, scanner) {
+            return Err("The requested ChatGPT plan model name is not valid.".into());
         }
         if ids.contains(slug) {
             return Ok(());
@@ -193,7 +203,16 @@ impl Selection {
         let list = if ids.is_empty() {
             "none".into()
         } else {
-            ids.join(", ")
+            // The scanner can learn more secrets after the list was read.
+            let shown: Vec<_> = ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| scanner.scan(id).is_empty())
+                .collect();
+            if shown.is_empty() {
+                return Err(LIST_FAILED.into());
+            }
+            shown.join(", ")
         };
         Err(format!(
             "Your ChatGPT plan does not list {role} {slug}. Available models: {list}."
@@ -460,95 +479,126 @@ pub(crate) mod tests {
                     select(None, settings.openai_settings(), Ok(signed_in()), true).unwrap();
                 assert_eq!(s.launch_sub().is_none(), personal);
                 if personal {
-                    let (server, client) = list_server(json!({})).await;
-                    s.check_models(client.as_ref(), &Scanner::empty(), || unreachable!())
+                    let client = fusor_agent::FakeProvider::default()
+                        .with_id(ProviderId::OpenAi)
+                        .on_plan();
+                    s.check_models(&client, &Scanner::empty(), || unreachable!())
                         .await;
                     assert_eq!(
                         s.check_role("lead", &model),
                         Err(stop_text(Stop::BaseUrl, true))
                     );
-                    assert!(server.received_requests().await.unwrap().is_empty());
+                    assert!(s.models.is_none());
                 }
             }
         }
     }
 
     async fn list_server(body: serde_json::Value) -> (wiremock::MockServer, Arc<dyn Provider>) {
-        use wiremock::{
-            Mock, MockServer, ResponseTemplate,
-            matchers::{method, path},
-        };
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
+        Mock::given(wiremock::matchers::method("GET"))
             .and(path("/v1/models"))
             .respond_with(ResponseTemplate::new(200).set_body_json(body))
             .mount(&server)
             .await;
-        let client = crate::launch::build_provider(
-            ProviderId::OpenAi,
-            Some(server.uri().parse().unwrap()),
-            "fake-list-key".into(),
-            false,
-        )
-        .unwrap();
-        let scanned = fusor_agent::ScanningProvider {
-            inner: client,
-            scanner: Arc::new(Scanner::empty()),
-        };
-        (server, Arc::new(scanned))
+        let url = Some(server.uri().parse().unwrap());
+        let client =
+            crate::launch::build_provider(ProviderId::OpenAi, url, "fake-list-key".into(), false)
+                .unwrap();
+        (server, client)
     }
 
     #[tokio::test]
-    async fn a_model_the_plan_does_not_list_stops_launch_with_the_list() {
-        use serde_json::json;
+    async fn only_a_plan_provider_can_supply_the_list() {
         let scanner = Scanner::empty();
-        scanner.learn("test", "private-model-id");
-        let lead = direct("gpt-6-luna");
-        let other = direct("gpt-6");
-        for (body, list) in [
-            (
-                json!({"data":[{"id":"z"},{"id":"gpt-6-luna"}],"models":[{"slug":"gpt-6","visibility":"list"}]}),
-                Some("z, gpt-6-luna"),
-            ),
-            (
-                json!({"models":[{"slug":"gpt-6-luna","visibility":"list"},{"slug":"gpt-6","visibility":"hide"}]}),
-                Some("gpt-6-luna"),
-            ),
-            (json!({"data":[]}), Some("none")),
-            (
-                json!({"data":[{"id":"gpt-6-luna"},{"id":"bad\nslug"}]}),
-                None,
-            ),
-            (json!({"data":[{"id":"private-model-id"}]}), None),
-        ] {
-            let (server, client) = list_server(body).await;
-            let mut s = selected(true);
-            for _ in 0..2 {
-                s.check_models(client.as_ref(), &scanner, || unreachable!())
-                    .await;
-            }
-            assert_eq!(
-                s.check_role("lead", &lead).is_ok(),
-                matches!(list, Some(ids) if ids != "none")
-            );
-            let expected = list.map_or_else(
-                || LIST_FAILED.to_owned(),
-                |ids| {
-                    format!(
-                        "Your ChatGPT plan does not list sidekick gpt-6. Available models: {ids}."
-                    )
-                },
-            );
-            assert_eq!(s.check_role("sidekick", &other), Err(expected));
-            assert_eq!(server.received_requests().await.unwrap().len(), 1);
-        }
         let mut s = selected(true);
-        let provider = fusor_agent::FakeProvider::new(vec![])
+        let (server, client) = list_server(serde_json::json!({"data":[{"id":"gpt-6-luna"}]})).await;
+        s.check_models(client.as_ref(), &scanner, || unreachable!())
+            .await;
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(
+            s.check_role("lead", &direct("gpt-6-luna")),
+            Err(LIST_FAILED.into())
+        );
+        for plan in [true, false] {
+            let fake = fusor_agent::FakeProvider::default().with_id(ProviderId::OpenAi);
+            let provider = if plan { fake.on_plan() } else { fake };
+            let mut s = selected(true);
+            s.check_models(&provider, &scanner, || unreachable!()).await;
+            assert!(matches!(s.models, Some(Err(e)) if e == LIST_FAILED));
+            assert!(provider.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn both_list_shapes_are_checked_once_for_both_roles() {
+        use serde_json::json;
+        let fake = fusor_agent::FakeProvider::default()
             .with_id(ProviderId::OpenAi)
             .on_plan();
-        s.check_models(&provider, &scanner, || unreachable!()).await;
-        assert_eq!(s.check_role("lead", &lead), Err(LIST_FAILED.into()));
-        assert!(provider.requests().is_empty());
+        for body in [
+            json!({"data":[{"id":"gpt-6-luna"}],"models":[{"slug":"hidden","visibility":"list"}]}),
+            json!({"models":[{"slug":"gpt-6-luna","visibility":"list"},{"slug":"hidden","visibility":"hide"}]}),
+        ] {
+            // Exercise the common wire reader separately from the plan-only access gate.
+            let (server, client) = list_server(body).await;
+            let mut s = selected(true);
+            let scanner = Scanner::empty();
+            s.record_models(client.check().await, &scanner, || unreachable!());
+            s.check_models(&fake, &scanner, || unreachable!()).await;
+            s.check_role("lead", &direct("gpt-6-luna")).unwrap();
+            let reason =
+                "Your ChatGPT plan does not list sidekick hidden. Available models: gpt-6-luna.";
+            assert_eq!(
+                s.check_role("sidekick", &direct("hidden")),
+                Err(reason.into())
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_model_the_plan_does_not_list_stops_launch_with_the_list() {
+        for (ids, name) in [
+            (&["gpt-6"][..], "gpt-6-luna"),
+            (&["gpt-6-luna"], "gpt-6"),
+            (&["GPT-6-Luna"], "gpt-6-luna"),
+            (&[], "gpt-6"),
+        ] {
+            let s = scripted(signed_in(), true, ids);
+            let list = ids.first().copied().unwrap_or("none");
+            let reason =
+                format!("Your ChatGPT plan does not list lead {name}. Available models: {list}.");
+            assert_eq!(s.check_role("lead", &direct(name)), Err(reason));
+        }
+    }
+
+    #[test]
+    fn invalid_requests_and_bad_list_entries_have_distinct_remedies() {
+        let scanner = Scanner::empty();
+        scanner.learn("test", "private-model-id");
+        for bad in ["bad\nslug", &"a".repeat(129), "private-model-id", ""] {
+            let mut s = selected(true);
+            let mut load = |ids: &[&str]| {
+                s.record_models(
+                    Ok(Some(ids.iter().map(|s| s.to_string()).collect())),
+                    &scanner,
+                    || unreachable!(),
+                );
+                s.check_role("lead", &direct("other"))
+            };
+            assert_eq!(load(&[bad]), Err(LIST_FAILED.into()));
+            assert_eq!(
+                load(&["z", bad, "a"]),
+                Err("Your ChatGPT plan does not list lead other. Available models: z, a.".into())
+            );
+            s.check_role("lead", &direct("z")).unwrap();
+            assert_eq!(
+                s.check_role("lead", &direct(bad)),
+                Err("The requested ChatGPT plan model name is not valid.".into())
+            );
+        }
     }
 
     #[test]
