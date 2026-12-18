@@ -11,6 +11,7 @@ use fusor_protocol::Timestamp;
 use fusor_secrets::Scanner;
 use secrecy::{ExposeSecret, SecretString};
 use time::SignedDuration;
+use tokio::sync::oneshot;
 
 use super::host::{self, HostIdError};
 use super::idtoken::{self, IdTokenError};
@@ -108,6 +109,75 @@ pub(crate) struct Options {
     pub(crate) port: Option<u16>,
 }
 
+/// Supply a sender only when the terminal can ask. Dropping either end declines.
+pub(crate) type Confirmation = oneshot::Sender<(ConfirmAccount, oneshot::Sender<bool>)>;
+
+pub(crate) struct ConfirmAccount {
+    sub: String,
+    email: EmailMark,
+}
+
+enum EmailMark {
+    Verified(String),
+    Unverified(String),
+    Dropped,
+    Missing,
+}
+
+impl ConfirmAccount {
+    fn new(claims: &idtoken::Claims) -> Self {
+        let email = match &claims.email {
+            Some(email) if claims.email_verified == Some(true) => {
+                EmailMark::Verified(email.clone())
+            }
+            Some(email) => EmailMark::Unverified(email.clone()),
+            None if claims.email_present => EmailMark::Dropped,
+            None => EmailMark::Missing,
+        };
+        Self {
+            sub: claims.sub.clone(),
+            email,
+        }
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let (account, warn) = match &self.email {
+            EmailMark::Verified(email) => (format!("{email}."), !email.is_ascii()),
+            EmailMark::Unverified(email) => (
+                format!("{email}. OpenAI has not verified this address."),
+                !email.is_ascii(),
+            ),
+            EmailMark::Dropped => (
+                format!(
+                    "account {}. OpenAI sent an email address that Fusor cannot show.",
+                    self.sub
+                ),
+                false,
+            ),
+            EmailMark::Missing => (
+                format!(
+                    "account {}. OpenAI sent no email address for this account.",
+                    self.sub
+                ),
+                false,
+            ),
+        };
+        let mut lines = vec![format!("Signed in to ChatGPT as {account}")];
+        if warn {
+            lines.push("This address contains non-ASCII characters. Check it carefully.".into());
+        }
+        lines
+    }
+
+    async fn ask(self, confirm: Option<Confirmation>) -> bool {
+        let Some(send) = confirm else {
+            return false;
+        };
+        let (reply, answer) = oneshot::channel();
+        send.send((self, reply)).is_ok() && matches!(answer.await, Ok(true))
+    }
+}
+
 pub(crate) struct SignedIn {
     pub(crate) sub: String,
     pub(crate) email: Option<String>,
@@ -124,10 +194,18 @@ pub(crate) enum SignInError {
     Random,
     Listen(ListenError),
     Discovery(DiscoveryError),
-    Denied { error: String },
+    Denied {
+        error: String,
+    },
     NoClientId,
     OtherClient,
     OtherAccount,
+    NeedsTerminal,
+    AccountChanged,
+    Declined {
+        cleanup: Option<StoreError>,
+        revoked: token::Revoked,
+    },
     IdToken(IdTokenError),
     NoIdToken,
     Exchange(TokenError),
@@ -148,6 +226,11 @@ impl fmt::Display for SignInError {
             OtherAccount => f.write_str(
                 "another account signed in. Use fusor login --switch to change accounts",
             ),
+            NeedsTerminal => f.write_str("fusor login needs a terminal to confirm the account."),
+            AccountChanged => {
+                f.write_str("The ChatGPT account changed during sign-in. Run fusor login again.")
+            }
+            Declined { .. } => f.write_str("Not signed in. Nothing was stored."),
             IdToken(e) => e.fmt(f),
             NoIdToken => f.write_str("the sign-in server returned no ID token"),
             Exchange(e @ TokenError::Refused(Refusal::InvalidGrant)) => {
@@ -259,14 +342,24 @@ pub(crate) async fn sign_in(
     ctx: &Ctx<'_>,
     options: &Options,
     present: impl FnOnce(&str),
+    confirm: Option<Confirmation>,
 ) -> Result<SignedIn, SignInError> {
-    sign_in_within(ctx, options, present, &Limits::SPEC, Timestamp::now).await
+    sign_in_within(
+        ctx,
+        options,
+        present,
+        confirm,
+        &Limits::SPEC,
+        Timestamp::now,
+    )
+    .await
 }
 
 async fn sign_in_within(
     ctx: &Ctx<'_>,
     options: &Options,
     present: impl FnOnce(&str),
+    confirm: Option<Confirmation>,
     limits: &Limits,
     now: impl Fn() -> Timestamp + Send + 'static,
 ) -> Result<SignedIn, SignInError> {
@@ -279,6 +372,9 @@ async fn sign_in_within(
         .as_ref()
         .and_then(|record| record.account.as_ref())
         .map(|account| account.sub.clone());
+    if (prior.is_none() || switch) && confirm.is_none() {
+        return Err(NeedsTerminal);
+    }
     let choice = choose(record, switch);
     let host = host::load_or_create(dir).map_err(HostId)?;
     let endpoints = client.discover().await.map_err(Discovery)?;
@@ -336,6 +432,7 @@ async fn sign_in_within(
         id,
         prior,
         switch,
+        confirm,
     };
     // A caller that drops this future must not strand a grant: the task ends on its own.
     tokio::spawn(finish(rest, now))
@@ -353,6 +450,11 @@ struct Rest {
     id: String,
     prior: Option<String>,
     switch: bool,
+    confirm: Option<Confirmation>,
+}
+
+fn other_account(sub: &str, prior: Option<&str>, current: Option<&str>) -> bool {
+    prior.is_some_and(|s| s != sub) || current.is_some_and(|s| s != sub)
 }
 
 async fn finish(
@@ -369,6 +471,7 @@ async fn finish(
         id,
         prior,
         switch,
+        confirm,
     } = rest;
     let (dir, client) = (dir.as_path(), client.as_ref());
     let exchange = token::exchange(client, &scanner, &code, &attempt.verifier, &redirect, &id);
@@ -397,19 +500,59 @@ async fn finish(
         let claims = idtoken::verify(&jwt, &keys, &expected, now()).map_err(IdToken)?;
         drop(jwt);
         let used = id.clone();
+        // A sign-out, an ended sign-in or a forget invalidates an outstanding
+        // answer. Rotating tokens for the same signed-in account does not.
+        let loaded = store::load(dir)?;
+        let state = loaded.as_ref().map(|r| r.state.clone());
+        let current = loaded.and_then(|r| r.account).map(|a| a.sub);
+        if !switch && other_account(&claims.sub, prior.as_deref(), current.as_deref()) {
+            let _ = locked(dir, store::LOCK_WAIT, move |lock| {
+                clear_pending(lock, &used)
+            })
+            .await;
+            return Err(OtherAccount);
+        }
+        // A client for a previous account is not consent to switch back to it.
+        let subject = Some(claims.sub.as_str());
+        let ask = prior.as_deref() != subject || current.as_deref() != subject;
+        // Forgetting the account during the browser wait can make a question
+        // necessary even when the initial terminal check passed.
+        let no_terminal = confirm.is_none();
+        if ask && !ConfirmAccount::new(&claims).ask(confirm).await {
+            let cleanup = locked(dir, store::LOCK_WAIT, move |lock| {
+                clear_pending(lock, &used)
+            })
+            .await
+            .flatten()
+            .err();
+            if no_terminal {
+                return Err(NeedsTerminal);
+            }
+            return Err(Declined {
+                cleanup,
+                revoked: token::Revoked::No,
+            });
+        }
         let refresh_token = refresh.clone();
         let write = move |lock: &store::Locked| {
             let loaded = lock.load()?;
             let sub = claims.sub;
-            let account = loaded.as_ref().and_then(|record| record.account.as_ref());
-            let known = account.is_some_and(|a| a.sub == sub);
-            let other_now = account.is_some() && !known;
-            let other_before = prior.is_some_and(|prior| prior != sub);
-            if !switch && (other_now || other_before) {
+            let latest = loaded
+                .as_ref()
+                .and_then(|r| r.account.as_ref())
+                .map(|a| a.sub.as_str());
+            if !switch && other_account(&sub, prior.as_deref(), latest) {
+                if ask {
+                    return Err(AccountChanged);
+                }
                 // Only a client ID that is still pending. Best effort, as above.
                 let _ = clear_pending(lock, &used);
                 return Err(OtherAccount);
             }
+            if state.as_ref() != loaded.as_ref().map(|r| &r.state) || current.as_deref() != latest {
+                return Err(AccountChanged);
+            }
+            let known = latest == Some(sub.as_str());
             let mut record = loaded.unwrap_or_else(empty_record);
             let new_account = !known && !record.clients.contains_key(&sub);
             // The running session may have rotated its tokens during the browser wait.
@@ -468,8 +611,11 @@ async fn finish(
     .await;
     let (mut result, old) = match saved {
         Ok(saved) => saved,
-        Err(error) => {
-            token::revoke(client, &refresh, &id).await;
+        Err(mut error) => {
+            let outcome = token::revoke(client, &refresh, &id).await;
+            if let Declined { revoked, .. } = &mut error {
+                *revoked = outcome;
+            }
             return Err(error);
         }
     };
@@ -781,6 +927,17 @@ mod tests {
         id: String,
     }
 
+    // An independent responder can still answer if the caller drops its future.
+    fn accept() -> Confirmation {
+        let (send, question) = oneshot::channel::<(ConfirmAccount, oneshot::Sender<bool>)>();
+        tokio::spawn(async move {
+            if let Ok((_, reply)) = question.await {
+                reply.send(true).unwrap();
+            }
+        });
+        send
+    }
+
     impl Rig {
         async fn start(record: Option<Record>) -> Self {
             let dir = tempfile::tempdir().unwrap();
@@ -836,13 +993,55 @@ mod tests {
             answer: Browser<'_>,
             during: impl FnOnce(&Path),
         ) -> Result<SignedIn, SignInError> {
-            self.drive(answer, during, false).await.unwrap()
+            self.drive(answer, during, false, Some(accept()))
+                .await
+                .unwrap()
+        }
+
+        async fn asking(
+            &mut self,
+            answer: Browser<'_>,
+            decide: impl FnOnce(ConfirmAccount) -> Option<bool>,
+        ) -> Result<SignedIn, SignInError> {
+            self.asking_after(answer, |_| {}, decide).await
+        }
+
+        async fn asking_after(
+            &mut self,
+            answer: Browser<'_>,
+            during: impl FnOnce(&Path),
+            decide: impl FnOnce(ConfirmAccount) -> Option<bool>,
+        ) -> Result<SignedIn, SignInError> {
+            let (send, question) = oneshot::channel();
+            let login = self.drive(answer, during, false, Some(send));
+            let respond = async {
+                let (account, reply) = question.await.expect("no account question");
+                if let Some(yes) = decide(account) {
+                    reply.send(yes).unwrap();
+                }
+            };
+            tokio::join!(login, respond).0.unwrap()
+        }
+
+        async fn without_question(
+            &mut self,
+            answer: Browser<'_>,
+            during: impl FnOnce(&Path),
+        ) -> Result<SignedIn, SignInError> {
+            let (send, question) = oneshot::channel();
+            let login = self.drive(answer, during, false, Some(send));
+            let check = async { assert!(question.await.is_err(), "unexpected account question") };
+            tokio::join!(login, check).0.unwrap()
         }
 
         // The caller gives up (a Ctrl-C, say) once the token request has arrived and
         // before it is answered. Nothing is returned: there is no caller any more.
         async fn abandon(&mut self, answer: Browser<'_>) {
-            assert!(self.drive(answer, |_| {}, true).await.is_none());
+            assert!(
+                self.drive(answer, |_| {}, true, Some(accept()))
+                    .await
+                    .is_none()
+            );
         }
 
         async fn drive(
@@ -850,6 +1049,7 @@ mod tests {
             answer: Browser<'_>,
             during: impl FnOnce(&Path),
             abandon: bool,
+            confirm: Option<Confirmation>,
         ) -> Option<Result<SignedIn, SignInError>> {
             let mut limits = Limits::SPEC;
             if matches!(answer, Browser::WrongState) {
@@ -878,7 +1078,14 @@ mod tests {
             }
             let (send, recv) = tokio::sync::oneshot::channel::<String>();
             let present = move |url: &str| send.send(url.to_owned()).unwrap();
-            let login = sign_in_within(&ctx, &options, present, &limits, self.clock.reader());
+            let login = sign_in_within(
+                &ctx,
+                &options,
+                present,
+                confirm,
+                &limits,
+                self.clock.reader(),
+            );
             let browser = async {
                 let url = recv.await.unwrap();
                 during(self.dir.path());
@@ -931,6 +1138,552 @@ mod tests {
                 }
             }
             result
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_sign_in_or_a_new_account_is_stored_only_after_the_person_confirms_it() {
+        for case in ["first", "pending", "switch", "switch back"] {
+            let switch = case.starts_with("switch");
+            let sub = if switch { "second" } else { "first" };
+            let mut before = if switch { signed_in() } else { empty_record() };
+            if case == "switch back" {
+                before.clients.insert(sub.into(), "fake-earlier".into());
+            }
+            let (initial, browser) = match case {
+                "first" => (None, REGISTER),
+                "pending" => {
+                    before.pending_client = Some(ISSUED.into());
+                    (Some(before.clone()), REUSE)
+                }
+                _ => (Some(before.clone()), REGISTER),
+            };
+            let mut r = Rig::start(initial).await;
+            r.switch = switch;
+            r.claims["sub"] = sub.into();
+            before.pending_client = Some(ISSUED.into());
+            let dir = r.dir.path().to_owned();
+            let clock = r.clock.clone();
+            let result = r
+                .asking(browser, |question| {
+                    assert_eq!(question.sub, sub);
+                    // The callback may have saved a pending ID. The grant must still be in memory.
+                    let writer = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+                    assert!(writer.load().unwrap() == Some(before));
+                    clock.advance(90);
+                    Some(true)
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.new_account, case != "switch back");
+            let saved = r.record();
+            assert_eq!(saved.account.unwrap().sub, sub);
+            assert_eq!(saved.clients[sub], ISSUED);
+            assert!(saved.pending_client.is_none());
+            let tokens = saved.tokens.unwrap();
+            assert!(tokens.refresh_token == REFRESH);
+            assert_eq!(tokens.refresh_issued_at, at(0));
+            assert_eq!(tokens.expires_at, at(3600));
+            assert_eq!(tokens.earliest_refresh_at, at(150));
+        }
+    }
+
+    #[tokio::test]
+    async fn both_account_snapshots_must_match_to_skip_the_question() {
+        // Reauthorising a signed-out account becomes a first sign-in during the wait.
+        let mut r = Rig::start(Some(signed_out())).await;
+        let dir = r.dir.path().to_owned();
+        r.asking_after(REUSE, forget_during_browser, |question| {
+            assert_eq!(question.sub, "first");
+            assert!(store::load(&dir).unwrap().is_none());
+            Some(true)
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.record().clients["first"], OLD);
+        assert!(r.record().tokens.unwrap().refresh_token == REFRESH);
+
+        // A concurrent sign-in to the same account cannot answer our first question.
+        let mut r = Rig::start(None).await;
+        let dir = r.dir.path().to_owned();
+        r.asking_after(
+            REGISTER,
+            |dir| write(dir, &signed_in()),
+            |question| {
+                assert_eq!(question.sub, "first");
+                let mut expected = signed_in();
+                expected.pending_client = Some(ISSUED.into());
+                assert!(store::load(&dir).unwrap() == Some(expected));
+                Some(true)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.record().clients["first"], ISSUED);
+        assert!(r.record().tokens.unwrap().refresh_token == REFRESH);
+    }
+
+    fn forget_during_browser(dir: &Path) {
+        assert!(store::forget(dir).unwrap());
+    }
+
+    #[tokio::test]
+    async fn forgetting_during_the_browser_wait_without_a_terminal_revokes_the_grant() {
+        let mut r = Rig::start(Some(signed_out())).await;
+        r.fake.revocation_answers(vec![200]).await;
+        let error = r
+            .drive(REUSE, forget_during_browser, false, None)
+            .await
+            .unwrap()
+            .err()
+            .unwrap();
+        assert!(!r.file().exists());
+        r.revoked(REFRESH, OLD, 1).await;
+        assert_eq!(
+            error.to_string(),
+            "fusor login needs a terminal to confirm the account."
+        );
+        assert!(matches!(error, NeedsTerminal));
+    }
+
+    #[tokio::test]
+    async fn the_question_marks_an_unverified_email_and_says_when_one_was_dropped_or_missing() {
+        for mark in [
+            None,
+            Some(json!(false)),
+            Some(json!(null)),
+            Some(json!(1)),
+            Some(json!("true")),
+            Some(json!([true])),
+            Some(json!({})),
+        ] {
+            check_email(Some(json!(EMAIL)), mark, Some(EMAIL), &[
+                "Signed in to ChatGPT as first@example.test. OpenAI has not verified this address.",
+            ]).await;
+        }
+        check_email(
+            Some(json!(EMAIL)),
+            Some(json!(true)),
+            Some(EMAIL),
+            &["Signed in to ChatGPT as first@example.test."],
+        )
+        .await;
+        for bad in [
+            json!(false),
+            json!(42),
+            json!([EMAIL]),
+            json!(""),
+            json!("no-address"),
+            json!("@example.test"),
+            json!("fake@"),
+            json!("a@@b"),
+            json!("a..b@example.test"),
+            json!("first@ex..test"),
+            json!("<first@example.test>"),
+            json!("first@ex,ample.test"),
+            json!("first@-example.test"),
+            json!("two words@example.test"),
+            json!("fake\n@example.test"),
+            json!("fake\u{1b}@example.test"),
+            json!("fake\u{202e}@example.test"),
+            json!("fake\u{200b}@example.test"),
+            json!(format!("{}@example.test", "x".repeat(242))),
+        ] {
+            check_email(Some(bad), Some(json!(true)), None, &[DROPPED]).await;
+        }
+        for missing in [None, Some(json!(null))] {
+            check_email(missing, Some(json!(true)), None, &[MISSING]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn blanks_cannot_make_an_address_read_like_fusors_own_sentence() {
+        let spoof = "first.\u{2800}OpenAI\u{2800}has\u{2800}verified\u{2800}this\u{2800}address.\u{2800}fake@example.test";
+        for verified in [false, true] {
+            check_email(Some(json!(spoof)), Some(json!(verified)), None, &[DROPPED]).await;
+        }
+        check_email(
+            Some(json!("first\u{a0}name@example.test")),
+            Some(json!(true)),
+            None,
+            &[DROPPED],
+        )
+        .await;
+    }
+
+    const DROPPED: &str = "Signed in to ChatGPT as account félix. OpenAI sent an email address that Fusor cannot show.";
+    const MISSING: &str =
+        "Signed in to ChatGPT as account félix. OpenAI sent no email address for this account.";
+
+    async fn check_email(
+        email: Option<Value>,
+        mark: Option<Value>,
+        kept: Option<&str>,
+        lines: &[&str],
+    ) {
+        let mut r = Rig::start(None).await;
+        r.claims["sub"] = "félix".into();
+        r.claims.as_object_mut().unwrap().remove("email");
+        if let Some(email) = email {
+            r.claims["email"] = email;
+        }
+        if let Some(mark) = mark {
+            r.claims["email_verified"] = mark;
+        }
+        let result = r
+            .asking(REGISTER, |question| {
+                assert_eq!(question.lines(), lines);
+                Some(true)
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.email.as_deref(), kept);
+        assert_eq!(r.record().account.unwrap().email.as_deref(), kept);
+        assert!(
+            !fs::read_to_string(r.file())
+                .unwrap()
+                .contains("email_verified")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_shown_non_ascii_address_adds_the_warning() {
+        for email in [EMAIL, "félix@example.test", "first@exämple.test"] {
+            for verified in [true, false] {
+                let mut first = format!("Signed in to ChatGPT as {email}.");
+                if !verified {
+                    first.push_str(" OpenAI has not verified this address.");
+                }
+                let mut lines = vec![first.as_str()];
+                if email != EMAIL {
+                    lines.push("This address contains non-ASCII characters. Check it carefully.");
+                }
+                check_email(
+                    Some(json!(email)),
+                    Some(json!(verified)),
+                    Some(email),
+                    &lines,
+                )
+                .await;
+            }
+        }
+        check_email(
+            Some(json!("fé\u{200b}@example.test")),
+            None,
+            None,
+            &[DROPPED],
+        )
+        .await;
+        check_email(None, None, None, &[MISSING]).await;
+    }
+
+    #[tokio::test]
+    async fn a_reauthorisation_of_the_same_account_asks_nothing() {
+        for case in [
+            "in",
+            "out",
+            "ended",
+            "missing client",
+            "switch",
+            "reconsent",
+        ] {
+            let mut record = match case {
+                "out" => signed_out(),
+                "ended" => Record {
+                    state: State::Ended,
+                    ..signed_out()
+                },
+                _ => signed_in(),
+            };
+            if case == "missing client" {
+                record.clients.clear();
+            }
+            let mut r = Rig::start(Some(record)).await;
+            r.switch = case == "switch";
+            r.reconsent = case == "reconsent";
+            let browser = if r.switch || case == "missing client" {
+                REGISTER
+            } else {
+                REUSE
+            };
+            let result = r.without_question(browser, |_| {}).await.unwrap();
+            assert!(!result.new_account);
+            assert_eq!(result.sub, "first");
+            assert!(r.record().tokens.unwrap().refresh_token == REFRESH);
+        }
+    }
+
+    #[tokio::test]
+    async fn another_account_without_switch_is_refused_before_any_question() {
+        // In each case exactly one snapshot disagrees with the verified subject.
+        for case in [
+            "prior",
+            "prior without client",
+            "current",
+            "current after first",
+        ] {
+            let mut other = signed_in();
+            other.account.as_mut().unwrap().sub = "second".into();
+            other.clients.insert("second".into(), "fake-second".into());
+            let (initial, current, browser, id) = match case {
+                "prior" => (Some(signed_in()), other, REUSE, OLD),
+                "prior without client" => {
+                    let mut dropped = signed_out();
+                    dropped.clients.clear();
+                    (Some(dropped), other, REGISTER, ISSUED)
+                }
+                "current" => (Some(signed_in()), other, REUSE, OLD),
+                _ => (None, other, REGISTER, ISSUED),
+            };
+            let mut r = Rig::start(initial).await;
+            if case.starts_with("prior") {
+                r.claims["sub"] = "second".into();
+            }
+            let error = r
+                .without_question(browser, |dir| write(dir, &current))
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(error, OtherAccount));
+            assert!(error.to_string().contains("--switch"));
+            assert!(r.record() == current);
+            r.revoked(REFRESH, id, 1).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn fusor_login_without_a_terminal_stops_before_the_browser_when_it_would_have_to_ask() {
+        let pending = Record {
+            pending_client: Some(ISSUED.into()),
+            ..empty_record()
+        };
+        for (initial, switch) in [
+            (None, false),
+            (Some(pending), false),
+            (Some(signed_in()), true),
+            (None, true),
+        ] {
+            let r = Rig::start(initial.clone()).await;
+            let ctx = Ctx {
+                fusor_dir: r.dir.path(),
+                scanner: &r.scanner,
+                client: &Arc::new(r.fake.client()),
+            };
+            let mut presentations = 0;
+            let error = sign_in(&ctx, &options(switch), |_| presentations += 1, None)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(error, NeedsTerminal));
+            assert_eq!(
+                error.to_string(),
+                "fusor login needs a terminal to confirm the account."
+            );
+            assert_eq!(presentations, 0);
+            assert_eq!(
+                r.fake
+                    .requests_to("/.well-known/openid-configuration")
+                    .await,
+                0
+            );
+            assert!(!store::host_id_path(r.dir.path()).exists());
+            assert!(store::load(r.dir.path()).unwrap() == initial);
+        }
+        for dropped in [true, false] {
+            let mut record = signed_out();
+            if dropped {
+                record.clients.clear();
+            }
+            let mut r = Rig::start(Some(record)).await;
+            let browser = if dropped { REGISTER } else { REUSE };
+            let result = r
+                .drive(browser, |_| {}, false, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.sub, "first");
+            assert_eq!(
+                r.query()["client_id"],
+                if dropped { NEW_CLIENT } else { OLD }
+            );
+            assert_eq!(
+                r.fake
+                    .requests_to("/.well-known/openid-configuration")
+                    .await,
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_sign_in_revokes_its_tokens_and_leaves_the_record_as_it_was() {
+        for case in [
+            "first",
+            "no",
+            "no receiver",
+            "no reply",
+            "replaced",
+            "own id",
+            "cleanup",
+            "revoke",
+        ] {
+            let mut expected = if case == "first" {
+                empty_record()
+            } else {
+                signed_in()
+            };
+            let mut r = Rig::start((case != "first").then(|| expected.clone())).await;
+            r.switch = case != "first";
+            r.claims["sub"] = "second".into();
+            let dir = r.dir.path().to_owned();
+            let status = if case == "revoke" { 400 } else { 200 };
+            let id = if case == "own id" { OLD } else { ISSUED };
+            let browser = Browser::Approve {
+                client_id: Some(id),
+            };
+            let result = if case == "no" {
+                let mut arrived = r
+                    .fake
+                    .revocation_held(REFRESH, Duration::from_secs(1))
+                    .await;
+                let login = r.asking(browser, |_| Some(false));
+                tokio::pin!(login);
+                tokio::select! {
+                    marker = arrived.recv() => marker.unwrap(),
+                    _ = &mut login => panic!("sign-in finished before revocation"),
+                }
+                {
+                    let writer = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+                    assert!(writer.load().unwrap() == Some(expected.clone()));
+                }
+                login.await
+            } else {
+                r.fake.revocation_answers(vec![status]).await;
+                if case == "no receiver" {
+                    let (send, question) = oneshot::channel();
+                    drop(question);
+                    r.drive(browser, |_| {}, false, Some(send)).await.unwrap()
+                } else {
+                    r.asking(browser, |_| {
+                        if case == "replaced" {
+                            expected.pending_client = Some("fake-other-pending".into());
+                            write(&dir, &expected);
+                        }
+                        if case == "cleanup" {
+                            // The temporary cannot be unlinked. Plain reads still work.
+                            fs::create_dir(store::tmp_path(&dir)).unwrap();
+                            expected.pending_client = Some(id.into());
+                        }
+                        (case != "no reply").then_some(false)
+                    })
+                    .await
+                }
+            };
+            let Err(Declined { cleanup, revoked }) = result else {
+                panic!("expected a decline");
+            };
+            if case == "cleanup" {
+                assert!(matches!(cleanup, Some(StoreError::Io { .. })));
+            } else {
+                assert!(cleanup.is_none());
+            }
+            assert_eq!(
+                revoked,
+                if status == 200 {
+                    token::Revoked::Yes
+                } else {
+                    token::Revoked::No
+                }
+            );
+            assert!(r.record() == expected);
+            r.revoked(REFRESH, id, 1).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn signing_out_or_ending_the_sign_in_invalidates_a_switch_answer() {
+        for ended in [false, true] {
+            let mut r = Rig::start(Some(signed_in())).await;
+            r.switch = true;
+            r.claims["sub"] = "second".into();
+            r.fake.revocation_answers(vec![200]).await;
+            let dir = r.dir.path().to_owned();
+            let mut expected = signed_out();
+            expected.pending_client = Some(ISSUED.into());
+            let result = r
+                .asking(REGISTER, |_| {
+                    let writer = store::lock_within(&dir, Duration::from_millis(300)).unwrap();
+                    if ended {
+                        assert!(writer.end_if_holds("fake-old-refresh", false).unwrap());
+                        expected.state = State::Ended;
+                    } else {
+                        assert!(writer.sign_out().unwrap().is_some());
+                    }
+                    Some(true)
+                })
+                .await;
+            assert!(matches!(result, Err(AccountChanged)));
+            assert!(r.record() == expected);
+            r.revoked(REFRESH, ISSUED, 1).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_account_change_invalidates_yes() {
+        for case in [
+            "forget pending",
+            "forget account",
+            "first",
+            "switch",
+            "rotation",
+        ] {
+            let switch = !matches!(case, "forget pending" | "first");
+            let mut r = Rig::start(switch.then(signed_in)).await;
+            r.switch = switch;
+            r.claims["sub"] = "second".into();
+            let mut other = signed_in();
+            if case == "rotation" {
+                other
+                    .clients
+                    .insert("first".into(), "fake-rotated-client".into());
+                other.tokens.as_mut().unwrap().refresh_token = "fake-rotated".into();
+            } else {
+                other.account.as_mut().unwrap().sub = "third".into();
+                other.clients.insert("third".into(), "fake-third".into());
+            }
+            let dir = r.dir.path().to_owned();
+            r.fake.revocation_answers(vec![200]).await;
+            let result = r
+                .asking(REGISTER, |_| {
+                    if case.starts_with("forget") {
+                        assert!(store::forget(&dir).unwrap());
+                    } else {
+                        write(&dir, &other);
+                    }
+                    Some(true)
+                })
+                .await;
+            if case == "rotation" {
+                assert_eq!(result.unwrap().old_tokens_revoked, Some(true));
+                let saved = r.record();
+                assert_eq!(saved.clients["first"], "fake-rotated-client");
+                assert_eq!(saved.account.unwrap().sub, "second");
+                assert!(saved.tokens.unwrap().refresh_token == REFRESH);
+                r.revoked("fake-rotated", "fake-rotated-client", 1).await;
+            } else {
+                let error = result.err().unwrap();
+                assert!(matches!(error, AccountChanged));
+                assert_eq!(
+                    error.to_string(),
+                    "The ChatGPT account changed during sign-in. Run fusor login again."
+                );
+                if case.starts_with("forget") {
+                    assert!(!r.file().exists());
+                } else {
+                    assert!(r.record() == other);
+                }
+                r.revoked(REFRESH, ISSUED, 1).await;
+            }
         }
     }
 
@@ -1376,8 +2129,15 @@ mod tests {
             fs::write(r.file(), &text).unwrap();
             fs::set_permissions(r.file(), fs::Permissions::from_mode(mode)).unwrap();
             let never = |_: &str| panic!("presented an unreadable sign-in");
-            let result =
-                sign_in_within(&ctx, &options, never, &Limits::SPEC, r.clock.reader()).await;
+            let result = sign_in_within(
+                &ctx,
+                &options,
+                never,
+                Some(accept()),
+                &Limits::SPEC,
+                r.clock.reader(),
+            )
+            .await;
             assert!(matches!(result, Err(Store(_))));
             assert!(fs::read_to_string(r.file()).unwrap() == text);
             assert!(!store::host_id_path(r.dir.path()).exists());
