@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use fusor_protocol::ErrorClass;
 use futures::stream::BoxStream;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Method, Request, Response, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
@@ -183,11 +183,7 @@ impl PlanAccess {
         token: &SecretString,
     ) -> Result<Response, ProviderError> {
         let auth = self.bearer(request.url(), token)?;
-        observe!(request(
-            request.method(),
-            request.url().path(),
-            request.body()
-        ));
+        observe!(request(&request));
         request.headers_mut().insert(AUTHORIZATION, auth);
         let response = self.client.execute(request).await;
         observe!(response(&response));
@@ -202,7 +198,10 @@ impl PlanAccess {
     ) -> Result<Response, ProviderError> {
         let mut builder = self.client.request(method, url);
         if let Some(body) = body {
-            builder = builder.header(CONTENT_TYPE, "application/json").body(body);
+            builder = builder
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "text/event-stream")
+                .body(body);
         }
         let request = builder.build().map_err(transport)?;
         // Keep an unsigned copy. Both attempts share the same buffered body.
@@ -240,11 +239,13 @@ impl PlanAccess {
             .unwrap_or("");
         let essence = content_type.split(';').next().unwrap_or("").trim();
         if !essence.eq_ignore_ascii_case("text/event-stream") {
-            return Err(provider_error(
+            let error = provider_error(
                 ErrorClass::Invalid,
                 Some(resp.status().as_u16()),
                 EXPECTED_STREAM.into(),
-            ));
+            );
+            observe!(non_stream(resp).await);
+            return Err(error);
         }
         Ok(sse::events(resp.bytes_stream(), cache, Wire::Plan))
     }

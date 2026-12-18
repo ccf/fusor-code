@@ -192,6 +192,10 @@ pub(crate) fn data_ids(v: &serde_json::Value) -> Vec<String> {
 // Keep observation (including evaluation of its arguments) out of ordinary
 // builds. The plan transport has just one gated constructor, for loopback.
 macro_rules! observe {
+    (non_stream($response:expr).await) => {
+        #[cfg(feature = "test-util")]
+        $crate::provider::probe::non_stream($response).await;
+    };
     ($method:ident($($arg:expr),*)) => {
         #[cfg(feature = "test-util")]
         $crate::provider::probe::record(|facts| facts.$method($($arg),*));
@@ -206,8 +210,10 @@ pub(crate) mod probe {
     use std::cell::Cell;
     use std::error::Error;
 
-    use reqwest::{Body, Method, Response};
+    use reqwest::{Body, Request, Response, StatusCode};
     use serde_json::Value;
+
+    use crate::anthropic::sse::Decoder;
 
     #[derive(Default)]
     pub struct PlanFacts {
@@ -215,14 +221,48 @@ pub(crate) mod probe {
         /// None until a response.completed event, even if an incomplete event had usage.
         pub completed_usage: Option<bool>,
         pub sent_to: Option<String>,
+        pub request_accept: Option<String>,
         pub request_model: Option<String>,
         pub fields: Vec<String>,
         pub http: Option<Result<u16, &'static str>>,
         pub request_id: Option<String>,
+        pub content_type: Option<String>,
+        pub content_encoding: Option<String>,
+        pub transfer_encoding: Option<String>,
+        pub invalid: Option<PlanInvalid>,
         pub response_model: Option<String>,
         pub error: Option<PlanError>,
         pub events: Vec<String>,
         pub stream_error: Option<PlanError>,
+    }
+
+    pub enum PlanInvalid {
+        ContentType {
+            bytes: usize,
+            limited: bool,
+            body: PlanBody,
+        },
+        EventData {
+            name: Option<String>,
+            bytes: usize,
+            starts_object: bool,
+        },
+        StreamUtf8,
+    }
+
+    pub enum PlanBody {
+        Object {
+            keys: Vec<String>,
+            object: Option<String>,
+            status: Option<String>,
+        },
+        OtherJson,
+        Text {
+            html: bool,
+            sse: bool,
+            event: Option<String>,
+            data_type: Option<String>,
+        },
     }
 
     #[derive(Default)]
@@ -281,13 +321,18 @@ pub(crate) mod probe {
     }
 
     impl PlanFacts {
-        pub(crate) fn request(&mut self, method: &Method, path: &str, body: Option<&Body>) {
+        pub(crate) fn request(&mut self, request: &Request) {
             // The model list has no body. Only observe the actual buffered
             // inference request, before its bearer header is attached.
-            let Some(bytes) = body.and_then(Body::as_bytes) else {
+            let Some(bytes) = request.body().and_then(Body::as_bytes) else {
                 return;
             };
-            self.sent_to = Some(format!("{method} {path}"));
+            self.sent_to = Some(format!("{} {}", request.method(), request.url().path()));
+            self.request_accept = request
+                .headers()
+                .get(reqwest::header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             if let Ok(Value::Object(fields)) = serde_json::from_slice(bytes) {
                 self.request_model = fields.get("model").and_then(text);
                 self.fields = fields.keys().cloned().collect();
@@ -299,19 +344,72 @@ pub(crate) mod probe {
             if self.sent_to.is_none() {
                 return;
             }
-            // A second attempt after a 401 supersedes both facts from the first.
-            self.request_id = response
-                .as_ref()
-                .ok()
-                .and_then(|r| r.headers().get("x-request-id"))
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+            // A second attempt after a 401 supersedes the first.
+            let headers = response.as_ref().ok().map(Response::headers);
+            let header = |name: &str| headers?.get(name)?.to_str().ok().map(str::to_owned);
+            self.request_id = header("x-request-id");
+            self.content_type = header("content-type").filter(|s| !s.trim().is_empty());
+            self.content_encoding = header("content-encoding");
+            self.transfer_encoding = header("transfer-encoding");
             self.http = Some(
                 response
                     .as_ref()
                     .map(|r| r.status().as_u16())
                     .map_err(transport),
             );
+        }
+
+        pub(crate) fn invalid_utf8(&mut self) {
+            self.invalid = Some(PlanInvalid::StreamUtf8);
+        }
+
+        pub(crate) fn invalid_event(&mut self, name: Option<String>, data: &str) {
+            self.invalid = Some(PlanInvalid::EventData {
+                name,
+                bytes: data.len(),
+                starts_object: data.starts_with('{'),
+            });
+        }
+
+        fn body(&mut self, bytes: &[u8]) -> PlanBody {
+            match serde_json::from_slice::<Value>(bytes) {
+                Ok(value) => {
+                    let Some(fields) = value.as_object() else {
+                        return PlanBody::OtherJson;
+                    };
+                    let mut keys: Vec<_> = fields.keys().cloned().collect();
+                    keys.sort_unstable();
+                    self.response_model = text(&value["model"]);
+                    if value["error"].is_object() {
+                        self.error = PlanError::read(&value);
+                    }
+                    PlanBody::Object {
+                        keys,
+                        object: text(&value["object"]),
+                        status: text(&value["status"]),
+                    }
+                }
+                Err(_) => {
+                    let bytes = bytes.trim_ascii_start();
+                    let html = [b"<!doctype html".as_slice(), b"<html"].iter().any(|p| {
+                        bytes
+                            .get(..p.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(p))
+                    });
+                    let sse = bytes.starts_with(b"event:") || bytes.starts_with(b"data:");
+                    let (event, data_type) = if sse {
+                        first_event(bytes)
+                    } else {
+                        (None, None)
+                    };
+                    PlanBody::Text {
+                        html,
+                        sse,
+                        event,
+                        data_type,
+                    }
+                }
+            }
         }
 
         fn model(&mut self, value: &Value) {
@@ -359,6 +457,47 @@ pub(crate) mod probe {
 
     tokio::task_local! {
         static FACTS: Cell<PlanFacts>;
+    }
+
+    fn first_event(bytes: &[u8]) -> (Option<String>, Option<String>) {
+        let mut decoder = Decoder::default();
+        // The sample can end after the data line, without the blank line
+        // required to dispatch a real event. This is only a shape check.
+        let lines = bytes.split_inclusive(|b| *b == b'\n');
+        for line in lines.chain([b"\n\n".as_slice()]) {
+            let Ok(events) = decoder.push(line) else {
+                break;
+            };
+            if let Some(data) = events.first() {
+                let kind = serde_json::from_str::<Value>(data)
+                    .ok()
+                    .and_then(|v| text(&v["type"]));
+                return (decoder.names.pop_front().flatten(), kind);
+            }
+        }
+        (None, None)
+    }
+
+    // Even in test builds, only the owner check may read a rejected response.
+    pub(crate) async fn non_stream(mut response: Response) {
+        if response.status() != StatusCode::OK || FACTS.try_with(|_| ()).is_err() {
+            return;
+        }
+        const LIMIT: usize = 64 * 1024;
+        let mut bytes = Vec::new();
+        while bytes.len() < LIMIT {
+            let Ok(Some(chunk)) = response.chunk().await else {
+                break;
+            };
+            bytes.extend_from_slice(&chunk[..chunk.len().min(LIMIT - bytes.len())]);
+        }
+        record(|facts| {
+            facts.invalid = Some(PlanInvalid::ContentType {
+                bytes: bytes.len(),
+                limited: bytes.len() == LIMIT,
+                body: facts.body(&bytes),
+            });
+        });
     }
 
     pub async fn observe_plan<F: Future>(future: F) -> (F::Output, PlanFacts) {
