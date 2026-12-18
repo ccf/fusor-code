@@ -1113,6 +1113,9 @@ node --test npm/*.test.js
    signals at confirmation, a specific sharing-refusal hint and the
    explanatory `--device` form. Until then an external kill may interrupt
    cleanup, refusals retain their current hints and device login is unavailable.
+   Signal cleanup also covers revoking an unstored grant if the terminal
+   closes or an interrupt arrives between the browser's return and the
+   account question in `fusor login`.
 7. **Further secret protection, full captures and guides.** Extend the
    protection against echoed secrets and indirect file imports, expand the
    key-run matrix and publish the long guides. Until then the existing

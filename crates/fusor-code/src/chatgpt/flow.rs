@@ -1091,7 +1091,14 @@ mod tests {
                 });
             }
             let (send, recv) = tokio::sync::oneshot::channel::<String>();
-            let present = move |url: &str, _| send.send(url.to_owned()).is_ok();
+            let present = |url: &str, _| {
+                let query = params(url);
+                for name in ["state", "nonce"] {
+                    let shown = self.scanner.redact(&query[name]).text;
+                    assert!(shown == format!("[redacted: chatgpt {name}]"));
+                }
+                send.send(url.to_owned()).is_ok()
+            };
             let login = sign_in_within(
                 &ctx,
                 &options,
@@ -2683,6 +2690,7 @@ mod tests {
         }
     }
 
+    use crate::chatgpt::source;
     use fusor_provider::{Provider, pairing::SIDEKICK};
 
     #[tokio::test]
@@ -2695,7 +2703,8 @@ mod tests {
         let r = Rig::start(Some(record)).await;
         let source = PlanSource::new(r.dir.path(), Arc::new(r.fake.client()), &r.scanner, "first");
         let data = json!({"data":[{"id":"first-model"},{"id":SIDEKICK}]});
-        let models = json!({"models":[{"slug":"alternate","visibility":"list"}]});
+        let models = json!({"models":[{"slug":SIDEKICK,"visibility":"list"}]});
+        let other = json!({"models":[{"slug":"alternate","visibility":"list"}]});
         let unsafe_ids = json!({"data":[{"id":"bad\nslug"},{"id":"fake-old-access"}]});
         for (list, event, response, usage) in [
             (&data, "completed", json!({"usage":{}}), Some(true)),
@@ -2703,6 +2712,7 @@ mod tests {
             (&data, "incomplete", json!({"usage":{}}), None),
             (&models, "failed", json!({"usage":{}}), None),
             (&unsafe_ids, "", json!({}), None),
+            (&other, "", json!({}), None),
         ] {
             let fake = FakeResponses::start().await;
             fake.models(list.clone()).await;
@@ -2713,7 +2723,11 @@ mod tests {
             let base = fake.uri().parse().unwrap();
             let provider = OpenAiProvider::plan_at_loopback(base, Arc::new(source.clone()));
             let mut probe = Probe::default();
-            let result = probe.run(&provider, &r.scanner).await;
+            let result = probe
+                .run(&provider, &r.scanner, async |_| {
+                    std::future::pending().await
+                })
+                .await;
             assert_eq!(probe.facts.completed_usage, usage);
             let report = probe.report(true, false);
             assert_eq!(report.lines().count(), 5);
@@ -2724,13 +2738,17 @@ mod tests {
             let bodies = fake.bodies().await;
             if event.is_empty() {
                 assert_eq!(bodies.len(), 1);
-                assert!(probe.slugs.is_empty());
+                assert!(result.is_ok());
+                assert_eq!(probe.slugs.is_empty(), data);
+                assert!(report.ends_with(
+                    "default sidekick listed: no\nusage on completed response: not checked\n"
+                ));
                 continue;
             }
             assert_eq!(result.is_err(), event != "completed");
             assert_eq!(bodies.len(), 2);
             let request: Value = serde_json::from_slice(&bodies[1]).unwrap();
-            assert_eq!(request["model"], if data { SIDEKICK } else { "alternate" });
+            assert_eq!(request["model"], SIDEKICK);
             assert!(request.to_string().contains("Reply with OK."));
         }
     }
@@ -2741,9 +2759,151 @@ mod tests {
         let alias = home.path().join("alias");
         std::os::unix::fs::symlink(home.path(), &alias).unwrap();
         let nested = tempfile::tempdir_in(home.path()).unwrap();
-        assert!(outside(nested.path(), &alias).is_err());
-        assert!(outside(&alias, home.path()).is_err());
-        assert!(outside(home.path(), nested.path()).is_ok());
+        let unrelated = tempfile::tempdir().unwrap();
+        let make = |parent, custom| temporary_home(parent, &alias, custom);
+        assert!(make(nested.path(), None).is_err());
+        assert!(make(&alias, None).is_err());
+        assert!(make(unrelated.path(), Some(unrelated.path())).is_err());
+        assert!(make(unrelated.path(), None).is_ok());
+    }
+
+    #[test]
+    fn the_owner_sees_temporary_storage_and_a_closed_sign_in_stage() {
+        let page = probe_page("fake-page");
+        assert!(!page.contains("~/.fusor"));
+        assert!(page.contains("a temporary folder that is removed when the check ends"));
+        assert!(page.contains("new client") && page.contains("discarded"));
+        assert!(page.ends_with("\nfake-page"));
+        for (error, name) in [
+            (Listen(ListenError::PortBusy { port: 1455 }), "port-busy"),
+            (Listen(ListenError::TimedOut), "timed-out"),
+            (
+                Discovery(DiscoveryError::Http(HttpError::Timeout)),
+                "timed-out",
+            ),
+            (
+                Exchange(TokenError::Transient(HttpError::Timeout)),
+                "timed-out",
+            ),
+            (IdToken(IdTokenError::Keys(HttpError::Timeout)), "timed-out"),
+            (
+                Denied {
+                    error: "private".into(),
+                },
+                "denied",
+            ),
+            (OtherAccount, "sign-in"),
+        ] {
+            let mut error_line = Vec::new();
+            let code = finish_check(Err(sign_in_stage(error)), &mut error_line);
+            assert_eq!(code, std::process::ExitCode::FAILURE);
+            assert_eq!(
+                error_line,
+                format!("ChatGPT plan check failed: {name}.\n").as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_interrupt_stops_a_probe_step_already_in_flight() {
+        let (started, mut ready) = oneshot::channel();
+        let work = async {
+            started.send(()).unwrap();
+            std::future::pending::<Result<(), ()>>().await
+        };
+        let mut interrupt = async |_| (&mut ready).await.unwrap();
+        assert_eq!(
+            step("request", work, &mut interrupt).await,
+            Err("interrupted")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owner_check_always_revokes_and_removes_the_home_before_reporting() {
+        use crate::chatgpt::{fake::FakeResponses, source::PlanSource};
+        use fusor_provider::openai::{OpenAiProvider, PlanStop, PlanTokenSource};
+
+        struct Panics;
+        #[async_trait::async_trait]
+        impl PlanTokenSource for Panics {
+            async fn current(&self) -> Result<SecretString, PlanStop> {
+                panic!("private test failure")
+            }
+            async fn replace(&self, _: &SecretString) -> Result<SecretString, PlanStop> {
+                unreachable!()
+            }
+        }
+
+        for (stop, status, line) in [
+            ("model list", 200, "ChatGPT plan check failed: interrupted."),
+            ("request", 200, "ChatGPT plan check failed: interrupted."),
+            ("response", 200, "ChatGPT plan check failed: interrupted."),
+            ("panic", 200, "ChatGPT plan check failed: panic."),
+            (
+                "finish",
+                400,
+                "Fusor could not confirm revocation. Disconnect Fusor in ChatGPT's settings.",
+            ),
+            ("finish", 200, ""),
+        ] {
+            let mut r = Rig::start(None).await;
+            let grant = r.run(REGISTER, |_| {}).await.unwrap();
+            let path = r.dir.path().to_owned();
+            let mut record = r.record();
+            record.tokens.as_mut().unwrap().expires_at =
+                Timestamp::now() + SignedDuration::hours(1);
+            write(&path, &record);
+            r.fake.revocation_answers(vec![status]).await;
+            let check = OwnerCheck {
+                dir: r.dir,
+                client: Arc::new(r.fake.client()),
+                scanner: Arc::new(r.scanner),
+            };
+            let fake = FakeResponses::start().await;
+            fake.models(json!({"data":[{"id":SIDEKICK}]})).await;
+            fake.answers(vec![FakeResponses::completed()]).await;
+            let open = |check: &OwnerCheck, sub: &str| {
+                let source = PlanSource::new(&path, check.client.clone(), &check.scanner, sub);
+                let base = fake.uri().parse().unwrap();
+                let tokens: Arc<dyn PlanTokenSource> = match stop {
+                    "panic" => Arc::new(Panics),
+                    _ => Arc::new(source.clone()),
+                };
+                let provider = OpenAiProvider::plan_at_loopback(base, tokens);
+                Ok((Arc::new(provider) as Arc<dyn Provider>, source))
+            };
+            let interrupt = async |step| {
+                if step != stop {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut reported = false;
+            let report = |text: &str| {
+                assert!(!path.exists());
+                assert_eq!(text.lines().count(), 5);
+                reported = true;
+                Ok(())
+            };
+            let result = check.after_grant(grant, open, interrupt, report).await;
+            assert!(!path.exists());
+            assert_eq!(reported, status == 200);
+            let revocations = r.fake.revocation_bodies().await;
+            assert_eq!(revocations.len(), 1, "{stop}");
+            assert!(
+                revocations[0]
+                    .iter()
+                    .any(|(k, v)| k == "token" && v == REFRESH)
+            );
+            let mut errors = Vec::new();
+            let code = finish_check(result, &mut errors);
+            assert_eq!(code == std::process::ExitCode::SUCCESS, line.is_empty());
+            let expected = if line.is_empty() {
+                String::new()
+            } else {
+                format!("{line}\n")
+            };
+            assert_eq!(errors, expected.as_bytes(), "{stop}");
+        }
     }
 
     type Stage = Result<(), &'static str>;
@@ -2754,16 +2914,33 @@ mod tests {
         slugs: Vec<String>,
     }
 
+    async fn step<T, E>(
+        stage: &'static str,
+        work: impl Future<Output = Result<T, E>>,
+        interrupt: &mut impl AsyncFnMut(&'static str),
+    ) -> Result<T, &'static str> {
+        tokio::select! {
+            biased;
+            _ = interrupt(stage) => Err("interrupted"),
+            result = work => result.map_err(|_| stage),
+        }
+    }
+
     impl Probe {
         fn sidekick(&self) -> Option<&String> {
             self.slugs.iter().find(|s| *s == SIDEKICK)
         }
 
-        async fn run(&mut self, provider: &dyn Provider, scanner: &Scanner) -> Stage {
+        async fn run(
+            &mut self,
+            provider: &dyn Provider,
+            scanner: &Scanner,
+            mut interrupt: impl AsyncFnMut(&'static str),
+        ) -> Stage {
             use fusor_protocol::{CacheIntent, ContentBlock, Effort, Message, Role};
 
             let (result, facts) = fusor_provider::observe_plan(async {
-                let Some(ids) = provider.check().await.map_err(|_| "model list")? else {
+                let Some(ids) = step("model list", provider.check(), &mut interrupt).await? else {
                     return Err("model list");
                 };
                 self.slugs = ids
@@ -2775,7 +2952,7 @@ mod tests {
                             && scanner.scan(s).is_empty()
                     })
                     .collect();
-                let Some(model) = self.sidekick().or_else(|| self.slugs.first()) else {
+                let Some(model) = self.sidekick() else {
                     return Ok(());
                 };
                 let request = fusor_provider::ModelRequest {
@@ -2795,18 +2972,21 @@ mod tests {
                     cache_intent: CacheIntent::Short,
                     session_key: None,
                 };
-                let mut stream = provider.stream(&request).await.map_err(|_| "request")?;
-                while let Some(event) =
-                    std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
-                {
-                    event.map_err(|_| "response")?;
-                }
-                Ok(())
+                let mut stream = step("request", provider.stream(&request), &mut interrupt).await?;
+                let consume = async {
+                    while let Some(event) =
+                        std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
+                    {
+                        event?;
+                    }
+                    Ok::<(), fusor_provider::ProviderError>(())
+                };
+                step("response", consume, &mut interrupt).await
             })
             .await;
             self.facts = facts;
             result?;
-            if !self.slugs.is_empty() && facts.completed_usage.is_none() {
+            if self.sidekick().is_some() && facts.completed_usage.is_none() {
                 return Err("incomplete response");
             }
             Ok(())
@@ -2827,12 +3007,12 @@ mod tests {
             };
             let usage = match self.facts.completed_usage {
                 Some(present) => yes(present),
-                None if self.slugs.is_empty() => unchecked,
+                None if self.sidekick().is_none() => unchecked,
                 None => "no completed response",
             };
             format!(
                 "Claims present: {}\nModel list shape: {shape}\nListed slugs: {slugs}\n\
-                Default sidekick listed: {sidekick}\nUsage on response.completed: {usage}\n",
+                default sidekick listed: {sidekick}\nusage on completed response: {usage}\n",
                 claims.join(", ")
             )
         }
@@ -2850,84 +3030,195 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[ignore = "real ChatGPT sign-in and one potentially billable request, in a private terminal"]
-    async fn owner_checks_chatgpt_plan() -> Stage {
-        use std::env;
-        if !crate::login::can_ask() {
-            return Err("terminal");
-        }
-        let temp = env::temp_dir().canonicalize().map_err(|_| "temp path")?;
-        let home = env::home_dir().ok_or("home")?.join(".fusor");
+    fn temporary_home(
+        parent: &Path,
+        home: &Path,
+        custom: Option<&Path>,
+    ) -> Result<tempfile::TempDir, &'static str> {
         let check = |path: &Path| -> Stage {
-            outside(path, &home)?;
-            if let Some(dir) = env::var_os("FUSOR_HOME").filter(|d| !d.is_empty()) {
-                outside(path, Path::new(&dir))?;
+            outside(path, home)?;
+            if let Some(dir) = custom {
+                outside(path, dir)?;
             }
             Ok(())
         };
-        check(&temp)?;
+        let parent = parent.canonicalize().map_err(|_| "temp path")?;
+        check(&parent)?;
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in(temp)
+            .tempdir_in(parent)
             .map_err(|_| "temporary home")?;
         check(dir.path())?;
-        let result = live_check(dir.path()).await;
-        dir.close().map_err(|_| "remove temporary home")?;
-        result
+        Ok(dir)
     }
 
-    async fn live_check(fusor_dir: &Path) -> Stage {
-        use crate::chatgpt::{command::authenticate, issuer::Issuer, source};
+    fn probe_page(url: &str) -> String {
+        format!(
+            "Continue with ChatGPT\n\
+            Each check registers a new client that is discarded when the check ends.\n\
+            The sign-in is kept in a temporary folder that is removed when the check ends.\n\
+            If your plan lists {SIDEKICK}, one short request may use plan allowance or credits.\n\
+            Open this page in a browser to sign in:\n{url}"
+        )
+    }
+
+    fn sign_in_stage(error: SignInError) -> &'static str {
+        match error {
+            Listen(ListenError::PortBusy { .. }) => "port-busy",
+            Listen(ListenError::TimedOut)
+            | Discovery(DiscoveryError::Http(HttpError::Timeout))
+            | Exchange(TokenError::Transient(HttpError::Timeout))
+            | IdToken(IdTokenError::Keys(HttpError::Timeout)) => "timed-out",
+            Denied { .. } => "denied",
+            _ => "sign-in",
+        }
+    }
+
+    fn finish_check(result: Stage, errors: &mut impl io::Write) -> std::process::ExitCode {
+        let Err(stage) = result else {
+            return std::process::ExitCode::SUCCESS;
+        };
+        if stage == "sign-out" {
+            let _ = writeln!(
+                errors,
+                "Fusor could not confirm revocation. Disconnect Fusor in ChatGPT's settings."
+            );
+        } else {
+            let _ = writeln!(errors, "ChatGPT plan check failed: {stage}.");
+        }
+        std::process::ExitCode::FAILURE
+    }
+
+    // Catch an unwind on any poll, including the first one that builds the provider.
+    // Never resume the panicked future or format its payload.
+    async fn protected(work: impl Future<Output = Stage>) -> Stage {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut work = std::pin::pin!(work);
+        std::future::poll_fn(|cx| {
+            catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx)))
+                .unwrap_or(std::task::Poll::Ready(Err("panic")))
+        })
+        .await
+    }
+
+    type ProbeProvider = (Arc<dyn Provider>, source::PlanSource);
+
+    struct OwnerCheck {
+        dir: tempfile::TempDir,
+        client: Arc<IssuerClient>,
+        scanner: Arc<Scanner>,
+    }
+
+    impl OwnerCheck {
+        fn ctx(&self) -> Ctx<'_> {
+            Ctx {
+                fusor_dir: self.dir.path(),
+                client: &self.client,
+                scanner: &self.scanner,
+            }
+        }
+
+        async fn after_grant(
+            self,
+            grant: SignedIn,
+            open: impl FnOnce(&Self, &str) -> Result<ProbeProvider, &'static str>,
+            interrupt: impl AsyncFnMut(&'static str),
+            output: impl FnOnce(&str) -> io::Result<()>,
+        ) -> Stage {
+            let mut probe = Probe::default();
+            let mut source = None;
+            let result = protected(async {
+                self.scanner.learn("ChatGPT subject", &grant.sub);
+                if !grant.plan_usage {
+                    return Ok(());
+                }
+                let (provider, plan) = open(&self, &grant.sub)?;
+                source = Some(plan);
+                probe.run(provider.as_ref(), &self.scanner, interrupt).await
+            })
+            .await;
+
+            // A cancelled request can still own a rotating refresh. Finish draining before
+            // revocation. Neither a second interrupt nor a failed drain can skip sign-out.
+            let drain = protected(async {
+                source::drain_plan(source, || {})
+                    .await
+                    .then_some(())
+                    .ok_or("drain")
+            })
+            .await;
+            let revoked = protected(async {
+                match sign_out(&self.ctx()).await {
+                    Ok(SignOut::Removed {
+                        revoked: Some(true),
+                    }) => Ok(()),
+                    _ => Err("sign-out"),
+                }
+            })
+            .await;
+            let closed = self.dir.close();
+            revoked.map_err(|_| "sign-out")?;
+            closed.map_err(|_| "remove temporary home")?;
+            drain?;
+            probe.slugs.retain(|s| self.scanner.scan(s).is_empty());
+            let report = probe.report(grant.email_present, grant.email_verified.is_some());
+            output(&report).map_err(|_| "report")?;
+            result
+        }
+    }
+
+    // Every run registers a new client. Closing the temporary home discards its ID.
+    async fn live_check() -> Stage {
+        use crate::chatgpt::{command::authenticate, issuer::Issuer};
         use crate::login;
         use io::Write;
+        use std::env;
+        use tokio::signal::unix::{SignalKind, signal};
 
-        fusor_store::SessionStore::open(fusor_dir).map_err(|_| "store")?;
-        let client = Arc::new(IssuerClient::new(Issuer::openai()).map_err(|_| "issuer")?);
-        let scanner = Arc::new(Scanner::empty());
-        let ctx = Ctx {
-            fusor_dir,
-            client: &client,
-            scanner: &scanner,
+        if !login::can_ask() {
+            return Err("terminal");
+        }
+        let home = env::home_dir().ok_or("home")?.join(".fusor");
+        let custom = env::var_os("FUSOR_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from);
+        let dir = temporary_home(&env::temp_dir(), &home, custom.as_deref())?;
+        fusor_store::SessionStore::open(dir.path()).map_err(|_| "store")?;
+        let check = OwnerCheck {
+            dir,
+            client: Arc::new(IssuerClient::new(Issuer::openai()).map_err(|_| "issuer")?),
+            scanner: Arc::new(Scanner::empty()),
         };
+        // Register synchronously before a grant can be stored. The handler remains
+        // installed throughout cleanup, even when the signal wins the race.
+        let mut interrupts = signal(SignalKind::interrupt()).map_err(|_| "interrupt handler")?;
         let mut options = options(false);
         options.port = None;
         options.no_browser = true;
-        let home = Default::default();
-        let show = login::present;
-        let grant = authenticate(&ctx, &options, home, false, true, show, login::confirm)
+        let show = |url: &str, flag| login::present(&probe_page(url), flag);
+        let grant = authenticate(&check.ctx(), &options, true, show, login::confirm)
             .await
-            .map_err(|_| "sign-in")?;
-        scanner.learn("ChatGPT subject", &grant.sub);
-        let mut probe = Probe::default();
-        let result = if !grant.plan_usage {
-            Ok(())
-        } else if let Ok((provider, source)) =
-            source::plan_openai(fusor_dir, &scanner, &grant.sub, false)
-        {
-            let result = probe.run(provider.as_ref(), &scanner).await;
-            if source::drain_plan(Some(source), || {}).await {
-                result
-            } else {
-                Err("drain")
-            }
-        } else {
-            Err("provider")
+            .map_err(sign_in_stage)?;
+        let open = |check: &OwnerCheck, sub: &str| {
+            source::plan_openai(check.dir.path(), &check.scanner, sub, false)
+                .map_err(|_| "provider")
         };
-        let cleanup = sign_out(&ctx).await;
-        probe.slugs.retain(|s| scanner.scan(s).is_empty());
-        let report = probe.report(grant.email_present, grant.email_verified.is_some());
-        io::stdout()
-            .write_all(report.as_bytes())
-            .map_err(|_| "report")?;
-        if !matches!(
-            cleanup,
-            Ok(SignOut::Removed {
-                revoked: Some(true)
-            })
-        ) {
-            return Err("sign-out");
-        }
-        result
+        let interrupted = async |_| {
+            interrupts.recv().await;
+        };
+        let report = |text: &str| io::stdout().write_all(text.as_bytes());
+        check.after_grant(grant, open, interrupted, report).await
+    }
+
+    #[tokio::test]
+    #[ignore = "real ChatGPT sign-in and one potentially billable request, in a private terminal"]
+    async fn owner_checks_chatgpt_plan() -> std::process::ExitCode {
+        // This test runs alone with --nocapture. The default panic hook prints a payload
+        // before catch_unwind can discard it, so silence it only for this live run.
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let result = protected(live_check()).await;
+        std::panic::set_hook(hook);
+        finish_check(result, &mut io::stderr())
     }
 }
