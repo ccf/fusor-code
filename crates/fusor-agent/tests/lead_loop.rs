@@ -2862,7 +2862,7 @@ mod plan_access {
         }
     }
 
-    fn to_openai(fake: Arc<FakeProvider>) -> SwitchRequest {
+    fn to_openai(fake: Arc<dyn Provider>) -> SwitchRequest {
         SwitchRequest {
             provider: Some(fake),
             confirmed: true,
@@ -2918,6 +2918,106 @@ mod plan_access {
             let records = attempts(&e, &s);
             assert_eq!(records[0]["billing"], "plan");
             assert!(records[1].get("billing").is_none());
+        }
+    }
+
+    /// Refresh fails before the stream opens. A midstream limit may report usage.
+    struct TrialStop(ErrorClass);
+
+    #[async_trait]
+    impl Provider for TrialStop {
+        fn id(&self) -> ProviderId {
+            ProviderId::OpenAi
+        }
+
+        fn access(&self) -> Access {
+            Access::Plan
+        }
+
+        async fn stream(
+            &self,
+            req: &ModelRequest,
+        ) -> Result<
+            futures::stream::BoxStream<'static, Result<StreamEvent, ProviderError>>,
+            ProviderError,
+        > {
+            assert_eq!(req.model, openai().model);
+            if self.0 == ErrorClass::SignInEnded {
+                return Err(err(self.0.clone(), None).unwrap_err());
+            }
+            Ok(Box::pin(futures::stream::iter([
+                Ok(StreamEvent::TextDelta("partial".into())),
+                Err(err(self.0.clone(), Some(usage(7))).unwrap_err()),
+            ])))
+        }
+    }
+
+    async fn statusless_trial(class: ErrorClass) {
+        let e = env();
+        let (mut deps, old, inbox) = key_chat(&e, vec![end("done")]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        deps.live = Some(tx);
+        deps.prices.models.insert(openai().to_string(), price());
+        let mut s = Session::new(deps, cfg()).unwrap();
+        let trial = Arc::new(TrialStop(class.clone()));
+        s.model_switch().request(to_openai(trial)).unwrap();
+        let outcome = s.run("go".into(), CancellationToken::new()).await;
+        assert_eq!(inbox.waits(), [Pause::EndTurn]);
+        assert_eq!(outcome, completed("done"));
+        assert_eq!(old.requests().len(), 1);
+        assert_eq!(old.requests()[0].model, MODEL);
+        assert!(drain(&mut rx).contains(&LiveEvent::ModelSwitched {
+            from: openai(),
+            to: cfg().model,
+            undone: Some(class),
+        }));
+        let log = attempts(&e, &s);
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[0]["billing"], "plan");
+        assert_eq!(keys(&log[1]), TURN_KEYS);
+        assert_eq!(s.spend_usd(), turn_cost(&price(), &usage(10)));
+    }
+
+    #[tokio::test]
+    async fn a_plan_limit_midstream_undoes_a_crossed_trial_without_waiting() {
+        statusless_trial(ErrorClass::PlanLimit).await;
+    }
+
+    #[tokio::test]
+    async fn a_plan_stop_during_refresh_undoes_a_crossed_trial_without_waiting() {
+        statusless_trial(ErrorClass::SignInEnded).await;
+    }
+
+    #[tokio::test]
+    async fn a_plan_wait_ignores_turn_interrupts_but_honours_session_cancellation() {
+        for cancel_session in [false, true] {
+            let e = env();
+            let script = vec![err(ErrorClass::PlanLimit, None), end("done")];
+            let (mut deps, fake, inbox) = chat_on_plan(&e, script, vec![vec![]]);
+            let interrupt = Arc::new(fusor_agent::TurnInterrupt::new());
+            deps.interrupt = Some(interrupt.clone());
+            let cancel = CancellationToken::new();
+            let token = cancel.clone();
+            *inbox.on_wait.lock().unwrap() = Some(Box::new(move || {
+                interrupt.fire();
+                if cancel_session {
+                    token.cancel();
+                }
+            }));
+            let mut s = Session::new(deps, cfg()).unwrap();
+            let outcome = s.run("go".into(), cancel).await;
+            let stopped = Pause::PlanStopped(ErrorClass::PlanLimit);
+            let sent = fake.requests();
+            if cancel_session {
+                assert_eq!(outcome, TurnOutcome::Interrupted);
+                assert_eq!(inbox.waits(), [stopped]);
+                assert_eq!(sent.len(), 1);
+            } else {
+                assert_eq!(outcome, completed("done"));
+                assert_eq!(inbox.waits(), [stopped, Pause::EndTurn]);
+                assert_eq!(sent.len(), 2);
+                assert_eq!(sent[0], sent[1]);
+            }
         }
     }
 
@@ -3020,9 +3120,10 @@ mod plan_access {
         assert!(!s.access_switch().on_plan());
     }
 
-    /// Hold a scripted refusal after receiving the request, until the person answers.
+    /// Hold a scripted response until the person answers.
     struct HeldRefusal {
         inner: FakeProvider,
+        hold_at: usize,
         started: Notify,
         release: Notify,
     }
@@ -3045,16 +3146,23 @@ mod plan_access {
             ProviderError,
         > {
             let result = self.inner.stream(req).await;
-            self.started.notify_one();
-            self.release.notified().await;
+            if self.inner.requests().len() == self.hold_at {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
             result
         }
     }
 
     impl HeldRefusal {
         fn new(inner: FakeProvider) -> Arc<Self> {
+            Self::at(inner, 1)
+        }
+
+        fn at(inner: FakeProvider, hold_at: usize) -> Arc<Self> {
             Arc::new(Self {
                 inner,
+                hold_at,
                 started: Notify::new(),
                 release: Notify::new(),
             })
@@ -3074,6 +3182,54 @@ mod plan_access {
                     .expect("the lead missed the answer");
             assert_eq!(outcome, completed("done"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_key_choice_during_a_threshold_summary_routes_the_next_request() {
+        let e = env();
+        let (mut deps, _, _) = chat_on_plan(&e, vec![], vec![]);
+        let held = HeldRefusal::at(
+            FakeProvider::new(vec![glob_turn("g"), end("summary")]).on_plan(),
+            2,
+        );
+        deps.provider = held.clone();
+        let key = Arc::new(FakeProvider::new(vec![end("done")]));
+        let mut config = cfg();
+        config.compact_at = Some(100);
+        let mut s = Session::new(deps, config).unwrap();
+        held.answer_during(&mut s, key.clone()).await;
+        assert_eq!(held.inner.requests().len(), 2);
+        assert_eq!(key.requests().len(), 1);
+        let log = attempts(&e, &s);
+        assert_plan_turn(&log[1], usage(10));
+        assert_eq!(keys(&log[2]), TURN_KEYS);
+        assert_eq!(s.spend_usd(), turn_cost(&price(), &usage(10)));
+    }
+
+    #[tokio::test]
+    async fn a_key_choice_during_an_overflow_routes_the_summary_and_resend() {
+        let e = env();
+        let (mut deps, _, _) = chat_on_plan(&e, vec![], vec![]);
+        let script = vec![
+            glob_turn("g"),
+            err(ErrorClass::ContextOverflow, Some(usage(7))),
+        ];
+        let held = HeldRefusal::at(FakeProvider::new(script).on_plan(), 2);
+        deps.provider = held.clone();
+        let key = Arc::new(FakeProvider::new(vec![end("summary"), end("done")]));
+        let mut s = Session::new(deps, cfg()).unwrap();
+        held.answer_during(&mut s, key.clone()).await;
+        assert_eq!(held.inner.requests().len(), 2);
+        assert_eq!(key.requests().len(), 2);
+        let log = attempts(&e, &s);
+        assert_eq!(log[1]["billing"], "plan");
+        assert_eq!(log[1]["usage"], json!(usage(7)));
+        assert_eq!(keys(&log[2]), TURN_KEYS);
+        assert_eq!(keys(&log[3]), TURN_KEYS);
+        assert_eq!(
+            s.spend_usd(),
+            turn_cost(&price(), &usage(10)) * Decimal::TWO
+        );
     }
 
     #[tokio::test]

@@ -400,8 +400,8 @@ struct PendingSwitch {
     keep_threshold: bool,
 }
 
-/// Where to resend the same history after an overflow, or after an HTTP refusal at a new
-/// destination that the session does not retry.
+/// Where to resend the same history after an overflow, or after a plan stop
+/// or non-retryable HTTP refusal at a new destination.
 struct Undo {
     model: ModelRef,
     provider: Arc<dyn Provider>,
@@ -1021,6 +1021,14 @@ impl Session {
             .store(self.provider.access() == Access::Plan, Ordering::Relaxed);
     }
 
+    /// A summary and an ordinary request can run in the same pass. Check
+    /// before each send, keeping one client for the whole retry group.
+    fn apply_pending_key(&mut self) {
+        if let Some(key) = self.access.due(&self.provider) {
+            self.set_provider(key);
+        }
+    }
+
     /// Install the client for a change or an undo, retaining the previous one for the trial.
     fn switch_provider(&mut self, provider: Option<Arc<dyn Provider>>) -> Arc<dyn Provider> {
         let previous = self.provider.clone();
@@ -1207,9 +1215,7 @@ impl Session {
                 }
             }
             self.flush()?;
-            if let Some(key) = self.access.due(&self.provider) {
-                self.set_provider(key);
-            }
+            self.apply_pending_key();
             if self.switch_before_request(resent).await?.is_break() {
                 continue;
             }
@@ -1258,6 +1264,7 @@ impl Session {
             // The last failed attempt's class, which the retry's boundary event carries.
             let failed: Mutex<Option<ErrorClass>> = Mutex::new(None);
             let turn = self.turn.clone();
+            self.apply_pending_key();
             let access = self.provider.access();
             let sent = {
                 let (store, lock, price, spend, meter, scanner, live) = (
@@ -1404,13 +1411,16 @@ impl Session {
                     resend = true;
                     continue;
                 }
-                // The refused attempt was charged at the new price. Resend on the model
-                // that last answered, without asking the new one for a summary.
+                // Resend on the model that last answered. A plan stop can arrive
+                // during refresh or streaming without an HTTP status.
                 (Err(e), None)
                     if let Some(undo) = self.trial.take_if(|undo| {
                         let crossed =
                             Destination::of(&undo.model) != Destination::of(&self.cfg.model);
-                        e.class == ErrorClass::ContextOverflow || (crossed && strands(&e))
+                        let plan_stop =
+                            matches!(e.class, ErrorClass::PlanLimit | ErrorClass::SignInEnded);
+                        e.class == ErrorClass::ContextOverflow
+                            || (crossed && (plan_stop || strands(&e)))
                     }) =>
                 {
                     let request = SwitchRequest {
@@ -1575,7 +1585,7 @@ impl Session {
         let Some(inbox) = self.inbox.clone() else {
             return Some(stop);
         };
-        // An interrupt from here on is for the turn a resume starts.
+        // Except at a plan stop, an interrupt here is for the turn a resume starts.
         if let Some(i) = &self.interrupt {
             i.disarm();
         }
@@ -1593,6 +1603,12 @@ impl Session {
                 }
                 Some(ev) => {
                     self.queue_events(ev);
+                    // Esc while idle at a plan stop cannot cancel the resend.
+                    if matches!(why, Pause::PlanStopped(_))
+                        && let Some(i) = &self.interrupt
+                    {
+                        i.clear();
+                    }
                     // What follows is a new turn, with a fresh interrupt.
                     self.arm(cancel);
                     self.show(LiveEvent::Resumed);
@@ -1745,6 +1761,7 @@ impl Session {
         };
         let started = self.clock.now();
         let turn = self.turn.clone();
+        self.apply_pending_key();
         let access = self.provider.access();
         // Not shown live: the summary is not the model's answer to anyone.
         let sent = tokio::select! {
