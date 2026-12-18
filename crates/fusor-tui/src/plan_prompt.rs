@@ -175,12 +175,15 @@ impl PlanPrompt {
 
     pub fn on_key(&mut self, key: KeyEvent, quiet: bool) -> (bool, Option<Act>) {
         use KeyCode::*;
+        // App counts even a swallowed key, so a burst after Tab keeps restarting the pause.
+        if !quiet && self.takes_key(&key, false) {
+            return (true, None);
+        }
         let Some(slot) = self.slots.iter_mut().find(|s| !s.dismissed) else {
             return (false, None);
         };
         let cause = slot.cause;
         match key.code {
-            Tab if !quiet => {}
             Tab => self.focus = Focus::Row,
             Enter | Esc | Char('n') if self.focus != Focus::Out => {
                 slot.dismissed = true;
@@ -188,12 +191,10 @@ impl PlanPrompt {
                 return (true, Some(Act::NotNow(cause)));
             }
             Char('b') if cause == PlanLimit && self.focus == Focus::Row => {
-                if quiet {
-                    self.focus = Focus::Usage;
-                }
+                self.focus = Focus::Usage;
             }
             Char('t') if self.focus == Focus::Usage => {
-                return (true, quiet.then_some(Act::TryAgain(cause)));
+                return (true, Some(Act::TryAgain(cause)));
             }
             _ => {
                 self.leave_front();
@@ -251,10 +252,10 @@ pub fn run(app: &mut App, act: Act) {
     } else if let Some(error) = error {
         app.notice = Some(error);
     } else {
-        app.notice = None;
         p.answered(cause);
-        if paused.is_some() {
-            p.go.give();
+        app.notice = paused.filter(|&c| c != cause).map(|c| p.notice(c));
+        if paused == Some(cause) {
+            p.go.give(cause);
         }
         app.transcript.aside_note("ChatGPT plan: trying again");
     }

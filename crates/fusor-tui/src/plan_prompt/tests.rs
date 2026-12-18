@@ -148,10 +148,10 @@ fn enter_esc_and_n_are_not_now_at_every_step() {
     for usage in [false, true] {
         for code in [Enter, Esc, Char('n')] {
             let mut p = front(usage);
-            assert_eq!(
-                p.on_key(key(code), false),
-                (true, Some(Act::NotNow(PlanLimit)))
-            );
+            let before = p.row();
+            assert_eq!(p.on_key(key(code), false), (true, None));
+            assert_eq!(p.row(), before);
+            assert_eq!(hit(&mut p, code), (true, Some(Act::NotNow(PlanLimit))));
             assert!(p.row().is_none());
             assert!(p.bring_back());
         }
@@ -280,6 +280,74 @@ async fn a_letter_pressed_too_early_does_not_reach_the_draft() {
 }
 
 #[tokio::test]
+async fn a_quick_n_after_tab_restarts_the_pause_before_not_now() {
+    let (e, mut c) = with_prompt();
+    press(&mut c, Tab);
+    for _ in 0..3 {
+        c.app.on_key(key(Char('n')));
+        assert!(c.app.plan_prompt.in_front());
+        c.app.age(crate::approvals::PAUSE * 2 / 3);
+    }
+    assert!(c.app.editor.is_empty());
+    press(&mut c, Char('n'));
+    assert!(c.app.plan_prompt.row().is_none());
+    let log = e.store.read_journal(&c.id).unwrap();
+    let (cause, answer) = (PlanLimit, PlanAnswer::NotNow);
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        log[0].entry,
+        JournalEntry::PlanAccessAnswer { cause, answer }
+    );
+}
+
+#[tokio::test]
+async fn interrupting_a_busy_lead_drops_the_usage_step() {
+    let e = env();
+    let lead = Arc::new(HeldProvider::new(vec![end("working now\nfinished")]));
+    let mut c = chat(launch(&e, lead, None));
+    c.send("work");
+    c.pump_until(|c| c.screen().contains("working now")).await;
+    c.app.on_plan_stops(stops(&[PlanLimit]));
+    usage(&mut c);
+    c.on_event(ctrl('c'));
+    assert!(c.app.interrupting);
+    press(&mut c, Char('t'));
+    assert_eq!(c.app.editor.take(), "t");
+    assert_eq!(c.app.plan_prompt.row(), pending().row());
+    assert!(e.store.read_journal(&c.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn opening_the_quit_dialog_drops_the_usage_step_before_any_dialog_key() {
+    let (_env, mut c) = with_prompt();
+    held(&mut c);
+    c.app.delegating = true;
+    usage(&mut c);
+    crate::quit::request(&mut c.app, crate::quit::After::Quit);
+    assert!(c.app.quit_dialog.is_some());
+    assert_eq!(c.app.plan_prompt.row(), pending().row());
+    press(&mut c, Esc);
+    plain(&mut c);
+}
+
+#[tokio::test]
+async fn the_file_popup_drops_the_usage_step_when_it_takes_tab() {
+    let (e, mut c) = with_prompt();
+    std::fs::write(e.root.join("demo.rs"), "").unwrap();
+    usage(&mut c);
+    press(&mut c, Char('@'));
+    c.pump_until(|c| c.live_region().contains("demo.rs")).await;
+    assert_eq!(c.app.plan_prompt.row(), pending().row());
+    // Isolate the popup's own key path from the focus reset on typing '@'.
+    hit(&mut c.app.plan_prompt, Tab);
+    hit(&mut c.app.plan_prompt, Char('b'));
+    assert!(c.app.plan_prompt.in_front());
+    press(&mut c, Tab);
+    assert_eq!(c.app.editor.take(), "@demo.rs");
+    plain(&mut c);
+}
+
+#[tokio::test]
 async fn an_approval_takes_the_row_out_of_front() {
     use crate::app::PromptInput;
     let (e, mut c) = with_prompt();
@@ -344,6 +412,24 @@ async fn the_plan_row_has_the_tab_before_a_held_landing() {
     press(&mut c, Esc);
     press(&mut c, Tab);
     assert!(c.app.landings.row().unwrap().contains("[Esc]"));
+}
+
+#[tokio::test]
+async fn an_open_revert_confirmation_keeps_tab_and_n_when_a_plan_stop_arrives() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    held(&mut c);
+    press(&mut c, Tab);
+    press(&mut c, Char('r'));
+    assert!(c.app.landings.row().unwrap().contains("[y]es [n]o"));
+    c.app.on_plan_stops(stops(&[PlanLimit]));
+    press(&mut c, Tab);
+    press(&mut c, Char('n'));
+    assert!(c.app.landings.row().unwrap().contains("Tab: [v]iew"));
+    assert!(e.store.read_journal(&c.id).unwrap().is_empty());
+    assert_eq!(c.app.plan_prompt.row(), pending().row());
+    press(&mut c, Tab);
+    assert!(c.app.plan_prompt.in_front());
 }
 
 #[tokio::test]
@@ -521,6 +607,37 @@ mod lead {
         press(&mut c, Char('t'));
         assert!(c.app.plan_prompt.go.is_given());
         c.pump_until(|c| c.screen().contains("recovered")).await;
+    }
+
+    #[tokio::test]
+    async fn a_tasks_limit_retry_leaves_a_lead_paused_on_an_ended_sign_in() {
+        let e = env();
+        let mut ended = limit().unwrap_err();
+        ended.class = ErrorClass::SignInEnded;
+        let fake = Arc::new(FakeProvider::new(vec![Err(ended), end("recovered")]).on_plan());
+        let mut c = chat(launch(&e, fake.clone(), None));
+        c.app.on_plan_stops(stops(&[PlanLimit]));
+        c.send("first");
+        c.idle().await;
+        assert_eq!(c.app.plan_prompt.lead_paused(), Some(SignInEnded));
+        usage(&mut c);
+        press(&mut c, Char('t'));
+        assert!(!c.app.plan_prompt.go.is_given());
+        assert!(
+            c.app
+                .plan_prompt
+                .row()
+                .unwrap()
+                .contains("ChatGPT sign-in ended")
+        );
+        assert!(c.app.notice.as_deref().unwrap().contains("lead is paused"));
+        c.send("signed in");
+        c.pump_until(|c| c.screen().contains("recovered")).await;
+        assert_eq!(last_texts(&fake.requests(), 1), ["signed in"]);
+        let log = e.store.read_journal(&c.id).unwrap();
+        assert_eq!(log.len(), 2);
+        let (cause, answer) = (PlanLimit, PlanAnswer::TryAgain);
+        assert_eq!(log[1].entry, PlanAccessAnswer { cause, answer });
     }
 
     #[tokio::test]

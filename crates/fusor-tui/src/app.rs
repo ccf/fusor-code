@@ -345,7 +345,10 @@ impl App {
             self.files.close();
         }
         let completing = key.code == KeyCode::Tab && self.editor.text().starts_with('/');
-        if !ctrl && self.plan_prompt.takes_key(&key, completing) {
+        if !ctrl
+            && !self.landings.confirming_revert()
+            && self.plan_prompt.takes_key(&key, completing)
+        {
             let (took, act) = self.plan_prompt.on_key(key, quiet);
             if let Some(act) = act {
                 plan_prompt::run(self, act);
