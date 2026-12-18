@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use fusor_protocol::ProviderId;
 use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause, PlanCause::*};
 use fusor_protocol::task::TaskId;
+use fusor_store::{SessionId, SessionStore};
 use fusor_supervisor::PlanStops;
 
 use crate::SignInCause;
@@ -16,6 +17,21 @@ const MARKED_ROW: &str = "Yes, metered API key. Enter to confirm";
 pub const CONFIRM_NOTE: &str = "Use your OpenAI API key for the rest of this session? It is metered: \
     OpenAI bills the key per token, and dollar budgets count it. Press y, pause, then press Enter \
     to confirm. For a lasting change set providers.openai.auth to \"apiKey\" in ~/.fusor/settings.json.";
+
+/// Only for the launch note. A choice in the journal never changes access.
+pub fn moved_before(store: &SessionStore, id: &SessionId) -> bool {
+    store.read_journal(id).is_ok_and(|journal| {
+        journal.iter().any(|r| {
+            matches!(
+                r.entry,
+                JournalEntry::PlanAccessAnswer {
+                    answer: PlanAnswer::UseKey,
+                    ..
+                }
+            )
+        })
+    })
+}
 
 pub fn offers_key(app: &App) -> bool {
     let Some(ctl) = &app.ctl else { return false };

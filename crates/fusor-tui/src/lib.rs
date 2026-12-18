@@ -76,6 +76,8 @@ pub type Requests = mpsc::Receiver<(ApprovalRequest, oneshot::Sender<Answered>)>
 pub struct TuiText {
     /// How a session ended, in a few words.
     pub describe: fn(&TurnOutcome) -> String,
+    /// Why a dollar budget stopped a lead on the plan.
+    pub budget_note: fn(&TurnOutcome, bool) -> Option<&'static str>,
     /// The exit code for how the session ended and what the end of the run left, as `-p`
     /// has it: anything left for a person is `NEEDS_YOU`.
     pub exit_code: fn(&TurnOutcome, Option<&RunReport>) -> u8,
@@ -161,6 +163,8 @@ pub struct TuiLaunch {
     pub cfg: LeadConfig,
     pub providers: LeadProviders,
     pub plan_hooks: Option<PlanHooks>,
+    /// The previous chat in this process ended with the API key chosen.
+    pub key_before: bool,
     /// The approval requests, the lead's and the supervisor's.
     pub requests: Option<Requests>,
     /// The supervisor, when the session delegates.
@@ -214,6 +218,8 @@ pub struct ChatEnd {
     pub clear: bool,
     /// The person asked for `/resume`: `fusor` opens the picker next.
     pub resume: bool,
+    /// The person chose the API key in this chat.
+    pub key_chosen: bool,
 }
 
 /// One input queue for the process, shared by every chat and the session picker.
@@ -436,6 +442,7 @@ pub async fn run(
         report: None,
         clear: false,
         resume: false,
+        key_chosen: false,
     };
     // From here the terminal may be gone: a hangup ends the chat, and `eprintln!` panics
     // when the error output cannot be written. Each line is written with its failure
@@ -467,22 +474,7 @@ pub async fn run(
         rig_wait("between").await;
     }
     pending.remember(ended.id, store, ended.report.as_ref());
-    for line in ended.landing_outcomes {
-        let _ = writeln!(err, "{line}");
-    }
-    if let Some(o) = &ended.outcome
-        && !matches!(o, TurnOutcome::Completed { .. })
-        && !ended.quit
-        && !ended.cleared
-    {
-        let _ = writeln!(err, "fusor: session {}: {}", ended.id, (text.describe)(o));
-    }
-    ChatEnd {
-        code: ended.code,
-        report: ended.report,
-        clear: ended.cleared,
-        resume: ended.resume,
-    }
+    ended.write_end(text, err)
 }
 
 /// Whether this process has the terminal in raw mode.
@@ -559,6 +551,36 @@ struct Ended {
     cleared: bool,
     /// The person asked for `/resume`.
     resume: bool,
+    on_plan: bool,
+    key_chosen: bool,
+}
+
+impl Ended {
+    fn write_end(self, text: TuiText, mut err: impl Write) -> ChatEnd {
+        for line in self.landing_outcomes {
+            let _ = writeln!(err, "{line}");
+        }
+        if let Some(o) = &self.outcome
+            && !matches!(o, TurnOutcome::Completed { .. })
+            && !self.quit
+            && !self.cleared
+        {
+            let _ = writeln!(err, "fusor: session {}: {}", self.id, (text.describe)(o));
+            // The budget check can precede the lead installing the chosen key.
+            if !self.key_chosen
+                && let Some(note) = (text.budget_note)(o, self.on_plan)
+            {
+                let _ = writeln!(err, "fusor: {note}");
+            }
+        }
+        ChatEnd {
+            code: self.code,
+            report: self.report,
+            clear: self.cleared,
+            resume: self.resume,
+            key_chosen: self.key_chosen,
+        }
+    }
 }
 
 /// A single row above the viewport isn't a valid terminal scroll region.
@@ -650,6 +672,7 @@ impl<B: Backend + Clone> Chat<B> {
             cfg,
             providers,
             plan_hooks,
+            key_before,
             requests,
             sup,
             cancel,
@@ -800,6 +823,12 @@ impl<B: Backend + Clone> Chat<B> {
             (code, e.to_string())
         })?;
         let id = *session.id();
+        if plan_hooks.is_some() && (key_before || resumed && plan_prompt::moved_before(&store, &id))
+        {
+            app.transcript.note(
+                "This session was moved to your OpenAI API key before; this launch uses your ChatGPT plan again.",
+            );
+        }
         app.ctl = Some(commands::Controls {
             model,
             plan_provider,
@@ -1426,6 +1455,12 @@ impl<B: Backend + Clone> Chat<B> {
             report,
             cleared: self.app.cleared,
             resume: self.app.resume,
+            on_plan: self
+                .app
+                .ctl
+                .as_ref()
+                .is_some_and(|ctl| ctl.access.on_plan()),
+            key_chosen: self.app.plan_prompt.key_chosen(),
         }
     }
 }

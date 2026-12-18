@@ -1163,6 +1163,7 @@ async fn delegating_with(
         deps,
         cfg,
         plan_hooks: None,
+        key_before: false,
         providers: crate::tests::no_providers(),
         requests: Some(requests),
         sup: Some(sup.clone()),
