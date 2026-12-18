@@ -926,6 +926,7 @@ mod choice {
         "ChatGPT plan: limit reached; you chose your API key for the rest of this session";
     const PAID: &str =
         "OpenAI requests now use your API key for the rest of this session. They are metered.";
+    const BACK: &str = "This session was moved to your OpenAI API key before; this launch uses your ChatGPT plan again.";
 
     struct Clients {
         first: Arc<FakeProvider>,
@@ -1561,6 +1562,10 @@ mod choice {
         l.resume = Some(Default::default());
     }
 
+    fn back_notes(c: &TestChat) -> usize {
+        c.recent.iter().filter(|r| r.text.trim() == BACK).count()
+    }
+
     #[tokio::test]
     async fn the_key_choice_ends_with_the_session_and_is_not_replayed_on_resume_or_clear() {
         let e = env();
@@ -1580,6 +1585,7 @@ mod choice {
         let mut c = chat(l);
         c.send("two");
         c.idle().await;
+        assert_eq!(back_notes(&c), 1);
         assert_eq!(first.requests().len(), 1);
         last_turn(&e, id, Some(Billing::Plan));
         assert!(!c.app.plan_prompt.key_chosen());
@@ -1588,6 +1594,133 @@ mod choice {
         assert_eq!(clients.calls.load(SeqCst), 1);
         assert_eq!(fresh.calls.load(SeqCst), 0);
         assert!(!e.base.join("home/.fusor/settings.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_launch_after_the_key_choice_says_it_is_back_on_the_plan() {
+        let e = env();
+        let (_, mut l) = setup(&e);
+        l.key_before = true;
+        let mut c = chat(l);
+        c.draw().unwrap();
+        assert_eq!(back_notes(&c), 1);
+        let journal = e.store.log_path(&c.id).with_file_name("journal.jsonl");
+        assert!(!journal.exists());
+        assert!(!moved_before(&e.store, &c.id));
+        c.send("start");
+        c.pump_until(|c| c.app.plan_prompt.lead_paused() == Some(PlanLimit))
+            .await;
+        assert!(journal.exists());
+        assert!(!moved_before(&e.store, &c.id));
+        for answer in [PlanAnswer::NotNow, PlanAnswer::TryAgain] {
+            c.app
+                .ctl
+                .as_ref()
+                .unwrap()
+                .record(&JournalEntry::PlanAccessAnswer {
+                    cause: PlanLimit,
+                    answer,
+                })
+                .unwrap();
+        }
+        let id = c.quit().await.id;
+
+        let (clients, mut l) = setup(&e);
+        resume(&e, id, &mut l);
+        let mut c = stopped(l).await;
+        assert_eq!(back_notes(&c), 0);
+        assert_eq!(clients.first.requests().len(), 1);
+        choose(&mut c);
+        c.pump_until(|c| c.screen().contains("paid turn") && !c.app.busy)
+            .await;
+        c.quit().await;
+
+        let (clients, mut l) = setup(&e);
+        resume(&e, id, &mut l);
+        let c = stopped(l).await;
+        assert_eq!(back_notes(&c), 1);
+        assert_eq!(clients.first.requests().len(), 1);
+        assert_eq!(clients.calls.load(SeqCst), 0);
+        c.quit().await;
+        std::fs::write(journal, "{}\n").unwrap();
+        assert!(e.store.read_journal(&id).is_err());
+        assert!(!moved_before(&e.store, &id));
+    }
+
+    #[tokio::test]
+    async fn a_key_launch_reads_no_journal_and_writes_no_note() {
+        let e = env();
+        let (_, mut c) = task(&e);
+        choose(&mut c);
+        c.send("one");
+        c.idle().await;
+        let id = c.quit().await.id;
+
+        let (clients, mut l) = setup(&e);
+        l.deps.provider = clients.paid;
+        l.plan_hooks = None;
+        l.key_before = true;
+        resume(&e, id, &mut l);
+        let mut c = chat(l);
+        c.draw().unwrap();
+        let rows: Vec<_> = c.recent.iter().map(|r| r.text.as_str()).collect();
+        let resumed = format!(
+            "  resumed session {} · the lead has its full history",
+            id.tag()
+        );
+        assert_eq!(rows, ["› one", "", "● paid turn", "", &resumed]);
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_ends_on_a_used_up_budget_says_plan_turns_stop_too() {
+        for (plan, choose_key) in [(true, false), (true, true), (false, false)] {
+            let e = env();
+            let (clients, mut l) = setup(&e);
+            if !plan {
+                l.deps.provider = clients.paid.clone();
+                l.plan_hooks = None;
+            }
+            l.cfg.budget_usd = Some(Decimal::ONE);
+            l.deps.meter = Arc::new(SpendMeter::new(l.cfg.budget_usd, None));
+            l.deps.meter.charge(Decimal::ONE);
+            l.text.describe = |_| "the spend limit was reached".into();
+            let text = l.text;
+            let mut c = chat(l);
+            if choose_key {
+                // The budget can stop the lead before it installs the chosen client.
+                c.app.on_plan_stops(stops(&[PlanLimit]));
+                choose(&mut c);
+            }
+            let mut expected = format!("fusor: session {}: the spend limit was reached\n", c.id);
+            if plan && !choose_key {
+                expected
+                    .push_str("fusor: the dollar budget is used up; plan turns are stopped too\n");
+            }
+            c.send("start");
+            let ended = c.run_loop(futures::stream::pending()).await;
+            assert_eq!(ended.outcome, Some(TurnOutcome::BudgetReached));
+            let mut out = Vec::new();
+            ended.write_end(text, &mut out);
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+            assert!(clients.first.requests().is_empty() && clients.paid.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_chat_reports_whether_the_key_was_chosen() {
+        for confirmed in [false, true] {
+            let e = env();
+            let (_, mut c) = task(&e);
+            open(&mut c);
+            mark(&mut c);
+            press(&mut c, if confirmed { Enter } else { Esc });
+            let text = c.text;
+            c.send("/clear");
+            let ended = c.run_loop(futures::stream::pending()).await;
+            let end = ended.write_end(text, std::io::sink());
+            assert!(end.clear);
+            assert_eq!(end.key_chosen, confirmed);
+        }
     }
 
     #[tokio::test]

@@ -107,7 +107,7 @@ pub fn run(mut args: RunArgs) -> u8 {
         Err(code) => return code,
     };
     let mut pending = PendingWork::default();
-    let mut first_chat = true;
+    let mut key_before = false;
     let loaded = matches!(pre.folder, Some(crate::first_run::Folder::With(_)));
     let code = loop {
         let resume = match rt.block_on(find(target, args.model.as_deref(), loaded, &mut input)) {
@@ -129,9 +129,9 @@ pub fn run(mut args: RunArgs) -> u8 {
             &mut pre,
             &mut input,
             &mut pending,
-            first_chat,
+            &mut key_before,
         ));
-        first_chat = false;
+        pre.first_chat = false;
         match next {
             Some(next) => {
                 // The ended chat's work is done. The picker and the next launch are
@@ -278,9 +278,8 @@ async fn chat(
     pre: &mut Prechat,
     input: &mut Input,
     pending: &mut PendingWork,
-    first_chat: bool,
+    key_before: &mut bool,
 ) -> (u8, Option<Target>) {
-    pre.first_chat = first_chat;
     let prepared = match resume {
         Some(id) => launch::prepare_resumed(args, id, Some(Asker { pre, input })).await,
         None => launch::prepare(args, LaunchMode::Interactive, Some(Asker { pre, input })).await,
@@ -317,6 +316,7 @@ async fn chat(
         cfg: launch.cfg,
         providers: launch.providers,
         plan_hooks,
+        key_before: *key_before,
         requests: launch.requests,
         sup: launch.sup,
         cancel: launch.cancel,
@@ -324,6 +324,7 @@ async fn chat(
         profile: launch.profile,
         text: TuiText {
             describe: output::describe,
+            budget_note: output::budget_note,
             exit_code: output::exit_code,
             stats: stats_text,
             cost: cost_text,
@@ -335,9 +336,9 @@ async fn chat(
         auto_compact: launch.auto_compact,
         cache_note: launch.cache_note,
         delegation_off: launch.delegation.strip_prefix("off: ").map(str::to_owned),
-        fresh_screen: first_chat,
+        fresh_screen: pre.first_chat,
         version: env!("CARGO_PKG_VERSION"),
-        banner: if first_chat {
+        banner: if pre.first_chat {
             banner(launch.launch_banner)
         } else {
             None
@@ -349,6 +350,7 @@ async fn chat(
         first_run: launch.first_run,
     };
     let mut end = fusor_tui::run(tui, updates, input, pending).await;
+    *key_before = end.key_chosen;
     // The chat's own handler keeps the signals through everything below, as it did before
     // the pre-chat listener existed: one signal here only cancels. `run` takes the listener
     // back, and only when another launch follows.

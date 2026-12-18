@@ -139,6 +139,7 @@ pub(crate) fn launch(
         cfg,
         providers: no_providers(),
         plan_hooks: None,
+        key_before: false,
         requests: Some(requests),
         sup: None,
         cancel: CancellationToken::new(),
@@ -180,6 +181,10 @@ pub(crate) fn no_providers() -> LeadProviders {
 pub(crate) fn test_text() -> TuiText {
     TuiText {
         describe: |o| format!("{o:?}"),
+        budget_note: |o, plan| {
+            (plan && matches!(o, TurnOutcome::BudgetReached))
+                .then_some("the dollar budget is used up; plan turns are stopped too")
+        },
         // As `fusor`'s: anything the run left for a person is 7.
         exit_code: |o, r| match o {
             TurnOutcome::Interrupted => 130,
