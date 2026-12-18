@@ -8,17 +8,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{StoreError, write_atomic};
 
-/// The schema this build reads and writes, recorded in `store.json` and in every log record.
-///
-/// Schema 2 adds the journal and child sessions (Ruling 35). Nothing on disk changes, but an
-/// M0 binary refuses a schema-2 store rather than listing sidekick sessions as its own.
-pub const SCHEMA_VERSION: u32 = 2;
+/// The store root's schema and the highest record version this build can read.
+/// Each log and journal line records the minimum version its body needs.
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// One migration step over the store root. `steps[v]` migrates schema `v` to `v + 1`.
 pub type Migration = fn(&Path) -> io::Result<()>;
 
 /// The production migrations, indexed by source version.
-const MIGRATIONS: &[Migration] = &[no_store_has_v0, v1_to_v2];
+const MIGRATIONS: &[Migration] = &[no_store_has_v0, v1_to_v2, v2_to_v3];
 
 /// Index 0 is never run: a new store is written at the current schema directly, so no store
 /// is at schema 0. A `store.json` that says 0 was not written by Fusor.
@@ -32,6 +30,12 @@ fn no_store_has_v0(root: &Path) -> io::Result<()> {
 /// Schema 2 adds `journal.jsonl` and `SessionMeta.parent`, both absent from M0 sessions, which
 /// read as having no journal and no parent. Only the recorded version changes.
 fn v1_to_v2(_root: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Older binaries must refuse the store before they could use a key after sign-in.
+/// Existing sessions need no conversion.
+fn v2_to_v3(_root: &Path) -> io::Result<()> {
     Ok(())
 }
 

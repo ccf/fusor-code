@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use fusor_config::{ConfigPaths, MergedSettings, OpenAiAuthChoice, OpenAiSettings};
+use fusor_config::{ConfigPaths, OpenAiAuthChoice, OpenAiSettings};
 use fusor_protocol::{ErrorClass, ModelRef, ProviderId, Timestamp};
 use fusor_provider::{Provider, ProviderError};
 use fusor_secrets::Scanner;
 
 use crate::headless::ProviderKeys;
-use crate::launch::{self, KeyProvider, OpenedPlan};
+use crate::launch::OpenedPlan;
 use crate::output::SignInFix;
 
 pub(crate) trait Backend: Send + Sync {
@@ -27,7 +27,10 @@ pub(crate) trait Backend: Send + Sync {
 }
 
 pub(crate) fn installed() -> Option<Arc<dyn Backend>> {
-    None
+    let backend: Arc<dyn Backend> = Arc::new(crate::chatgpt::bridge::Bridge);
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    let backend = crate::signin_rig::install(backend);
+    Some(backend)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,9 +65,11 @@ impl Snapshot {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Access {
+    #[value(name = "chatgpt")]
     ChatGpt,
+    #[value(name = "api-key")]
     ApiKey,
 }
 
@@ -96,31 +101,29 @@ fn safe_slug(id: &str, scanner: &Scanner) -> bool {
         && scanner.scan(id).is_empty()
 }
 
-/// With no installed backend, read neither access settings nor a record.
+/// Setup projects the next launch without a run flag.
 pub(crate) fn for_launch(
     paths: &ConfigPaths,
     keys: &ProviderKeys,
     scanner: &Scanner,
     home: impl FnOnce() -> OpenAiSettings,
 ) -> Result<Selection, String> {
-    with_backend(paths, keys, scanner, home, installed().as_deref())
+    with_backend(paths, keys, scanner, None, home(), installed().as_deref())
 }
 
 pub(crate) fn with_backend(
     paths: &ConfigPaths,
     keys: &ProviderKeys,
     scanner: &Scanner,
-    home: impl FnOnce() -> OpenAiSettings,
+    flag: Option<Access>,
+    home: OpenAiSettings,
     backend: Option<&dyn Backend>,
 ) -> Result<Selection, String> {
-    let (settings, snapshot) = match backend {
-        None => (OpenAiSettings::default(), Ok(Snapshot::missing())),
-        Some(b) => (home(), b.snapshot(&paths.fusor_dir, scanner)),
-    };
+    let backend = backend.ok_or("No OpenAI access backend installed.")?;
     select(
-        None,
-        settings,
-        snapshot,
+        flag,
+        home,
+        backend.snapshot(&paths.fusor_dir, scanner),
         keys.get(ProviderId::OpenAi).is_some(),
     )
     .map_err(|e| e.message(paths))
@@ -160,19 +163,6 @@ impl Selection {
         self.local_stop()
             .map(|stop| stop_text(stop, self.has_key))
             .or_else(|| self.models.as_ref()?.as_ref().err().cloned())
-    }
-
-    /// Only the confirmed-answer hook may retain a direct key on a plan launch.
-    pub fn plan_keys(
-        &self,
-        opened: Option<&OpenedPlan>,
-        keys: ProviderKeys,
-        settings: &MergedSettings,
-        scanner: &Arc<Scanner>,
-    ) -> (ProviderKeys, Option<KeyProvider>) {
-        debug_assert!(self.uses_plan(ProviderId::OpenAi));
-        let spare = launch::key_provider(opened.map(|o| &o.source), &keys, settings, scanner);
-        (keys.without_openai(), spare)
     }
 
     pub fn label(&self) -> fusor_tui::OpenAiLabel {

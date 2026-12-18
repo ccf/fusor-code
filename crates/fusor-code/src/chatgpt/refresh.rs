@@ -169,18 +169,7 @@ fn stored_at(ctx: &Ctx<'_>, launch_sub: &str, now: Timestamp) -> Result<Stored, 
 /// An `Ok` carries the record's access token, which may have expired when the
 /// issuer's earliest-refresh time has not come: the caller's request then gets a
 /// 401 and takes the rejected path.
-pub(crate) async fn refresh(
-    ctx: &Ctx<'_>,
-    launch_sub: &str,
-    why: Why<'_>,
-) -> Result<Access, RefreshError> {
-    refresh_with_tail(ctx, launch_sub, why).await.0
-}
-
-/// [`refresh`], and the task that it started, if it started one. The task may still
-/// be revoking a token that could not be stored, for up to about two minutes.
-/// `refresh` leaves it to end on its own; a caller that must not exit before it has
-/// ended waits for it here.
+/// Keep the task handle too. It may still be revoking a token that could not be stored.
 pub(crate) async fn refresh_with_tail(
     ctx: &Ctx<'_>,
     launch_sub: &str,
@@ -348,11 +337,15 @@ mod tests {
     use tokio::time::timeout;
     use wiremock::{MockServer, ResponseTemplate};
 
-    use super::{Access, Ended, RefreshError, Why, refresh, refresh_within};
+    use super::{Access, Ended, RefreshError, Why, refresh_with_tail, refresh_within};
     use crate::chatgpt::fake::{FakeIssuer, TestClock};
     use crate::chatgpt::flow::{Ctx, PLAN_SCOPE, SignOut, empty_record, sign_out, sign_out_within};
     use crate::chatgpt::issuer::IssuerClient;
     use crate::chatgpt::store::{self, Account, Record, State, StoreError, Tokens};
+
+    async fn refresh(ctx: &Ctx<'_>, sub: &str, why: Why<'_>) -> Result<Access, RefreshError> {
+        refresh_with_tail(ctx, sub, why).await.0
+    }
 
     const START: &str = "2026-12-15T12:00:00Z";
     const SUB: &str = "fake-subject";

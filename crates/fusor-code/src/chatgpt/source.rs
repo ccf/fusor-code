@@ -313,11 +313,15 @@ impl Shared {
 
     fn answer(&self, result: Result<Access, RefreshError>) -> Result<SecretString, PlanStop> {
         let cause = match result {
-            Ok(access) => {
+            // Expiry is checked against the record on every request.
+            Ok(Access {
+                token,
+                expires_at: _expires_at,
+            }) => {
                 self.scanner
-                    .learn("chatgpt access token", access.token.expose_secret());
+                    .learn("chatgpt access token", token.expose_secret());
                 self.status().cause = None;
-                return Ok(access.token);
+                return Ok(token);
             }
             Err(RefreshError::Transient) => return Err(PlanStop::Unavailable),
             Err(RefreshError::Store(_)) => Cause::Unreadable,
@@ -709,18 +713,27 @@ mod tests {
             if let Some(a) = &mut asker {
                 a.pre.folder = Some(crate::first_run::unattended(&p, &args)?);
             }
-            launch::prepare_access(
+            let run = launch::prepare_access(
                 p,
                 &args,
                 kind,
                 resume,
                 asker,
                 |p, s, k, scanner| {
-                    access::with_backend(&p.paths, k, scanner, || s.openai_settings(), Some(self))
+                    access::with_backend(
+                        &p.paths,
+                        k,
+                        scanner,
+                        args.openai_auth,
+                        s.openai_settings(),
+                        Some(self),
+                    )
                 },
                 Some(self),
             )
-            .await
+            .await?;
+            let source = run.plan.clone();
+            Ok((run, source))
         }
     }
 
@@ -2435,12 +2448,33 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
         }
     }
 
-    // Step 5 removes this guard when launch can select plan access.
-    #[test]
-    fn nothing_at_launch_builds_plan_access_yet() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_selected_launch_builds_plan_access() {
+        let local = Local::new().await;
+        let (run, _) = local
+            .run(&["--no-delegate", "--model", MODEL], None)
+            .await
+            .unwrap();
+        let source = run.plan.unwrap();
+        let hooks = super::plan_hooks(&source, run.openai_key);
+        assert!(hooks.has_key());
+        let opened = local.opened.lock().unwrap().take().unwrap();
+        assert!(Arc::ptr_eq(&source.0, &opened.source.0));
+        local.r.write(&signed_out());
+        assert!(matches!(
+            opened.source.current().await,
+            Err(PlanStop::SignInEnded)
+        ));
+        assert_eq!((hooks.cause)(), Some(fusor_tui::SignInCause::NotSignedIn));
+        assert!(source.drain(WAIT).await);
+
         // Every line outside this module that names it or reads the launch
         // field. A new one must be added here deliberately.
-        const MENTIONS: [(&str, &str); 5] = [
+        const MENTIONS: [(&str, &str); 6] = [
+            (
+                "access.rs",
+                "let backend: Arc<dyn Backend> = Arc::new(crate::chatgpt::bridge::Bridge);",
+            ),
             ("headless.rs", "let plan = launch.plan.clone();"),
             (
                 "headless.rs",
@@ -2511,11 +2545,53 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             .map(|(file, line)| (file.as_str(), line.as_str()))
             .collect();
         assert_eq!(mentions, MENTIONS);
-        // The one literal names the field and gives it nothing.
-        let launch = &files["launch.rs"];
-        let count = |text: &str| launch.iter().filter(|line| line.contains(text)).count();
-        assert_eq!(count("plan: None"), 1);
-        assert_eq!(count("plan: Some"), 0);
-        assert!(!launch.iter().any(|line| line == "plan,"));
+        // One path from a personal selection to the checked client and its source.
+        let code = |file: &str| files[file].join("").split_whitespace().collect::<String>();
+        let launch = code("launch.rs");
+        let (launch, _) = launch.split_once("pub(crate)modtests{").unwrap();
+        let access = code("access.rs");
+        let all = files.keys().map(|file| code(file)).collect::<String>();
+        assert_eq!(all.matches(".open_checked(").count(), 1);
+        assert!(launch.contains("selection.open_checked(backend,&paths.fusor_dir,&access.1)"));
+        assert!(launch.contains("selection.launch_sub().is_some()"));
+        assert!(launch.contains("args.openai_auth,settings.openai_settings(),"));
+        assert!(access.contains("letsub=self.launch_sub()?;"));
+        assert!(access.contains("backend.open_plan(dir,scanner,sub,self.base_url_set)"));
+        assert_eq!(all.matches(".open_plan(").count(), 2);
+        assert!(
+            code("signin_rig.rs").contains("self.inner.open_plan(dir,scanner,sub,base_url_set)?")
+        );
+        assert_eq!(launch.matches("plan:source,").count(), 1);
+        assert!(!launch.contains("plan:None") && !launch.contains("plan:Some"));
+        assert!(!files["launch.rs"].iter().any(|line| line == "plan,"));
+        assert!(launch.contains("letsource=opened.map(|o|o.source.clone());"));
+        assert!(launch.contains("keys.without_openai()"));
+        let insert = "providers.with(opened.provider.clone())";
+        assert_eq!(launch.matches(insert).count(), 1);
+        let gate = r#"#[cfg(all(feature="test-rig",debug_assertions))]modsignin_rig;"#;
+        assert!(code("main.rs").contains(gate));
+        assert!(
+            !all.replace(&code("signin_rig.rs"), "")
+                .contains("FUSOR_RIG_SIGNIN")
+        );
+        // Include tests in this walk, but skip longer names ending in _key_provider.
+        let calls = all
+            .match_indices("key_provider(")
+            .filter(|(i, _)| !all[..*i].ends_with('_'));
+        assert_eq!(calls.count(), 2);
+        let mut auth = String::new();
+        for entry in fs::read_dir(src.join("chatgpt")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("fake.rs") {
+                let file = fs::read_to_string(path).unwrap();
+                auth.push_str(file.split("#[cfg(test)]").next().unwrap());
+            }
+        }
+        assert_eq!(auth.matches("plan_openai(").count(), 2);
+        assert_eq!(auth.matches("PlanSource::new(").count(), 1);
+        assert_eq!(auth.matches("OpenAiProvider::plan").count(), 1);
+        for cmd in ["Login", "Logout"] {
+            assert!(code("main.rs").contains(&format!("Some(Command::{cmd}(args))=>args.run(),")));
+        }
     }
 }

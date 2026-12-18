@@ -25,8 +25,8 @@ sidekicks' merged work reaches it only at the end of the run.
   as an alias or `provider:model`. Without them, the lead is the `lead.model`
   setting in `~/.fusor/settings.json`, else Claude Code's `model` setting; the
   sidekick is the `sidekick.model` setting. Anything left unnamed comes from
-  the default pairing, chosen by the keys present: Anthropic and OpenAI keys
-  give Opus 5.5 with GPT-6 Luna; otherwise an OpenRouter key gives the same
+  the default pairing. Direct access to Anthropic and OpenAI
+  gives Opus 5.5 with GPT-6 Luna; otherwise an OpenRouter key gives the same
   pair through OpenRouter; otherwise an Anthropic key gives Opus 5.5 with Haiku
   5.5. Every model needs a price.
 - `--approve-exec-config` approves changes to executable config, such as build
@@ -42,7 +42,7 @@ Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
 a tasks root inside or around your repo or its own directories, and exits 2
 naming the setting to change.
 
-Fusor checks for a provider key before choosing models. With no key and no
+Fusor checks access before choosing models. With no key, no sign-in and no
 lead named, `-p` exits 2 and writes this line to stderr.
 
 ```text
@@ -178,9 +178,10 @@ A run whose turn completed keeps `subtype: success` and
 
 ## ChatGPT plan access
 
-This applies only to runs whose OpenAI requests use a ChatGPT sign-in, which
-arrives with `fusor login`. Until your release has that command, no run is
-affected. `-p` never asks or switches access during a run.
+After `fusor login`, a job that used `OPENAI_API_KEY` uses the ChatGPT plan
+by default. Pass `--openai-auth api-key` to keep the job on the key. `-p`
+never asks, signs in or switches to a backup key. A blocked plan launch
+exits 2. Plan notices go to stderr.
 
 At a plan limit or when sign-in ends, Fusor writes one line to stderr after
 the cost line. It suggests `--openai-auth` only if it found an OpenAI key.
@@ -215,7 +216,8 @@ with no metered entry. If Fusor cannot read the log, `fusor.plan_usage` is
 
 The `stream-json` line for a plan turn has `"billing": "plan"` and a `cost_usd`
 of `0`, a placeholder because Fusor cannot price the turn. Its `request` has
-`"max_tokens": null`.
+`"max_tokens": null`. The new error classes are `sign_in_ended` and `plan_limit`.
+Compatible log and journal lines keep schema 2, even in a schema 3 store.
 
 `--max-budget-usd` skips plan turns. A budget already used up by metered spend
 still stops the run. With the lead on the plan, stderr then says

@@ -77,15 +77,6 @@ pub(crate) enum TokenError {
     Malformed,
 }
 
-impl TokenError {
-    pub(crate) fn is_transient(&self) -> bool {
-        matches!(
-            self,
-            Self::Transient(_) | Self::Malformed | Self::Refused(Refusal::Unknown)
-        )
-    }
-}
-
 impl fmt::Display for TokenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -410,6 +401,15 @@ mod tests {
             for secret in [CODE, VERIFIER, ACCESS, REFRESH, ID] {
                 assert!(!text.contains(secret));
             }
+        }
+    }
+
+    impl TokenError {
+        fn is_transient(&self) -> bool {
+            matches!(
+                self,
+                Self::Transient(_) | Self::Malformed | Self::Refused(Refusal::Unknown)
+            )
         }
     }
 

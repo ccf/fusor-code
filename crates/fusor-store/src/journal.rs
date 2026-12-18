@@ -30,6 +30,13 @@ impl Record for JournalRecord {
     fn schema(&self) -> u32 {
         self.schema
     }
+
+    fn write_schema(body: &JournalEntry) -> u32 {
+        match body {
+            JournalEntry::PlanAccessStopped { .. } | JournalEntry::PlanAccessAnswer { .. } => 3,
+            _ => 2,
+        }
+    }
 }
 
 impl SessionStore {

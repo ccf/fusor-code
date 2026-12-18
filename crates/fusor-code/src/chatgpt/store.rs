@@ -101,7 +101,10 @@ impl fmt::Display for StoreError {
                 "{p} has mode {mode:03o}, so group or others can read it. To protect the file, run `chmod 600 {p}`",
                 p = path.display()
             ),
-            Self::Newer { path, .. } => write!(
+            Self::Newer {
+                path,
+                version: _version,
+            } => write!(
                 f,
                 "{} uses a newer sign-in format. To continue, upgrade Fusor, or run \
                  fusor logout --forget and sign in again",

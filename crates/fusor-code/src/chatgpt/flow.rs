@@ -43,14 +43,14 @@ pub(crate) const HOST_ID_PARAM: &str = "ext_agent_host_id";
 pub(crate) enum ClientChoice {
     New,
     Pending(String),
-    Account { sub: String, client_id: String },
+    Account { client_id: String },
 }
 
 impl ClientChoice {
     fn id(&self) -> &str {
         match self {
             Self::New => NEW_CLIENT,
-            Self::Pending(id) | Self::Account { client_id: id, .. } => id,
+            Self::Pending(id) | Self::Account { client_id: id } => id,
         }
     }
 }
@@ -180,13 +180,8 @@ impl ConfirmAccount {
 }
 
 pub(crate) struct SignedIn {
-    pub(crate) sub: String,
-    pub(crate) email: Option<String>,
-    // Evidence for the owner's check. Neither flag goes into the record.
-    pub(crate) email_present: bool,
-    pub(crate) email_verified: Option<bool>,
-    // False when the record already named this account or held a client ID for it.
-    pub(crate) new_account: bool,
+    // Keep the email evidence for the owner's check without persisting it.
+    pub(crate) claims: idtoken::Claims,
     pub(crate) plan_usage: bool,
     pub(crate) old_tokens_revoked: Option<bool>,
 }
@@ -265,7 +260,6 @@ fn choose(record: Option<Record>, switch: bool) -> ClientChoice {
         && let Some(id) = record.clients.get(&sub).filter(|id| !id.is_empty())
     {
         return ClientChoice::Account {
-            sub,
             client_id: id.clone(),
         };
     }
@@ -545,12 +539,12 @@ async fn finish(
         let refresh_token = refresh.clone();
         let write = move |lock: &store::Locked| {
             let loaded = lock.load()?;
-            let sub = claims.sub;
+            let sub = &claims.sub;
             let latest = loaded
                 .as_ref()
                 .and_then(|r| r.account.as_ref())
                 .map(|a| a.sub.as_str());
-            if !switch && other_account(&sub, prior.as_deref(), latest) {
+            if !switch && other_account(sub, prior.as_deref(), latest) {
                 if ask {
                     return Err(AccountChanged);
                 }
@@ -561,9 +555,7 @@ async fn finish(
             if state.as_ref() != loaded.as_ref().map(|r| &r.state) || current.as_deref() != latest {
                 return Err(AccountChanged);
             }
-            let known = latest == Some(sub.as_str());
             let mut record = loaded.unwrap_or_else(empty_record);
-            let new_account = !known && !record.clients.contains_key(&sub);
             // The running session may have rotated its tokens during the browser wait.
             // Capture its client too, before a switch back replaces that same entry.
             let old = if switch {
@@ -607,11 +599,7 @@ async fn finish(
             record.notice_shown = false;
             lock.write(&record)?;
             let result = SignedIn {
-                sub,
-                email: claims.email,
-                email_present: claims.email_present,
-                email_verified: claims.email_verified,
-                new_account,
+                claims,
                 plan_usage,
                 old_tokens_revoked: None,
             };
@@ -757,7 +745,6 @@ mod tests {
         };
         let challenge = random::challenge(&attempt.verifier);
         let account = ClientChoice::Account {
-            sub: "first".into(),
             client_id: "fake-account&client".into(),
         };
         for (choice, id) in [
@@ -1196,7 +1183,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(result.new_account, case != "switch back");
+            assert_eq!(result.claims.sub, sub);
             let saved = r.record();
             assert_eq!(saved.account.unwrap().sub, sub);
             assert_eq!(saved.clients[sub], ISSUED);
@@ -1358,7 +1345,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(result.email.as_deref(), kept);
+        assert_eq!(result.claims.email.as_deref(), kept);
         assert_eq!(r.record().account.unwrap().email.as_deref(), kept);
         assert!(
             !fs::read_to_string(r.file())
@@ -1428,8 +1415,7 @@ mod tests {
                 REUSE
             };
             let result = r.without_question(browser, |_| {}).await.unwrap();
-            assert!(!result.new_account);
-            assert_eq!(result.sub, "first");
+            assert_eq!(result.claims.sub, "first");
             assert!(r.record().tokens.unwrap().refresh_token == REFRESH);
         }
     }
@@ -1526,7 +1512,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(result.sub, "first");
+            assert_eq!(result.claims.sub, "first");
             assert_eq!(
                 r.query()["client_id"],
                 if dropped { NEW_CLIENT } else { OLD }
@@ -1721,8 +1707,8 @@ mod tests {
             }
             let result = r.run(REGISTER, |_| {}).await.unwrap();
             assert!(result.plan_usage && result.old_tokens_revoked.is_none());
-            assert_eq!(result.email.as_deref(), Some(EMAIL));
-            assert!(result.sub == "first" && result.new_account);
+            assert_eq!(result.claims.email.as_deref(), Some(EMAIL));
+            assert!(result.claims.sub == "first");
             let record = r.record();
             assert!(record.state == State::SignedIn && record.plan_usage && !record.notice_shown);
             assert!(record.account == signed_in().account && record.pending_client.is_none());
@@ -2104,7 +2090,7 @@ mod tests {
         record.pending_client = Some(ISSUED.into());
         let mut r = Rig::start(Some(record)).await;
         let result = r.run(REUSE, |_| {}).await.unwrap();
-        assert!(result.sub == "first" && !result.new_account);
+        assert!(result.claims.sub == "first");
         assert_eq!(r.query()["client_id"], OLD);
         assert_eq!(r.record().pending_client.as_deref(), Some(ISSUED));
         assert!(r.fake.revocation_bodies().await.is_empty());
@@ -2236,7 +2222,7 @@ mod tests {
                 r.fake.revocation_answers(vec![503; 3]).await;
             }
             let result = r.run(REGISTER, |_| {}).await.unwrap();
-            assert!(result.sub == "second" && result.new_account);
+            assert!(result.claims.sub == "second");
             assert_eq!(r.query()["client_id"], "dynamic_agent_client");
             assert_eq!(seen.try_recv().unwrap(), "second");
             let record = r.record();
@@ -2289,7 +2275,7 @@ mod tests {
         r.fake.revocation_answers(vec![200]).await;
         let result = r.run(REGISTER, |_| {}).await.unwrap();
         assert_eq!(r.record().clients["first"], ISSUED);
-        assert!(result.sub == "first" && !result.new_account);
+        assert!(result.claims.sub == "first");
         assert_eq!(result.old_tokens_revoked, Some(true));
         r.revoked("fake-old-refresh", OLD, 1).await;
     }
@@ -2312,7 +2298,7 @@ mod tests {
             r.extra["scope"] = scope.into();
             let result = r.run(REUSE, |_| {}).await.unwrap();
             assert_eq!(result.plan_usage, plan);
-            assert!(result.sub == "first" && !result.new_account);
+            assert!(result.claims.sub == "first");
             let record = r.record();
             assert_eq!(record.plan_usage, plan);
             assert!(record.state == State::SignedIn && !record.notice_shown);
@@ -2323,7 +2309,7 @@ mod tests {
         record.clients.clear();
         let mut r = Rig::start(Some(record)).await;
         let result = r.run(REGISTER, |_| {}).await.unwrap();
-        assert!(result.sub == "first" && !result.new_account);
+        assert!(result.claims.sub == "first");
     }
 
     #[tokio::test]
@@ -3168,12 +3154,15 @@ mod tests {
         fn new(scanner: &'a Scanner, grant: &'a SignedIn) -> Self {
             // Learning the prompt before sending would trip the request backstop.
             scanner.learn("probe prompt", PROBE_PROMPT);
-            if let Some(email) = &grant.email {
+            if let Some(email) = &grant.claims.email {
                 scanner.learn("ChatGPT email", email);
             }
             Self {
                 scanner,
-                private: [grant.email.as_deref().unwrap_or(""), &grant.sub],
+                private: [
+                    grant.claims.email.as_deref().unwrap_or(""),
+                    &grant.claims.sub,
+                ],
             }
         }
 
@@ -3338,7 +3327,10 @@ mod tests {
 
             let text = ProbeText::new(scanner, grant);
             self.slugs.retain(|s| text.safe(s));
-            let mut report = self.summary(grant.email_present, grant.email_verified.is_some());
+            let mut report = self.summary(
+                grant.claims.email_present,
+                grant.claims.email_verified.is_some(),
+            );
             let facts = &self.facts;
             let mut line = |label: &str, value: &str| {
                 if !value.is_empty() {
@@ -3522,11 +3514,11 @@ mod tests {
             let mut probe = Probe::default();
             let mut source = None;
             let result = protected(async {
-                self.scanner.learn("ChatGPT subject", &grant.sub);
+                self.scanner.learn("ChatGPT subject", &grant.claims.sub);
                 if !grant.plan_usage {
                     return Ok(());
                 }
-                let (provider, plan) = open(&self, &grant.sub)?;
+                let (provider, plan) = open(&self, &grant.claims.sub)?;
                 source = Some(plan);
                 probe.run(provider.as_ref(), &self.scanner, interrupt).await
             })

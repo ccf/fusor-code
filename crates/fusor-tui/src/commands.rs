@@ -112,7 +112,7 @@ pub(crate) fn change_time(lead: &ModelRef, model: &ModelRef) -> &'static str {
 }
 
 /// The commands, each with what it does, as `/help` and the popup list them.
-pub const COMMANDS: [(&str, &str); 12] = [
+pub const COMMANDS: [(&str, &str); 13] = [
     ("/help", "list the commands"),
     (
         "/model",
@@ -126,6 +126,7 @@ pub const COMMANDS: [(&str, &str); 12] = [
     ("/cost", "what the session has spent so far, per model"),
     ("/stats", "this session's usage and cost per model"),
     ("/status", "model, context, spend, mode and where code goes"),
+    ("/sidekick", "bring back the ChatGPT plan prompt"),
     ("/land", "list the landings, and why any is held"),
     ("/clear", "end this session and start a new one"),
     ("/resume", "end this session and pick one to continue"),
@@ -142,22 +143,31 @@ const CYCLE: [PermissionMode; 3] = [
     PermissionMode::Plan,
 ];
 
-/// The commands whose names start with `text`, while it is a command name being typed: a
-/// `/` and no space yet.
-pub fn popup(text: &str) -> Vec<(&'static str, &'static str)> {
+fn has_plan_hooks(app: &App) -> bool {
+    app.ctl.as_ref().is_some_and(|c| c.plan_hooks.is_some())
+}
+
+fn listed(app: &App) -> impl Iterator<Item = (&'static str, &'static str)> {
+    COMMANDS
+        .into_iter()
+        .filter(move |(name, _)| *name != "/sidekick" || has_plan_hooks(app))
+}
+
+/// The commands whose names start with what is typed, while it is a command name.
+pub fn popup(app: &App) -> Vec<(&'static str, &'static str)> {
+    let text = app.editor.text();
     if !text.starts_with('/') || text.contains(char::is_whitespace) {
         return Vec::new();
     }
-    COMMANDS
-        .into_iter()
+    listed(app)
         .filter(|(name, _)| name.starts_with(text))
         .collect()
 }
 
 /// Tab on a command name being typed: the one command it names with a space after it, or as
 /// far as the names it may be agree. `None` when that adds nothing.
-pub fn complete(text: &str) -> Option<String> {
-    let names: Vec<&str> = popup(text).into_iter().map(|(n, _)| n).collect();
+pub fn complete(app: &App) -> Option<String> {
+    let names: Vec<&str> = popup(app).into_iter().map(|(n, _)| n).collect();
     let first = *names.first()?;
     if names.len() == 1 {
         return Some(format!("{first} "));
@@ -170,7 +180,7 @@ pub fn complete(text: &str) -> Option<String> {
             .count()
             .min(n)
     });
-    (common > text.len()).then(|| first[..common].to_owned())
+    (common > app.editor.text().len()).then(|| first[..common].to_owned())
 }
 
 /// Runs the command line `line`, which starts with `/`.
@@ -191,9 +201,7 @@ pub fn run(app: &mut App, line: &str) {
         "/cost" => cost(app),
         "/stats" => stats(app),
         "/status" => status(app),
-        "/sidekick" if app.ctl.as_ref().is_some_and(|c| c.plan_hooks.is_some()) => {
-            crate::plan_prompt::bring_back(app)
-        }
+        "/sidekick" if has_plan_hooks(app) => crate::plan_prompt::bring_back(app),
         "/land" => land(app),
         "/clear" => clear(app),
         "/resume" => resume(app),
@@ -219,11 +227,7 @@ fn notes(app: &mut App, lines: &[String]) {
 
 fn help(app: &mut App) {
     let mut lines = vec!["commands:".to_owned()];
-    lines.extend(
-        COMMANDS
-            .iter()
-            .map(|(name, what)| format!("  {name:<13} {what}")),
-    );
+    lines.extend(listed(app).map(|(name, what)| format!("  {name:<13} {what}")));
     lines.push(
         "keys: Enter sends · Ctrl+J new line · Esc interrupts · Shift+Tab switches the mode · \
          Ctrl+O shows tool output"

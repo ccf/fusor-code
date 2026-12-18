@@ -197,6 +197,9 @@ jobs:
       - name: Test
         if: env.FULL == 'true'
         run: cargo test --locked --workspace
+      - name: Plan launches
+        if: env.FULL == 'true'
+        run: cargo test --locked -p fusor-code --features test-rig --test delegation plan_process_
       - name: Terminal rig
         if: env.FULL == 'true'
         run: cargo test --locked -p fusor-tui --features test-rig --test terminal

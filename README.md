@@ -59,10 +59,10 @@ Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, wi
   sidekick with their prices.
 - **Your Claude Code setup carries over.** Fusor reads your `CLAUDE.md` files, settings and
   rules as they are.
-- **Cost per model, waste included.** `fusor stats last` shows each model's cost and what
+- **Cost per model, waste included.** `fusor stats last` shows metered costs and what
   discarded attempts cost.
-- **Continue with ChatGPT.** <sup>soon</sup> A native login that uses your ChatGPT plan,
-  with no API key.
+- **Continue with ChatGPT (unreleased).** Use `fusor login` to sign in with your
+  ChatGPT plan without an OpenAI API key.
 - **Named pairs, and a new sidekick mid-session.** <sup>soon</sup> Pick `opus+luna`, or
   change either model in the chat.
 
@@ -74,7 +74,7 @@ cd your-project
 fusor
 ```
 
-Fusor asks for what it needs: a key if it finds none, and which models to use.
+Fusor asks for a key if it finds neither a key nor a sign-in, then offers models.
 
 ## How it works
 
@@ -127,7 +127,7 @@ independent open-source implementation and is not affiliated with it.
   <tr>
     <td></td>
     <td><b>ChatGPT</b><br>OpenAI</td>
-    <td><b>Continue with ChatGPT</b> <sup>soon</sup><br>native login: <code>fusor login</code> uses your ChatGPT plan<br>or <code>OPENAI_API_KEY</code></td>
+    <td><b>Continue with ChatGPT</b> (unreleased)<br><code>fusor login</code> uses your ChatGPT plan<br>or <code>OPENAI_API_KEY</code></td>
     <td>lead, sidekick</td>
   </tr>
   <tr>
@@ -144,13 +144,20 @@ independent open-source implementation and is not affiliated with it.
   </tr>
 </table>
 
-Fusor reads keys from the environment or from its own saved keys. With no key, the chat
-asks for one. Your keys decide the pair it recommends:
+Run `fusor login`, open the printed URL and confirm the account in the terminal.
+Your ChatGPT sign-in takes precedence over an OpenAI API key, including in scripts.
+`fusor login --status` shows which access a launch would use. Pass `--openai-auth api-key`
+for metered access on one run or set `providers.openai.auth` to `"apiKey"` in
+`~/.fusor/settings.json` to keep using the key. `fusor logout` signs out.
+With only a sign-in, choose a solo lead.
 
-| Keys present | Lead | Sidekick |
+Fusor reads keys from the environment or its own saved keys. A sign-in counts as
+direct OpenAI access when Fusor recommends a pair.
+
+| Access | Lead | Sidekick |
 |---|---|---|
 | Anthropic and OpenAI | Claude Opus 5.5 | GPT-6 Luna |
-| OpenRouter, without both direct keys | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
+| OpenRouter, without both direct providers | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
 With only an OpenAI key, GPT-6 Luna can work alone. Name your own models with `--model` and
@@ -162,7 +169,8 @@ With only an OpenAI key, GPT-6 Luna can work alone. Name your own models with `-
 
 | Command | What it does |
 |---|---|
-| `/model` | choose any lead model with a key and a price, or type `/model NAME`. Fusor asks first for a new destination or a long conversation |
+| `/model` | choose an available lead model with a price, or type `/model NAME`. Fusor asks first for a new destination or a long conversation |
+| `/sidekick` | bring back a dismissed ChatGPT plan prompt in a chat with plan access |
 | `/permissions` | show or switch the permission mode: `default`, `acceptEdits` or `plan` |
 | `/status` | model, context, spend, mode and where your code is sent |
 | `/cost` | what the session has spent so far, per model |
@@ -205,14 +213,15 @@ More in [Landings](docs/landings.md).
 
 ## Costs
 
-Every completed model turn is logged with what it cost at the prices in effect when it ran.
+Fusor logs each metered turn at the prices in effect when it ran. ChatGPT plan turns
+use your allowance and can spend credits if you allow it. Dollar budgets exclude them.
 
 ```sh
 fusor stats last                 # tokens, cache behaviour and cost of the last session
 fusor stats last --json
 ```
 
-`--max-budget-usd` stops a run before its next request once it has spent that much. Fusor
+`--max-budget-usd` stops the run before its next request once metered spend reaches that limit. Fusor
 has published no benchmark and makes no claim about what a pair saves: it gives you the
 numbers for your own sessions. More in [Costs and cache tiers](docs/costs.md).
 

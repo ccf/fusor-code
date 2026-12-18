@@ -221,13 +221,12 @@ mod tests {
     }
 
     #[test]
-    fn the_public_entry_points_are_closed() {
-        // Only a direct call here can open the bridge. Construction needs
-        // neither a token fetch nor a model check.
-        assert!(crate::access::installed().is_none());
+    fn only_the_selected_launch_builds_plan_access() {
+        // The installed bridge enforces the origin before any token fetch or model check.
+        let backend = crate::access::installed().unwrap();
         let dir = tempfile::TempDir::new().unwrap();
         let scanner = Arc::new(Scanner::empty());
-        let open = |base| Bridge.open_plan(dir.path(), &scanner, "test-sub", base);
+        let open = |base| backend.open_plan(dir.path(), &scanner, "test-sub", base);
         assert!(
             open(true)
                 .err()

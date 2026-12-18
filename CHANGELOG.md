@@ -5,8 +5,25 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Added
+
+- `fusor login` prints a URL for you to open. Fusor does not open a browser.
+  Confirm the account in the terminal. `fusor login --status` shows which
+  access a launch would use. `fusor logout` signs out.
+- Signing in on a machine whose unattended jobs use `OPENAI_API_KEY` moves
+  those jobs to the ChatGPT plan by default and stops them when the sign-in
+  ends. Pass `--openai-auth api-key` for metered access on one run or set
+  `providers.openai.auth` to `"apiKey"` in `~/.fusor/settings.json` to keep
+  using the key across runs.
+- Scripts can see `sign_in_ended`, `plan_limit`, `billing: "plan"`,
+  `request.max_tokens: null`, `fusor.plan_usage` and `fusor.plan_access`.
+  `fusor stats --json` puts plan rows in `plan_models`.
+
 ### Changed
 
+- Opening the session store upgrades it to schema 3, even on a key-only run.
+  Versions 0.1.0, 0.2.0 and 0.3.0 refuse a schema 3 store. Close older copies
+  before upgrading. Signing out does not make the store readable by them again.
 - Delegated tasks now appear below the two status rows in chat. Each row
   shows the sidekick model, state, elapsed time and reported output tokens
   across that task's attempts. `Delegation: Off` appears when a journal

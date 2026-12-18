@@ -32,6 +32,7 @@ pub(crate) trait Record: DeserializeOwned {
 
     fn seq(&self) -> u64;
     fn schema(&self) -> u32;
+    fn write_schema(body: &Self::Body) -> u32;
 }
 
 /// The serialized form of a record being appended, borrowing its body.
@@ -116,7 +117,7 @@ pub(crate) fn append<R: Record>(
     let mut line = serde_json::to_vec(&RecordOut {
         seq,
         ts: Timestamp::now(),
-        schema: SCHEMA_VERSION,
+        schema: R::write_schema(body),
         key: R::BODY,
         body,
     })
@@ -276,7 +277,7 @@ mod tests {
         let record = RecordOut {
             seq: 7,
             ts: serde_json::from_str(ts).unwrap(),
-            schema: SCHEMA_VERSION,
+            schema: R::write_schema(body),
             key: R::BODY,
             body,
         };

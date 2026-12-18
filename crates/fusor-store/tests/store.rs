@@ -65,8 +65,130 @@ fn open_creates_private_dirs_and_files() {
     }
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 2 }));
-    assert_eq!(SCHEMA_VERSION, 2);
+    assert_eq!(store_json, serde_json::json!({ "schema": 3 }));
+    assert_eq!(SCHEMA_VERSION, 3);
+}
+
+#[test]
+fn a_schema_2_store_migrates_to_3_and_its_log_reads_unchanged() {
+    use fusor_protocol::ErrorClass::{Dropped, PlanLimit, SignInEnded};
+    use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
+    use fusor_protocol::plan::PlanEntry;
+    use fusor_protocol::{Billing, Message, RequestMeta, Role, StopReason};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let session = meta(Timestamp::now());
+    let (id, lock) = store.create_session(&session).unwrap();
+    let path = store.log_path(&id);
+    let old = concat!(
+        r#"{"seq":0,"ts":"2026-11-09T00:00:00Z","schema":2,"event":{"type":"session_ended","outcome":"completed"}}"#,
+        "\n"
+    );
+    fs::write(&path, old).unwrap();
+    let marker = tmp.path().join("store.json");
+    fs::write(&marker, r#"{"schema":2}"#).unwrap();
+    drop((store, lock));
+    for _ in 0..2 {
+        let store = SessionStore::open(tmp.path()).unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":3}"#);
+        assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
+        assert_eq!(
+            store.read_log(&id).unwrap()[0].event,
+            ended(SessionOutcome::Completed)
+        );
+    }
+
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    let prefix = store.put_blob(&lock, b"prefix").unwrap();
+    let turn = |max_tokens, billing| LogEvent::ModelTurn {
+        model: session.model.model.clone(),
+        request: RequestMeta {
+            effort: session.effort,
+            cache_intent: session.cache_intent,
+            cache_tier: session.cache_tier,
+            max_tokens,
+            prefix: prefix.clone(),
+            message_count: 1,
+        },
+        message: Message {
+            role: Role::Assistant,
+            content: vec![],
+        },
+        usage: Default::default(),
+        cost_usd: Default::default(),
+        stop: StopReason::EndTurn,
+        duration_ms: 1,
+        billing,
+    };
+    let error = |class, billing| LogEvent::ProviderError {
+        class,
+        attempt: 1,
+        model: None,
+        usage: None,
+        message: None,
+        billing,
+    };
+    let plan = Some(Billing::Plan);
+    let events = [
+        (2, turn(Some(1), None)),
+        (3, turn(Some(1), plan)),
+        (3, turn(None, None)),
+        (3, turn(None, plan)),
+        (3, error(Dropped, plan)),
+        (3, error(PlanLimit, None)),
+        (3, error(SignInEnded, None)),
+        (3, ended(SessionOutcome::Paused { class: PlanLimit })),
+        (3, ended(SessionOutcome::Failed { class: SignInEnded })),
+        (2, error(Dropped, None)),
+        (2, ended(SessionOutcome::Failed { class: Dropped })),
+    ];
+    for (_, event) in &events {
+        store.append(&lock, event).unwrap();
+    }
+    let cause = PlanCause::PlanLimit;
+    let entries = [
+        JournalEntry::Plan {
+            entry: PlanEntry::Retract {
+                step: "s1".parse().unwrap(),
+                reason: "test".into(),
+            },
+        },
+        JournalEntry::PlanAccessStopped {
+            cause,
+            tasks: vec![],
+        },
+        JournalEntry::PlanAccessAnswer {
+            cause,
+            answer: PlanAnswer::TryAgain,
+        },
+    ];
+    for entry in &entries {
+        store.journal_append(&lock, entry).unwrap();
+    }
+    drop((store, lock));
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    let resume = LogEvent::SessionResumed {
+        model: session.model,
+        fusor_version: session.fusor_version,
+    };
+    store.append(&lock, &resume).unwrap();
+    store.journal_append(&lock, &entries[0]).unwrap();
+    let log = store.read_log(&id).unwrap();
+    assert_eq!(log.len(), events.len() + 2);
+    for (record, (schema, event)) in log[1..].iter().zip(events) {
+        assert_eq!((record.schema, &record.event), (schema, &event));
+    }
+    let last = log.last().unwrap();
+    assert_eq!((last.schema, &last.event), (2, &resume));
+    let journal = store.read_journal(&id).unwrap();
+    assert_eq!(
+        journal.iter().map(|r| r.schema).collect::<Vec<_>>(),
+        [2, 3, 3, 2]
+    );
+    assert!(fs::read(&path).unwrap().starts_with(old.as_bytes()));
 }
 
 #[test]
@@ -91,7 +213,7 @@ fn append_then_read_round_trips_in_order() {
     assert_eq!(records.len(), 3);
     for (i, (rec, ev)) in records.iter().zip(&events).enumerate() {
         assert_eq!(rec.seq, i as u64);
-        assert_eq!(rec.schema, SCHEMA_VERSION);
+        assert_eq!(rec.schema, 2);
         assert_eq!(&rec.event, ev);
     }
 
@@ -236,10 +358,10 @@ fn corrupt_middle_line_is_an_error() {
 #[test]
 fn newer_schema_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("store.json"), br#"{"schema":3}"#).unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":4}"#).unwrap();
     match SessionStore::open(tmp.path()) {
         Err(StoreError::NewerSchema { found, supported }) => {
-            assert_eq!((found, supported), (3, 2));
+            assert_eq!((found, supported), (4, 3));
         }
         other => panic!("expected NewerSchema, got {other:?}"),
     }
@@ -377,22 +499,42 @@ fn log_bytes(root: &Path, id: &fusor_store::SessionId) -> Vec<u8> {
 #[test]
 fn committed_newer_schema_line_is_refused_not_dropped() {
     let (tmp, id, lock, before) = session_with_committed_line(
-        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":3,"event":{"type":"future_thing","x":1}}"#,
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":4,"event":{"type":"future_thing","x":1}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(
         store.read_log(&id),
         Err(StoreError::NewerSchema {
-            found: 3,
-            supported: 2
+            found: 4,
+            supported: 3
         })
     ));
     assert!(matches!(
         store.append(&lock, &ended(SessionOutcome::Completed)),
         Err(StoreError::NewerSchema {
-            found: 3,
-            supported: 2
+            found: 4,
+            supported: 3
         })
+    ));
+    assert_eq!(log_bytes(tmp.path(), &id), before);
+}
+
+#[test]
+fn a_decodable_future_line_is_also_refused_without_truncation() {
+    let (tmp, id, lock, before) = session_with_committed_line(
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":4,"event":{"type":"session_ended","outcome":"completed"}}"#,
+    );
+    let store = SessionStore::open(tmp.path()).unwrap();
+    assert!(matches!(
+        store.read_log(&id),
+        Err(StoreError::NewerSchema {
+            found: 4,
+            supported: 3
+        })
+    ));
+    assert!(matches!(
+        store.append(&lock, &ended(SessionOutcome::Completed)),
+        Err(StoreError::NewerSchema { .. })
     ));
     assert_eq!(log_bytes(tmp.path(), &id), before);
 }
@@ -414,7 +556,7 @@ fn committed_unparseable_record_is_corrupt_not_dropped() {
 #[test]
 fn refused_store_is_left_unmodified() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("store.json"), br#"{"schema":3}"#).unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":4}"#).unwrap();
     let before = fs::metadata(tmp.path()).unwrap().permissions().mode();
     assert!(matches!(
         SessionStore::open(tmp.path()),
@@ -427,7 +569,7 @@ fn refused_store_is_left_unmodified() {
     assert_eq!(names, vec!["store.json"]);
     assert_eq!(
         fs::read(tmp.path().join("store.json")).unwrap(),
-        br#"{"schema":3}"#
+        br#"{"schema":4}"#
     );
     assert_eq!(
         fs::metadata(tmp.path()).unwrap().permissions().mode(),

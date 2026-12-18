@@ -185,7 +185,7 @@ impl<'a> Commands<'a> {
     }
 
     fn stored(&self, grant: SignedIn) -> Outcome {
-        let name = account(grant.email.as_deref(), Some(&grant.sub));
+        let name = account(grant.claims.email.as_deref(), Some(&grant.claims.sub));
         let mut text = format!("Signed in as {name}.");
         if self.home.auth == OpenAiAuthChoice::ApiKey {
             text.push('\n');
@@ -569,6 +569,39 @@ mod tests {
             browse(&page, browser).await;
         };
         tokio::join!(sign_in, browser).0
+    }
+
+    #[tokio::test]
+    async fn fusor_login_opens_the_store_and_migrates_it() {
+        let (_home, launch, fake) = fixture().await;
+        let cmd = Commands::new(&launch);
+        let dir = &launch.paths.fusor_dir;
+        let root = dir.join("store.json");
+        let marker = || fs::read_to_string(&root).unwrap();
+        fs::write(&root, r#"{"schema":4}"#).unwrap();
+        let blocked = cmd
+            .run_login(args(), fake.client(), true, |_, _| panic!(), never)
+            .await;
+        assert_eq!(blocked.0, 1);
+        assert!(blocked.1.starts_with("fusor: session store schema 4"));
+        let discovery = "/.well-known/openid-configuration";
+        assert_eq!(fake.requests_to(discovery).await, 0);
+        assert_eq!(marker(), r#"{"schema":4}"#);
+        fs::write(&root, r#"{"schema":2}"#).unwrap();
+        assert_eq!(cmd.status().0, 0);
+        assert_eq!(marker(), r#"{"schema":2}"#);
+        let mut shown = false;
+        let show = |page: &str, _| {
+            assert!(page.lines().last().unwrap().starts_with(&fake.uri()));
+            assert_eq!(marker(), r#"{"schema":3}"#);
+            assert!(!store::path(dir).exists());
+            shown = true;
+            false
+        };
+        let stopped = cmd
+            .run_login(args(), fake.client(), true, show, never)
+            .await;
+        assert!(shown && stopped.0 == 1);
     }
 
     #[tokio::test]

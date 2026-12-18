@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Agent loop, prompts and context management for Fusor"
 
+[features]
+test-rig = []
+
 [dependencies]
 async-trait.workspace = true
 fusor-config.workspace = true

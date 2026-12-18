@@ -1361,6 +1361,68 @@ fn slash_popup_completes_a_prefix() {
     );
 }
 
+#[tokio::test]
+async fn key_help_and_completion_are_unchanged() {
+    let e = env();
+    let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
+    let old = [
+        ("/help", "list the commands"),
+        (
+            "/model",
+            "[name] choose the lead's model from a list, or switch to NAME: at once inside its \
+             destination, from the next turn at another",
+        ),
+        (
+            "/permissions",
+            "[mode] show the mode, or switch it: default, acceptEdits or plan (Shift+Tab cycles)",
+        ),
+        ("/cost", "what the session has spent so far, per model"),
+        ("/stats", "this session's usage and cost per model"),
+        ("/status", "model, context, spend, mode and where code goes"),
+        ("/land", "list the landings, and why any is held"),
+        ("/clear", "end this session and start a new one"),
+        ("/resume", "end this session and pick one to continue"),
+        ("/compact", "not available in this build"),
+        ("/sandbox", "not available in this build"),
+        ("/quit", "end the session (also /exit or Ctrl+D)"),
+    ];
+    let a = &mut c.app;
+    type_into(a, "/");
+    assert_eq!(a.popup(), old);
+    a.editor.take();
+    for (name, _) in old {
+        type_into(a, name);
+        key(a, KeyCode::Tab);
+        assert_eq!(a.editor.take(), format!("{name} "));
+    }
+    a.transcript.take_pending();
+    type_into(a, "/help");
+    key(a, KeyCode::Enter);
+    let help = texts(&a.transcript.take_pending());
+    let mut expected = vec!["  commands:".to_owned()];
+    expected.extend(old.map(|(name, what)| format!("    {name:<13} {what}")));
+    expected.push(
+        "  keys: Enter sends · Ctrl+J new line · Esc interrupts · Shift+Tab switches the mode · \
+         Ctrl+O shows tool output"
+            .into(),
+    );
+    assert_eq!(help, expected);
+    for name in ["/sidekick", "/login", "/logout"] {
+        type_into(a, name);
+        assert!(a.popup().is_empty());
+        key(a, KeyCode::Tab);
+        assert_eq!(a.editor.text(), name);
+        key(a, KeyCode::Enter);
+        assert_eq!(
+            a.notice,
+            Some(format!(
+                "unknown command {name}; /help lists the commands. Nothing was sent"
+            ))
+        );
+    }
+    c.quit().await;
+}
+
 /// `/land` and `/resume` are commands like the rest: in the popup and in `/help`; `/land`
 /// says so without delegation.
 #[test]

@@ -48,8 +48,8 @@ url.workspace = true
 # Reads `FUSOR_TEST_MIN_FREE_BYTES` for the delegation tests' free-space floor; never in a
 # shipped build.
 test-util = []
-# Only the terminal tests opt in to scripted provider responses.
-test-rig = []
+# Terminal and plan launch tests opt in to scripted provider responses.
+test-rig = ["fusor-agent/test-rig"]
 
 [dev-dependencies]
 # Self-dependency so this crate's integration tests run a binary built with `test-util`.
