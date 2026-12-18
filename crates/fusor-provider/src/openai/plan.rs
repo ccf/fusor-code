@@ -15,7 +15,9 @@ use super::request::{self, Wire};
 use super::{provider_error, sse};
 use crate::anthropic::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT};
 use crate::errors::classify_openai_plan;
-use crate::provider::{ModelRequest, ProviderError, StreamEvent, join, model_ids, wire_bytes};
+use crate::provider::{
+    ModelRequest, ProviderError, StreamEvent, join, model_ids, observe, wire_bytes,
+};
 
 /// Why the source has no token to give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +87,7 @@ async fn failure(resp: Response) -> ProviderError {
     }
     let headers = resp.headers().clone();
     let text = resp.text().await.unwrap_or_default();
+    observe!(http_error(&text));
     let failure = classify_openai_plan(status, &headers, &text);
     let message = if status == Some(401) {
         ended_message(failure.code.as_deref())
@@ -180,8 +183,15 @@ impl PlanAccess {
         token: &SecretString,
     ) -> Result<Response, ProviderError> {
         let auth = self.bearer(request.url(), token)?;
+        observe!(request(
+            request.method(),
+            request.url().path(),
+            request.body()
+        ));
         request.headers_mut().insert(AUTHORIZATION, auth);
-        self.client.execute(request).await.map_err(transport)
+        let response = self.client.execute(request).await;
+        observe!(response(&response));
+        response.map_err(transport)
     }
 
     async fn send(

@@ -189,16 +189,172 @@ pub(crate) fn data_ids(v: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// Only facts the sign-in check loses in normal list and usage decoding.
+// Keep observation (including evaluation of its arguments) out of ordinary
+// builds. The plan transport has just one gated constructor, for loopback.
+macro_rules! observe {
+    ($method:ident($($arg:expr),*)) => {
+        #[cfg(feature = "test-util")]
+        $crate::provider::probe::record(|facts| facts.$method($($arg),*));
+    };
+}
+pub(crate) use observe;
+
+/// Facts lost in normal plan decoding. Service strings are untrusted, even
+/// identifiers. Only the owner check can scrub them with its sign-in scanner.
 #[cfg(feature = "test-util")]
 pub(crate) mod probe {
     use std::cell::Cell;
+    use std::error::Error;
 
-    #[derive(Clone, Copy, Default)]
+    use reqwest::{Body, Method, Response};
+    use serde_json::Value;
+
+    #[derive(Default)]
     pub struct PlanFacts {
         pub shape: Option<&'static str>,
         /// None until a response.completed event, even if an incomplete event had usage.
         pub completed_usage: Option<bool>,
+        pub sent_to: Option<String>,
+        pub request_model: Option<String>,
+        pub fields: Vec<String>,
+        pub http: Option<Result<u16, &'static str>>,
+        pub request_id: Option<String>,
+        pub response_model: Option<String>,
+        pub error: Option<PlanError>,
+        pub events: Vec<String>,
+        pub stream_error: Option<PlanError>,
+    }
+
+    #[derive(Default)]
+    pub struct PlanError {
+        pub kind: Option<String>,
+        pub code: Option<String>,
+        pub param: Option<String>,
+        pub message: Option<String>,
+    }
+
+    fn text(value: &Value) -> Option<String> {
+        value.as_str().map(str::to_owned)
+    }
+
+    impl PlanError {
+        fn read(value: &Value) -> Option<Self> {
+            let nested = [&value["error"], &value["response"]["error"]]
+                .into_iter()
+                .find(|v| v.is_object());
+            // A bare error event (or plan code) can also carry a message.
+            // Never treat arbitrary top-level message text as an error.
+            let flat = value["type"] == "error" || value["code"].is_string();
+            let error = nested.or_else(|| flat.then_some(value))?;
+            Some(Self {
+                // At the top level of an SSE event, type names the event.
+                kind: nested.and_then(|e| text(&e["type"])),
+                code: text(&error["code"]),
+                param: text(&error["param"]),
+                message: text(&error["message"]),
+            })
+        }
+    }
+
+    fn transport(error: &reqwest::Error) -> &'static str {
+        if error.is_timeout() {
+            return "timeout";
+        }
+        // reqwest includes TLS failures in is_connect(). Look only for
+        // indications in the underlying causes, never retain their text.
+        let mut cause = error.source();
+        while let Some(e) = cause {
+            let reason = e.to_string().to_ascii_lowercase();
+            if ["tls", "ssl", "certificate", "handshake"]
+                .iter()
+                .any(|s| reason.contains(s))
+            {
+                return "tls";
+            }
+            cause = e.source();
+        }
+        if error.is_connect() {
+            "connect"
+        } else {
+            "other"
+        }
+    }
+
+    impl PlanFacts {
+        pub(crate) fn request(&mut self, method: &Method, path: &str, body: Option<&Body>) {
+            // The model list has no body. Only observe the actual buffered
+            // inference request, before its bearer header is attached.
+            let Some(bytes) = body.and_then(Body::as_bytes) else {
+                return;
+            };
+            self.sent_to = Some(format!("{method} {path}"));
+            if let Ok(Value::Object(fields)) = serde_json::from_slice(bytes) {
+                self.request_model = fields.get("model").and_then(text);
+                self.fields = fields.keys().cloned().collect();
+                self.fields.sort_unstable();
+            }
+        }
+
+        pub(crate) fn response(&mut self, response: &Result<Response, reqwest::Error>) {
+            if self.sent_to.is_none() {
+                return;
+            }
+            // A second attempt after a 401 supersedes both facts from the first.
+            self.request_id = response
+                .as_ref()
+                .ok()
+                .and_then(|r| r.headers().get("x-request-id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            self.http = Some(
+                response
+                    .as_ref()
+                    .map(|r| r.status().as_u16())
+                    .map_err(transport),
+            );
+        }
+
+        fn model(&mut self, value: &Value) {
+            if let Some(model) = text(&value["response"]["model"]).or_else(|| text(&value["model"]))
+            {
+                self.response_model = Some(model);
+            }
+        }
+
+        pub(crate) fn http_error(&mut self, body: &str) {
+            if self.sent_to.is_some()
+                && let Ok(value) = serde_json::from_str(body)
+            {
+                self.model(&value);
+                self.error = PlanError::read(&value).or_else(|| {
+                    // Some plan refusals return just {"detail": "..."}.
+                    if value.as_object()?.len() != 1 {
+                        return None;
+                    }
+                    Some(PlanError {
+                        message: Some(text(&value["detail"])?),
+                        ..Default::default()
+                    })
+                });
+            }
+        }
+
+        pub(crate) fn event(&mut self, event: &Value) {
+            self.model(event);
+            let Some(name) = event["type"].as_str() else {
+                return;
+            };
+            if !self.events.iter().any(|seen| seen == name) {
+                self.events.push(name.to_owned());
+            }
+            match name {
+                "response.completed" => {
+                    self.completed_usage = Some(event["response"]["usage"].is_object());
+                }
+                "response.failed" | "error" => self.stream_error = PlanError::read(event),
+                _ => {}
+            }
+        }
     }
 
     tokio::task_local! {
@@ -208,14 +364,14 @@ pub(crate) mod probe {
     pub async fn observe_plan<F: Future>(future: F) -> (F::Output, PlanFacts) {
         FACTS
             .scope(Cell::default(), async {
-                (future.await, FACTS.with(Cell::get))
+                (future.await, FACTS.with(Cell::take))
             })
             .await
     }
 
     pub(crate) fn record(update: impl FnOnce(&mut PlanFacts)) {
         let _ = FACTS.try_with(|slot| {
-            let mut facts = slot.get();
+            let mut facts = slot.take();
             update(&mut facts);
             slot.set(facts);
         });

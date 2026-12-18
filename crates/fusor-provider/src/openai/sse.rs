@@ -152,6 +152,10 @@ impl Accumulator {
             Wire::Key => invalid(format!("malformed stream event: {e}")),
             Wire::Plan => invalid(plan::INVALID_EVENT),
         })?;
+        #[cfg(feature = "test-util")]
+        if self.wire == Wire::Plan {
+            crate::provider::probe::record(|facts| facts.event(&event));
+        }
         match event["type"].as_str().unwrap_or("") {
             "response.output_text.delta" => {
                 let delta = event["delta"].as_str().unwrap_or("").to_owned();
@@ -165,12 +169,6 @@ impl Accumulator {
             }
             "response.completed" | "response.incomplete" => {
                 let response = &event["response"];
-                #[cfg(feature = "test-util")]
-                if self.wire == Wire::Plan && event["type"] == "response.completed" {
-                    crate::provider::probe::record(|facts| {
-                        facts.completed_usage = Some(response["usage"].is_object());
-                    });
-                }
                 let mut done = std::mem::take(&mut self.done);
                 done.sort_by_key(|(index, _)| *index);
                 out.push_back(Ok(StreamEvent::Done {

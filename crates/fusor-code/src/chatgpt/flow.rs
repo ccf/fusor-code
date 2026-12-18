@@ -2729,7 +2729,7 @@ mod tests {
                 })
                 .await;
             assert_eq!(probe.facts.completed_usage, usage);
-            let report = probe.report(true, false);
+            let report = probe.summary(true, false);
             assert_eq!(report.lines().count(), 5);
             assert!(report.starts_with("Claims present: iss, aud, exp, nonce, sub, email\n"));
             let data = list.get("data").is_some();
@@ -2751,6 +2751,253 @@ mod tests {
             assert_eq!(request["model"], SIDEKICK);
             assert!(request.to_string().contains("Reply with OK."));
         }
+    }
+
+    const SENT: &str = "request sent to: POST /v1/responses\n\
+        request model: gpt-6-luna\n\
+        request fields: include, input, instructions, model, reasoning, store, stream, tools\n";
+
+    // Serve the list, then leave no listener for the POST. A dropped wiremock
+    // server can stay in its pool and answer the second request.
+    async fn list_only(list: Value) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let body = list.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\
+                X-Request-Id: list-only\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        base.parse().unwrap()
+    }
+
+    async fn check_diagnostic(answer: Option<ResponseTemplate>, expected: Stage, extra: &str) {
+        use crate::chatgpt::{fake::FakeResponses, source::PlanSource};
+        use fusor_provider::openai::OpenAiProvider;
+
+        let mut r = Rig::start(None).await;
+        let grant = r.run(REGISTER, |_| {}).await.unwrap();
+        r.fake.revocation_answers(vec![200]).await;
+        let path = r.dir.path().to_owned();
+        let mut record = r.record();
+        record.tokens.as_mut().unwrap().expires_at = Timestamp::now() + SignedDuration::hours(1);
+        write(&path, &record);
+        let check = OwnerCheck {
+            dir: r.dir,
+            client: Arc::new(r.fake.client()),
+            scanner: Arc::new(r.scanner),
+        };
+        let fake = FakeResponses::start().await;
+        let list = json!({"models":[{"slug":SIDEKICK,"visibility":"list"}]});
+        let base = if let Some(answer) = answer {
+            fake.models(list).await;
+            fake.answers(vec![answer]).await;
+            fake.uri().parse().unwrap()
+        } else {
+            list_only(list).await
+        };
+        let open = |check: &OwnerCheck, sub: &str| {
+            let source = PlanSource::new(&path, check.client.clone(), &check.scanner, sub);
+            let inner = OpenAiProvider::plan_at_loopback(base, Arc::new(source.clone()));
+            let provider = fusor_agent::ScanningProvider {
+                inner: Arc::new(inner),
+                scanner: check.scanner.clone(),
+            };
+            Ok((Arc::new(provider) as Arc<dyn Provider>, source))
+        };
+        let mut report = String::new();
+        let output = |text: &str| {
+            assert!(!path.exists());
+            report.push_str(text);
+            Ok(())
+        };
+        let started = std::time::Instant::now();
+        let result = check
+            .after_grant(grant, open, async |_| std::future::pending().await, output)
+            .await;
+        assert_eq!(result, expected);
+        assert_eq!(r.fake.revocation_bodies().await.len(), 1);
+        for private in [
+            ACCESS,
+            REFRESH,
+            &r.id,
+            EMAIL,
+            "first",
+            "Authorization",
+            "Bearer",
+            "Reply with OK.",
+            "private reply",
+            "private header",
+            "list-only",
+            "127.0.0.1",
+        ] {
+            assert!(!report.contains(private));
+        }
+        let (usage, elapsed) = if expected.is_ok() {
+            ("yes", String::new())
+        } else {
+            let (_, duration) = report.rsplit_once("\nelapsed: ").expect("request timing");
+            let seconds: u64 = duration.strip_suffix("s\n").unwrap().parse().unwrap();
+            assert!(seconds <= started.elapsed().as_secs());
+            ("no completed response", format!("elapsed: {seconds}s\n"))
+        };
+        assert_eq!(
+            report,
+            format!(
+                "Claims present: iss, aud, exp, nonce, sub, email\n\
+                Model list shape: models[].slug\nListed slugs: {SIDEKICK}\n\
+                default sidekick listed: yes\nusage on completed response: {usage}\n{extra}{elapsed}"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn the_probe_reports_a_json_refusal_and_its_request_id() {
+        let answer = ResponseTemplate::new(403)
+            .insert_header("x-request-id", "req-123")
+            .insert_header("x-private", "private header")
+            .set_body_json(json!({"error": {
+                "type":"permission_error", "code":"chatpass_v2_scope_not_authorized",
+                "param":"model", "message":"Permission denied.", "detail":ACCESS
+            }}));
+        let lines = format!(
+            "{SENT}http status: 403\nerror class: SignInEnded\n\
+            error type: permission_error\nerror code: chatpass_v2_scope_not_authorized\n\
+            error param: model\nerror message: Permission denied.\nrequest id: req-123\n"
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_redacts_a_bad_request_before_cutting_the_message() {
+        let key = format!("sk-proj-{}", "x".repeat(36));
+        let message = format!(
+            "Bad\r\n\u{1b} input {ACCESS} {EMAIL} first {key} Reply with OK. {}{REFRESH}",
+            "é".repeat(310)
+        );
+        let answer = ResponseTemplate::new(400)
+            .insert_header("x-request-id", ACCESS)
+            .set_body_json(json!({"error": {
+                "type":REFRESH, "code":"unsupported_parameter", "param":"reasoning.effort",
+                "message":message
+            }}));
+        let start = "Bad input [redacted: chatgpt access token] [redacted: ChatGPT email] \
+            [redacted] [redacted: openai_api_key] [redacted: probe prompt] ";
+        let tail = "é".repeat(300 - start.chars().count());
+        let lines = format!(
+            "{SENT}http status: 400\nerror class: Invalid\nerror code: unsupported_parameter\n\
+            error param: reasoning.effort\nerror message: {start}{tail}\n"
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_ignores_unrelated_json_and_suppresses_echoed_credentials() {
+        for (body, extra) in [
+            (
+                json!({"type":"message","message":"private reply","model":ACCESS}),
+                "",
+            ),
+            (
+                json!({"error":{"message":"Bearer\tprivate header"}}),
+                "error message: [redacted]\n",
+            ),
+            (
+                json!({"error":{"message":format!("Authorization: Bearer {ACCESS}")}}),
+                "error message: [redacted]\n",
+            ),
+            (
+                json!({"detail":"Bad fake-access-\n1 parameter."}),
+                "error message: Bad [redacted: chatgpt access token] parameter.\n",
+            ),
+        ] {
+            let answer = ResponseTemplate::new(400)
+                .insert_header("x-request-id", "Authorization:private")
+                .set_body_json(body);
+            let lines = format!("{SENT}http status: 400\nerror class: Invalid\n{extra}");
+            check_diagnostic(Some(answer), Err("request"), &lines).await;
+        }
+    }
+
+    fn probe_stream(events: &[Value]) -> ResponseTemplate {
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+
+    #[tokio::test]
+    async fn the_probe_names_distinct_events_but_no_text_from_a_cut_stream() {
+        let delta = json!({"type":"response.output_text.delta","delta":"private reply"});
+        let answer = probe_stream(&[
+            json!({"type":"response.created","response":{"model":"luna-snapshot"}}),
+            delta.clone(),
+            delta,
+        ])
+        .insert_header("x-request-id", "req-stream");
+        let lines = format!(
+            "response model: luna-snapshot\n{SENT}http status: 200\nerror class: Dropped\n\
+            request id: req-stream\nstream events seen: response.created, response.output_text.delta\n"
+        );
+        check_diagnostic(Some(answer), Err("response"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_distinguishes_a_connect_failure_from_the_model_list_response() {
+        check_diagnostic(
+            None,
+            Err("request"),
+            &format!("{SENT}http status: no response (connect)\nerror class: Dropped\n"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_reports_stream_errors_and_only_the_model_on_success() {
+        let failed = json!({"type":"response.failed","response":{
+            "model":"luna-snapshot","error":{
+                "type":"server_error","code":"server_error","message":format!("Unavailable\n {REFRESH}")
+            }
+        }});
+        let lines = format!(
+            "response model: luna-snapshot\n{SENT}http status: 200\nerror class: Overloaded\n\
+            stream events seen: response.failed\nstream error: type=server_error code=server_error \
+            message=Unavailable [redacted: chatgpt refresh token]\n"
+        );
+        check_diagnostic(Some(probe_stream(&[failed])), Err("response"), &lines).await;
+        let error = json!({"type":"error","code":"rate_limit_exceeded","message":"Slow down."});
+        let lines = format!(
+            "{SENT}http status: 200\nerror class: RateLimited\nstream events seen: error\n\
+            stream error: code=rate_limit_exceeded message=Slow down.\n"
+        );
+        check_diagnostic(Some(probe_stream(&[error])), Err("response"), &lines).await;
+        let incomplete = json!({"type":"response.incomplete","response":{"model":"first"}});
+        let lines = format!("{SENT}http status: 200\nstream events seen: response.incomplete\n");
+        check_diagnostic(
+            Some(probe_stream(&[incomplete])),
+            Err("incomplete response"),
+            &lines,
+        )
+        .await;
+        let done = json!({"type":"response.completed","response":{
+            "usage":{},"model":"luna-snapshot","output_text":"private reply"
+        }});
+        check_diagnostic(
+            Some(probe_stream(&[done])),
+            Ok(()),
+            "response model: luna-snapshot\n",
+        )
+        .await;
     }
 
     #[test]
@@ -2809,11 +3056,11 @@ mod tests {
         let (started, mut ready) = oneshot::channel();
         let work = async {
             started.send(()).unwrap();
-            std::future::pending::<Result<(), ()>>().await
+            std::future::pending::<Result<(), fusor_provider::ProviderError>>().await
         };
         let mut interrupt = async |_| (&mut ready).await.unwrap();
         assert_eq!(
-            step("request", work, &mut interrupt).await,
+            Probe::default().step("request", work, &mut interrupt).await,
             Err("interrupted")
         );
     }
@@ -2908,25 +3155,84 @@ mod tests {
 
     type Stage = Result<(), &'static str>;
 
+    const PROBE_PROMPT: &str = "Reply with OK.";
+
+    // Use the final scanner snapshot, including any tokens rotated while
+    // draining. Keep short account identifiers too: the scanner skips them.
+    struct ProbeText<'a> {
+        scanner: &'a Scanner,
+        private: [&'a str; 2],
+    }
+
+    impl<'a> ProbeText<'a> {
+        fn new(scanner: &'a Scanner, grant: &'a SignedIn) -> Self {
+            // Learning the prompt before sending would trip the request backstop.
+            scanner.learn("probe prompt", PROBE_PROMPT);
+            if let Some(email) = &grant.email {
+                scanner.learn("ChatGPT email", email);
+            }
+            Self {
+                scanner,
+                private: [grant.email.as_deref().unwrap_or(""), &grant.sub],
+            }
+        }
+
+        fn safe(&self, s: &str) -> bool {
+            (1..=128).contains(&s.len())
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._:[]".contains(&b))
+                && !s.to_ascii_lowercase().contains("authorization:")
+                && !self.private.iter().any(|p| !p.is_empty() && s.contains(p))
+                && self.scanner.scan(s).is_empty()
+        }
+
+        fn message(&self, raw: &str) -> String {
+            // Removing controls can join pieces of a secret. Scan on both
+            // sides of that operation and truncate only the redacted text.
+            let mut text = self.scanner.redact(raw).text;
+            text.retain(|c| !c.is_control());
+            let mut text = self.scanner.redact(&text).text;
+            for value in self.private {
+                if !value.is_empty() {
+                    text = text.replace(value, "[redacted]");
+                }
+            }
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("authorization:") || lower.contains("bearer") || text.contains('@') {
+                return "[redacted]".to_owned();
+            }
+            fusor_tui::ask::shown_safely(&text)
+                .chars()
+                .take(300)
+                .collect()
+        }
+    }
+
     #[derive(Default)]
     struct Probe {
         facts: fusor_provider::PlanFacts,
         slugs: Vec<String>,
-    }
-
-    async fn step<T, E>(
-        stage: &'static str,
-        work: impl Future<Output = Result<T, E>>,
-        interrupt: &mut impl AsyncFnMut(&'static str),
-    ) -> Result<T, &'static str> {
-        tokio::select! {
-            biased;
-            _ = interrupt(stage) => Err("interrupted"),
-            result = work => result.map_err(|_| stage),
-        }
+        class: Option<fusor_protocol::ErrorClass>,
+        failed_after: Option<Duration>,
     }
 
     impl Probe {
+        async fn step<T>(
+            &mut self,
+            stage: &'static str,
+            work: impl Future<Output = Result<T, fusor_provider::ProviderError>>,
+            interrupt: &mut impl AsyncFnMut(&'static str),
+        ) -> Result<T, &'static str> {
+            tokio::select! {
+                biased;
+                _ = interrupt(stage) => Err("interrupted"),
+                result = work => result.map_err(|error| {
+                    self.class = Some(error.class);
+                    stage
+                }),
+            }
+        }
+
         fn sidekick(&self) -> Option<&String> {
             self.slugs.iter().find(|s| *s == SIDEKICK)
         }
@@ -2939,8 +3245,12 @@ mod tests {
         ) -> Stage {
             use fusor_protocol::{CacheIntent, ContentBlock, Effort, Message, Role};
 
+            let mut started = None;
             let (result, facts) = fusor_provider::observe_plan(async {
-                let Some(ids) = step("model list", provider.check(), &mut interrupt).await? else {
+                let Some(ids) = self
+                    .step("model list", provider.check(), &mut interrupt)
+                    .await?
+                else {
                     return Err("model list");
                 };
                 self.slugs = ids
@@ -2961,7 +3271,7 @@ mod tests {
                     messages: vec![Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
-                            text: "Reply with OK.".into(),
+                            text: PROBE_PROMPT.into(),
                             extra: Default::default(),
                         }],
                     }],
@@ -2972,7 +3282,10 @@ mod tests {
                     cache_intent: CacheIntent::Short,
                     session_key: None,
                 };
-                let mut stream = step("request", provider.stream(&request), &mut interrupt).await?;
+                started = Some(std::time::Instant::now());
+                let mut stream = self
+                    .step("request", provider.stream(&request), &mut interrupt)
+                    .await?;
                 let consume = async {
                     while let Some(event) =
                         std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await
@@ -2981,19 +3294,21 @@ mod tests {
                     }
                     Ok::<(), fusor_provider::ProviderError>(())
                 };
-                step("response", consume, &mut interrupt).await
+                self.step("response", consume, &mut interrupt).await
             })
             .await;
             self.facts = facts;
-            result?;
-            if self.sidekick().is_some() && facts.completed_usage.is_none() {
-                return Err("incomplete response");
+            if let Some(started) = started
+                && result != Err("interrupted")
+                && self.facts.completed_usage.is_none()
+            {
+                self.failed_after = Some(started.elapsed());
+                return result.and(Err("incomplete response"));
             }
-            Ok(())
+            result
         }
 
-        // No identity, reply, request URL, headers or error text enters this writer.
-        fn report(&self, email: bool, verification: bool) -> String {
+        fn summary(&self, email: bool, verification: bool) -> String {
             let mut claims = vec!["iss", "aud", "exp", "nonce", "sub"];
             claims.extend(email.then_some("email"));
             claims.extend(verification.then_some("email_verified"));
@@ -3015,6 +3330,85 @@ mod tests {
                 default sidekick listed: {sidekick}\nusage on completed response: {usage}\n",
                 claims.join(", ")
             )
+        }
+
+        // Only after cleanup, when the scanner also knows any rotated tokens.
+        fn report(&mut self, scanner: &Scanner, grant: &SignedIn) -> String {
+            use fusor_protocol::ErrorClass;
+
+            let text = ProbeText::new(scanner, grant);
+            self.slugs.retain(|s| text.safe(s));
+            let mut report = self.summary(grant.email_present, grant.email_verified.is_some());
+            let facts = &self.facts;
+            let mut line = |label: &str, value: &str| {
+                if !value.is_empty() {
+                    report.push_str(&format!("{label}: {value}\n"));
+                }
+            };
+            let identifier = |s: &&str| text.safe(s);
+            if let Some(model) = facts.response_model.as_deref().filter(identifier) {
+                line("response model", model);
+            }
+            let Some(elapsed) = self.failed_after else {
+                return report;
+            };
+            if let Some(sent) = &facts.sent_to {
+                line("request sent to", sent);
+            }
+            if let Some(model) = facts.request_model.as_deref().filter(identifier) {
+                line("request model", model);
+            }
+            line("request fields", &facts.fields.join(", "));
+            match facts.http {
+                Some(Ok(status)) => line("http status", &status.to_string()),
+                Some(Err(reason)) => line("http status", &format!("no response ({reason})")),
+                None => {}
+            }
+            if let Some(class) = &self.class {
+                match class {
+                    ErrorClass::RateLimited { .. } => line("error class", "RateLimited"),
+                    _ => line("error class", &format!("{class:?}")),
+                }
+            }
+            if let Some(error) = &facts.error {
+                for (label, value) in [
+                    ("error type", &error.kind),
+                    ("error code", &error.code),
+                    ("error param", &error.param),
+                ] {
+                    if let Some(s) = value.as_deref().filter(identifier) {
+                        line(label, s);
+                    }
+                }
+                if let Some(raw) = &error.message {
+                    line("error message", &text.message(raw));
+                }
+            }
+            if let Some(id) = facts.request_id.as_deref().filter(identifier) {
+                line("request id", id);
+            }
+            let events: Vec<_> = facts
+                .events
+                .iter()
+                .map(String::as_str)
+                .filter(identifier)
+                .collect();
+            line("stream events seen", &events.join(", "));
+            if let Some(error) = &facts.stream_error {
+                let mut parts = Vec::new();
+                if let Some(kind) = error.kind.as_deref().filter(identifier) {
+                    parts.push(format!("type={kind}"));
+                }
+                if let Some(code) = error.code.as_deref().filter(identifier) {
+                    parts.push(format!("code={code}"));
+                }
+                if let Some(raw) = &error.message {
+                    parts.push(format!("message={}", text.message(raw)));
+                }
+                line("stream error", &parts.join(" "));
+            }
+            line("elapsed", &format!("{}s", elapsed.as_secs()));
+            report
         }
     }
 
@@ -3160,8 +3554,7 @@ mod tests {
             revoked.map_err(|_| "sign-out")?;
             closed.map_err(|_| "remove temporary home")?;
             drain?;
-            probe.slugs.retain(|s| self.scanner.scan(s).is_empty());
-            let report = probe.report(grant.email_present, grant.email_verified.is_some());
+            let report = probe.report(&self.scanner, &grant);
             output(&report).map_err(|_| "report")?;
             result
         }
