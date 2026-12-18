@@ -857,7 +857,7 @@ impl Provider for Router {
     }
 
     /// The lead's access. The method has no request to route by, so it answers for the
-    /// lead, the role the session is launched as; every caller passes two metered fakes.
+    /// lead, the role the session is launched as. Both fakes use the same access.
     fn access(&self) -> fusor_provider::Access {
         self.lead.access()
     }
@@ -1138,6 +1138,7 @@ pub(crate) async fn delegating_at(
     let l = TuiLaunch {
         deps,
         cfg: lead_cfg(true),
+        plan_hooks: None,
         providers: crate::tests::no_providers(),
         requests: Some(requests),
         sup: Some(sup.clone()),
@@ -1523,6 +1524,83 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     c.send("thanks");
     c.idle().await;
     assert!(panel_row(&mut c, "t1").is_none(), "{}", c.screen());
+    c.quit().await;
+}
+
+#[cfg(debug_assertions)]
+async fn stopped_sidekick(
+    fx: &Fx,
+    retry: bool,
+) -> (
+    crate::Chat<ratatui::backend::TestBackend>,
+    Arc<Supervisor>,
+    Arc<HeldProvider>,
+) {
+    use crate::tests::limit;
+    let b = brief(TaskKind::Query, "read the file", &[]);
+    let mut script = delegate(&b);
+    script.push(end("Checking files\nI can carry on."));
+    if retry {
+        let start = json!({"action":"start","step":"s2","brief":b});
+        let add = json!({"action":"add","text":"check again"});
+        script.push(call("p2", "Plan", add));
+        script.push(call("d2", "Delegate", start));
+    }
+    script.extend([end("waiting"), end("done")]);
+    let lead = Arc::new(HeldProvider::new(script));
+    // The supervisor's router reports one access. Give the lead its own metered
+    // client and let only the sidekick use the router, on the plan.
+    let side = Arc::new(FakeProvider::new(vec![limit(), limit()]).on_plan());
+    let (mut l, sup) = delegating(fx, side.clone(), side, None).await;
+    l.deps.provider = lead.clone();
+    let mut c = crate::tests::chat_sized(l, 140, 30);
+    lead.release();
+    lead.release();
+    c.send("check the files");
+    c.pump_until(|c| {
+        has(&c.committed(), "Checking files")
+            && panel_row(c, "t1").is_some_and(|r| r.contains("paused: ChatGPT plan limit reached"))
+            && c.live_region().contains("Tab: [b]uy more usage")
+    })
+    .await;
+    (c, sup, lead)
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_stopped_on_the_plan_raises_the_row_through_the_poll() {
+    let fx = fixture();
+    let (mut c, _sup, lead) = stopped_sidekick(&fx, false).await;
+    lead.release();
+    lead.release();
+    c.pump_until(|c| has(&c.committed(), "I can carry on."))
+        .await;
+    assert!(c.live_region().contains("Tab: [b]uy more usage"));
+    c.quit().await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn after_buying_usage_delegation_reopens_and_a_second_limit_prompts_again() {
+    let fx = fixture();
+    let (mut c, sup, lead) = stopped_sidekick(&fx, true).await;
+    assert!(!sup.plan_stops().closed.is_empty());
+    for code in [KeyCode::Tab, KeyCode::Char('b'), KeyCode::Char('t')] {
+        c.app.pause();
+        c.on_event(key(code));
+    }
+    assert!(sup.plan_stops().closed.is_empty());
+    assert!(c.app.plan_prompt.row().is_none());
+    for _ in 0..5 {
+        lead.release();
+    }
+    c.pump_until(|c| {
+        panel_row(c, "t2").is_some_and(|r| r.contains("paused: ChatGPT plan limit reached"))
+            && c.live_region().contains("Tab: [b]uy more usage")
+    })
+    .await;
+    assert_eq!(sup.plan_stops().seq, 2);
+    assert!(panel_row(&mut c, "t1").unwrap().contains("paused:"));
     c.quit().await;
 }
 

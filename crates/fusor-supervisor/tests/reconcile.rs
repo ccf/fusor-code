@@ -30,6 +30,29 @@ use fusor_tools::LocalExec;
 use fusor_tools::reap::{self, TaskMark};
 use serde_json::json;
 
+#[test]
+fn lead_plan_records_do_not_require_a_supervisor() {
+    use fusor_protocol::journal::{PlanAnswer, PlanCause};
+    let cause = PlanCause::PlanLimit;
+    let record = |entry| fusor_store::JournalRecord {
+        seq: 1,
+        ts: fusor_protocol::Timestamp::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        entry,
+    };
+    let stopped = |tasks| record(JournalEntry::PlanAccessStopped { cause, tasks });
+    let mode = "default".into();
+    let answer = PlanAnswer::NotNow;
+    let mut log = vec![
+        record(JournalEntry::ModeChanged { mode }),
+        stopped(vec![]),
+        record(JournalEntry::PlanAccessAnswer { cause, answer }),
+    ];
+    assert!(!reconcile::has_supervisor_records(&log));
+    log.push(stopped(vec![TaskId(1)]));
+    assert!(reconcile::has_supervisor_records(&log));
+}
+
 // ---- helpers ----
 
 /// A file's identity as `TaskMark::id` gives it: macOS reports a vnode's device as 32 bits.
