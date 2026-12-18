@@ -5,6 +5,8 @@
 
 #[path = "terminal/models.rs"]
 mod models;
+#[path = "terminal/picture.rs"]
+mod picture;
 #[path = "terminal/trust.rs"]
 mod trust;
 
@@ -944,6 +946,20 @@ fn the_banner_precedes_a_replayed_transcript_and_skips_the_picker() {
     }
 }
 
+/// The wordmark and the tagline as the README's startup picture ends on them: the first
+/// eight rows of the last frame of `docs/assets/fusor-startup.svg`, read back from what
+/// it draws, with the indent removed.
+fn pictured_logo() -> String {
+    let readme = include_str!("../../../README.md");
+    assert!(readme.contains(r#"<img src="docs/assets/fusor-startup.svg""#));
+    let rows = picture::resting_rows(include_str!("../../../docs/assets/fusor-startup.svg"));
+    assert!(rows[0].trim().starts_with('█'), "{}", rows[0]);
+    assert!(rows[6].is_empty(), "{}", rows[6]);
+    assert_eq!(rows[7].trim(), TAGLINE);
+    let rows = rows[..8].iter().map(|row| row.trim());
+    rows.collect::<Vec<_>>().join("\n")
+}
+
 #[test]
 fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
     let home = banner_home_with_session("animated");
@@ -951,16 +967,13 @@ fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
     rig.assert_animated_first_frame();
     rig.wait_for_resting_banner();
     let history = rig.screen_with_history();
-    let (_, logo) = include_str!("../../../README.md")
-        .split_once("```text\n")
-        .unwrap();
-    let (logo, _) = logo.split_once("\n```").unwrap();
+    let logo = pictured_logo();
     let plain = history
         .lines()
         .map(str::trim)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(plain.contains(logo), "{history}");
+    assert!(plain.contains(&logo), "{history}");
     let mut rows = history.lines();
     for text in [
         LAST_LINE,

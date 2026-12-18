@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 24 880 382" width="880" height="382" role="img" aria-labelledby="title desc">
+<title id="title">How Fusor works</title>
+<desc id="desc">You talk to the lead. The lead sends the sidekick a brief. The sidekick works in its own checkout. Fusor runs the brief's checks again in a fresh checkout and gives the lead the report, the check results and the diff. When the lead accepts, the work merges and becomes a landing, which is landed in your working tree or held for you.</desc>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif;text-anchor:middle}.t{font-size:16px;font-weight:600;fill:#1f2328}.s{font-size:13px;fill:#59636e}.o{font-size:10.5px;font-weight:600;letter-spacing:1.4px}.l{fill:none;stroke:#8c959f;stroke-width:1.5}rect{stroke-width:1.5}</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1.5 8.5 5 1 8.5" fill="none" stroke="#8c959f" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></marker></defs>
+<rect x="24" y="44" width="112" height="84" rx="10" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="80" y="91" class="t">You</text>
+<rect x="216" y="44" width="240" height="84" rx="10" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="336" y="73" class="t">Lead</text>
+<text x="336" y="92" class="s">frontier model</text>
+<text x="336" y="109" class="s">plans, delegates, reviews</text>
+<rect x="616" y="44" width="240" height="84" rx="10" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="736" y="73" class="t">Sidekick</text>
+<text x="736" y="92" class="s">cheaper model</text>
+<text x="736" y="109" class="s">one task, in its own checkout</text>
+<path d="M142 86H210" class="l" marker-end="url(#a)" marker-start="url(#a)"/>
+<path d="M462 86H610" class="l" marker-end="url(#a)"/>
+<text x="536" y="76" class="s" style="text-anchor:middle">brief</text>
+<path d="M736 134V198" class="l" marker-end="url(#a)"/>
+<text x="724" y="171" class="s" style="text-anchor:end">report and changes</text>
+<rect x="596" y="204" width="260" height="84" rx="10" fill="#ddf4ff" stroke="#0969da"/>
+<text x="726" y="229" class="o" fill="#0969da">FUSOR</text>
+<text x="726" y="249" class="t">Runs the checks again</text>
+<text x="726" y="268" class="s">the brief's commands, fresh checkout</text>
+<path d="M590 246H376V134" class="l" marker-end="url(#a)"/>
+<text x="483" y="236" class="s" style="text-anchor:middle">report, check results, diff</text>
+<path d="M296 134V296" class="l" marker-end="url(#a)"/>
+<text x="284" y="219" class="s" style="text-anchor:end">accepts</text>
+<rect x="176" y="302" width="240" height="84" rx="10" fill="#ddf4ff" stroke="#0969da"/>
+<text x="296" y="327" class="o" fill="#0969da">FUSOR</text>
+<text x="296" y="347" class="t">Landing</text>
+<text x="296" y="366" class="s">merged work, landed or held for you</text>
+<path d="M422 344H610" class="l" marker-end="url(#a)"/>
+<text x="516" y="334" class="s" style="text-anchor:middle">lands</text>
+<rect x="616" y="302" width="240" height="84" rx="10" fill="#f6f8fa" stroke="#d1d9e0"/>
+<text x="736" y="349" class="t">Your working tree</text>
+</svg>
