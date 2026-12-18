@@ -84,6 +84,28 @@ pub(crate) struct Expected<'a> {
 pub(crate) struct Claims {
     pub(crate) sub: String,
     pub(crate) email: Option<String>,
+    pub(crate) email_present: bool,
+    // None means absent. A present claim of the wrong type verifies nothing.
+    pub(crate) email_verified: Option<bool>,
+}
+
+// A display check only. Keep international addresses, but drop an empty or
+// malformed local part or domain along with text that could disguise the address.
+fn display_email(address: &str) -> bool {
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    address.chars().count() <= MAX_EMAIL
+        && displays_plainly(address)
+        && !local.contains(char::is_whitespace)
+        && !local.contains(['(', ')', '<', '>', '[', ']', ':', ';', ',', '\\', '"'])
+        && local.split('.').all(|part| !part.is_empty())
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|ch| ch.is_alphanumeric() || ch == '-')
+        })
 }
 
 #[derive(Debug, PartialEq)]
@@ -179,11 +201,13 @@ pub(crate) fn verify(
     let sub = text("sub")
         .filter(|s| (1..=MAX_SUBJECT).contains(&s.len()) && displays_plainly(s))
         .ok_or(Subject)?;
-    // The email is unconfirmed and for display only, so a doubtful one is dropped.
-    let email = text("email").filter(|s| s.chars().count() <= MAX_EMAIL && displays_plainly(s));
     Ok(Claims {
         sub: sub.to_owned(),
-        email: email.map(str::to_owned),
+        email: text("email")
+            .filter(|s| display_email(s))
+            .map(str::to_owned),
+        email_present: claims.contains_key("email"),
+        email_verified: claims.get("email_verified").map(|v| v == true),
     })
 }
 
@@ -342,7 +366,11 @@ mod tests {
             assert_eq!(email(claims.clone()), None, "{}", hidden.escape_unicode());
         }
         claims["email"] = json!("é".repeat(254));
-        assert_eq!(email(claims), Some("é".repeat(254)));
+        assert_eq!(email(claims.clone()), None);
+        let address = format!("{}@example.test", "é".repeat(241));
+        assert_eq!(address.chars().count(), 254);
+        claims["email"] = json!(address);
+        assert_eq!(email(claims), Some(address));
     }
 
     #[tokio::test]
