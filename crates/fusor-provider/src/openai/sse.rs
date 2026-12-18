@@ -146,11 +146,19 @@ impl Accumulator {
     fn handle(
         &mut self,
         data: &str,
+        #[cfg(feature = "test-util")] name: Option<String>,
         out: &mut VecDeque<Result<StreamEvent, ProviderError>>,
     ) -> Result<bool, ProviderError> {
+        // Neither marker finishes a plan response. EOF still means Dropped.
+        if self.wire == Wire::Plan && matches!(data, "" | "[DONE]") {
+            return Ok(false);
+        }
         let mut event: Value = serde_json::from_str(data).map_err(|e| match self.wire {
             Wire::Key => invalid(format!("malformed stream event: {e}")),
-            Wire::Plan => invalid(plan::INVALID_EVENT),
+            Wire::Plan => {
+                crate::provider::observe!(invalid_event(name, data));
+                invalid(plan::INVALID_EVENT)
+            }
         })?;
         #[cfg(feature = "test-util")]
         if self.wire == Wire::Plan {
@@ -255,7 +263,12 @@ where
                 Some(Ok(chunk)) => match st.decoder.push(chunk.as_ref()) {
                     Ok(datas) => {
                         for data in datas {
-                            match st.acc.handle(&data, &mut st.queue) {
+                            match st.acc.handle(
+                                &data,
+                                #[cfg(feature = "test-util")]
+                                st.decoder.names.pop_front().flatten(),
+                                &mut st.queue,
+                            ) {
                                 Ok(false) => {}
                                 Ok(true) => {
                                     st.over = true;
@@ -268,7 +281,13 @@ where
                             }
                         }
                     }
-                    Err(e) => st.fail(e),
+                    Err(e) => {
+                        #[cfg(feature = "test-util")]
+                        if st.acc.wire == Wire::Plan {
+                            crate::provider::observe!(invalid_utf8());
+                        }
+                        st.fail(e);
+                    }
                 },
                 Some(Err(e)) => st.fail(match st.acc.wire {
                     Wire::Key => error(ErrorClass::Dropped, format!("stream interrupted: {e}")),
@@ -302,6 +321,42 @@ mod tests {
 
     fn sse(events: &[&str]) -> String {
         events.iter().map(|d| format!("data: {d}\n\n")).collect()
+    }
+
+    async fn run_plan(data: &[&str]) -> Vec<Result<StreamEvent, ProviderError>> {
+        let input = stream::iter([Ok::<_, String>(sse(data))]);
+        events(input, RequestCache::provider_decided(), Wire::Plan)
+            .collect()
+            .await
+    }
+
+    #[tokio::test]
+    async fn plan_stream_skips_empty_data_and_done_around_completion() {
+        let delta = r#"{"type":"response.output_text.delta","delta":"Hi"}"#;
+        let end = r#"{"type":"response.completed","response":{"status":"completed"}}"#;
+        for marker in ["", "[DONE]"] {
+            let got = run_plan(&[delta, marker, end, "[DONE]"]).await;
+            assert!(matches!(
+                got.as_slice(),
+                [Ok(StreamEvent::TextDelta(s)), Ok(StreamEvent::Done { .. })] if s == "Hi"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_stream_ending_with_only_a_marker_is_dropped() {
+        for marker in ["[DONE]", ""] {
+            let got = run_plan(&[marker]).await;
+            assert!(matches!(got.as_slice(), [Err(e)] if e.class == ErrorClass::Dropped));
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_stream_rejects_other_non_json_data() {
+        for data in ["not JSON", " ", " [DONE]", "[DONE] ", "[done]"] {
+            let got = run_plan(&[data]).await;
+            assert_eq!(got, [Err(invalid(plan::INVALID_EVENT))]);
+        }
     }
 
     #[tokio::test]

@@ -2739,7 +2739,8 @@ mod tests {
         }
     }
 
-    const SENT: &str = "request sent to: POST /v1/responses\n\
+    const SENT: &str = "request accept: text/event-stream\n\
+        request sent to: POST /v1/responses\n\
         request model: gpt-6-luna\n\
         request fields: include, input, instructions, model, reasoning, store, stream, tools\n";
 
@@ -2922,6 +2923,201 @@ mod tests {
         ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
     }
 
+    const INVALID_200: &str = "http status: 200\nerror class: Invalid\n";
+
+    #[tokio::test]
+    async fn the_probe_describes_a_complete_json_response_without_its_output() {
+        let body = json!({
+            "object":"response", "status":"completed", "model":"luna-snapshot",
+            "id":ACCESS, "error":null, "usage":{"output_tokens":2},
+            "output":[{"type":"message","content":[{"type":"output_text","text":"private reply"}]}]
+        });
+        let answer = ResponseTemplate::new(200)
+            .insert_header("x-private", "private header")
+            .set_body_json(&body);
+        let lines = format!(
+            "response model: luna-snapshot\n{SENT}{INVALID_200}response content-type: application/json\n\
+            invalid at: content type\nbody bytes: {}\n\
+            body keys: error, id, model, object, output, status, usage\n\
+            body object: response\nbody status: completed\n",
+            body.to_string().len()
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_distinguishes_an_empty_object_from_other_json() {
+        for (body, shape) in [
+            (json!({}), "body keys: none"),
+            (json!(["private reply", ACCESS]), "body JSON: non-object"),
+            (
+                json!({"code":"unknown", "message":"private reply"}),
+                "body keys: code, message",
+            ),
+        ] {
+            let answer = ResponseTemplate::new(200).set_body_json(&body);
+            let lines = format!(
+                "{SENT}{INVALID_200}response content-type: application/json\n\
+                invalid at: content type\nbody bytes: {}\n{shape}\n",
+                body.to_string().len()
+            );
+            check_diagnostic(Some(answer), Err("request"), &lines).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_probe_recognises_sse_without_a_content_type() {
+        let body = "event: creation\r\ndata: {\"type\":\"response.created\",\r\n\
+            data: \"text\":\"private reply\"}\r\n\r\nevent: later\ndata: {}\n\n";
+        let answer = ResponseTemplate::new(200).set_body_bytes(body);
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: none\ninvalid at: content type\n\
+            body bytes: {}\nbody looks like HTML: no\nbody looks like SSE: yes\n\
+            SSE event: creation\nSSE data type: response.created\n",
+            body.len()
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+
+        let body = "data: {\"type\":\"response.created\"}";
+        let answer = ResponseTemplate::new(200)
+            .insert_header("content-type", "")
+            .set_body_bytes(body);
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: none\ninvalid at: content type\n\
+            body bytes: {}\nbody looks like HTML: no\nbody looks like SSE: yes\n\
+            SSE data type: response.created\n",
+            body.len()
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_reports_a_done_sentinel_without_completion_as_dropped() {
+        let answer =
+            ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n", "text/event-stream");
+        let lines = format!("{SENT}http status: 200\nerror class: Dropped\n");
+        check_diagnostic(Some(answer), Err("response"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_identifies_unreadable_event_data_before_any_json() {
+        let answer = ResponseTemplate::new(200)
+            .insert_header("content-encoding", "identity")
+            .insert_header("transfer-encoding", "chunked")
+            .set_body_raw(
+                "event: notice\ndata: not-json\n\n",
+                "text/event-stream; charset=utf-8",
+            );
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: text/event-stream; charset=utf-8\n\
+            response content-encoding: identity\ntransfer-encoding: chunked\n\
+            invalid at: event data\nSSE event: notice\nevent data bytes: 8\n\
+            event data starts with {{: no\n"
+        );
+        check_diagnostic(Some(answer), Err("response"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_never_echoes_unreadable_event_data() {
+        let data = format!("{{private reply é {ACCESS} {EMAIL}");
+        let answer = ResponseTemplate::new(200)
+            .set_body_raw(format!("data: {data}\n\n"), "text/event-stream");
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: text/event-stream\n\
+            invalid at: event data\nevent data bytes: {}\nevent data starts with {{: yes\n",
+            data.len()
+        );
+        check_diagnostic(Some(answer), Err("response"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_recognises_html_without_printing_it() {
+        let body = "<!DOCTYPE html><html>private reply</html>";
+        let answer = ResponseTemplate::new(200).set_body_raw(body, "text/html");
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: text/html\ninvalid at: content type\n\
+            body bytes: {}\nbody looks like HTML: yes\nbody looks like SSE: no\n",
+            body.len()
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_distinguishes_invalid_utf8_from_invalid_json() {
+        let answer = ResponseTemplate::new(200)
+            .insert_header("content-encoding", "gzip")
+            .set_body_raw(b"\x1f\x8b\xff\n".to_vec(), "text/event-stream");
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: text/event-stream\n\
+            response content-encoding: gzip\ninvalid at: stream UTF-8\n"
+        );
+        check_diagnostic(Some(answer), Err("response"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_scrubs_headers_and_json_fields_on_an_unexpected_200() {
+        let body = json!({
+            "object":ACCESS, "status":REFRESH, "model":ACCESS, (ACCESS):"private reply",
+            "error":{"type":"invalid_request_error", "code":"bad_parameter", "param":"input",
+                     "message":format!("Bad {ACCESS} for {EMAIL}")},
+            "message":"private reply"
+        });
+        let answer = ResponseTemplate::new(200)
+            .insert_header("content-encoding", REFRESH)
+            .insert_header("transfer-encoding", format!("{ACCESS}, chunked"))
+            .insert_header("x-request-id", "private header")
+            .set_body_raw(
+                body.to_string(),
+                &format!("application/json; name={ACCESS}"),
+            );
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: application/json; name=[redacted: chatgpt access token]\n\
+            response content-encoding: [redacted: chatgpt refresh token]\n\
+            transfer-encoding: [redacted: chatgpt access token], chunked\ninvalid at: content type\n\
+            body bytes: {}\nbody keys: error, [redacted], message, model, object, status\n\
+            body object: [redacted]\nbody status: [redacted]\n\
+            error type: invalid_request_error\nerror code: bad_parameter\nerror param: input\n\
+            error message: Bad [redacted: chatgpt access token] for [redacted: ChatGPT email]\n",
+            body.to_string().len()
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_scrubs_sse_names_even_after_an_empty_event() {
+        let body = format!("event: {ACCESS}\ndata: {{\"type\":\"{REFRESH}\"}}\n\n");
+        let answer = ResponseTemplate::new(200).set_body_bytes(body.as_bytes());
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: none\ninvalid at: content type\n\
+            body bytes: {}\nbody looks like HTML: no\nbody looks like SSE: yes\n\
+            SSE event: [redacted]\nSSE data type: [redacted]\n",
+            body.len()
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+
+        let body = format!(
+            "event: earlier\ndata: {{}}\n\nevent: empty\ndata:\n\nevent: {ACCESS}\ndata: private reply\n\n"
+        );
+        let answer = ResponseTemplate::new(200).set_body_raw(body, "text/event-stream");
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: text/event-stream\n\
+            invalid at: event data\nSSE event: [redacted]\nevent data bytes: 13\n\
+            event data starts with {{: no\n"
+        );
+        check_diagnostic(Some(answer), Err("response"), &lines).await;
+    }
+
+    #[tokio::test]
+    async fn the_probe_limits_an_unexpected_body_to_64_kib() {
+        let body = format!("{}{}", " ".repeat(65536), json!({"object":"response"}));
+        let answer = ResponseTemplate::new(200).set_body_raw(body, "application/json");
+        let lines = format!(
+            "{SENT}{INVALID_200}response content-type: application/json\ninvalid at: content type\n\
+            body bytes: 65536 (limit reached)\nbody looks like HTML: no\nbody looks like SSE: no\n"
+        );
+        check_diagnostic(Some(answer), Err("request"), &lines).await;
+    }
+
     #[tokio::test]
     async fn the_probe_names_distinct_events_but_no_text_from_a_cut_stream() {
         let delta = json!({"type":"response.output_text.delta","delta":"private reply"});
@@ -2949,7 +3145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_probe_reports_stream_errors_and_only_the_model_on_success() {
+    async fn the_probe_reports_stream_errors_and_the_model_and_accept_on_success() {
         let failed = json!({"type":"response.failed","response":{
             "model":"luna-snapshot","error":{
                 "type":"server_error","code":"server_error","message":format!("Unavailable\n {REFRESH}")
@@ -2981,7 +3177,7 @@ mod tests {
         check_diagnostic(
             Some(probe_stream(&[done])),
             Ok(()),
-            "response model: luna-snapshot\n",
+            "response model: luna-snapshot\nrequest accept: text/event-stream\n",
         )
         .await;
     }
@@ -3113,7 +3309,13 @@ mod tests {
             let mut reported = false;
             let report = |text: &str| {
                 assert!(!path.exists());
-                assert_eq!(text.lines().count(), 5);
+                let summary = if matches!(stop, "response" | "finish") {
+                    text.strip_suffix("request accept: text/event-stream\n")
+                        .expect("the inference request went out")
+                } else {
+                    text
+                };
+                assert_eq!(summary.lines().count(), 5);
                 reported = true;
                 Ok(())
             };
@@ -3173,6 +3375,10 @@ mod tests {
                 && !s.to_ascii_lowercase().contains("authorization:")
                 && !self.private.iter().any(|p| !p.is_empty() && s.contains(p))
                 && self.scanner.scan(s).is_empty()
+        }
+
+        fn identifier<'s>(&self, s: &'s str) -> &'s str {
+            if self.safe(s) { s } else { "[redacted]" }
         }
 
         fn message(&self, raw: &str) -> String {
@@ -3321,6 +3527,86 @@ mod tests {
             )
         }
 
+        fn unreadable(
+            &self,
+            invalid: &fusor_provider::PlanInvalid,
+            text: &ProbeText<'_>,
+            mut line: impl FnMut(&str, &str),
+        ) {
+            use fusor_provider::{PlanBody, PlanInvalid};
+
+            let facts = &self.facts;
+            let yes = |flag| if flag { "yes" } else { "no" };
+            let content_type = facts.content_type.as_deref().unwrap_or("none");
+            line("response content-type", &text.message(content_type));
+            if let Some(value) = &facts.content_encoding {
+                line("response content-encoding", &text.message(value));
+            }
+            if let Some(value) = &facts.transfer_encoding {
+                line("transfer-encoding", &text.message(value));
+            }
+            match invalid {
+                PlanInvalid::StreamUtf8 => line("invalid at", "stream UTF-8"),
+                PlanInvalid::EventData {
+                    name,
+                    bytes,
+                    starts_object,
+                } => {
+                    line("invalid at", "event data");
+                    if let Some(name) = name {
+                        line("SSE event", text.identifier(name));
+                    }
+                    line("event data bytes", &bytes.to_string());
+                    line("event data starts with {", yes(*starts_object));
+                }
+                PlanInvalid::ContentType {
+                    bytes,
+                    limited,
+                    body,
+                } => {
+                    line("invalid at", "content type");
+                    let suffix = if *limited { " (limit reached)" } else { "" };
+                    line("body bytes", &format!("{bytes}{suffix}"));
+                    match body {
+                        PlanBody::Object {
+                            keys,
+                            object,
+                            status,
+                        } => {
+                            let keys: Vec<_> = keys.iter().map(|k| text.identifier(k)).collect();
+                            if keys.is_empty() {
+                                line("body keys", "none");
+                            } else {
+                                line("body keys", &keys.join(", "));
+                            }
+                            if let Some(value) = object {
+                                line("body object", text.identifier(value));
+                            }
+                            if let Some(value) = status {
+                                line("body status", text.identifier(value));
+                            }
+                        }
+                        PlanBody::OtherJson => line("body JSON", "non-object"),
+                        PlanBody::Text {
+                            html,
+                            sse,
+                            event,
+                            data_type,
+                        } => {
+                            line("body looks like HTML", yes(*html));
+                            line("body looks like SSE", yes(*sse));
+                            if let Some(name) = event {
+                                line("SSE event", text.identifier(name));
+                            }
+                            if let Some(kind) = data_type {
+                                line("SSE data type", text.identifier(kind));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Only after cleanup, when the scanner also knows any rotated tokens.
         fn report(&mut self, scanner: &Scanner, grant: &SignedIn) -> String {
             use fusor_protocol::ErrorClass;
@@ -3340,6 +3626,9 @@ mod tests {
             let identifier = |s: &&str| text.safe(s);
             if let Some(model) = facts.response_model.as_deref().filter(identifier) {
                 line("response model", model);
+            }
+            if let Some(accept) = &facts.request_accept {
+                line("request accept", &text.message(accept));
             }
             let Some(elapsed) = self.failed_after else {
                 return report;
@@ -3362,6 +3651,9 @@ mod tests {
                     _ => line("error class", &format!("{class:?}")),
                 }
             }
+            if let Some(invalid) = &facts.invalid {
+                self.unreadable(invalid, &text, &mut line);
+            }
             if let Some(error) = &facts.error {
                 for (label, value) in [
                     ("error type", &error.kind),
@@ -3376,7 +3668,9 @@ mod tests {
                     line("error message", &text.message(raw));
                 }
             }
-            if let Some(id) = facts.request_id.as_deref().filter(identifier) {
+            if facts.invalid.is_none()
+                && let Some(id) = facts.request_id.as_deref().filter(identifier)
+            {
                 line("request id", id);
             }
             let events: Vec<_> = facts

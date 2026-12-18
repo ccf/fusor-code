@@ -162,11 +162,13 @@ fn assert_request(sent: &Request, models: bool, token: &str) {
     if models {
         assert_eq!(sent.method, "GET");
         assert_eq!(sent.url.path(), "/v1/models");
+        assert_eq!(sent.headers["accept"], "*/*");
         assert!(!sent.headers.contains_key("content-type"));
         assert!(sent.body.is_empty());
     } else {
         assert_eq!(sent.method, "POST");
         assert_eq!(sent.url.path(), "/v1/responses");
+        assert_eq!(sent.headers["accept"], "text/event-stream");
         assert_eq!(sent.headers["content-type"], "application/json");
         assert_eq!(
             sent.body,
@@ -195,6 +197,24 @@ async fn check_sent(server: &MockServer, source: &Script, models: bool, replaced
         assert_request(&sent[1], models, NEXT);
     }
     source.check_calls(replaced);
+}
+
+#[tokio::test]
+async fn only_the_plan_post_asks_for_an_event_stream() {
+    let list = ResponseTemplate::new(200).set_body_json(json!({"data":[]}));
+    let server = serve([list, completed(), completed()]).await;
+    let plan = provider(&server, &Script::new(&[Ok(FIRST); 2], &[]));
+    plan.check().await.unwrap();
+    done(&plan).await;
+    let key = OpenAiProvider::new(Url::parse(&server.uri()).unwrap(), "test-openai-key".into());
+    done(&key).await;
+
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent.len(), 3);
+    assert_request(&sent[0], true, FIRST);
+    assert_request(&sent[1], false, FIRST);
+    assert_eq!(sent[2].method, "POST");
+    assert_eq!(sent[2].headers["accept"], "*/*");
 }
 
 #[tokio::test]
