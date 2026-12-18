@@ -1,5 +1,5 @@
 --- stdout ---
-{"seq":0,"ts":"<<TIME>>","schema":2,"event":{"type":"session_started","meta":{"created_at":"<<TIME>>","cwd":"<<REPO>>","project_root":"<<REPO>>","model":{"provider":"openai","model":"gpt-6-luna"},"effort":"medium","cache_intent":"short","cache_tier":"30m","unattended":true,"fusor_version":"0.3.0","parent":null,"role":"lead","approve_exec_config":false}}}
+{"seq":0,"ts":"<<TIME>>","schema":2,"event":{"type":"session_started","meta":{"created_at":"<<TIME>>","cwd":"<<REPO>>","project_root":"<<REPO>>","model":{"provider":"openai","model":"gpt-6-luna"},"effort":"medium","cache_intent":"short","cache_tier":"30m","unattended":true,"fusor_version":"<<VERSION>>","parent":null,"role":"lead","approve_exec_config":false}}}
 {"seq":1,"ts":"<<TIME>>","schema":2,"event":{"type":"history_message","message":{"role":"user","content":[{"type":"text","text":"<environment>\nWorking directory: <<REPO>>\nPlatform: <<OS>>\nToday's date: <<DATE>>\n</environment>"},{"type":"text","text":"say hello"}]},"instructions":[],"typed":[1]}}
 {"seq":2,"ts":"<<TIME>>","schema":2,"event":{"type":"provider_error","class":"auth","attempt":1,"model":{"provider":"openai","model":"gpt-6-luna"},"message":"{\"error\":{\"message\":\"key rejected\",\"code\":\"invalid_api_key\"}}"}}
 {"seq":3,"ts":"<<TIME>>","schema":2,"event":{"type":"session_ended","outcome":{"paused":{"class":"auth"}}}}

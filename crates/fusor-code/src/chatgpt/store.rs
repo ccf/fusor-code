@@ -134,14 +134,23 @@ pub(crate) fn load(fusor_dir: &Path) -> Result<Option<Record>, StoreError> {
         path: path.clone(),
         error,
     };
+    // Reject links and special files up front. Opening a FIFO could block on a writer.
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(e)),
+        Ok(meta) if !meta.is_file() => return Err(StoreError::Damaged { path }),
+        Ok(_) => {}
+    }
     let opened = File::open(&path);
     let metadata = match &opened {
         Ok(file) => file.metadata(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         // The owner may lack read permission while others have it.
-        Err(_) => fs::metadata(&path),
+        Err(_) => fs::symlink_metadata(&path),
     }
     .map_err(io)?;
+    if !metadata.is_file() {
+        return Err(StoreError::Damaged { path });
+    }
     let mode = metadata.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
         return Err(StoreError::Exposed { path, mode });
@@ -604,6 +613,43 @@ mod tests {
             load(dir.path()),
             Err(StoreError::Exposed { mode: 0o044, .. })
         ));
+    }
+
+    #[test]
+    fn a_non_regular_record_is_damaged_without_waiting_for_a_writer() {
+        let dir = TempDir::new().unwrap();
+        let file = path(dir.path());
+        let damaged = || {
+            let root = dir.path().to_owned();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(load(&root).err()).unwrap());
+            let err = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("record read blocked")
+                .unwrap();
+            assert!(matches!(err, StoreError::Damaged { .. }), "{err}");
+            assert!(
+                err.to_string()
+                    .ends_with("run fusor logout --forget, then fusor login")
+            );
+        };
+        assert!(
+            std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        damaged();
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        damaged();
+        fs::remove_dir(&file).unwrap();
+        let target = dir.path().join("target");
+        plant(&target, &render(&signed_in()), 0o600);
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        damaged();
     }
 
     #[test]

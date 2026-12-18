@@ -10,20 +10,20 @@ use crate::launch::OpenedPlan;
 
 pub(crate) struct Bridge;
 
-/// Opening a dangling link also returns NotFound. Only an absent directory
-/// entry permits automatic selection of a key.
+/// Refuse automatic key selection if a record appeared since the missing read.
 fn check_missing(dir: &Path) -> Result<Snapshot, String> {
     let path = store::path(dir);
     match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Snapshot::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Snapshot::missing()),
         Err(error) => Err(StoreError::Io { path, error }.to_string()),
-        Ok(meta) if meta.is_symlink() => Err(StoreError::Damaged { path }.to_string()),
+        Ok(meta) if !meta.is_file() => Err(StoreError::Damaged { path }.to_string()),
         Ok(_) => Err("The ChatGPT sign-in changed. Try again.".into()),
     }
 }
 
 impl Backend for Bridge {
     fn snapshot(&self, dir: &Path, _scanner: &Scanner) -> Result<Snapshot, String> {
+        // A plain unlocked read is safe because writers replace the whole file atomically.
         let Some(record) = store::load(dir).map_err(|error| error.to_string())? else {
             return check_missing(dir);
         };
@@ -77,7 +77,7 @@ mod tests {
     use super::*;
     use crate::access::{Access, Reason, SelectError, select};
     use crate::chatgpt::flow::{PLAN_SCOPE, empty_record};
-    use fusor_config::OpenAiSettings;
+    use fusor_config::{OpenAiAuthChoice, OpenAiSettings};
     use fusor_protocol::{ProviderId, Timestamp};
 
     #[test]
@@ -100,10 +100,8 @@ mod tests {
                     _ => (None, Reason::NoCredentials),
                 };
                 assert_eq!((chosen.access, chosen.reason), expected);
-                assert_eq!(
-                    chosen.launch_sub(),
-                    (state == SignIn::SignedIn).then_some("test-sub")
-                );
+                let usable = state == SignIn::SignedIn && usage && client;
+                assert!(chosen.launch_sub() == usable.then_some("test-sub"));
             }
         };
         automatic(SignIn::Missing, false, false);
@@ -161,14 +159,24 @@ mod tests {
 
         let file = store::path(dir);
         let unreadable = |remedy: &str| {
-            for flag in [None, Some(Access::ApiKey), Some(Access::ChatGpt)] {
-                let result = select(flag, OpenAiSettings::default(), read(), true);
-                let Err(SelectError::Unreadable(message)) = result else {
-                    panic!("unreadable sign-in did not stop selection");
+            for auth in [
+                OpenAiAuthChoice::Auto,
+                OpenAiAuthChoice::ChatGpt,
+                OpenAiAuthChoice::ApiKey,
+            ] {
+                let home = OpenAiSettings {
+                    auth,
+                    base_url_set: false,
                 };
-                assert!(message.contains(remedy), "{message}");
-                assert!(message.contains(&file.display().to_string()));
-                assert!(!message.contains("fake-"));
+                for flag in [None, Some(Access::ApiKey), Some(Access::ChatGpt)] {
+                    let result = select(flag, home, read(), true);
+                    let Err(SelectError::Unreadable(message)) = result else {
+                        panic!("unreadable sign-in did not stop selection");
+                    };
+                    assert!(message.contains(remedy), "{message}");
+                    assert!(message.contains(&file.display().to_string()));
+                    assert!(!message.contains("fake-"));
+                }
             }
         };
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
@@ -186,7 +194,7 @@ mod tests {
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
-        unreadable("chatgpt-auth.json");
+        unreadable("logout --forget");
     }
 
     #[test]

@@ -1847,7 +1847,7 @@ mod tests {
                 let selected = crate::access::select(
                     None,
                     settings.openai_settings(),
-                    Ok(Default::default()),
+                    Ok(crate::access::Snapshot::missing()),
                     key.is_some(),
                 )
                 .unwrap();

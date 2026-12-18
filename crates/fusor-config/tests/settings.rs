@@ -743,13 +743,16 @@ fn a_repository_cannot_choose_the_access() {
         let flag = (file == t.flag()).then_some(file.as_path());
         for trust in [TrustState::Trusted, TrustState::Untrusted] {
             for (home, auth) in [
-                (json!({}), OpenAiAuthChoice::Auto),
+                (None, OpenAiAuthChoice::Auto),
+                (Some(json!({})), OpenAiAuthChoice::Auto),
                 (
-                    json!({"providers": {"openai": {"auth": "apiKey"}}}),
+                    Some(json!({"providers": {"openai": {"auth": "apiKey"}}})),
                     OpenAiAuthChoice::ApiKey,
                 ),
             ] {
-                write(&t.fusor_user(), home.clone());
+                if let Some(value) = &home {
+                    write(&t.fusor_user(), value.clone());
+                }
                 let (merged, report) = load_settings(&t.paths(), &std_fs(), trust, flag);
                 assert!(report.file_errors.is_empty(), "{report:?}");
                 assert_eq!(
@@ -761,7 +764,10 @@ fn a_repository_cannot_choose_the_access() {
                     "{file:?} {trust:?}"
                 );
                 assert_eq!(merged.base_url("openai"), None);
-                assert_eq!(merged.value.get("providers"), home.get("providers"));
+                assert_eq!(
+                    merged.value.get("providers"),
+                    home.as_ref().and_then(|v| v.get("providers"))
+                );
                 assert!(merged.value.get("login").is_none());
                 assert!(merged.value.get("answer").is_none());
                 if file.starts_with(&t.repo) {
@@ -769,6 +775,7 @@ fn a_repository_cannot_choose_the_access() {
                     assert!(merged.value.get("env").is_none());
                 }
             }
+            fs::remove_file(t.fusor_user()).unwrap();
         }
         fs::remove_file(file).unwrap();
     }

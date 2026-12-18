@@ -538,7 +538,8 @@ struct CachePin {
     named: Option<CacheTier>,
 }
 
-/// The user's `providers.openai.auth`. Only an absent setting leaves the choice automatic.
+/// The user's `providers.openai.auth`. A missing file or omitted setting
+/// allows automatic selection. A file that could not be loaded does not.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OpenAiAuthChoice {
     #[default]
@@ -546,13 +547,14 @@ pub enum OpenAiAuthChoice {
     ChatGpt,
     ApiKey,
     Invalid,
+    Unreadable,
 }
 
 /// OpenAI access settings from the user's Fusor file alone.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpenAiSettings {
     pub auth: OpenAiAuthChoice,
-    /// Even a null or invalid `baseUrl` prevents plan access.
+    /// An unreadable file or any `baseUrl`, even null or invalid, prevents plan access.
     pub base_url_set: bool,
 }
 
@@ -923,7 +925,15 @@ pub fn load_settings(
     let mut cache_pins = BTreeMap::new();
     let mut openai = OpenAiSettings::default();
     for (scope, file, base_dir) in files {
+        let errors = report.file_errors.len();
         let Some(mut value) = read_object(fs, &file, scope, &mut report) else {
+            // As in folder_rules, only a missing optional file reports nothing.
+            if scope == Scope::FusorUser && report.file_errors.len() != errors {
+                openai = OpenAiSettings {
+                    auth: OpenAiAuthChoice::Unreadable,
+                    base_url_set: true,
+                };
+            }
             continue;
         };
         let bad_mode = (!scope.is_repo())

@@ -50,6 +50,7 @@ pub fn check(env: &Env, out: &Output, format: &str) {
     .replace("<<REPO>>", env.repo_path().to_str().unwrap());
     let lead = env.lead_dir();
     let fixture = fixture
+        .replace("<<VERSION>>", env!("CARGO_PKG_VERSION"))
         .replace("<<LEAD>>", lead.file_name().unwrap().to_str().unwrap())
         .replace("<<OS>>", std::env::consts::OS);
     if format == "json" {

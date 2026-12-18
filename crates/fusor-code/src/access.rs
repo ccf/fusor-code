@@ -26,9 +26,8 @@ pub(crate) fn installed() -> Option<Arc<dyn Backend>> {
     None
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SignIn {
-    #[default]
     Missing,
     None,
     SignedIn,
@@ -37,7 +36,6 @@ pub(crate) enum SignIn {
 }
 
 /// The account can outlive its grant. Only a signed-in record can grant usage.
-#[derive(Default)]
 pub(crate) struct Snapshot {
     pub state: SignIn,
     pub sub: Option<String>,
@@ -45,6 +43,19 @@ pub(crate) struct Snapshot {
     pub plan_usage: bool,
     pub usable_client: bool,
     pub refresh_issued_at: Option<Timestamp>,
+}
+
+impl Snapshot {
+    pub fn missing() -> Self {
+        Self {
+            state: SignIn::Missing,
+            sub: None,
+            email: None,
+            plan_usage: false,
+            usable_client: false,
+            refresh_issued_at: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,12 +77,18 @@ pub(crate) struct Selection {
     pub access: Option<Access>,
     pub reason: Reason,
     pub has_key: bool,
+    pub base_url_set: bool,
     pub snapshot: Snapshot,
 }
 
 impl Selection {
     pub fn launch_sub(&self) -> Option<&str> {
-        if self.access == Some(Access::ChatGpt) && self.snapshot.state == SignIn::SignedIn {
+        if self.access == Some(Access::ChatGpt)
+            && self.snapshot.state == SignIn::SignedIn
+            && self.snapshot.plan_usage
+            && self.snapshot.usable_client
+            && !self.base_url_set
+        {
             self.snapshot.sub.as_deref()
         } else {
             None
@@ -83,23 +100,29 @@ impl Selection {
 pub(crate) enum SelectError {
     Unreadable(String),
     InvalidAuth,
+    UnreadableSettings,
 }
 
 impl SelectError {
     pub fn message(&self, paths: &ConfigPaths) -> String {
+        let settings_file = || {
+            let dir = if paths.fusor_dir == paths.home.join(".fusor") {
+                Path::new("~/.fusor")
+            } else {
+                &paths.fusor_dir
+            };
+            fusor_tui::shown_safely(&dir.join("settings.json").display().to_string())
+        };
         match self {
             Self::Unreadable(remedy) => remedy.clone(),
-            Self::InvalidAuth => {
-                let dir = if paths.fusor_dir == paths.home.join(".fusor") {
-                    Path::new("~/.fusor")
-                } else {
-                    &paths.fusor_dir
-                };
-                format!(
-                    r#"providers.openai.auth in {} must be "chatgpt" or "apiKey"."#,
-                    fusor_tui::shown_safely(&dir.join("settings.json").display().to_string())
-                )
-            }
+            Self::InvalidAuth => format!(
+                r#"providers.openai.auth in {} must be "chatgpt" or "apiKey"."#,
+                settings_file()
+            ),
+            Self::UnreadableSettings => format!(
+                "Could not load {}. Fix it or pass --openai-auth chatgpt or --openai-auth api-key.",
+                settings_file()
+            ),
         }
     }
 }
@@ -118,6 +141,7 @@ pub(crate) fn select(
         (_, OpenAiAuthChoice::ChatGpt) => (Some(Access::ChatGpt), Reason::Setting),
         (_, OpenAiAuthChoice::ApiKey) => (Some(Access::ApiKey), Reason::Setting),
         (_, OpenAiAuthChoice::Invalid) => return Err(SelectError::InvalidAuth),
+        (_, OpenAiAuthChoice::Unreadable) => return Err(SelectError::UnreadableSettings),
         (_, OpenAiAuthChoice::Auto) => match snapshot.state {
             SignIn::SignedIn | SignIn::Ended => (Some(Access::ChatGpt), Reason::SignIn),
             _ if has_key => (Some(Access::ApiKey), Reason::NoSignIn),
@@ -128,45 +152,98 @@ pub(crate) fn select(
         access,
         reason,
         has_key,
+        base_url_set: home.base_url_set,
         snapshot,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     use super::*;
     use fusor_config::{StdFs, TrustState, load_settings};
 
-    #[test]
-    fn a_sign_in_wins_over_a_key_and_the_setting_reverses_it() {
-        use Access::{ApiKey, ChatGpt};
-        let signed_in = || Snapshot {
+    fn signed_in() -> Snapshot {
+        Snapshot {
             state: SignIn::SignedIn,
             sub: Some("test-sub".into()),
             plan_usage: true,
             usable_client: true,
-            ..Snapshot::default()
-        };
-        let selected = select(None, OpenAiSettings::default(), Ok(signed_in()), true).unwrap();
-        assert_eq!(selected.access, Some(ChatGpt));
-        assert_eq!(selected.launch_sub(), Some("test-sub"));
-        assert_eq!(selected.reason, Reason::SignIn);
-        assert!(selected.has_key);
+            ..Snapshot::missing()
+        }
+    }
 
+    fn home_settings() -> (tempfile::TempDir, StdFs, ConfigPaths) {
         let home = tempfile::TempDir::new().unwrap();
         let env = [("HOME".into(), home.path().display().to_string())].into();
         let fs = StdFs::new(&env);
         let mut paths = ConfigPaths::from_env(&env, home.path(), &fs);
         paths.managed_dir = None;
-        std::fs::DirBuilder::new()
+        fs::DirBuilder::new()
             .mode(0o700)
             .create(&paths.fusor_dir)
             .unwrap();
+        (home, fs, paths)
+    }
+
+    #[test]
+    fn unreadable_home_settings_stop_automatic_access_with_or_without_a_sign_in() {
+        let (_home, fs, paths) = home_settings();
+        let file = paths.fusor_dir.join("settings.json");
+        let check = || {
+            let (settings, report) = load_settings(&paths, &fs, TrustState::Untrusted, None);
+            assert_eq!(report.file_errors.len(), 1);
+            assert_eq!(report.file_errors[0].0, file);
+            let home = settings.openai_settings();
+            assert_eq!(home.auth, OpenAiAuthChoice::Unreadable);
+            for snapshot in [signed_in(), Snapshot::missing()] {
+                let error = select(None, home, Ok(snapshot), true)
+                    .err()
+                    .expect("must stop");
+                let message = error.message(&paths);
+                assert!(message.contains("~/.fusor/settings.json"));
+                assert!(message.contains("Fix") && message.contains("--openai-auth"));
+            }
+            assert!(home.base_url_set);
+            for flag in [Access::ApiKey, Access::ChatGpt] {
+                let selected = select(Some(flag), home, Ok(signed_in()), true).unwrap();
+                assert_eq!(selected.access, Some(flag));
+                assert!(selected.base_url_set);
+                assert!(selected.launch_sub().is_none());
+            }
+        };
+        for text in [
+            r#"{"providers":{"openai":{"auth":"apiKey"}},}"#,
+            r#"{"providers":{"openai":{"auth":"chatgpt"}},}"#,
+            "[]",
+        ] {
+            fs::write(&file, text).unwrap();
+            check();
+        }
+        fs::write(&file, "{}").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        check();
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        check();
+    }
+
+    #[test]
+    fn a_sign_in_wins_over_a_key_and_the_setting_reverses_it() {
+        use Access::{ApiKey, ChatGpt};
+        let selected = select(None, OpenAiSettings::default(), Ok(signed_in()), true).unwrap();
+        assert_eq!(selected.access, Some(ChatGpt));
+        assert!(selected.launch_sub() == Some("test-sub"));
+        assert_eq!(selected.reason, Reason::SignIn);
+        assert!(!selected.base_url_set);
+        assert!(selected.has_key);
+
+        let (home, fs, mut paths) = home_settings();
         let setting = |value| {
             let json = serde_json::json!({"providers": {"openai": {"auth": value}}});
-            std::fs::write(paths.fusor_dir.join("settings.json"), json.to_string()).unwrap();
+            fs::write(paths.fusor_dir.join("settings.json"), json.to_string()).unwrap();
             load_settings(&paths, &fs, TrustState::Untrusted, None)
                 .0
                 .openai_settings()
@@ -179,21 +256,36 @@ mod tests {
                 (chosen.access, chosen.reason),
                 (Some(choice), Reason::Setting)
             );
-            assert_eq!(
-                chosen.launch_sub(),
-                (choice == ChatGpt).then_some("test-sub")
-            );
+            assert!(chosen.launch_sub() == (choice == ChatGpt).then_some("test-sub"));
             let forced = select(Some(opposite), home, Ok(signed_in()), true).unwrap();
             assert_eq!(
                 (forced.access, forced.reason),
                 (Some(opposite), Reason::Flag)
             );
             for flag in [None, Some(opposite)] {
-                let missing = select(flag, home, Ok(Snapshot::default()), false).unwrap();
+                let missing = select(flag, home, Ok(Snapshot::missing()), false).unwrap();
                 assert_eq!(missing.access, flag.or(Some(choice)));
                 assert!(!missing.has_key && missing.launch_sub().is_none());
             }
+            let flag = (choice != ChatGpt).then_some(ChatGpt);
+            for snapshot in [
+                Snapshot::missing(),
+                Snapshot {
+                    state: SignIn::Ended,
+                    ..signed_in()
+                },
+            ] {
+                let forced = select(flag, home, Ok(snapshot), true).unwrap();
+                assert_eq!(forced.access, Some(ChatGpt));
+                assert!(forced.has_key && forced.launch_sub().is_none());
+            }
         }
+        let mut gateway = setting("chatgpt");
+        gateway.base_url_set = true;
+        let blocked = select(None, gateway, Ok(signed_in()), true).unwrap();
+        assert_eq!(blocked.access, Some(ChatGpt));
+        assert!(blocked.base_url_set);
+        assert!(blocked.launch_sub().is_none());
         let bad = setting("ChatGPT");
         let error = select(None, bad, Ok(signed_in()), true).err().unwrap();
         assert_eq!(
