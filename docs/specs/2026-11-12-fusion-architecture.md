@@ -288,6 +288,8 @@ With the sandbox off, a prompt decides whether a command runs. With it on, the s
 
 Fusor treats these formats as its own config, following ADR-003. Field-level detail is in `docs/specs/2026-11-06-config-format-inventory.md`.
 
+> The Settings row is superseded by [Fusor's settings](2026-12-19-settings.md). After a one-time import, only permission rules and the permission mode are read from Claude's settings files.
+
 | Area | What Fusor does | Deliberate difference |
 | --- | --- | --- |
 | CLAUDE.md and rules | Same hierarchy and order: managed, user, ancestor walk, local. `@imports`, `.claude/rules/`, and subdirectory files on demand | Nothing from the repo loads before trust, including CLAUDE.md |
