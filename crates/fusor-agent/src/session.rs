@@ -577,8 +577,8 @@ pub struct Session {
     /// Whether this session was resumed and no request of its own has succeeded yet. Its
     /// prefix is rebuilt and may be larger than the one the last reported prompt covered.
     prefix_unmeasured: bool,
-    /// Whether a threshold compaction failed other than with a retryable error: the session
-    /// then compacts only on overflow.
+    /// A persistent failure disables threshold compaction for this session.
+    /// A summary that overflows can still succeed after recovery.
     compact_failed: bool,
     /// Whether an overflow compacted since the last ordinary turn succeeded. An interrupted
     /// attempt does not count.
@@ -1243,8 +1243,14 @@ impl Session {
                     .await
                 {
                     Some(o) => return Ok(o),
-                    // Checked again: only a raise lets the request go.
-                    None => continue,
+                    None => {
+                        // A raise alone preserves the resend. Typed input starts
+                        // a fresh request, including its safe point and size check.
+                        if self.events.iter().any(|event| event.human) {
+                            resend = false;
+                        }
+                        continue;
+                    }
                 }
             }
             let resent = std::mem::take(&mut resend);
@@ -1275,10 +1281,6 @@ impl Session {
             if let Err(e) = attributed(self.history.len(), self.origins.len()) {
                 tracing::error!(error = %e, "ending the session");
                 return Ok(stopped_by(e.class));
-            }
-            if !complete_rounds(&self.history, resent) {
-                tracing::error!("incomplete tool round in the request; ending the session");
-                return Ok(stopped_by(ErrorClass::Invalid));
             }
             let req = self.request(self.history.len());
             let started = self.clock.now();
@@ -1855,11 +1857,14 @@ impl Session {
                 if matches!(e.class, ErrorClass::SignInEnded | ErrorClass::PlanLimit) {
                     return Ok(Preparation::PlanStopped(e.class));
                 }
+                // Overflow can be specific to this prefix. Recovery can leave
+                // a smaller history for a later threshold attempt.
                 Ok(Preparation::Rejected {
-                    transient: matches!(
-                        retry_action(&e.class),
-                        RetryAction::Backoff | RetryAction::WaitFor(_)
-                    ),
+                    transient: e.class == ErrorClass::ContextOverflow
+                        || matches!(
+                            retry_action(&e.class),
+                            RetryAction::Backoff | RetryAction::WaitFor(_)
+                        ),
                 })
             }
             Ok((stop, usage, message)) => {
@@ -1889,8 +1894,8 @@ impl Session {
         }
     }
 
-    /// Read the current plan only at installation. The synced replacement commits
-    /// the splice, so there is no cancellation point between the two.
+    /// Read the current plan only at installation. Once the summary has finished,
+    /// install it before handling a late interrupt at the next loop boundary.
     fn install(&mut self, Prepared { n, summary }: Prepared) -> Result<Compacted, StoreError> {
         if !self.can_compact(n) {
             return Ok(Compacted::Rejected);
@@ -1926,9 +1931,6 @@ impl Session {
             role: Role::User,
             content,
         };
-        if self.turn.is_cancelled() {
-            return Ok(Compacted::Interrupted);
-        }
         self.log(&LogEvent::HistoryReplaced {
             messages: u32::try_from(n).unwrap_or(u32::MAX),
             message: message.clone(),

@@ -3012,6 +3012,48 @@ async fn failed_summary_keeps_history() {
 }
 
 #[tokio::test]
+async fn an_overflowing_summary_leaves_threshold_compaction_enabled() {
+    use CompactionReason::{Overflow, Threshold};
+
+    let e = env();
+    fs::write(e.root.join("big.txt"), "line of text\n".repeat(500)).unwrap();
+    let script = vec![
+        read("r1", "big.txt", 100),
+        err(ErrorClass::ContextOverflow), // Whole-history summary.
+        err(ErrorClass::ContextOverflow), // Ordinary request.
+        summary("RECOVERED", AT, 10),
+        read("r2", "f.txt", 2 * AT),
+        summary("SHORTER", 2 * AT, 10),
+        end("done"),
+    ];
+    let (mut s, fake) = session(&e, script, Opts::default());
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    let log = events(&e.store, s.id());
+    assert_eq!(
+        started(&log),
+        [(Threshold, 3), (Overflow, 1), (Threshold, 5)]
+    );
+    assert_eq!(outcome, completed("done"));
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 7);
+    assert_eq!(reqs[1].messages[..3], reqs[2].messages);
+    assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+    assert_eq!(
+        reqs[3].messages,
+        [reqs[0].messages[0].clone(), instruction()]
+    );
+    assert_eq!(reqs[4].messages[1..], reqs[2].messages[1..]);
+    assert_eq!(reqs[5].messages.last(), Some(&instruction()));
+    assert_eq!(
+        replaced(&log),
+        [
+            (1, reqs[4].messages[0].clone()),
+            (5, reqs[6].messages[0].clone())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn retryable_summary_failure_tries_again_at_the_next_safe_point() {
     // A rate limit, an overload or a dropped connection fails this cycle's one attempt and
     // keeps the history, but the next safe point past the threshold tries again.
@@ -3078,6 +3120,54 @@ async fn non_shrinking_summary_keeps_history() {
     let ev = events(&e.store, s.id());
     assert_eq!(started(&ev).len(), 1);
     assert!(replaced(&ev).is_empty());
+}
+
+#[tokio::test]
+async fn an_unanswered_paused_call_prevents_compaction_but_allows_ordinary_requests() {
+    let e = env();
+    let script = vec![
+        turn(
+            vec![tool_use("r", "Read", json!({"file_path": "f.txt"}))],
+            StopReason::PauseTurn,
+            usage(2 * AT, 10),
+        ),
+        turn(vec![text("one")], StopReason::EndTurn, usage(2 * AT, 10)),
+        turn(vec![text("two")], StopReason::EndTurn, usage(2 * AT, 10)),
+    ];
+    let (mut s, fake) = session(
+        &e,
+        script,
+        Opts {
+            inbox: Some(Arc::new(TwoTurns::default())),
+            ..Opts::default()
+        },
+    );
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(outcome, completed("two"));
+    assert_eq!(reqs[2].messages[..2], reqs[1].messages);
+    assert_eq!(reqs[2].messages[2].content, [text("one")]);
+    assert_eq!(reqs[2].messages[3].content, [text("next")]);
+
+    // The old exchange is still in history after reopening.
+    let next = Arc::new(FakeProvider::new(vec![end("three")]));
+    let mut s = resume(&e, s, next.clone());
+    assert_eq!(
+        s.run("again".into(), CancellationToken::new()).await,
+        completed("three")
+    );
+    let log = events(&e.store, s.id());
+    assert!(started(&log).is_empty());
+    assert!(replaced(&log).is_empty());
+    assert!(!log.iter().any(|e| matches!(e, LogEvent::ToolResult { .. })));
+    let resumed = next.requests();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].messages[..4], reqs[2].messages);
+    assert_eq!(
+        rebuild_requests(&e.store, s.id()).unwrap(),
+        [reqs, resumed].concat()
+    );
 }
 
 #[tokio::test]
@@ -3729,4 +3819,108 @@ async fn blocking_summary_round_trips() {
         assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
         assert_eq!(resume(&e, s, fake).spend_usd(), spend);
     }
+}
+
+#[tokio::test]
+async fn late_interrupt_installs_the_threshold_summary() {
+    late_summary_interrupt(CompactionReason::Threshold, 3).await;
+}
+
+#[tokio::test]
+async fn late_interrupt_installs_the_overflow_summary() {
+    late_summary_interrupt(CompactionReason::Overflow, 1).await;
+}
+
+async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
+    struct InterruptOnDone(Arc<FakeProvider>, Arc<TurnInterrupt>);
+
+    #[async_trait]
+    impl Provider for InterruptOnDone {
+        fn id(&self) -> ProviderId {
+            self.0.id()
+        }
+
+        async fn stream(
+            &self,
+            req: &ModelRequest,
+        ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+            use futures::StreamExt;
+            let stream = self.0.stream(req).await?;
+            let interrupt = self.1.clone();
+            Ok(stream
+                .inspect(move |event| {
+                    // Only the first summary reports this prompt size. Esc fires in
+                    // the poll that returns its final event, never on the next turn.
+                    if matches!(event, Ok(StreamEvent::Done { usage, .. }) if usage.input == 3 * AT)
+                    {
+                        interrupt.fire();
+                    }
+                })
+                .boxed())
+        }
+    }
+
+    let e = env();
+    let overflow = reason == CompactionReason::Overflow;
+    let mut script = vec![read("r1", "f.txt", 2 * AT)];
+    if overflow {
+        script.push(err(ErrorClass::ContextOverflow));
+    }
+    script.extend([summary("SUMMARY", 3 * AT, 20), end("done")]);
+    let fake = Arc::new(FakeProvider::new(script));
+    let interrupt = Arc::new(TurnInterrupt::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut s = session_on(
+        &e,
+        Arc::new(InterruptOnDone(fake.clone(), interrupt.clone())),
+        Opts {
+            compact_at: (!overflow).then_some(AT),
+            interrupt: Some(interrupt),
+            live: Some(tx),
+            inbox: Some(Arc::new(AtSafePoint::default())),
+            ..Opts::default()
+        },
+    );
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    let log = events(&e.store, s.id());
+    assert_eq!(started(&log), [(reason, cut)]);
+    assert!(log.windows(4).any(|w| matches!(w, [
+        LogEvent::CompactionStarted { .. },
+        LogEvent::ModelTurn { usage: billed, .. },
+        LogEvent::HistoryReplaced { .. },
+        LogEvent::HistoryMessage { message, .. },
+    ] if *billed == usage(3 * AT, 20) && texts(message) == ["go on"])));
+    let notices: Vec<_> = live_events(&mut rx)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                LiveEvent::CompactionDone { .. } | LiveEvent::Paused(Pause::Interrupted)
+            )
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            LiveEvent::CompactionDone { accepted: true },
+            LiveEvent::Paused(Pause::Interrupted),
+        ]
+    );
+    assert_eq!(outcome, completed("done"));
+    let mut sent = fake.requests();
+    if overflow {
+        let refused = sent.remove(1);
+        assert_eq!(sent[2].messages[1..3], refused.messages[1..]);
+    }
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1].messages.last(), Some(&instruction()));
+    assert_eq!(replaced(&log), [(cut, sent[2].messages[0].clone())]);
+    assert_eq!(texts(sent[2].messages.last().unwrap()), ["go on"]);
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
+    let price = &prices().models[MODEL];
+    let spend = turn_cost(price, &usage(2 * AT, 10))
+        + turn_cost(price, &usage(3 * AT, 20))
+        + turn_cost(price, &usage(100, 10));
+    assert_eq!(s.spend_usd(), spend);
+    assert_eq!(resume(&e, s, fake).spend_usd(), spend);
 }

@@ -1202,6 +1202,39 @@ async fn budget_pause_preserves_a_resend() {
 }
 
 #[tokio::test]
+async fn budget_raise_with_human_input_starts_a_new_request() {
+    let e = env();
+    let paused = turn(vec![text("continuing")], StopReason::PauseTurn).unwrap();
+    let cost = turn_cost(&price(), &paused.usage);
+    let mut c = cfg();
+    c.compact_at = Some(paused.usage.prompt_tokens());
+    c.budget_usd = Some(cost);
+    let fake = Arc::new(FakeProvider::new(vec![
+        Ok(paused),
+        end("summary"),
+        end("done"),
+    ]));
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.meter = Arc::new(SpendMeter::new(c.budget_usd, None));
+    let mut inbox = ScriptInbox::new(vec![], vec![Some(vec![LeadEvent::human("go on")]), None]);
+    inbox.raise = Some((d.meter.clone(), Decimal::ONE));
+    let inbox = Arc::new(inbox);
+    d.inbox = Some(inbox.clone());
+    let mut s = Session::new(d, c).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    assert_eq!(inbox.paused(), [Pause::BudgetReached, Pause::EndTurn]);
+    assert_eq!(inbox.safe_points.load(Ordering::SeqCst), 1);
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].messages[2].content, [text("go on")]);
+    assert_eq!(
+        requests[1].messages[3].content,
+        [text(fusor_agent::COMPACT_INSTRUCTION)]
+    );
+    assert_eq!(requests[2].messages.len(), 1);
+}
+
+#[tokio::test]
 async fn budget_without_a_raise_ends_budget_reached() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![
