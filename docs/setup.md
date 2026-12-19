@@ -1,14 +1,67 @@
 # Keys and models
 
-To use your ChatGPT plan, run `fusor login` before starting a chat. Open
-the printed URL and confirm the account. `fusor setup` still asks for keys.
-With only a sign-in, choose GPT-6 Luna alone if your plan lists it. For
-an unattended run, pass `--model openai:gpt-6-luna --no-delegate`.
+## Signing in with ChatGPT
 
-Your sign-in takes precedence over `OPENAI_API_KEY`. Only your home
+To use your ChatGPT plan, run `fusor login` before starting a chat.
+On a local desktop, Fusor prints the URL and tries to open your browser.
+
+```text
+Opening your browser. If it does not open, use this page:
+<url>
+```
+
+On some Linux desktops the page may fail to open, so keep the command
+running and use the printed URL if that happens.
+
+On a shared machine, use `fusor login --no-browser` to print the URL only.
+Otherwise, other local users may see the sign-in state and challenge in
+the arguments to the browser opener.
+
+Back in the terminal, check the account if asked. To keep it, press
+1 and then Enter. When the plan is ready, the command ends with these lines.
+
+```text
+Signed in with ChatGPT.
+Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.
+Run fusor to start.
+```
+
+If you copy the settings URL, stop at `usage`. With only a sign-in, choose
+GPT-6 Luna alone if your plan lists it. For an unattended run, pass
+`--model openai:gpt-6-luna --no-delegate`. `fusor setup` still asks for keys.
+
+`fusor login --help` explains where Fusor keeps your sign-in.
+
+```text
+Fusor saves your sign-in to ~/.fusor/chatgpt-auth.json.
+Run fusor logout to remove it.
+```
+
+If you set `FUSOR_HOME`, the file is `$FUSOR_HOME/chatgpt-auth.json`.
+`fusor logout` tries to revoke the tokens and removes them from the file,
+keeping the registered clients. `fusor logout --forget` deletes the file,
+including the registered clients, without revoking tokens.
+
+Direct OpenAI requests send your code to OpenAI whether you use your
+ChatGPT plan or a metered API key. Your sign-in takes precedence over
+`OPENAI_API_KEY`, including in scripts. Only your home
 `~/.fusor/settings.json` can set `providers.openai.auth` to `"apiKey"` or
 `"chatgpt"`. The run flag `--openai-auth api-key` or `--openai-auth chatgpt`
 overrides that choice through `/clear` and `/resume`. Fusor never saves the flag.
+
+### Signing in over SSH
+
+Fusor skips the browser over SSH, even with a forwarded display, and on
+Linux without a display. End the current attempt before trying either route.
+
+- **Forward the callback port.** Connect with
+  `ssh -L 1455:127.0.0.1:1455 <remote>`. Run
+  `fusor login --no-browser --port 1455` on the remote machine. Open the
+  printed URL in your local browser and confirm the account in the remote
+  terminal if asked.
+- **Move your sign-in.** Sign in on a machine with a browser. Move only
+  `chatgpt-auth.json` to the remote Fusor home over SSH. Leave no copy
+  behind. Each machine keeps its own `host-id`.
 
 ## Starting with keys
 

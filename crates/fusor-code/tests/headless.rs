@@ -81,11 +81,24 @@ fn print_mode_asks_nothing() {
     let before = fs::read(&path).unwrap();
     let file = fs::File::open(&path).unwrap();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
-    let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+    let out = env
+        .fusor()
+        .env("TERM", "xterm")
+        .env("DISPLAY", ":0")
+        .args(RUN)
+        .arg("--trust")
+        .output()
+        .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(out.stdout, b"hello\n");
     let err = stderr_of(&out);
     assert!(!err.contains("Pick the models"), "{err}");
+    assert!(
+        !err.contains("browser") && !err.contains("sign-in"),
+        "{err}"
+    );
+    assert!(!env.fusor_dir().join("host-id").exists());
+    assert!(!env.fusor_dir().join("chatgpt-auth.json").exists());
     assert_eq!(
         line_starting(&err, "fusor: sending code to "),
         "fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)"
@@ -574,6 +587,42 @@ fn provider_key_absent_from_tool_environment() {
     for r in env.requests() {
         assert!(!String::from_utf8_lossy(&r.body).contains(TEST_KEY));
     }
+}
+
+#[test]
+fn a_tool_cannot_start_a_browser_login() {
+    let env = Env::new();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fusor"), env.repo_path().join("fusor")).unwrap();
+    env.respond_then(
+        tool_call(
+            "toolu_1",
+            "Bash",
+            json!({"command": "FUSOR_HOME=empty ./fusor login"}),
+            usage(10, 0, 0, 5),
+        ),
+        end_turn("done", usage(10, 0, 0, 5)),
+    );
+    let out = env
+        .fusor()
+        .env("TERM", "xterm")
+        .env("DISPLAY", ":0")
+        .args(RUN)
+        .args(["--trust", "--permission-mode", "bypassPermissions"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"done\n");
+    let log = env.log();
+    assert_eq!(events(&log, "tool_call")[0]["decision"], "allow");
+    assert_eq!(
+        events(&log, "tool_result")[0]["content"],
+        "fusor login needs a terminal to confirm the account.\nexit code: 2"
+    );
+    // Sign-in creates the host ID before discovery and any call to the presenter.
+    let home = env.repo_path().join("empty");
+    assert!(home.is_dir());
+    assert!(!home.join("host-id").exists());
+    assert!(!home.join("chatgpt-auth.json").exists());
 }
 
 #[test]

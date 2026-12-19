@@ -659,6 +659,24 @@ mod tests {
 
     const MODEL: &str = "openai:gpt-6-luna";
     const SPARE: &str = "fake-environment-key";
+    const USAGE: &str = "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.";
+    const BUDGET: &str = "Your dollar budget does not count ChatGPT plan turns.";
+    const SIGNED_IN: &str = "Signed in with ChatGPT.";
+
+    fn expected_notice(capped: bool) -> String {
+        if capped {
+            format!("{USAGE}\n{BUDGET}")
+        } else {
+            USAGE.to_owned()
+        }
+    }
+
+    fn no_notice(text: &str) {
+        for line in [SIGNED_IN, USAGE, BUDGET] {
+            assert!(!text.contains(line), "unexpected {line}");
+        }
+    }
+
     impl Local {
         async fn new() -> Self {
             let responses = FakeResponses::start().await;
@@ -839,7 +857,7 @@ mod tests {
             &client,
             &(chat.providers.build)(OpenAi).unwrap()
         ));
-        assert_eq!(chat.first_run.notes, launch::PLAN_NOTICES);
+        assert_eq!(chat.first_run.notes, [USAGE]);
         assert!(source.unwrap().drain(WAIT).await);
         b.r.write(&without_plan());
         let (blocked, source) = b.run(&["--no-delegate"], None).await.unwrap();
@@ -867,6 +885,42 @@ mod tests {
                 .tasks()
                 .closed
         );
+        sent(&b.responses, &[OLD_ACCESS]).await;
+    }
+
+    #[tokio::test]
+    async fn only_a_capped_run_with_plan_access_gets_the_budget_line() {
+        let mut b = Local::new().await;
+        let settings = b.r.dir.path().join("settings.json");
+        for (home, flag, limit) in [
+            ("{}", None, None),
+            ("{}", Some("0"), Some(0)),
+            (r#"{"maxBudgetUsd":0}"#, None, Some(0)),
+            (r#"{"maxBudgetUsd":2}"#, None, Some(2)),
+            (r#"{"maxBudgetUsd":2}"#, Some("3"), Some(3)),
+        ] {
+            fs::write(&settings, home).unwrap();
+            let mut flags = vec!["--no-delegate"];
+            if let Some(value) = flag {
+                flags.extend(["--max-budget-usd", value]);
+            }
+            // The lead uses a key, but the plan is available for a later change.
+            let (run, source) = b.run(&flags, None).await.unwrap();
+            assert_eq!(run.meter.limit(), limit.map(Into::into));
+            assert_eq!(run.first_run.notes, [expected_notice(limit.is_some())]);
+            assert!(source.unwrap().drain(WAIT).await);
+        }
+        // The home cap still applies, but the key override and a failed list
+        // each leave the chat without a checked plan.
+        b.responses = FakeResponses::start().await;
+        for flags in [
+            &["--no-delegate", "--openai-auth", "api-key"][..],
+            &["--no-delegate"],
+        ] {
+            let (run, source) = b.run(flags, None).await.unwrap();
+            assert!(run.meter.limit().is_some() && source.is_none());
+            assert!(run.first_run.notes.is_empty());
+        }
         sent(&b.responses, &[OLD_ACCESS]).await;
     }
 
@@ -999,13 +1053,16 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
         const CHILD: &str = "FUSOR_TEST_CHAT_NOTICES";
         if std::env::var_os(CHILD).is_none() {
             let mut script = Command::new("script");
-            let run = r#"exec "$TEST_EXE" --exact "$FUSOR_TEST_CHAT_NOTICES" --nocapture"#;
+            let stderr = tempfile::NamedTempFile::new().unwrap();
+            let run =
+                r#"exec "$TEST_EXE" --exact "$FUSOR_TEST_CHAT_NOTICES" --nocapture 2>"$CHAT_ERR""#;
             #[cfg(target_os = "macos")]
             script.args(["-q", "/dev/null", "sh", "-c", run]);
             #[cfg(target_os = "linux")]
             script.args(["-qec", run, "/dev/null"]);
             let mut child = script
                 .env("SHELL", "/bin/sh")
+                .env("CHAT_ERR", stderr.path())
                 .env("TEST_EXE", std::env::current_exe().unwrap())
                 .env(CHILD, std::thread::current().name().unwrap())
                 .stdin(Stdio::piped())
@@ -1015,44 +1072,66 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             let _input = child.stdin.take();
             let out = child.wait_with_output().unwrap();
             let text = String::from_utf8(out.stdout).unwrap();
-            let (first, later) = text.split_once("first chat done").expect("first chat");
+            let err = fs::read_to_string(stderr.path()).unwrap();
             assert!(
-                out.status.success() && later.contains("later chats done"),
-                "{text}"
+                out.status.success() && text.contains("later chats done"),
+                "{text}{err}"
             );
-            for line in launch::PLAN_NOTICES {
-                assert_eq!(first.matches(&format!("fusor: {line}")).count(), 1);
-                assert!(!later.contains(line), "{later}");
-            }
+            no_notice(&text);
+            // The fixture supplies --trust on every preparation.
+            let lines: Vec<_> = err
+                .lines()
+                .filter(|l| !l.starts_with("fusor: trusting "))
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    USAGE,
+                    "first chat done",
+                    "later chats done",
+                    USAGE,
+                    BUDGET,
+                    "first chat done",
+                    "later chats done"
+                ]
+            );
             return;
         }
         let b = Local::new().await;
-        let mut pre = Prechat::new().unwrap();
-        let mut input = fusor_tui::Input::default();
-        let mut first = None;
-        for chat in 0..3 {
-            let asker = Asker {
-                pre: &mut pre,
-                input: &mut input,
-            };
-            let resume = if chat == 2 { first } else { None };
-            let (run, source) = b
-                .prepare(
-                    b.process(),
-                    &["--no-delegate", "--model", MODEL],
-                    resume,
-                    Some(asker),
-                )
-                .await
-                .unwrap();
-            assert_eq!(run.first_run.notes, launch::PLAN_NOTICES);
-            assert_eq!(run.resumed, chat == 2);
-            crate::headless::finish_plan(source).await;
-            if chat == 0 {
-                first = Some(*run.deps.session.as_ref().unwrap().id());
-                println!("first chat done");
+        for first_capped in [false, true] {
+            let mut pre = Prechat::new().unwrap();
+            let mut input = fusor_tui::Input::default();
+            let mut first = None;
+            for chat in 0..3 {
+                let asker = Asker {
+                    pre: &mut pre,
+                    input: &mut input,
+                };
+                let resume = if chat == 2 { first } else { None };
+                // Change the cap on /clear and restore it on /resume.
+                let capped = if chat == 1 {
+                    !first_capped
+                } else {
+                    first_capped
+                };
+                let mut flags = vec!["--no-delegate", "--model", MODEL];
+                if capped {
+                    flags.extend(["--max-budget-usd", "1"]);
+                }
+                let (run, source) = b
+                    .prepare(b.process(), &flags, resume, Some(asker))
+                    .await
+                    .unwrap();
+                assert_eq!(run.first_run.notes, [expected_notice(capped)]);
+                assert_eq!(run.resumed, chat == 2);
+                crate::headless::finish_plan(source).await;
+                if chat == 0 {
+                    first = Some(*run.deps.session.as_ref().unwrap().id());
+                    eprintln!("first chat done");
+                }
+                pre.first_chat = false;
             }
-            pre.first_chat = false;
+            eprintln!("later chats done");
         }
         println!("later chats done");
     }
@@ -1076,23 +1155,33 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             clean(&err);
             clean(&stdout);
             assert!(out.status.success(), "{err}");
-            for line in launch::PLAN_NOTICES {
-                assert_eq!(err.matches(&format!("fusor: {line}\n")).count(), 4);
-                assert!(!stdout.contains(line));
+            no_notice(&stdout);
+            assert!(!err.contains(SIGNED_IN));
+            let mut lines = err.lines();
+            for capped in [false, false, true].repeat(2) {
+                assert!(
+                    lines.next().unwrap().starts_with("fusor: trusting "),
+                    "{err}"
+                );
+                assert_eq!(lines.next(), Some(USAGE), "{err}");
+                if capped {
+                    assert_eq!(lines.next(), Some(BUDGET), "{err}");
+                }
+                assert_eq!(
+                    lines.next(),
+                    Some("fusor: sending code to openai (lead gpt-6-luna, ChatGPT plan)")
+                );
+                assert!(lines.next().unwrap().starts_with("fusor: cost "), "{err}");
             }
-            assert_eq!(
-                err.matches("fusor: sending code to openai (lead gpt-6-luna, ChatGPT plan)")
-                    .count(),
-                4
-            );
+            assert_eq!(lines.next(), None);
             let results: Vec<_> = stdout.lines().filter(|s| s.starts_with('{')).collect();
-            assert_eq!(results.len(), 4, "{stdout}");
+            assert_eq!(results.len(), 6, "{stdout}");
             assert!(results.iter().all(|s| !s.contains("notice")));
             return;
         }
         let b = Local::new().await;
         b.responses
-            .answers(vec![FakeResponses::completed(); 4])
+            .answers(vec![FakeResponses::completed(); 6])
             .await;
         for notice_shown in [false, true] {
             b.r.write(&Record {
@@ -1100,11 +1189,12 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                 ..signed_in(IN_DATE)
             });
             let before = b.r.bytes();
-            for _ in 0..2 {
-                let (run, source) = b
-                    .run(&["-p", "hello", "--model", MODEL, "--no-delegate"], None)
-                    .await
-                    .unwrap();
+            for capped in [false, false, true] {
+                let mut flags = vec!["-p", "hello", "--model", MODEL, "--no-delegate"];
+                if capped {
+                    flags.extend(["--max-budget-usd", "1"]);
+                }
+                let (run, source) = b.run(&flags, None).await.unwrap();
                 let store = run.store.clone();
                 let id = *run.deps.session.as_ref().unwrap().id();
                 let code = drive(run, OutputFormat::Json).await;
@@ -1114,7 +1204,12 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                 let log = fs::read_to_string(store.log_path(&id)).unwrap();
                 clean(&log);
                 assert!(!log.contains("ChatGPT plan turns"));
+                no_notice(&log);
+                no_notice(&format!("{:?}", store.read_journal(&id).unwrap()));
             }
+        }
+        for body in b.responses.bodies().await {
+            no_notice(&String::from_utf8(body).unwrap());
         }
     }
 
@@ -1135,7 +1230,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                 .await
                 .unwrap();
             let source = source.unwrap();
-            assert_eq!(run.first_run.notes, launch::PLAN_NOTICES);
+            assert_eq!(run.first_run.notes, [USAGE]);
             let opened = b.opened.lock().unwrap().take().unwrap();
             assert!(Arc::ptr_eq(&source.0, &opened.source.0));
             assert!(!source.0.tasks().closed);
@@ -2567,6 +2662,14 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             "keys.get(ProviderId::OpenAi).is_some(),).map_err(|e|e.message(paths))}"
         )));
         let all = files.keys().map(|file| code(file)).collect::<String>();
+        // LoginArgs can start a sign-in without naming the chatgpt module.
+        assert_eq!(all.matches(".sign_in(").count(), 0);
+        assert_eq!(all.matches("::sign_in(").count(), 0);
+        assert!(code("login.rs").contains(concat!(
+            "pub(crate)structLoginContext<'a>{",
+            "pubpaths:&'aConfigPaths,pubhome:OpenAiSettings,",
+            "pubhas_key:bool,pubscanner:Arc<Scanner>,}"
+        )));
         assert_eq!(all.matches(".open_checked(").count(), 1);
         assert!(launch.contains("selection.open_checked(backend,&paths.fusor_dir,&access.1)"));
         assert!(launch.contains("selection.launch_sub().is_some()"));
@@ -2606,6 +2709,22 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
         assert_eq!(auth.matches("plan_openai(").count(), 2);
         assert_eq!(auth.matches("PlanSource::new(").count(), 1);
         assert_eq!(auth.matches("OpenAiProvider::plan").count(), 1);
+        let auth: String = auth
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert_eq!(auth.matches(".sign_in(").count(), 1);
+        assert!(auth.contains(concat!(
+            "self.sign_in(&command,login::can_ask(),login::present_",
+            "login_page,login::confirm,)"
+        )));
+        // The caller gets the verified subject and open store, never tokens or the email.
+        assert!(auth.contains(concat!(
+            "pub(crate)structLoginSuccess{",
+            "pub_sub:String,pub_store:SessionStore,pubplan_usage:bool,",
+            "old_tokens_revoked:Option<bool>,home:OpenAiSettings,has_key:bool,}"
+        )));
         for cmd in ["Login", "Logout"] {
             assert!(code("main.rs").contains(&format!("Some(Command::{cmd}(args))=>args.run(),")));
         }

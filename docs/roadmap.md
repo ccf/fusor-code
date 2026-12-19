@@ -7,11 +7,9 @@ to measure when a sidekick helps. The order below is approximate.
 
 ### Signing in with ChatGPT
 
-1. **[Browser sign-in][login].** Have `fusor login` open a local browser when
-   available. Today the command prints a URL for you to open by hand.
-2. **[Continue with ChatGPT][login].** Offer this before the OpenAI key prompt on
+1. **[Continue with ChatGPT][login].** Offer this before the OpenAI key prompt on
    first run and in `fusor setup`.
-3. **[Sign in from chat][chat].** Add `/login` and `/logout` so you can renew access
+2. **[Sign in from chat][chat].** Add `/login` and `/logout` so you can renew access
    and resume the same conversation on your plan.
 
 ### Choosing models

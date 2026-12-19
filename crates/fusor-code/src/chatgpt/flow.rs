@@ -3214,11 +3214,16 @@ mod tests {
 
     #[test]
     fn the_owner_sees_temporary_storage_and_a_closed_sign_in_stage() {
-        let page = probe_page("fake-page");
+        let page = crate::login::tests::local_page(
+            Some(&probe_warning()),
+            "fake-page",
+            true,
+            |_| panic!(),
+        );
         assert!(!page.contains("~/.fusor"));
         assert!(page.contains("a temporary folder that is removed when the check ends"));
         assert!(page.contains("new client") && page.contains("discarded"));
-        assert!(page.ends_with("\nfake-page"));
+        assert!(page.ends_with("\nOpen this page in a browser to sign in:\nfake-page\n"));
         for (error, name) in [
             (Listen(ListenError::PortBusy { port: 1455 }), "port-busy"),
             (Listen(ListenError::TimedOut), "timed-out"),
@@ -3755,13 +3760,12 @@ mod tests {
         Ok(dir)
     }
 
-    fn probe_page(url: &str) -> String {
+    fn probe_warning() -> String {
         format!(
             "Continue with ChatGPT\n\
             Each check registers a new client that is discarded when the check ends.\n\
             The sign-in is kept in a temporary folder that is removed when the check ends.\n\
-            If your plan lists {SIDEKICK}, one short request may use plan allowance or credits.\n\
-            Open this page in a browser to sign in:\n{url}"
+            If your plan lists {SIDEKICK}, one short request may use plan allowance or credits."
         )
     }
 
@@ -3897,7 +3901,8 @@ mod tests {
         let mut options = options(false);
         options.port = None;
         options.no_browser = true;
-        let show = |url: &str, flag| login::present(&probe_page(url), flag);
+        let show =
+            |url: &str, flag| login::tests::without_opener(Some(&probe_warning()), url, flag);
         let grant = authenticate(&check.ctx(), &options, true, show, login::confirm)
             .await
             .map_err(sign_in_stage)?;
