@@ -643,7 +643,7 @@ mod tests {
         let e = env();
         let mut c = chat(launch(&e, Arc::new(FakeProvider::default()), None));
         c.app.status.delegating = true;
-        assert_eq!(rows[19..21], c.app.status_rows(WIDTH));
+        assert_eq!(rows[22..24], c.app.status_rows(WIDTH));
         c.quit().await;
     }
 }
