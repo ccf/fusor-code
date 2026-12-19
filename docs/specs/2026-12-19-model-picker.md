@@ -44,9 +44,10 @@ belongs to the session (`protocol/usage.rs`, `protocol/event.rs`).
   sidekick and efforts afresh. Replaying requests already takes account of lead switches
   (`code/launch.rs`, `agent/rebuild.rs`).
 - Setup and the defaults question write `lead.model` and `sidekick.model` to the person's
-  `~/.fusor/settings.json`. Folder files cannot set either or `providers`. Without `--model` or
-  `lead.model`, a trusted folder's plain `model` can still choose an eligible lead at the same
-  destination (`config/settings.rs`, `code/headless.rs`, `choose_models`).
+  `~/.fusor/settings.json`. Today a trusted folder can change the lead through plain `model`
+  only when neither `--model` nor `lead.model` chose it and the destination stays the same
+  (`config/settings.rs`, `code/headless.rs`). Part 2 replaces that rule with
+  [Fusor's settings][settings]. A trusted repository can choose each role, effort and level.
 
 ## Design
 
@@ -77,8 +78,9 @@ until the person picks a replacement.
 - Move names and descriptions out of `tui/models.rs` into the catalogue. Keep names for older IDs
   such as Fable 5.1 without giving them a current row. An unknown ID still stands for itself.
 - Derive alias lookup in `provider/models.rs` from the same rows. Today's `ALIASES` assumes
-  Anthropic. Keep its environment overrides, `best` and the Anthropic `[1m]` rule. Resolve the four
-  GPT short names to OpenAI. A provider prefix must never silently select another provider.
+  Anthropic. Keep `best`, the Anthropic `[1m]` rule and personal alias overrides as described in
+  [Fusor's settings][settings]. Resolve the four GPT short names to OpenAI. A provider prefix
+  must never silently select another provider.
 - Keep rates and windows in `prices.json`, looked up by full reference with the existing bare
   Anthropic fallback. A personal price replaces the price row, leaving the tier alone. If it omits a
   listed model's window, use the bundled window for that reference. Keep the price file format.
@@ -137,11 +139,16 @@ exact destination and payer before confirmation.
 
 ### Defaults
 
-Start a new chat with the person's saved choices. Offer the picker before the first prompt when
-either role is unset, after access is known. Keep a saved role and suggest only the missing one.
-Setup can reopen both. A model flag skips the first-run offer. A saved or named model that cannot
-run needs a deliberate replacement. Name it and the problem, leave that role unmarked and block
-confirmation until the person chooses.
+Start a new chat with the choices in force under [Fusor's settings][settings]. Use a trusted
+repository's models without asking. If a shared model lacks a price or access, name it and
+explain why. Use the person's own choice for that role and name its file. Keep the other roles.
+A flag or a personal choice that cannot run still needs a deliberate replacement. Leave that
+role unmarked and block confirmation until the person chooses.
+
+Offer the picker before the first prompt when the lead or sidekick is unset, after access is
+known. Keep the role already chosen and suggest only the missing one. A model flag skips this
+offer. Setup edits personal defaults. On first use, show any suggestions from Claude Code and
+their sources before saving. Once mapped, model and effort come from Fusor's own settings.
 
 With nothing saved or named, these are the proposed marks. They assume delegation is available and
 both models pass the access checks.
@@ -172,11 +179,11 @@ key.
   infer coverage. With no usable model, offer the access step again or quit. Remove the preliminary
   Luna check from `code/launch_plan.rs` so a list with Astra but no Luna can reach the picker.
 
-These are suggestions in the picker. Require an answer before using a new pair. Esc, a plan error or
-a launch without a terminal never accepts one. An OpenAI lead named on its own with only OpenAI
-access still runs solo in chat if the person has chosen no sidekick. Keep working unattended
-defaults. Where `-p` previously stopped for lack of a pair, require saved or explicit models, or a
-named lead with `--no-delegate`.
+Require an answer before using a suggested pair. Esc, a plan error or a launch without a terminal
+never accepts a suggestion. An OpenAI lead named on its own with only OpenAI access still runs
+solo in chat if the person has chosen no sidekick. Keep working unattended defaults. Where `-p`
+previously stopped for lack of a pair, require saved or explicit models, or a named lead with
+`--no-delegate`.
 
 ### Effort
 
@@ -190,9 +197,9 @@ passes it through for Claude and uses the OpenAI lookup for other upstreams
 (`provider/{openai,anthropic,openrouter}/request.rs`). Use one calculation for the display, log and
 request. Keep the existing fallback for IDs outside the catalogue.
 
-**An untouched scale keeps today's behaviour.** `--level` still wins over `profile.level`, then
-`standard` applies. These are the shipped efforts in `crates/fusor-supervisor/profiles/`, before a
-lead override.
+**An untouched scale keeps today's behaviour.** Resolve `--level` and `profile.level` in
+[settings order][order], with `standard` as the default. These are the shipped efforts in
+`crates/fusor-supervisor/profiles/`, before an override.
 
 | Level | Scale opens at | Lead | Sidekick |
 |---|---|---|---|
@@ -203,13 +210,13 @@ A profile also sets delegation limits and routing. Moving to high never raises a
 routing or gives a task more attempts. A model change looks up the new pair's effort defaults at the
 launch level. Use `generic` for a pair without a profile. Keep the launch limits and routing.
 
-**A deliberate choice overrides the profile.** Save the requested value as `pairEffort` in personal
-settings. This keeps old `effortLevel` values lead-only. On a fresh launch the lead takes
-`--effort`, then `pairEffort`, then `effortLevel`, then the level. The sidekick takes `pairEffort`,
-then the level. As today, report a folder's `effortLevel` or `profile.level` when it applies
-(`code/launch.rs`). Only the person can set `pairEffort`. A choice on the scale at first run or in
-chat overrides both efforts for this run. It follows model changes and is clamped again, including
-on an undo.
+**A deliberate choice overrides the profile.** All three Fusor files can set `pairEffort` for
+both roles or `effortLevel` for the lead alone. Walk [settings order][order] for each role.
+Within one file try `pairEffort` first. Use the level's effort where no request applies.
+`--effort` still sets only the lead. A choice on the scale applies to both roles for this run
+where policy or a command-line choice leaves them free. Show any fixed value and its source.
+Report the file behind a folder's effort and level at launch. Reapply the requested effort
+after model changes and undo, clamping it again for each model.
 
 Open on the resolved lead effort, including overrides. Only flags and settings reach `xhigh` or
 `max`. With either in force, print the actual value beside the scale, for example
@@ -217,10 +224,13 @@ Open on the resolved lead effort, including overrides. Only flags and settings r
 arrow press there selects high. Opening the picker or saving just the models must never round a
 value down or save `--effort` or `--level`.
 
-If [effort by turn type][b2] arrives, a person's explicit effort still wins for every turn type. A
+If [effort by turn type][b2] arrives, an explicit effort still wins for every turn type. A
 profile's review or takeover adjustment applies only to the lead and never moves the scale.
 
 ### Changing in chat
+
+Show a role fixed by policy, a flag or `--settings` with its source. Leave it in place when
+editing the other roles. A session choice takes precedence over the three saved files.
 
 **Lead and effort take effect at the next request.** Finish a request already sent, including its
 retries, on its original model and effort. Take the latest confirmed choice before building the next
@@ -302,13 +312,12 @@ typed lead change needs the same confirmation. Refuse a launch naming the same l
 Wait for a pending lead change before using its chosen critic. Recheck the actual lead when the
 change takes effect, fails or is undone. On a conflict leave the critic off and tell the person.
 
-**This revises [decision 23][decisions].** Offer a critic at another provider. Mark a new
-destination `new` and ask before its first use, including a choice made at launch. Compare with the
-critic's current destination, or the lead's if there is no critic. Name the upstream vendor, payer
-and the data it will see. A saved choice never counts as consent to send code somewhere new. Only
-the person can choose a critic. In `-p` an explicit `--critic-model provider:model` names and
-authorises that destination. Show it and the selected payer before sending anything. Do not take a
-critic from settings or a previous run in `-p`.
+**This revises [decision 23][decisions].** Allow a critic at another provider. At launch, including
+`-p`, resolve `critic.model` like the other roles. A trusted repository can choose it. Show the
+source, destination and payer before use, without a question. `--critic-model` overrides a saved
+choice. In chat, mark a change to a new destination `new` and ask before switching. Compare with
+the current critic's destination, or the lead's if there is no critic. Name the upstream vendor,
+payer and the data it will see.
 
 Keep decisions 21, 22 and 24. Choosing a critic turns [B5][b5] off. Returning to None does not turn
 B5 on. The permission reviewer is separate. At most one round per task across retries, takeover and
@@ -318,10 +327,10 @@ second round.
 
 ### Money and safety
 
-1. Refuse a repository's plain `model` too, even at the same destination. Cover all three folder
-   settings files, aliases, provider overrides, named pairs and the new settings. Trust never lets a
-   repository pick a model, choose a critic, redirect code or decide who pays. Apply this before
-   resolving defaults in chat, setup, resume and `-p`.
+1. Honour a trusted repository's lead, sidekick, critic, effort and level in
+   [settings order][order]. A different provider, upstream vendor or higher price is a valid
+   choice. Name the file behind each role at launch and use a working choice without asking,
+   including in `-p`. The person keeps control of provider endpoints, accounts and the budget cap.
 2. Every role needs a supported provider, a price and usable access. A plan also needs that exact ID
    on its live list (`code/access.rs`, `check_role`). Enforce this below the screen for typed names,
    flags, saved choices, resumed work and restarts. Never run an unpriced model, even on a plan.
@@ -434,9 +443,10 @@ launch and says `No default saved.` Use `Esc quit` when a choice is required. Th
 
 ### Before code moves
 
-Keep the lead warning (`tui/commands.rs`, `tui/models.rs`). Ask after an answer at 20,000 history
-tokens or more, and always for a new destination or payer, even before the first request. A
-destination is a provider and, for OpenRouter, its upstream vendor (`provider/destination.rs`).
+These questions cover changes made in chat. Keep the lead warning (`tui/commands.rs`,
+`tui/models.rs`). Ask after an answer at 20,000 history tokens or more, and always for a new
+destination or payer, even before the first request. A destination is a provider and, for
+OpenRouter, its upstream vendor (`provider/destination.rs`).
 Compare each role separately. A sidekick change also asks with tasks in progress, waiting or paused.
 Say what leaves and which tasks restart, for example `New task briefs and files go to Anthropic
 using your API key. One task finishes on GPT-6 Luna. One waiting task restarts on Haiku 5.5.`
@@ -467,23 +477,31 @@ model pick cannot answer that question.
 
 ## Settings, flags and commands
 
+Use [one order][order] for every role and effort. The three files below are
+`.fusor/settings.local.json`, `.fusor/settings.json` and `~/.fusor/settings.json`.
+
 | Setting, flag or command | Meaning |
 |---|---|
-| `lead.model`, `--model ID`, `/model ID` | Choose the lead. On launch the flag wins over the saved model, then the person's own `model`, then the default |
-| `sidekick.model`, `--sidekick-model ID`, `/model sidekick ID` | Choose the sidekick. The flag wins over the saved model, then the default |
+| `lead.model`, `--model ID`, `/model ID` | Choose the lead in any of the three files, at launch or in chat |
+| `sidekick.model`, `--sidekick-model ID`, `/model sidekick ID` | Choose the sidekick independently in the same places |
 | `sidekick.model` set to `"none"`, `--no-delegate` | Save solo explicitly, or force it for one launch. A missing setting still invites a default |
 | `--openai-auth chatgpt`, `--openai-auth api-key` | Choose access ahead of personal `providers.openai.auth` (`chatgpt` or `apiKey`). Saving models leaves access alone |
-| `profile.level`, `--level standard`, `--level max` | Keep the profile level for compatibility, including its limits |
-| `effortLevel`, `--effort VALUE` | Lead override. Both accept low, medium, high, xhigh and max |
-| `pairEffort` | Shared request saved by the scale. The setting also accepts xhigh and max |
+| `profile.level`, `--level standard`, `--level max` | Set the level, including its limits, in any of the three files or at launch |
+| `effortLevel`, `--effort VALUE` | Lead override in any of the three files or at launch. Both accept low, medium, high, xhigh and max |
+| `pairEffort` | Shared request saved by the scale. All three files accept all five values |
 | `/effort`, `/effort low`, `/effort medium`, `/effort high` | Open on the scale or set both for this session. Other values give `Choose low, medium or high. For xhigh or max use --effort or settings.` |
 | `/model`, `/model sidekick` | Open on Lead or Sidekick |
 | `/model astra+terra`, `/model sol+luna` | Choose a named pair. Keep the other [pair names][pairs]. Try a known pair first, then a whole priced ID, then two names joined by `+` |
-| `/model save` | Save the models and explicit shared effort now in use. Never save a pending change |
-| `critic.model`, `--critic-model ID` | With B6, an explicit personal choice or launch override. Use `none` to turn it off. Require the flag for a critic in `-p` |
+| `/model save` | Save the models and explicit shared effort now in use. Offer “Save for me” and “Save for this repository” in a trusted repository. Never save a pending change |
+| `critic.model`, `--critic-model ID` | With B6, choose a critic in any of the three files or at launch, including in `-p`. Use `none` to turn it off |
 
-Typed changes last for this run. Enter and `/model save` merge full `provider:model` references and
-an explicitly chosen scale value into `~/.fusor/settings.json` through `code/defaults.rs`.
+Typed changes last for this run. Enter and “Save for me” write `~/.fusor/settings.json`.
+[Save for this repository][save] writes `.fusor/settings.json` and adds
+`.fusor/settings.local.json` to `.gitignore`.
+Show the destination and values first. Merge full `provider:model` references and an explicitly
+chosen scale value. Keep inherited repository choices out of personal defaults unless the
+person chooses to save them.
+
 Distinguish setting `"none"` from leaving a role untouched. Keep other keys and file permissions.
 Write after confirmation, never on a refused choice. If saving fails, say
 `Could not save defaults. Using these choices for this session only.` Setup reports a failed save.
@@ -507,9 +525,10 @@ If a later trial undoes the lead, say which default is still saved.
   the last reply to arrive. A background reply can arrive late. Use optional fields for old logs and
   version new record kinds so older readers stop safely.
 - For `--continue`, `--resume` and `/resume`, take the last effective lead and sidekick, including
-  an undo or None. Flags override the corresponding roles. Check the proposed lead against the last
-  lead's destination in both launch and session resume. A change elsewhere goes through `/model`
-  with its warning. For old logs without a sidekick record, resolve that role at launch and say so.
+  an undo or None, as the session's choices in [settings order][order]. At launch and when
+  resuming in chat, compare the proposed lead's destination with the last lead's. A change of
+  destination goes through `/model` with its warning. For old logs without a sidekick record,
+  resolve that role at launch and say so.
   Check access and prices before restarting tasks. Ask about a lost choice, or stop unattended.
 - Resolve effort afresh from flags, settings and the level. An unsaved `/effort` ends with the run.
   The log explains past requests. It grants no consent, restores no temporary payer change and never
@@ -520,9 +539,9 @@ If a later trial undoes the lead, say which default is still saved.
 | Part | Change | Tests |
 |---|---|---|
 | 1 | **Add the three models and tiers.** Supply the catalogue, prices, names, aliases and effort rows to the current picker. Leave defaults alone. | Walk every row. Start Astra by flag and select it by list and ID. Check the new rates at 272,000 and 272,001 tokens, both cache lifetimes and all five efforts. Check budgets, cost display and compaction for every listed model. Keep old Sol distinct and existing request bodies unchanged. |
-| 2 | Close the folder `model` exception and share the access check. | Try a trusted folder's bare ID, alias, same-provider model, payer, endpoint and pair in chat and `-p`. Refuse unpriced and unlisted plan choices on every path. |
+| 2 | Read role models and effort from a repository's Fusor settings. | In chat and `-p`, use both folder files, aliases and full IDs. Let Astra lead over a personal Opus. Check the source for each role, effort and level, flag overrides, no trust, fallback on missing access or price and refusal of a payer or endpoint. |
 | 3 | Resolve the suggested choices, including incomplete plan lists. | All six access rows, overlapping keys, a missing Luna, only Luna, empty and failed lists, one saved role and a lost key. No switch to a paying key and no changed unattended default. |
-| 4 | Read and save solo and shared effort. | Round-trip None, omitted roles and both overrides. Keep other settings. A failed write leaves the old file intact. Test both levels on all profiles. |
+| 4 | Save solo and shared effort. | Round-trip None, omitted roles and both overrides. Keep other settings. A failed write leaves the old file intact. Test both levels on all profiles. |
 | 5a | Keep 3a's pair names and usage tally. | Resolve each name. Count reported tokens once, including a plan and key on one model, late summaries and failed attempts. |
 | 5b | Add 3b's starting record and replay. | Compare live and replayed usage. Check the extra line in `stream-json` and no change to totals. |
 | 6 | Make the sidekick replaceable as in 3c. | Hold a request during a switch. The attempt finishes on the old client. A retry takes the new one. Refuse an unconfirmed destination. |
@@ -536,9 +555,9 @@ If a later trial undoes the lead, say which default is still saved.
 | 12 | Draw and operate the shared picker. | Check the two-column drawing, stacked lists, scrolling, resizing, dim rows, key hints, routes, focus and cancellation without colour. |
 | 13a | Use the picker on first run. | Select Astra with a key and with a plan. Test save, skip, quit, no terminal and saving a pair outside a repository. |
 | 13b | Use it in setup. | Check the list before offering a plan row. Keep a usable saved choice. Fail clearly on a write error. |
-| 14a | Open it from chat. | Exercise `/model`, `/effort`, approvals, session only, save and the plan stop in a terminal. Check typed choices outside each tier and that a forced solo run preserves settings. |
+| 14a | Open it from chat. | Exercise `/model`, `/effort`, approvals, session only, both save destinations and the plan stop in a terminal. Check typed choices outside each tier and that a forced solo run preserves settings. |
 | 14b | Restore the last pair. | Resume old and new logs after a switch, undo, explicit None, unsaved effort and lost access. |
-| 15 | With B6, add Critic. | Check the three-column drawing. Exclude the lead by every route. Try a folder choice, a declined new destination and a changed lead. Check B5 is off, only the goal and redacted diff leave and no round repeats on resume. |
+| 15 | With B6, add Critic. | Check the three-column drawing. Exclude the lead by every route. Use a repository critic without asking in chat and `-p`. Override it locally and by flag. Decline a switch in chat and change the lead. Check B5 is off, only the goal and redacted diff leave and no round repeats on resume. |
 
 ## Open decisions for the owner
 
@@ -549,9 +568,12 @@ If a later trial undoes the lead, say which default is still saved.
    separately.
 3. **Should a temporary effort survive resume?** Resolve it afresh, as today. Enter saves a
    preference, while `s` and a typed change leave the next launch alone.
-4. **Should a critic be saved?** Allow an explicit save for future chats. Keep it off by default,
-   confirm new destinations before use and require `--critic-model` in scripts.
+4. **Should the picker save a critic with the pair?** Save an explicit critic or None to the
+   chosen file. Keep the critic off by default. Scripts use the same settings as chat.
 
+[settings]: 2026-12-19-settings.md
+[order]: 2026-12-19-settings.md#precedence
+[save]: 2026-12-19-settings.md#fusor-init-and-model-save
 [prices]: https://developers.openai.com/api/docs/pricing
 [astra]: https://developers.openai.com/api/docs/models/gpt-6.3-astra
 [sol]: https://developers.openai.com/api/docs/models/gpt-6.2-sol

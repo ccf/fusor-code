@@ -56,6 +56,9 @@ to measure when a sidekick helps. The order below is approximate.
   with `fusor config instructions`.
 - **[First-run picker][defaults].** Pick and save your models and effort on the
   same screen in a new chat and in `fusor setup`.
+- **[Fusor settings](specs/2026-12-19-settings.md).** Bring over your Claude Code
+  defaults once. Share models and effort in a trusted repository and keep
+  your own choices for that repository in `.fusor/settings.local.json`.
 - **[Project instructions][first].** In a trusted folder, fall back to `AGENTS.md`
   if the search up the directory tree finds no `CLAUDE.md` variant.
 - **[Memory across sessions][memory] (proposal).** Keep personal and project notes
