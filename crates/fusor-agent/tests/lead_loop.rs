@@ -929,8 +929,15 @@ async fn nested_instructions_arrive_as_system_message_after_touch() {
         "{sys}"
     );
     assert!(sys.contains("Nested rule: use tabs."), "{sys}");
-    // The cached prefix is untouched.
-    assert_eq!(reqs[0].system, reqs[1].system);
+    // Attribution is part of the fixed prefix, even as more instructions arrive.
+    let prefix = fusor_provider::prefix::prefix_bytes;
+    assert!(
+        reqs[0]
+            .system
+            .iter()
+            .any(|block| block.text.contains("Co-Authored-By: Fusor"))
+    );
+    assert_eq!(prefix(&reqs[0]), prefix(&reqs[1]));
     let ev = events(&e.store, s.id());
     assert!(ev.iter().any(|ev| matches!(ev,
         LogEvent::HistoryMessage { message, .. } if message.role == Role::System)));

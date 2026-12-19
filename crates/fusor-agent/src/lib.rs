@@ -21,7 +21,8 @@ pub use inbox::{Inbox, LeadEvent, Pause, SafePoint, TurnInterrupt};
 pub use live::{ContextReading, LiveEvent, SwitchDrop};
 pub use meter::SpendMeter;
 pub use prompt::{
-    DELEGATION_PROMPT, SIDEKICK_PROMPT, env_facts, lead_system_prompt, sidekick_system,
+    DELEGATION_PROMPT, SIDEKICK_PROMPT, env_facts, lead_system_prompt,
+    lead_system_prompt_with_attribution, sidekick_system, sidekick_system_with_attribution,
     system_prompt, tag_escaped,
 };
 pub use rebuild::{billed_attempts, billed_costs, has_plan_records, rebuild_requests};

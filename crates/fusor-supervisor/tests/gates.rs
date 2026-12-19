@@ -270,6 +270,14 @@ async fn existing_tests_run_in_base_version() {
     let held = gate_commit(&fx.h, &base, &head, false).unwrap();
     let at = held.sha.clone();
     assert_ne!(at, head);
+    assert_eq!(
+        common::git(
+            &fx.home,
+            fx.h.path(),
+            &["log", "-1", "--format=%B", at.as_str()]
+        ),
+        "fusor gate commit"
+    );
     // The commit stays referenced until it is released, after the gate checkout pinned it.
     let hold = held.held_by().unwrap().to_owned();
     assert_eq!(fx.h.resolve(&hold).unwrap(), Some(at.clone()));

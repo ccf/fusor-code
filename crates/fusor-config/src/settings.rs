@@ -93,6 +93,8 @@ fn alias_id(value: &Value) -> bool {
 pub const FUSOR_KEYS: &[&str] = &[
     "updateCheck",
     "launchBanner",
+    "attribution.commit",
+    "attribution.pr",
     "output.capChars",
     "providers.*",
     "lead.model",
@@ -442,9 +444,6 @@ const ANY_SCOPE_KEYS: &[&str] = &[
     "voiceEnabled",
     "wheelScrollAccelerationEnabled",
     // Git.
-    "attribution.commit",
-    "attribution.pr",
-    "attribution.sessionUrl",
     "includeCoAuthoredBy",
     "includeGitInstructions",
     "prUrlTemplate",
@@ -1087,6 +1086,7 @@ pub fn read_imports_reporting(
         let Some(mut value) = read_object(fs, &file, scope, &mut ParseReport::default()) else {
             return;
         };
+        let commit_off = crate::attribution::claude_commit_off(&value);
         value.retain(|key, v| match key.as_str() {
             "env" if !scope.is_repo() => {
                 let Some(env) = v.as_object_mut() else {
@@ -1107,6 +1107,15 @@ pub fn read_imports_reporting(
                 !env.is_empty()
             }
             _ if scope == Scope::FusorUser => false,
+            "includeCoAuthoredBy" => scope == Scope::User && commit_off,
+            "attribution" if scope == Scope::User => {
+                let Some(fields) = v.as_object_mut() else {
+                    return false;
+                };
+                fields
+                    .retain(|k, v| matches!(k.as_str(), "commit" | "pr") && v.as_str() == Some(""));
+                !fields.is_empty()
+            }
             "model" => v.is_string(),
             "effortLevel" => effort_of(v).is_some(),
             "autoCompactEnabled" => v.is_boolean(),
@@ -1455,6 +1464,14 @@ pub(crate) fn sanitise(
         }
         report.unsupported.extend(pointers.into_iter().map(key_ref));
     }
+    if scope == Scope::Managed {
+        crate::attribution::managed_opt_outs(value);
+    } else if (scope.is_fusor_layer() || scope == Scope::Flag)
+        && let Some(attribution) = value.get_mut("attribution")
+        && !crate::attribution::check(attribution, file, report)
+    {
+        value.remove("attribution");
+    }
     let known = Known::new(scope);
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     if matches!(scope, Scope::User | Scope::Local | Scope::Project) {
@@ -1662,13 +1679,23 @@ struct Known {
 
 impl Known {
     fn new(scope: Scope) -> Self {
-        let fusor = FUSOR_KEYS.iter().filter(|_| scope.is_fusor_layer());
+        // Claude Code also recognises both fields. Only its opt-outs can
+        // cross over, through the one-time import.
+        let fusor = FUSOR_KEYS
+            .iter()
+            .filter(|k| scope.is_fusor_layer() || k.starts_with("attribution."));
         let mut keys: Vec<_> = KNOWN_KEY_LISTS
             .iter()
             .flat_map(|list| list.iter())
             .chain(fusor)
             .map(|k| segments(k.strip_suffix(".*").unwrap_or(k)))
             .collect();
+        if matches!(
+            scope,
+            Scope::User | Scope::Project | Scope::Local | Scope::Managed
+        ) {
+            keys.push(vec!["attribution", "sessionUrl"]);
+        }
         if matches!(scope, Scope::FusorUser | Scope::Flag) {
             keys.push(vec!["autoCompactBackgroundEnabled"]);
         }

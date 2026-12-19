@@ -787,6 +787,7 @@ pub(crate) struct DelegationIn {
     pub(crate) overlay: Arc<PolicyOverlay>,
     /// The lead session's meta, created once reconcile has run.
     pub(crate) meta: SessionMeta,
+    pub(crate) attribution: fusor_config::Attribution,
     pub(crate) sidekick: SidekickConfig,
     pub(crate) land: LandMode,
     /// Whether a person answers: the interactive session, not `-p`.
@@ -992,6 +993,7 @@ pub(crate) async fn start_delegation(
         checkouts: None,
         clock: Arc::new(SystemClock),
         limits,
+        attribution: d.attribution.clone(),
         sidekick: d.sidekick.clone(),
         attended: d.attended,
         land: d.land,
@@ -2481,6 +2483,7 @@ mod tests {
                 reload,
                 overlay: Arc::new(PolicyOverlay::new()),
                 meta,
+                attribution: Default::default(),
                 sidekick: SidekickConfig {
                     model: ModelRef {
                         provider: ProviderId::Anthropic,

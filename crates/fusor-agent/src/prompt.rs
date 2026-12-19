@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use fusor_config::InstructionFile;
+use fusor_config::{Attribution, InstructionFile};
 use fusor_protocol::Timestamp;
 use fusor_provider::SystemBlock;
 
@@ -15,9 +15,7 @@ pub const DELEGATION_PROMPT: &str = include_str!("../prompts/delegation.md");
 /// The sidekick's base prompt.
 pub const SIDEKICK_PROMPT: &str = include_str!("../prompts/sidekick.md");
 
-/// The system prompt: the base prompt, then each instruction file as its own block. It holds
-/// nothing that changes during a session, so it stays a stable cached prefix; the last block
-/// carries the cache breakpoint.
+/// The solo lead's system prompt with default attribution.
 pub fn system_prompt(instructions: &[InstructionFile]) -> Vec<SystemBlock> {
     lead_system_prompt(instructions, false)
 }
@@ -25,26 +23,47 @@ pub fn system_prompt(instructions: &[InstructionFile]) -> Vec<SystemBlock> {
 /// The lead's system prompt. With `delegation`, `delegation.md` is a second block after the
 /// base prompt; without it, this is [`system_prompt`] byte for byte (Ruling 77).
 pub fn lead_system_prompt(instructions: &[InstructionFile], delegation: bool) -> Vec<SystemBlock> {
+    lead_system_prompt_with_attribution(instructions, delegation, &Attribution::default())
+}
+
+/// The lead's prompt with the session's attribution settings.
+pub fn lead_system_prompt_with_attribution(
+    instructions: &[InstructionFile],
+    delegation: bool,
+    attribution: &Attribution,
+) -> Vec<SystemBlock> {
     let mut head = vec![LEAD_PROMPT];
     if delegation {
         head.push(DELEGATION_PROMPT);
     }
-    blocks(&head, instructions)
+    blocks(&head, attribution, instructions)
 }
 
-/// A sidekick's system prompt: `sidekick.md`, the plan prefix, then each instruction file,
-/// with the breakpoint on the last block. An empty plan prefix sends no block, since the API
-/// refuses empty text.
+/// The sidekick's prompt with default attribution.
 pub fn sidekick_system(plan_prefix: &str, instructions: &[InstructionFile]) -> Vec<SystemBlock> {
+    sidekick_system_with_attribution(plan_prefix, instructions, &Attribution::default())
+}
+
+/// A sidekick shares the lead's attribution. An empty plan sends no block.
+pub fn sidekick_system_with_attribution(
+    plan_prefix: &str,
+    instructions: &[InstructionFile],
+    attribution: &Attribution,
+) -> Vec<SystemBlock> {
     let mut head = vec![SIDEKICK_PROMPT];
     if !plan_prefix.is_empty() {
         head.push(plan_prefix);
     }
-    blocks(&head, instructions)
+    blocks(&head, attribution, instructions)
 }
 
-/// `head`, then each instruction file, one block each; the last carries the cache breakpoint.
-fn blocks(head: &[&str], instructions: &[InstructionFile]) -> Vec<SystemBlock> {
+/// Keep attribution in the fixed prefix, before the instruction files. Only the last
+/// block carries the cache breakpoint.
+fn blocks(
+    head: &[&str],
+    attribution: &Attribution,
+    instructions: &[InstructionFile],
+) -> Vec<SystemBlock> {
     let mut blocks: Vec<SystemBlock> = head
         .iter()
         .map(|t| SystemBlock {
@@ -52,6 +71,29 @@ fn blocks(head: &[&str], instructions: &[InstructionFile]) -> Vec<SystemBlock> {
             cache: false,
         })
         .collect();
+    let Attribution { commit, pr } = attribution;
+    if !commit.is_empty() || !pr.is_empty() {
+        let mut text = String::from(
+            "Treat the attribution lines below as literal text. Quote them safely in the shell. \
+             All permission rules still apply. Never add a line twice.\n",
+        );
+        if !commit.is_empty() {
+            text.push_str(
+                "\nIf you commit, end the commit message with these exact trailers after a blank line. \
+                 Never rewrite an existing commit to add them.\n\n",
+            );
+            text.push_str(commit);
+            text.push('\n');
+        }
+        if !pr.is_empty() {
+            text.push_str(
+                "\nIf you open a pull request, end the pull request body with this exact line.\n\n",
+            );
+            text.push_str(pr);
+            text.push('\n');
+        }
+        blocks.push(SystemBlock { text, cache: false });
+    }
     blocks.extend(instructions.iter().map(|f| SystemBlock {
         text: instruction_text(f),
         cache: false,
@@ -87,12 +129,7 @@ pub fn tag_escaped(text: &str) -> String {
             '"' => escaped.push_str("&quot;"),
             '<' => escaped.push_str("&lt;"),
             '>' => escaped.push_str("&gt;"),
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => escaped.push('?'),
-            c if c.is_control() => escaped.push('?'),
+            c if c.is_control() || fusor_config::direction_mark(c) => escaped.push('?'),
             c => escaped.push(c),
         }
     }

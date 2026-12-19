@@ -45,6 +45,8 @@ Fusor keeps your existing choices and leaves Claude Code's files alone.
 | `env.ANTHROPIC_DEFAULT_SONNET_MODEL` | `modelAliases.sonnet` |
 | `env.ANTHROPIC_DEFAULT_HAIKU_MODEL` | `modelAliases.haiku` |
 | `env.ANTHROPIC_DEFAULT_FABLE_MODEL` | `modelAliases.fable` |
+| `includeCoAuthoredBy: false` or `attribution.commit: ""` | `attribution.commit: ""` ([attribution](#attribution) off for commits) |
+| `attribution.pr: ""` | `attribution.pr: ""` |
 
 Fusor looks up aliases before suggesting a lead. For each alias, an existing
 `modelAliases` entry wins. Next comes an old `env` override in your personal
@@ -487,6 +489,31 @@ Folder settings cannot change this switch, even in a trusted project.
 `"autoCompactEnabled": false` turns off both forms of automatic compaction.
 You can still compact when changing models, and the lead can still recover
 if a provider refuses an oversized request.
+
+## Attribution
+
+When the lead or a sidekick commits or opens a pull request for you, Fusor asks it to
+end the commit message with `Co-Authored-By: Fusor <noreply@fusorcode.ai>` and the pull-request
+body with `🤖 Generated with [Fusor](https://github.com/ccf/fusor-code)`. Fusor's own internal
+commits never reach your branch and carry neither. A commit you make yourself is left alone.
+
+Set `attribution` in any of the three Fusor files. A missing field keeps the default, an empty
+string turns that field off, and any other string replaces it:
+
+```json
+{ "attribution": { "commit": "", "pr": "Made with Fusor" } }
+```
+
+`commit` must be one to eight `Token: value` trailer lines and `pr` a single line, each line
+at most 200 characters, with no control, direction-mark or zero-width characters. Fusor
+reports an invalid value at launch and ignores it, so the next file down decides; the default
+applies only when no file has a valid value. `fusor config report` shows both fields and the
+file each came from. Managed policy is Claude Code's file, so only its opt-outs count
+(`includeCoAuthoredBy: false`, or an empty `attribution.commit` or `attribution.pr`), and they
+override every other file. If `~/.claude/settings.json` turns attribution off the same way,
+Fusor carries that opt-out across once. Custom Claude Code text is not copied, and it outranks
+an `includeCoAuthoredBy: false` beside it. The model adds these lines by following its instructions, so a
+commit it writes some other way may lack them.
 
 ## Update check
 
