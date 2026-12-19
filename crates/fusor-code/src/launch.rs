@@ -2241,7 +2241,7 @@ pub(crate) mod tests {
 
         use crate::Command::{Login, Logout};
         assert!(access::installed().is_some());
-        assert_eq!(fusor_store::SCHEMA_VERSION, 3);
+        assert_eq!(fusor_store::SCHEMA_VERSION, 4);
         let parse = |argv: &[&str]| {
             crate::Cli::try_parse_from(std::iter::once("fusor").chain(argv.iter().copied()))
         };
@@ -3016,6 +3016,7 @@ pub(crate) mod tests {
         for session in [&lead, &child] {
             let meta = session.meta().clone();
             let turn = LogEvent::ModelTurn {
+                compaction: None,
                 model: meta.model.model.clone(),
                 request: RequestMeta {
                     effort: meta.effort,
@@ -3087,6 +3088,7 @@ pub(crate) mod tests {
             .append(
                 &lock,
                 &LogEvent::ProviderError {
+                    compaction: None,
                     class: ErrorClass::Dropped,
                     attempt: 1,
                     model: Some(ModelRef {
@@ -3159,6 +3161,7 @@ pub(crate) mod tests {
                 store.append(&lock, &event).unwrap();
             }
             let failed = LogEvent::ProviderError {
+                compaction: None,
                 class: ErrorClass::Overloaded,
                 attempt: 1,
                 model: Some(store.meta(&id).unwrap().model),

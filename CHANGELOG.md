@@ -7,6 +7,23 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- Opening the session store upgrades it to schema 4, even before the first
+  compaction. Versions 0.1.0 through 0.4.0 refuse a schema 4 store. Close
+  older copies before upgrading. Existing logs, journals and blobs stay as written.
+- In `-p --output-format stream-json`, `compaction_started` adds `model`,
+  `access` and `background`. Its `seq` identifies the compaction. A summary's
+  `model_turn` or `provider_error` carries `compaction.id` and `compaction.messages`.
+  `history_replaced` carries the same `id`. An unused attempt ends with
+  `compaction_closed`, its `id` and `disposition`. Both endings can carry
+  `join_reason` and `waited_ms` for a foreground wait.
+- `fusor stats --json` includes `compaction_waits` only for sessions with
+  completed background compactions. It gives `completed` and
+  `installed_without_wait`, plus `joined` and `waited_ms` under `threshold`,
+  `overflow` and `requested`. Compaction still runs serially.
+- For compactions logged by this version or later, `fusor stats` no longer
+  counts an interrupted summary in `compactions_failed`. The `Compactions:`
+  line also shows the cost when both the installation and failure counts
+  are zero.
 - `fusor login` goes straight to the sign-in URL unless a setting needs
   attention. The success line changed from `Signed in as <email>.` to
   `Signed in with ChatGPT.` The reminder beginning

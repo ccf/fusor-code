@@ -988,6 +988,7 @@ async fn the_picker_marks_a_session_with_plan_turns() {
         }),
         message: None,
         billing: mark,
+        compaction: None,
     };
     e.store.append(lock, &failed).unwrap();
     let prices = &l.deps.prices;
@@ -1125,6 +1126,7 @@ async fn restored_spend_counts_a_billed_failed_attempt() {
         usage,
         message: None,
         billing: None,
+        compaction: None,
     };
     let usage = Usage {
         input: 10_000,
@@ -1175,6 +1177,7 @@ async fn restored_spend_prices_a_failed_attempt_at_its_own_model() {
         }),
         message: None,
         billing: None,
+        compaction: None,
     };
     e.store.append(lock, &failed).unwrap();
     let prices = &l.deps.prices;

@@ -11,7 +11,8 @@ use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::PlanEntry;
 use fusor_protocol::task::{StepId, TaskId, TaskState};
 use fusor_protocol::{
-    AgentRole, CacheTier, ErrorClass, LogEvent, ModelRef, ProviderId, TierFamily, Timestamp, Usage,
+    AgentRole, CacheTier, CompactionDisposition, CompactionReason, ErrorClass, LogEvent, ModelRef,
+    ProviderId, TierFamily, Timestamp, Usage,
 };
 use fusor_provider::cache;
 use fusor_provider::pricing::{
@@ -103,6 +104,54 @@ pub struct PlanTally {
     pub usage: Usage,
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Joins {
+    joined: u32,
+    waited_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct CompactionWaits {
+    completed: u32,
+    installed_without_wait: u32,
+    threshold: Joins,
+    overflow: Joins,
+    requested: Joins,
+}
+
+impl CompactionWaits {
+    /// Called once per validated background ending, including unused work.
+    fn finish(
+        &mut self,
+        disposition: Option<CompactionDisposition>,
+        reason: Option<CompactionReason>,
+        waited_ms: Option<u64>,
+    ) {
+        // A cancelled stream may have cost a wait without ever finishing.
+        self.completed += u32::from(disposition != Some(CompactionDisposition::Cancelled));
+        let installed = disposition.is_none();
+        let Some((reason, ms)) = reason.zip(waited_ms) else {
+            self.installed_without_wait += u32::from(installed);
+            return;
+        };
+        let joins = match reason {
+            CompactionReason::Threshold => &mut self.threshold,
+            CompactionReason::Overflow => &mut self.overflow,
+            CompactionReason::Requested => &mut self.requested,
+        };
+        joins.joined += 1;
+        joins.waited_ms = joins.waited_ms.saturating_add(ms);
+    }
+
+    fn rows(&self) -> [(&'static str, &Joins); 3] {
+        [
+            ("threshold", &self.threshold),
+            ("overflow", &self.overflow),
+            ("requested", &self.requested),
+        ]
+    }
+}
+
 /// What a session's log says about its usage and cost.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Summary {
@@ -157,30 +206,33 @@ pub struct Summary {
     /// The cost of every summary turn and billed failed summary attempt, accepted or not;
     /// `None` when one of them has no price.
     pub compaction_usd: Option<Decimal>,
+    compaction_waits: CompactionWaits,
 }
 
 impl Summary {
     /// Each metered turn counts at the `cost_usd` it logged. A failed attempt that was
     /// billed (a `ProviderError` with usage) is priced at its requested model, falling
     /// back to the current lead model. A missing price leaves the cost unknown.
-    fn from_log(id: &SessionId, records: &[LogRecord], prices: &PriceTable) -> Self {
+    fn from_log(
+        id: &SessionId,
+        records: &[LogRecord],
+        prices: &PriceTable,
+    ) -> Result<Self, StoreError> {
         let mut s = Self {
             logged: true,
             compaction_usd: Some(Decimal::ZERO),
             ..Self::default()
         };
         let mut requested = None;
-        // The messages a compaction started summarizing, until its summary turn (the next
-        // turn whose request held one more message, as `rebuild_requests` reads it) or the
-        // next history message.
-        let mut compacting: Option<u32> = None;
-        let mut started = 0u32;
+        let mut legacy_starts = 0u32;
+        let mut legacy_installs = 0;
         let mut prev: Option<(Timestamp, String)> = None;
         // The model whose turn made the calls that follow, and the edit calls not yet
         // answered with the model that made each.
         let mut caller: Option<String> = None;
         let mut pending: BTreeMap<String, String> = BTreeMap::new();
-        for record in records {
+        for row in fusor_agent::classify_compactions(records) {
+            let (record, info) = row?;
             match &record.event {
                 LogEvent::ToolCall {
                     id, name, decision, ..
@@ -223,12 +275,36 @@ impl Summary {
                     to: model,
                     ..
                 } => requested = Some(model.clone()),
-                LogEvent::CompactionStarted { messages, .. } => {
-                    started += 1;
-                    compacting = Some(*messages);
+                LogEvent::CompactionStarted { model: None, .. } => legacy_starts += 1,
+                LogEvent::HistoryReplaced {
+                    id,
+                    join_reason,
+                    waited_ms,
+                    ..
+                } => {
+                    s.compactions += 1;
+                    legacy_installs += u32::from(id.is_none());
+                    if info.background {
+                        s.compaction_waits.finish(None, *join_reason, *waited_ms);
+                    }
                 }
-                LogEvent::HistoryReplaced { .. } => s.compactions += 1,
-                LogEvent::HistoryMessage { .. } => compacting = None,
+                LogEvent::CompactionClosed {
+                    disposition,
+                    join_reason,
+                    waited_ms,
+                    ..
+                } => {
+                    if matches!(
+                        disposition,
+                        CompactionDisposition::Failed | CompactionDisposition::Rejected
+                    ) {
+                        s.compactions_failed += 1;
+                    }
+                    if info.background {
+                        s.compaction_waits
+                            .finish(Some(*disposition), *join_reason, *waited_ms);
+                    }
+                }
                 LogEvent::ModelTurn {
                     model,
                     request,
@@ -238,16 +314,15 @@ impl Summary {
                     billing,
                     ..
                 } => {
-                    let summary = compacting.take();
                     s.turns += 1;
-                    let key = model_key(requested.as_ref(), model);
+                    let key = model_key(info.model.or(requested.as_ref()), model);
                     let tier = if billing.is_some() {
                         let tally = s.plan_usage.entry(key.clone()).or_default();
                         tally.turns += 1;
                         tally.usage.add(usage);
                         request.cache_tier
                     } else {
-                        if summary.is_some_and(|n| request.message_count == n.saturating_add(1)) {
+                        if info.summary.is_some() {
                             s.compaction_usd =
                                 s.compaction_usd.and_then(|c| c.checked_add(*cost_usd));
                         }
@@ -256,6 +331,11 @@ impl Summary {
                         s.add(id, &key, family, usage, Some(*cost_usd));
                         tier
                     };
+                    // A background completion can fall between a call and its log
+                    // entry. It also tells us nothing about the foreground cache gap.
+                    if info.background {
+                        continue;
+                    }
                     caller = Some(key);
                     // A duration too large to subtract leaves the start unknown, and no miss
                     // is classified for the turn.
@@ -294,10 +374,7 @@ impl Summary {
                     billing,
                     ..
                 } => {
-                    // The summary makes one attempt: its failure, billed or not, ends the
-                    // compaction.
-                    let summary = compacting.take().is_some();
-                    let model = model.as_ref().or(requested.as_ref());
+                    let model = info.model.or(model.as_ref()).or(requested.as_ref());
                     let key = model_key(model, model.map_or("", |m| &m.model));
                     if billing.is_some() {
                         let tally = s.plan_usage.entry(key).or_default();
@@ -314,7 +391,7 @@ impl Summary {
                         .and_then(|m| prices.lookup_ref(m))
                         .map(|p| turn_cost(p, usage));
                     s.add(id, &key, row_family(&key), usage, cost);
-                    if summary {
+                    if info.summary.is_some() {
                         s.compaction_usd = s
                             .compaction_usd
                             .zip(cost)
@@ -324,8 +401,8 @@ impl Summary {
                 _ => {}
             }
         }
-        s.compactions_failed = started.saturating_sub(s.compactions);
-        s
+        s.compactions_failed += legacy_starts.saturating_sub(legacy_installs);
+        Ok(s)
     }
 
     /// The lead session `id` with its sidekick sessions (Ruling 35): each log is summed as
@@ -339,7 +416,7 @@ impl Summary {
         prices: &PriceTable,
     ) -> Result<Self, StoreError> {
         let lead_log = store.read_log(id)?;
-        let mut s = Self::from_log(id, &lead_log, prices);
+        let mut s = Self::from_log(id, &lead_log, prices)?;
         s.lead_models = s.models.clone();
         s.sidekick_usd = Some(Decimal::ZERO);
         let mut spend: Spend = BTreeMap::new();
@@ -353,7 +430,7 @@ impl Summary {
                     s.children += 1;
                     let (attempt, cost) = match store.read_log(&child) {
                         Ok(records) => {
-                            let c = Self::from_log(&child, &records, prices);
+                            let c = Self::from_log(&child, &records, prices)?;
                             s.absorb(&child, &c);
                             (attempt_of(&records), c.total.cost_usd)
                         }
@@ -869,6 +946,17 @@ fn stats_json(id: &SessionId, s: &Summary, prices: &PriceTable) -> Value {
         "lead_only_range_usd": null,
         "prices": prices_json(prices),
     });
+    let waits = &s.compaction_waits;
+    if waits.completed > 0 {
+        let mut breakdown = json!({
+            "completed": waits.completed,
+            "installed_without_wait": waits.installed_without_wait,
+        });
+        for (reason, joins) in waits.rows() {
+            breakdown[reason] = json!({"joined": joins.joined, "waited_ms": joins.waited_ms});
+        }
+        stats["compaction_waits"] = breakdown;
+    }
     // An unread log has the flag and no tally: there are no rows to give.
     if !s.plan_usage.is_empty() {
         let mut rows = s.plan_json();
@@ -1065,7 +1153,7 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
             }
         }
     }
-    if s.compactions + s.compactions_failed > 0 {
+    if s.compactions + s.compactions_failed > 0 || s.compaction_usd != Some(Decimal::ZERO) {
         let _ = writeln!(
             out,
             "Compactions: {}, {} failed, cost {}",
@@ -1073,6 +1161,21 @@ pub(crate) fn stats_text(id: &SessionId, s: &Summary, prices: &PriceTable) -> St
             s.compactions_failed,
             usd(s.compaction_usd, " USD")
         );
+    }
+    let waits = &s.compaction_waits;
+    if waits.completed > 0 {
+        let _ = writeln!(
+            out,
+            "Background compactions: {} completed, {} installed without waiting",
+            waits.completed, waits.installed_without_wait
+        );
+        for (reason, joins) in waits.rows() {
+            let _ = writeln!(
+                out,
+                "  {reason}: {} joined, {} ms",
+                joins.joined, joins.waited_ms
+            );
+        }
     }
     out
 }
@@ -1364,10 +1467,11 @@ mod tests {
                         stop: StopReason::EndTurn,
                         duration_ms: 10,
                         billing: None,
+                        compaction: None,
                     },
                 ),
             ];
-            let summary = Summary::from_log(&id, &log, &prices);
+            let summary = Summary::from_log(&id, &log, &prices).unwrap();
             assert_eq!(summary.models.keys().collect::<Vec<_>>(), [key]);
         }
     }
@@ -1452,6 +1556,7 @@ mod tests {
             stop: StopReason::EndTurn,
             duration_ms: 5,
             billing: None,
+            compaction: None,
         }
     }
 
@@ -1466,6 +1571,7 @@ mod tests {
             usage: Some(usage),
             message: None,
             billing: None,
+            compaction: None,
         }
     }
 
@@ -1554,7 +1660,8 @@ mod tests {
         );
     }
 
-    use fusor_protocol::{Billing, Message, Role};
+    use fusor_agent::CompactionWait;
+    use fusor_protocol::{Access, Billing, CompactionLink, Message, Role};
     use fusor_store::LiveLock;
 
     const KEY: &str = "openai:gpt-6-luna";
@@ -1620,6 +1727,7 @@ mod tests {
             usage,
             message: None,
             billing: Some(Billing::Plan),
+            compaction: None,
         }
     }
 
@@ -1680,17 +1788,327 @@ mod tests {
         LogEvent::CompactionStarted {
             reason: fusor_protocol::CompactionReason::Threshold,
             messages: 0,
+            model: None,
+            access: None,
+            background: None,
         }
     }
 
     fn replaced() -> LogEvent {
         LogEvent::HistoryReplaced {
+            id: None,
+            join_reason: None,
+            waited_ms: None,
             messages: 0,
             message: Message {
                 role: Role::User,
                 content: vec![],
             },
         }
+    }
+
+    fn prompt() -> LogEvent {
+        LogEvent::HistoryMessage {
+            message: Message {
+                role: Role::User,
+                content: vec![fusor_protocol::ContentBlock::Text {
+                    text: "prompt".into(),
+                    extra: Default::default(),
+                }],
+            },
+            instructions: None,
+            typed: Some(vec![0]),
+        }
+    }
+
+    fn snapshot(store: &SessionStore, lead: &LiveLock, name: &str, access: Access) -> u64 {
+        store
+            .append(
+                lead,
+                &LogEvent::CompactionStarted {
+                    reason: CompactionReason::Threshold,
+                    messages: 1,
+                    model: Some(ModelRef {
+                        provider: ProviderId::OpenAi,
+                        model: name.into(),
+                    }),
+                    access: Some(access),
+                    background: Some(true),
+                },
+            )
+            .unwrap()
+    }
+
+    fn linked(id: u64, mut event: LogEvent) -> LogEvent {
+        let link = Some(CompactionLink { id, messages: 1 });
+        match &mut event {
+            LogEvent::ModelTurn {
+                request,
+                compaction,
+                ..
+            } => {
+                request.message_count = 2;
+                *compaction = link;
+            }
+            LogEvent::ProviderError { compaction, .. } => *compaction = link,
+            _ => unreachable!(),
+        }
+        event
+    }
+
+    fn ending(
+        id: u64,
+        disposition: Option<CompactionDisposition>,
+        wait: CompactionWait,
+    ) -> LogEvent {
+        let (join_reason, waited_ms) = wait.fields();
+        match disposition {
+            Some(disposition) => LogEvent::CompactionClosed {
+                id,
+                disposition,
+                join_reason,
+                waited_ms,
+            },
+            None => LogEvent::HistoryReplaced {
+                id: Some(id),
+                messages: 1,
+                join_reason,
+                waited_ms,
+                message: Message {
+                    role: Role::User,
+                    content: vec![],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn stats_distinguishes_ready_from_waited() {
+        use CompactionDisposition::{Discarded, Failed};
+        use CompactionReason::{Overflow, Requested, Threshold};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let wait = |reason, us| {
+            let mut w = CompactionWait::default();
+            w.add(reason, now, now + Duration::from_micros(us));
+            w
+        };
+        let brief = wait(Threshold, 900);
+        let mut interrupted = wait(Threshold, 3_700);
+        let later = now + Duration::from_secs(60);
+        interrupted.add(Requested, later, later + Duration::from_micros(5_600));
+        assert_eq!(brief.fields(), (Some(Threshold), Some(0)));
+        assert_eq!(interrupted.fields(), (Some(Threshold), Some(9)));
+        let (id, s) = session_with(|store, lead| {
+            store.append(lead, &prompt()).unwrap();
+            store.append(lead, &turn("0.01", tokens(1))).unwrap();
+            for (close, wait) in [
+                (None, CompactionWait::default()),
+                (None, brief),
+                (None, interrupted),
+                (Some(Failed), wait(Overflow, 4_000)),
+                (Some(Discarded), wait(Requested, 8_000)),
+                (Some(Discarded), CompactionWait::default()),
+            ] {
+                let id = snapshot(store, lead, LUNA, Access::Metered);
+                let event = if close == Some(Failed) {
+                    failed_attempt(tokens(1))
+                } else {
+                    turn("0.1", tokens(1))
+                };
+                store.append(lead, &linked(id, event)).unwrap();
+                store.append(lead, &ending(id, close, wait)).unwrap();
+            }
+            // An error without its close is paid, but has no completed wait.
+            let id = snapshot(store, lead, LUNA, Access::Metered);
+            store
+                .append(lead, &linked(id, failed_attempt(tokens(1))))
+                .unwrap();
+        });
+        let prices = test_prices();
+        assert_eq!((s.compactions, s.compactions_failed), (3, 1));
+        assert_eq!(s.compaction_usd, Some(Decimal::new(500212, 6)));
+        assert_eq!(
+            stats_json(&id, &s, &prices)["compaction_waits"],
+            json!({
+                "completed":6, "installed_without_wait":1,
+                "threshold":{"joined":2,"waited_ms":9},
+                "overflow":{"joined":1,"waited_ms":4},
+                "requested":{"joined":1,"waited_ms":8},
+            })
+        );
+        let text = stats_text(&id, &s, &prices);
+        for row in [
+            "Background compactions: 6 completed, 1 installed without waiting",
+            "threshold: 2 joined, 9 ms",
+            "overflow: 1 joined, 4 ms",
+            "requested: 1 joined, 8 ms",
+        ] {
+            assert!(text.contains(row), "{text}");
+        }
+        assert!(
+            print_result(&id, &s, &prices)
+                .get("compaction_waits")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_cancelled_stream_is_not_a_completed_background_job() {
+        let (id, s) = session_with(|store, lead| {
+            store.append(lead, &prompt()).unwrap();
+            let close = LogEvent::CompactionClosed {
+                id: snapshot(store, lead, LUNA, Access::Metered),
+                disposition: CompactionDisposition::Cancelled,
+                join_reason: Some(CompactionReason::Threshold),
+                waited_ms: Some(7),
+            };
+            store.append(lead, &close).unwrap();
+        });
+        let prices = test_prices();
+        assert_eq!(s.compaction_waits.completed, 0);
+        assert_eq!(s.compaction_waits.threshold.joined, 1);
+        assert_eq!(s.compaction_waits.threshold.waited_ms, 7);
+        assert!(
+            stats_json(&id, &s, &prices)
+                .get("compaction_waits")
+                .is_none()
+        );
+        assert!(!stats_text(&id, &s, &prices).contains("Background compactions"));
+    }
+
+    #[test]
+    fn an_uninstalled_plan_summary_restores_coverage_without_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let lead = start(&store, None);
+        let id = *lead.id();
+        store.append(&lead, &prompt()).unwrap();
+        let job = snapshot(&store, &lead, LUNA, Access::Plan);
+        store.append(&lead, &linked(job, plan_turn(2))).unwrap();
+        drop(lead);
+
+        let prices = test_prices();
+        let s = Summary::from_session(&store, &id, &prices).unwrap();
+        assert_eq!((s.turns, s.compactions, s.compactions_failed), (1, 0, 0));
+        assert_eq!(s.plan_usage[KEY].usage, plan_tokens(2));
+        assert!(
+            stats_json(&id, &s, &prices)
+                .get("compaction_waits")
+                .is_none()
+        );
+        let meter = fusor_agent::SpendMeter::new(None, None);
+        let _lead = crate::launch::reopen(&store, &id, &prices, &meter).unwrap();
+        assert_eq!(meter.spent(), Decimal::ZERO);
+        assert!(meter.has_plan());
+    }
+
+    #[test]
+    fn unused_summary_is_billed_once() {
+        use CompactionDisposition::{Cancelled, Discarded, Failed, Rejected};
+        let prices = test_prices();
+        let dir = tempfile::tempdir().unwrap();
+        let store = &SessionStore::open(dir.path()).unwrap();
+        let lead = start(store, None);
+        let append = |event| store.append(&lead, &event).unwrap();
+        append(prompt());
+        append(turn("0.01", tokens(1)));
+        let cancelled = snapshot(store, &lead, LUNA, Access::Metered);
+        append(ending(
+            cancelled,
+            Some(Cancelled),
+            CompactionWait::default(),
+        ));
+        let id = snapshot(store, &lead, LUNA, Access::Metered);
+        append(LogEvent::ModelSwitch {
+            role: AgentRole::Lead,
+            from: None,
+            to: ModelRef {
+                provider: ProviderId::Anthropic,
+                model: "claude-opus-5-5".into(),
+            },
+            fusion: None,
+            profile: None,
+            prompt_tokens: 0,
+            estimate_usd: None,
+            confirmed: true,
+        });
+        let mut ordinary = turn("0.02", tokens(2));
+        if let LogEvent::ModelTurn { model, request, .. } = &mut ordinary {
+            *model = "claude-opus-5-5".into();
+            request.cache_tier = CacheTier::H1;
+            request.message_count = 2;
+        }
+        append(ordinary);
+        append(linked(id, turn("0.12", tokens(3))));
+        append(ending(id, Some(Discarded), CompactionWait::default()));
+        append(LogEvent::ToolCall {
+            id: "c".into(),
+            name: "Edit".into(),
+            input: json!({}),
+            decision: fusor_protocol::Decision::Allow,
+        });
+        let discarded = Summary::from_session(store, lead.id(), &prices).unwrap();
+        assert_eq!(discarded.models[KEY].usage, tokens(4));
+        assert_eq!(discarded.edits["anthropic:claude-opus-5-5"].calls, 1);
+        assert!(
+            stats_text(lead.id(), &discarded, &prices)
+                .contains("Compactions: 0, 0 failed, cost 0.12 USD")
+        );
+        append(LogEvent::SessionResumed {
+            model: ModelRef {
+                provider: ProviderId::OpenAi,
+                model: LUNA.into(),
+            },
+            fusor_version: "test".into(),
+        });
+        for (access, outcome, close) in [
+            (Access::Metered, turn("0.24", tokens(4)), None),
+            (Access::Metered, turn("0.48", tokens(5)), Some(Rejected)),
+            (Access::Metered, failed_attempt(tokens(1)), Some(Failed)),
+            (Access::Plan, plan_turn(2), Some(Discarded)),
+            (
+                Access::Plan,
+                plan_attempt(ErrorClass::Overloaded, Some(plan_tokens(3))),
+                Some(Failed),
+            ),
+        ] {
+            let id = snapshot(store, &lead, LUNA, access);
+            append(linked(id, outcome));
+            append(ending(id, close, CompactionWait::default()));
+        }
+        let known = Summary::from_session(store, lead.id(), &prices).unwrap();
+        assert_eq!(
+            (known.turns, known.compactions, known.compactions_failed),
+            (6, 1, 3)
+        );
+        assert_eq!(known.plan_usage[KEY].usage, plan_tokens(5));
+        assert_eq!(known.total.usage, tokens(16));
+        assert_eq!(known.total.cost_usd, Some(Decimal::new(870106, 6)));
+        assert_eq!(known.compaction_usd, Some(Decimal::new(840106, 6)));
+        let log = store.read_log(lead.id()).unwrap();
+        assert_eq!(
+            fusor_agent::billed_costs(&log, &prices).sum::<Option<Decimal>>(),
+            known.total.cost_usd
+        );
+
+        let id = snapshot(store, &lead, "unpriced", Access::Metered);
+        let mut error = failed_attempt(tokens(1));
+        if let LogEvent::ProviderError { model: Some(m), .. } = &mut error {
+            m.model = "unpriced".into();
+        }
+        append(linked(id, error));
+        append(ending(id, Some(Failed), CompactionWait::default()));
+        let id = *lead.id();
+        drop(lead);
+        let s = Summary::from_session(store, &id, &prices).unwrap();
+        assert_eq!((s.total.cost_usd, s.compaction_usd), (None, None));
+        assert_eq!(s.known_usd, Decimal::new(870106, 6));
+        assert!(stats_json(&id, &s, &prices)["compaction_usd"].is_null());
+        let meter = fusor_agent::SpendMeter::new(None, None);
+        let _reopened = crate::launch::reopen(store, &id, &prices, &meter).unwrap();
+        assert_eq!(meter.spent(), s.known_usd);
+        assert!(meter.has_plan());
     }
 
     #[test]

@@ -67,7 +67,7 @@ pub(crate) struct Writer<R> {
 
 impl<R: Record> Writer<R> {
     /// Opens or creates the file, scans it and truncates a torn final line.
-    fn recover(path: &Path) -> Result<Self, StoreError> {
+    fn recover(path: &Path, supported: u32) -> Result<Self, StoreError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -80,7 +80,7 @@ impl<R: Record> Writer<R> {
             // The file may be new: make its directory entry durable.
             fsync_dir(path.parent().expect("record files have a parent"))?;
         }
-        let scan = scan::<R>(&file, path, false, 0)?;
+        let scan = scan::<R>(&file, path, false, 0, supported)?;
         if len > scan.end {
             file.set_len(scan.end)?;
             file.sync_all()?;
@@ -111,7 +111,9 @@ pub(crate) fn append<R: Record>(
     }
     let w = match writers.get_mut(id) {
         Some(w) => w,
-        None => writers.entry(*id).or_insert(Writer::recover(path)?),
+        None => writers
+            .entry(*id)
+            .or_insert(Writer::recover(path, SCHEMA_VERSION)?),
     };
     let seq = w.next_seq;
     let mut line = serde_json::to_vec(&RecordOut {
@@ -148,7 +150,13 @@ struct Scan<R> {
 /// Parses the file from byte `from`, the start of a record, keeping the records if `keep` is
 /// set. `end` is a byte offset in the file. From the start the first seq must be 0; from
 /// elsewhere the first record read sets it.
-fn scan<R: Record>(file: &File, path: &Path, keep: bool, from: u64) -> Result<Scan<R>, StoreError> {
+fn scan<R: Record>(
+    file: &File,
+    path: &Path,
+    keep: bool,
+    from: u64,
+    supported: u32,
+) -> Result<Scan<R>, StoreError> {
     let mut reader = BufReader::new(file);
     reader.seek(SeekFrom::Start(from))?;
     let mut out = Scan {
@@ -180,10 +188,10 @@ fn scan<R: Record>(file: &File, path: &Path, keep: bool, from: u64) -> Result<Sc
                 // a newer Fusor's record, or a damaged one. Refuse it rather than drop it.
                 Ok(v) => {
                     let schema = v.get("schema").and_then(serde_json::Value::as_u64);
-                    if let Some(found) = schema.filter(|s| *s > u64::from(SCHEMA_VERSION)) {
+                    if let Some(found) = schema.filter(|s| *s > u64::from(supported)) {
                         return Err(StoreError::NewerSchema {
                             found: u32::try_from(found).unwrap_or(u32::MAX),
-                            supported: SCHEMA_VERSION,
+                            supported,
                         });
                     }
                     return Err(StoreError::Corrupt(format!(
@@ -202,10 +210,10 @@ fn scan<R: Record>(file: &File, path: &Path, keep: bool, from: u64) -> Result<Sc
                 }
             },
         };
-        if rec.schema() > SCHEMA_VERSION {
+        if rec.schema() > supported {
             return Err(StoreError::NewerSchema {
                 found: rec.schema(),
-                supported: SCHEMA_VERSION,
+                supported,
             });
         }
         if std::mem::take(&mut first) {
@@ -238,7 +246,7 @@ pub(crate) fn read_all<R: Record>(path: &Path, dir: &Path) -> Result<Vec<R>, Sto
         }
         Err(e) => return Err(e.into()),
     };
-    Ok(scan::<R>(&file, path, true, 0)?.records)
+    Ok(scan::<R>(&file, path, true, 0, SCHEMA_VERSION)?.records)
 }
 
 /// The committed records of the file at `path` after byte `from`, which is 0 or an offset a
@@ -260,7 +268,7 @@ pub(crate) fn read_from<R: Record>(
     if file.metadata()?.len() <= from {
         return Ok((Vec::new(), from));
     }
-    let scan = scan::<R>(&file, path, true, from)?;
+    let scan = scan::<R>(&file, path, true, from, SCHEMA_VERSION)?;
     Ok((scan.records, scan.end))
 }
 
@@ -270,6 +278,49 @@ mod tests {
     use crate::{JournalRecord, LogRecord};
     use fusor_protocol::journal::{JournalEntry, LandingId};
     use fusor_protocol::{LogEvent, SessionOutcome};
+
+    #[test]
+    fn version_three_refuses_linked_compaction() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let marker = root.join("store.json");
+        fs::write(&marker, br#"{"schema":3}"#).unwrap();
+        crate::SessionStore::open(root).unwrap();
+        let refused = |err| {
+            assert!(matches!(
+                err,
+                StoreError::NewerSchema {
+                    found: 4,
+                    supported: 3
+                }
+            ));
+        };
+        refused(crate::schema::check(root, 3).unwrap_err());
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":4}"#);
+
+        // Copy a committed line and a torn tail. Test both paths in the
+        // scanner: a readable event with new fields and an unknown variant.
+        let path = root.join("log.jsonl");
+        for (event, readable) in [
+            (
+                r#"{"type":"provider_error","class":"dropped","attempt":1,"compaction":{"id":7,"messages":2}}"#,
+                true,
+            ),
+            (r#"{"type":"unknown_event"}"#, false),
+        ] {
+            let line =
+                format!(r#"{{"seq":0,"ts":"2026-12-18T00:00:00Z","schema":4,"event":{event}}}"#);
+            assert_eq!(serde_json::from_str::<LogRecord>(&line).is_ok(), readable);
+            let bytes = format!("{line}\n{{");
+            fs::write(&path, &bytes).unwrap();
+            let file = File::open(&path).unwrap();
+            refused(scan::<LogRecord>(&file, &path, true, 0, 3).err().unwrap());
+            refused(Writer::<LogRecord>::recover(&path, 3).unwrap_err());
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        }
+    }
 
     // Exercise both the borrowed representation used by append and the owned
     // record that readers can serialize again.

@@ -246,7 +246,17 @@ with no metered entry. If Fusor cannot read the log, `fusor.plan_usage` is
 The `stream-json` line for a plan turn has `"billing": "plan"` and a `cost_usd`
 of `0`, a placeholder because Fusor cannot price the turn. Its `request` has
 `"max_tokens": null`. The new error classes are `sign_in_ended` and `plan_limit`.
-Compatible log and journal lines keep schema 2, even in a schema 3 store.
+Opening the store upgrades it to schema 4. Older versions refuse the upgraded
+store. Log and journal lines that only need schema 2 or 3 keep that version.
+
+In `stream-json`, a `compaction_started` record gives the model, access
+(`metered` or `plan`), reason and message count. Its `seq` identifies the
+attempt in this session. The summary's `model_turn` or `provider_error` links
+back with `compaction.id` and `compaction.messages`. Only `history_replaced`
+commits the summary. Otherwise `compaction_closed` gives the disposition
+(`failed`, `rejected`, `cancelled` or `discarded`). Both endings carry `id`.
+Serial attempts set `background` to `false` and omit `join_reason` and
+`waited_ms`. The final result object is unchanged.
 
 `--max-budget-usd` skips plan turns. A budget already used up by metered spend
 still stops the run. With the lead on the plan, stderr then says
