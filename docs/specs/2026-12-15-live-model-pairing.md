@@ -12,6 +12,8 @@
 
 ### 1. What the person sees
 
+> The three screens and their keys are superseded by [the model picker](2026-12-19-model-picker.md#what-the-person-sees).
+
 `/model` with no argument opens the picker, also while the lead works. The open picker or warning owns every key but Ctrl+C, Esc included. An approval prompt takes priority: the picker's keys count as typing for the existing pause, and the picker returns as it was after the answer.
 
 **A fusion is shown as two friendly names joined by the spark:** `Opus 5.5 ✦ GPT-6 Luna`, lead first, always. `✦` is the spark of the launch banner and the working spinner, and reads without colour. In the picker it takes the banner's spark colour, a pale yellow (`SPARK` in `banner.rs`); elsewhere it is plain. A person cannot type it, so a fusion also has a slug, `fable+sonnet`, for `/model`, `--fusion` and the settings key.
