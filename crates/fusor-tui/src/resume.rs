@@ -98,39 +98,25 @@ pub fn transcript_tail(records: &[LogRecord], cwd: &Path, scanner: &Scanner) -> 
     let mut t = Transcript::default();
     let mut tools = ToolRows::default();
     let legacy_first = legacy_first_user(records);
-    // As `rebuild_requests` reads it: the next turn after `CompactionStarted` with one more
-    // message than it summarized is the summary.
-    let mut compacting: Option<u32> = None;
-    for record in records {
+    for row in fusor_agent::classify_compactions(records) {
+        let Ok((record, info)) = row else {
+            // Session::resume reports the corrupt link before the first frame.
+            return Vec::new();
+        };
+        if info.summary.is_some() {
+            continue;
+        }
         match &record.event {
             LogEvent::HistoryMessage { .. } => {
-                compacting = None;
                 for text in user_text(record, legacy_first) {
                     t.user(&scanner.redact(text).text);
                 }
             }
-            LogEvent::CompactionStarted { messages, .. } => {
-                t.close_run();
-                compacting = Some(*messages);
-            }
-            LogEvent::ProviderError { .. } => {
-                t.close_run();
-                compacting = None;
-            }
+            LogEvent::CompactionStarted { .. } if !info.background => t.close_run(),
+            LogEvent::ProviderError { .. } => t.close_run(),
             LogEvent::SessionEnded { .. } => t.finish(),
             LogEvent::HistoryReplaced { .. } => t.note("Conversation compacted"),
-            LogEvent::ModelTurn {
-                request,
-                message,
-                stop,
-                ..
-            } => {
-                if compacting
-                    .take()
-                    .is_some_and(|n| request.message_count == n.saturating_add(1))
-                {
-                    continue;
-                }
+            LogEvent::ModelTurn { message, stop, .. } => {
                 for b in &message.content {
                     if let ContentBlock::Text { text, .. } = b {
                         t.delta(&scanner.redact(text).text);

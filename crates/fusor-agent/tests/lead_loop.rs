@@ -1105,7 +1105,7 @@ const REQUEST_KEYS: [&str; 6] = [
 ];
 
 #[tokio::test]
-async fn a_key_sessions_compaction_records_log_the_same_fields_as_before() {
+async fn only_the_summary_attempts_link_to_their_compaction_starts() {
     // The threshold the compaction tests set: a prompt this large compacts at the next safe
     // point.
     const AT: u64 = 1_000;
@@ -1163,9 +1163,13 @@ async fn a_key_sessions_compaction_records_log_the_same_fields_as_before() {
         .join(s.id().to_string())
         .join("log.jsonl");
     let log = fs::read_to_string(path).unwrap();
-    let records: Vec<_> = log
+    let lines: Vec<Value> = log
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap()["event"].take())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let records: Vec<_> = lines
+        .iter()
+        .map(|line| &line["event"])
         .filter(|event| event["type"] == "model_turn" || event["type"] == "provider_error")
         .collect();
     let types: Vec<_> = records
@@ -1182,11 +1186,63 @@ async fn a_key_sessions_compaction_records_log_the_same_fields_as_before() {
             "model_turn"
         ]
     );
-    for record in &records {
-        if record["type"] == "provider_error" {
-            assert_eq!(keys(record), ERROR_KEYS, "{record}");
+    for line in &lines {
+        let event = &line["event"];
+        let linked = event.get("compaction").is_some()
+            || matches!(
+                event["type"].as_str(),
+                Some("compaction_started" | "compaction_closed" | "history_replaced")
+            );
+        assert_eq!(line["schema"], if linked { 4 } else { 2 });
+    }
+    let mut starts = lines
+        .iter()
+        .filter(|r| r["event"]["type"] == "compaction_started");
+    for (i, record) in records.iter().enumerate() {
+        let mut expected = if i == 1 {
+            ERROR_KEYS.to_vec()
         } else {
-            assert_eq!(keys(record), TURN_KEYS, "{record}");
+            TURN_KEYS.to_vec()
+        };
+        if i == 1 || i == 3 {
+            expected.push("compaction");
+            let start = starts.next().unwrap();
+            let event = &start["event"];
+            assert_eq!(
+                keys(event),
+                [
+                    "type",
+                    "reason",
+                    "messages",
+                    "model",
+                    "access",
+                    "background"
+                ]
+            );
+            assert_eq!(event["model"], json!(cfg().model));
+            assert_eq!(event["access"], "metered");
+            assert_eq!(event["background"], false);
+            assert_eq!(
+                record["compaction"],
+                json!({"id":start["seq"],"messages":event["messages"]})
+            );
+            let end = lines
+                .iter()
+                .find(|r| r["event"]["id"] == start["seq"])
+                .unwrap();
+            if i == 1 {
+                assert_eq!(
+                    end["event"],
+                    json!({"type":"compaction_closed","id":start["seq"],"disposition":"failed"})
+                );
+            } else {
+                assert_eq!(keys(&end["event"]), ["type", "messages", "message", "id"]);
+                assert_eq!(end["event"]["type"], "history_replaced");
+                assert_eq!(end["event"]["messages"], event["messages"]);
+            }
+        }
+        assert_eq!(keys(record), expected, "{record}");
+        if record["type"] == "model_turn" {
             assert_eq!(keys(&record["request"]), REQUEST_KEYS, "{record}");
             assert_eq!(
                 record["request"]["max_tokens"],
@@ -1336,6 +1392,7 @@ async fn failed_attempt_usage_counts_toward_spend() {
         usage: Some(usage(2_400)),
         message: Some("scripted failure".into()),
         billing: None,
+        compaction: None,
     }));
 
     // Every attempt fails: each attempt's usage is charged once, and the final error is not
@@ -3238,7 +3295,10 @@ mod plan_access {
         let log = attempts(&e, &s);
         assert_eq!(log[1]["billing"], "plan");
         assert_eq!(log[1]["usage"], json!(usage(7)));
-        assert_eq!(keys(&log[2]), TURN_KEYS);
+        assert_eq!(
+            keys(&log[2]),
+            [TURN_KEYS.as_slice(), &["compaction"]].concat()
+        );
         assert_eq!(keys(&log[3]), TURN_KEYS);
         assert_eq!(
             s.spend_usd(),

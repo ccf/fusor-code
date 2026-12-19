@@ -17,8 +17,8 @@ use fusor_agent::{
 use fusor_config::{ConfigPaths, OnDemand, StdFs};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::{
-    AgentRole, CacheIntent, CacheTier, CompactionReason, ContentBlock, Effort, ErrorClass,
-    LogEvent, Message, ModelRef, ProviderId, Role, StopReason, Usage,
+    AgentRole, CacheIntent, CacheTier, CompactionDisposition, CompactionReason, ContentBlock,
+    Effort, ErrorClass, LogEvent, Message, ModelRef, ProviderId, Role, StopReason, Usage,
 };
 use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
@@ -382,7 +382,19 @@ fn texts(m: &Message) -> Vec<&str> {
 fn started(ev: &[LogEvent]) -> Vec<(CompactionReason, u32)> {
     ev.iter()
         .filter_map(|e| match e {
-            LogEvent::CompactionStarted { reason, messages } => Some((*reason, *messages)),
+            LogEvent::CompactionStarted {
+                reason, messages, ..
+            } => Some((*reason, *messages)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn closed(events: &[LogEvent]) -> Vec<CompactionDisposition> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            LogEvent::CompactionClosed { disposition, .. } => Some(*disposition),
             _ => None,
         })
         .collect()
@@ -391,7 +403,9 @@ fn started(ev: &[LogEvent]) -> Vec<(CompactionReason, u32)> {
 fn replaced(ev: &[LogEvent]) -> Vec<(u32, Message)> {
     ev.iter()
         .filter_map(|e| match e {
-            LogEvent::HistoryReplaced { messages, message } => Some((*messages, message.clone())),
+            LogEvent::HistoryReplaced {
+                messages, message, ..
+            } => Some((*messages, message.clone())),
             _ => None,
         })
         .collect()
@@ -2115,6 +2129,7 @@ async fn compact_first_runs_on_the_old_model_before_the_switch() {
         LogEvent::CompactionStarted {
             reason: CompactionReason::Requested,
             messages: 3,
+            ..
         },
         LogEvent::HistoryReplaced { messages: 3, .. },
         LogEvent::ModelSwitch { prompt_tokens, .. },
@@ -3000,6 +3015,14 @@ async fn failed_summary_keeps_history() {
         let ev = events(&e.store, s.id());
         assert_eq!(started(&ev).len(), 1);
         assert!(replaced(&ev).is_empty());
+        assert_eq!(
+            closed(&ev),
+            [if logged {
+                CompactionDisposition::Rejected
+            } else {
+                CompactionDisposition::Failed
+            }]
+        );
         // Replay stays where the live session is.
         let rebuilt = rebuild_requests(&e.store, s.id()).unwrap();
         // A failed request logs no turn and is not rebuilt.
@@ -3341,6 +3364,10 @@ async fn compactor_error_keeps_the_history_and_fails_the_compaction() {
     // The cycle failed like a rejected summary: no second threshold compaction.
     assert_eq!(reqs[3].messages.len(), 5);
     assert!(replaced(&events(&e.store, s.id())).is_empty());
+    assert_eq!(
+        closed(&events(&e.store, s.id())),
+        [CompactionDisposition::Rejected]
+    );
     assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
 }
 
@@ -3548,6 +3575,10 @@ async fn interrupted_compaction_tells_the_ui_it_ended() {
     };
     let (outcome, ()) = tokio::join!(s.run("go".into(), cancel.clone()), watch);
     assert_eq!(outcome, TurnOutcome::Interrupted);
+    assert_eq!(
+        closed(&events(&e.store, s.id())),
+        [CompactionDisposition::Cancelled]
+    );
     let mut rest = Vec::new();
     while let Ok(ev) = rx.try_recv() {
         rest.push(ev);

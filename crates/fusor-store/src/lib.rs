@@ -192,7 +192,7 @@ impl SessionStore {
     /// A store with a newer schema is refused before anything on disk changes. `sessions/` is
     /// always made mode 0700; `root` is made 0700 only if this call creates it.
     pub fn open(root: &Path) -> Result<Self, StoreError> {
-        let found = schema::check(root)?;
+        let found = schema::check(root, SCHEMA_VERSION)?;
         if !root.try_exists()? {
             create_private_dir_all(root)?;
             fs::set_permissions(root, Permissions::from_mode(0o700))?;

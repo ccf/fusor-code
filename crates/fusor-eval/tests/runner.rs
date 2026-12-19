@@ -551,6 +551,7 @@ fn session_store_with_turns(dir: &Path, costs: &[Decimal]) {
         stop: StopReason::ToolUse,
         duration_ms: 1_000,
         billing: None,
+        compaction: None,
     };
     let mut lines = String::new();
     let events =
@@ -2003,6 +2004,7 @@ fn model_turn(model: &str, cost: Decimal) -> LogEvent {
         stop: StopReason::ToolUse,
         duration_ms: 1_000,
         billing: None,
+        compaction: None,
     }
 }
 
@@ -2028,6 +2030,7 @@ fn the_eval_sum_leaves_marked_records_out() {
         }),
         message: None,
         billing: mark,
+        compaction: None,
     };
     let cost = Decimal::new(25, 2);
     let events = vec![
@@ -2074,6 +2077,7 @@ fn logged_spend_sums_lead_and_child_sessions() {
             }),
             message: None,
             billing: None,
+            compaction: None,
         };
         write_events(
             dir.path(),

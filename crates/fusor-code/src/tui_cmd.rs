@@ -689,6 +689,7 @@ mod tests {
                     stop: StopReason::EndTurn,
                     duration_ms: 5,
                     billing: None,
+                    compaction: None,
                 },
             )
             .unwrap();

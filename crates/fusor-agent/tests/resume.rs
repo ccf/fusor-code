@@ -304,6 +304,7 @@ fn a_resumed_session_starts_with_metered_spend_only() {
         stop: StopReason::EndTurn,
         duration_ms: 1,
         billing,
+        compaction: None,
     };
     let failure = |model, billing| LogEvent::ProviderError {
         class: ErrorClass::Overloaded,
@@ -312,6 +313,7 @@ fn a_resumed_session_starts_with_metered_spend_only() {
         usage: Some(usage()),
         message: None,
         billing,
+        compaction: None,
     };
     let metered = Decimal::new(50, 2);
     let marked = Some(Billing::Plan);
@@ -568,6 +570,7 @@ async fn crash_mid_tool_resumes_with_every_call_answered() {
             stop: StopReason::ToolUse,
             duration_ms: 5,
             billing: None,
+            compaction: None,
         },
         LogEvent::ToolCall {
             id: "t1".into(),

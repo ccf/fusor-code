@@ -2,6 +2,7 @@
 
 pub mod approval;
 mod compact;
+mod compactions;
 mod fake;
 pub mod inbox;
 pub mod live;
@@ -14,6 +15,7 @@ pub mod size;
 
 pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, DenyAll};
 pub use compact::{COMPACT_INSTRUCTION, Compactor, compact_at};
+pub use compactions::{CompactionInfo, CompactionWait, classify_compactions};
 pub use fake::{FakeProvider, HeldProvider, ScriptedTurn};
 pub use inbox::{Inbox, LeadEvent, Pause, SafePoint, TurnInterrupt};
 pub use live::{ContextReading, LiveEvent, SwitchDrop};

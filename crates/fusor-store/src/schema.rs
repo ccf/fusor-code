@@ -10,13 +10,13 @@ use crate::{StoreError, write_atomic};
 
 /// The store root's schema and the highest record version this build can read.
 /// Each log and journal line records the minimum version its body needs.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// One migration step over the store root. `steps[v]` migrates schema `v` to `v + 1`.
 pub type Migration = fn(&Path) -> io::Result<()>;
 
 /// The production migrations, indexed by source version.
-const MIGRATIONS: &[Migration] = &[no_store_has_v0, v1_to_v2, v2_to_v3];
+const MIGRATIONS: &[Migration] = &[no_store_has_v0, v1_to_v2, v2_to_v3, v3_to_v4];
 
 /// Index 0 is never run: a new store is written at the current schema directly, so no store
 /// is at schema 0. A `store.json` that says 0 was not written by Fusor.
@@ -39,6 +39,12 @@ fn v2_to_v3(_root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Earlier readers infer summary turns from message counts. Refuse them
+/// before linked compactions can be written. Existing records stay as-is.
+fn v3_to_v4(_root: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoreFile {
     schema: u32,
@@ -56,7 +62,7 @@ pub fn migrate(root: &Path, from: u32, steps: &[Migration]) -> Result<(), StoreE
 
 /// Reads the schema in `store.json`, or `None` for a new store. A newer schema is refused
 /// here, before `open` changes anything on disk.
-pub(crate) fn check(root: &Path) -> Result<Option<u32>, StoreError> {
+pub(crate) fn check(root: &Path, supported: u32) -> Result<Option<u32>, StoreError> {
     let path = root.join("store.json");
     let found = match fs::read(&path) {
         Ok(bytes) => {
@@ -67,11 +73,8 @@ pub(crate) fn check(root: &Path) -> Result<Option<u32>, StoreError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    if found > SCHEMA_VERSION {
-        return Err(StoreError::NewerSchema {
-            found,
-            supported: SCHEMA_VERSION,
-        });
+    if found > supported {
+        return Err(StoreError::NewerSchema { found, supported });
     }
     Ok(Some(found))
 }

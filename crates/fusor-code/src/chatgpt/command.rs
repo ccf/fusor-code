@@ -621,22 +621,22 @@ mod tests {
         let dir = &launch.paths.fusor_dir;
         let root = dir.join("store.json");
         let marker = || fs::read_to_string(&root).unwrap();
-        fs::write(&root, r#"{"schema":4}"#).unwrap();
+        fs::write(&root, r#"{"schema":5}"#).unwrap();
         let blocked = cmd
             .run_login(args(), fake.client(), true, |_, _| panic!(), never)
             .await;
         assert_eq!(blocked.0, 1);
-        assert!(blocked.1.starts_with("fusor: session store schema 4"));
+        assert!(blocked.1.starts_with("fusor: session store schema 5"));
         let discovery = "/.well-known/openid-configuration";
         assert_eq!(fake.requests_to(discovery).await, 0);
-        assert_eq!(marker(), r#"{"schema":4}"#);
+        assert_eq!(marker(), r#"{"schema":5}"#);
         fs::write(&root, r#"{"schema":2}"#).unwrap();
         assert_eq!(cmd.status().0, 0);
         assert_eq!(marker(), r#"{"schema":2}"#);
         let mut shown = false;
         let show = |page: &str, _| {
             assert!(page.lines().last().unwrap().starts_with(&fake.uri()));
-            assert_eq!(marker(), r#"{"schema":3}"#);
+            assert_eq!(marker(), r#"{"schema":4}"#);
             assert!(!store::path(dir).exists());
             shown = true;
             false

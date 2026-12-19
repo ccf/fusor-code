@@ -16,6 +16,7 @@ use fusor_tools::StoredBlobs;
 use rust_decimal::Decimal;
 
 use crate::compact::instruction;
+use crate::{CompactionInfo, classify_compactions};
 
 /// Whether the log contains a turn or failed attempt covered by the plan.
 pub fn has_plan_records(log: &[LogRecord]) -> bool {
@@ -90,19 +91,18 @@ pub fn billed_attempts<'a>(
 /// `model`, and its `system` and `tools` from the prefix blob; `session_key` is the session
 /// id, as the session sets it. Failed attempts log no `ModelTurn`, so they are not rebuilt.
 ///
-/// After `CompactionStarted { messages }`, the next `ModelTurn` whose request held
-/// `messages + 1` messages is the summary's: it is rebuilt from the first `messages` history
-/// messages and the compaction instruction, and neither joins the history. Only
-/// `HistoryReplaced` changes the history, so a rejected summary leaves replay where the
-/// live session is.
+/// A summary uses the linked prefix, its origins and the compaction instruction.
+/// Neither the instruction nor the summary joins history. Only a replacement
+/// commits the splice, even if ordinary answers arrived during preparation.
 pub fn rebuild_requests(
     store: &SessionStore,
     id: &SessionId,
 ) -> Result<Vec<ModelRequest>, StoreError> {
     let mut replay = Replay::default();
     let mut requests = Vec::new();
-    for record in store.read_log(id)? {
-        let Some(turn) = replay.step(&record)? else {
+    for row in classify_compactions(&store.read_log(id)?) {
+        let (record, info) = row?;
+        let Some(turn) = replay.step(record, info)? else {
             continue;
         };
         let bytes = store.get_blob(id, &turn.request.prefix, None)?;
@@ -144,9 +144,6 @@ pub(crate) struct Replay {
     pub(crate) placed: Vec<(usize, String)>,
     /// All files placed in those bodies, including before compaction.
     pub(crate) loaded_paths: Vec<PathBuf>,
-    /// The messages a compaction started summarizing, until its turn, its failed attempt or
-    /// the next message.
-    compacting: Option<usize>,
     /// Each tool result logged since the last ordinary `ModelTurn`, by call id.
     pub(crate) results: HashMap<String, (String, bool)>,
     /// Ordinary model turns, the summaries' not counted.
@@ -174,8 +171,9 @@ impl Replay {
             spend: billed_costs(&log, prices).flatten().sum(),
             ..Self::default()
         };
-        for record in log {
-            replay.step(&record)?;
+        for row in classify_compactions(&log) {
+            let (record, info) = row?;
+            replay.step(record, info)?;
             if let LogEvent::ToolResult {
                 pointer: Some(blob),
                 pointer_source,
@@ -228,7 +226,11 @@ impl Replay {
     }
 
     /// Takes in one record; for a `ModelTurn`, the request it rebuilds.
-    pub(crate) fn step(&mut self, record: &LogRecord) -> Result<Option<Turn>, StoreError> {
+    fn step(
+        &mut self,
+        record: &LogRecord,
+        info: CompactionInfo<'_>,
+    ) -> Result<Option<Turn>, StoreError> {
         match &record.event {
             LogEvent::SessionStarted { meta } => self.lead = Some(meta.model.clone()),
             LogEvent::SessionResumed { model, .. }
@@ -242,7 +244,6 @@ impl Replay {
                 instructions,
                 ..
             } => {
-                self.compacting = None;
                 for placement in instructions
                     .clone()
                     .unwrap_or_else(|| legacy_instructions(message))
@@ -261,12 +262,9 @@ impl Replay {
                 self.history.push(message.clone());
                 self.origins.push(None);
             }
-            LogEvent::CompactionStarted { messages, .. } => {
-                self.compacting = Some(*messages as usize);
-            }
-            // The summary makes one attempt: its failure ends the compaction.
-            LogEvent::ProviderError { .. } => self.compacting = None,
-            LogEvent::HistoryReplaced { messages, message } => {
+            LogEvent::HistoryReplaced {
+                messages, message, ..
+            } => {
                 let n = *messages as usize;
                 if n > self.history.len() {
                     return Err(StoreError::Corrupt(format!(
@@ -302,10 +300,7 @@ impl Replay {
                 ..
             } => {
                 let count = request.message_count as usize;
-                let summary = self
-                    .compacting
-                    .take()
-                    .filter(|n| count == n + 1 && *n <= self.history.len());
+                let summary = info.summary.map(|n| n as usize);
                 let n = summary.unwrap_or(count);
                 if n > self.history.len() {
                     return Err(StoreError::Corrupt(format!(
