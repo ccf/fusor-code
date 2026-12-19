@@ -3983,6 +3983,178 @@ async fn blocking_summary_round_trips() {
 }
 
 #[tokio::test]
+async fn a_shared_plan_stop_does_not_repeat_a_serial_threshold_summary() {
+    serial_with_plan_stop(CompactionReason::Threshold, false).await;
+}
+
+#[tokio::test]
+async fn a_shared_plan_stop_does_not_repeat_a_serial_overflow_summary() {
+    serial_with_plan_stop(CompactionReason::Overflow, false).await;
+}
+
+#[tokio::test]
+async fn a_shared_plan_stop_during_reinjection_keeps_the_serial_summary() {
+    for reason in [CompactionReason::Threshold, CompactionReason::Overflow] {
+        serial_with_plan_stop(reason, true).await;
+    }
+}
+
+async fn serial_with_plan_stop(reason: CompactionReason, during_install: bool) {
+    use fusor_protocol::{Access, Billing, CompactionLink};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Plan {
+        epoch: AtomicU64,
+        during_install: bool,
+    }
+    impl Compactor for Plan {
+        fn plan_epoch(&self) -> Option<u64> {
+            Some(self.epoch.load(Ordering::Relaxed))
+        }
+        fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
+            if self.during_install {
+                self.epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(vec![text("current plan")])
+        }
+    }
+
+    let e = env();
+    let overflow = reason == CompactionReason::Overflow;
+    let cut = if overflow { 1 } else { 3 };
+    let plan = Arc::new(Plan {
+        epoch: AtomicU64::new(0),
+        during_install,
+    });
+    let mut ordinary = vec![summary("one", 2 * AT, 10)];
+    if overflow {
+        ordinary.push(err(ErrorClass::ContextOverflow));
+    }
+    ordinary.push(end("done"));
+    let held = Arc::new(
+        HeldProvider::indexed(
+            ordinary,
+            vec![summary("first", 3 * AT, 20), summary("second", 4 * AT, 30)],
+        )
+        .with_id(ProviderId::OpenAi)
+        .on_plan(),
+    );
+    let mut deps = session_deps(
+        &e,
+        held.clone(),
+        Opts {
+            compactor: Some(plan.clone()),
+            inbox: Some(Arc::new(TwoTurns::default())),
+            ..Opts::default()
+        },
+    );
+    deps.policy.unattended = false;
+    let meter = deps.meter.clone();
+    let mut config = cfg((!overflow).then_some(AT));
+    config.model = openai();
+    config.compact_background = false;
+    let mut s = Session::new(deps, config).unwrap();
+
+    // A sidekick stops and reopens shared plan access once per summary.
+    // Even an erroneous second attempt gets a complete, billable response.
+    let release = async {
+        for i in 0.. {
+            let req = held.wait_for(i).await;
+            assert!(i < 4, "more than two serial attempts");
+            if !during_install && req.messages.last() == Some(&instruction()) {
+                plan.epoch.fetch_add(1, Ordering::Relaxed);
+            }
+            held.release_at(i);
+        }
+    };
+    let outcome = tokio::select! {
+        out = s.run("go".into(), CancellationToken::new()) => out,
+        () = release => unreachable!(),
+    };
+    let records = e.store.read_log(s.id()).unwrap();
+    let log: Vec<_> = records.iter().map(|r| r.event.clone()).collect();
+    assert_eq!(started(&log), [(reason, cut)]);
+    assert!(closed(&log).is_empty());
+    assert_eq!(plan.epoch.load(Ordering::Relaxed), 1);
+    assert_eq!(outcome, completed("done"));
+    assert_eq!(s.spend_usd(), Decimal::ZERO);
+    assert_eq!(
+        meter.totals(),
+        (Decimal::ZERO, true, Some(usage(5 * AT + 100, 40)))
+    );
+
+    let mut sent = held.requests();
+    let mut full = sent[0].clone();
+    full.messages.extend([
+        end("one").unwrap().message,
+        Message {
+            role: Role::User,
+            content: vec![text("next")],
+        },
+    ]);
+    full.origins
+        .extend([Some(Destination::of(&openai())), None]);
+    if overflow {
+        assert_eq!(sent.remove(1), full);
+    }
+    let mut private = if overflow {
+        sent[0].clone()
+    } else {
+        full.clone()
+    };
+    private.messages.push(instruction());
+    private.origins.push(None);
+    let replacement = Message {
+        role: Role::User,
+        content: vec![
+            text("<fusor_summary>\nfirst\n</fusor_summary>"),
+            text("current plan"),
+            text("Continue from here."),
+        ],
+    };
+    full.messages.splice(..cut as usize, [replacement.clone()]);
+    full.origins.splice(..cut as usize, [None]);
+    assert_eq!(sent[1..], [private, full]);
+    assert_eq!(replaced(&log), [(cut, replacement)]);
+    let i = records
+        .iter()
+        .position(|r| matches!(r.event, LogEvent::CompactionStarted { .. }))
+        .unwrap();
+    let id = records[i].seq;
+    let expected = CompactionLink { id, messages: cut };
+    if overflow {
+        assert!(matches!(
+            &log[i - 1],
+            LogEvent::ProviderError {
+                class: ErrorClass::ContextOverflow,
+                billing: Some(Billing::Plan),
+                compaction: None,
+                ..
+            }
+        ));
+    }
+    assert!(matches!(&log[i..], [
+        LogEvent::CompactionStarted {
+            background: Some(false), access: Some(Access::Plan), model: Some(m), ..
+        },
+        LogEvent::ModelTurn {
+            compaction: Some(link), billing: Some(Billing::Plan), usage: billed, cost_usd, ..
+        },
+        LogEvent::HistoryReplaced {
+            id: Some(installed), join_reason: None, waited_ms: None, ..
+        },
+        LogEvent::ModelTurn { compaction: None, .. },
+        LogEvent::SessionEnded { .. }
+    ] if *m == openai() && *link == expected && *installed == id
+        && *billed == usage(3 * AT, 20) && cost_usd.is_zero()));
+    // Plan requests carry no output limit on the wire.
+    for request in &mut sent {
+        request.max_tokens = 0;
+    }
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
+}
+
+#[tokio::test]
 async fn late_interrupt_installs_the_threshold_summary() {
     late_summary_interrupt(CompactionReason::Threshold, 3).await;
 }
@@ -4213,6 +4385,16 @@ struct Driver<'a> {
 
 impl<'a> Driver<'a> {
     fn new(e: &'a Env, ordinary: Vec<Reply>, summaries: Vec<Reply>, plan: bool) -> (Session, Self) {
+        Self::with_compactor(e, ordinary, summaries, plan, None)
+    }
+
+    fn with_compactor(
+        e: &'a Env,
+        ordinary: Vec<Reply>,
+        summaries: Vec<Reply>,
+        plan: bool,
+        compactor: Option<Arc<dyn Compactor>>,
+    ) -> (Session, Self) {
         let mut config = cfg(Some(BG_AT));
         let mut held = HeldProvider::indexed(ordinary, summaries);
         if plan {
@@ -4227,6 +4409,7 @@ impl<'a> Driver<'a> {
             e,
             held.clone(),
             Opts {
+                compactor,
                 live: Some(tx),
                 inbox: Some(inbox),
                 interrupt: Some(interrupt.clone()),

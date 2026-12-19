@@ -1034,8 +1034,9 @@ impl Session {
                 if resent {
                     break;
                 }
-                let had_job = self.background.has_job();
-                match self.compact(Boundary::Requested(&pending, limit)).await? {
+                let (outcome, used_job) =
+                    self.compact(Boundary::Requested(&pending, limit)).await?;
+                match outcome {
                     Compacted::Reconsider => continue,
                     Compacted::Interrupted => return Ok(ControlFlow::Break(())),
                     Compacted::Rejected
@@ -1051,7 +1052,7 @@ impl Session {
                     }
                 }
                 // A failed serial request still gets the usual threshold check.
-                requested |= had_job;
+                requested |= used_job;
             }
             let rejected = why == SwitchDrop::CompactionFailed;
             // False if the choice was cancelled or replaced during its summary. An
@@ -1517,7 +1518,8 @@ impl Session {
                         && self.last_ok > 0 =>
                 {
                     self.overflowed = true;
-                    match self.compact(Boundary::Overflow).await? {
+                    let (outcome, _) = self.compact(Boundary::Overflow).await?;
+                    match outcome {
                         Compacted::Accepted => {
                             resend = true;
                             continue;

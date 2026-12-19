@@ -1149,47 +1149,228 @@ async fn returning_to_the_same_model_and_client_cannot_revive_a_job() {
 
 #[tokio::test]
 async fn rejected_ready_install_at_threshold_does_not_send_another_summary() {
-    let e = env();
-    let (inbox, mut chat) = chat();
-    let held = Arc::new(HeldProvider::indexed(
-        vec![summary("one", BG_AT, 10), end("done")],
-        vec![good(), good()],
-    ));
-    let mut deps = session_deps(
-        &e,
-        held.clone(),
-        Opts {
-            inbox: Some(inbox),
-            compactor: Some(Arc::new(Unreadable)),
-            ..Opts::default()
-        },
-    );
-    deps.policy.unattended = false;
-    let mut s = Session::new(deps, cfg(Some(BG_AT))).unwrap();
-    let id = *s.id();
-    let watch = async {
-        let first = held.wait_for(0).await;
-        held.release_at(0);
-        chat.wait(Pause::EndTurn).await;
-        held.wait_for(1).await;
-        held.release_at(1);
-        wait_log(&e, &id, summary_logged).await;
-        chat.send("next");
-        let next = held.wait_for(2).await;
+    for background in [false, true] {
+        let e = env();
+        let (inbox, mut chat) = chat();
+        let (tx, mut live) = mpsc::unbounded_channel();
+        let held = Arc::new(HeldProvider::indexed(
+            vec![
+                summary("one", BG_AT, 10),
+                summary("two", BG_AT, 10),
+                end("done"),
+            ],
+            vec![good(), good()],
+        ));
+        let mut deps = session_deps(
+            &e,
+            held.clone(),
+            Opts {
+                inbox: Some(inbox),
+                compactor: Some(Arc::new(Unreadable)),
+                live: Some(tx),
+                ..Opts::default()
+            },
+        );
+        deps.policy.unattended = false;
+        let meter = deps.meter.clone();
+        let mut config = cfg(Some(BG_AT));
+        config.compact_background = background;
+        let mut s = Session::new(deps, config).unwrap();
+        let id = *s.id();
+        let watch = async {
+            let first = held.wait_for(0).await;
+            held.release_at(0);
+            chat.wait(Pause::EndTurn).await;
+            if !background {
+                chat.send("next");
+            }
+            held.wait_for(1).await;
+            held.release_at(1);
+            wait_log(&e, &id, summary_logged).await;
+            if background {
+                chat.send("next");
+            }
+            let next = held.wait_for(2).await;
+            assert_eq!(closed(&events(&e.store, &id)), [Rejected]);
+            assert_eq!(next.messages[0], first.messages[0]);
+            assert_eq!(texts(&next.messages[1]), ["one"]);
+            assert_eq!(texts(&next.messages[2]), ["next"]);
+            assert_eq!(next.messages.len(), 3);
+            held.release_at(2);
+            chat.wait(Pause::EndTurn).await;
+            // Still over the threshold. A broken journal is persistent, even
+            // when the original summary was already ready at installation.
+            chat.send("third");
+            let third = held.wait_for(3).await;
+            held.release_at(3);
+            assert_eq!(
+                started(&events(&e.store, &id)),
+                [(Threshold, if background { 1 } else { 3 })]
+            );
+            assert_eq!(third.messages[..3], next.messages);
+            assert_eq!(texts(&third.messages[3]), ["two"]);
+            assert_eq!(texts(&third.messages[4]), ["third"]);
+            assert_eq!(third.messages.len(), 5);
+            chat.wait(Pause::EndTurn).await;
+            chat.quit();
+        };
+        let (out, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+        assert_eq!(out, completed("done"));
         let log = events(&e.store, &id);
         assert_eq!(closed(&log), [Rejected]);
-        assert_eq!(started(&log), [(Threshold, 1)]);
         assert!(replaced(&log).is_empty());
-        assert_eq!(next.messages[0], first.messages[0]);
-        assert_eq!(texts(&next.messages[1]), ["one"]);
-        assert_eq!(texts(&next.messages[2]), ["next"]);
-        assert_eq!(next.messages.len(), 3);
-        held.release_at(2);
-        chat.wait(Pause::EndTurn).await;
-        chat.quit();
-    };
-    let (out, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+        let p = &prices().models[MODEL];
+        let bill = turn_cost(p, &usage(BG_START, 9));
+        let charges: Vec<_> = log
+            .iter()
+            .filter_map(|ev| match ev {
+                LogEvent::ModelTurn {
+                    compaction: Some(_),
+                    cost_usd,
+                    ..
+                } => Some(*cost_usd),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(charges, [bill]);
+        let total =
+            bill + turn_cost(p, &usage(BG_AT, 10)) * Decimal::TWO + turn_cost(p, &usage(100, 10));
+        assert_eq!(s.spend_usd(), total);
+        assert_eq!(meter.spent(), total);
+        let notices: Vec<_> = live_events(&mut live)
+            .into_iter()
+            .filter(compaction_notice)
+            .collect();
+        if background {
+            assert!(notices.is_empty(), "{notices:?}");
+        } else {
+            assert_eq!(
+                notices,
+                [
+                    LiveEvent::CompactionStarted { reason: Threshold },
+                    LiveEvent::CompactionDone { accepted: false }
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_job_does_not_suppress_threshold_after_a_rejected_serial_request() {
+    let e = env();
+    let (mut s, mut d) = Driver::new(
+        &e,
+        vec![first(), summary("two", BG_AT, 10), end("done")],
+        vec![good(), end(""), good()],
+        false,
+    );
+    let switch = s.model_switch();
+    let out = d
+        .run(&mut s, async |d| {
+            d.idle().await;
+            switch.request(change(OTHER, Some(BG_AT))).unwrap();
+            d.chat.send("second");
+            assert_eq!(d.release(2).await.model, OTHER);
+            d.chat.wait(Pause::EndTurn).await;
+            switch
+                .request(SwitchRequest {
+                    compact_first: true,
+                    ..change(MODEL, Some(BG_AT))
+                })
+                .unwrap();
+            d.chat.send("third");
+            // The old worker holds the slot, but cannot provide this summary.
+            d.joining(Requested).await;
+            assert_eq!(d.held.requests().len(), 3);
+            d.held.release_at(1);
+            assert_serial_threshold(d, &d.held, 3, OTHER).await;
+            d.chat.wait(Pause::EndTurn).await;
+            d.chat.quit();
+        })
+        .await;
     assert_eq!(out, completed("done"));
+    assert_eq!(switches(&d.log()), [(MODEL, OTHER)]);
+    assert_eq!(switch.waiting(), None);
+}
+
+#[tokio::test]
+async fn a_key_chosen_during_the_requested_join_preserves_the_threshold_check() {
+    for during_install in [false, true] {
+        let e = env();
+        let hook = Arc::new(DuringCompaction(Mutex::new(None)));
+        let (mut s, mut d) = Driver::with_compactor(
+            &e,
+            vec![first(), summary("two", BG_AT, 10)],
+            vec![good()],
+            true,
+            Some(hook.clone()),
+        );
+        let key = Arc::new(
+            HeldProvider::indexed(vec![end("done")], vec![end(""), good()])
+                .with_id(ProviderId::OpenAi),
+        );
+        let switch = s.model_switch();
+        let access = s.access_switch();
+        let out = d
+            .run(&mut s, async |d| {
+                d.idle().await;
+                d.chat.send("second");
+                assert_eq!(d.release(2).await.model, GPT);
+                d.chat.wait(Pause::EndTurn).await;
+                switch
+                    .request(SwitchRequest {
+                        confirmed: true,
+                        compact_first: true,
+                        provider: Some(Arc::new(FakeProvider::default())),
+                        ..change(MODEL, Some(BG_AT))
+                    })
+                    .unwrap();
+                d.chat.send("third");
+                d.joining(Requested).await;
+                assert!(access.on_plan());
+                if during_install {
+                    let chosen = key.clone();
+                    let access = access.clone();
+                    *hook.0.lock().unwrap() = Some(Box::new(move || access.to_key(chosen)));
+                } else {
+                    access.to_key(key.clone());
+                }
+                d.held.release_at(1);
+                assert_serial_threshold(d, &key, 0, GPT).await;
+                assert!(!access.on_plan());
+                d.chat.wait(Pause::EndTurn).await;
+                d.chat.quit();
+            })
+            .await;
+        assert_eq!(out, completed("done"));
+        assert!(switches(&d.log()).is_empty());
+        assert_eq!(switch.waiting(), None);
+    }
+}
+
+async fn assert_serial_threshold(d: &Driver<'_>, held: &HeldProvider, index: usize, model: &str) {
+    let requested = held.wait_for(index).await;
+    assert_eq!(requested.model, model);
+    assert_eq!(requested.messages.len(), 6);
+    assert_eq!(requested.messages[5], instruction());
+    held.release_at(index);
+    let threshold = held.wait_for(index + 1).await;
+    assert_eq!(closed(&d.log()), [Discarded, Rejected]);
+    assert_eq!(
+        started(&d.log()),
+        [(Threshold, 1), (Requested, 5), (Threshold, 5)]
+    );
+    assert_eq!(threshold, requested);
+    held.release_at(index + 1);
+    let next = held.wait_for(index + 2).await;
+    assert_eq!(next.model, model);
+    assert_eq!(next.messages.len(), 1);
+    assert_eq!(
+        texts(&next.messages[0])[0],
+        "<fusor_summary>\nshort\n</fusor_summary>"
+    );
+    assert_eq!(replaced(&d.log()), [(5, next.messages[0].clone())]);
+    held.release_at(index + 2);
 }
 
 #[tokio::test]

@@ -327,10 +327,14 @@ impl Session {
                 "summary outcome differs from its start".into(),
             ));
         }
-        self.apply_pending_key();
+        // Only background work can go stale. Leave a serial plan stop's
+        // pending key visible to plan_stop until the next send.
+        if ticket.start.is_some() {
+            self.apply_pending_key();
+        }
         let (disposition, result) = match reply {
             Reply::Cancelled => (CompactionDisposition::Cancelled, Compacted::Interrupted),
-            _ if !self.current(&ticket.source) => {
+            _ if ticket.start.is_some() && !self.current(&ticket.source) => {
                 (CompactionDisposition::Discarded, Compacted::Discarded)
             }
             Reply::Summary(summary) => {
@@ -439,9 +443,11 @@ impl Session {
             waited_ms,
         };
         self.apply_pending_key();
-        if !self.current(&prepared.ticket.source) {
+        if prepared.ticket.start.is_some() && !self.current(&prepared.ticket.source) {
             self.close_compaction(&prepared.ticket, CompactionDisposition::Discarded)?;
-            return Ok(Compacted::Discarded);
+            // Access changed during reinjection. Recheck this boundary
+            // without counting the stale candidate as its attempt.
+            return Ok(Compacted::Reconsider);
         }
         // A serial attempt that already returned a paid answer completes
         // its splice. Only background work can wait for a later boundary.
@@ -617,7 +623,7 @@ impl Session {
         } else {
             Boundary::Early
         };
-        let outcome = self.compact(boundary).await?;
+        let (outcome, _) = self.compact(boundary).await?;
         if !required && outcome != Compacted::Interrupted {
             self.speculate()?;
         }
@@ -627,22 +633,25 @@ impl Session {
     /// A required attempt may join a running job. A stale stream holds the
     /// slot only for accounting. A failed speculative call already finished
     /// before this check leaves the blocking attempt available.
+    ///
+    /// The second result says whether a compatible background job supplied
+    /// this attempt. Waiting only to close stale work does not count.
     pub(super) async fn compact(
         &mut self,
         boundary: Boundary<'_>,
-    ) -> Result<Compacted, StoreError> {
+    ) -> Result<(Compacted, bool), StoreError> {
         self.apply_pending_key();
         self.discard_stale()?;
         let required = boundary.reason();
         let n = match boundary {
             Boundary::Overflow if !self.can_compact(self.last_ok) => {
-                return Ok(Compacted::Rejected);
+                return Ok((Compacted::Rejected, false));
             }
             Boundary::Overflow => self.last_ok,
             _ => self.history.len(),
         };
         if self.turn.is_cancelled() {
-            return Ok(Compacted::Interrupted);
+            return Ok((Compacted::Interrupted, false));
         }
 
         let mut announced = false;
@@ -651,7 +660,7 @@ impl Session {
                 None
             } else {
                 let Some(reason) = required else {
-                    return Ok(Compacted::Discarded);
+                    return Ok((Compacted::Discarded, false));
                 };
                 self.show(LiveEvent::CompactionStarted { reason });
                 announced = true;
@@ -660,19 +669,22 @@ impl Session {
             let ended = self.collect(join).await?;
             if announced && let Some(result) = ended {
                 if result != Compacted::Discarded {
-                    return Ok(self.finish_compaction(required, result));
+                    return Ok((self.finish_compaction(required, result), true));
                 }
                 // The old job was only blocking the slot. Check the new
                 // destination's limit before paying for a serial summary.
                 if matches!(boundary, Boundary::Threshold) && self.switch.pending().is_some() {
-                    return Ok(self.finish_compaction(required, Compacted::Reconsider));
+                    return Ok((
+                        self.finish_compaction(required, Compacted::Reconsider),
+                        false,
+                    ));
                 }
             }
         }
 
-        // Recheck the choice, cancellation and budget before each fallback.
-        // A join and any following serial calls share one waiting notice.
-        let mut retried_stale = false;
+        // A compatible candidate can still need a serial fit fallback.
+        // Recheck the choice and cancellation before paying for that call.
+        let mut used_job = false;
         let result = loop {
             if self.turn.is_cancelled() {
                 break Compacted::Interrupted;
@@ -686,9 +698,14 @@ impl Session {
                     Boundary::Requested(_, limit) => limit,
                     _ => None,
                 };
-                match self.install(prepared, limit)? {
+                let outcome = self.install(prepared, limit)?;
+                if outcome == Compacted::Reconsider {
+                    continue;
+                }
+                used_job = true;
+                match outcome {
                     // CompactionInstalled already published the new size and line.
-                    Compacted::Accepted => return Ok(Compacted::Accepted),
+                    Compacted::Accepted => return Ok((Compacted::Accepted, true)),
                     // Only an unusable candidate can warrant a serial fallback.
                     // At the threshold a join was already this pass's attempt.
                     Compacted::Discarded
@@ -702,7 +719,7 @@ impl Session {
             }
 
             let Some(reason) = required else {
-                return Ok(Compacted::Discarded);
+                return Ok((Compacted::Discarded, false));
             };
             if self.meter.exhausted() || !self.can_compact(n) {
                 break Compacted::Rejected;
@@ -712,18 +729,20 @@ impl Session {
                 Preparation::Ended(result) => result,
             };
             announced = true;
-            // A serial attempt can be discarded only if its source went
-            // stale. Repeat once with the same cut and a fresh identity.
-            if outcome != Compacted::Discarded || retried_stale {
-                break outcome;
-            }
-            retried_stale = true;
+            break outcome;
         };
-        Ok(if announced {
+        let outcome = if announced {
             self.finish_compaction(required, result)
         } else {
+            // A ready install has no notice to finish. Its rejection at
+            // the hard threshold still rules out another paid attempt.
+            if used_job && matches!(boundary, Boundary::Threshold) && result == Compacted::Rejected
+            {
+                self.compact_failed = true;
+            }
             result
-        })
+        };
+        Ok((outcome, used_job))
     }
 
     fn finish_compaction(
