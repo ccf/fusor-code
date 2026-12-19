@@ -6,7 +6,7 @@
 //! what is drawn. Shared by the banner's unit test and the terminal rig.
 
 pub const WIDTH: u16 = 76;
-const HEIGHT: usize = 22;
+const HEIGHT: usize = 25;
 
 /// The generator writes at most two decimal places. Work in hundredths of an
 /// SVG unit so clipping a run at a cell boundary leaves no rounding slivers.
