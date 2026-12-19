@@ -581,25 +581,7 @@ pub fn run(non_interactive: bool) -> u8 {
         resuming: false,
         available: &available,
     };
-    // Only a model saved in the person's own Fusor settings counts as saved.
-    let saved = |role: &'static str, choice: Option<Setting<'_, &str>>| {
-        let setting = choice?;
-        let stored = setting.value.to_owned();
-        let state = if role == "sidekick" && stored == "none" {
-            State::Solo
-        } else {
-            judge(setting, &models, &outcome.providers, &prices)
-        };
-        Some(Saved {
-            role,
-            stored,
-            state,
-        })
-    };
-    let roles = [
-        saved("lead", settings.personal_lead_choice()),
-        saved("sidekick", settings.personal_sidekick_choice()),
-    ];
+    let roles = saved_roles(&settings, &models, &outcome.providers, &prices);
 
     // A kept model is checked against its provider's own list, as a recommended one is.
     let offered = |m: &ModelRef| {
@@ -693,24 +675,10 @@ pub fn run(non_interactive: bool) -> u8 {
         })
         .collect();
     // The pair as it would stand: each role's model, and whether setup writes it.
-    let resolve = |i: usize, role: &str| match &roles[i] {
-        Some(Saved {
-            state: State::Runs { model, .. },
-            ..
-        }) => (model.clone(), false),
-        _ => (
-            new_for(role).expect("a role not kept has one").clone(),
-            true,
-        ),
-    };
-    let (lead, write_lead) = resolve(0, "lead");
-    let (sidekick, write_sidekick) = if matches!(&roles[1], Some(s) if matches!(s.state, State::Solo))
-    {
-        (None, false)
-    } else {
-        let (model, write) = resolve(1, "sidekick");
-        (Some(model), write)
-    };
+    let [lead_role, sidekick_role] = &roles;
+    let (lead, write_lead) = initial_choice(lead_role.as_ref(), new_for("lead"));
+    let lead = lead.expect("a lead or its recommendation");
+    let (sidekick, write_sidekick) = initial_choice(sidekick_role.as_ref(), new_for("sidekick"));
     let project = || {
         // Include keys just saved. The key step already reported any read error.
         let saved = access::installed()
@@ -906,8 +874,16 @@ impl Review<'_> {
             fusor_secrets::KnownSecrets::from_env(&self.launch.env, &keys.secrets()),
         ));
         let safe = |s: &str| fusor_tui::shown_safely(&scanner.redact(s).text);
+        // An unresolvable suggestion has no ModelRef for the access check.
+        // Report its reason once, on stderr when deferring the lead.
+        let deferred = proposal.unavailable().filter(|_| non_interactive);
         for line in proposal.preview() {
-            println!("{}", safe(&line));
+            if deferred != Some(line.as_str()) {
+                println!("{}", safe(&line));
+            }
+        }
+        if let Some(reason) = deferred {
+            return Ok(Decision::DeferLead(safe(reason)));
         }
         let mut selection =
             access::for_launch(paths, &keys, &scanner, || self.settings.openai_settings())?;
@@ -948,18 +924,12 @@ impl Review<'_> {
                 .map(|choice| choice.model.map(|m| m.model))
                 .map_err(|e| safe(&e.to_string()))
         };
-        let saved_lead = self.settings.personal_lead_choice();
-        let saved_sidekick = self.settings.personal_sidekick_choice();
+        let [saved_lead, saved_sidekick] =
+            saved_roles(self.settings, &choices, self.providers, self.prices);
         let defaults = default_pairing(&self.available).ok();
-        // The pairing behind `default` or `opusplan` depends on the keys at
-        // launch. Show it here, but only save a role the person actually edits.
-        let mut write_lead = saved_lead.is_none() && !proposal.leave_lead_unset();
-        let mut write_sidekick = saved_sidekick.is_none() && !proposal.leave_lead_unset();
-        let mut lead = if let Some(saved) = saved_lead {
-            resolve(AgentRole::Lead, saved.value)?
-        } else if let Some(model) = proposal.lead() {
+        let suggested = if let Some(model) = proposal.lead() {
             match check("lead", model) {
-                Ok(()) => Some(model.clone()),
+                Ok(()) => Some(model),
                 Err(why) => {
                     let reason = safe(&format!("Suggested lead {model} {why}."));
                     if non_interactive {
@@ -971,14 +941,54 @@ impl Review<'_> {
             }
         } else {
             None
-        }
-        .or_else(|| defaults.as_ref().map(|pair| pair.lead.clone()));
-        let mut solo = false;
-        let mut sidekick = if let Some(saved) = saved_sidekick {
-            resolve(AgentRole::Sidekick, saved.value)?
-        } else {
-            defaults.map(|pair| pair.sidekick)
         };
+        let (mut lead, edit_lead) = initial_choice(
+            saved_lead.as_ref(),
+            suggested.or_else(|| defaults.as_ref().map(|pair| &pair.lead)),
+        );
+        let (mut sidekick, edit_sidekick) = initial_choice(
+            saved_sidekick.as_ref(),
+            defaults.as_ref().map(|pair| &pair.sidekick),
+        );
+
+        // Show any repair before confirmation. The normal setup rule
+        // against moving a saved role unattended still applies.
+        for (saved, replacement) in [
+            (saved_lead.as_ref(), lead.as_ref()),
+            (saved_sidekick.as_ref(), sidekick.as_ref()),
+        ] {
+            let Some(Saved {
+                role,
+                stored,
+                state: State::Cannot { why, place, .. },
+            }) = saved
+            else {
+                continue;
+            };
+            let reason = format!("Your saved {role} {stored} cannot run: {why}.");
+            if let Some(new) = replacement {
+                if non_interactive && place.moves_to(new) {
+                    return Err(safe(&format!(
+                        "{reason} Replacing it with {new} would send code somewhere else. Run fusor setup interactively to confirm."
+                    )));
+                }
+                println!(
+                    "{}",
+                    safe(&format!("{reason} Suggested replacement: {new}."))
+                );
+            } else if non_interactive {
+                return Err(safe(&reason));
+            } else {
+                println!("{}", safe(&reason));
+            }
+        }
+
+        // The pairing behind `default` or `opusplan` depends on the keys at
+        // launch. Show it here, but only save a role the person actually edits.
+        let mut write_lead = edit_lead && (saved_lead.is_some() || !proposal.leave_lead_unset());
+        let mut write_sidekick =
+            edit_sidekick && (saved_sidekick.is_some() || !proposal.leave_lead_unset());
+        let mut solo = false;
         let mut effort = proposal.effort().map(str::to_owned);
         let checked = |role, model: &ModelRef| {
             check(role, model).map_err(|why| safe(&format!("{role} {model} {why}.")))
@@ -991,6 +1001,8 @@ impl Review<'_> {
                     checked("lead", m)?;
                     if let Some(sidekick) = &sidekick {
                         checked("sidekick", sidekick)?;
+                    } else if saved_sidekick.is_some() && edit_sidekick && !solo {
+                        return Err("No replacement sidekick is available with these keys.".into());
                     }
                     Ok(m)
                 });
@@ -1024,7 +1036,7 @@ impl Review<'_> {
                 Err(why)
                     if non_interactive
                         || self.available.is_empty()
-                        || (saved_lead.is_some() && saved_sidekick.is_some()) =>
+                        || (!edit_lead && !edit_sidekick) =>
                 {
                     return Err(why);
                 }
@@ -1036,14 +1048,14 @@ impl Review<'_> {
                     }
                 }
             }
-            if saved_lead.is_none() {
+            if edit_lead {
                 let name = response("Lead (model name, Enter to keep): ");
                 if !name.is_empty() {
                     lead = resolve(AgentRole::Lead, &name)?;
                     write_lead = true;
                 }
             }
-            if saved_sidekick.is_none() {
+            if edit_sidekick {
                 let name = response("Sidekick (model name, none, Enter to keep): ");
                 if !name.is_empty() {
                     sidekick = resolve(AgentRole::Sidekick, &name)?;
@@ -1146,6 +1158,43 @@ impl Saved {
     }
 }
 
+fn saved_roles(
+    settings: &MergedSettings,
+    models: &ModelChoices<'_>,
+    providers: &BTreeMap<ProviderId, KeyStatus>,
+    prices: &Result<PriceTable, String>,
+) -> [Option<Saved>; 2] {
+    // Only a model saved in the person's own Fusor settings counts as saved.
+    let saved = |role: &'static str, choice: Option<Setting<'_, &str>>| {
+        let setting = choice?;
+        let stored = setting.value.to_owned();
+        let state = if role == "sidekick" && stored == "none" {
+            State::Solo
+        } else {
+            judge(setting, models, providers, prices)
+        };
+        Some(Saved {
+            role,
+            stored,
+            state,
+        })
+    };
+    [
+        saved("lead", settings.personal_lead_choice()),
+        saved("sidekick", settings.personal_sidekick_choice()),
+    ]
+}
+
+/// Keep each working role as stored, including an explicit solo choice.
+/// Only missing or broken roles can use a suggestion or be edited.
+fn initial_choice(saved: Option<&Saved>, suggested: Option<&ModelRef>) -> (Option<ModelRef>, bool) {
+    match saved.map(|s| &s.state) {
+        Some(State::Runs { model, .. }) => (Some(model.clone()), false),
+        Some(State::Solo) => (None, false),
+        Some(State::Cannot { .. }) | None => (suggested.cloned(), true),
+    }
+}
+
 /// Whether a saved model can run, as the launch judges it: a provider in this build, a
 /// price row and a working key. A price table that could not be read says nothing about
 /// the model, and neither does a key whose check got no answer.
@@ -1176,7 +1225,9 @@ fn judge(
         return cannot(why.into(), place, None);
     }
     match keys.get(&model.provider) {
-        Some(KeyStatus::Usable(_)) => State::Runs {
+        // Review includes the selected plan in available providers and
+        // checks its exact model list before confirming the pair.
+        _ if models.available.contains(&model.provider) => State::Runs {
             model,
             unchecked: false,
         },

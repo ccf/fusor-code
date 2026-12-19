@@ -792,6 +792,127 @@ fn unattended_setup_keeps_the_imported_effort_on_the_lead_alone() {
 }
 
 #[test]
+fn unattended_setup_leaves_an_unresolvable_lead_pending_and_saves_independent_settings() {
+    let env = Env::new();
+    all_models(&env);
+    let original = json!({"model":"bogus-model", "maxBudgetUsd":0, "effortLevel":"high"});
+    env.write_claude_settings(original.clone());
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.lines().any(|line| line.contains("bogus-model")
+            && line.contains("names no provider")
+            && line.contains("pending")),
+        "{all}"
+    );
+    let saved = settings(&env);
+    assert!(
+        saved.get("lead").is_none() && saved.get("sidekick").is_none(),
+        "{saved}"
+    );
+    assert_eq!(saved["maxBudgetUsd"], 0);
+    assert_eq!(saved["effortLevel"], "high");
+    assert_eq!(
+        fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+        original.to_string()
+    );
+
+    env.write_claude_settings(json!({"model":"haiku", "maxBudgetUsd":4}));
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(settings(&env)["lead"]["model"], SAVED_HAIKU);
+    assert_eq!(settings(&env)["maxBudgetUsd"], 0);
+}
+
+fn setup_repairs_a_saved_lead_with_an_import(args: &[&str], stdin: &str) {
+    for import in [false, true] {
+        let env = Env::new();
+        all_models(&env);
+        let unpriced = "anthropic:claude-unpriced-9-9";
+        save_models(&env, Some(unpriced), Some("haiku"));
+        let mut expected = settings(&env);
+        expected["lead"]["model"] = json!(SAVED_OPUS);
+        if import {
+            env.write_claude_settings(json!({"maxBudgetUsd":5}));
+            expected["maxBudgetUsd"] = json!(5);
+        }
+        let out = setup(&env, &BOTH_KEYS, args, stdin);
+        let all = text(&out);
+        assert!(out.status.success(), "import={import}: {all}");
+        assert_eq!(settings(&env), expected, "{all}");
+        assert!(
+            all.contains(unpriced) && all.contains("no price") && all.contains(SAVED_OPUS),
+            "{all}"
+        );
+    }
+}
+
+#[test]
+fn interactive_setup_repairs_a_saved_lead_with_an_import() {
+    setup_repairs_a_saved_lead_with_an_import(&[], "\ny\n");
+}
+
+#[test]
+fn unattended_setup_repairs_a_saved_lead_with_an_import() {
+    setup_repairs_a_saved_lead_with_an_import(&["--non-interactive"], "");
+}
+
+#[test]
+fn a_saved_role_in_need_of_repair_can_be_edited_during_review() {
+    let env = Env::new();
+    all_models(&env);
+    save_models(&env, Some("anthropic:claude-unpriced-9-9"), Some("haiku"));
+    env.write_claude_settings(json!({"maxBudgetUsd":5}));
+    let out = setup(&env, &BOTH_KEYS, &[], "\ne\nluna\ny\n");
+    let all = text(&out);
+    assert!(out.status.success(), "{all}");
+    let saved = settings(&env);
+    assert_eq!(saved["lead"]["model"], "openai:gpt-6-luna");
+    assert_eq!(saved["sidekick"]["model"], "haiku");
+    assert_eq!(saved["maxBudgetUsd"], 5);
+}
+
+#[test]
+fn an_import_does_not_authorize_moving_a_saved_model_to_a_different_provider() {
+    let env = Env::new();
+    all_models(&env);
+    let before = save_models(
+        &env,
+        Some(SAVED_OPUS),
+        Some("anthropic:claude-unpriced-9-9"),
+    );
+    env.write_claude_settings(json!({"maxBudgetUsd":5}));
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+    let out = setup(&env, &BOTH_KEYS, &[], "\ny\n");
+    assert!(out.status.success(), "{}", text(&out));
+    let saved = settings(&env);
+    assert_eq!(saved["sidekick"]["model"], "openai:gpt-6-luna");
+    assert_eq!(saved["lead"]["model"], SAVED_OPUS);
+    assert_eq!(saved["maxBudgetUsd"], 5);
+}
+
+#[test]
+fn setup_can_cancel_the_repair_and_the_import_together() {
+    let env = Env::new();
+    all_models(&env);
+    let before = save_models(&env, Some("anthropic:claude-unpriced-9-9"), Some("haiku"));
+    env.write_claude_settings(json!({"maxBudgetUsd":5}));
+    let out = setup(&env, &BOTH_KEYS, &[], "\nn\n");
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("Save these defaults?"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+    assert!(!env.fusor_dir().join("settings-import.json").exists());
+}
+
+#[test]
 fn unattended_setup_leaves_an_unavailable_lead_pending_for_the_next_run() {
     let env = Env::new();
     all_models(&env);

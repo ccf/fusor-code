@@ -29,7 +29,7 @@ pub use settings::{
     MODEL_ALIASES, MergedSettings, OpenAiAuthChoice, OpenAiSettings, PROJECT_SETTINGS_FILES,
     PermissionSettings, RuleOrigin, SandboxSettings, Scope, Setting, TrustState, is_secret_name,
     load_settings, load_settings_with_personal, personal_import_defaults, read_imports,
-    read_imports_with_rejections,
+    read_imports_reporting, read_imports_with_rejections,
 };
 pub use trust::{
     ContentKind, RecordLimit, TrustError, TrustStore, TrustView, lock_settings_exclusive,

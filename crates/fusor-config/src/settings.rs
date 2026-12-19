@@ -1057,7 +1057,7 @@ pub type ImportCandidates = BTreeMap<Scope, Map<String, Value>>;
 /// instead of accidentally running without a cap.
 /// Unlike the normal loader this does not merge sources or read managed or flag files.
 pub fn read_imports(paths: &ConfigPaths, fs: &dyn ReadFs, trust: TrustState) -> ImportCandidates {
-    read_imports_with_rejections(paths, fs, trust).0
+    read_imports_reporting(paths, fs, trust, |_, _, _| {})
 }
 
 /// Also return the source and names of rejected overrides, never their values.
@@ -1067,8 +1067,22 @@ pub fn read_imports_with_rejections(
     fs: &dyn ReadFs,
     trust: TrustState,
 ) -> (ImportCandidates, BTreeSet<(Scope, String)>) {
-    let mut imports = BTreeMap::new();
     let mut rejected = BTreeSet::new();
+    let imports = read_imports_reporting(paths, fs, trust, |scope, name, _| {
+        rejected.insert((scope, name.to_owned()));
+    });
+    (imports, rejected)
+}
+
+/// Like `read_imports`, with a callback for malformed personal alias
+/// overrides. Callers must redact values before showing a diagnostic.
+pub fn read_imports_reporting(
+    paths: &ConfigPaths,
+    fs: &dyn ReadFs,
+    trust: TrustState,
+    mut refused: impl FnMut(Scope, &str, &str),
+) -> ImportCandidates {
+    let mut imports = BTreeMap::new();
     let mut read = |scope: Scope, file: PathBuf| {
         let Some(mut value) = read_object(fs, &file, scope, &mut ParseReport::default()) else {
             return;
@@ -1085,8 +1099,8 @@ pub fn read_imports_with_rejections(
                     if alias_id(v) {
                         return true;
                     }
-                    if v.as_str().is_some_and(|s| !s.is_empty()) {
-                        rejected.insert((scope, k.clone()));
+                    if let Some(id) = v.as_str().filter(|id| !id.is_empty()) {
+                        refused(scope, k, id);
                     }
                     false
                 });
@@ -1113,7 +1127,7 @@ pub fn read_imports_with_rejections(
             }
         }
     }
-    (imports, rejected)
+    imports
 }
 
 /// Reads, sanitises and merges every settings file. Nothing here fails: unreadable files

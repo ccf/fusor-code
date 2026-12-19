@@ -1067,16 +1067,20 @@ async fn assemble(
             })
             .map_err(fail)?;
     }
+    proposal.check_aliases(ctx, &available).map_err(fail)?;
     proposal.report_skips(&access.1);
     let carried = proposal.skip_defaults();
     let reviewed = proposal.asks();
+    let mut saved = false;
     if reviewed {
         let io = asker
             .as_mut()
             .expect("only a drawing chat reviews defaults");
         let answer = proposal.ask(io, &import, ctx, &available).await;
         io.show_typing();
-        left_out.extend(answer?);
+        let timeout = answer?;
+        saved = timeout.is_none();
+        left_out.extend(timeout);
     }
     let settings = proposal.settings().clone();
     let budget = session_budget(&settings)?;
@@ -1087,6 +1091,16 @@ async fn assemble(
     let mut skipped = Skipped::default();
     let mut reported = std::collections::HashSet::new();
     let launch_scanner = access.1.clone();
+    let mut report_skipped = |skipped: &Skipped, replacement: Option<&crate::headless::Models>| {
+        for (role, reason) in skipped.reasons() {
+            if reported.insert((role, reason.to_owned())) {
+                eprintln!(
+                    "fusor: {}",
+                    skipped_line(role, reason, replacement, paths, &launch_scanner)
+                );
+            }
+        }
+    };
     let mut plan_for = |keys: &ProviderKeys| {
         skipped = Skipped::default();
         let available = selection.available(keys);
@@ -1103,20 +1117,12 @@ async fn assemble(
             }
             provider_key(p, keys).map(|_| ())
         });
-        // Later checks can still stop the launch. Report each skipped choice
-        // now, even if a key prompt leads to another planning pass.
-        let replacement = match &result {
-            Ok(crate::launch_plan::Plan::Run(models)) => Some(models),
-            Ok(crate::launch_plan::Plan::LeadAlone(models)) if !print => Some(models),
-            _ => None,
-        };
-        for (role, reason) in skipped.reasons() {
-            if reported.insert((role, reason.to_owned())) {
-                eprintln!(
-                    "fusor: {}",
-                    skipped_line(role, reason, replacement, paths, &launch_scanner)
-                );
-            }
+        // A stop or another question must not hide a skipped choice.
+        // On success, wait for the save before crediting the fallback.
+        let ready = matches!(&result, Ok(crate::launch_plan::Plan::Run(_)))
+            || (!print && matches!(&result, Ok(crate::launch_plan::Plan::LeadAlone(_))));
+        if !ready {
+            report_skipped(&skipped, None);
         }
         result.map_err(|e| stop(safe_line(&e, &launch_scanner)))
     };
@@ -1175,8 +1181,12 @@ async fn assemble(
     };
     let (keys, scanner) = access;
     if !reviewed && can_save {
-        left_out.extend(proposal.upgrade(&scanner));
+        let (notices, committed) = proposal.upgrade(&scanner);
+        saved = committed;
+        left_out.extend(notices);
     }
+    proposal.credit_unsaved_lead(&mut models.lead_source, saved);
+    report_skipped(&skipped, Some(&models));
     if resume.is_some() && args.model.is_none() {
         models.lead_source = ModelSource::Session;
     }
@@ -5545,6 +5555,15 @@ pub(crate) mod tests {
                 assert_eq!(run.cfg.effort, Effort::Low);
                 assert_eq!(run.meter.limit(), Some(0.into()));
                 if first {
+                    assert!(
+                        run.role_lines
+                            .lines()
+                            .next()
+                            .unwrap()
+                            .contains("~/.claude/settings.json"),
+                        "{}",
+                        run.role_lines
+                    );
                     assert_eq!(fs::read(&target).unwrap(), b"{");
                     if kind == LaunchMode::Interactive {
                         assert!(
@@ -5599,6 +5618,15 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
+        assert!(
+            run.role_lines
+                .lines()
+                .next()
+                .unwrap()
+                .contains("~/.claude/settings.json"),
+            "{}",
+            run.role_lines
+        );
         assert_eq!(run.cfg.model.model, "claude-sonnet-5-5");
         assert_eq!(run.meter.limit(), Some(0.into()));
         assert!(

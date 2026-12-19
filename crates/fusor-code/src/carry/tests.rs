@@ -85,7 +85,7 @@ fn snapshot_with_fs(p: &Launch, fs: &dyn ReadFs, extra: &[&str]) -> Proposal {
 }
 
 fn save(proposal: Proposal) {
-    let lines = proposal.upgrade(&Scanner::empty());
+    let (lines, _) = proposal.upgrade(&Scanner::empty());
     assert!(
         !lines.iter().any(|s| s.contains("Could not save")),
         "{lines:?}"
@@ -164,8 +164,72 @@ fn matching_a_claude_model_does_not_make_a_personal_lead_an_import() {
                 personal,
                 "{file}"
             );
-            assert!(run.upgrade(&Scanner::empty()).is_empty());
+            assert!(run.upgrade(&Scanner::empty()).0.is_empty());
             assert_eq!(fs::read_to_string(&path).unwrap(), own);
+        }
+    }
+}
+
+#[test]
+fn a_personal_lead_set_after_a_model_flag_is_never_an_import() {
+    check_personal_after_mask(false);
+}
+
+#[test]
+fn a_personal_lead_set_after_a_repository_choice_is_never_an_import() {
+    check_personal_after_mask(true);
+}
+
+fn check_personal_after_mask(repository_mask: bool) {
+    for (alias, id, folder) in [("sonnet", SONNET, "opus"), ("opus", OPUS, "sonnet")] {
+        for stored in [id, alias] {
+            let fixture = Fixture::new();
+            let [a, _] = folders(&fixture);
+            let root = &a.paths.project_root;
+            fs::write(
+                a.paths.claude_dir.join("settings.json"),
+                json!({"model":alias}).to_string(),
+            )
+            .unwrap();
+            fs::remove_file(root.join(".claude/settings.local.json")).unwrap();
+            fs::write(
+                root.join(".claude/settings.json"),
+                json!({"model":folder}).to_string(),
+            )
+            .unwrap();
+            if repository_mask {
+                let file = root.join(".fusor/settings.json");
+                fs::create_dir(file.parent().unwrap()).unwrap();
+                fs::write(&file, r#"{"lead":{"model":"haiku"}}"#).unwrap();
+                save(snapshot(&a, &[]));
+                fs::remove_file(file).unwrap();
+            } else {
+                save(snapshot(&a, &["--model", "haiku"]));
+            }
+
+            let pending = Pending::from_file(&a.paths, &a.fs).unwrap().unwrap();
+            assert!(pending.personal.contains("model"));
+            assert!(pending.imported_lead.is_none());
+            let path = a.paths.fusor_dir.join("settings.json");
+            let own = json!({"lead":{"model":stored}}).to_string();
+            fs::write(&path, &own).unwrap();
+            for _ in 0..3 {
+                let run = snapshot(&a, &[]);
+                assert_eq!(
+                    run.settings().lead_choice().unwrap().value,
+                    stored,
+                    "mask from repository: {repository_mask}, Claude: {alias}"
+                );
+                save(run);
+                assert_eq!(fs::read_to_string(&path).unwrap(), own);
+                assert!(
+                    Pending::from_file(&a.paths, &a.fs)
+                        .unwrap()
+                        .unwrap()
+                        .imported_lead
+                        .is_none()
+                );
+            }
         }
     }
 }
@@ -246,10 +310,34 @@ fn a_working_fusor_folder_lead_masks_the_claude_models_under_either_spelling() {
         let lead = run.settings().lead_choice().unwrap();
         assert_eq!(lead.value, "haiku");
         assert_eq!(lead.scope, Scope::FusorProject);
-        let lines = run.upgrade(&Scanner::empty());
+        let (lines, _) = run.upgrade(&Scanner::empty());
         assert!(lines.is_empty(), "{lines:?}");
         assert!(!a.paths.fusor_dir.join("settings.json").exists());
     }
+}
+
+/// Stop before the settings rename and inspect what the actual commit wrote
+/// first. Reuse that state to simulate a crash just after the settings rename.
+fn interrupt_lead_import(a: &Launch) {
+    let dir = &a.paths.fusor_dir;
+    let blocked = dir.join(format!(".settings.json.{}", std::process::id()));
+    fs::create_dir(&blocked).unwrap();
+    assert!(snapshot(a, &[]).commit().is_err());
+    assert!(!dir.join("settings.json").exists());
+    let pending = Pending::from_file(&a.paths, &a.fs).unwrap().unwrap();
+    assert_eq!(pending.imported_lead.as_deref(), Some(OPUS));
+    assert!(pending.personal.contains("model"));
+    assert!(pending.folders[&a.paths.project_root].contains("model"));
+    fs::remove_dir(blocked).unwrap();
+
+    save(snapshot(a, &[]));
+    pending.save(&a.paths).unwrap();
+    // Recovery must work even if Claude's model changed after the write.
+    fs::write(
+        a.paths.claude_dir.join("settings.json"),
+        r#"{"model":"fable"}"#,
+    )
+    .unwrap();
 }
 
 #[test]
@@ -258,11 +346,7 @@ fn interrupted_settings_then_state_write_does_not_cancel_b() {
     let [a, b] = folders(&fixture);
     // Defer both lead imports so a state file already exists when A saves.
     save(snapshot(&a, &["--model", "fable"]));
-    let state = a.paths.fusor_dir.join(STATE);
-    let before = fs::read(&state).unwrap();
-    save(snapshot(&a, &[]));
-    // Simulate a crash after replacing settings.json, before replacing state.
-    fs::write(state, before).unwrap();
+    interrupt_lead_import(&a);
     check_later_launches(&a, &b);
 }
 
@@ -277,7 +361,7 @@ fn a_failed_concurrent_save_leaves_the_successful_launch_state_in_place() {
     let file = a.paths.fusor_dir.join("settings.json");
     let settings = fs::read(&file).unwrap();
     fs::write(&file, "{").unwrap();
-    let lines = second.upgrade(&Scanner::empty());
+    let (lines, _) = second.upgrade(&Scanner::empty());
     assert!(
         lines.iter().any(|line| line.contains("Could not save")),
         "{lines:?}"
@@ -327,14 +411,7 @@ fn a_late_import_cannot_restore_an_already_saved_then_deleted_leaf() {
 fn interrupted_writes_recover_the_personal_lead_before_revisiting_the_first_folder() {
     let fixture = Fixture::new();
     let [a, b] = folders(&fixture);
-    let first = snapshot(&a, &[]);
-    // The starting state survived the first rename. The process died
-    // after settings.json was replaced but before recording completion.
-    first.before.save(&a.paths).unwrap();
-    let state = a.paths.fusor_dir.join(STATE);
-    let frozen = fs::read(&state).unwrap();
-    save(first);
-    fs::write(state, frozen).unwrap();
+    interrupt_lead_import(&a);
     save(snapshot(&a, &[]));
     check_later_launches(&a, &b);
 }
@@ -398,4 +475,27 @@ fn a_preversioned_state_retains_completed_keys_when_upgraded() {
     let updated: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     assert_eq!(updated["version"], 1);
     assert!(updated["personal"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_confirmed_import_records_the_suggestion_but_an_edited_choice_belongs_to_the_person() {
+    for accept in [true, false] {
+        let fixture = Fixture::new();
+        let [a, _] = folders(&fixture);
+        let (settings, _) = load_settings(&a.paths, &a.fs, TrustState::Untrusted, None);
+        let proposal =
+            Proposal::personal(&a, &a.fs, &settings, &[ProviderId::Anthropic].into(), false)
+                .unwrap();
+        let mut lead = proposal.lead().unwrap().clone();
+        if !accept {
+            lead.model = "claude-haiku-5-5".into();
+        }
+        let dir = &a.paths.fusor_dir;
+        let blocked = dir.join(format!(".settings.json.{}", std::process::id()));
+        fs::create_dir(&blocked).unwrap();
+        assert!(proposal.save(Some(&lead), None, None).is_err());
+        let pending = Pending::from_file(&a.paths, &a.fs).unwrap().unwrap();
+        assert!(pending.personal.contains("model"));
+        assert_eq!(pending.imported_lead.as_deref(), accept.then_some(OPUS));
+    }
 }

@@ -141,7 +141,8 @@ fn refused_alias_never_pins_a_different_model_and_can_be_repaired() {
             lines[0].contains("~/.claude/settings.json") && lines[0].contains(why),
             "{err}"
         );
-        assert!(!err.contains(value));
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(err.contains(value), value != TEST_KEY, "{err}");
         assert!(read(&env, "settings.json").get("lead").is_none());
         assert!(!read(&env, "settings.json").to_string().contains(value));
         env.write_claude_settings(
@@ -238,6 +239,7 @@ fn check_busy_line(err: &str, action: &str) {
         .filter(|line| line.contains("waited 5 seconds for the lock on"))
         .collect();
     assert_eq!(lines.len(), 1, "{err}");
+    assert!(!lines[0].contains("so try again"), "{err}");
     assert!(
         lines[0].contains(".fusor") && lines[0].contains(action),
         "{err}"
@@ -274,6 +276,7 @@ fn a_busy_exclusive_import_keeps_the_old_choices_then_retries_both_files() {
     let start = Instant::now();
     let err = capped_launch(&env);
     assert!(start.elapsed() >= Duration::from_secs(5), "{err}");
+    assert_lead_source(&err, "~/.claude/settings.json");
     check_busy_line(&err, "retry");
     assert!(err.contains("Keeping the old settings"), "{err}");
     assert_eq!(fs::read(&settings).unwrap(), before);
@@ -285,6 +288,7 @@ fn a_busy_exclusive_import_keeps_the_old_choices_then_retries_both_files() {
     drop(held);
     let retry = capped_launch(&env);
     assert!(retry.contains("Saved lead.model"), "{retry}");
+    assert_lead_source(&retry, "~/.fusor/settings.json");
     let saved = read(&env, "settings.json");
     assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5");
     assert_eq!(saved["effortLevel"], "low");
@@ -292,4 +296,54 @@ fn a_busy_exclusive_import_keeps_the_old_choices_then_retries_both_files() {
     assert!(state.is_file());
     let next = capped_launch(&env);
     assert!(!next.contains("Your lead was"), "{next}");
+}
+
+fn assert_lead_source(err: &str, expected: &str) {
+    let line = err
+        .lines()
+        .find(|s| s.starts_with("fusor: Lead "))
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!(line.contains(expected), "{line}");
+}
+
+#[test]
+fn a_busy_snapshot_names_the_folder_that_supplied_the_unsaved_lead() {
+    let env = home();
+    env.write_fusor_settings(json!({"maxBudgetUsd":0}));
+    capped_launch(&env);
+    fs::remove_file(env.fusor_dir().join(STATE)).unwrap();
+    let dir = env.repo_path().join(".claude");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("settings.local.json"), r#"{"model":"sonnet"}"#).unwrap();
+    env.write_claude_settings(json!({"model":"opus"}));
+    let held = fs::File::open(env.fusor_dir()).unwrap();
+    held.lock().unwrap();
+    let err = capped_launch(&env);
+    assert_lead_source(&err, ".claude/settings.local.json");
+    assert!(!env.fusor_dir().join(STATE).exists());
+    assert!(read(&env, "settings.json").get("lead").is_none());
+}
+
+#[test]
+fn an_unsaved_personal_fallback_is_also_named_in_the_skipped_model_line() {
+    let env = home();
+    env.write_fusor_settings(json!({"lead":false}));
+    env.write_claude_settings(json!({"model":"sonnet","maxBudgetUsd":0}));
+    let dir = env.repo_path().join(".fusor");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("settings.json"),
+        r#"{"lead":{"model":"claude-unpriced"}}"#,
+    )
+    .unwrap();
+    let err = capped_launch(&env);
+    assert_lead_source(&err, "~/.claude/settings.json");
+    assert!(
+        err.contains("Using Sonnet 5.5 from ~/.claude/settings.json."),
+        "{err}"
+    );
+    assert!(
+        !err.contains("Using Sonnet 5.5 from ~/.fusor/settings.json."),
+        "{err}"
+    );
 }

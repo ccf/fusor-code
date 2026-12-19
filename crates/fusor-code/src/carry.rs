@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use fusor_config::{
     ConfigPaths, MODEL_ALIASES, MergedSettings, ReadFs, Scope, TrustState,
-    load_settings_with_personal, personal_import_defaults, read_imports_with_rejections,
+    load_settings_with_personal, personal_import_defaults, read_imports_reporting,
 };
 use fusor_protocol::{AgentRole, ModelRef, ProviderId};
 use fusor_secrets::Scanner;
@@ -17,6 +18,7 @@ use fusor_tui::ask::{Answer, Question, Row};
 use fusor_tui::{model_name, shown_safely};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::defaults::{NotSaved, SettingsLock, is_claude_path};
 use crate::headless::{ModelChoices, ModelSource, ResolvedModel, RunArgs, parse_budget};
@@ -47,7 +49,7 @@ struct Pending {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     dynamic_folders: BTreeSet<PathBuf>,
     // Keep a rejected alias pending for repair, but only warn once.
-    // Store the alias name alone, never the rejected value.
+    // Key the notice by alias and a digest. Never store the refused value.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     reported_aliases: BTreeSet<String>,
     personal: BTreeSet<String>,
@@ -331,10 +333,12 @@ impl Import<'_> {
             initial: history != History::Saved,
             settings: settings.clone(),
             warnings,
+            blocked: BTreeMap::new(),
             notices: vec![],
             changes: vec![],
             deferred: vec![],
             lead: None,
+            trial_lead: None,
             unavailable: None,
             review,
             solo: false,
@@ -355,13 +359,17 @@ impl Import<'_> {
             .unwrap_or_default();
         proposal.original = Value::Object(doc.clone());
         let (own, imported) = personal_import_defaults(paths, doc.clone(), self.trust);
-        let (imports, rejected) = read_imports_with_rejections(
+        let mut rejected = BTreeMap::new();
+        let imports = read_imports_reporting(
             paths,
             self.fs,
             if folder {
                 TrustState::Trusted
             } else {
                 TrustState::Untrusted
+            },
+            |scope, var, id| {
+                rejected.insert((scope, var.to_owned()), id.to_owned());
             },
         );
         let original = |source: Scope, key: &str| imports.get(&source)?.get(key);
@@ -373,29 +381,18 @@ impl Import<'_> {
         };
         let mut aliases = settings.clone();
         let scanner = self.scanner;
-        let mut blocked = BTreeMap::new();
         for (alias, var) in MODEL_ALIASES {
             if !pending.personal.remove(alias) || own["modelAliases"].get(alias).is_some() {
                 continue;
             }
-            let Some((source, value)) =
-                [Scope::FusorUser, Scope::User]
-                    .into_iter()
-                    .find_map(|scope| {
-                        if rejected.contains(&(scope, var.to_owned())) {
-                            return Some((
-                                scope,
-                                Err("it contains whitespace or control characters"),
-                            ));
-                        }
-                        let id = original(scope, "env")?.get(var)?.as_str()?;
-                        let value = if scanner.redact(id).hits.is_empty() {
-                            Ok(id)
-                        } else {
-                            Err("it looks like a secret")
-                        };
-                        Some((scope, value))
-                    })
+            let Some((source, id, malformed)) = [Scope::FusorUser, Scope::User]
+                .into_iter()
+                .find_map(|scope| {
+                    if let Some(id) = rejected.get(&(scope, var.to_owned())) {
+                        return Some((scope, id.as_str(), true));
+                    }
+                    Some((scope, original(scope, "env")?.get(var)?.as_str()?, false))
+                })
             else {
                 continue;
             };
@@ -403,34 +400,47 @@ impl Import<'_> {
                 pending.personal.insert(alias.into());
                 continue;
             }
-            let value = match value {
-                Ok(id) => id,
-                Err(reason) => {
-                    let dir = if source == Scope::User {
-                        &paths.claude_dir
-                    } else {
-                        &paths.fusor_dir
-                    };
-                    let file = shown_path(&dir.join("settings.json"), &paths.home);
-                    let warning = format!("skipped env.{var} in {file} because {reason}.");
-                    pending.personal.insert(alias.into());
-                    blocked.insert(alias, warning.clone());
-                    if pending.reported_aliases.insert(alias.into()) {
-                        proposal.warnings.push(warning);
-                    }
-                    continue;
+            let secret = !scanner.redact(id).hits.is_empty();
+            if secret || malformed {
+                let dir = if source == Scope::User {
+                    &paths.claude_dir
+                } else {
+                    &paths.fusor_dir
+                };
+                let file = shown_path(&dir.join("settings.json"), &paths.home);
+                let (reason, value) = if secret {
+                    ("it looks like a secret", "[redacted]".to_owned())
+                } else {
+                    (
+                        "it contains whitespace or control characters",
+                        format!("anthropic:{id}"),
+                    )
+                };
+                let warning = format!("skipped env.{var} in {file} because {reason}.");
+                pending.personal.insert(alias.into());
+                // An active dependency always stops, even if the unused
+                // override was already reported on an earlier launch.
+                let failure = format!("cannot use alias {alias} ({value}). Fusor {warning}");
+                proposal
+                    .blocked
+                    .insert(alias, shown_safely(&scanner.redact(&failure).text));
+                let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(id.as_bytes()));
+                let notice = format!("{alias}:{digest}");
+                if pending.reported_aliases.insert(notice) {
+                    proposal.warnings.push(warning);
                 }
-            };
+                continue;
+            }
             if !aliases.value["modelAliases"].is_object() {
                 aliases.value["modelAliases"] = json!({});
             }
-            aliases.value["modelAliases"][alias] = json!(value);
+            aliases.value["modelAliases"][alias] = json!(id);
             proposal.changes.push(Change {
                 source,
                 key: format!("env.{var}"),
-                original: json!(value),
+                original: json!(id),
                 target: format!("modelAliases.{alias}"),
-                value: json!(value),
+                value: json!(id),
             });
         }
         let models = ModelChoices {
@@ -450,26 +460,18 @@ impl Import<'_> {
         if proposal.initial && personal_lead.is_some() {
             proposal.before.personal.remove("model");
         }
-        // Only a record that predates this launch can show that the
-        // settings rename succeeded while completion was still pending.
-        if history == History::Saved
-            && pending.personal.contains("model")
-            && pending.imported_lead.is_none()
-            && let Some(stored) = personal_lead
-            && let Some(name) = original(Scope::User, "model").and_then(Value::as_str)
-            && !matches!(name, "default" | "opusplan")
-            && let Ok(choice) = models.resolve(
-                AgentRole::Lead,
-                Some(name),
-                ModelSource::File(Scope::User, paths.claude_dir.join("settings.json")),
-            )
-            && choice.model.is_some_and(|m| full(&m) == stored)
-        {
-            pending.imported_lead = Some(stored.to_owned());
-            pending.defaults_chosen = true;
-        }
+        // Only a recorded write can establish provenance. A pending
+        // model alone can also mean that a flag masked it on a prior run.
         let explicit_lead =
             personal_lead.is_some() && personal_lead != pending.imported_lead.as_deref();
+        if pending.personal.contains("model") {
+            if personal_lead.is_some() && !explicit_lead {
+                pending.defaults_chosen = true;
+            } else {
+                // An interrupted write may never have reached settings.json.
+                pending.imported_lead = None;
+            }
+        }
         let flags = self.args;
         for key in FOLDER.into_iter().chain(["maxBudgetUsd"]) {
             let pointer = format!("/{key}");
@@ -556,8 +558,8 @@ impl Import<'_> {
                             }
                             continue;
                         }
-                        if let Some(warning) =
-                            model_alias(name).and_then(|alias| blocked.get(alias))
+                        if let Some(failure) =
+                            model_alias(name).and_then(|alias| proposal.blocked.get(alias))
                         {
                             if source.is_repo() {
                                 pending.folders.get_mut(root).unwrap().insert(key.into());
@@ -568,26 +570,22 @@ impl Import<'_> {
                                 if folder_won {
                                     continue;
                                 }
-                                return Err(format!("{warning} The lead is still pending."));
+                                return Err(format!("{failure} The lead is still pending."));
                             }
                             proposal.unavailable = Some(format!(
                                 "The {name} lead is pending until the alias is fixed."
                             ));
                             continue;
                         }
-                        let resolved = models.resolve(
-                            AgentRole::Lead,
-                            Some(name),
-                            ModelSource::File(
-                                source,
-                                source.folder_file().map_or_else(
-                                    || paths.claude_dir.join("settings.json"),
-                                    |file| root.join(file),
-                                ),
+                        let origin = ModelSource::File(
+                            source,
+                            source.folder_file().map_or_else(
+                                || paths.claude_dir.join("settings.json"),
+                                |file| root.join(file),
                             ),
                         );
-                        let resolved = match resolved {
-                            Ok(choice) => choice.model.expect("a lead cannot be disabled"),
+                        let choice = match models.resolve(AgentRole::Lead, Some(name), origin) {
+                            Ok(choice) => choice,
                             Err(_) if source.is_repo() => continue,
                             Err(_) if folder_won => {
                                 pending.personal.insert(key.into());
@@ -605,6 +603,7 @@ impl Import<'_> {
                             }
                             Err(e) => return Err(scanner.redact(&e.to_string()).text),
                         };
+                        let resolved = choice.model.expect("a lead cannot be disabled");
                         if source.is_repo() && check(&resolved.model).is_err() {
                             continue;
                         }
@@ -613,6 +612,9 @@ impl Import<'_> {
                             return Err("a model setting contains a secret".into());
                         }
                         change.value = json!(id);
+                        if !folder_won {
+                            proposal.trial_lead = Some(choice.source);
+                        }
                         folder_won |= source.is_repo();
                         // Apply a policy/--settings alias on this run only.
                         if model_alias(name)
@@ -671,7 +673,10 @@ fn has(file: &Value, key: &str) -> bool {
 
 fn model_alias(name: &str) -> Option<&'static str> {
     let name = name.strip_prefix("anthropic:").unwrap_or(name);
-    let name = name.split('[').next()?;
+    let name = name
+        .strip_suffix("[1m]")
+        .or_else(|| name.strip_suffix("[1M]"))
+        .unwrap_or(name);
     fusor_provider::catalogue::MODELS
         .iter()
         .find(|m| m.override_var.is_some() && m.aliases.contains(&name))?
@@ -686,11 +691,14 @@ pub(crate) struct Proposal {
     before: Pending,
     initial: bool,
     warnings: Vec<String>,
+    blocked: BTreeMap<&'static str, String>,
     notices: Vec<String>,
     changes: Vec<Change>,
     deferred: Vec<Change>,
     original: Value,
     lead: Option<ResolvedModel>,
+    // Origin of a lead in the trial file until the settings write succeeds.
+    trial_lead: Option<ModelSource>,
     unavailable: Option<String>,
     settings: MergedSettings,
     review: bool,
@@ -719,10 +727,67 @@ impl Proposal {
         Ok(proposal)
     }
 
+    /// Check the name that actually wins for each active role. A higher
+    /// choice, a skipped repository model, or a literal ID can make a
+    /// refused override irrelevant to this launch.
+    pub fn check_aliases(
+        &self,
+        ctx: Interactive<'_>,
+        available: &BTreeSet<ProviderId>,
+    ) -> Result<(), String> {
+        if self.blocked.is_empty() {
+            return Ok(());
+        }
+        // The old file override outranked the shell. Even an invalid
+        // lower-priority variable must not hide the refused file value.
+        let env = MODEL_ALIASES
+            .into_iter()
+            .filter(|(alias, _)| !self.blocked.contains_key(alias))
+            .filter_map(|(_, var)| Some((var.to_owned(), ctx.launch.env.get(var)?.clone())))
+            .collect();
+        let choices = ModelChoices {
+            settings: &self.settings,
+            flags: ctx.flags,
+            env: &env,
+            resuming: ctx.recorded.is_some(),
+            available,
+        };
+        let check = |m: &ModelRef| ctx.check_folder(m, available);
+        for (role, flag) in [
+            (AgentRole::Lead, ctx.flags.0),
+            (AgentRole::Sidekick, ctx.flags.1),
+        ] {
+            if role == AgentRole::Sidekick && !ctx.may_delegate {
+                continue;
+            }
+            let Ok(choice) = choices.choose_role(role, Some(&check), &mut Vec::new()) else {
+                // Let the normal planner diagnose malformed names.
+                continue;
+            };
+            let name = match choice.source {
+                ModelSource::Flag(_) => flag,
+                ModelSource::File(scope, path) => self
+                    .settings
+                    .model_choices(role)
+                    .find(|s| s.scope == scope && s.file == path)
+                    .map(|s| s.value),
+                _ => None,
+            };
+            if let Some(failure) = name.and_then(model_alias).and_then(|a| self.blocked.get(a)) {
+                return Err(failure.clone());
+            }
+        }
+        Ok(())
+    }
+
     pub fn report_skips(&self, scanner: &Scanner) {
         for line in &self.warnings {
             eprintln!("fusor: {}", shown_safely(&scanner.redact(line).text));
         }
+    }
+
+    pub fn unavailable(&self) -> Option<&str> {
+        self.unavailable.as_deref()
     }
 
     pub fn leave_lead_unset(&self) -> bool {
@@ -865,7 +930,8 @@ impl Proposal {
         // keys into the state that accompanies the file at save time.
         let current = Pending::from_file(&self.paths, &lock.reader)
             .map_err(|e| NotSaved::Io(self.paths.fusor_dir.join(STATE), io::Error::other(e)))?;
-        let mut next = current.as_ref().unwrap_or(&self.before).clone();
+        let start = current.as_ref().unwrap_or(&self.before);
+        let mut next = start.clone();
         next.complete(&self.before, &self.pending);
         if !self.changes.is_empty() {
             // Freeze eligibility before the first settings rename. An
@@ -896,15 +962,24 @@ impl Proposal {
                     }
                 }
                 *doc = self
-                    .apply(
-                        std::mem::take(doc),
-                        Some(current.as_ref().unwrap_or(&self.before)),
-                    )
+                    .apply(std::mem::take(doc), Some(start))
                     .map_err(|e| NotSaved::Io(file.into(), io::Error::other(e)))?;
-                // A rejected preview must leave no record. Only freeze
-                // once the person's answer passes the concurrent edit check.
-                if freeze && self.review {
-                    self.before.save(&self.paths)?;
+                // Stage the exact personal import, even if an earlier
+                // launch already froze the sources. Leave model pending
+                // until the settings rename succeeds. A stale proposal
+                // cannot mark a lead another launch has already completed.
+                if start.personal.contains("model")
+                    && let Some(lead) = self
+                        .changes
+                        .iter()
+                        .find(|c| c.source == Scope::User && c.target == "lead.model")
+                {
+                    let mut writing = start.clone();
+                    writing.imported_lead = Some(text(&lead.value));
+                    writing.save(&self.paths)?;
+                } else if freeze && self.review {
+                    // Do not record a preview that failed the edit check.
+                    start.save(&self.paths)?;
                 }
                 Ok(())
             })?;
@@ -936,14 +1011,19 @@ impl Proposal {
         sidekick: Option<&ModelRef>,
         effort: Option<&str>,
     ) {
-        self.changes
-            .retain(|c| !matches!(c.target.as_str(), "lead.model" | "pairEffort"));
-        let lead = lead.map(|m| {
-            self.lead
-                .as_ref()
-                .filter(|r| r.model == *m)
-                .map_or_else(|| m.to_string(), full)
+        // Keep the mapped leaf (including its source and [1m]) if the
+        // person accepts it. A replacement is their own explicit choice.
+        let accepted = self.lead.as_ref().filter(|r| Some(&r.model) == lead);
+        self.changes.retain(|c| {
+            c.target != "pairEffort" && (c.target != "lead.model" || accepted.is_some())
         });
+        let lead = if let Some(suggestion) = accepted {
+            self.pending.imported_lead = Some(full(suggestion));
+            None
+        } else {
+            self.trial_lead = lead.map(|_| ModelSource::Session);
+            lead.map(ToString::to_string)
+        };
         let sidekick = if self.solo {
             Some("none".into())
         } else {
@@ -966,7 +1046,21 @@ impl Proposal {
         }
     }
 
-    pub fn upgrade(&self, scanner: &Scanner) -> Vec<String> {
+    pub fn credit_unsaved_lead(&self, source: &mut ModelSource, saved: bool) {
+        if matches!(source, ModelSource::File(Scope::FusorUser, _))
+            && let Some(origin) = &self.trial_lead
+            && (!saved
+                || self
+                    .deferred
+                    .iter()
+                    .any(|c| origin.folder() == c.source.folder_file()))
+        {
+            *source = origin.clone();
+        }
+    }
+
+    /// Return the opening notices and whether the import was saved.
+    pub fn upgrade(&self, scanner: &Scanner) -> (Vec<String>, bool) {
         let safe = |s: &str| shown_safely(&scanner.redact(s).text);
         let mut lines = Vec::new();
         let mut saved = Vec::new();
@@ -997,8 +1091,10 @@ impl Proposal {
             lines.push(line);
             saved.push(c.destination(&self.paths));
         }
-        let result = match self.commit() {
-            Ok(()) if saved.is_empty() => return lines,
+        let committed = self.commit();
+        let wrote = committed.is_ok();
+        let result = match committed {
+            Ok(()) if saved.is_empty() => return (lines, wrote),
             Ok(()) => {
                 let last = saved.pop().unwrap();
                 let keys = if saved.is_empty() {
@@ -1021,7 +1117,7 @@ impl Proposal {
         let result = safe(&result);
         eprintln!("fusor: {result}");
         lines.push(result);
-        lines
+        (lines, wrote)
     }
 }
 

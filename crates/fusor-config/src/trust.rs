@@ -89,7 +89,7 @@ impl fmt::Display for TrustError {
             ),
             Self::Busy { path, waited } => write!(
                 f,
-                "{}; if none is running, remove {}",
+                "{}, so try again; if none is running, remove {}",
                 busy_message(path, *waited),
                 path.display()
             ),
@@ -646,7 +646,7 @@ fn lock_within(dir: &Path, wait: Duration, euid: u32) -> Result<Lock, TrustError
 
 fn busy_message(path: &Path, waited: Duration) -> String {
     format!(
-        "waited {} seconds for the lock on {}: another fusor may be writing, so try again",
+        "waited {} seconds for the lock on {}: another fusor may be writing",
         waited.as_secs_f64(),
         path.display()
     )
