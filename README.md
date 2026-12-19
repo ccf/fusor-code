@@ -144,7 +144,10 @@ independent open-source implementation and is not affiliated with it.
   </tr>
 </table>
 
-Run `fusor login`, open the printed URL and confirm the account in the terminal.
+Run `fusor login`, open the printed URL and confirm the account in the terminal
+if asked. When your plan is ready, Fusor shows the usage notice and ends with
+`Run fusor to start.`
+
 Your ChatGPT sign-in takes precedence over an OpenAI API key, including in scripts.
 `fusor login --status` shows which access a launch would use. Pass `--openai-auth api-key`
 for metered access on one run or set `providers.openai.auth` to `"apiKey"` in

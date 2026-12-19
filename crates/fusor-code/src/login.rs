@@ -1,15 +1,21 @@
 //! Sign-in command arguments and terminal I/O.
 
 use std::io::{self, IsTerminal, Write};
+use std::sync::Arc;
 
 use clap::Args;
+use fusor_config::{ConfigPaths, OpenAiSettings};
+use fusor_secrets::Scanner;
 use fusor_tui::Input;
 use fusor_tui::ask::{self, Answer, Question, Row};
 
 use crate::{Launch, exit};
 
 #[derive(Args, Default)]
-#[command(about = "Sign in with ChatGPT for OpenAI requests.")]
+#[command(
+    about = "Sign in with ChatGPT for OpenAI requests.",
+    after_help = "Fusor saves your sign-in to ~/.fusor/chatgpt-auth.json.\nRun fusor logout to remove it."
+)]
 pub(crate) struct LoginArgs {
     /// Show the saved sign-in and which access a launch would use.
     #[arg(long, exclusive = true, verbatim_doc_comment)]
@@ -23,6 +29,14 @@ pub(crate) struct LoginArgs {
     /// Print the sign-in page without opening a browser. This is the default.
     #[arg(long, verbatim_doc_comment)]
     pub no_browser: bool,
+}
+
+/// Personal settings and credentials for an in-process sign-in.
+pub(crate) struct LoginContext<'a> {
+    pub paths: &'a ConfigPaths,
+    pub home: OpenAiSettings,
+    pub has_key: bool,
+    pub scanner: Arc<Scanner>,
 }
 
 #[derive(Args)]
@@ -62,8 +76,12 @@ fn account_question(mut text: Vec<String>) -> Question {
 }
 
 pub(crate) async fn confirm(lines: Vec<String>) -> bool {
+    confirm_with(lines, &mut Input::default()).await
+}
+
+pub(crate) async fn confirm_with(lines: Vec<String>, input: &mut Input) -> bool {
     matches!(
-        ask::ask(account_question(lines), &mut Input::default()).await,
+        ask::ask(account_question(lines), input).await,
         Ok(Answer::Row(0))
     )
 }

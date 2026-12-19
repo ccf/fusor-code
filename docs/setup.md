@@ -1,11 +1,43 @@
 # Keys and models
 
-To use your ChatGPT plan, run `fusor login` before starting a chat. Open
-the printed URL and confirm the account. `fusor setup` still asks for keys.
-With only a sign-in, choose GPT-6 Luna alone if your plan lists it. For
-an unattended run, pass `--model openai:gpt-6-luna --no-delegate`.
+## Signing in with ChatGPT
 
-Your sign-in takes precedence over `OPENAI_API_KEY`. Only your home
+To use your ChatGPT plan, run `fusor login` before starting a chat.
+Fusor prints the sign-in URL for you to open.
+
+```text
+Open this page in a browser to sign in:
+<url>
+```
+
+Back in the terminal, check the account if asked. To keep it, press
+1 and then Enter. When the plan is ready, the command ends with these lines.
+
+```text
+Signed in with ChatGPT.
+Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.
+Run fusor to start.
+```
+
+If you copy the settings URL, stop at `usage`. With only a sign-in, choose
+GPT-6 Luna alone if your plan lists it. For an unattended run, pass
+`--model openai:gpt-6-luna --no-delegate`. `fusor setup` still asks for keys.
+
+`fusor login --help` explains where Fusor keeps your sign-in.
+
+```text
+Fusor saves your sign-in to ~/.fusor/chatgpt-auth.json.
+Run fusor logout to remove it.
+```
+
+If you set `FUSOR_HOME`, the file is `$FUSOR_HOME/chatgpt-auth.json`.
+`fusor logout` tries to revoke the tokens and removes them from the file,
+keeping the registered clients. `fusor logout --forget` deletes the file,
+including the registered clients, without revoking tokens.
+
+Direct OpenAI requests send your code to OpenAI whether you use your
+ChatGPT plan or a metered API key. Your sign-in takes precedence over
+`OPENAI_API_KEY`, including in scripts. Only your home
 `~/.fusor/settings.json` can set `providers.openai.auth` to `"apiKey"` or
 `"chatgpt"`. The run flag `--openai-auth api-key` or `--openai-auth chatgpt`
 overrides that choice through `/clear` and `/resume`. Fusor never saves the flag.
