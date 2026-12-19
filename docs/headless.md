@@ -24,13 +24,12 @@ sidekicks' merged work reaches it only at the end of the run.
 - `--model ID` and `--sidekick-model ID` pick the lead and sidekick by
   [short name or full ID](setup.md#model-names). For example, pass
   `--model astra --no-delegate` to run GPT-6.3 Astra alone.
-  Without the model flags, the lead is the `lead.model`
-  setting in `~/.fusor/settings.json`, else Claude Code's `model` setting; the
-  sidekick is the `sidekick.model` setting. Anything left unnamed comes from
-  the default pairing. Direct access to Anthropic and OpenAI
-  gives Opus 5.5 with GPT-6 Luna; otherwise an OpenRouter key gives the same
-  pair through OpenRouter; otherwise an Anthropic key gives Opus 5.5 with Haiku
-  5.5. Every model needs a price.
+  Managed policy takes precedence over these flags. The flags win over
+  `--settings FILE`, then [repository settings](setup.md#repository-settings)
+  (local before shared), personal settings and the default pair.
+  Direct access to Anthropic and OpenAI gives Opus 5.5 with GPT-6 Luna.
+  Otherwise an OpenRouter key gives the same pair through OpenRouter.
+  An Anthropic key alone gives Opus 5.5 with Haiku 5.5.
 - `--approve-exec-config` approves changes to executable config, such as build
   scripts, git hooks and CI files, before the run starts. Without it, an
   unattended run parks a task that changes them, and the run exits 7. The flag
@@ -43,6 +42,23 @@ Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
 `$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`. Fusor refuses
 a tasks root inside or around your repo or its own directories, and exits 2
 naming the setting to change.
+
+**Check trusted repositories before running scripts.** A project can choose
+either model, even at a different provider, OpenRouter vendor or price,
+without another trust question. `.fusor/settings.local.json` overrides
+`.fusor/settings.json`. Both can set `lead.model` (also spelled `model`) and
+`sidekick.model`. If `sidekick.model` is `"none"`, the lead works alone even
+with `--land hold` or `--land in-place`. You still need to pass a landing
+mode unless you use `--no-delegate` or `--no-trust`.
+
+At launch, `-p` writes each role, model, source and payment method to stderr,
+along with the source of any project effort or level in use. This leaves
+stdout for the answer or JSON. If a repository model has no price, needs a
+missing key or is absent from your plan, Fusor names the model, file and
+reason. It tries the next source for that role, checking the shared file
+after the local file, then your personal choice, then the default if you
+have no personal choice. It never switches from plan to key to run a model.
+An unavailable personal, flag, `--settings` or policy choice stops the run.
 
 Fusor checks access before choosing models. With no key, no sign-in and no
 lead named, `-p` exits 2 and writes this line to stderr.
@@ -84,23 +100,25 @@ Other flags that matter for an unattended run:
   line per session log event as it is written, then the result object.
 - `--max-turns N` stops after that many model turns. `--max-budget-usd N` stops before a
   request once the session has spent that many US dollars.
-- `--effort` sets the lead's reasoning effort. `--level standard|max` sets both models'
-  efforts and the delegation limits.
+- `--effort` sets the lead's reasoning effort. `pairEffort` in settings applies to
+  both roles and wins over the lead-only `effortLevel` in the same file.
+  `--level standard|max` sets the delegation limits and
+  [default efforts](setup.md#effort-and-level) for roles with no request.
 - `--permission-mode` takes `default`, `acceptEdits`, `plan`, `dontAsk` or
   `bypassPermissions`.
 - `--settings FILE` applies a settings file over user and project settings.
 - `--trust` trusts the project for this run only, without recording it. It
-  accepts the allow rules and the permission mode that the project's three
-  settings files (`.claude/settings.local.json`, `.fusor/settings.json`,
-  `.claude/settings.json`) hold when the run starts, and the run is held to
-  them. If those files gain an allow rule, or a mode that is not stricter,
-  after that:
-  - at launch, the run stops with exit 2 and one line on stderr,
+  accepts the allow rules and permission mode in `.fusor/settings.local.json`,
+  `.claude/settings.local.json`, `.fusor/settings.json` and `.claude/settings.json`
+  when the run starts. Fusor checks these files for new allow rules and
+  changes to the mode. A new rule or a change to a mode that is no stricter
+  has different effects depending on when Fusor finds it.
+  - At launch, the run stops with exit 2 and one line on stderr,
     `fusor: this folder's settings gained a rule you have not accepted. Run
     fusor without --trust to review it.` This can happen at the launch's own
     load of the settings, at its first policy build, or when delegation
     starts. No model is called.
-  - during the run, a policy rebuild is refused. The run keeps the policy it
+  - During the run, Fusor refuses to rebuild the policy. The run keeps the policy it
     had, prints one line on stderr (`fusor: This folder's settings changed, so
     Fusor kept the rules you accepted. Restart Fusor without --trust to review
     the new ones.`), and starts or restarts no task until the files match

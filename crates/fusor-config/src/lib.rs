@@ -27,7 +27,7 @@ pub use report::{FolderSkip, KeyRef, ParseReport};
 pub use settings::{
     DEFAULT_CAP_CHARS, DEFAULT_MAX_WAIT_MINUTES, FUSOR_KEYS, LaunchBanner, MergedSettings,
     OpenAiAuthChoice, OpenAiSettings, PROJECT_SETTINGS_FILES, PermissionSettings, RuleOrigin,
-    SandboxSettings, Scope, TrustState, is_secret_name, load_settings,
+    SandboxSettings, Scope, Setting, TrustState, is_secret_name, load_settings,
 };
 pub use trust::{
     ContentKind, RecordLimit, TrustError, TrustStore, TrustView, record_limit, too_broad,

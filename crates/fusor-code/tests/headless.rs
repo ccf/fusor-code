@@ -1796,6 +1796,23 @@ fn print_mode_keeps_its_text_for_an_openai_key_alone() {
 }
 
 #[test]
+fn print_stops_at_the_first_personal_role_error_when_both_models_are_unusable() {
+    let env = Env::git(&[]);
+    for (lead, sidekick, reason) in [
+        ("astra", "unknown:x", "set OPENAI_API_KEY"),
+        ("unknown:x", "astra", "unknown provider `unknown`"),
+    ] {
+        env.write_fusor_settings(json!({"lead":{"model":lead},"sidekick":{"model":sidekick}}));
+        let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let err = stderr_of(&out);
+        assert!(err.contains(reason), "{err}");
+        assert!(out.stdout.is_empty() && env.sessions().is_empty());
+        assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+    }
+}
+
+#[test]
 fn print_mode_keeps_its_exit_2_for_a_missing_key() {
     let env = Env::new();
     let out = env

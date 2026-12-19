@@ -54,9 +54,9 @@ pub struct Levels {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Level {
-    /// The lead's per-request effort, unless `--effort` or `effortLevel` names one.
+    /// The lead's default effort before `--effort`, `pairEffort` or `effortLevel`.
     pub lead_effort: Effort,
-    /// Each sidekick's per-request effort.
+    /// The sidekick's default effort before `pairEffort`.
     pub sidekick_effort: Effort,
     pub limits: LimitOverrides,
     /// Which briefs the router advises keeping on the lead.

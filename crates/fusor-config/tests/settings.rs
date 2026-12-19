@@ -8,7 +8,7 @@ use fusor_config::{
     ConfigPaths, KeyRef, LaunchBanner, NEVER_READ, ParseReport, ReadFs, RecordingFs,
     SandboxSettings, Scope, StdFs, TrustState, load_settings,
 };
-use fusor_protocol::Effort;
+use fusor_protocol::{AgentRole, Effort};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -71,6 +71,9 @@ impl Tree {
     }
     fn fusor_project(&self) -> PathBuf {
         self.repo.join(".fusor/settings.json")
+    }
+    fn fusor_local(&self) -> PathBuf {
+        self.repo.join(".fusor/settings.local.json")
     }
     fn managed_file(&self) -> PathBuf {
         self.managed.join("managed-settings.json")
@@ -178,6 +181,275 @@ fn fusor_layer_beats_claude_layer_at_same_scope() {
     let (merged, _) = load(&t, None);
     assert_eq!(merged.model().as_deref(), Some("c"));
     assert_eq!(merged.sources["/model"].0, Scope::FusorProject);
+}
+
+#[test]
+fn fusor_choices_are_resolved_per_file_before_merging() {
+    let t = Tree::new();
+    let layers = [
+        (t.managed.join("managed-settings.d/10.json"), Scope::Managed),
+        (t.managed_file(), Scope::Managed),
+        (t.flag(), Scope::Flag),
+        (t.fusor_local(), Scope::FusorLocal),
+        (t.fusor_project(), Scope::FusorProject),
+        (t.fusor_user(), Scope::FusorUser),
+    ];
+    for (i, (file, _)) in layers.iter().enumerate() {
+        // Even layers request only a lead effort and use the old model spelling.
+        // Odd layers set both keys of each pair in one file.
+        let mut value = json!({
+            "model": format!("old-{i}"),
+            "effortLevel": "xhigh",
+            "sidekick": {"model": format!("side-{i}")},
+            "profile": {"level": "max"},
+        });
+        if i % 2 == 1 {
+            value["lead"] = json!({"model": format!("new-{i}")});
+            value["pairEffort"] = json!("max");
+        }
+        write(file, value);
+    }
+    for (i, (file, scope)) in layers.iter().enumerate() {
+        let (settings, report) = load_with_flag(&t);
+        assert!(report.is_empty(), "{report:?}");
+        let lead = settings.lead_choice().unwrap();
+        let side = settings.sidekick_choice().unwrap();
+        let effort = settings.lead_effort().unwrap();
+        let level = settings.level_choice().unwrap();
+        for (source, path) in [
+            (lead.scope, lead.file),
+            (side.scope, side.file),
+            (effort.scope, effort.file),
+            (level.scope, level.file),
+        ] {
+            assert_eq!(source, *scope);
+            assert_eq!(path, file);
+        }
+        if i % 2 == 1 {
+            assert_eq!(lead.value, format!("new-{i}"));
+            assert_eq!(lead.pointer, "/lead/model");
+            assert_eq!(effort.value, Effort::Max);
+            assert_eq!(effort.pointer, "/pairEffort");
+        } else {
+            assert_eq!(lead.value, format!("old-{i}"));
+            assert_eq!(lead.pointer, "/model");
+            assert_eq!(effort.value, Effort::XHigh);
+            assert_eq!(effort.pointer, "/effortLevel");
+        }
+        assert_eq!(side.value, format!("side-{i}"));
+        assert_eq!(level.value, "max");
+        let pair = settings.sidekick_effort().unwrap();
+        assert_eq!(pair.value, Effort::Max);
+        let pair_file = if i % 2 == 1 { file } else { &layers[i + 1].0 };
+        assert_eq!(pair.file, pair_file);
+        assert_eq!(settings.personal_lead_choice().unwrap().value, "new-5");
+        assert_eq!(settings.personal_sidekick_choice().unwrap().value, "side-5");
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn both_fusor_lead_spellings_keep_their_own_model_and_source_above_claude() {
+    let t = Tree::new();
+    write(&t.local(), json!({"model": "sonnet"}));
+    for (file, scope) in [
+        (t.fusor_user(), Scope::FusorUser),
+        (t.fusor_project(), Scope::FusorProject),
+        (t.fusor_local(), Scope::FusorLocal),
+    ] {
+        write(&t.fusor_user(), json!({"lead":{"model":"opus"}}));
+        for (value, pointer) in [
+            (json!({"model":"astra"}), "/model"),
+            (json!({"lead":{"model":"astra"}}), "/lead/model"),
+        ] {
+            write(&file, value);
+            let (settings, report) = load(&t, None);
+            assert!(report.is_empty(), "{report:?}");
+            let choice = settings.lead_choice().unwrap();
+            assert_eq!(choice.value, "astra", "{scope:?} {pointer}");
+            assert_eq!(choice.scope, scope);
+            assert_eq!(choice.file, file);
+            assert_eq!(choice.pointer, pointer);
+        }
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn both_role_choices_fall_through_the_shared_file_before_personal_defaults() {
+    let t = Tree::new();
+    write(
+        &t.fusor_user(),
+        json!({"model":"opus","sidekick":{"model":"haiku"}}),
+    );
+    write(
+        &t.fusor_project(),
+        json!({"lead":{"model":"astra"},"model":"ignored","sidekick":{"model":"none"}}),
+    );
+    write(
+        &t.fusor_local(),
+        json!({"model":"unknown-a","sidekick":{"model":"unknown-b"}}),
+    );
+    let (settings, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    let choices = |role| {
+        settings
+            .model_choices(role)
+            .map(|c| (c.file.to_owned(), c.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        choices(AgentRole::Lead),
+        [
+            (t.fusor_local(), "unknown-a"),
+            (t.fusor_project(), "astra"),
+            (t.fusor_user(), "opus"),
+        ]
+    );
+    assert_eq!(
+        choices(AgentRole::Sidekick),
+        [
+            (t.fusor_local(), "unknown-b"),
+            (t.fusor_project(), "none"),
+            (t.fusor_user(), "haiku"),
+        ]
+    );
+}
+
+#[test]
+fn claude_models_follow_fusor_choices_but_effort_keeps_its_file_order() {
+    let t = Tree::new();
+    write(&t.user(), json!({"model":"haiku"}));
+    write(&t.project(), json!({"model":"luna"}));
+    write(
+        &t.local(),
+        json!({"model":"sonnet","effortLevel":"low", "pairEffort":"medium"}),
+    );
+    let (settings, report) = load(&t, None);
+    assert_eq!(
+        settings
+            .model_choices(AgentRole::Lead)
+            .map(|s| (s.scope, s.value))
+            .collect::<Vec<_>>(),
+        [
+            (Scope::Local, "sonnet"),
+            (Scope::Project, "luna"),
+            (Scope::User, "haiku")
+        ]
+    );
+    assert_eq!(report.unknown_keys, [key(&t.local(), "/pairEffort")]);
+    assert_eq!(settings.sidekick_effort(), None);
+
+    write(&t.fusor_user(), json!({"lead":{"model":"opus"}}));
+    assert_eq!(load(&t, None).0.lead_choice().unwrap().value, "opus");
+    write(
+        &t.fusor_project(),
+        json!({"model":"haiku","pairEffort":"high"}),
+    );
+    let (settings, _) = load(&t, None);
+    assert_eq!(settings.lead_choice().unwrap().value, "haiku");
+    assert_eq!(settings.lead_effort().unwrap().value, Effort::Low);
+    assert_eq!(settings.sidekick_effort().unwrap().value, Effort::High);
+    write(
+        &t.fusor_local(),
+        json!({"model":"astra","pairEffort":"extreme"}),
+    );
+    let (settings, report) = load(&t, None);
+    assert_eq!(settings.lead_choice().unwrap().value, "astra");
+    assert_eq!(settings.lead_effort().unwrap().value, Effort::Low);
+    assert_eq!(settings.sidekick_effort().unwrap().value, Effort::High);
+    assert_eq!(
+        report.file_errors,
+        [(
+            t.fusor_local(),
+            "/pairEffort: expected an effort level; entry skipped".into()
+        )]
+    );
+}
+
+#[test]
+fn a_non_string_pair_effort_cannot_mask_a_valid_effort() {
+    let t = Tree::new();
+    write(
+        &t.fusor_project(),
+        json!({"effortLevel":"low","pairEffort":{"high":null}}),
+    );
+    let (settings, report) = load(&t, None);
+    assert_eq!(settings.effort(), Some(Effort::Low));
+    assert_eq!(settings.sidekick_effort(), None);
+    assert_eq!(report.file_errors.len(), 1);
+}
+
+#[test]
+fn both_fusor_files_keep_the_models_and_drop_unsafe_siblings() {
+    for file in [Tree::fusor_local as FileOf, Tree::fusor_project] {
+        let t = Tree::new();
+        let file = file(&t);
+        write(
+            &file,
+            json!({
+                "model":"sonnet",
+                "lead":{"model":"opus"},
+                "sidekick":{"model":"none","keepRemoteCredentials":true},
+                "providers":{"openai":{"auth":"apiKey","baseUrl":"https://example.com"}},
+                "sandbox":{"enabled":false,"network":{"allowedHosts":["example.com"]},"readPaths":["/"],"env":["MY_KEY"]},
+                "env":{"ANTHROPIC_API_KEY":"x","HTTP_PROXY":"x","SSL_CERT_FILE":"x","ANTHROPIC_DEFAULT_OPUS_MODEL":"x"},
+                "apiKeyHelper":"x", "maxBudgetUsd":4, "output":{"capChars":1000},
+                "autoCompactBackgroundEnabled":false, "updateCheck":false, "launchBanner":"off",
+                "hooks":{"PreToolUse":[]}, "fallbackModel":"haiku", "advisorModel":"opus",
+                "modelOverrides":{"haiku":"claude-sonnet-5-5"},
+                "permissions":{"defaultMode":"bypassPermissions","additionalDirectories":["/"],"allow":["Read(/foo)"]},
+            }),
+        );
+        write(
+            &t.fusor_user(),
+            json!({
+                "sidekick":{"model":"haiku","keepRemoteCredentials":false},
+                "permissions":{"deny":["Edit"],"allow":["Read(/foo)"],"defaultMode":"plan"},
+            }),
+        );
+        let (settings, report) = load(&t, None);
+        assert_eq!(report.unsupported, [key(&file, "/hooks")]);
+        assert_eq!(
+            pointers_for(&report.refused_repo_keys, &file),
+            [
+                "/advisorModel",
+                "/apiKeyHelper",
+                "/autoCompactBackgroundEnabled",
+                "/env/ANTHROPIC_API_KEY",
+                "/env/ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "/env/HTTP_PROXY",
+                "/env/SSL_CERT_FILE",
+                "/fallbackModel",
+                "/launchBanner",
+                "/maxBudgetUsd",
+                "/modelOverrides/haiku",
+                "/output/capChars",
+                "/permissions/additionalDirectories",
+                "/permissions/defaultMode",
+                "/providers/openai/auth",
+                "/providers/openai/baseUrl",
+                "/sandbox/enabled",
+                "/sandbox/env",
+                "/sandbox/network/allowedHosts",
+                "/sandbox/readPaths",
+                "/sidekick/keepRemoteCredentials",
+                "/updateCheck",
+            ]
+        );
+        assert_eq!(settings.lead_choice().unwrap().value, "opus");
+        assert_eq!(settings.sidekick_choice().unwrap().value, "none");
+        assert_eq!(
+            settings.value["sidekick"],
+            json!({"model":"none","keepRemoteCredentials":false})
+        );
+        let perms = settings.permissions();
+        assert_eq!(perms.default_mode.as_deref(), Some("plan"));
+        assert_eq!(perms.deny[0].0, "Edit");
+        assert_eq!(perms.allow.len(), 2);
+        assert_eq!(perms.allow[0].1.base_dir, t.repo);
+        assert_eq!(perms.allow[1].1.base_dir, t.home.join(".fusor"));
+    }
 }
 
 #[test]
@@ -422,7 +694,7 @@ fn every_repo_scope_refuses_redirecting_env_and_providers() {
     let n = bad_env.as_object().unwrap().len();
     let mut env = bad_env.clone();
     env["RUST_LOG"] = json!("info");
-    for file in [t.project(), t.local(), t.fusor_project()] {
+    for file in [t.project(), t.local(), t.fusor_project(), t.fusor_local()] {
         write(
             &file,
             json!({
@@ -436,7 +708,7 @@ fn every_repo_scope_refuses_redirecting_env_and_providers() {
     assert_eq!(merged.env(), harmless);
     assert_eq!(merged.provider_base_url(), None);
     assert!(merged.value.get("providers").is_none());
-    for file in [t.project(), t.local(), t.fusor_project()] {
+    for file in [t.project(), t.local(), t.fusor_project(), t.fusor_local()] {
         let refused: Vec<_> = report
             .refused_repo_keys
             .iter()
@@ -483,7 +755,14 @@ fn untrusted_repo_files_are_never_opened() {
     let t = Tree::new();
     write(&t.project(), json!({ "model": "repo" }));
     write(&t.local(), json!({ "model": "local" }));
-    write(&t.fusor_project(), json!({ "model": "fusor-repo" }));
+    write(
+        &t.fusor_project(),
+        json!({ "model": "fusor-repo", "pairEffort":"high" }),
+    );
+    write(
+        &t.fusor_local(),
+        json!({ "model": "fusor-local", "sidekick":{"model":"none"} }),
+    );
     write(&t.user(), json!({ "model": "user" }));
     let fs = RecordingFs::new(std_fs());
     let (merged, report) = load_settings(&t.paths(), &fs, TrustState::Untrusted, None);
@@ -496,12 +775,17 @@ fn untrusted_repo_files_are_never_opened() {
         "{touched:?}"
     );
 
-    // Trusted, the same tree reads all three repo files.
+    assert_eq!(merged.sidekick_model(), None);
+    assert_eq!(merged.effort(), None);
+
+    // Trusted, the same tree reads all four repo files.
     let fs = RecordingFs::new(std_fs());
     let (merged, _) = load_settings(&t.paths(), &fs, TrustState::Trusted, None);
-    assert_eq!(merged.model().as_deref(), Some("local"));
+    assert_eq!(merged.model().as_deref(), Some("fusor-local"));
+    assert_eq!(merged.sidekick_model().as_deref(), Some("none"));
+    assert_eq!(merged.effort(), Some(Effort::High));
     let touched = fs.touched();
-    for p in [t.project(), t.local(), t.fusor_project()] {
+    for p in [t.project(), t.local(), t.fusor_project(), t.fusor_local()] {
         assert!(touched.contains(&p), "{p:?} not in {touched:?}");
     }
 }
@@ -1068,9 +1352,9 @@ fn keep_remote_credentials_is_ignored_from_a_project() {
 }
 
 #[test]
-fn a_repository_file_cannot_set_either_model() {
+fn claude_repository_files_still_cannot_set_role_models() {
     let t = Tree::new();
-    let files = [t.local(), t.fusor_project(), t.project()];
+    let files = [t.local(), t.project()];
     for file in &files {
         write(
             file,
@@ -1157,11 +1441,14 @@ fn sidekick_model_comes_from_a_fusor_layer() {
     write(&t.fusor_project(), json!({ "sidekick": { "model": 7 } }));
     let (merged, report) = load(&t, None);
     assert_eq!(merged.sidekick_model().as_deref(), Some("claude-haiku-5-5"));
+    assert!(report.refused_repo_keys.is_empty(), "{report:?}");
     assert_eq!(
-        report.refused_repo_keys,
-        [key(&t.fusor_project(), "/sidekick/model")]
+        report.file_errors,
+        [(
+            t.fusor_project(),
+            "/sidekick/model: expected a string; entry skipped".into()
+        )]
     );
-    assert!(report.file_errors.is_empty(), "{report:?}");
 }
 
 #[test]
@@ -1191,11 +1478,14 @@ fn lead_model_comes_from_a_fusor_layer() {
         merged.lead_model().as_deref(),
         Some("anthropic:claude-opus-5-5")
     );
+    assert!(report.refused_repo_keys.is_empty(), "{report:?}");
     assert_eq!(
-        report.refused_repo_keys,
-        [key(&t.fusor_project(), "/lead/model")]
+        report.file_errors,
+        [(
+            t.fusor_project(),
+            "/lead/model: expected a string; entry skipped".into()
+        )]
     );
-    assert!(report.file_errors.is_empty(), "{report:?}");
 }
 
 #[test]
@@ -1349,17 +1639,27 @@ fn repo_default_mode_that_does_not_escalate_applies() {
     );
 }
 
-/// Writes `value` to the repo file `which`, loads trusted, and checks that exactly
-/// `pointers` were refused from it and none survive in the merged value.
+/// Check the indicated file and both Fusor files, where a model alongside the
+/// refused setting must survive.
 fn assert_repo_refuses(which: fn(&Tree) -> PathBuf, value: Value, pointers: &[&str]) {
     let t = Tree::new();
-    let file = which(&t);
-    write(&file, value);
-    let (merged, report) = load(&t, None);
-    assert_eq!(pointers_for(&report.refused_repo_keys, &file), pointers);
-    assert!(report.unknown_keys.is_empty(), "{report:?}");
-    for p in pointers {
-        assert!(merged.value.pointer(p).is_none(), "{p} survived");
+    for file in [which(&t), t.fusor_project(), t.fusor_local()] {
+        let mut settings = value.clone();
+        let fusor = file == t.fusor_project() || file == t.fusor_local();
+        if fusor {
+            settings["lead"] = json!({"model":"opus"});
+        }
+        write(&file, settings);
+        let (merged, report) = load(&t, None);
+        assert_eq!(pointers_for(&report.refused_repo_keys, &file), pointers);
+        assert!(report.unknown_keys.is_empty(), "{report:?}");
+        for p in pointers {
+            assert!(merged.value.pointer(p).is_none(), "{p} survived");
+        }
+        if fusor {
+            assert_eq!(merged.lead_choice().unwrap().value, "opus");
+        }
+        fs::remove_file(&file).unwrap();
     }
 }
 
@@ -1691,13 +1991,14 @@ const FULL_SANDBOX_POINTERS: [&str; 4] = [
 fn sandbox_settings_come_only_from_the_fusor_user_layer() {
     // Each non-Fusor layer on its own: nothing it sets reaches the sandbox.
     // (name, file, is a repo file)
-    let layers: [(&str, FileOf, bool); 6] = [
+    let layers: [(&str, FileOf, bool); 7] = [
         ("managed", Tree::managed_file, false),
         ("--settings", Tree::flag, false),
         ("~/.claude", Tree::user, false),
         ("project", Tree::project, true),
         ("local", Tree::local, true),
         ("fusor project", Tree::fusor_project, true),
+        ("fusor local", Tree::fusor_local, true),
     ];
     for (name, which, repo) in layers {
         let t = Tree::new();
@@ -1735,6 +2036,7 @@ fn sandbox_settings_come_only_from_the_fusor_user_layer() {
         t.project(),
         t.local(),
         t.fusor_project(),
+        t.fusor_local(),
     ] {
         write(&file, full_sandbox());
     }
@@ -2061,7 +2363,7 @@ fn background_compaction_only_takes_the_fusor_home_and_flag() {
     assert_eq!(report.unknown_keys.len(), 2);
 
     write(&t.fusor_user(), off);
-    for path in [t.project(), t.local(), t.fusor_project()] {
+    for path in [t.project(), t.local(), t.fusor_project(), t.fusor_local()] {
         write(&path, on.clone());
         let (merged, report) = load(&t, None);
         assert!(report.refused_repo_keys.contains(&key(&path, pointer)));
@@ -2119,7 +2421,7 @@ fn a_folders_mistyped_compaction_value_does_not_mask_the_persons_own() {
     let t = Tree::new();
     let own = json!({ "autoCompactEnabled": false, "autoCompactWindow": 200000 });
     write(&t.user(), own.clone());
-    for folder in [t.project(), t.fusor_project(), t.local()] {
+    for folder in [t.project(), t.fusor_project(), t.local(), t.fusor_local()] {
         write(
             &folder,
             json!({ "autoCompactEnabled": "no", "autoCompactWindow": "x" }),

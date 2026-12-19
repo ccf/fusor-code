@@ -342,7 +342,7 @@ async fn chat(
     // The launch has asked all it will. The chat must start from, and so leave, a
     // terminal that echoes.
     pre.show_typing();
-    let launch = match prepared {
+    let mut launch = match prepared {
         Ok(l) => l,
         Err(code) => return (code, None),
     };
@@ -366,6 +366,7 @@ async fn chat(
     // Keep it through the exit summary so it can report what remains held.
     let (sup, store) = (launch.sup.clone(), launch.store.clone());
     let (policy, overlay) = (launch.deps.policy.clone(), launch.deps.overlay.clone());
+    launch.first_run.notes.push(launch.role_lines);
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
@@ -568,15 +569,14 @@ mod tests {
                 assert_eq!(picked, Ok(None));
                 assert_eq!(picker_provider(flag, &keys, &selection).unwrap(), provider);
                 for delegate in [false, true] {
-                    let models = headless::choose_models(
-                        Some(flag),
-                        None,
-                        delegate,
-                        &settings,
-                        &process.env,
-                        &available,
-                        &|_| true,
-                    )
+                    let models = headless::ModelChoices {
+                        resuming: false,
+                        flags: (Some(flag), None),
+                        settings: &settings,
+                        env: &process.env,
+                        available: &available,
+                    }
+                    .choose_models(delegate, None, &mut headless::Skipped::default())
                     .unwrap();
                     assert_eq!(models.lead.model.provider, provider);
                     let (p, _) = headless::run_profile(

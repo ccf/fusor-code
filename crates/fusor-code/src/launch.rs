@@ -12,8 +12,8 @@ use fusor_agent::{
     ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at, lead_system_prompt,
 };
 use fusor_config::{
-    LaunchBanner, MergedSettings, OnDemand, PROJECT_SETTINGS_FILES, ParseReport, TrustState,
-    folder_settings_not_plain, load_launch_instructions,
+    LaunchBanner, MergedSettings, OnDemand, Scope, TrustState, folder_settings_not_plain,
+    load_launch_instructions,
 };
 use fusor_git::UserRepo;
 use fusor_git::fusorignore::SessionIgnore;
@@ -40,9 +40,9 @@ use crate::access::{self, Selection};
 use crate::chatgpt::source::PlanSource;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
-    DelegationIn, Land, LoadOptions, ProviderKeys, RunArgs, built, cache_intent, cancel_on_signals,
-    choose_models, destinations, key_var, parse_budget, policy_loader, provider_keys, run_limits,
-    run_profile, start_delegation, stored_keys, unused_folder_model,
+    DelegationIn, Land, LoadOptions, ModelChoices, ModelSource, ProviderKeys, RunArgs, Skipped,
+    built, cache_intent, cancel_on_signals, destinations, key_var, parse_budget, policy_loader,
+    provider_keys, run_limits, run_profile, start_delegation, stored_keys, with_flag,
 };
 use crate::prechat::Asker;
 use crate::{Launch as Process, exit, first_run, login, stats};
@@ -54,6 +54,98 @@ pub(crate) enum LaunchMode {
     Print,
     /// The interactive session: attended, with no `--land`.
     Interactive,
+}
+
+fn safe_line(text: &str, scanner: &Scanner) -> String {
+    fusor_tui::shown_safely(&scanner.redact(text).text)
+}
+
+fn model_label(
+    model: Option<&ModelRef>,
+    origin: &ModelSource,
+    paths: &fusor_config::ConfigPaths,
+) -> (String, String) {
+    use crate::launch_plan::shown_path;
+    let name = model.map_or_else(|| "None".into(), fusor_tui::model_name);
+    let source = match origin {
+        ModelSource::Default => "built-in default".into(),
+        ModelSource::Unavailable => "delegation unavailable".into(),
+        ModelSource::Flag(flag) => (*flag).to_owned(),
+        ModelSource::Session => "session".into(),
+        ModelSource::File(Scope::Managed, _) => "managed policy".into(),
+        ModelSource::File(Scope::Flag, path) => format!(
+            "--settings {}",
+            shown_path(path.strip_prefix(&paths.cwd).unwrap_or(path), &paths.home)
+        ),
+        ModelSource::File(_, path) => origin
+            .folder()
+            .map_or_else(|| shown_path(path, &paths.home), str::to_owned),
+    };
+    (name, source)
+}
+
+fn skipped_line(
+    role: AgentRole,
+    reason: &str,
+    replacement: Option<&crate::headless::Models>,
+    paths: &fusor_config::ConfigPaths,
+    scanner: &Scanner,
+) -> String {
+    let Some(models) = replacement else {
+        return safe_line(reason, scanner);
+    };
+    let (model, source) = match role {
+        AgentRole::Lead => (Some(&models.lead.model), &models.lead_source),
+        AgentRole::Sidekick => (models.sidekick.as_ref(), &models.sidekick_source),
+    };
+    let (name, file) = model_label(model, source, paths);
+    safe_line(&format!("{reason} Using {name} from {file}."), scanner)
+}
+
+/// One block in the opening chat and the same rows on stderr in print mode.
+/// Source widths depend on the two choices, including custom home directories.
+fn role_lines(
+    models: &crate::headless::Models,
+    paths: &fusor_config::ConfigPaths,
+    selection: &Selection,
+    scanner: &Scanner,
+) -> String {
+    let row = |role, model: Option<&ModelRef>, origin: &ModelSource| {
+        let (name, source) = model_label(model, origin, paths);
+        let access = model.map(|model| {
+            let destination = fusor_tui::sent_to(&fusor_provider::Destination::of(model));
+            let account = if selection.uses_plan(model.provider) {
+                "ChatGPT plan"
+            } else {
+                "API key"
+            };
+            safe_line(&format!("{destination} {account}"), scanner)
+        });
+        (
+            role,
+            safe_line(&name, scanner),
+            safe_line(&source, scanner),
+            access,
+        )
+    };
+    let lead = row("Lead", Some(&models.lead.model), &models.lead_source);
+    let side = row(
+        "Sidekick",
+        models.sidekick.as_ref(),
+        &models.sidekick_source,
+    );
+    let width = lead.1.chars().count().max(side.1.chars().count());
+    let files = lead.2.chars().count().max(side.2.chars().count());
+    let mut lines = Vec::new();
+    for (role, name, file, access) in [lead, side] {
+        let mut line = format!("{role:<8}  {name:<width$}  {file:<files$}");
+        if let Some(access) = access {
+            line.push_str("  ");
+            line.push_str(&access);
+        }
+        lines.push(line.trim_end().to_owned());
+    }
+    lines.join("\n")
 }
 
 /// The mode named by settings and the folder file refused for loosening it, if any.
@@ -115,64 +207,63 @@ fn say_folder_mode(file: Option<&str>, mode: PermissionMode) -> Option<String> {
     Some(line)
 }
 
-/// The folder's settings that change what a session costs and are the values in force:
-/// `model`, `effortLevel`, `profile.level`, `autoCompactEnabled` and `autoCompactWindow`,
-/// each with its value and the folder file it came from. They grant nothing, so they stop
-/// no launch, and none applies unsaid. `--effort` and `--level` decide their own two, and
-/// with compaction off the window decides nothing. `folder_model` is the file whose `model`
-/// leads (`Models::folder_model`): none under `--model`, the person's `lead.model`, a
-/// resumed session's own model, or a refusal.
+/// Name only settings that affect this launch. A lead flag or a higher
+/// effortLevel can shadow pairEffort for the lead while the sidekick still uses it.
 pub(crate) fn folder_cost_settings(
     settings: &MergedSettings,
     effort_flag: bool,
     level_flag: bool,
-    folder_model: Option<&'static str>,
+    sidekick: bool,
 ) -> Vec<(&'static str, String, &'static str)> {
-    let model = folder_model.and_then(|file| Some(("model", settings.model()?, file)));
-    let text = |pointer: &str| {
-        let value = settings.value.pointer(pointer)?;
-        value.as_str().map(str::to_owned)
-    };
-    let effort = settings.effort().filter(|_| !effort_flag);
+    let mut rows = Vec::new();
+    let lead = settings.lead_effort().filter(|_| !effort_flag);
+    let other = settings.sidekick_effort().filter(|_| sidekick);
+    for request in lead.into_iter().chain(other) {
+        if let Some(file) = request.scope.folder_file()
+            && let Some(value) = settings
+                .value
+                .pointer(request.pointer)
+                .and_then(serde_json::Value::as_str)
+        {
+            let name = request.pointer.trim_start_matches('/');
+            let row = (name, value.to_owned(), file);
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+    }
     let level = settings
         .profile_level()
         .filter(|l| !level_flag && l.parse::<fusor_supervisor::profile::LevelName>().is_ok());
-    let enabled = settings.value.get("autoCompactEnabled");
+    let enabled = settings
+        .value
+        .get("autoCompactEnabled")
+        .and_then(serde_json::Value::as_bool);
     let window = settings
         .auto_compact_window()
         .filter(|_| settings.auto_compact_enabled());
-    let rest = [
-        ("effortLevel", effort.and_then(|_| text("/effortLevel"))),
+    for (name, value) in [
         ("profile.level", level),
-        (
-            "autoCompactEnabled",
-            enabled
-                .and_then(serde_json::Value::as_bool)
-                .map(|on| on.to_string()),
-        ),
+        ("autoCompactEnabled", enabled.map(|b| b.to_string())),
         ("autoCompactWindow", window.map(|w| w.to_string())),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| {
+    ] {
         let pointer = format!("/{}", name.replace('.', "/"));
-        Some((name, value?, settings.folder_file(&pointer)?))
-    });
-    model.into_iter().chain(rest).collect()
+        if let (Some(value), Some(file)) = (value, settings.folder_file(&pointer)) {
+            rows.push((name, value, file));
+        }
+    }
+    rows
 }
 
-/// One line for each of [`folder_cost_settings`], in the words of the mode's line.
 fn folder_cost_lines(
     settings: &MergedSettings,
     effort_flag: bool,
     level_flag: bool,
-    folder_model: Option<&'static str>,
+    sidekick: bool,
 ) -> Vec<String> {
-    folder_cost_settings(settings, effort_flag, level_flag, folder_model)
+    folder_cost_settings(settings, effort_flag, level_flag, sidekick)
         .into_iter()
-        .map(|(name, value, file)| {
-            let value = fusor_tui::shown_safely(&value);
-            format!("{name} {value} comes from {file} in this folder.")
-        })
+        .map(|(name, value, file)| format!("{name} {value} comes from {file} in this folder."))
         .collect()
 }
 
@@ -185,17 +276,8 @@ fn unknown_own_mode(settings: &MergedSettings) -> Option<&str> {
         .filter(|own| PermissionMode::parse(own).is_none())
 }
 
-/// Says what the settings alone decide about a folder, straight after they load, so that no
-/// later stop hides it: each refused `lead.model` and `sidekick.model`, a refused mode, and,
-/// unless a flag names the mode, an own mode that cannot be read where the folder set one.
-/// Gives the mode the settings name and whether that last warning was said.
-fn say_folder_refusals(
-    report: &ParseReport,
-    root: &std::path::Path,
-    settings: &MergedSettings,
-    flagged: bool,
-) -> (Option<String>, bool) {
-    say_refused_folder_models(report, root);
+/// Explain a refused mode before any later error can hide it.
+fn say_folder_refusals(settings: &MergedSettings, flagged: bool) -> (Option<String>, bool) {
     let (setting, refused_mode) = settings_mode(settings);
     if let Some(file) = refused_mode {
         eprintln!(
@@ -208,55 +290,6 @@ fn say_folder_refusals(
         eprintln!("fusor: ignoring unknown permissions.defaultMode {own:?}");
     }
     (setting, unknown.is_some())
-}
-
-/// Whether a launch whose models could not be chosen says the folder's `model` was not
-/// used: only when the lead alone cannot be chosen either, or when it can and the folder's
-/// `model` was refused for it. An error that is the sidekick's own says nothing of a
-/// folder's `model` that leads.
-fn unused_model_on_error(
-    lead_flag: Option<&str>,
-    settings: &MergedSettings,
-    lead_alone: Result<crate::headless::Models, crate::headless::ModelError>,
-) -> Option<&'static str> {
-    match lead_alone {
-        Ok(models) => models.refused_model,
-        Err(_) => unused_folder_model(lead_flag, settings),
-    }
-}
-
-fn say_refused_model(key: &str, file: &str) {
-    eprintln!(
-        "fusor: {key} in {file} is not used: a folder's settings cannot choose where code is \
-         sent."
-    );
-}
-
-/// Names each folder file whose `lead.model` or `sidekick.model` was refused, whatever the
-/// value's shape. It needs only the report, so it is said before a launch can stop.
-fn say_refused_folder_models(report: &ParseReport, root: &std::path::Path) {
-    let mut said = Vec::new();
-    for entry in &report.refused_repo_keys {
-        let Some(key) = [
-            ("/lead/model", "lead.model"),
-            ("/sidekick/model", "sidekick.model"),
-        ]
-        .into_iter()
-        .find_map(|(pointer, key)| {
-            let rest = entry.pointer.strip_prefix(pointer)?;
-            (rest.is_empty() || rest.starts_with('/')).then_some(key)
-        }) else {
-            continue;
-        };
-        if let Some((_, file)) = PROJECT_SETTINGS_FILES
-            .iter()
-            .find(|(_, file)| root.join(file) == entry.file)
-            && !said.contains(&(key, *file))
-        {
-            said.push((key, *file));
-            say_refused_model(key, file);
-        }
-    }
 }
 
 /// Only an actual setting constrains a saved acceptEdits mode. The built-in
@@ -381,6 +414,8 @@ pub(crate) struct Launch {
     pub launch_banner: LaunchBanner,
     /// The pairing profile and level, `<name>@<version>/<level>`.
     pub profile: String,
+    /// The opening chat's model and access rows, also written to stderr in print mode.
+    pub role_lines: String,
     /// The sidekicks' model, when the run delegates.
     pub sidekick: Option<ModelRef>,
     /// The cache intent for a model selected with `/model`.
@@ -720,8 +755,7 @@ async fn assemble(
         accepted.as_deref(),
     )
     .map_err(|e| fail(e.to_string()))?;
-    let (setting, said_unknown_mode) =
-        say_folder_refusals(&report, root, &settings, flag_mode.is_some());
+    let (setting, said_unknown_mode) = say_folder_refusals(&settings, flag_mode.is_some());
     if let Some(flag) = &args.settings {
         let flag = paths.cwd.join(flag);
         if let Some((_, e)) = report.file_errors.iter().find(|(f, _)| *f == flag) {
@@ -800,8 +834,8 @@ async fn assemble(
             exit::FAILED
         })
     };
-    // Only --model overrides a resumed session's fully qualified model. Resolve
-    // it before considering today's settings or default pairing.
+    // Only --model overrides a resumed session's original lead. The
+    // sidekick and efforts are chosen from the current launch settings.
     let resumed = if let Some(id) = resume {
         let store = open_store()?;
         let meta = resumable(&store, &id, root, loaded).map_err(|reason| {
@@ -852,7 +886,7 @@ async fn assemble(
     };
     let lead_flag = args.model.as_deref().or(recorded.as_deref());
     let sidekick_flag = args.sidekick_model.as_deref();
-    // Read once: a folder's `model` leads only when it has a price.
+    // Use one price table throughout planning and launch.
     let prices = stats::prices(&paths.fusor_dir);
     let mut asker = asker;
     let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
@@ -926,19 +960,22 @@ async fn assemble(
         selection = fresh;
     }
     let signed_in_now = early_store.is_some();
-    // A folder can change a model, never its destination. Resolve just the
-    // personal destinations before deciding whether print needs a list.
+    // A repository can introduce either plan role. Check price and key
+    // availability now, but defer the exact ID check until the list arrives.
     let print_needs_list = || {
         let available = selection.available(&access.0);
+        let choices = ModelChoices {
+            resuming: resume.is_some(),
+            flags: (lead_flag, sidekick_flag),
+            settings: &settings,
+            env: &launch.env,
+            available: &available,
+        };
         let choose = |delegate| {
-            choose_models(
-                lead_flag,
-                sidekick_flag,
+            choices.choose_models(
                 delegate,
-                &settings,
-                &launch.env,
-                &available,
-                &|_| false,
+                Some(&|m| crate::launch_plan::check_candidate(m, &prices, &available)),
+                &mut Skipped::default(),
             )
         };
         // As in launch_plan, a malformed sidekick must not mask the lead.
@@ -982,24 +1019,11 @@ async fn assemble(
         recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
         draws,
     };
-    // A launch that stops over its models first names a folder's `model` it did not use.
-    let usage = |e: &str, keys: &ProviderKeys| {
-        let lead_alone = choose_models(
-            lead_flag,
-            None,
-            false,
-            &settings,
-            &launch.env,
-            &selection.available(keys),
-            &|m| ctx.eligible(m),
-        );
-        if let Some(file) = unused_model_on_error(lead_flag, &settings, lead_alone) {
-            say_refused_model("model", file);
-        }
-        eprintln!("fusor: {e}");
-        exit::USAGE
-    };
-    let plan_for = |keys: &ProviderKeys| {
+    let mut skipped = Skipped::default();
+    let mut reported = std::collections::HashSet::new();
+    let launch_scanner = access.1.clone();
+    let mut plan_for = |keys: &ProviderKeys| {
+        skipped = Skipped::default();
         let available = selection.available(keys);
         #[cfg(all(feature = "test-rig", debug_assertions))]
         let available = if skip {
@@ -1007,17 +1031,32 @@ async fn assemble(
         } else {
             available
         };
-        crate::launch_plan::plan(&ctx, &available, |p| {
+        let result = crate::launch_plan::plan(&ctx, &available, &mut skipped, |p| {
             #[cfg(all(feature = "test-rig", debug_assertions))]
             if skip {
                 return Ok(());
             }
             provider_key(p, keys).map(|_| ())
-        })
-        .map_err(|e| usage(&e, keys))
+        });
+        // Later checks can still stop the launch. Report each skipped choice
+        // now, even if a key prompt leads to another planning pass.
+        let replacement = match &result {
+            Ok(crate::launch_plan::Plan::Run(models)) => Some(models),
+            Ok(crate::launch_plan::Plan::LeadAlone(models)) if !print => Some(models),
+            _ => None,
+        };
+        for (role, reason) in skipped.reasons() {
+            if reported.insert((role, reason.to_owned())) {
+                eprintln!(
+                    "fusor: {}",
+                    skipped_line(role, reason, replacement, paths, &launch_scanner)
+                );
+            }
+        }
+        result.map_err(|e| stop(safe_line(&e, &launch_scanner)))
     };
     let mut solo_note = None;
-    let models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
+    let mut models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
         let (models, note) =
             crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
                 .await?;
@@ -1027,7 +1066,7 @@ async fn assemble(
         use crate::headless::ModelError;
         use crate::launch_plan::Plan;
         let planned = plan_for(&access.0)?;
-        let usage = |e: &str| usage(e, &access.0);
+        let usage = |e: &str| stop(safe_line(e, &access.1));
         match planned {
             Plan::Run(models) => models,
             Plan::NoKey if print => {
@@ -1065,8 +1104,29 @@ async fn assemble(
         }
     };
     let (keys, scanner) = access;
-    let folder_model_file = models.folder_model;
-    let lead = models.lead;
+    if resume.is_some() && args.model.is_none() {
+        models.lead_source = ModelSource::Session;
+    }
+    if args.no_delegate || args.no_trust {
+        models.sidekick_source = ModelSource::Flag(if args.no_trust {
+            "--no-trust"
+        } else {
+            "--no-delegate"
+        });
+    }
+    if may_delegate && models.sidekick.is_none() && solo_note.is_none() {
+        solo_note = Some(match models.sidekick_source {
+            ModelSource::Flag("--sidekick-model") => (
+                "--sidekick-model none",
+                "--sidekick-model none, so the lead works alone.",
+            ),
+            _ => (
+                "sidekick.model is none",
+                "sidekick.model is none, so the lead works alone.",
+            ),
+        });
+    }
+    let lead = &models.lead;
     if let Some(note) = &lead.unsupported {
         eprintln!("fusor: {note}");
     }
@@ -1075,10 +1135,7 @@ async fn assemble(
             "fusor: 1M context was asked for; Fusor uses the model's standard window for now"
         );
     }
-    if let Some(file) = models.refused_model {
-        say_refused_model("model", file);
-    }
-    let model = lead.model;
+    let model = lead.model.clone();
     // On resume, direct the person to the original provider before asking for a
     // price or a key for a model that cannot use this history.
     if let Some((_, id, meta)) = &resumed {
@@ -1091,8 +1148,7 @@ async fn assemble(
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
-    // The level sets both models' efforts and the delegation limits; the lead's per-request
-    // effort is still `--effort`, else `effortLevel`, and only then the level's.
+    // Resolve the two effort requests separately. Provider builders apply each model's clamp.
     let (profile, level_name) = run_profile(
         args.level,
         &settings,
@@ -1101,18 +1157,18 @@ async fn assemble(
         &selection.available(&keys),
     );
     let level = profile.level(level_name);
-    let effort = args
-        .effort
-        .map(Effort::from)
-        .or_else(|| settings.effort())
+    let effort = with_flag(settings.lead_effort(), args.effort.map(Effort::from))
         .unwrap_or(level.lead_effort);
+    let sidekick_effort = settings
+        .sidekick_effort()
+        .map_or(level.sidekick_effort, |s| s.value);
     // Said at a first launch and on a resume alike, and carried into the chat, whose first
     // screen clears what was printed before it.
     let cost_lines = folder_cost_lines(
         &settings,
         args.effort.is_some(),
         args.level.is_some(),
-        folder_model_file,
+        models.sidekick.is_some(),
     );
     for line in &cost_lines {
         eprintln!("fusor: {line}");
@@ -1200,7 +1256,7 @@ async fn assemble(
     }
     // A run that cannot delegate never uses the sidekick model, so it is not resolved or
     // priced; a run that may delegate checks it here, before any fallback is known.
-    let sidekick = models.sidekick;
+    let sidekick = models.sidekick.clone();
     if let Some(m) = &sidekick {
         if let Err(e) = built(m) {
             eprintln!("fusor: {e}");
@@ -1395,7 +1451,6 @@ async fn assemble(
         LaunchMode::Interactive => Some(requests),
     };
 
-    let sidekick_model = sidekick.clone();
     let mut delegation = match (sidekick, discovered) {
         (_, None) => Delegation::off("this folder's files are not loaded", None),
         (Some(sidekick), Some(Ok(user))) => {
@@ -1414,7 +1469,7 @@ async fn assemble(
                 sidekick: SidekickConfig {
                     cache_intent: cache_intent(&settings, &sidekick, false),
                     model: sidekick,
-                    effort: level.sidekick_effort,
+                    effort: sidekick_effort,
                     keep_remote: settings.keep_remote_credentials(),
                 },
                 land,
@@ -1434,6 +1489,7 @@ async fn assemble(
         }
         (_, Some(Err(e))) if !args.no_delegate => Delegation::off(e, None),
         (_, Some(Ok(_))) if let Some((reason, _)) = &settings_off => Delegation::off(reason, None),
+        _ if let Some((reason, _)) = solo_note => Delegation::off(reason, None),
         _ => Delegation::off("--no-delegate", None),
     };
     // Delegation can still fall back after discovering a usable repo.
@@ -1443,7 +1499,24 @@ async fn assemble(
         meta.cache_tier = cfg.cache_tier();
     }
     // Explain each model's cache fallback once, and only for an active sidekick.
-    let sidekick_model = sidekick_model.filter(|_| delegation.on.is_some());
+    if delegation.on.is_none() && models.sidekick.take().is_some() {
+        models.sidekick_source = ModelSource::Unavailable;
+    }
+    let role_lines = role_lines(&models, paths, &selection, &scanner);
+    if print {
+        for line in role_lines.lines() {
+            eprintln!("fusor: {line}");
+        }
+    }
+    // The opening chat clears pre-launch stderr, so keep the explanations
+    // with the role rows for the transcript without printing them twice.
+    let role_lines = skipped
+        .reasons()
+        .map(|(role, reason)| skipped_line(role, reason, Some(&models), paths, &scanner))
+        .chain(std::iter::once(role_lines))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sidekick_model = models.sidekick;
     let sidekick_note = sidekick_model
         .as_ref()
         .filter(|m| *m != &cfg.model)
@@ -1706,6 +1779,7 @@ async fn assemble(
         update_check,
         launch_banner: settings.launch_banner(),
         profile: profile.label(level_name),
+        role_lines,
         sidekick: sidekick_model,
         cache_note,
         cache_intent: {
@@ -2392,6 +2466,45 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lead_replacement_question_keeps_the_sidekicks_fallback_and_reason() {
+        let f = cost_fixture(
+            json!({"lead":{"model":"astra"}}),
+            json!({"sidekick":{"model":"sonnet"}}),
+        );
+        fs::write(
+            f.repo_path().join(".fusor/settings.local.json"),
+            r#"{"sidekick":{"model":"claude-unpriced"}}"#,
+        )
+        .unwrap();
+        let mut p = f.process();
+        p.env.insert("TERM".into(), "xterm".into());
+        let mut io = Screen::new(unexpected_login);
+        io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+        io.answer = Some(0);
+        let run = prepare_access(
+            p,
+            &args(&[]),
+            LaunchMode::Interactive,
+            None,
+            Some(&mut io),
+            |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(io.questions.len(), 1);
+        assert_eq!(run.sidekick.as_ref().unwrap().model, "claude-sonnet-5-5");
+        let notice = "claude-unpriced from .fusor/settings.local.json has no price. Using Sonnet 5.5 from .fusor/settings.json.";
+        assert_eq!(
+            run.role_lines.matches(notice).count(),
+            1,
+            "{}",
+            run.role_lines
+        );
+        run.cancel.cancel();
+    }
+
     #[tokio::test]
     async fn a_start_key_rejoins_with_fresh_access_and_cannot_switch_to_a_new_plan() {
         struct AfterKey(bool);
@@ -3010,7 +3123,7 @@ pub(crate) mod tests {
         let managed = f.home.path().join("managed");
         paths.managed_dir = Some(managed.clone());
         let flag = paths.cwd.join("settings-flag.json");
-        for file in PROJECT_SETTINGS_FILES
+        for file in fusor_config::PROJECT_SETTINGS_FILES
             .map(|(_, rel)| paths.project_root.join(rel))
             .into_iter()
             .chain([
@@ -3356,6 +3469,10 @@ pub(crate) mod tests {
     }
 
     fn fake_lead(turns: usize) -> Arc<FakeProvider> {
+        fake_lead_at(ProviderId::Anthropic, turns)
+    }
+
+    fn fake_lead_at(provider: ProviderId, turns: usize) -> Arc<FakeProvider> {
         use fusor_protocol::{Message, Role, StopReason, Usage};
 
         let answer = ScriptedTurn {
@@ -3366,7 +3483,7 @@ pub(crate) mod tests {
             usage: Usage::default(),
             stop: StopReason::EndTurn,
         };
-        Arc::new(FakeProvider::new(vec![Ok(answer); turns]))
+        Arc::new(FakeProvider::new(vec![Ok(answer); turns]).with_id(provider))
     }
 
     async fn started(f: &Fixture, flag: &str) -> (SessionId, Arc<SessionStore>) {
@@ -3525,6 +3642,151 @@ pub(crate) mod tests {
         let mut session = Session::new(launch.deps, launch.cfg).unwrap();
         session.run("start".into(), launch.cancel).await;
         (*session.id(), launch.store)
+    }
+
+    #[tokio::test]
+    async fn continue_uses_the_original_lead_after_a_model_switch() {
+        use ProviderId::{Anthropic, OpenAi};
+        use fusor_agent::SwitchRequest;
+        use fusor_protocol::LogEvent;
+
+        let kind = LaunchMode::Interactive;
+        for (switch, name_original) in [
+            (None, false),
+            (Some((Anthropic, "claude-sonnet-5-5")), false),
+            (Some((OpenAi, "gpt-6-luna")), false),
+            (Some((OpenAi, "gpt-6-luna")), true),
+        ] {
+            let f = Fixture::new();
+            let (id, store) = started(&f, "--trust").await;
+            if let Some((provider, name)) = switch {
+                let flags = args(&["--trust", "--no-delegate"]);
+                let mut run = prepare_resuming(f.process(), &flags, kind, Some(id))
+                    .await
+                    .unwrap();
+                run.deps.provider = fake_lead(1);
+                let mut session = Session::resume(run.deps, run.cfg).unwrap();
+                let to = ModelRef {
+                    provider,
+                    model: name.into(),
+                };
+                session
+                    .model_switch()
+                    .request(SwitchRequest {
+                        confirmed: true,
+                        provider: Some(fake_lead_at(provider, 1)),
+                        ..SwitchRequest::new(
+                            to.clone(),
+                            (run.cache_intent)(&to),
+                            (run.compact_at)(&to),
+                        )
+                    })
+                    .unwrap();
+                session.run("switch".into(), run.cancel).await;
+                let log = store.read_log(&id).unwrap();
+                assert!(log.iter().any(
+                    |r| matches!(&r.event, LogEvent::ModelSwitch { to: model, .. } if *model == to)
+                ));
+            }
+            let mut process = f.process();
+            process
+                .env
+                .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let latest = fusor_tui::resume::latest(&store, &process.paths.project_root).unwrap();
+            assert_eq!(latest, Some(id));
+            let mut argv = vec!["--trust", "--continue", "--no-delegate"];
+            if name_original {
+                argv.extend(["--model", "opus"]);
+            }
+            let run = prepare_resuming(process, &args(&argv), kind, latest)
+                .await
+                .unwrap();
+            assert_eq!(
+                run.cfg.model.to_string(),
+                "anthropic:claude-opus-5-5",
+                "{switch:?}"
+            );
+            let source = if name_original { "--model" } else { "session" };
+            assert!(run.role_lines.lines().next().unwrap().contains(source));
+            Session::resume(run.deps, run.cfg).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_ignores_lead_settings_but_reads_sidekick_and_effort_afresh() {
+        use fusor_protocol::LogEvent;
+
+        let f = Fixture::new();
+        let (id, store) = started(&f, "--trust").await;
+        store
+            .append(
+                &store.lock_session(&id).unwrap().unwrap(),
+                &LogEvent::ModelSwitch {
+                    role: AgentRole::Sidekick,
+                    from: None,
+                    to: ModelRef {
+                        provider: ProviderId::Anthropic,
+                        model: "claude-opus-5-5".into(),
+                    },
+                    fusion: None,
+                    profile: None,
+                    prompt_tokens: 0,
+                    estimate_usd: None,
+                    confirmed: false,
+                },
+            )
+            .unwrap();
+        let dir = f.repo_path().join(".fusor");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"model":"fable","sidekick":{"model":"none"},"pairEffort":"low"}"#,
+        )
+        .unwrap();
+        fs::write(
+            f.repo_path().join("override.json"),
+            r#"{"lead":{"model":"haiku"}}"#,
+        )
+        .unwrap();
+        let policy = f.home.path().join("managed");
+        fs::create_dir(&policy).unwrap();
+        fs::write(
+            policy.join("managed-settings.json"),
+            r#"{"model":"sonnet"}"#,
+        )
+        .unwrap();
+        for (flags, managed, expected, source) in [
+            (&["--trust"][..], false, "claude-opus-5-5", "session"),
+            (
+                &["--trust", "--settings", "override.json"],
+                false,
+                "claude-opus-5-5",
+                "session",
+            ),
+            (&["--trust"], true, "claude-opus-5-5", "session"),
+            (
+                &["--trust", "--model", "haiku"],
+                true,
+                "claude-haiku-5-5",
+                "--model",
+            ),
+        ] {
+            let mut process = f.process();
+            process.paths.managed_dir = managed.then(|| policy.clone());
+            let run = prepare_resuming(process, &args(flags), LaunchMode::Interactive, Some(id))
+                .await
+                .unwrap();
+            assert_eq!(
+                run.cfg.model.model, expected,
+                "{flags:?}, managed={managed}"
+            );
+            assert!(run.role_lines.lines().next().unwrap().contains(source));
+            assert!(run.sidekick.is_none());
+            assert_eq!(run.cfg.effort, Effort::Low);
+            run.cancel.cancel();
+            drop(run);
+            wait_for_lead_lock(&store, &id).await;
+        }
     }
 
     #[tokio::test]
@@ -4471,7 +4733,7 @@ pub(crate) mod tests {
         let mut process = f.process();
         process.paths.managed_dir = None;
         let (settings, _) = load_settings(&process.paths, &process.fs, TrustState::Trusted, None);
-        folder_cost_lines(&settings, effort_flag, level_flag, None)
+        folder_cost_lines(&settings, effort_flag, level_flag, true)
     }
 
     #[test]
@@ -4572,18 +4834,29 @@ pub(crate) mod tests {
         let dir = f.repo_path().join(".claude");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
-        let line = "model opus comes from .claude/settings.json in this folder.";
-        assert_eq!(first_notes(&f, &["--trust"], None).await, [line]);
-        // A flag names the lead, and a resume runs the session's own recorded model.
-        let flagged = ["--trust", "--model", "claude-opus-5-5"];
-        assert!(first_notes(&f, &flagged, None).await.is_empty());
-        assert!(first_notes(&f, &["--trust"], Some(id)).await.is_empty());
-        // The person's own `lead.model` leaves the folder's `model` unread.
+        let check = async |flags: &[&str], resume, source: &str| {
+            let run = prepare_resuming(f.process(), &args(flags), LaunchMode::Interactive, resume)
+                .await
+                .unwrap();
+            assert!(run.first_run.notes.is_empty());
+            let lead = run.role_lines.lines().next().unwrap();
+            assert!(lead.contains("Opus 5.5") && lead.contains(source), "{lead}");
+            let id = *run.deps.session.as_ref().unwrap().id();
+            let store = run.store.clone();
+            run.cancel.cancel();
+            drop(run);
+            wait_for_lead_lock(&store, &id).await;
+        };
+        check(&["--trust"], None, ".claude/settings.json").await;
+        check(&["--trust", "--model", "claude-opus-5-5"], None, "--model").await;
+        check(&["--trust"], Some(id), "session").await;
         let own = f.process().paths.fusor_dir;
-        fs::create_dir_all(&own).unwrap();
-        let lead = r#"{"lead":{"model":"anthropic:claude-opus-5-5"}}"#;
-        fs::write(own.join("settings.json"), lead).unwrap();
-        assert!(first_notes(&f, &["--trust"], None).await.is_empty());
+        fs::write(
+            own.join("settings.json"),
+            r#"{"lead":{"model":"anthropic:claude-opus-5-5"}}"#,
+        )
+        .unwrap();
+        check(&["--trust"], None, "~/.fusor/settings.json").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -4596,9 +4869,8 @@ pub(crate) mod tests {
         let dir = f.repo_path().join(".claude");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
-        let model = "model opus comes from .claude/settings.json in this folder.";
         fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(first_notes(&f, &["--trust"], None).await, [model]);
+        assert!(first_notes(&f, &["--trust"], None).await.is_empty());
         fs::set_permissions(&own, fs::Permissions::from_mode(0o770)).unwrap();
         let warning = format!(
             "warning: other users can write {h} (mode 770), where your settings and keys are \
@@ -4607,7 +4879,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             first_notes(&f, &["--trust"], None).await,
-            [warning.as_str(), model]
+            [warning.as_str()]
         );
         // The chat's first screen clears what error output said, so it is said here too,
         // and nothing was stopped.
@@ -4911,6 +5183,163 @@ pub(crate) mod tests {
         };
         assert_eq!((launch.compact_at)(&unknown), None);
         assert!(launch.auto_compact);
+    }
+
+    #[tokio::test]
+    async fn print_routes_a_bare_claude_lead_from_each_settings_file_through_openrouter() {
+        use crate::headless::{OutputFormat, drive};
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        // Inject a private managed directory while running the normal -p path.
+        for source in [
+            "~/.fusor/settings.json",
+            "--settings override.json",
+            "managed policy",
+            ".fusor/settings.json",
+            ".fusor/settings.local.json",
+        ] {
+            for choice in [json!({"model":"haiku"}), json!({"lead":{"model":"haiku"}})] {
+                let f = Fixture::new();
+                let mut process = f.process();
+                process.env.remove("ANTHROPIC_API_KEY");
+                process
+                    .env
+                    .insert("OPENROUTER_API_KEY".into(), SWITCH_KEY.into());
+                let managed = f.home.path().join("managed");
+                process.paths.managed_dir = Some(managed.clone());
+                let server = MockServer::start().await;
+                let reply =
+                    json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]});
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_raw(
+                        format!("data: {reply}\n\ndata: [DONE]\n\n"),
+                        "text/event-stream",
+                    ))
+                    .mount(&server)
+                    .await;
+                let mut flags = vec!["-p", "hi", "--trust", "--no-delegate"];
+                let personal = process.paths.fusor_dir.join("settings.json");
+                let file = match source {
+                    "~/.fusor/settings.json" => personal.clone(),
+                    "--settings override.json" => {
+                        flags.extend(["--settings", "override.json"]);
+                        f.repo_path().join("override.json")
+                    }
+                    "managed policy" => managed.join("managed-settings.json"),
+                    repo => f.repo_path().join(repo),
+                };
+                let mut home = if file == personal {
+                    choice.clone()
+                } else {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, choice.to_string()).unwrap();
+                    json!({})
+                };
+                home["providers"] = json!({"openrouter":{"baseUrl":server.uri()}});
+                fs::create_dir_all(&process.paths.fusor_dir).unwrap();
+                fs::write(personal, home.to_string()).unwrap();
+
+                let run = prepare_in(process, &args(&flags), LaunchMode::Print)
+                    .await
+                    .unwrap_or_else(|code| panic!("{source} {choice} stopped with {code}"));
+                assert!(run.role_lines.contains(source), "{}", run.role_lines);
+                assert_eq!(run.cfg.model.provider, ProviderId::OpenRouter);
+                assert_eq!(drive(run, OutputFormat::Text).await, 0, "{source} {choice}");
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(requests.len(), 1, "{source} {choice}");
+                let body: serde_json::Value = requests[0].body_json().unwrap();
+                assert_eq!(
+                    body["model"], "anthropic/claude-haiku-5.5",
+                    "{source} {choice}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn policy_and_flags_precede_settings_and_a_new_launch_reconsiders_the_folder() {
+        for kind in [LaunchMode::Print, LaunchMode::Interactive] {
+            let f = Fixture::new();
+            let managed = f.home.path().join("managed");
+            fs::create_dir(&managed).unwrap();
+            let policy = managed.join("managed-settings.json");
+            fs::write(&policy, r#"{"maxBudgetUsd":5}"#).unwrap();
+            let dir = f.repo_path().join(".fusor");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("settings.json"),
+                r#"{"sidekick":{"model":"luna"}}"#,
+            )
+            .unwrap();
+            fs::write(
+                f.repo_path().join("override.json"),
+                r#"{"maxBudgetUsd":10,"sidekick":{"model":"terra"}}"#,
+            )
+            .unwrap();
+            for (extra, side, from) in [
+                (
+                    &["--settings", "override.json"][..],
+                    "gpt-6.1-terra",
+                    "--settings override.json",
+                ),
+                (&[], "gpt-6-luna", ".fusor/settings.json"),
+                (
+                    &["--settings", "override.json", "--sidekick-model", "astra"],
+                    "gpt-6.3-astra",
+                    "--sidekick-model",
+                ),
+            ] {
+                let mut p = f.process();
+                p.paths.managed_dir = Some(managed.clone());
+                p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+                let mut flags = vec!["-p", "hi", "--land", "hold", "--trust", "--model", "sol"];
+                flags.extend_from_slice(extra);
+                let launch = prepare_in(p, &args(&flags), kind).await.unwrap();
+                assert_eq!(launch.meter.limit(), Some(5.into()));
+                assert_eq!(launch.cfg.model.model, "gpt-6.2-sol");
+                assert_eq!(launch.sidekick.as_ref().unwrap().model, side);
+                assert!(
+                    launch.role_lines.contains("GPT-6.2 Sol")
+                        && launch.role_lines.contains("--model")
+                        && launch.role_lines.contains(from),
+                    "{}",
+                    launch.role_lines
+                );
+                launch.cancel.cancel();
+            }
+            fs::write(&policy, r#"{"lead":{"model":"haiku"},"pairEffort":"high","profile":{"level":"max"},"sidekick":{"model":"none"}}"#).unwrap();
+            let mut p = f.process();
+            p.paths.managed_dir = Some(managed.clone());
+            let flags = args(&[
+                "-p",
+                "hi",
+                "--land",
+                "hold",
+                "--trust",
+                "--model",
+                "sol",
+                "--effort",
+                "low",
+                "--level",
+                "standard",
+                "--sidekick-model",
+                "haiku",
+            ]);
+            let launch = prepare_in(p, &flags, kind).await.unwrap();
+            assert_eq!(launch.cfg.model.model, "claude-haiku-5-5");
+            assert_eq!(launch.cfg.effort, Effort::High);
+            assert!(launch.profile.ends_with("/max"));
+            assert!(launch.sidekick.is_none());
+            assert_eq!(launch.role_lines.matches("managed policy").count(), 2);
+            fs::write(policy, r#"{"lead":{"model":"claude-unpriced"}}"#).unwrap();
+            let mut p = f.process();
+            p.paths.managed_dir = Some(managed);
+            assert_eq!(prepare_in(p, &flags, kind).await.err(), Some(exit::USAGE));
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

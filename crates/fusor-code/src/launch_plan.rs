@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use fusor_config::MergedSettings;
-use fusor_protocol::{ModelRef, ProviderId};
+use fusor_config::{MergedSettings, Scope};
+use fusor_protocol::{AgentRole, ModelRef, ProviderId};
 use fusor_provider::Destination;
 use fusor_provider::pairing::{SIDEKICK, pairings};
 use fusor_provider::pricing::PriceTable;
@@ -14,8 +14,8 @@ use fusor_tui::{model_name, sent_to};
 
 use crate::access::{Access, Selection, SignIn, Stop};
 use crate::headless::{
-    LeadModel, ModelError, Models, ProviderKeys, built, choose_models, has_price,
-    unused_folder_model,
+    ModelChoices, ModelError, ModelSource, Models, ProviderKeys, ResolvedModel, RoleChoice,
+    Skipped, built, has_price,
 };
 use crate::setup::{self, KeyOutcome, KeyStatus, KeyStep};
 use crate::{credentials, exit, launch};
@@ -40,6 +40,8 @@ pub(crate) enum Why {
     NoKey(ProviderId),
     NoPrice,
     NotBuilt,
+    NotListed,
+    Invalid,
 }
 
 pub(crate) struct Cannot {
@@ -50,6 +52,8 @@ pub(crate) struct Cannot {
     pub source: Option<PathBuf>,
     /// The ordinary diagnostic, before the plan-only advice in `remedy`.
     today: String,
+    /// A working choice to keep when offering replacements in chat.
+    kept: Option<RoleChoice>,
 }
 
 /// `prices` is the table as it loaded. A table that cannot be read is reported only once
@@ -57,10 +61,28 @@ pub(crate) struct Cannot {
 pub(crate) fn plan(
     ctx: &Interactive<'_>,
     available: &BTreeSet<ProviderId>,
+    skipped: &mut Skipped,
+    check_key: impl Fn(ProviderId) -> Result<(), String>,
+) -> Result<Plan, String> {
+    let mut plan = plan_roles(ctx, available, skipped, check_key)?;
+    // A lead failure can precede sidekick resolution. Check the other role
+    // before reporting skips, even when the person might decline the question.
+    if ctx.draws
+        && !available.is_empty()
+        && let Plan::Cannot(stop) = &mut plan
+    {
+        stop.kept = ctx.other_role(stop.which, available, skipped)?;
+    }
+    Ok(plan)
+}
+
+fn plan_roles(
+    ctx: &Interactive<'_>,
+    available: &BTreeSet<ProviderId>,
+    skipped: &mut Skipped,
     check_key: impl Fn(ProviderId) -> Result<(), String>,
 ) -> Result<Plan, String> {
     let Interactive {
-        flags: (lead, sidekick),
         launch,
         settings,
         prices,
@@ -68,50 +90,29 @@ pub(crate) fn plan(
         selection,
         ..
     } = *ctx;
-    let eligible = |m: &ModelRef| ctx.eligible(m);
-    let choose = |delegate| {
-        choose_models(
-            lead,
-            sidekick,
-            delegate,
-            settings,
-            &launch.env,
-            available,
-            &eligible,
-        )
+    let choices = ModelChoices {
+        resuming: ctx.recorded.is_some(),
+        flags: ctx.flags,
+        settings,
+        env: &launch.env,
+        available,
     };
-    let cannot = |which, model: &ModelRef, why, today, refused_model: bool| {
-        let file = |key: &str| settings.sources.get(key).map(|(_, path)| path.as_path());
-        let source = match which {
-            Which::Lead if lead.is_some() => None,
-            Which::Lead if settings.lead_model().is_some() => file("/lead/model"),
-            Which::Lead if refused_model => settings.own_model_source(),
-            Which::Lead => settings.model_source(),
-            Which::Sidekick if sidekick.is_none() => file("/sidekick/model"),
-            _ => None,
-        };
+    let check_folder = |m: &ModelRef| ctx.check_folder(m, available);
+    let cannot = |which, model: &ModelRef, why, today, source: &ModelSource| {
         Plan::Cannot(Cannot {
+            kept: None,
             which,
             model: Some(model.clone()),
             why,
             source: source
+                .file()
                 .filter(|p| *p != launch.paths.fusor_dir.join("settings.json"))
                 .map(PathBuf::from),
             today,
         })
     };
-    // Resolve the lead on its own first. Even a malformed sidekick must not mask
-    // the reason a named lead cannot run.
-    // A listed folder model must not hide an ineligible personal lead.
-    if selection.uses_plan(ProviderId::OpenAi)
-        && unused_folder_model(lead, settings).is_some()
-        && let Ok(own) = choose_models(lead, None, false, settings, &launch.env, available, &|_| {
-            false
-        })
-    {
-        ctx.check_plan("lead", &own.lead.model)?;
-    }
-    let chosen = choose(false);
+    // An invalid sidekick must not mask the diagnostic for a named lead.
+    let chosen = choices.choose_models(false, Some(&check_folder), skipped);
     if available.is_empty() {
         // With no key only a named lead resolves. Ask for the key that would run it,
         // when its provider is one a key can open; otherwise say no key was found.
@@ -121,11 +122,29 @@ pub(crate) fn plan(
         {
             let model = &models.lead.model;
             let why = Why::NoKey(model.provider);
-            let refused = models.refused_model.is_some();
-            return Ok(cannot(Which::Lead, model, why, e, refused));
+            return Ok(cannot(Which::Lead, model, why, e, &models.lead_source));
         }
         return Ok(Plan::NoKey);
     }
+    // A malformed personal fallback can be replaced in a chat, just
+    // like a missing key. Policy, flags and unattended runs still stop.
+    let invalid = |role, error: ModelError| {
+        if !ctx.draws || ctx.has_model_override(role) {
+            return Err(error.to_string());
+        }
+        let (which, role) = match role {
+            AgentRole::Lead => (Which::Lead, "lead"),
+            AgentRole::Sidekick => (Which::Sidekick, "sidekick"),
+        };
+        Ok(Plan::Cannot(Cannot {
+            kept: None,
+            which,
+            model: None,
+            why: Why::Invalid,
+            source: None,
+            today: format!("Your default {role} cannot run: {error}"),
+        }))
+    };
     let mut models = match chosen {
         Ok(models) => models,
         Err(ModelError::NoPairing(e)) => {
@@ -133,6 +152,7 @@ pub(crate) fn plan(
                 ctx.check_plan("lead", &solo_model())?;
             }
             return Ok(Plan::Cannot(Cannot {
+                kept: None,
                 which: Which::NoFusion,
                 model: None,
                 why: Why::NoKey(ProviderId::Anthropic),
@@ -140,14 +160,20 @@ pub(crate) fn plan(
                 today: e.to_string(),
             }));
         }
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return invalid(AgentRole::Lead, e),
     };
     let prices = prices.as_ref().map_err(String::clone)?;
 
-    let refused = models.refused_model.is_some();
-    let check = |which, model: &ModelRef| {
+    let check = |which, role, model: &ModelRef, source: &ModelSource| {
         let (why, today) = if let Err(e) = built(model) {
             (Why::NotBuilt, e.to_string())
+        } else if let Err(e) = selection.check_role(role, model) {
+            if !selection.plan_omits(model)
+                || !matches!(source, ModelSource::File(Scope::FusorUser | Scope::User, _))
+            {
+                return Err(e);
+            }
+            (Why::NotListed, e)
         } else if let Err(e) = prices.require_ref(model) {
             let text = if which == Which::Sidekick {
                 format!("the sidekick model: {e}")
@@ -160,31 +186,53 @@ pub(crate) fn plan(
         {
             (Why::NoKey(model.provider), e)
         } else {
-            return None;
+            return Ok(None);
         };
-        Some(cannot(which, model, why, today, refused))
+        if matches!(source, ModelSource::File(Scope::Managed, _)) {
+            return Err(format!(
+                "{role} {model} from managed policy cannot run: {today}"
+            ));
+        }
+        Ok(Some(cannot(which, model, why, today, source)))
     };
-    ctx.check_plan("lead", &models.lead.model)?;
-    if let Some(stop) = check(Which::Lead, &models.lead.model) {
+    if let Some(stop) = check(Which::Lead, "lead", &models.lead.model, &models.lead_source)? {
         return Ok(stop);
     }
     if may_delegate {
-        // Use the same settings and keys, keeping the lead we just checked.
-        let pair = match choose(true) {
-            Ok(pair) => pair,
+        match choices.add_sidekick(&mut models, Some(&check_folder), skipped) {
+            Ok(()) => {}
             Err(ModelError::NoSidekick { .. }) => return Ok(Plan::LeadAlone(models)),
-            Err(e) => return Err(e.to_string()),
-        };
-        if let Some(m) = &pair.sidekick {
-            ctx.check_plan("sidekick", m)?;
-            if let Some(stop) = check(Which::Sidekick, m) {
-                return Ok(stop);
-            }
+            Err(e) => return invalid(AgentRole::Sidekick, e),
         }
-        models.sidekick = pair.sidekick;
-        models.label = pair.label;
+        if let Some(m) = &models.sidekick
+            && let Some(stop) = check(Which::Sidekick, "sidekick", m, &models.sidekick_source)?
+        {
+            return Ok(stop);
+        }
     }
     Ok(Plan::Run(models))
+}
+
+/// Check a repository model before deciding whether to use it or fall back.
+/// The plan, where selected, counts as access here until its exact list is checked.
+pub(crate) fn check_candidate(
+    model: &ModelRef,
+    prices: &Result<PriceTable, String>,
+    available: &BTreeSet<ProviderId>,
+) -> Result<(), String> {
+    if built(model).is_err() {
+        return Err("requires a provider outside this build".into());
+    }
+    if !has_price(prices, model) {
+        return Err("has no price".into());
+    }
+    if !available.contains(&model.provider) {
+        return Err(format!(
+            "cannot run because no {} API key was found",
+            setup::display_name(model.provider)
+        ));
+    }
+    Ok(())
 }
 
 /// The terminal and provider operations that tests script.
@@ -398,7 +446,7 @@ pub(crate) async fn with_defaults(
     io: &mut impl Prompts,
     ctx: Interactive<'_>,
     access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
-    plan_for: impl Fn(&ProviderKeys) -> Result<Plan, u8>,
+    plan_for: impl FnMut(&ProviderKeys) -> Result<Plan, u8>,
     first_chat: bool,
 ) -> Result<(Models, Option<DelegationNote>), u8> {
     let (models, note) = settle(io, ctx, access, plan_for).await?;
@@ -406,7 +454,24 @@ pub(crate) async fn with_defaults(
         || !ctx.draws
         || ctx.recorded.is_some()
         || ctx.flags != (None, None)
-        || (ctx.settings.lead_model().is_some() && ctx.settings.sidekick_model().is_some())
+        || ctx
+            .settings
+            .sidekick_choice()
+            .is_some_and(|s| s.value == "none")
+        || (ctx
+            .settings
+            .personal_lead_choice()
+            .is_some_and(|s| s.scope == Scope::FusorUser)
+            && ctx.settings.personal_sidekick_choice().is_some())
+        || [ctx.settings.lead_choice(), ctx.settings.sidekick_choice()]
+            .into_iter()
+            .flatten()
+            .any(|s| {
+                matches!(
+                    s.scope,
+                    Scope::Managed | Scope::Flag | Scope::FusorLocal | Scope::FusorProject
+                )
+            })
     {
         return Ok((models, note));
     }
@@ -427,7 +492,7 @@ pub(crate) async fn with_defaults(
         return Ok((models, note));
     };
     // A folder's lead remains in effect. The pick was for future sessions only.
-    if models.folder_model.is_some() {
+    if models.lead_source.folder().is_some() {
         return Ok((models, note));
     }
     let answer = Answered {
@@ -447,13 +512,24 @@ async fn settle(
     io: &mut impl Prompts,
     ctx: Interactive<'_>,
     access: &mut (ProviderKeys, Arc<fusor_secrets::Scanner>),
-    plan_for: impl Fn(&ProviderKeys) -> Result<Plan, u8>,
+    mut plan_for: impl FnMut(&ProviderKeys) -> Result<Plan, u8>,
 ) -> Result<(Models, Option<DelegationNote>), u8> {
     let launch = ctx.launch;
     let dir = &launch.paths.fusor_dir;
     // The sidekick of an earlier answer that this launch cannot reuse as it stands.
     let mut preferred = None;
-    if let Some(previous) = io.models() {
+    // A previous answer cannot overrule policy or a file selected by
+    // --settings on a later /clear or /resume.
+    let lead = ctx
+        .settings
+        .lead_choice()
+        .filter(|_| ctx.recorded.is_none());
+    let fixed = [lead, ctx.settings.sidekick_choice()]
+        .into_iter()
+        .flatten()
+        .any(|s| matches!(s.scope, Scope::Managed | Scope::Flag));
+    // The answer may itself be a replacement for an unavailable --sidekick-model.
+    if !fixed && let Some(previous) = io.models() {
         // The answer itself is kept as given, for the chats after this one.
         let mut restored = Answered {
             lead: previous.lead.clone(),
@@ -514,14 +590,20 @@ async fn settle(
                 io.say(&format!("fusor: {}", c.remedy(ctx.selection, false)));
                 return Err(exit::USAGE);
             }
-            Plan::Cannot(c) if !available.is_empty() => {
+            Plan::Cannot(mut c) if !available.is_empty() => {
                 let prices = ctx.prices.as_ref().map_err(|e| {
                     io.say(&format!("fusor: {e}"));
                     exit::USAGE
                 })?;
                 // A key that could not be saved is not asked for, so its row is not offered.
                 let can_save = credentials::load(dir).is_ok();
-                let (q, choices) = launch_question(&ctx, c, &available, prices, can_save);
+                let failed = c.which;
+                let kept = c.kept.take();
+                let (mut q, choices) =
+                    launch_question(&ctx, c, &available, prices, can_save, kept.as_ref());
+                for line in &mut q.text {
+                    *line = access.1.redact(line).text;
+                }
                 let choice = match io.question(q).await {
                     Answer::Row(index) => choices.into_iter().nth(index),
                     _ => None,
@@ -531,7 +613,19 @@ async fn settle(
                 }
                 match choice {
                     Some(Choice::Run(row)) => {
-                        let selected = row.selected(&ctx);
+                        let mut selected = row.selected(&ctx);
+                        if let Some(kept) = kept {
+                            if failed == Which::Sidekick {
+                                if let Some(lead) = kept.model
+                                    && lead.model == row.lead
+                                {
+                                    selected.0.lead = lead;
+                                    selected.0.lead_source = kept.source;
+                                }
+                            } else if !matches!(kept.source, ModelSource::Default) {
+                                selected.0.sidekick_source = kept.source;
+                            }
+                        }
                         if selected.1.is_none() {
                             io.say(&format!(
                                 "Using {} for this session.",
@@ -637,6 +731,77 @@ pub(crate) struct Interactive<'a> {
 }
 
 impl Interactive<'_> {
+    fn check_folder(
+        &self,
+        model: &ModelRef,
+        available: &BTreeSet<ProviderId>,
+    ) -> Result<(), String> {
+        check_candidate(model, self.prices, available)?;
+        if self.selection.plan_omits(model) {
+            return Err("is absent from your plan".into());
+        }
+        self.selection
+            .check_role("model", model)
+            .map_err(|reason| format!("cannot run: {}", reason.trim_end_matches('.')))
+    }
+
+    /// A malformed name has no resolved source. Check the same precedence
+    /// for the failing role and for the role we would keep in a replacement.
+    fn has_model_override(&self, role: AgentRole) -> bool {
+        let flag = match role {
+            AgentRole::Lead => self.flags.0,
+            AgentRole::Sidekick => self.flags.1,
+        };
+        flag.is_some()
+            || self
+                .settings
+                .model_choices(role)
+                .next()
+                .is_some_and(|s| matches!(s.scope, Scope::Managed | Scope::Flag))
+    }
+
+    /// When one role cannot run, keep a working explicit choice for the
+    /// other role on every row, including a deliberate solo choice.
+    fn other_role(
+        &self,
+        failed: Which,
+        available: &BTreeSet<ProviderId>,
+        skipped: &mut Skipped,
+    ) -> Result<Option<RoleChoice>, String> {
+        let (role, reasons) = match failed {
+            Which::Sidekick => (AgentRole::Lead, &mut skipped.lead),
+            _ if self.may_delegate => (AgentRole::Sidekick, &mut skipped.sidekick),
+            _ => return Ok(None),
+        };
+        let choices = ModelChoices {
+            resuming: self.recorded.is_some(),
+            flags: self.flags,
+            settings: self.settings,
+            env: &self.launch.env,
+            available,
+        };
+        let check = |m: &ModelRef| self.check_folder(m, available);
+        reasons.clear();
+        let retained = match choices.choose_role(role, Some(&check), reasons) {
+            Ok(choice) => choice,
+            Err(ModelError::NoPairing(_)) => return Ok(None),
+            Err(ModelError::Ref(_)) if !self.has_model_override(role) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        if let Some(m) = &retained.model
+            && let Err(reason) = check(&m.model)
+        {
+            if matches!(
+                retained.source,
+                ModelSource::Flag(_) | ModelSource::File(Scope::Managed | Scope::Flag, _)
+            ) {
+                return Err(format!("{} {reason}", m.model));
+            }
+            return Ok(None);
+        }
+        Ok(Some(retained))
+    }
+
     pub fn eligible(&self, model: &ModelRef) -> bool {
         has_price(self.prices, model) && self.selection.check_role("model", model).is_ok()
     }
@@ -685,15 +850,15 @@ impl Answered {
         ));
         (
             Models {
-                lead: LeadModel {
+                lead: ResolvedModel {
                     model: self.lead.clone(),
                     one_m: false,
                     unsupported: None,
                 },
                 sidekick,
                 label: None,
-                refused_model: unused_folder_model(ctx.flags.0, ctx.settings),
-                folder_model: None,
+                lead_source: ModelSource::Session,
+                sidekick_source: ModelSource::Session,
             },
             note,
         )
@@ -737,38 +902,12 @@ pub(crate) fn list_rates(prices: &PriceTable, model: &ModelRef) -> Option<String
 
 fn launch_question(
     ctx: &Interactive<'_>,
-    mut stop: Cannot,
+    stop: Cannot,
     available: &BTreeSet<ProviderId>,
     prices: &PriceTable,
     can_save: bool,
+    kept: Option<&RoleChoice>,
 ) -> (Question, Vec<Choice>) {
-    // Resolve the person's lead without accepting any folder candidate, both for
-    // the solo row and when a same-destination folder model lacks its key.
-    let own = choose_models(
-        ctx.flags.0,
-        None,
-        false,
-        ctx.settings,
-        &ctx.launch.env,
-        available,
-        &|_| false,
-    )
-    .ok()
-    .map(|m| m.lead.model);
-    if stop.which == Which::Lead && unused_folder_model(ctx.flags.0, ctx.settings).is_some() {
-        stop.source = ctx
-            .settings
-            .own_model_source()
-            .filter(|p| *p != ctx.launch.paths.fusor_dir.join("settings.json"))
-            .map(PathBuf::from);
-        stop.model.clone_from(&own);
-        if let Some(model) = &own
-            && built(model).is_ok()
-            && prices.lookup_ref(model).is_none()
-        {
-            stop.why = Why::NoPrice;
-        }
-    }
     let text = if let Some(model) = &stop.model {
         let named = if stop.which == Which::Lead {
             ctx.flags.0
@@ -789,12 +928,16 @@ fn launch_question(
         let reason = match stop.why {
             Why::NoKey(p) => format!("no {} key was found", setup::display_name(p)),
             Why::NoPrice => "it has no price row, so Fusor cannot price its turns".into(),
+            Why::NotListed => "your ChatGPT plan does not list it".into(),
             Why::NotBuilt => "its provider is not in this build".into(),
+            Why::Invalid => stop.today.clone(),
         };
         format!(
             "{subject} is {} ({model}), but {reason}.",
             model_name(model)
         )
+    } else if stop.why == Why::Invalid {
+        stop.today
     } else if ctx.selection.uses_plan(ProviderId::OpenAi) {
         PLAN_ALONE.into()
     } else {
@@ -812,24 +955,37 @@ fn launch_question(
         choices.push(choice);
     };
     let mut candidates = Vec::new();
-    for pair in pairings(available) {
-        let candidate = Answered {
-            lead: pair.lead,
-            sidekick: ctx.may_delegate.then_some(pair.sidekick),
-        };
+    let own = kept.and_then(|k| k.model.as_ref()).map(|m| &m.model);
+    let fixed = kept.is_some_and(|k| !matches!(k.source, ModelSource::Default));
+    let mut offer = |mut candidate: Answered| {
+        if fixed {
+            if stop.which == Which::Sidekick {
+                if let Some(lead) = own {
+                    candidate.lead = lead.clone();
+                }
+            } else {
+                candidate.sidekick = own.cloned();
+            }
+        }
         if !candidates.contains(&candidate) {
             candidates.push(candidate);
         }
+    };
+    for pair in pairings(available) {
+        offer(Answered {
+            lead: pair.lead,
+            sidekick: ctx.may_delegate.then_some(pair.sidekick),
+        });
     }
     if stop.which == Which::Sidekick {
         if let Some(lead) = own {
-            candidates.push(Answered {
-                lead,
+            offer(Answered {
+                lead: lead.clone(),
                 sidekick: None,
             });
         }
     } else if available.len() == 1 && available.contains(&ProviderId::OpenAi) {
-        candidates.push(Answered {
+        offer(Answered {
             lead: solo_model(),
             sidekick: None,
         });
@@ -925,6 +1081,7 @@ mod tests {
                 draws: false,
             },
             &keys.iter().copied().collect(),
+            &mut Skipped::default(),
             |p| {
                 keys.contains(&p)
                     .then_some(())
@@ -1143,6 +1300,7 @@ mod tests {
         io: Script,
         access: (ProviderKeys, Arc<fusor_secrets::Scanner>),
         lead: Option<&'static str>,
+        sidekick: Option<&'static str>,
         recorded: Option<ModelRef>,
         prices: Result<PriceTable, String>,
         draws: bool,
@@ -1177,6 +1335,7 @@ mod tests {
                     ..Script::default()
                 },
                 lead: None,
+                sidekick: None,
                 recorded: None,
                 draws: true,
                 selection: access::tests::scripted(
@@ -1196,10 +1355,18 @@ mod tests {
         }
 
         async fn run(&mut self) -> Result<(Models, Option<DelegationNote>), u8> {
+            self.run_with_settings(None).await
+        }
+
+        async fn run_with_settings(
+            &mut self,
+            flag_file: Option<&Path>,
+        ) -> Result<(Models, Option<DelegationNote>), u8> {
             let launch = &self.launch;
-            let (settings, _) = load_settings(&launch.paths, &launch.fs, TrustState::Trusted, None);
+            let (settings, _) =
+                load_settings(&launch.paths, &launch.fs, TrustState::Trusted, flag_file);
             let prices = &self.prices;
-            let flags = (self.lead, None);
+            let flags = (self.lead, self.sidekick);
             let ctx = Interactive {
                 launch,
                 settings: &settings,
@@ -1215,11 +1382,16 @@ mod tests {
                 ctx,
                 &mut self.access,
                 |keys| {
-                    plan(&ctx, &ctx.selection.available(keys), |p| {
-                        keys.get(p)
-                            .map(|_| ())
-                            .ok_or_else(|| format!("missing {p}"))
-                    })
+                    plan(
+                        &ctx,
+                        &ctx.selection.available(keys),
+                        &mut Skipped::default(),
+                        |p| {
+                            keys.get(p)
+                                .map(|_| ())
+                                .ok_or_else(|| format!("missing {p}"))
+                        },
+                    )
                     .map_err(|_| 2)
                 },
                 self.first_chat,
@@ -1599,9 +1771,13 @@ mod tests {
             let q = &chat.io.questions[0];
             assert!(q.text[0].starts_with("Your default sidekick is GPT-6 Luna"));
             assert_eq!(q.rows.len(), 4);
-            assert_eq!(q.rows[0].label, "Use Opus 5.5 ✦ Haiku 5.5 for this session");
-            assert_eq!(q.rows[1].label, "Use Opus 5.5 alone for this session");
-            assert_eq!(models.lead.model.model, "claude-opus-5-5");
+            assert_eq!(
+                q.rows[0].label,
+                "Use Sonnet 5.5 ✦ Haiku 5.5 for this session"
+            );
+            assert_eq!(q.rows[1].label, "Use Sonnet 5.5 alone for this session");
+            assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
+            assert_eq!(models.lead_source.folder(), Some(".claude/settings.json"));
             assert_eq!(
                 models.sidekick.map(|m| m.model),
                 (row == 0).then(|| "claude-haiku-5-5".into())
@@ -1753,6 +1929,7 @@ mod tests {
         assert_eq!(
             labels,
             [
+                "Use GPT-6 Luna ✦ GPT-6 Luna for this session",
                 "Use GPT-6 Luna alone for this session",
                 "Enter an OpenAI key",
                 "Quit"
@@ -2039,14 +2216,156 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_folder_cannot_replace_luna_even_if_the_plan_lists_astra() {
+    async fn a_folder_can_replace_luna_when_the_plan_lists_astra() {
         let mut chat = on_plan(&[], signed_in(), &[SIDEKICK, "gpt-6.3-astra"]);
         chat.file(".claude/settings.json", json!({"model":LUNA}));
         chat.file("repo/.claude/settings.json", json!({"model":"astra"}));
         let models = chat.run().await.unwrap().0;
-        assert_eq!(models.lead.model, luna());
-        assert_eq!(models.folder_model, None);
-        assert_eq!(models.refused_model, Some(".claude/settings.json"));
+        assert_eq!(models.lead.model.model, "gpt-6.3-astra");
+        assert_eq!(models.lead_source.folder(), Some(".claude/settings.json"));
+    }
+
+    #[tokio::test]
+    async fn a_previous_answer_cannot_override_a_new_managed_choice() {
+        let mut chat = answered(0).await;
+        chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
+        chat.file(
+            "managed/managed-settings.json",
+            json!({"lead":{"model":"sonnet"},"sidekick":{"model":"none"}}),
+        );
+        let (models, _) = chat.run().await.unwrap();
+        assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
+        assert!(models.sidekick.is_none());
+        assert!(matches!(
+            models.lead_source,
+            ModelSource::File(Scope::Managed, _)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_personal_fallback_offers_a_replacement_in_chat() {
+        let mut chat = Chat::new(&[Anthropic], &[]);
+        chat.file(
+            SAVED,
+            json!({"lead":{"model":"missing:alias"},"sidekick":{"model":"none"}}),
+        );
+        chat.file("repo/.fusor/settings.json", json!({"model":"astra"}));
+        chat.io.answer = Some(Answer::Row(0));
+        let (models, _) = chat.run().await.unwrap();
+        assert_eq!(models.lead.model.model, "claude-opus-5-5");
+        assert!(models.sidekick.is_none());
+        assert!(chat.io.questions[0].text[0].contains("unknown provider"));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_personal_role_does_not_hide_the_replacement_pair() {
+        for (lead, sidekick, problem) in [
+            ("unknown:x", "astra", "unknown provider"),
+            ("astra", "unknown:x", "no OpenAI key"),
+            ("unknown:x", "unknown:y", "unknown provider"),
+            ("claude-unpriced", "unknown:x", "no price row"),
+        ] {
+            let mut chat = Chat::new(&[Anthropic], &[]);
+            let saved = json!({"lead":{"model":lead},"sidekick":{"model":sidekick}});
+            chat.file(SAVED, saved.clone());
+            chat.io.answer = Some(Answer::Row(0));
+            let (models, _) = chat
+                .run()
+                .await
+                .unwrap_or_else(|code| panic!("{saved} stopped with {code}"));
+            assert_eq!(chat.io.questions.len(), 1);
+            let q = &chat.io.questions[0];
+            assert!(q.text[0].contains(problem), "{:?}", q.text);
+            assert_eq!(q.rows[0].label, "Use Opus 5.5 ✦ Haiku 5.5 for this session");
+            assert_eq!(models.lead.model.model, "claude-opus-5-5");
+            assert_eq!(models.sidekick.unwrap().model, "claude-haiku-5-5");
+            assert!(chat.io.prompts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_sidekick_override_still_stops_the_replacement_question() {
+        for name in ["unknown:x", "luna"] {
+            for source in ["--sidekick-model", "--settings", "managed"] {
+                let mut chat = Chat::new(&[Anthropic], &[]);
+                chat.file(SAVED, json!({"lead":{"model":"astra"}}));
+                let choice = json!({"sidekick":{"model":name}});
+                let mut file = None;
+                match source {
+                    "--sidekick-model" => chat.sidekick = Some(name),
+                    "--settings" => {
+                        chat.file("override.json", choice);
+                        file = Some(chat.launch.paths.home.join("override.json"));
+                    }
+                    _ => {
+                        chat.launch.paths.managed_dir =
+                            Some(chat.launch.paths.home.join("managed"));
+                        chat.file("managed/managed-settings.json", choice);
+                    }
+                }
+                assert_eq!(
+                    chat.run_with_settings(file.as_deref()).await.err(),
+                    Some(2),
+                    "{source} {name}"
+                );
+                assert!(chat.io.questions.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replacing_an_unavailable_personal_role_keeps_the_other_policy_choice() {
+        for (policy, personal, lead, sidekick) in [
+            (
+                json!({"lead":{"model":"sonnet"}}),
+                json!({"sidekick":{"model":"luna"}}),
+                "claude-sonnet-5-5",
+                Some("claude-haiku-5-5"),
+            ),
+            (
+                json!({"sidekick":{"model":"none"}}),
+                json!({"lead":{"model":"astra"}}),
+                "claude-opus-5-5",
+                None,
+            ),
+        ] {
+            let mut chat = Chat::new(&[Anthropic], &[]);
+            chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
+            chat.file("managed/managed-settings.json", policy);
+            chat.file(SAVED, personal);
+            chat.io.answer = Some(Answer::Row(0));
+            let (models, _) = chat.run().await.unwrap();
+            assert_eq!(models.lead.model.model, lead);
+            assert_eq!(models.sidekick.as_ref().map(|m| m.model.as_str()), sidekick);
+            let kept = if sidekick.is_some() {
+                models.lead_source
+            } else {
+                models.sidekick_source
+            };
+            assert!(matches!(kept, ModelSource::File(Scope::Managed, _)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_personal_unlisted_plan_model_can_be_replaced_in_chat() {
+        let mut chat = on_plan(&[Anthropic, OpenAi], signed_in(), &[SIDEKICK]);
+        chat.file(
+            SAVED,
+            json!({"lead":{"model":"astra"},"sidekick":{"model":"luna"}}),
+        );
+        chat.file(
+            "repo/.fusor/settings.json",
+            json!({"lead":{"model":"terra"}}),
+        );
+        chat.io.answer = Some(Answer::Row(0));
+        let (models, _) = chat.run().await.unwrap();
+        assert!(chat.io.questions[0].text[0].contains("plan does not list it"));
+        assert_eq!(models.lead.model.provider, Anthropic);
+        assert_eq!(models.sidekick, Some(luna()));
+        assert!(matches!(
+            models.sidekick_source,
+            ModelSource::File(Scope::FusorUser, _)
+        ));
     }
 
     #[tokio::test]
@@ -2058,6 +2377,7 @@ mod tests {
         ] {
             let mut chat = on_plan(&[Anthropic, OpenRouter, OpenAi], signed_in(), &["other"]);
             chat.file(SAVED, saved);
+            chat.draws = false;
             for flag in [None, Some(LUNA)] {
                 chat.lead = flag;
                 assert_eq!(chat.run().await.err(), Some(2));
@@ -2078,10 +2398,10 @@ mod tests {
         chat.file(folder, json!({"model":"openai:other"}));
         let models = chat.run().await.unwrap().0;
         assert_eq!(models.lead.model, luna());
-        assert_eq!(models.refused_model, Some(".claude/settings.json"));
+        assert_eq!(models.lead_source.folder(), None);
         chat.file(".claude/settings.json", json!({"model":"openai:other"}));
         chat.file(folder, json!({"model":LUNA}));
-        assert_eq!(chat.run().await.err(), Some(2));
+        assert_eq!(chat.run().await.unwrap().0.lead.model, luna());
     }
 
     #[tokio::test]
@@ -2187,6 +2507,52 @@ mod tests {
         assert!(q.text[0].starts_with("The model you named is GPT-6 Luna"));
         let labels: Vec<_> = q.rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["Enter an OpenAI key", "Quit"]);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_for_a_sidekick_flag_survives_resume_and_clear() {
+        for (row, sidekick) in [(0, Some("claude-haiku-5-5")), (1, None)] {
+            let mut chat = Chat::new(&[Anthropic], &[]);
+            chat.sidekick = Some(LUNA);
+            chat.io.answer = Some(Answer::Row(row));
+            let (first, _) = chat.run().await.unwrap();
+            assert_eq!(first.sidekick.as_ref().map(|m| m.model.as_str()), sidekick);
+
+            // /resume restores the recorded lead. /clear uses the earlier
+            // answer's lead again. Both keep the sidekick or solo decision.
+            chat.recorded = Some(ModelRef {
+                provider: Anthropic,
+                model: "claude-fable-5-2".into(),
+            });
+            chat.lead = Some("anthropic:claude-fable-5-2");
+            let (resumed, _) = chat.run().await.unwrap();
+            assert_eq!(Some(resumed.lead.model), chat.recorded);
+            assert_eq!(resumed.sidekick, first.sidekick);
+
+            chat.recorded = None;
+            chat.lead = None;
+            let (cleared, _) = chat.run().await.unwrap();
+            assert_eq!(cleared.lead.model, first.lead.model);
+            assert_eq!(cleared.sidekick, first.sidekick);
+            assert_eq!(chat.io.questions.len(), 1);
+            assert!(chat.io.prompts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_managed_lead_ignored_on_resume_does_not_discard_a_solo_answer() {
+        let mut chat = answered(1).await;
+        chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
+        chat.file("managed/managed-settings.json", json!({"model":"sonnet"}));
+        chat.lead = Some("anthropic:claude-opus-5-5");
+        chat.recorded = Some(ModelRef {
+            provider: Anthropic,
+            model: "claude-opus-5-5".into(),
+        });
+        let (models, _) = chat.run().await.unwrap();
+        assert_eq!(models.lead.model.model, "claude-opus-5-5");
+        assert!(models.sidekick.is_none());
+        assert_eq!(chat.io.questions.len(), 1);
     }
 
     #[tokio::test]

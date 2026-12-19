@@ -25,9 +25,8 @@ use crate::{Launch as Process, exit, trust_cmd};
 
 /// What the person accepted when the folder was trusted for this process.
 pub(crate) struct Accepted {
-    /// From all three settings files. `.claude/settings.local.json` counts like the
-    /// other two: nothing tells a file that is the person's own from one a repository
-    /// put there.
+    /// Both local files count alongside both shared files. Any of the
+    /// four can arrive with the checkout.
     pub rules: BTreeSet<Rule>,
     /// For the launch note only. A remembered mode may already have changed when
     /// the check establishes this session's (possibly stricter) accepted set.
@@ -829,7 +828,7 @@ fn review_question(
             "later, and the model reads them as your own. Trust only code you know.".into(),
         ]);
     }
-    // Enter alone trusts only a folder whose three files were read and carry nothing.
+    // Enter alone trusts only a folder whose settings files were read and carry nothing.
     let (marked, footer) = if changes.is_none() && shown.is_empty() && rules.unread.is_empty() {
         (Some(0), "Enter chooses the marked row. ↑ ↓ or 1 to 4 move.")
     } else {

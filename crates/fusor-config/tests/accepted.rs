@@ -13,10 +13,65 @@ use fusor_config::{
 };
 
 const LOCAL: &str = ".claude/settings.local.json";
+const FUSOR_LOCAL: &str = ".fusor/settings.local.json";
 const FUSOR: &str = ".fusor/settings.json";
 const PROJECT: &str = ".claude/settings.json";
 
-// The local file is counted like the other two, so its `default` is the folder's mode:
+#[test]
+fn both_fusor_files_contribute_rules_but_model_and_effort_changes_need_no_new_trust() {
+    for file in [FUSOR, FUSOR_LOCAL] {
+        let (_dir, paths, fs) = tree();
+        let path = paths.project_root.join(file);
+        fs::write(
+            &path,
+            r#"{"model":"opus","permissions":{"allow":["Read"]}}"#,
+        )
+        .unwrap();
+        let accepted = folder_rules(&paths, &fs).counted();
+        assert_eq!(accepted, BTreeSet::from([Allow("Read".into())]));
+        fs::write(
+            &path,
+            r#"{"model":"sonnet","permissions":{"allow":["Read"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(folder_rules(&paths, &fs).counted(), accepted);
+        fs::write(
+            &path,
+            serde_json::json!({
+                "lead":{"model":"astra"}, "sidekick":{"model":"none"},
+                "pairEffort":"low", "profile":{"level":"max"},
+                "permissions":{"allow":["Read"]},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(folder_rules(&paths, &fs).counted(), accepted);
+        fs::write(&path, r#"{"permissions":{"allow":["Read","Edit"]}}"#).unwrap();
+        let now = folder_rules(&paths, &fs).counted();
+        assert_eq!(new_rules(&now, &accepted), [&Allow("Edit".into())]);
+    }
+}
+
+#[test]
+fn local_fusor_mode_precedes_local_claude_for_both_trust_and_load() {
+    let (_dir, paths, fs) = tree();
+    for (file, mode) in [(LOCAL, "acceptEdits"), (FUSOR_LOCAL, "plan")] {
+        fs::write(
+            paths.project_root.join(file),
+            serde_json::json!({"permissions":{"defaultMode":mode}}).to_string(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        folder_rules(&paths, &fs).shown(),
+        [(Mode("plan"), FUSOR_LOCAL)]
+    );
+    let (settings, _) = load_settings(&paths, &fs, TrustState::Trusted, None);
+    assert_eq!(settings.folder_mode_file(), Some(FUSOR_LOCAL));
+    assert_eq!(settings.permissions().default_mode.as_deref(), Some("plan"));
+}
+
+// The local file is counted like the others, so its `default` is the folder's mode:
 // a trusted load applies no mode, and none is shown or accepted. Taking the local file
 // away later brings the other file's mode in, and that is then a new rule.
 #[test]
@@ -277,7 +332,7 @@ fn a_file_that_does_not_parse_carries_nothing() {
 }
 
 #[test]
-fn the_local_file_counts_like_the_other_two() {
+fn the_local_claude_file_counts_before_the_shared_fusor_file() {
     let (_dir, paths, fs) = tree();
     let root = &paths.project_root;
     fs::write(
@@ -368,7 +423,7 @@ fn the_rules_shown_are_the_rules_trust_applies() {
             .collect();
         assert_eq!(rules.counted(), applied);
     };
-    for file in [LOCAL, FUSOR, PROJECT] {
+    for file in [FUSOR_LOCAL, LOCAL, FUSOR, PROJECT] {
         let data = serde_json::json!({"providers":{"x":{"y":1}}, "permissions":{"allow":[file, "Bash", false], "defaultMode":"auto"}});
         fs::write(root.join(file), data.to_string()).unwrap();
     }
@@ -409,6 +464,8 @@ fn a_folder_settings_file_that_is_not_a_regular_file_within_the_cap_is_named() {
         // The first in the files' own order is the one named.
         padded(&root.join(FUSOR), (1 << 20) + 1);
         assert_eq!(found(), Some((FUSOR, "larger than 1 MiB".into())));
+        padded(&root.join(FUSOR_LOCAL), (1 << 20) + 1);
+        assert_eq!(found(), Some((FUSOR_LOCAL, "larger than 1 MiB".into())));
         tx.send(()).unwrap();
     });
     rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();

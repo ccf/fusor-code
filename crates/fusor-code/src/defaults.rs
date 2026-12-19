@@ -15,7 +15,7 @@ use fusor_tui::ask::{Answer, Question, Row};
 use fusor_tui::{model_name, sent_to, shown_safely};
 use serde_json::{Value, json};
 
-use crate::headless::{Models, choose_models};
+use crate::headless::{ModelChoices, Models, Skipped};
 use crate::launch_plan::{Interactive, Prompts, list_rates, shown_path};
 use crate::{credentials, exit};
 
@@ -250,18 +250,17 @@ pub(crate) async fn ask_defaults(
     // As in the launch question, reject every folder candidate. Resolve a
     // sidekick even for a solo session, solely for the list of future defaults.
     let own = |delegate| {
-        choose_models(
-            None,
-            None,
-            delegate,
-            ctx.settings,
-            &ctx.launch.env,
+        ModelChoices {
+            resuming: false,
+            flags: (None, None),
+            settings: ctx.settings,
+            env: &ctx.launch.env,
             available,
-            &|_| false,
-        )
+        }
+        .choose_models(delegate, None, &mut Skipped::default())
         .ok()
     };
-    let lead = if models.folder_model.is_some() {
+    let lead = if models.lead_source.folder().is_some() {
         let Some(personal) = own(false) else {
             return Ok(None);
         };
@@ -270,12 +269,12 @@ pub(crate) async fn ask_defaults(
         models.lead.model.clone()
     };
     let sidekick = models.sidekick.clone().or_else(|| own(true)?.sidekick);
-    let in_use = models.folder_model.is_none();
+    let in_use = models.lead_source.folder().is_none();
     let (offers, marked) = offers(ctx.selection, available, prices, &lead, sidekick, in_use);
     if offers.is_empty() {
         return Ok(None);
     }
-    if let Some(file) = models.folder_model {
+    if let Some(file) = models.lead_source.folder() {
         io.say(&format!(
             "This folder's model ({file}) runs this session and is not offered as a default."
         ));
@@ -687,11 +686,16 @@ mod tests {
                 ctx,
                 &mut access,
                 |keys| {
-                    plan(&ctx, &selection.available(keys), |p| {
-                        keys.get(p)
-                            .map(|_| ())
-                            .ok_or_else(|| format!("missing {p}"))
-                    })
+                    plan(
+                        &ctx,
+                        &selection.available(keys),
+                        &mut crate::headless::Skipped::default(),
+                        |p| {
+                            keys.get(p)
+                                .map(|_| ())
+                                .ok_or_else(|| format!("missing {p}"))
+                        },
+                    )
                     .map_err(|_| 2)
                 },
                 self.first_chat,
@@ -837,6 +841,23 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
     }
 
     #[tokio::test]
+    async fn either_spelling_of_a_saved_fusor_lead_completes_the_personal_pair() {
+        for mut settings in [json!({"model":"astra"}), json!({"lead":{"model":"astra"}})] {
+            let mut chat = Chat::new(&[Anthropic, OpenAi]);
+            settings["sidekick"] = json!({"model":LUNA});
+            chat.file(SETTINGS, settings.clone());
+            chat.file(
+                "repo/.claude/settings.local.json",
+                json!({"model":"sonnet"}),
+            );
+            let models = chat.run([]).await.unwrap();
+            assert_eq!(models.lead.model.model, "gpt-6.3-astra");
+            assert!(chat.io.questions.is_empty());
+            assert_eq!(chat.saved(), settings);
+        }
+    }
+
+    #[tokio::test]
     async fn a_model_in_the_claude_settings_file_is_not_a_default() {
         let mut chat = Chat::new(&[Anthropic, OpenAi]);
         chat.file(CLAUDE, json!({"model":"fable"}));
@@ -869,11 +890,14 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
     async fn no_row_comes_from_a_folders_settings() {
         let mut chat = Chat::new(&[Anthropic, OpenAi]);
         chat.run([Esc]).await.unwrap();
-        let first = screen(chat.io.questions.pop().unwrap());
-        chat.file("repo/.fusor/settings.json", json!({"lead":{"model":"CANARY"},"sidekick":{"model":HAIKU},"permissions":{"allow":["Bash(*)"]}}));
+        chat.io.questions.clear();
+        chat.file("repo/.fusor/settings.json", json!({"lead":{"model":"astra"},"sidekick":{"model":HAIKU},"permissions":{"allow":["Bash(*)"]}}));
         chat.file("repo/.claude/settings.json", json!({"model":LUNA}));
-        chat.run([Esc]).await.unwrap();
-        assert_eq!(screen(chat.io.questions.pop().unwrap()), first);
+        let models = chat.run([]).await.unwrap();
+        assert!(chat.io.questions.is_empty());
+        assert_eq!(models.lead.model.model, "gpt-6.3-astra");
+        assert_eq!(models.sidekick.unwrap().to_string(), HAIKU);
+        assert!(!chat.home.path().join(SETTINGS).exists());
     }
 
     #[tokio::test]

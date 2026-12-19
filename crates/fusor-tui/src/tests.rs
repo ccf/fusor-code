@@ -479,6 +479,55 @@ async fn the_banner_uses_the_new_width_after_resize() {
 }
 
 #[tokio::test]
+async fn the_resumed_chat_keeps_the_resting_banner_above_its_launch_notes() {
+    let e = env();
+    let mut original = launch(
+        &e,
+        Arc::new(FakeProvider::new(vec![end("earlier reply")])),
+        None,
+    );
+    original.banner = Some(Banner::Static);
+    let mut previous = chat_sized(original, 100, 24);
+    previous.draw().unwrap();
+    let resting = previous.committed();
+    assert_eq!(resting.len(), usize::from(banner::HEIGHT));
+    previous.send("earlier prompt");
+    previous.idle().await;
+    let id = previous.quit().await.id;
+
+    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
+    l.deps.session = Some(fusor_agent::CreatedSession::reopen(&e.store, &id).unwrap());
+    l.resume = Some(Resumed::default());
+    l.banner = Some(Banner::Animated);
+    l.first_run
+        .notes
+        .push("Lead Opus 5.5 --model\nSidekick None --no-delegate".into());
+    l.first_run.notes.push("permission mode default".into());
+    let mut c = chat_sized(l, 100, 24);
+    c.draw().unwrap();
+    assert!(c.banner.is_some());
+    c.finish_banner();
+    c.draw().unwrap();
+    // The settled artwork can straddle the scrollback and the screen.
+    let committed = c.committed();
+    assert_eq!(&committed[..resting.len()], &resting);
+    for text in [
+        "earlier prompt",
+        "earlier reply",
+        "Lead Opus",
+        "Sidekick None",
+        "resumed session",
+    ] {
+        assert_eq!(
+            committed.iter().filter(|row| row.contains(text)).count(),
+            1,
+            "{committed:?}"
+        );
+    }
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn a_short_terminal_gets_a_static_banner_and_a_full_live_region() {
     use crate::panel::tests::{delegating, fixture};
 

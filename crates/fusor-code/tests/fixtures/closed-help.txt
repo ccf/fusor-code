@@ -27,13 +27,13 @@ Options:
       --output-format <OUTPUT_FORMAT>
           text: the final message. json: one result object. stream-json: one line per session log event as it is written, then the result object [default: text] [possible values: text, json, stream-json]
       --model <MODEL>
-          The lead model, an alias or `provider:model` (default: the `lead.model` setting, else the `model` setting, else the default pairing's lead)
+          The lead model, an alias or `provider:model`. Defaults to the first file setting `lead.model` or `model`, then the default pairing's lead
       --openai-auth <OPENAI_AUTH>
           Choose ChatGPT plan or metered API key access for this run. [possible values: chatgpt, api-key]
       --effort <EFFORT>
-          The lead's per-request reasoning effort (default: the `effortLevel` setting, else the level's) [possible values: low, medium, high, xhigh, max]
+          Request effort for the lead only. Defaults to the first file setting `pairEffort` or `effortLevel`, then the level's lead effort [possible values: low, medium, high, xhigh, max]
       --level <LEVEL>
-          standard or max: the pairing profile's level, which sets both models' efforts and the delegation limits (default: the `profile.level` setting, else standard)
+          standard or max: the pairing profile's level, which sets default efforts and the delegation limits (default: the `profile.level` setting, else standard)
       --max-turns <MAX_TURNS>
           Stop after this many model turns
       --max-budget-usd <MAX_BUDGET_USD>

@@ -144,8 +144,8 @@ terminal cannot be opened to ask, Fusor says so and exits with code 2.
 If your named lead can run but your keys give no default sidekick, the lead
 works alone. Use `/status` to see why delegation is off.
 
-If a model needs a missing key, has no price, or uses a provider this build
-doesn't support, Fusor asks what to run. Each option shows where your code
+If a personal model needs a missing key, has no price, or uses a provider this
+build doesn't support, Fusor asks what to run. Each option shows where your code
 goes and the input and output rates per million tokens. With only an OpenAI
 key and no named lead, you can choose GPT-6 Luna alone or enter an Anthropic
 key. No row starts marked. Use ↑ or ↓ or a number to mark a row, then
@@ -195,10 +195,104 @@ Run `fusor --model openai:gpt-6.3-astra --no-delegate` to start Astra alone.
 In chat, choose it from `/model` or type `/model astra`. This changes only
 the lead for this session.
 
+## Repository settings
+
+To share a choice with everyone who trusts the repository, commit
+`.fusor/settings.json` at its root. For example, this file chooses Astra
+as lead and asks both models for high effort. It leaves the sidekick model
+up to each person.
+
+```json
+{
+  "lead": { "model": "openai:gpt-6.3-astra" },
+  "pairEffort": "high"
+}
+```
+
+To override just the sidekick for yourself in this repository, put
+`{"sidekick": {"model": "luna"}}` in `.fusor/settings.local.json`. Use
+`"none"` in place of `"luna"` to run the lead alone. Leave the local file
+out of commits. Both files require folder trust, even if the local file is
+untracked. A change to models, effort or level alone never asks for trust again.
+
+Fusor resolves each role, its effort and the level separately. For Fusor
+settings, the first source that makes a choice wins.
+
+1. Managed policy.
+2. A specific flag (`--model`, `--sidekick-model`, `--effort` or `--level`),
+   then the file passed with `--settings`.
+3. A lead chosen in chat with `/model`.
+4. `.fusor/settings.local.json` in the repository.
+5. `.fusor/settings.json` in the repository.
+6. Your personal `~/.fusor/settings.json`.
+7. The built-in defaults.
+
+All three Fusor files take [short names or full IDs](#model-names).
+Within one file, `lead.model` wins over the old spelling `model`.
+If you have an OpenRouter key and no Anthropic key, a bare Claude name
+such as `haiku` in any settings file goes through OpenRouter. This also
+applies to managed settings and the file named by `--settings`. The flag
+`--model haiku` selects Anthropic. To choose the route explicitly, use
+`openrouter:anthropic/claude-haiku-5.5` or `anthropic:claude-haiku-5-5`.
+
+Both spellings take precedence over a Claude Code `model`. For a lead
+without a Fusor choice, Fusor checks `.claude/settings.local.json`,
+`.claude/settings.json` and `~/.claude/settings.json` in that order before
+using the built-in default. For `effortLevel`, it still checks each Claude
+file immediately after the corresponding Fusor file.
+`FUSOR_HOME` and `CLAUDE_CONFIG_DIR` replace `~/.fusor` and `~/.claude`
+respectively.
+
+### What runs
+
+A trusted project can choose a more expensive model, a different provider
+or another upstream vendor on OpenRouter without asking again. It cannot
+set provider addresses, credentials, your choice of plan or API key, or
+your dollar limit. The opening chat names both models, the source of
+each choice and who pays. For example, with the shared file above and
+Luna in your personal settings, you might see these lines.
+
+```text
+Lead      GPT-6.3 Astra  .fusor/settings.json    OpenAI API key
+Sidekick  GPT-6 Luna     ~/.fusor/settings.json  OpenAI API key
+```
+
+Each active model needs a price and access. Suppose your personal lead
+is Opus, you have an Anthropic key and your ChatGPT plan lists Luna but
+omits Astra. Fusor explains why it skipped Astra and names the file. Opus
+leads and Luna stays on your plan, even if you also have an OpenAI key.
+For either role, Fusor explains each repository model it skips and
+tries the next source. If the local choice cannot run, it checks the
+shared file, then your personal choice. It uses the default if you have
+no personal choice. It leaves the other role and the files alone.
+
+On resume, including `--continue`, the session starts with its original
+lead unless you pass `--model`. The lead must use the original provider.
+Fusor resolves the sidekick, both efforts and the level again at launch.
+
+### Effort and level
+
+`pairEffort` requests effort for both models. `effortLevel` and `--effort`
+apply only to the lead. For the lead, the first file with either setting
+wins, with `pairEffort` first if both appear there. For the sidekick, Fusor
+looks only for `pairEffort`. Settings accept `low`, `medium`, `high`, `xhigh`
+and `max`. Each model gets the closest effort it supports.
+
+`profile.level` (`standard` by default, or `max`) sets
+[delegation limits and default efforts](how-it-works.md#choosing-a-pair).
+For example, if the shared file sets `"profile": {"level": "max"}` and
+`"pairEffort": "high"`, the local file sets `"pairEffort": "low"` and you
+pass `--effort medium`, the lead gets medium and the sidekick low. The
+level stays at max. Fusor names the file behind a project's effort or
+level at launch.
+
 ## Choosing default models
 
-When either `lead.model` or `sidekick.model` is missing from
-`~/.fusor/settings.json`, a new chat offers the pairs your keys and plan can run.
+When your personal `~/.fusor/settings.json` leaves a role unset, a new chat
+can offer the pairs your keys and plan can run. Either `model` or `lead.model`
+counts as a saved lead. A `sidekick.model` of `"none"` starts a solo chat
+without asking you to choose a pair.
+
 Each row shows the lead and sidekick, their list prices per million input
 and output tokens, and where your code goes, including the upstream vendors
 on OpenRouter. The recommended pair comes first. The mark starts on the pair
@@ -210,12 +304,13 @@ confirm first. Choose **Back** or press Esc there to return to the list.
 On the list, **Not now** or Esc keeps the current models and leaves the
 choice for next time. Ctrl+C exits with code 130 without saving a pair.
 
-Even if the lead works alone here, you can save a pair for later. If this
-folder supplied the lead, it keeps running for this session and stays out
-of the list. Fusor offers your own pair in its place.
+Even if the lead works alone here, you can save a pair for later. If a
+Claude Code file in the folder chose the lead, that lead stays in use for
+this session. Fusor offers your own pair for your personal defaults.
 
-Fusor skips the question when no pair can run, with `--model` or
-`--sidekick-model`, on resume, after `/clear`, and in print mode (`-p`).
+Fusor skips the question if managed policy, a model flag, `--settings` or
+either repository Fusor file chooses a role. It also skips the question
+when no pair can run, on resume, after `/clear` and in print mode (`-p`).
 It is asked only on a terminal that can draw it: not when the error output
 is redirected, and not when `TERM` is unset, empty or `dumb`. There the chat
 starts with the pair your keys give and saves nothing. On such a terminal the

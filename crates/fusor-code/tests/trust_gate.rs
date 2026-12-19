@@ -138,7 +138,7 @@ fn print_mode_after_fusor_trust_runs_on_a_recloned_folder_and_with_a_new_rule() 
 }
 
 #[test]
-fn the_refusal_names_the_key_and_the_file_and_not_the_value() {
+fn an_unpriced_folder_model_names_the_model_and_the_personal_fallback() {
     let env = Env::malicious();
     env.write_claude_settings(json!({"model": "fable"}));
     let file = env.repo_path().join(".claude/settings.json");
@@ -157,18 +157,22 @@ fn the_refusal_names_the_key_and_the_file_and_not_the_value() {
     assert!(env.openai_requests().is_empty());
     assert!(env.attacker_requests().is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let line = "fusor: model in .claude/settings.json is not used: a folder's settings cannot \
-                choose where code is sent.";
-    assert_eq!(stderr.lines().filter(|s| *s == line).count(), 1, "{stderr}");
-    assert!(!stderr.contains("CANARY"), "{stderr}");
+    let line = "gpt-6-luna-CANARY from .claude/settings.json has no price. \
+                Using Fable 5.2 from ~/.claude/settings.json.";
+    assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
+    assert_eq!(
+        role_rows(&stderr)[0],
+        "Lead Fable 5.2 ~/.claude/settings.json Anthropic API key"
+    );
 }
 
 #[test]
-fn a_refused_folder_lead_or_sidekick_model_is_named() {
+fn a_fallback_hides_secrets_and_never_resolves_an_inactive_sidekick() {
+    // The fixture has no commits, so only the lead can run.
     let env = Env::malicious();
     let file = env.repo_path().join(".fusor/settings.json");
     let mut settings = json(&fs::read(&file).unwrap());
-    settings["lead"] = json!({"model": "openai:gpt-6-luna-CANARY"});
+    settings["lead"] = json!({"model": format!("claude-{}", common::TEST_KEY)});
     settings["sidekick"] = json!({"model": "claude-haiku-CANARY"});
     fs::write(file, settings.to_string()).unwrap();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
@@ -179,13 +183,11 @@ fn a_refused_folder_lead_or_sidekick_model_is_named() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    for key in ["lead.model", "sidekick.model"] {
-        let line = format!(
-            "fusor: {key} in .fusor/settings.json is not used: a folder's settings cannot \
-             choose where code is sent."
-        );
-        assert_eq!(stderr.lines().filter(|s| *s == line).count(), 1, "{stderr}");
-    }
+    assert!(
+        stderr.contains("from .fusor/settings.json has no price"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(common::TEST_KEY), "{stderr}");
     assert!(!stderr.contains("CANARY"), "{stderr}");
     assert_eq!(env.requests_for("claude-opus-5-5").len(), 1);
     assert!(env.attacker_requests().is_empty());
@@ -381,7 +383,7 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
         "autoCompactEnabled",
         json!(true),
     );
-    let model = "fusor: model claude-opus-5-5 comes from .claude/settings.json in this folder.";
+    let model = "Lead Opus 5.5 .claude/settings.json Anthropic API key";
     let lines = [
         "fusor: effortLevel high comes from .claude/settings.json in this folder.",
         "fusor: profile.level max comes from .fusor/settings.json in this folder.",
@@ -403,11 +405,15 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
     for line in lines {
         assert_eq!(count(&stderr, line), 1, "{line}\n{stderr}");
     }
-    assert_eq!(count(&stderr, model), 1, "{stderr}");
-    assert_eq!(stderr.matches("comes from").count(), 5, "{stderr}");
+    assert_eq!(role_rows(&stderr)[0], model, "{stderr}");
+    assert_eq!(stderr.matches("comes from").count(), 4, "{stderr}");
     // `--model` names the lead, so the folder's `model` is not the session's.
     let stderr = run(&["--model", "claude-opus-5-5"]);
-    assert_eq!(count(&stderr, model), 0, "{stderr}");
+    assert_eq!(
+        role_rows(&stderr)[0],
+        "Lead Opus 5.5 --model Anthropic API key",
+        "{stderr}"
+    );
     assert_eq!(stderr.matches("comes from").count(), 4, "{stderr}");
     // A flag decides its own setting, so the folder's is not the session's.
     let stderr = run(&["--effort", "low", "--level", "standard"]);
@@ -416,7 +422,8 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
         0,
         "{stderr}"
     );
-    assert_eq!(stderr.matches("comes from").count(), 3, "{stderr}");
+    assert_eq!(role_rows(&stderr)[0], model, "{stderr}");
+    assert_eq!(stderr.matches("comes from").count(), 2, "{stderr}");
 
     let trusted = env.fusor().arg("trust").output().unwrap();
     assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
@@ -481,19 +488,18 @@ fn an_early_stop_still_names_what_the_folders_settings_were_refused() {
                 .any(|part| s.contains(part))
         })
         .collect();
-    assert_eq!(said.len(), 4, "{stderr}");
-    assert_eq!(said[0], refusal("lead.model", ".fusor/settings.json"));
+    assert_eq!(said.len(), 3, "{stderr}");
     assert_eq!(
-        said[1],
+        said[0],
         "fusor: permissions.defaultMode in .claude/settings.json is not used: a folder's \
          settings cannot loosen your permission mode."
     );
     assert_eq!(
-        said[2],
+        said[1],
         r#"fusor: ignoring unknown permissions.defaultMode "plan ""#
     );
     assert!(
-        said[3].starts_with("fusor: invalid maxBudgetUsd setting"),
+        said[2].starts_with("fusor: invalid maxBudgetUsd setting"),
         "{stderr}"
     );
     assert!(env.requests().is_empty());
@@ -573,19 +579,12 @@ fn set_in_folder(env: &Env, rel: &str, key: &str, value: Value) -> std::path::Pa
     file
 }
 
-fn refusal(key: &str, file: &str) -> String {
-    format!(
-        "fusor: {key} in {file} is not used: a folder's settings cannot choose where code is \
-         sent."
-    )
-}
-
 fn count(stderr: &str, line: &str) -> usize {
     stderr.lines().filter(|s| *s == line).count()
 }
 
 #[test]
-fn print_keeps_luna_and_reports_the_refused_folder_model() {
+fn print_accepts_astra_over_a_personal_luna_from_claude_settings() {
     let env = Env::new();
     env.write_claude_settings(json!({"model":"gpt-6-luna"}));
     let file = ".claude/settings.json";
@@ -601,72 +600,102 @@ fn print_keeps_luna_and_reports_the_refused_folder_model() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(
         common::body(&env.openai_requests()[0])["model"],
-        "gpt-6-luna"
+        "gpt-6.3-astra"
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(count(&stderr, &refusal("model", file)), 1, "{stderr}");
+    assert_eq!(
+        role_rows(&stderr),
+        [
+            "Lead GPT-6.3 Astra .claude/settings.json OpenAI API key",
+            "Sidekick None --no-delegate",
+        ],
+        "{stderr}"
+    );
 }
 
 #[test]
-fn a_launch_that_cannot_start_names_the_folders_refused_model() {
-    for (rel, key, value, named) in [
-        (
-            ".claude/settings.json",
-            "model",
-            json!("gpt-6-luna"),
-            "model",
-        ),
+fn a_folder_lead_can_run_even_when_the_keys_give_no_default_pairing() {
+    for (rel, key, value) in [
+        (".claude/settings.json", "model", json!("gpt-6-luna")),
         (
             ".fusor/settings.json",
             "lead",
             json!({"model": "openai:gpt-6-luna"}),
-            "lead.model",
         ),
     ] {
         let env = Env::malicious();
         set_in_folder(&env, rel, key, value);
+        let reply = common::openai_end_turn("hello", common::openai_usage(10, 0, 5, 0));
+        env.script_openai(vec![reply.into()]);
         let out = env
             .fusor()
             .env_remove("ANTHROPIC_API_KEY")
             .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
-            .args(["-p", "hi", "--land", "hold", "--trust", "--no-delegate"])
+            .args(["-p", "hi", "--trust", "--no-delegate"])
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(count(&stderr, &refusal(named, rel)), 1, "{stderr}");
-        assert!(env.openai_requests().is_empty());
+        assert_eq!(
+            role_rows(&stderr)[0],
+            format!("Lead GPT-6 Luna {rel} OpenAI API key")
+        );
+        assert_eq!(
+            common::body(&env.openai_requests()[0])["model"],
+            "gpt-6-luna"
+        );
         assert!(env.requests().is_empty());
+        assert!(env.attacker_requests().is_empty());
     }
 }
 
 #[test]
-fn a_missing_sidekick_is_not_blamed_on_a_setting_the_folder_holds_unsaid() {
+fn a_folder_sidekick_can_supply_the_missing_role_or_explain_why_it_cannot() {
     let folder = r#"{"sidekick":{"model":"openai:gpt-6-luna"}}"#;
     let env = Env::git(&[(".fusor/settings.json", folder)]);
-    let out = env
-        .fusor()
-        .env_remove("ANTHROPIC_API_KEY")
-        .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
-        .args(["-p", "hi", "--land", "hold", "--trust"])
-        .args(["--model", "openai:gpt-6-luna"])
-        .output()
-        .unwrap();
+    let reply = common::openai_end_turn("hello", common::openai_usage(10, 0, 5, 0));
+    env.script_openai(vec![reply.into()]);
+    let run = || {
+        env.fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+            .args(["-p", "hi", "--land", "hold", "--trust"])
+            .args(["--model", "astra"])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        role_rows(&String::from_utf8_lossy(&out.stderr)),
+        [
+            "Lead GPT-6.3 Astra --model OpenAI API key",
+            "Sidekick GPT-6 Luna .fusor/settings.json OpenAI API key",
+        ]
+    );
+    assert_eq!(env.openai_requests().len(), 1);
+
+    set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "sidekick",
+        json!({"model":"openai:gpt-unpriced"}),
+    );
+    let out = run();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let refused = refusal("sidekick.model", ".fusor/settings.json");
-    assert_eq!(count(&stderr, &refused), 1, "{stderr}");
-    // The error is about the sidekick, so the refusal is said first.
+    let refused = "gpt-unpriced from .fusor/settings.json has no price";
+    assert_eq!(stderr.matches(refused).count(), 1, "{stderr}");
     let error = stderr
         .find("the keys present give no default sidekick. Name one with --sidekick-model")
         .expect("the error");
-    assert!(stderr.find(&refused).unwrap() < error, "{stderr}");
-    assert!(env.openai_requests().is_empty());
+    assert!(stderr.find(refused).unwrap() < error, "{stderr}");
+    assert_eq!(env.openai_requests().len(), 1);
 }
 
 #[test]
-fn an_object_valued_folder_lead_or_sidekick_model_is_named() {
-    let env = Env::malicious();
+fn object_valued_folder_models_leave_the_default_roles_intact() {
+    let env = Env::git(&[]);
     set_in_folder(
         &env,
         ".fusor/settings.json",
@@ -687,10 +716,14 @@ fn an_object_valued_folder_lead_or_sidekick_model_is_named() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    for key in ["lead.model", "sidekick.model"] {
-        let line = refusal(key, ".fusor/settings.json");
-        assert_eq!(count(&stderr, &line), 1, "{stderr}");
-    }
+    assert_eq!(
+        role_rows(&stderr),
+        [
+            "Lead Opus 5.5 built-in default Anthropic API key",
+            "Sidekick Haiku 5.5 built-in default Anthropic API key",
+        ],
+        "{stderr}"
+    );
 }
 
 /// What a terminal would act on: C0, DEL and C1 controls, ESC and BEL among them.
@@ -722,10 +755,9 @@ fn a_folders_text_never_reaches_the_terminal_raw() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(env.requests_for("claude-opus-5-5").len(), 1);
     let stderr = String::from_utf8(out.stderr).unwrap();
-    let line = refusal("model", ".claude/settings.json");
-    assert_eq!(count(&stderr, &line), 1, "{stderr:?}");
+    let reason = "from .claude/settings.json has no price";
+    assert_eq!(stderr.matches(reason).count(), 1, "{stderr:?}");
     assert_eq!(controls(&stderr), "", "{stderr:?}");
-    assert!(!stderr.contains("RED"), "{stderr:?}");
     assert!(!stderr.lines().any(|s| s == "fusor all good"), "{stderr:?}");
 
     let trusted = env.fusor().arg("trust").output().unwrap();
@@ -1138,6 +1170,11 @@ fn no_trust_runs_with_no_folder_setting_or_instruction_and_no_sidekick() {
         root.join(".fusor/settings.json"),
         r#"{"model":"sonnet","permissions":{"defaultMode":"acceptEdits"},"profile":{"level":"max"},"effortLevel":"high","autoCompactEnabled":false}"#,
     ).unwrap();
+    fs::write(
+        root.join(".fusor/settings.local.json"),
+        r#"{"lead":{"model":"haiku"},"sidekick":{"model":"astra"},"pairEffort":"low"}"#,
+    )
+    .unwrap();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
     let out = env
         .fusor()
@@ -1155,6 +1192,10 @@ fn no_trust_runs_with_no_folder_setting_or_instruction_and_no_sidekick() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(count(&stderr, WITHOUT), 1);
+    assert_eq!(
+        role_rows(&stderr)[0],
+        "Lead Fable 5.2 ~/.claude/settings.json Anthropic API key"
+    );
     for absent in [
         "delegation off",
         "comes from",
@@ -1169,6 +1210,7 @@ fn no_trust_runs_with_no_folder_setting_or_instruction_and_no_sidekick() {
     );
     let requests = env.requests_for("claude-fable-5-2");
     assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["output_config"]["effort"], "medium");
     let system = requests[0]["system"].to_string();
     assert!(system.contains("personal instructions"), "{system}");
     assert!(!system.contains("INJECTION-CANARY"), "{system}");
@@ -2452,6 +2494,51 @@ fn print_mode_stops_on_a_new_rule_and_says_how_to_review_it() {
 }
 
 #[test]
+fn print_mode_accepts_a_changed_model_but_stops_on_a_new_rule_in_either_fusor_file() {
+    for file in [".fusor/settings.json", ".fusor/settings.local.json"] {
+        let env = Env::new();
+        let root = env.repo_path();
+        let trust = record(&env, json!([]));
+        let before = fs::read(&trust).unwrap();
+        env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+        for (name, model) in [("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5")] {
+            set_in_folder(&env, file, "lead", json!({"model":name}));
+            let stderr = print_in(&env, &root, 0);
+            assert_eq!(
+                role_rows(&stderr)[0],
+                format!("Lead {model} {file} Anthropic API key")
+            );
+        }
+        set_in_folder(&env, file, "pairEffort", json!("high"));
+        set_in_folder(&env, file, "profile", json!({"level":"max"}));
+        let stderr = print_in(&env, &root, 0);
+        assert!(
+            stderr.contains(&format!("pairEffort high comes from {file}")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("profile.level max comes from {file}")),
+            "{stderr}"
+        );
+        assert_eq!(env.requests_for("claude-sonnet-5-5").len(), 2);
+
+        set_in_folder(
+            &env,
+            file,
+            "permissions",
+            json!({"allow":["Bash(touch *)"]}),
+        );
+        let stopped = print_in(&env, &root, 3);
+        assert!(
+            stopped.contains("gained rules since you trusted it"),
+            "{stopped}"
+        );
+        assert_eq!(env.requests().len(), 3);
+        assert_eq!(fs::read(trust).unwrap(), before);
+    }
+}
+
+#[test]
 fn print_mode_runs_with_fewer_rules_and_writes_nothing() {
     let env = Env::malicious();
     let file = record(&env, json!([["allow", "Read"], ["mode", "plan"]]));
@@ -2571,4 +2658,511 @@ fn print_mode_in_the_home_directory_names_only_what_works() {
     );
     assert!(env.requests().is_empty());
     assert!(!env.fusor_dir().join("trust.json").exists());
+}
+
+#[test]
+fn print_can_change_openrouter_vendors_and_take_the_sidekick_from_a_flag_file() {
+    let env = Env::git(&[
+        (
+            ".fusor/settings.json",
+            r#"{"lead":{"model":"openrouter:openai/gpt-6-luna"},"sidekick":{"model":"none"}}"#,
+        ),
+        (
+            "override.json",
+            r#"{"sidekick":{"model":"openrouter:anthropic/claude-haiku-5.5"}}"#,
+        ),
+    ]);
+    env.write_fusor_settings(json!({"lead":{"model":"openrouter:anthropic/claude-opus-5.5"}}));
+    let reply = common::openrouter_end_turn("hello", common::openrouter_usage(10, 0, 0, 5, 0));
+    env.script_openrouter(vec![("openai/gpt-6-luna", vec![reply.into()])]);
+    let out = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("OPENROUTER_API_KEY", common::OPENROUTER_TEST_KEY)
+        .args([
+            "-p",
+            PROMPT,
+            "--trust",
+            "--land",
+            "hold",
+            "--settings",
+            "override.json",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(out.stdout, b"hello\n");
+    assert_eq!(
+        role_rows(&stderr),
+        [
+            "Lead GPT-6 Luna .fusor/settings.json OpenAI through OpenRouter API key",
+            "Sidekick Haiku 5.5 --settings override.json Anthropic through OpenRouter API key"
+        ],
+        "{stderr}"
+    );
+    assert_eq!(
+        common::body(&env.openrouter_requests()[0])["model"],
+        "openai/gpt-6-luna"
+    );
+    assert!(env.requests().is_empty());
+    assert!(env.openai_requests().is_empty());
+}
+
+fn role_rows(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .filter_map(|s| s.strip_prefix("fusor: "))
+        .filter(|s| s.starts_with("Lead ") || s.starts_with("Sidekick "))
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn print_uses_the_repository_lead_and_keeps_the_personal_sidekick() {
+    let env = Env::git(&[(
+        ".fusor/settings.json",
+        r#"{"lead":{"model":"astra"},"model":"haiku"}"#,
+    )]);
+    env.write_fusor_settings(
+        json!({"lead":{"model":"opus"}, "sidekick":{"model":"openai:gpt-6-luna"}}),
+    );
+    env.script_openai(vec![
+        common::openai_end_turn("hello", common::openai_usage(10, 0, 5, 0)).into(),
+    ]);
+    env.respond(end_turn("wrong model", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+        .args(["-p", PROMPT, "--trust", "--land", "hold"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(out.stdout, b"hello\n");
+    assert_eq!(
+        common::body(&env.openai_requests()[0])["model"],
+        "gpt-6.3-astra"
+    );
+    assert_eq!(
+        role_rows(&err),
+        [
+            "Lead GPT-6.3 Astra .fusor/settings.json OpenAI API key",
+            "Sidekick GPT-6 Luna ~/.fusor/settings.json OpenAI API key"
+        ],
+        "{err}"
+    );
+}
+
+#[test]
+fn local_models_fall_back_independently_to_shared_then_personal_then_defaults() {
+    let env = Env::git(&[(
+        ".fusor/settings.local.json",
+        r#"{"model":"openai:gpt-6.3-astra","sidekick":{"model":"claude-unpriced"}}"#,
+    )]);
+    let saved = json!({"lead":{"model":"sonnet"},"sidekick":{"model":"opus"}});
+    let unavailable = json!({"lead":{"model":"claude-missing"},"sidekick":{"model":"luna"}});
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    for (shared, personal, lead, sidekick, reasons) in [
+        (
+            json!({"lead":{"model":"haiku"},"sidekick":{"model":"none"}}),
+            saved.clone(),
+            "Lead Haiku 5.5 .fusor/settings.json Anthropic API key",
+            "Sidekick None .fusor/settings.json",
+            2,
+        ),
+        (
+            json!({"lead":{"model":"claude-missing"},"sidekick":{"model":"haiku"}}),
+            saved.clone(),
+            "Lead Sonnet 5.5 ~/.fusor/settings.json Anthropic API key",
+            "Sidekick Haiku 5.5 .fusor/settings.json Anthropic API key",
+            3,
+        ),
+        (
+            unavailable.clone(),
+            saved,
+            "Lead Sonnet 5.5 ~/.fusor/settings.json Anthropic API key",
+            "Sidekick Opus 5.5 ~/.fusor/settings.json Anthropic API key",
+            4,
+        ),
+        (
+            unavailable,
+            json!({}),
+            "Lead Opus 5.5 built-in default Anthropic API key",
+            "Sidekick Haiku 5.5 built-in default Anthropic API key",
+            4,
+        ),
+    ] {
+        fs::write(
+            env.repo_path().join(".fusor/settings.json"),
+            shared.to_string(),
+        )
+        .unwrap();
+        env.write_fusor_settings(personal);
+        let out = env
+            .fusor()
+            .args(["-p", PROMPT, "--trust", "--land", "hold"])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{err}");
+        assert_eq!(role_rows(&err), [lead, sidekick], "{err}");
+        let skips: Vec<_> = err
+            .lines()
+            .filter(|line| line.contains(" from .fusor/"))
+            .collect();
+        assert_eq!(skips.len(), reasons, "{err}");
+        for (index, expected) in [
+            "GPT-6.3 Astra from .fusor/settings.local.json cannot run because \
+             no OpenAI API key was found.",
+            "claude-unpriced from .fusor/settings.local.json has no price.",
+            "claude-missing from .fusor/settings.json has no price.",
+            "GPT-6 Luna from .fusor/settings.json cannot run because no OpenAI API key was found.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                err.matches(expected).count(),
+                usize::from(index < reasons),
+                "{err}"
+            );
+        }
+        if reasons == 2 {
+            assert!(
+                skips[0].ends_with("Using Haiku 5.5 from .fusor/settings.json."),
+                "{err}"
+            );
+            assert!(
+                skips[1].ends_with("Using None from .fusor/settings.json."),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_skipped_choice_is_said_once_before_a_later_launch_error() {
+    let env = Env::git(&[(
+        ".fusor/settings.json",
+        r#"{"lead":{"model":"claude-unpriced"},"sidekick":{"model":"astra"}}"#,
+    )]);
+    let out = env
+        .fusor()
+        .args(["-p", " ", "--trust", "--land", "hold"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    let (before, _) = err
+        .split_once("fusor: no prompt")
+        .unwrap_or_else(|| panic!("{err}"));
+    for reason in [
+        "claude-unpriced from .fusor/settings.json has no price.",
+        "GPT-6.3 Astra from .fusor/settings.json cannot run because no OpenAI API key was found.",
+    ] {
+        assert!(before.contains(reason), "{err}");
+        assert_eq!(err.matches(reason).count(), 1, "{err}");
+    }
+    assert!(role_rows(&err).is_empty() && out.stdout.is_empty());
+}
+
+#[test]
+fn a_solo_sidekick_flag_names_the_flag_in_the_delegation_notice() {
+    let env = Env::git(&[(".fusor/settings.json", r#"{"sidekick":{"model":"luna"}}"#)]);
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args([
+            "-p",
+            PROMPT,
+            "--trust",
+            "--land",
+            "hold",
+            "--sidekick-model",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(role_rows(&err)[1], "Sidekick None --sidekick-model");
+    assert!(
+        err.contains("--sidekick-model none, so the lead works alone."),
+        "{err}"
+    );
+    assert!(!err.contains("sidekick.model is none"), "{err}");
+}
+
+#[test]
+fn an_unavailable_settings_lead_stops_instead_of_using_the_repository_lead() {
+    let env = Env::git(&[
+        (".fusor/settings.json", r#"{"lead":{"model":"opus"}}"#),
+        ("chosen.json", r#"{"lead":{"model":"astra"}}"#),
+    ]);
+    env.respond(end_turn("unexpected", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args([
+            "-p",
+            PROMPT,
+            "--trust",
+            "--no-delegate",
+            "--settings",
+            "chosen.json",
+        ])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("OPENAI_API_KEY"), "{err}");
+    assert!(env.requests().is_empty() && out.stdout.is_empty());
+}
+
+#[test]
+fn a_local_solo_choice_skips_the_shared_sidekick_and_its_key_check() {
+    let env = Env::git(&[
+        (".fusor/settings.json", r#"{"sidekick":{"model":"luna"}}"#),
+        (
+            ".fusor/settings.local.json",
+            r#"{"sidekick":{"model":"none"}}"#,
+        ),
+    ]);
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    let out = env
+        .fusor()
+        .args(["-p", PROMPT, "--trust", "--land", "hold"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert_eq!(
+        role_rows(&err),
+        [
+            "Lead Opus 5.5 built-in default Anthropic API key",
+            "Sidekick None .fusor/settings.local.json"
+        ],
+        "{err}"
+    );
+    assert!(
+        !err.contains("--no-delegate") && !err.contains("Luna"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_report_distinguishes_an_unavailable_local_model_from_the_shared_model_used() {
+    let env = Env::git(&[
+        (
+            ".fusor/settings.local.json",
+            r#"{"lead":{"model":"astra"}}"#,
+        ),
+        (".fusor/settings.json", r#"{"model":"sonnet"}"#),
+    ]);
+    env.write_fusor_settings(json!({"lead":{"model":"haiku"}}));
+    assert!(env.fusor().arg("trust").output().unwrap().status.success());
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    let report = json(&out.stdout);
+    assert_eq!(report["model"], "claude-sonnet-5-5", "{report}");
+    assert_eq!(
+        report["refused_repo_keys"],
+        json!([{"file":env.repo_path().join(".fusor/settings.local.json"),"pointer":"/lead/model"}])
+    );
+    assert_eq!(
+        report["folder_cost_settings"],
+        json!([{"file":env.repo_path().join(".fusor/settings.json"),"setting":"model","value":"sonnet"}])
+    );
+}
+
+const PLAN_UNCHECKED: &str = "not checked: depends on your plan's model list";
+
+fn report_with_astra() -> Env {
+    let env = Env::new();
+    set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "lead",
+        json!({"model":"astra"}),
+    );
+    // A custom OpenAI URL would itself block a plan.
+    env.write_fusor_settings(json!({"lead":{"model":"opus"}, "providers":{}}));
+    assert!(env.fusor().arg("trust").output().unwrap().status.success());
+    env
+}
+
+fn report_sign_in(env: &Env) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let record = json!({
+        "version":1, "issuer":"https://auth.openai.com", "state":"signed_in",
+        "account":{"sub":"fake-sub","email":null}, "clients":{"fake-sub":"fake-client"},
+        "pending_client":null, "plan_usage":true, "notice_shown":false,
+        "tokens":{"access_token":"fake-access", "refresh_token":"fake-refresh",
+            "scope":"chatgpt.tokens.use.direct", "expires_at":"2099-01-01T00:00:00Z",
+            "earliest_refresh_at":"2099-01-01T00:00:00Z", "refresh_issued_at":"2099-01-01T00:00:00Z"}
+    });
+    let file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(env.fusor_dir().join("chatgpt-auth.json"))
+        .unwrap();
+    serde_json::to_writer(file, &record).unwrap();
+}
+
+fn model_report(env: &Env, key: bool) -> (Value, String) {
+    let run = |json: bool| {
+        let mut cmd = env.fusor();
+        cmd.args(["config", "report"]);
+        if key {
+            cmd.env("OPENAI_API_KEY", common::OPENAI_TEST_KEY);
+        }
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        for secret in [
+            common::OPENAI_TEST_KEY,
+            "fake-access",
+            "fake-refresh",
+            "fake-sub",
+        ] {
+            assert!(!text.contains(secret));
+        }
+        text
+    };
+    (json(run(true).as_bytes()), run(false))
+}
+
+#[test]
+fn model_report_leaves_the_repository_choice_unchecked_on_a_plan_even_with_a_spare_key() {
+    let env = report_with_astra();
+    report_sign_in(&env);
+    let record = env.fusor_dir().join("chatgpt-auth.json");
+    let before = fs::read(&record).unwrap();
+    for key in [false, true] {
+        let (report, text) = model_report(&env, key);
+        assert_eq!(report["model"], "openai:gpt-6.3-astra", "{report:#}");
+        assert_eq!(report["model_check"], PLAN_UNCHECKED);
+        assert!(report["model_error"].is_null());
+        assert_eq!(report["refused_repo_keys"], json!([]));
+        assert_eq!(
+            report["folder_cost_settings"],
+            json!([{
+                "setting":"lead.model","value":"astra","file":env.repo_path().join(".fusor/settings.json")
+            }])
+        );
+        assert!(
+            text.contains("openai:gpt-6.3-astra") && text.contains(PLAN_UNCHECKED),
+            "{text}"
+        );
+        assert!(
+            !text.contains("claude-opus") && !text.contains("Refused in repo"),
+            "{text}"
+        );
+        assert_eq!(fs::read(&record).unwrap(), before);
+    }
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn model_report_checks_the_selected_key_without_needing_the_plan_list() {
+    let env = report_with_astra();
+    for signed_in in [false, true] {
+        if signed_in {
+            report_sign_in(&env);
+            env.write_fusor_settings(
+                json!({"lead":{"model":"opus"},"providers":{"openai":{"auth":"apiKey"}}}),
+            );
+        }
+        for key in [false, true] {
+            let (report, text) = model_report(&env, key);
+            let expected = if key {
+                "openai:gpt-6.3-astra"
+            } else {
+                "claude-opus-5-5"
+            };
+            assert_eq!(report["model"], expected, "{report:#}");
+            assert_eq!(
+                report["refused_repo_keys"].as_array().unwrap().is_empty(),
+                key
+            );
+            assert!(report["model_check"].is_null() && !text.contains(PLAN_UNCHECKED));
+            assert!(text.contains(&format!("Model: {expected}")), "{text}");
+        }
+    }
+}
+
+#[test]
+fn model_report_skips_a_locally_blocked_plan_and_an_unpriced_plan_candidate() {
+    let env = report_with_astra();
+    env.write_fusor_settings(
+        json!({"lead":{"model":"opus"},"providers":{"openai":{"auth":"chatgpt"}}}),
+    );
+    // There is no grant. A spare OpenAI key cannot change the selected access.
+    let (report, text) = model_report(&env, true);
+    assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
+    assert_eq!(report["refused_repo_keys"][0]["pointer"], "/lead/model");
+    assert!(!text.contains(PLAN_UNCHECKED));
+    report_sign_in(&env);
+    set_in_folder(
+        &env,
+        ".fusor/settings.local.json",
+        "model",
+        json!("openai:unpriced"),
+    );
+    let (report, text) = model_report(&env, false);
+    assert_eq!(report["model"], "openai:gpt-6.3-astra");
+    assert_eq!(
+        report["refused_repo_keys"],
+        json!([{
+            "pointer":"/model","file":env.repo_path().join(".fusor/settings.local.json")
+        }])
+    );
+    assert_eq!(report["model_check"], PLAN_UNCHECKED);
+    assert!(text.contains(PLAN_UNCHECKED));
+}
+
+#[test]
+fn model_report_does_not_guess_access_when_selection_itself_failed() {
+    let env = report_with_astra();
+    env.write_fusor_settings(
+        json!({"lead":{"model":"opus"},"providers":{"openai":{"auth":"bad"}}}),
+    );
+    let (report, text) = model_report(&env, true);
+    assert!(report["model"].is_null(), "{report:#}");
+    assert!(
+        report["model_error"]
+            .as_str()
+            .unwrap()
+            .contains("providers.openai.auth")
+    );
+    assert_eq!(report["refused_repo_keys"], json!([]));
+    assert_eq!(report["folder_cost_settings"], json!([]));
+    assert!(text.contains("providers.openai.auth") && !text.contains(PLAN_UNCHECKED));
+}
+
+#[test]
+fn model_report_can_reject_a_bad_plan_model_name_offline_even_when_priced() {
+    let env = report_with_astra();
+    report_sign_in(&env);
+    let id = "openai:bad name";
+    set_in_folder(&env, ".fusor/settings.json", "lead", json!({"model":id}));
+    fs::write(
+        env.fusor_dir().join("prices.json"),
+        json!({"models":{id:{"base":{
+            "input":"1","output":"1","cache_read":"1","cache_write_5m":"1","cache_write_1h":"1"
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (report, text) = model_report(&env, true);
+    assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
+    assert_eq!(report["refused_repo_keys"][0]["pointer"], "/lead/model");
+    assert!(!text.contains(PLAN_UNCHECKED));
 }
