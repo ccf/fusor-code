@@ -1718,6 +1718,8 @@ fn drain(rx: &mut mpsc::UnboundedReceiver<LiveEvent>) -> Vec<LiveEvent> {
 
 #[tokio::test]
 async fn live_events_stream_text_then_tool_then_turn_done() {
+    use fusor_agent::{ContextReading, size};
+
     let e = env();
     fs::write(e.root.join("a.txt"), "alpha\n").unwrap();
     let read = json!({"file_path": "a.txt"});
@@ -1731,21 +1733,28 @@ async fn live_events_stream_text_then_tool_then_turn_done() {
         ),
         end("done"),
     ];
-    let (mut s, _b, mut rx) = live_session(&e, script, None);
+    let (mut s, b, mut rx) = live_session(&e, script, None);
     let out = s.run("read a".into(), CancellationToken::new()).await;
     assert_eq!(out, completed("done"));
     let evs = drain(&mut rx);
     let cost = turn_cost(&price(), &usage(10));
+    let measured = LiveEvent::Context(ContextReading {
+        tokens: usage(10).prompt_tokens(),
+        estimated: false,
+    });
+    let requests = b.fake.requests();
+    let growth = size::tokens(size::message_bytes(&requests[1].messages[1..]));
     // No inbox, so the end of the turn ends the run: nothing pauses.
-    assert_eq!(evs.len(), 11, "{evs:#?}");
+    assert_eq!(evs.len(), 14, "{evs:#?}");
     assert_eq!(
-        evs[..6],
+        evs[..7],
         [
             LiveEvent::TextDelta("one\n".into()),
             LiveEvent::TextDelta("two\n".into()),
             LiveEvent::TextDelta("three".into()),
             LiveEvent::BlockDone,
             LiveEvent::BlockDone,
+            measured.clone(),
             LiveEvent::TurnDone {
                 usage: usage(10),
                 cost_usd: cost,
@@ -1753,22 +1762,27 @@ async fn live_events_stream_text_then_tool_then_turn_done() {
         ]
     );
     assert!(
-        matches!(&evs[6], LiveEvent::ToolCall { id, name, input, decision: Decision::Allow, before: None, existing: false }
+        matches!(&evs[7], LiveEvent::ToolCall { id, name, input, decision: Decision::Allow, before: None, existing: false }
             if id == "t1" && name == "Read" && *input == read),
-        "{:?}",
-        evs[6]
-    );
-    assert!(
-        matches!(&evs[7], LiveEvent::ToolResult { id, content, is_error: false }
-            if id == "t1" && content.contains("alpha")),
         "{:?}",
         evs[7]
     );
+    assert!(
+        matches!(&evs[8], LiveEvent::ToolResult { id, content, is_error: false }
+            if id == "t1" && content.contains("alpha")),
+        "{:?}",
+        evs[8]
+    );
     assert_eq!(
-        evs[8..],
+        evs[9..],
         [
+            LiveEvent::Context(ContextReading {
+                tokens: usage(10).prompt_tokens() + growth,
+                estimated: true,
+            }),
             LiveEvent::TextDelta("done".into()),
             LiveEvent::BlockDone,
+            measured,
             LiveEvent::TurnDone {
                 usage: usage(10),
                 cost_usd: cost,

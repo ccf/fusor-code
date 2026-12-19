@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use fusor_agent::{FakeProvider, HeldProvider, ScriptedTurn, SpendMeter};
+use fusor_agent::{FakeProvider, HeldProvider, ScriptedTurn, SpendMeter, size};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::CacheTier::{H1, M5};
 use fusor_protocol::{
@@ -338,6 +338,19 @@ impl Chat<TestBackend> {
         rows(self.term.backend().buffer())[top..].join("\n")
     }
 
+    /// The status row and model picker agree about the size of the next request.
+    pub(crate) fn assert_estimate(&mut self, tokens: u64) {
+        assert_eq!(self.app.ctl.as_ref().unwrap().switch.size(), tokens);
+        let reading = self.app.status.context.unwrap();
+        assert_eq!(reading.tokens, tokens);
+        assert!(reading.estimated);
+        let percent = tokens * 100 / self.app.status.window.unwrap();
+        assert!(
+            self.live_region()
+                .contains(&format!("Context: ~{percent}%"))
+        );
+    }
+
     pub(crate) fn screen(&mut self) -> String {
         let mut all = self.committed().join("\n");
         all.push_str("\n----\n");
@@ -581,6 +594,88 @@ async fn compaction_shows_a_line_when_it_starts_and_ends() {
     assert!(!has(&lines, "SUMMARY TEXT"), "{}", c.screen());
     assert_eq!(fake.requests().len(), 3);
     c.quit().await;
+}
+
+#[tokio::test]
+async fn context_tracks_the_installed_history() {
+    let mut first = end("first").unwrap();
+    first.usage.input = 60_000;
+    let mut summary = end("private summary").unwrap();
+    summary.usage.input = 90_000;
+    let refused = Err(ProviderError {
+        class: fusor_protocol::ErrorClass::Invalid,
+        status: None,
+        message: "summary refused".into(),
+        usage: Some(summary.usage),
+    });
+    let mut rejected = summary.clone();
+    rejected.usage.output = 45_000;
+    for (attempt, installed) in [(Ok(summary), true), (refused, false), (Ok(rejected), false)] {
+        let e = env();
+        let streamed = attempt.is_ok();
+        let held = Arc::new(HeldProvider::new(vec![
+            Ok(first.clone()),
+            attempt,
+            end("ordinary reply"),
+        ]));
+        let mut l = launch(&e, held.clone(), None);
+        l.deps.prices.models.get_mut(MODEL).unwrap().context_window = Some(100_000);
+        l.cfg.compact_at = Some(60_000);
+        l.compact_at = Arc::new(|_| Some(60_000));
+        let mut c = chat_sized(l, 160, 30);
+        c.app.colour_enabled = true;
+        held.release();
+        c.send("hello");
+        c.idle().await;
+        assert!(c.live_region().contains("Context: 60%"));
+        c.send("again");
+        if streamed {
+            held.release();
+        }
+        c.pump_until(|c| {
+            assert_ne!(c.app.status.context.unwrap().tokens, 90_000);
+            c.live_region().contains("ordinary reply")
+        })
+        .await;
+        let req = &held.requests()[2];
+        let expected = if installed {
+            assert_eq!(req.messages.len(), 1);
+            size::tokens(
+                size::prefix_len(&req.system, &req.tools) + size::message_bytes(&req.messages),
+            )
+        } else {
+            assert_eq!(req.messages.len(), 3);
+            first.usage.input + size::tokens(size::message_bytes(&req.messages[1..]))
+        };
+        c.assert_estimate(expected);
+        let percent = format!("~{}%", expected / 1_000);
+        let palette = c.app.palette();
+        let style = if installed {
+            palette.value
+        } else {
+            palette.attention
+        };
+        assert!(
+            c.app.status_lines(160)[0]
+                .spans
+                .iter()
+                .any(|s| s.content == percent && s.style == style)
+        );
+        c.send("/status");
+        assert!(has(
+            &c.committed(),
+            &format!("context {percent} of 100000 tokens")
+        ));
+        held.release();
+        c.idle().await;
+        let measured = c.app.status.context.unwrap();
+        assert_eq!(measured.tokens, 100);
+        assert!(!measured.estimated);
+        assert!(c.live_region().contains("Context: 0%"));
+        c.send("/status");
+        assert!(has(&c.committed(), "context 0% of 100000 tokens"));
+        c.quit().await;
+    }
 }
 
 #[tokio::test]

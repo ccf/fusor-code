@@ -85,6 +85,8 @@ pub struct App {
     pub resume: bool,
     /// The status line's facts: model, context, spend, mode, delegation and sandbox.
     pub status: Status,
+    /// Whether the lead has answered an ordinary request, including before a resume.
+    pub has_answered: bool,
     /// What the slash commands act on, once the session exists.
     pub ctl: Option<Controls>,
     pub picker: Option<models::Picker>,
@@ -171,6 +173,7 @@ impl App {
             quitting: false,
             resume: false,
             status,
+            has_answered: false,
             ctl: None,
             picker: None,
             warning: None,
@@ -795,10 +798,11 @@ impl App {
                 self.transcript
                     .tool_result(&mut self.tools, &id, is_error, content, None);
             }
+            LiveEvent::Context(reading) => self.status.context = Some(reading),
             // This accounts for a model response before its tools execute. Only
             // the end of the person's turn closes a run of tool-only responses.
-            LiveEvent::TurnDone { usage, .. } => {
-                self.status.context = Some(usage.prompt_tokens());
+            LiveEvent::TurnDone { .. } => {
+                self.has_answered = true;
                 self.transcript.attempt_done();
             }
             // "Would stop here": the lead is idle unless a message is already waiting for it.

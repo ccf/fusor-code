@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use fusor_agent::{CreatedSession, FakeProvider, Session};
+use fusor_agent::{CreatedSession, FakeProvider, HeldProvider, Session, size};
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{AgentRole, ContentBlock, Decision, ErrorClass, Role, StopReason, Usage};
 use fusor_secrets::KnownSecrets;
@@ -10,7 +10,7 @@ use fusor_supervisor::reconcile::SessionReconciled;
 use serde_json::{Map, json};
 
 use super::*;
-use crate::tests::{chat, end, env, has, launch, text, turn};
+use crate::tests::{chat, chat_sized, end, env, has, launch, text, turn};
 
 /// A chat that runs one exchange (a Read, then an answer of `answer`) and quits, and the
 /// session's id.
@@ -1188,8 +1188,146 @@ async fn restored_spend_prices_a_failed_attempt_at_its_own_model() {
     );
 }
 
-/// A resumed session's status line goes on from where it was: the spend the log records
-/// (passed in by `fusor`, the sidekicks' too) and the last request's context, not zero.
+async fn stopped_after_result(e: &crate::tests::Env) -> SessionId {
+    let id = one_exchange(e, "done").await;
+    // Replay through the logged result, before it made it into a user message.
+    let stopped = CreatedSession::lead(&e.store, e.store.meta(&id).unwrap()).unwrap();
+    for record in e.store.read_log(&id).unwrap() {
+        e.store.append(stopped.lock(), &record.event).unwrap();
+        if matches!(record.event, LogEvent::ToolResult { .. }) {
+            break;
+        }
+    }
+    *stopped.id()
+}
+
+fn assert_repaired(messages: &[fusor_protocol::Message]) {
+    assert!(matches!(&messages[2].content[0],
+        ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
+            if tool_use_id == "t1" && content.contains("alpha")));
+}
+
+#[tokio::test]
+async fn resume_floor_does_not_trigger_compaction() {
+    let e = env();
+    let id = stopped_after_result(&e).await;
+    let fake = Arc::new(FakeProvider::new(vec![end("next")]));
+    let mut l = resumed(&e, &id, fake.clone(), None);
+    l.cfg.compact_at = Some(20_000);
+    l.compact_at = Arc::new(|_| Some(20_000));
+    l.deps.system = Some(vec![fusor_provider::SystemBlock {
+        text: "x".repeat(90_000),
+        cache: true,
+    }]);
+    let mut c = chat(l);
+    c.draw().unwrap();
+    let floor = c.app.ctl.as_ref().unwrap().switch.size();
+    assert!(floor > 20_000);
+    c.assert_estimate(floor);
+    c.send("continue");
+    c.idle().await;
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+    assert_repaired(&req.messages);
+    assert_eq!(req.messages[3].content, [text("continue")]);
+    assert_eq!(
+        floor,
+        size::tokens(
+            size::prefix_len(&req.system, &req.tools) + size::message_bytes(&req.messages[..3])
+        )
+    );
+    c.quit().await;
+}
+
+#[tokio::test]
+async fn interrupted_compaction_restores_context() {
+    const OTHER: &str = "claude-sonnet-5-5";
+    let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    // Cut off the first answer, the summary after a flush, or the send after installation.
+    for stop in 1..=3 {
+        let e = env();
+        let mut first = end("first").unwrap();
+        first.usage.input = 1_000;
+        let mut summary = end("private summary").unwrap();
+        summary.usage.input = 900_000;
+        let held = Arc::new(HeldProvider::new(vec![
+            Ok(first),
+            Ok(summary),
+            end("second"),
+        ]));
+        let mut l = launch(&e, held.clone(), None);
+        if stop > 1 {
+            let id = stopped_after_result(&e).await;
+            l.deps.session = Some(CreatedSession::reopen(&e.store, &id).unwrap());
+            l.resume = Some(Resumed::default());
+        }
+        l.cfg.compact_at = Some(1_000);
+        let mut c = chat_sized(l, 160, 30);
+        c.send("question");
+        if stop > 1 {
+            held.release();
+            c.idle().await;
+            c.send("again");
+        }
+        if stop == 3 {
+            held.release();
+        }
+        c.pump_until(|c| match stop {
+            1 => c.live_region().contains("first"),
+            2 => has(&c.committed(), "Compacting the conversation") && held.requests().len() == 2,
+            _ => c.live_region().contains("second"),
+        })
+        .await;
+        let reqs = held.requests();
+        if stop > 1 {
+            assert_repaired(&reqs[1].messages);
+        }
+        let req = &reqs[stop - 1];
+        let mut history = req.messages.as_slice();
+        let tokens = if stop == 2 {
+            // Drop the summary instruction.
+            history = &history[..history.len() - 1];
+            let input = reqs[0].messages.len();
+            1_000 + size::tokens(size::message_bytes(&history[input..]))
+        } else {
+            size::tokens(size::prefix_len(&req.system, &req.tools) + size::message_bytes(history))
+        };
+        if stop == 1 {
+            assert!(c.app.status.context.is_none());
+        } else {
+            c.assert_estimate(tokens);
+        }
+        c.app.on_key(esc);
+        c.idle().await;
+        c.assert_estimate(tokens);
+        let id = c.quit().await.id;
+
+        // A new, larger prefix makes every estimate big enough for a warning.
+        let mut l = resumed(&e, &id, Arc::new(FakeProvider::default()), None);
+        l.providers.add_fake(l.deps.provider.clone());
+        let price = l.deps.prices.models[&l.cfg.model.model].clone();
+        l.deps.prices.models.insert(OTHER.into(), price);
+        let system = vec![fusor_provider::SystemBlock {
+            text: "x".repeat(90_000),
+            cache: true,
+        }];
+        let whole =
+            size::tokens(size::prefix_len(&system, &req.tools) + size::message_bytes(history));
+        l.deps.system = Some(system);
+        let mut c = chat_sized(l, 160, 30);
+        c.draw().unwrap();
+        c.assert_estimate(whole);
+        c.send(&format!("/model {OTHER}"));
+        assert_eq!(c.app.warning.is_some(), stop > 1);
+        if c.app.warning.is_some() {
+            c.app.on_key(esc);
+        }
+        c.quit().await;
+    }
+}
+
+/// A resumed session's status line shows the restored spend and rebuilt context.
 #[tokio::test]
 async fn resume_status_goes_on_from_the_log() {
     let e = env();
@@ -1198,7 +1336,15 @@ async fn resume_status_goes_on_from_the_log() {
     l.deps.meter.charge("0.42".parse().unwrap());
     let c = chat(l);
     assert_eq!(c.app.status.spend(), "$0.42");
-    assert_eq!(c.app.status.context, Some(100));
+    let size = c.app.ctl.as_ref().unwrap().switch.size();
+    assert!(size > 100);
+    assert_eq!(
+        c.app.status.context,
+        Some(fusor_agent::ContextReading {
+            tokens: size,
+            estimated: true
+        })
+    );
     // `/cost` and `/stats` read the session's log by its id, which a resume keeps: they
     // cover the whole session.
     assert_eq!(c.app.ctl.as_ref().map(|ctl| *ctl.lock.id()), Some(id));

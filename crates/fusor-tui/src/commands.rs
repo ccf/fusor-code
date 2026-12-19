@@ -318,7 +318,7 @@ pub(crate) fn change_model(app: &mut App, next: ModelRef) {
         return request_change(app, next, Change::Skipped);
     }
     let crosses = Destination::of(&next) != Destination::of(&ctl.model);
-    if crosses || (app.status.context.is_some() && ctl.switch.size() >= 20_000) {
+    if crosses || (app.has_answered && ctl.switch.size() >= 20_000) {
         // Refuse before asking. Launch retains the client for the answer.
         if let Err(e) = ctl.lead_provider(next.provider) {
             return refuse(app, e);

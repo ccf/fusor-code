@@ -2766,6 +2766,112 @@ async fn after_a_compaction_the_whole_request_is_estimated() {
 }
 
 #[tokio::test]
+async fn resume_floor_does_not_trigger_compaction() {
+    use CompactionReason::{Overflow, Threshold};
+
+    let tail = [
+        end("first").unwrap().message,
+        Message {
+            role: Role::User,
+            content: vec![text("next")],
+        },
+    ];
+    let growth = size::tokens(size::message_bytes(&tail));
+    let compact = || summary("SUMMARY", 2 * AT, 10);
+    for (expected, script) in [
+        (None, vec![end("done")]),
+        (
+            Some((Overflow, 1)),
+            vec![err(ErrorClass::ContextOverflow), compact(), end("done")],
+        ),
+        (Some((Threshold, 3)), vec![compact(), end("done")]),
+    ] {
+        let e = env();
+        // The first request alone estimates above AT. With the next input the measured
+        // prompt plus growth is one token below AT, or exactly AT in the threshold case.
+        let prompt = AT - growth - u64::from(expected != Some((Threshold, 3)));
+        let (mut s, first) = session(&e, vec![summary("first", prompt, 10)], Opts::default());
+        assert_eq!(
+            s.run("x".repeat(6_000), CancellationToken::new()).await,
+            completed("first")
+        );
+        let fake = Arc::new(FakeProvider::new(script));
+        let mut s = resume(&e, s, fake.clone());
+        let req = &first.requests()[0];
+        let whole = size::tokens(
+            prefix_bytes(req).len()
+                + size::message_bytes(&req.messages)
+                + size::message_bytes(&tail[..1]),
+        );
+        assert!(whole > AT);
+        assert_eq!(s.model_switch().size(), whole);
+        assert_eq!(
+            s.run("next".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        let reqs = fake.requests();
+        assert_eq!(reqs[0].messages[1..3], tail);
+        assert_eq!(started(&events(&e.store, s.id())), expected.as_slice());
+        match expected {
+            None => assert_eq!(reqs.len(), 1),
+            Some((Overflow, _)) => {
+                assert_eq!(reqs[1].messages, [req.messages[0].clone(), instruction()]);
+                assert_eq!(reqs[2].messages[1..], tail);
+            }
+            Some(_) => {
+                assert_eq!(reqs[0].messages.last(), Some(&instruction()));
+                assert_eq!(reqs[1].messages.len(), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn threshold_counts_a_large_result() {
+    async fn run(e: &Env, limit: Option<u64>, compacts: bool) -> u64 {
+        let mut script = vec![read("r", "big.txt", 100)];
+        if compacts {
+            script.push(summary("SUMMARY", 2 * AT, 10));
+        }
+        script.push(end("done"));
+        let (mut s, fake) = session(
+            e,
+            script,
+            Opts {
+                compact_at: limit,
+                ..Opts::default()
+            },
+        );
+        // Even a first prompt larger than the threshold must go through as is.
+        assert_eq!(
+            s.run("x".repeat(60_000), CancellationToken::new()).await,
+            completed("done")
+        );
+        let reqs = fake.requests();
+        assert_eq!(reqs[0].messages.len(), 1);
+        let starts = started(&events(&e.store, s.id()));
+        if compacts {
+            assert_eq!(starts, [(CompactionReason::Threshold, 3)]);
+            assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+            assert_eq!(reqs[2].messages.len(), 1);
+        } else {
+            assert!(starts.is_empty());
+            assert_eq!(reqs[1].messages.len(), 3);
+        }
+        100 + size::tokens(size::message_bytes(&reqs[1].messages[1..3]))
+    }
+
+    let e = env();
+    fs::write(e.root.join("big.txt"), "line of text\n".repeat(500)).unwrap();
+    // Measure the actual Read framing with automatic compaction disabled.
+    let count = run(&e, compact_at(Some(AT), false, None), false).await;
+    assert!(count > AT);
+    run(&e, compact_at(None, true, None), false).await;
+    run(&e, Some(count + 1), false).await;
+    run(&e, Some(count), true).await;
+}
+
+#[tokio::test]
 async fn compaction_replaces_history_and_requests_rebuild() {
     let e = env();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2906,6 +3012,48 @@ async fn failed_summary_keeps_history() {
 }
 
 #[tokio::test]
+async fn an_overflowing_summary_leaves_threshold_compaction_enabled() {
+    use CompactionReason::{Overflow, Threshold};
+
+    let e = env();
+    fs::write(e.root.join("big.txt"), "line of text\n".repeat(500)).unwrap();
+    let script = vec![
+        read("r1", "big.txt", 100),
+        err(ErrorClass::ContextOverflow), // Whole-history summary.
+        err(ErrorClass::ContextOverflow), // Ordinary request.
+        summary("RECOVERED", AT, 10),
+        read("r2", "f.txt", 2 * AT),
+        summary("SHORTER", 2 * AT, 10),
+        end("done"),
+    ];
+    let (mut s, fake) = session(&e, script, Opts::default());
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    let log = events(&e.store, s.id());
+    assert_eq!(
+        started(&log),
+        [(Threshold, 3), (Overflow, 1), (Threshold, 5)]
+    );
+    assert_eq!(outcome, completed("done"));
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 7);
+    assert_eq!(reqs[1].messages[..3], reqs[2].messages);
+    assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+    assert_eq!(
+        reqs[3].messages,
+        [reqs[0].messages[0].clone(), instruction()]
+    );
+    assert_eq!(reqs[4].messages[1..], reqs[2].messages[1..]);
+    assert_eq!(reqs[5].messages.last(), Some(&instruction()));
+    assert_eq!(
+        replaced(&log),
+        [
+            (1, reqs[4].messages[0].clone()),
+            (5, reqs[6].messages[0].clone())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn retryable_summary_failure_tries_again_at_the_next_safe_point() {
     // A rate limit, an overload or a dropped connection fails this cycle's one attempt and
     // keeps the history, but the next safe point past the threshold tries again.
@@ -2972,6 +3120,120 @@ async fn non_shrinking_summary_keeps_history() {
     let ev = events(&e.store, s.id());
     assert_eq!(started(&ev).len(), 1);
     assert!(replaced(&ev).is_empty());
+}
+
+#[tokio::test]
+async fn an_unanswered_paused_call_prevents_compaction_but_allows_ordinary_requests() {
+    let e = env();
+    let script = vec![
+        turn(
+            vec![tool_use("r", "Read", json!({"file_path": "f.txt"}))],
+            StopReason::PauseTurn,
+            usage(2 * AT, 10),
+        ),
+        turn(vec![text("one")], StopReason::EndTurn, usage(2 * AT, 10)),
+        turn(vec![text("two")], StopReason::EndTurn, usage(2 * AT, 10)),
+    ];
+    let (mut s, fake) = session(
+        &e,
+        script,
+        Opts {
+            inbox: Some(Arc::new(TwoTurns::default())),
+            ..Opts::default()
+        },
+    );
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(outcome, completed("two"));
+    assert_eq!(reqs[2].messages[..2], reqs[1].messages);
+    assert_eq!(reqs[2].messages[2].content, [text("one")]);
+    assert_eq!(reqs[2].messages[3].content, [text("next")]);
+
+    // The old exchange is still in history after reopening.
+    let next = Arc::new(FakeProvider::new(vec![end("three")]));
+    let mut s = resume(&e, s, next.clone());
+    assert_eq!(
+        s.run("again".into(), CancellationToken::new()).await,
+        completed("three")
+    );
+    let log = events(&e.store, s.id());
+    assert!(started(&log).is_empty());
+    assert!(replaced(&log).is_empty());
+    assert!(!log.iter().any(|e| matches!(e, LogEvent::ToolResult { .. })));
+    let resumed = next.requests();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].messages[..4], reqs[2].messages);
+    assert_eq!(
+        rebuild_requests(&e.store, s.id()).unwrap(),
+        [reqs, resumed].concat()
+    );
+}
+
+#[tokio::test]
+async fn overflow_keeps_the_whole_paused_exchange() {
+    for pauses in [1, 2] {
+        let e = env();
+        let mut script = vec![turn(
+            vec![tool_use("r", "Read", json!({"file_path": "f.txt"}))],
+            StopReason::PauseTurn,
+            usage(AT, 10),
+        )];
+        if pauses == 2 {
+            script.push(turn(
+                vec![text("still going")],
+                StopReason::PauseTurn,
+                usage(AT, 10),
+            ));
+        }
+        script.extend([
+            err(ErrorClass::ContextOverflow),
+            summary("SUMMARY", AT, 10),
+            end("done"),
+        ]);
+        let (mut s, fake) = session(&e, script, Opts::default());
+        let outcome = s.run("go".into(), CancellationToken::new()).await;
+        let reqs = fake.requests();
+        let log = events(&e.store, s.id());
+        if pauses == 1 {
+            assert_eq!(outcome, completed("done"));
+            assert_eq!(started(&log), [(CompactionReason::Overflow, 1)]);
+            assert_eq!(
+                reqs[2].messages,
+                [reqs[0].messages[0].clone(), instruction()]
+            );
+            assert_eq!(reqs[3].messages[1..], reqs[1].messages[1..]);
+            assert_eq!(reqs[3].origins[1..], reqs[1].origins[1..]);
+        } else {
+            assert_eq!(
+                outcome,
+                TurnOutcome::Failed {
+                    class: ErrorClass::ContextOverflow
+                }
+            );
+            assert!(started(&log).is_empty());
+            assert_eq!(reqs.len(), 3);
+            assert_eq!(reqs[2].messages[..2], reqs[1].messages);
+        }
+        assert!(!log.iter().any(|e| matches!(e, LogEvent::ToolResult { .. })));
+        // Stopping here leaves a call in an earlier reply. Repair the complete
+        // run on resume, before considering a new boundary.
+        let mut script = vec![end("done")];
+        if pauses == 2 {
+            script.insert(0, summary("fresh", AT, 10));
+        }
+        let next = Arc::new(FakeProvider::new(script));
+        let mut s = resume(&e, s, next.clone());
+        assert_eq!(
+            s.run("again".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        let requests = next.requests();
+        let repair = &requests[0].messages[3];
+        assert!(
+            matches!(&repair.content[..], [ContentBlock::ToolResult { tool_use_id, is_error: true, .. }] if tool_use_id == "r")
+        );
+    }
 }
 
 #[tokio::test]
@@ -3482,4 +3744,183 @@ async fn a_summary_has_no_origin_and_its_request_carries_the_origins_it_summaris
         texts(&reqs[3].messages[0])[0],
         "<fusor_summary>\nSUMMARY\n</fusor_summary>"
     );
+}
+
+#[tokio::test]
+async fn blocking_summary_round_trips() {
+    use CompactionReason::{Overflow, Requested, Threshold};
+
+    for (reason, cut) in [(Threshold, 4), (Requested, 4), (Overflow, 1)] {
+        let e = env();
+        fs::create_dir(e.root.join("sub")).unwrap();
+        fs::write(e.root.join("sub/CLAUDE.md"), "Use tabs.").unwrap();
+        fs::write(e.root.join("sub/f.txt"), "content").unwrap();
+        let mut script = vec![read("r1", "sub/f.txt", 2 * AT)];
+        if reason == Overflow {
+            script.push(err(ErrorClass::ContextOverflow));
+        }
+        script.extend([summary(" SUMMARY ", 3 * AT, 20), end("done")]);
+        let (mut s, fake) = session(
+            &e,
+            script,
+            Opts {
+                compact_at: (reason == Threshold).then_some(AT),
+                after_first: (reason == Requested).then(|| SwitchRequest {
+                    compact_always: true,
+                    ..change(OTHER, None)
+                }),
+                on_demand: Some(on_demand(&e)),
+                ..Opts::default()
+            },
+        );
+        assert_eq!(
+            s.run("go".into(), CancellationToken::new()).await,
+            completed("done")
+        );
+        let log = events(&e.store, s.id());
+        assert_eq!(started(&log), [(reason, cut)]);
+        let mut sent = fake.requests();
+        let refused = (reason == Overflow).then(|| sent.remove(1));
+        let [first, summary, next] = sent.as_slice() else {
+            panic!("expected three successful calls for {reason:?}");
+        };
+        let origin = Some(Destination::of(&model(MODEL)));
+        let history = refused.as_ref().unwrap_or(summary);
+        assert_eq!(history.origins[..4], [None, origin, None, None]);
+        assert_eq!(history.messages[0], first.messages[0]);
+        assert!(has_result(&history.messages[2]));
+        let body = texts(&history.messages[3])[0];
+        assert!(body.contains("Use tabs."));
+        let mut expected = first.clone();
+        expected.messages = history.messages[..cut as usize].to_vec();
+        expected.origins = history.origins[..cut as usize].to_vec();
+        expected.messages.push(instruction());
+        expected.origins.push(None);
+        assert_eq!(*summary, expected);
+        assert_eq!(replaced(&log), [(cut, next.messages[0].clone())]);
+        assert_eq!(next.origins[0], None);
+        let mut blocks = vec!["<fusor_summary>\nSUMMARY\n</fusor_summary>"];
+        if reason == Overflow {
+            assert_eq!(next.messages[1..], history.messages[1..]);
+            assert_eq!(next.origins[1..], history.origins[1..]);
+        } else {
+            assert_eq!(next.messages.len(), 1);
+            blocks.push(body);
+        }
+        blocks.push("Continue from here.");
+        assert_eq!(texts(&next.messages[0]), blocks);
+        let last = if reason == Requested { OTHER } else { MODEL };
+        assert_eq!(next.model, last);
+        let rates = prices().models;
+        let spend = turn_cost(&rates[MODEL], &usage(2 * AT, 10))
+            + turn_cost(&rates[MODEL], &usage(3 * AT, 20))
+            + turn_cost(&rates[last], &usage(100, 10));
+        assert_eq!(s.spend_usd(), spend);
+        assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
+        assert_eq!(resume(&e, s, fake).spend_usd(), spend);
+    }
+}
+
+#[tokio::test]
+async fn late_interrupt_installs_the_threshold_summary() {
+    late_summary_interrupt(CompactionReason::Threshold, 3).await;
+}
+
+#[tokio::test]
+async fn late_interrupt_installs_the_overflow_summary() {
+    late_summary_interrupt(CompactionReason::Overflow, 1).await;
+}
+
+async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
+    struct InterruptOnDone(Arc<FakeProvider>, Arc<TurnInterrupt>);
+
+    #[async_trait]
+    impl Provider for InterruptOnDone {
+        fn id(&self) -> ProviderId {
+            self.0.id()
+        }
+
+        async fn stream(
+            &self,
+            req: &ModelRequest,
+        ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
+            use futures::StreamExt;
+            let stream = self.0.stream(req).await?;
+            let interrupt = self.1.clone();
+            Ok(stream
+                .inspect(move |event| {
+                    // Only the first summary reports this prompt size. Esc fires in
+                    // the poll that returns its final event, never on the next turn.
+                    if matches!(event, Ok(StreamEvent::Done { usage, .. }) if usage.input == 3 * AT)
+                    {
+                        interrupt.fire();
+                    }
+                })
+                .boxed())
+        }
+    }
+
+    let e = env();
+    let overflow = reason == CompactionReason::Overflow;
+    let mut script = vec![read("r1", "f.txt", 2 * AT)];
+    if overflow {
+        script.push(err(ErrorClass::ContextOverflow));
+    }
+    script.extend([summary("SUMMARY", 3 * AT, 20), end("done")]);
+    let fake = Arc::new(FakeProvider::new(script));
+    let interrupt = Arc::new(TurnInterrupt::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut s = session_on(
+        &e,
+        Arc::new(InterruptOnDone(fake.clone(), interrupt.clone())),
+        Opts {
+            compact_at: (!overflow).then_some(AT),
+            interrupt: Some(interrupt),
+            live: Some(tx),
+            inbox: Some(Arc::new(AtSafePoint::default())),
+            ..Opts::default()
+        },
+    );
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    let log = events(&e.store, s.id());
+    assert_eq!(started(&log), [(reason, cut)]);
+    assert!(log.windows(4).any(|w| matches!(w, [
+        LogEvent::CompactionStarted { .. },
+        LogEvent::ModelTurn { usage: billed, .. },
+        LogEvent::HistoryReplaced { .. },
+        LogEvent::HistoryMessage { message, .. },
+    ] if *billed == usage(3 * AT, 20) && texts(message) == ["go on"])));
+    let notices: Vec<_> = live_events(&mut rx)
+        .into_iter()
+        .filter(|event| {
+            matches!(
+                event,
+                LiveEvent::CompactionDone { .. } | LiveEvent::Paused(Pause::Interrupted)
+            )
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            LiveEvent::CompactionDone { accepted: true },
+            LiveEvent::Paused(Pause::Interrupted),
+        ]
+    );
+    assert_eq!(outcome, completed("done"));
+    let mut sent = fake.requests();
+    if overflow {
+        let refused = sent.remove(1);
+        assert_eq!(sent[2].messages[1..3], refused.messages[1..]);
+    }
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1].messages.last(), Some(&instruction()));
+    assert_eq!(replaced(&log), [(cut, sent[2].messages[0].clone())]);
+    assert_eq!(texts(sent[2].messages.last().unwrap()), ["go on"]);
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
+    let price = &prices().models[MODEL];
+    let spend = turn_cost(price, &usage(2 * AT, 10))
+        + turn_cost(price, &usage(3 * AT, 20))
+        + turn_cost(price, &usage(100, 10));
+    assert_eq!(s.spend_usd(), spend);
+    assert_eq!(resume(&e, s, fake).spend_usd(), spend);
 }
