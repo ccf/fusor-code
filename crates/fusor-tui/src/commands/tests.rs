@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use fusor_agent::{FakeProvider, LiveEvent, ScriptedTurn, SpendMeter, SwitchDrop};
+use fusor_agent::{ContextReading, FakeProvider, LiveEvent, ScriptedTurn, SpendMeter, SwitchDrop};
 use fusor_policy::PermissionMode;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::{
@@ -132,7 +132,10 @@ fn status_line_shows_mode_spend_and_sandbox_off() {
         model: "claude-opus-5-5".into(),
         effort: "medium".into(),
         window: Some(1_000),
-        context: Some(250),
+        context: Some(ContextReading {
+            tokens: 250,
+            estimated: false,
+        }),
         meter: Some(meter),
         mode: PermissionMode::AcceptEdits,
         delegating: true,

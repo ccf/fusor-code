@@ -16,7 +16,7 @@ pub use approval::{Answer, Answered, ApprovalRequest, Approver, Asker, ChannelAp
 pub use compact::{COMPACT_INSTRUCTION, Compactor, compact_at};
 pub use fake::{FakeProvider, HeldProvider, ScriptedTurn};
 pub use inbox::{Inbox, LeadEvent, Pause, SafePoint, TurnInterrupt};
-pub use live::{LiveEvent, SwitchDrop};
+pub use live::{ContextReading, LiveEvent, SwitchDrop};
 pub use meter::SpendMeter;
 pub use prompt::{
     DELEGATION_PROMPT, SIDEKICK_PROMPT, env_facts, lead_system_prompt, sidekick_system,

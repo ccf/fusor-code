@@ -5,6 +5,12 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Fixed
+
+- The status row and `/status` show the conversation's context use after compaction
+  and on resume. A `~` marks estimates until the next answer. Automatic compaction
+  starts when new messages, including tool results, bring context use to the threshold.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

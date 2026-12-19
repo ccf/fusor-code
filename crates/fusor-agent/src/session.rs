@@ -43,7 +43,7 @@ use tokio_util::sync::CancellationToken;
 use crate::approval::{Answer, ApprovalRequest, Approver, Asker};
 use crate::compact::{CONTINUE, Compactor, instruction};
 use crate::inbox::{Inbox, LeadEvent, Pause, TurnInterrupt};
-use crate::live::{LiveEvent, SwitchDrop};
+use crate::live::{ContextReading, LiveEvent, SwitchDrop};
 use crate::meter::SpendMeter;
 use crate::prompt::{env_facts, instruction_text, lead_system_prompt};
 use crate::rebuild::{Replay, replace_history};
@@ -568,6 +568,7 @@ pub struct Session {
     /// Whether `run` has been called.
     ran: bool,
     compactor: Option<Arc<dyn Compactor>>,
+    context: Option<ContextReading>,
     /// The prompt tokens of the last ordinary turn, which compaction resets.
     prompt_tokens: u64,
     /// How many messages the last ordinary request that succeeded carried: what an overflow
@@ -778,6 +779,7 @@ impl Session {
             turns: replay.turns,
             ran: false,
             compactor: deps.compactor,
+            context: None,
             prompt_tokens: replay.prompt_tokens,
             last_ok: replay.last_ok,
             prefix_unmeasured: resumed,
@@ -819,23 +821,29 @@ impl Session {
             )?;
         }
         session.publish_size();
+        if resumed {
+            session.estimate_context();
+        }
         Ok(session)
+    }
+
+    /// The last successful input plus everything added since, including its answer.
+    fn prompt_with_growth(&self) -> u64 {
+        let bytes = size::message_bytes(&self.history[self.last_ok..]);
+        self.prompt_tokens.saturating_add(size::tokens(bytes))
     }
 
     /// The last reported prompt covers everything before `last_ok`, including the prefix.
     /// After a resume that prefix may have grown, so until a request of this session's own
     /// succeeds the size is at least the estimate of the whole request.
     fn history_size(&self) -> u64 {
-        let bytes = size::message_bytes(&self.history[self.last_ok..]);
         let whole = || size::tokens(self.prefix_len + size::message_bytes(&self.history));
         if self.last_ok == 0 {
-            size::tokens(self.prefix_len + bytes)
+            whole()
         } else if self.prefix_unmeasured {
-            self.prompt_tokens
-                .saturating_add(size::tokens(bytes))
-                .max(whole())
+            self.prompt_with_growth().max(whole())
         } else {
-            self.prompt_tokens.saturating_add(size::tokens(bytes))
+            self.prompt_with_growth()
         }
     }
 
@@ -843,6 +851,29 @@ impl Session {
         self.switch
             .size
             .store(self.history_size(), Ordering::Relaxed);
+    }
+
+    /// The initial display is empty on a fresh session and estimated after resume repair.
+    pub fn context(&self) -> Option<ContextReading> {
+        self.context
+    }
+
+    /// Whether this session has ever received an ordinary answer, including before resume.
+    pub fn has_answered(&self) -> bool {
+        self.turns > 0
+    }
+
+    fn set_context(&mut self, reading: ContextReading) {
+        self.context = Some(reading);
+        self.show(LiveEvent::Context(reading));
+    }
+
+    fn estimate_context(&mut self) {
+        // Every history change publishes history_size() to the picker.
+        self.set_context(ContextReading {
+            tokens: self.switch.size(),
+            estimated: true,
+        });
     }
 
     /// What on-demand instruction loading skipped or could not read since the last call;
@@ -1126,6 +1157,9 @@ impl Session {
                 class: ErrorClass::Invalid,
             };
         }
+        if outcome == TurnOutcome::Interrupted {
+            self.estimate_context();
+        }
         let groups = self.groups.clone();
         // Closed, not only emptied: a command still being spawned is killed when it registers
         // (Ruling S32).
@@ -1203,7 +1237,6 @@ impl Session {
                     return Ok(o);
                 }
             }
-            let resent = std::mem::take(&mut resend);
             if self.meter.exhausted() {
                 match self
                     .pause(Pause::BudgetReached, TurnOutcome::BudgetReached, cancel)
@@ -1214,17 +1247,22 @@ impl Session {
                     None => continue,
                 }
             }
+            let resent = std::mem::take(&mut resend);
             self.flush()?;
+            if self.context.is_some() {
+                self.estimate_context();
+            }
             self.apply_pending_key();
             if self.switch_before_request(resent).await?.is_break() {
                 continue;
             }
             if !resent
                 && !self.compact_failed
+                && self.last_ok > 0
                 && self
                     .cfg
                     .compact_at
-                    .is_some_and(|at| self.prompt_tokens >= at)
+                    .is_some_and(|at| self.prompt_with_growth() >= at)
                 && self
                     .compact(CompactionReason::Threshold, self.history.len())
                     .await?
@@ -1238,17 +1276,11 @@ impl Session {
                 tracing::error!(error = %e, "ending the session");
                 return Ok(stopped_by(e.class));
             }
-            let req = ModelRequest {
-                model: self.cfg.model.model.clone(),
-                system: self.system.clone(),
-                messages: self.history.clone(),
-                origins: self.origins.clone(),
-                tools: self.specs.clone(),
-                max_tokens: self.cfg.max_tokens,
-                effort: self.cfg.effort,
-                cache_intent: self.cfg.cache_intent,
-                session_key: Some(self.id().to_string()),
-            };
+            if !complete_rounds(&self.history, resent) {
+                tracing::error!("incomplete tool round in the request; ending the session");
+                return Ok(stopped_by(ErrorClass::Invalid));
+            }
+            let req = self.request(self.history.len());
             let started = self.clock.now();
             // Each failed attempt is logged and its billed usage charged here, once; the
             // error `with_retries` finally returns is one of them and is not charged again.
@@ -1265,6 +1297,7 @@ impl Session {
             let failed: Mutex<Option<ErrorClass>> = Mutex::new(None);
             let turn = self.turn.clone();
             self.apply_pending_key();
+            let provider_id = self.provider.id();
             let access = self.provider.access();
             let sent = {
                 let (store, lock, price, spend, meter, scanner, live) = (
@@ -1276,11 +1309,7 @@ impl Session {
                     &self.scanner,
                     self.live.as_ref(),
                 );
-                let (retry, clock, provider_id) = (
-                    &self.cfg.retry,
-                    self.clock.as_ref(),
-                    self.cfg.model.provider,
-                );
+                let (retry, clock) = (&self.cfg.retry, self.clock.as_ref());
                 let on_attempt = |e: &ProviderError, attempt: u32| {
                     // Not a provider error: the gate below refused to send.
                     if gated.load(Ordering::Relaxed) {
@@ -1397,7 +1426,10 @@ impl Session {
                 (_, Some(Halt::Log(e))) => return Err(e),
                 (Ok(t), Some(Halt::Budget)) => t,
                 // The budget check above stops the run, or waits for a raise.
-                (Err(_), Some(Halt::Budget)) => continue,
+                (Err(_), Some(Halt::Budget)) => {
+                    resend = resent;
+                    continue;
+                }
                 // Let the supervisor release the slot while we keep the child session
                 // and the exact history of the failed request.
                 (Err(e), None)
@@ -1489,7 +1521,7 @@ impl Session {
             self.prefix_unmeasured = false;
             self.overflowed = false;
             self.trial = None;
-            let request = self.request_meta(&req, access)?;
+            let request = self.request_meta(&req, provider_id, access)?;
             self.history.push(message.clone());
             self.origins.push(Some(Destination::of(&self.cfg.model)));
             self.publish_size();
@@ -1503,6 +1535,10 @@ impl Session {
                 duration_ms,
                 billing,
             })?;
+            self.set_context(ContextReading {
+                tokens: self.prompt_tokens,
+                estimated: false,
+            });
             self.show(LiveEvent::TurnDone {
                 usage,
                 cost_usd: cost,
@@ -1582,6 +1618,9 @@ impl Session {
         stop: TurnOutcome,
         cancel: &CancellationToken,
     ) -> Option<TurnOutcome> {
+        if !matches!(why, Pause::EndTurn | Pause::Reported(_)) {
+            self.estimate_context();
+        }
         let Some(inbox) = self.inbox.clone() else {
             return Some(stop);
         };
@@ -1712,80 +1751,96 @@ impl Session {
         charge_attempt(access, &self.price, usage, &mut self.spend, &self.meter)
     }
 
-    /// Summarizes the first `n` history messages in one model turn on the session's own
-    /// provider, system blocks and tools (Ruling P11), and on acceptance replaces them with
-    /// one user message: the summary, the compactor's blocks, the on-demand instructions
-    /// placed within those messages and "Continue from here." The messages after them stay as they are.
-    ///
-    /// The turn is logged and charged like any other, but neither the instruction nor the
-    /// reply joins the history. The summary is accepted only if the reply is text with no
-    /// tool call and its output is under half its prompt, and the compactor's blocks build.
-    /// A failure keeps the history and stops threshold compaction for the session, unless
-    /// a person requested the summary or the request failed with a retryable error (a rate
-    /// limit, an overload or a dropped connection). Each cycle makes one attempt.
-    /// A plan stop leaves compaction enabled. The turn's signal, which
-    /// the run's cancel and the person's interrupt both fire, ends it unfinished.
-    async fn compact(
-        &mut self,
-        reason: CompactionReason,
-        n: usize,
-    ) -> Result<Compacted, StoreError> {
-        if self.meter.exhausted() {
-            return Ok(Compacted::Rejected);
-        }
-        // No summary is asked for either. The next request ends the session.
-        if let Err(e) = attributed(self.history.len(), self.origins.len()) {
-            tracing::error!(error = %e, "compaction rejected");
-            return Ok(Compacted::Rejected);
-        }
-        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        self.log(&LogEvent::CompactionStarted {
-            reason,
-            messages: count(n),
-        })?;
-        self.show(LiveEvent::CompactionStarted { reason });
-        let mut messages = self.history[..n].to_vec();
-        messages.push(instruction());
-        let mut origins = self.origins[..n].to_vec();
-        origins.push(None);
-        let req = ModelRequest {
+    /// The same owned prefix, settings and cache key for either kind of request.
+    fn request(&self, n: usize) -> ModelRequest {
+        ModelRequest {
             model: self.cfg.model.model.clone(),
             system: self.system.clone(),
-            messages,
-            origins,
+            messages: self.history[..n].to_vec(),
+            origins: self.origins[..n].to_vec(),
             tools: self.specs.clone(),
             max_tokens: self.cfg.max_tokens,
             effort: self.cfg.effort,
             cache_intent: self.cfg.cache_intent,
             session_key: Some(self.id().to_string()),
+        }
+    }
+
+    /// Both the summarized prefix and the input that will keep its tail must be safe.
+    fn can_compact(&self, n: usize) -> bool {
+        self.outbox.is_empty()
+            && self.pending_system.is_empty()
+            && self.history.len() == self.origins.len()
+            && safe_cut(&self.history, n)
+    }
+
+    /// One blocking attempt. Only a persistent failure of automatic compaction
+    /// suppresses further threshold attempts.
+    async fn compact(
+        &mut self,
+        reason: CompactionReason,
+        n: usize,
+    ) -> Result<Compacted, StoreError> {
+        if self.meter.exhausted() || !self.can_compact(n) {
+            return Ok(Compacted::Rejected);
+        }
+        let (outcome, transient) = match self.prepare(reason, n).await? {
+            Preparation::Ready(summary) => (self.install(summary)?, false),
+            Preparation::Rejected { transient } => (Compacted::Rejected, transient),
+            Preparation::Interrupted => (Compacted::Interrupted, false),
+            Preparation::PlanStopped(class) => (Compacted::PlanStopped(class), false),
         };
-        let started = self.clock.now();
-        let turn = self.turn.clone();
+        if outcome == Compacted::Rejected && !transient && reason != CompactionReason::Requested {
+            self.compact_failed = true;
+        }
+        if outcome != Compacted::Accepted {
+            self.estimate_context();
+        }
+        self.show(LiveEvent::CompactionDone {
+            accepted: outcome == Compacted::Accepted,
+        });
+        Ok(outcome)
+    }
+
+    /// Charge and log the private attempt even if the answer is unusable. Nothing
+    /// from the summary joins ordinary history or changes its measurement here.
+    async fn prepare(
+        &mut self,
+        reason: CompactionReason,
+        n: usize,
+    ) -> Result<Preparation, StoreError> {
         self.apply_pending_key();
-        let access = self.provider.access();
-        // Not shown live: the summary is not the model's answer to anyone.
+        let provider = self.provider.clone();
+        let access = provider.access();
+        let model = self.cfg.model.clone();
+        let price = &self.price;
+        let mut req = self.request(n);
+        req.messages.push(instruction());
+        req.origins.push(None);
+        self.log(&LogEvent::CompactionStarted {
+            reason,
+            messages: u32::try_from(n).unwrap_or(u32::MAX),
+        })?;
+        self.show(LiveEvent::CompactionStarted { reason });
+        let started = self.clock.now();
         let sent = tokio::select! {
             biased;
-            _ = turn.cancelled() => {
-                self.show(LiveEvent::CompactionDone { accepted: false });
-                return Ok(Compacted::Interrupted);
-            }
-            r = stream_turn(self.provider.as_ref(), &req, None) => r,
+            _ = self.turn.cancelled() => return Ok(Preparation::Interrupted),
+            r = stream_turn(provider.as_ref(), &req, None) => r,
         };
-        // Whether the attempt failed with an error a later attempt may not meet: a rate
-        // limit, an overload or a dropped connection.
-        let mut transient = false;
-        let summary = match sent {
+        match sent {
             Err(e) => {
-                transient = matches!(
-                    retry_action(&e.class),
-                    RetryAction::Backoff | RetryAction::WaitFor(_)
+                let (_, billing) = charge_attempt(
+                    access,
+                    price,
+                    e.usage.as_ref(),
+                    &mut self.spend,
+                    &self.meter,
                 );
-                let (_, billing) = self.charge(access, e.usage.as_ref());
                 self.log(&LogEvent::ProviderError {
                     class: e.class.clone(),
                     attempt: 1,
-                    model: Some(self.cfg.model.clone()),
+                    model: Some(model),
                     usage: e.usage,
                     message: Some(
                         self.scanner
@@ -1798,16 +1853,21 @@ impl Session {
                     billing,
                 })?;
                 if matches!(e.class, ErrorClass::SignInEnded | ErrorClass::PlanLimit) {
-                    self.show(LiveEvent::CompactionDone { accepted: false });
-                    return Ok(Compacted::PlanStopped(e.class));
+                    return Ok(Preparation::PlanStopped(e.class));
                 }
-                None
+                Ok(Preparation::Rejected {
+                    transient: matches!(
+                        retry_action(&e.class),
+                        RetryAction::Backoff | RetryAction::WaitFor(_)
+                    ),
+                })
             }
             Ok((stop, usage, message)) => {
-                let (cost, billing) = self.charge(access, Some(&usage));
+                let (cost, billing) =
+                    charge_attempt(access, price, Some(&usage), &mut self.spend, &self.meter);
                 self.log(&LogEvent::ModelTurn {
                     model: req.model.clone(),
-                    request: self.request_meta(&req, access)?,
+                    request: self.request_meta(&req, provider.id(), access)?,
                     message: message.clone(),
                     usage,
                     cost_usd: cost,
@@ -1815,38 +1875,39 @@ impl Session {
                     duration_ms: millis(self.clock.now(), started),
                     billing,
                 })?;
-                self.show(LiveEvent::TurnDone {
-                    usage,
-                    cost_usd: cost,
-                });
                 let summary = message_text(&message);
                 let accepted = stop == StopReason::EndTurn
                     && !has_tool_use(&message)
                     && !summary.trim().is_empty()
                     && usage.output.saturating_mul(2) < usage.prompt_tokens();
-                accepted.then_some(summary)
+                if accepted {
+                    Ok(Preparation::Ready(Prepared { n, summary }))
+                } else {
+                    Ok(Preparation::Rejected { transient: false })
+                }
             }
-        };
-        // Built after the summary, so the re-injected state is current. A compactor that
-        // cannot build it rejects the compaction rather than drop that state.
-        let reinjected = match (&summary, &self.compactor) {
-            (Some(_), Some(c)) => c.reinject().map_err(|e| {
-                tracing::error!(error = %e, "re-injected state unavailable; compaction rejected");
-            }),
-            _ => Ok(Vec::new()),
-        };
-        let (Some(summary), Ok(reinjected)) = (summary, reinjected) else {
-            if !transient && reason != CompactionReason::Requested {
-                self.compact_failed = true;
-            }
-            self.show(LiveEvent::CompactionDone { accepted: false });
+        }
+    }
+
+    /// Read the current plan only at installation. The synced replacement commits
+    /// the splice, so there is no cancellation point between the two.
+    fn install(&mut self, Prepared { n, summary }: Prepared) -> Result<Compacted, StoreError> {
+        if !self.can_compact(n) {
             return Ok(Compacted::Rejected);
-        };
+        }
         let mut content = vec![text(format!(
             "<fusor_summary>\n{}\n</fusor_summary>",
             summary.trim()
         ))];
-        content.extend(reinjected);
+        if let Some(compactor) = &self.compactor {
+            match compactor.reinject() {
+                Ok(blocks) => content.extend(blocks),
+                Err(e) => {
+                    tracing::error!(error = %e, "re-injected state unavailable; compaction rejected");
+                    return Ok(Compacted::Rejected);
+                }
+            }
+        }
         // Only bodies inside the summarized range: one placed later is still in the kept tail.
         content.extend(
             self.placed
@@ -1865,15 +1926,15 @@ impl Session {
             role: Role::User,
             content,
         };
+        if self.turn.is_cancelled() {
+            return Ok(Compacted::Interrupted);
+        }
         self.log(&LogEvent::HistoryReplaced {
-            messages: count(n),
+            messages: u32::try_from(n).unwrap_or(u32::MAX),
             message: message.clone(),
         })?;
-        // A summary of the whole history is now its last user message, and the program
-        // wrote it; with a tail kept, the last user message is still the tail's. This keeps
-        // the flag true to its meaning. After a summary of the whole history it cannot be
-        // observed: that history holds no tool result, so it is a start whoever spoke.
-        self.spoke &= n < self.history.len();
+        // A tail of paused replies alone does not retain the last user message.
+        self.spoke &= self.history[n..].iter().any(|m| m.role == Role::User);
         replace_history(
             &mut self.history,
             &mut self.origins,
@@ -1884,7 +1945,7 @@ impl Session {
         self.prompt_tokens = 0;
         self.last_ok = 0;
         self.publish_size();
-        self.show(LiveEvent::CompactionDone { accepted: true });
+        self.estimate_context();
         Ok(Compacted::Accepted)
     }
 
@@ -2368,10 +2429,15 @@ impl Session {
     }
 
     /// Record the request that was sent, even if a model switch is pending.
-    fn request_meta(&self, req: &ModelRequest, access: Access) -> Result<RequestMeta, StoreError> {
+    fn request_meta(
+        &self,
+        req: &ModelRequest,
+        provider: ProviderId,
+        access: Access,
+    ) -> Result<RequestMeta, StoreError> {
         let (cache_tier, max_tokens) = match access {
             Access::Metered => (
-                family(self.cfg.model.provider, &req.model).resolve(req.cache_intent),
+                family(provider, &req.model).resolve(req.cache_intent),
                 Some(req.max_tokens),
             ),
             Access::Plan => (CacheTier::Auto, None),
@@ -2533,6 +2599,18 @@ fn charge_attempt(
     (cost, billing)
 }
 
+struct Prepared {
+    n: usize,
+    summary: String,
+}
+
+enum Preparation {
+    Ready(Prepared),
+    Rejected { transient: bool },
+    PlanStopped(ErrorClass),
+    Interrupted,
+}
+
 /// How a compaction ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Compacted {
@@ -2635,6 +2713,45 @@ fn text(s: String) -> ContentBlock {
     }
 }
 
+/// Only a continuation can end in assistant replies. Such a run must stay
+/// entirely in the tail, including any calls awaiting the continuation.
+fn safe_cut(history: &[Message], n: usize) -> bool {
+    n > 0
+        && history.split_at_checked(n).is_some_and(|(prefix, tail)| {
+            complete_rounds(prefix, false) && complete_rounds(tail, true)
+        })
+}
+
+/// Calls from consecutive replies form one batch. Only the following user
+/// message can close it, even if individual results are already in the log.
+fn complete_rounds(history: &[Message], continuation: bool) -> bool {
+    let mut open = Vec::new();
+    for message in history {
+        if message.role == Role::Assistant {
+            for block in &message.content {
+                if let ContentBlock::ToolUse { id, .. } = block {
+                    open.push(id);
+                }
+            }
+            continue;
+        }
+        if message.role == Role::User {
+            for block in &message.content {
+                if let ContentBlock::ToolResult { tool_use_id, .. } = block {
+                    let Some(i) = open.iter().position(|&id| id == tool_use_id) else {
+                        return false;
+                    };
+                    open.swap_remove(i);
+                }
+            }
+        }
+        if !open.is_empty() {
+            return false;
+        }
+    }
+    continuation || history.last().is_none_or(|m| m.role != Role::Assistant)
+}
+
 /// Whether a request with this flushed history starts a turn. `spoke` says that the last
 /// user message carries text a person typed; the history cannot tell that text from the
 /// program's own.
@@ -2656,26 +2773,11 @@ fn at_turn_start(history: &[Message], spoke: bool) -> bool {
     if after > 0 && tail.iter().all(|m| m.role != Role::User) {
         return false;
     }
-    let answered = |id: &str| {
-        tail.iter()
-            .flat_map(|m| &m.content)
-            .any(|b| matches!(b, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == id))
-    };
-    // The replies that end at the last one, with no other message between them: a paused
-    // reply and the replies that continue it. A call in any of them is open until answered.
-    let run = history[..after]
-        .iter()
-        .rposition(|m| m.role != Role::Assistant)
-        .map_or(0, |i| i + 1);
-    let open = history[run..after]
-        .iter()
-        .flat_map(|m| &m.content)
-        .any(|b| matches!(b, ContentBlock::ToolUse { id, .. } if !answered(id)));
     let results = tail
         .iter()
         .flat_map(|m| &m.content)
         .any(|b| matches!(b, ContentBlock::ToolResult { .. }));
-    !open && (spoke || !results)
+    complete_rounds(history, false) && (spoke || !results)
 }
 
 fn has_tool_use(m: &Message) -> bool {
@@ -2714,6 +2816,220 @@ mod tests {
             role,
             content: vec![text(t.into())],
         }
+    }
+
+    #[tokio::test]
+    async fn preparing_leaves_history_untouched() {
+        use crate::{DenyAll, FakeProvider, ScriptedTurn};
+        use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+        use fusor_provider::retry::FakeClock;
+
+        struct Plan(Mutex<Option<String>>);
+        impl Compactor for Plan {
+            fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
+                Ok(vec![text(
+                    guard(&self.0).take().expect("read the plan once"),
+                )])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plan = Arc::new(Plan(Mutex::new(Some("old plan".into()))));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let usage = Usage {
+            input: 400,
+            output: 20,
+            ..Usage::default()
+        };
+        let fake = Arc::new(FakeProvider::new(vec![Ok(ScriptedTurn {
+            message: msg(Role::Assistant, "  summary  "),
+            usage,
+            stop: StopReason::EndTurn,
+        })]));
+        let deps = SessionDeps {
+            provider: fake.clone(),
+            tools: ToolRegistry::m0_default(),
+            policy: Policy::new(
+                fusor_policy::PermissionMode::Default,
+                true,
+                root,
+                root,
+                root,
+            ),
+            store: Arc::new(SessionStore::open(&root.join("store")).unwrap()),
+            prices: load_price_table(BUILTIN_PRICES, None).unwrap(),
+            instructions: vec![],
+            on_demand: None,
+            groups: Arc::new(ProcessGroups::new()),
+            clock: Arc::new(FakeClock::new()),
+            cwd: root.into(),
+            project_root: root.into(),
+            session: None,
+            approver: Arc::new(DenyAll),
+            overlay: Arc::new(PolicyOverlay::new()),
+            inbox: None,
+            meter: Arc::new(SpendMeter::new(None, None)),
+            task: None,
+            parent_env: None,
+            timeout_cap: None,
+            system: None,
+            stored: None,
+            nonces: None,
+            on_demand_fs: None,
+            task_mark: None,
+            scanner: None,
+            live: Some(tx),
+            compactor: Some(plan.clone()),
+            interrupt: None,
+        };
+        let cfg = LeadConfig {
+            model: ModelRef {
+                provider: ProviderId::Anthropic,
+                model: "claude-opus-5-5".into(),
+            },
+            effort: Effort::Medium,
+            max_tokens: 4096,
+            cache_intent: CacheIntent::Long,
+            max_turns: None,
+            budget_usd: None,
+            retry: RetryPolicy::default(),
+            cap_chars: 30_000,
+            final_tool: None,
+            role: AgentRole::Lead,
+            delegation: false,
+            compact_at: None,
+        };
+        let mut s = Session::new(deps, cfg).unwrap();
+        s.history = vec![
+            msg(Role::User, "first"),
+            msg(Role::System, "rule"),
+            msg(Role::Assistant, "answer"),
+            msg(Role::User, "next"),
+            msg(Role::System, "later"),
+        ];
+        s.origins = vec![None, None, Some(Destination::of(&s.cfg.model)), None, None];
+        s.placed = vec![(1, "rule".into()), (4, "later".into())];
+        s.spoke = true;
+        s.prompt_tokens = 300;
+        s.turns = 1;
+        s.last_ok = 2;
+        s.publish_size();
+        let before = (
+            s.history.clone(),
+            s.origins.clone(),
+            s.placed.clone(),
+            s.switch.size(),
+        );
+        let Preparation::Ready(prepared) = s.prepare(CompactionReason::Overflow, 2).await.unwrap()
+        else {
+            panic!("expected an accepted summary");
+        };
+        assert_eq!(s.history, before.0);
+        assert_eq!(s.origins, before.1);
+        assert_eq!(s.placed, before.2);
+        assert_eq!(s.switch.size(), before.3);
+        assert_eq!((s.prompt_tokens, s.last_ok, s.turns), (300, 2, 1));
+        assert_eq!(fake.requests().len(), 1);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LiveEvent::CompactionStarted {
+                reason: CompactionReason::Overflow
+            }
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "a summary never publishes a turn or context"
+        );
+        let cost = turn_cost(&s.price, &usage);
+        assert_eq!(s.meter.totals(), (cost, false, Some(usage)));
+        assert_eq!(s.spend, cost);
+        let log = s.store.read_log(s.id()).unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(matches!(
+            log[1].event,
+            LogEvent::CompactionStarted { messages: 2, .. }
+        ));
+        assert!(matches!(log[2].event, LogEvent::ModelTurn { cost_usd, .. } if cost_usd == cost));
+        assert_eq!(
+            guard(&plan.0).replace("new plan".into()).as_deref(),
+            Some("old plan")
+        );
+        assert_eq!(s.install(prepared).unwrap(), Compacted::Accepted);
+        assert!(guard(&plan.0).is_none());
+        assert_eq!(
+            s.history[0].content,
+            [
+                text("<fusor_summary>\nsummary\n</fusor_summary>".into()),
+                text("new plan".into()),
+                text("rule".into()),
+                text(CONTINUE.into()),
+            ]
+        );
+        assert_eq!(s.history[1..], before.0[2..]);
+        assert_eq!(s.origins[1..], before.1[2..]);
+        assert!(s.spoke);
+        assert_eq!(s.placed, [(0, "rule".into()), (3, "later".into())]);
+        assert_eq!((s.prompt_tokens, s.last_ok, s.turns), (0, 0, 1));
+        let whole = size::tokens(s.prefix_len + size::message_bytes(&s.history));
+        assert_eq!(s.switch.size(), whole);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LiveEvent::Context(ContextReading {
+                tokens: whole,
+                estimated: true,
+            })
+        );
+        assert_eq!(s.meter.spent(), cost);
+        assert!(matches!(
+            s.store.read_log(s.id()).unwrap()[3].event,
+            LogEvent::HistoryReplaced { messages: 2, .. }
+        ));
+    }
+
+    #[test]
+    fn only_complete_tool_rounds_can_be_cut() {
+        let call = |id: &str| ContentBlock::ToolUse {
+            id: id.into(),
+            name: "Read".into(),
+            input: Value::Null,
+            extra: Map::new(),
+        };
+        let result = |id: &str| ContentBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: "done".into(),
+            is_error: false,
+            extra: Map::new(),
+        };
+        let mut history = vec![
+            msg(Role::User, "go"),
+            Message {
+                role: Role::Assistant,
+                content: vec![call("first")],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![call("second")],
+            },
+            Message {
+                role: Role::User,
+                content: vec![result("second")],
+            },
+        ];
+        // A logged result alone cannot close the batch. Neither end of a cut is safe.
+        assert!(!safe_cut(&history, 1));
+        assert!(!safe_cut(&history, 4));
+        history[3].content.push(result("first"));
+        assert!(safe_cut(&history, 1));
+        assert!(!safe_cut(&history, 2));
+        assert!(!safe_cut(&history, 3));
+        assert!(safe_cut(&history, 4));
+        assert!(!at_turn_start(&history, false));
+        assert!(at_turn_start(&history, true));
+        // A continuation may carry the whole run, with all calls still open.
+        assert!(safe_cut(&history[..3], 1));
+        assert!(!safe_cut(&history[..3], 2));
+        assert!(!safe_cut(&history[..3], 3));
     }
 
     #[test]

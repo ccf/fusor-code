@@ -8,6 +8,13 @@ use serde_json::Value;
 
 use crate::inbox::Pause;
 
+/// The ordinary prompt as measured by the provider, or an estimate of the next input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextReading {
+    pub tokens: u64,
+    pub estimated: bool,
+}
+
 /// Why a requested model change did not take effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchDrop {
@@ -54,7 +61,9 @@ pub enum LiveEvent {
         content: String,
         is_error: bool,
     },
-    /// A model turn finished and was charged.
+    /// The conversation's context figure changed.
+    Context(ContextReading),
+    /// An ordinary model turn finished and was charged.
     TurnDone { usage: Usage, cost_usd: Decimal },
     /// The session waits on its inbox for this.
     Paused(Pause),

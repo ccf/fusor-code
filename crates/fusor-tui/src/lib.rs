@@ -778,8 +778,6 @@ impl<B: Backend + Clone> Chat<B> {
             app.transcript
                 .block(resume::transcript_tail(&log, &deps.cwd, &scanner));
             launch_notes(&mut app);
-            // The status line goes on from where the session was.
-            app.status.context = resume::last_context(&log);
             for line in resume::resume_notes(&id, r.reconciled, text.reconcile_notes, delegating) {
                 app.transcript.note(&scanner.redact(&line).text);
             }
@@ -834,6 +832,9 @@ impl<B: Backend + Clone> Chat<B> {
             };
             (code, e.to_string())
         })?;
+        // The resumed session has rebuilt its prefix and repaired unanswered calls.
+        app.status.context = session.context();
+        app.has_answered = session.has_answered();
         let id = *session.id();
         if plan_hooks.is_some() && (key_before || resumed && plan_prompt::moved_before(&store, &id))
         {

@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use fusor_agent::{
-    Answer, Answered, ApprovalRequest, Asker, FakeProvider, HeldProvider, LiveEvent, SwitchRequest,
+    Answer, Answered, ApprovalRequest, Asker, ContextReading, FakeProvider, HeldProvider,
+    LiveEvent, SwitchRequest,
 };
 use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};
 use fusor_protocol::{CacheTier, CompactionReason, ErrorClass, LogEvent, ModelRef, ProviderId};
@@ -3014,6 +3015,10 @@ async fn a_warning_too_tall_for_the_area_is_written_above_it_with_its_answer_row
 }
 
 const CHANGE: &str = "/model claude-sonnet-5-5";
+const MEASURED: ContextReading = ContextReading {
+    tokens: 100,
+    estimated: false,
+};
 
 async fn answered(l: TuiLaunch) -> Chat<TestBackend> {
     let mut c = chat(l);
@@ -3249,7 +3254,7 @@ async fn a_new_destination_is_named_before_the_answer_at_any_size() {
             // A typed name depends on the builder even when the display set disagrees.
             l.providers.keyed.clear();
             let mut c = if first { answered(l).await } else { chat(l) };
-            assert_eq!(c.app.status.context, first.then_some(100));
+            assert_eq!(c.app.status.context, first.then_some(MEASURED));
             c.send(&format!("/model {target}"));
             let screen = c.live_region();
             assert!(
@@ -3574,7 +3579,7 @@ async fn a_short_history_switches_without_asking() {
         if first {
             c.send("first");
             c.idle().await;
-            assert_eq!(c.app.status.context, Some(100));
+            assert_eq!(c.app.status.context, Some(MEASURED));
         } else {
             assert!(c.app.status.context.is_none());
             assert!(c.app.ctl.as_ref().unwrap().switch.size() >= 20_000);
@@ -3596,7 +3601,7 @@ async fn the_skip_rule_reads_the_sessions_size_and_not_the_last_prompt() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end(&"x".repeat(70_000))]));
     let mut c = answered(picker_launch(&e, fake)).await;
-    assert_eq!(c.app.status.context, Some(100));
+    assert_eq!(c.app.status.context, Some(MEASURED));
     assert!(c.app.ctl.as_ref().unwrap().switch.size() > 20_000);
     c.send(CHANGE);
     assert_eq!(rendered(&c.app, 80, 10)[0], WARNING[0]);

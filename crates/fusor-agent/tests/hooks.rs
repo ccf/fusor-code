@@ -1161,6 +1161,47 @@ async fn budget_pause_resumes_after_raise() {
 }
 
 #[tokio::test]
+async fn budget_pause_preserves_a_resend() {
+    for during_retry in [false, true] {
+        let e = env();
+        let paused = turn(vec![text("continuing")], StopReason::PauseTurn).unwrap();
+        let cost = turn_cost(&price(), &paused.usage);
+        let mut script = vec![Ok(paused.clone())];
+        if during_retry {
+            script.push(Err(ProviderError {
+                class: fusor_protocol::ErrorClass::Overloaded,
+                status: None,
+                message: "busy".into(),
+                usage: Some(paused.usage),
+            }));
+        }
+        script.push(end("done"));
+        let fake = Arc::new(FakeProvider::new(script));
+        let mut d = deps(&e, &fake, bypass(&e));
+        let limit = if during_retry { cost + cost } else { cost };
+        d.meter = Arc::new(SpendMeter::new(Some(limit), None));
+        let mut inbox = ScriptInbox::new(vec![], vec![Some(vec![]), None]);
+        inbox.raise = Some((d.meter.clone(), Decimal::ONE));
+        let inbox = Arc::new(inbox);
+        d.inbox = Some(inbox.clone());
+        let mut c = cfg();
+        c.budget_usd = d.meter.limit();
+        c.compact_at = Some(paused.usage.prompt_tokens());
+        let mut s = Session::new(d, c).unwrap();
+        assert_eq!(s.run("go".into(), go()).await, completed("done"));
+        assert_eq!(inbox.paused(), vec![Pause::BudgetReached, Pause::EndTurn]);
+        assert_eq!(inbox.safe_points.load(Ordering::SeqCst), 0);
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2 + usize::from(during_retry));
+        assert_eq!(
+            requests[1].messages,
+            [requests[0].messages[0].clone(), paused.message]
+        );
+        assert_eq!(requests.last(), Some(&requests[1]));
+    }
+}
+
+#[tokio::test]
 async fn budget_without_a_raise_ends_budget_reached() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![
