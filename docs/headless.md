@@ -55,9 +55,10 @@ At launch, `-p` writes each role, model, source and payment method to stderr,
 along with the source of any project effort or level in use. This leaves
 stdout for the answer or JSON. If a repository model has no price, needs a
 missing key or is absent from your plan, Fusor names the model, file and
-reason. It checks your personal choice for that role, or uses the default
-if you have none. It never switches from plan to key to run a model.
-An unavailable personal, flag or policy choice stops the run.
+reason. It tries the next source for that role, checking the shared file
+after the local file, then your personal choice, then the default if you
+have no personal choice. It never switches from plan to key to run a model.
+An unavailable personal, flag, `--settings` or policy choice stops the run.
 
 Fusor checks access before choosing models. With no key, no sign-in and no
 lead named, `-p` exits 2 and writes this line to stderr.

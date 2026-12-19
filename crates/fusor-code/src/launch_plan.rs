@@ -52,11 +52,31 @@ pub(crate) struct Cannot {
     pub source: Option<PathBuf>,
     /// The ordinary diagnostic, before the plan-only advice in `remedy`.
     today: String,
+    /// A working choice to keep when offering replacements in chat.
+    kept: Option<RoleChoice>,
 }
 
 /// `prices` is the table as it loaded. A table that cannot be read is reported only once
 /// a key is present and a lead is chosen, so no key at all is said first.
 pub(crate) fn plan(
+    ctx: &Interactive<'_>,
+    available: &BTreeSet<ProviderId>,
+    skipped: &mut Skipped,
+    check_key: impl Fn(ProviderId) -> Result<(), String>,
+) -> Result<Plan, String> {
+    let mut plan = plan_roles(ctx, available, skipped, check_key)?;
+    // A lead failure can precede sidekick resolution. Check the other role
+    // before reporting skips, even when the person might decline the question.
+    if ctx.draws
+        && !available.is_empty()
+        && let Plan::Cannot(stop) = &mut plan
+    {
+        stop.kept = ctx.other_role(stop.which, available, skipped)?;
+    }
+    Ok(plan)
+}
+
+fn plan_roles(
     ctx: &Interactive<'_>,
     available: &BTreeSet<ProviderId>,
     skipped: &mut Skipped,
@@ -71,6 +91,7 @@ pub(crate) fn plan(
         ..
     } = *ctx;
     let choices = ModelChoices {
+        resuming: ctx.recorded.is_some(),
         flags: ctx.flags,
         settings,
         env: &launch.env,
@@ -79,6 +100,7 @@ pub(crate) fn plan(
     let check_folder = |m: &ModelRef| ctx.check_folder(m, available);
     let cannot = |which, model: &ModelRef, why, today, source: &ModelSource| {
         Plan::Cannot(Cannot {
+            kept: None,
             which,
             model: Some(model.clone()),
             why,
@@ -123,6 +145,7 @@ pub(crate) fn plan(
             "sidekick"
         };
         Ok(Plan::Cannot(Cannot {
+            kept: None,
             which,
             model: None,
             why: Why::Invalid,
@@ -137,6 +160,7 @@ pub(crate) fn plan(
                 ctx.check_plan("lead", &solo_model())?;
             }
             return Ok(Plan::Cannot(Cannot {
+                kept: None,
                 which: Which::NoFusion,
                 model: None,
                 why: Why::NoKey(ProviderId::Anthropic),
@@ -445,7 +469,7 @@ pub(crate) async fn with_defaults(
         || (ctx
             .settings
             .personal_lead_choice()
-            .is_some_and(|s| s.pointer == "/lead/model")
+            .is_some_and(|s| s.scope == Scope::FusorUser)
             && ctx.settings.personal_sidekick_choice().is_some())
         || [ctx.settings.lead_choice(), ctx.settings.sidekick_choice()]
             .into_iter()
@@ -504,7 +528,11 @@ async fn settle(
     let mut preferred = None;
     // A previous answer cannot overrule policy or a file selected by
     // --settings on a later /clear or /resume.
-    let fixed = [ctx.settings.lead_choice(), ctx.settings.sidekick_choice()]
+    let lead = ctx
+        .settings
+        .lead_choice()
+        .filter(|_| ctx.recorded.is_none());
+    let fixed = [lead, ctx.settings.sidekick_choice()]
         .into_iter()
         .flatten()
         .any(|s| matches!(s.scope, Scope::Managed | Scope::Flag));
@@ -572,7 +600,7 @@ async fn settle(
                 io.say(&format!("fusor: {}", c.remedy(ctx.selection, false)));
                 return Err(exit::USAGE);
             }
-            Plan::Cannot(c) if !available.is_empty() => {
+            Plan::Cannot(mut c) if !available.is_empty() => {
                 let prices = ctx.prices.as_ref().map_err(|e| {
                     io.say(&format!("fusor: {e}"));
                     exit::USAGE
@@ -580,13 +608,7 @@ async fn settle(
                 // A key that could not be saved is not asked for, so its row is not offered.
                 let can_save = credentials::load(dir).is_ok();
                 let failed = c.which;
-                let kept = ctx.other_role(failed, &available).map_err(|why| {
-                    io.say(&format!(
-                        "fusor: {}",
-                        fusor_tui::shown_safely(&access.1.redact(&why).text)
-                    ));
-                    exit::USAGE
-                })?;
+                let kept = c.kept.take();
                 let (mut q, choices) =
                     launch_question(&ctx, c, &available, prices, can_save, kept.as_ref());
                 for line in &mut q.text {
@@ -739,20 +761,23 @@ impl Interactive<'_> {
         &self,
         failed: Which,
         available: &BTreeSet<ProviderId>,
+        skipped: &mut Skipped,
     ) -> Result<Option<RoleChoice>, String> {
-        let role = match failed {
-            Which::Sidekick => AgentRole::Lead,
-            _ if self.may_delegate => AgentRole::Sidekick,
+        let (role, reasons) = match failed {
+            Which::Sidekick => (AgentRole::Lead, &mut skipped.lead),
+            _ if self.may_delegate => (AgentRole::Sidekick, &mut skipped.sidekick),
             _ => return Ok(None),
         };
         let choices = ModelChoices {
+            resuming: self.recorded.is_some(),
             flags: self.flags,
             settings: self.settings,
             env: &self.launch.env,
             available,
         };
         let check = |m: &ModelRef| self.check_folder(m, available);
-        let retained = match choices.choose_role(role, Some(&check), &mut None) {
+        reasons.clear();
+        let retained = match choices.choose_role(role, Some(&check), reasons) {
             Ok(choice) => choice,
             Err(ModelError::NoPairing(_)) => return Ok(None),
             Err(e) => return Err(e.to_string()),
@@ -2410,6 +2435,22 @@ mod tests {
         assert!(q.text[0].starts_with("The model you named is GPT-6 Luna"));
         let labels: Vec<_> = q.rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["Enter an OpenAI key", "Quit"]);
+    }
+
+    #[tokio::test]
+    async fn a_managed_lead_ignored_on_resume_does_not_discard_a_solo_answer() {
+        let mut chat = answered(1).await;
+        chat.launch.paths.managed_dir = Some(chat.launch.paths.home.join("managed"));
+        chat.file("managed/managed-settings.json", json!({"model":"sonnet"}));
+        chat.lead = Some("anthropic:claude-opus-5-5");
+        chat.recorded = Some(ModelRef {
+            provider: Anthropic,
+            model: "claude-opus-5-5".into(),
+        });
+        let (models, _) = chat.run().await.unwrap();
+        assert_eq!(models.lead.model.model, "claude-opus-5-5");
+        assert!(models.sidekick.is_none());
+        assert_eq!(chat.io.questions.len(), 1);
     }
 
     #[tokio::test]

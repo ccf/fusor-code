@@ -205,8 +205,10 @@ The keys you have decide the default pair:
 | OpenRouter, without both direct keys | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
-If a [repository model](setup.md#repository-settings) needs a missing key, Fusor
-tries your personal choice for that role, or the default if you have none.
+If a [repository model](setup.md#repository-settings) lacks a price or access,
+Fusor explains why and checks the next source for that role. It tries the
+shared file after the local file, then your personal choice, then the default
+if you have no personal choice.
 When the launch still needs a key, chat can ask for it and save it to
 `~/.fusor/credentials.json`.
 

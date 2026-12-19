@@ -251,6 +251,7 @@ pub(crate) async fn ask_defaults(
     // sidekick even for a solo session, solely for the list of future defaults.
     let own = |delegate| {
         ModelChoices {
+            resuming: false,
             flags: (None, None),
             settings: ctx.settings,
             env: &ctx.launch.env,
@@ -837,6 +838,23 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
         chat.io = Script::default();
         chat.run([]).await.unwrap();
         assert!(chat.io.questions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn either_spelling_of_a_saved_fusor_lead_completes_the_personal_pair() {
+        for mut settings in [json!({"model":"astra"}), json!({"lead":{"model":"astra"}})] {
+            let mut chat = Chat::new(&[Anthropic, OpenAi]);
+            settings["sidekick"] = json!({"model":LUNA});
+            chat.file(SETTINGS, settings.clone());
+            chat.file(
+                "repo/.claude/settings.local.json",
+                json!({"model":"sonnet"}),
+            );
+            let models = chat.run([]).await.unwrap();
+            assert_eq!(models.lead.model.model, "gpt-6.3-astra");
+            assert!(chat.io.questions.is_empty());
+            assert_eq!(chat.saved(), settings);
+        }
     }
 
     #[tokio::test]

@@ -107,17 +107,24 @@ impl ModelSource {
 /// models can fall back. A check never changes the selected account.
 #[derive(Default)]
 pub(crate) struct Skipped {
-    pub lead: Option<String>,
-    pub sidekick: Option<String>,
+    pub lead: Vec<String>,
+    pub sidekick: Vec<String>,
 }
 
 impl Skipped {
-    pub fn reasons(&self) -> impl Iterator<Item = &str> {
-        self.lead.iter().chain(&self.sidekick).map(String::as_str)
+    pub fn reasons(&self) -> impl Iterator<Item = (AgentRole, &str)> {
+        [
+            (AgentRole::Lead, &self.lead),
+            (AgentRole::Sidekick, &self.sidekick),
+        ]
+        .into_iter()
+        .flat_map(|(role, reasons)| reasons.iter().map(move |s| (role, s.as_str())))
     }
 }
 
 pub(crate) struct ModelChoices<'a> {
+    /// Resumes use the original lead unless `--model` overrides it.
+    pub resuming: bool,
     pub settings: &'a MergedSettings,
     pub env: &'a BTreeMap<String, String>,
     pub available: &'a BTreeSet<ProviderId>,
@@ -186,7 +193,6 @@ impl ModelChoices<'_> {
         &self,
         role: AgentRole,
         name: Option<&str>,
-        plain: bool,
         source: ModelSource,
     ) -> Result<RoleChoice, ModelError> {
         if role == AgentRole::Sidekick && name == Some("none") {
@@ -204,10 +210,12 @@ impl ModelChoices<'_> {
         let mut label = None;
         let model = match name.map(|n| choose_ref(n, &lookup)).transpose()? {
             Some(Chosen::Model { mut model, one_m }) => {
-                // Keep the existing routing of a bare Claude name in a plain
-                // model setting when the only Claude access is OpenRouter.
-                if plain
-                    && name.is_some_and(|n| !n.contains(':'))
+                // Only Claude Code settings infer an OpenRouter route. Both
+                // spellings in a Fusor file resolve like a model flag.
+                if matches!(
+                    source,
+                    ModelSource::File(Scope::Local | Scope::Project | Scope::User, _)
+                ) && name.is_some_and(|n| !n.contains(':'))
                     && model.provider == ProviderId::Anthropic
                     && self.available.contains(&ProviderId::OpenRouter)
                     && !self.available.contains(&ProviderId::Anthropic)
@@ -248,62 +256,48 @@ impl ModelChoices<'_> {
         })
     }
 
-    /// Check the winning folder choice without needing a usable personal
-    /// choice first. A fallback skips all folder files for this role only.
+    /// Try repository choices in order, skipping only the ones that cannot
+    /// run. Every other source is final and checked by the launch planner.
     pub fn choose_role(
         &self,
         role: AgentRole,
         check: Option<&FolderCheck<'_>>,
-        skipped: &mut Option<String>,
+        skipped: &mut Vec<String>,
     ) -> Result<RoleChoice, ModelError> {
-        let (flag, key, mut setting) = match role {
-            AgentRole::Lead => (self.flags.0, "--model", self.settings.lead_choice()),
-            AgentRole::Sidekick => (
-                self.flags.1,
-                "--sidekick-model",
-                self.settings.sidekick_choice(),
-            ),
+        let (flag, key) = match role {
+            AgentRole::Lead => (self.flags.0, "--model"),
+            AgentRole::Sidekick => (self.flags.1, "--sidekick-model"),
         };
+        let mut choices = self.settings.model_choices(role).peekable();
         if let Some(name) = flag
-            && !setting.is_some_and(|s| s.scope == Scope::Managed)
+            && ((self.resuming && role == AgentRole::Lead)
+                || !choices.peek().is_some_and(|s| s.scope == Scope::Managed))
         {
-            return self.resolve(role, Some(name), false, ModelSource::Flag(key));
+            return self.resolve(role, Some(name), ModelSource::Flag(key));
         }
-        let from_file = |s: Setting<'_, &str>| {
-            self.resolve(
-                role,
-                Some(s.value),
-                s.pointer == "/model",
-                ModelSource::File(s.scope, s.file.into()),
-            )
-        };
-        if let Some(s) = setting
-            && let Some(file) = s.scope.folder_file()
-        {
-            if let Some(check) = check {
-                let (name, why) = match from_file(s) {
-                    Ok(choice) => {
-                        let Some(candidate) = &choice.model else {
-                            return Ok(choice);
-                        };
-                        let Err(reason) = check(&candidate.model) else {
-                            return Ok(choice);
-                        };
-                        (fusor_tui::model_name(&candidate.model), reason)
-                    }
-                    Err(e) => (s.value.to_owned(), format!("cannot run: {e}")),
-                };
-                *skipped = Some(format!("{name} from {file} {why}."));
-            }
-            setting = match role {
-                AgentRole::Lead => self.settings.personal_lead_choice(),
-                AgentRole::Sidekick => self.settings.personal_sidekick_choice(),
+
+        for setting in choices {
+            let source = ModelSource::File(setting.scope, setting.file.into());
+            let Some(file) = setting.scope.folder_file() else {
+                return self.resolve(role, Some(setting.value), source);
             };
+            // The defaults question deliberately ignores every folder file.
+            let Some(check) = check else { continue };
+            let (name, why) = match self.resolve(role, Some(setting.value), source) {
+                Ok(choice) => {
+                    let Some(candidate) = &choice.model else {
+                        return Ok(choice);
+                    };
+                    let Err(reason) = check(&candidate.model) else {
+                        return Ok(choice);
+                    };
+                    (fusor_tui::model_name(&candidate.model), reason)
+                }
+                Err(e) => (setting.value.to_owned(), format!("cannot run: {e}")),
+            };
+            skipped.push(format!("{name} from {file} {why}."));
         }
-        match setting {
-            Some(s) => from_file(s),
-            None => self.resolve(role, None, false, ModelSource::Default),
-        }
+        self.resolve(role, None, ModelSource::Default)
     }
 
     pub fn add_sidekick(
@@ -1788,6 +1782,7 @@ mod tests {
             let check = |m: &ModelRef| crate::launch_plan::check_candidate(m, &prices, &available);
             let mut skipped = Skipped::default();
             let choices = ModelChoices {
+                resuming: false,
                 settings: &settings,
                 env: &env,
                 available: &available,
@@ -1935,7 +1930,7 @@ mod tests {
             assert!(matches!(models.lead_source, ModelSource::Default));
             assert!(matches!(models.sidekick_source, ModelSource::Default));
             assert_eq!(skipped.reasons().count(), 2);
-            for line in skipped.reasons() {
+            for (_, line) in skipped.reasons() {
                 assert!(line.contains("from .fusor/settings.local.json"), "{line}");
                 assert!(line.contains("no OpenAI API key"), "{line}");
             }
@@ -1957,7 +1952,9 @@ mod tests {
                     models.lead_source,
                     ModelSource::File(Scope::User, _)
                 ));
-                let reason = skipped.lead.unwrap();
+                let [reason] = skipped.lead.as_slice() else {
+                    panic!("expected one skipped lead")
+                };
                 assert!(reason.contains(name), "{reason}");
                 assert!(
                     reason.contains("from .claude/settings.json cannot run"),
@@ -1971,8 +1968,8 @@ mod tests {
             let (models, skipped) = with_folder_model("fable", "claude-unpriced-9", &[Anthropic]);
             assert_eq!(models.lead.model.to_string(), "anthropic:claude-fable-5-2");
             assert_eq!(
-                skipped.lead.as_deref(),
-                Some("claude-unpriced-9 from .claude/settings.json has no price.")
+                skipped.lead,
+                ["claude-unpriced-9 from .claude/settings.json has no price."]
             );
             let own = choose(
                 &[(
@@ -1992,7 +1989,7 @@ mod tests {
         }
 
         #[test]
-        fn an_unusable_local_choice_falls_back_to_the_personal_file_for_that_role_only() {
+        fn an_unusable_local_choice_falls_back_to_the_shared_file_for_that_role_only() {
             let (models, skipped) = choose(
                 &[
                     ("home/.claude/settings.json", json!({"model": "opus"})),
@@ -2011,20 +2008,55 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(models.lead.model.to_string(), "anthropic:claude-sonnet-5-5");
-            assert!(models.lead_source.file().unwrap().ends_with(PERSONAL));
+            assert_eq!(models.lead.model.to_string(), "anthropic:claude-fable-5-2");
+            assert!(models.lead_source.file().unwrap().ends_with(SHARED));
             assert_eq!(
                 models.sidekick.unwrap().to_string(),
                 "anthropic:claude-opus-5-5"
             );
             assert!(models.sidekick_source.file().unwrap().ends_with(SHARED));
-            let reason = skipped.lead.unwrap();
+            let [reason] = skipped.lead.as_slice() else {
+                panic!("expected one skipped lead")
+            };
             assert!(
                 reason.contains("GPT-6 Luna from .fusor/settings.local.json"),
                 "{reason}"
             );
             assert!(reason.contains("no OpenAI API key"), "{reason}");
-            assert!(skipped.sidekick.is_none());
+            assert!(skipped.sidekick.is_empty());
+        }
+
+        #[test]
+        fn both_fusor_lead_spellings_choose_the_same_provider_and_file() {
+            for file in [PERSONAL, SHARED, LOCAL] {
+                for value in [json!({"model":"astra"}), json!({"lead":{"model":"astra"}})] {
+                    let mut files = vec![(
+                        "repo/.claude/settings.local.json",
+                        json!({"model":"sonnet"}),
+                    )];
+                    if file != PERSONAL {
+                        files.push((PERSONAL, json!({"lead":{"model":"opus"}})));
+                    }
+                    files.push((file, value));
+                    check_lead(
+                        choose(&files, NO_FLAGS, &[Anthropic, OpenAi], false).unwrap(),
+                        "openai:gpt-6.3-astra",
+                        file,
+                    );
+                }
+                // A bare Claude name in Fusor means the same thing with either
+                // spelling, even if the only key is for OpenRouter.
+                for value in [json!({"model":"haiku"}), json!({"lead":{"model":"haiku"}})] {
+                    let (models, skipped) =
+                        choose(&[(file, value)], NO_FLAGS, &[OpenRouter], false).unwrap();
+                    if file == PERSONAL {
+                        assert_eq!(models.lead.model.provider, Anthropic);
+                    } else {
+                        assert_eq!(skipped.reasons().count(), 1);
+                        assert_eq!(models.lead.model.model, "anthropic/claude-opus-5.5");
+                    }
+                }
+            }
         }
 
         #[test]
@@ -2075,10 +2107,10 @@ mod tests {
             assert!(models.lead_source.file().unwrap().ends_with(SHARED));
             assert_eq!(models.sidekick.unwrap().to_string(), "openai:gpt-6-luna");
             assert!(models.sidekick_source.file().unwrap().ends_with(PERSONAL));
-            assert!(skipped.lead.is_none());
+            assert!(skipped.lead.is_empty());
             assert_eq!(
-                skipped.sidekick.as_deref(),
-                Some("claude-unpriced-9 from .fusor/settings.json has no price.")
+                skipped.sidekick,
+                ["claude-unpriced-9 from .fusor/settings.json has no price."]
             );
         }
 
@@ -2153,19 +2185,26 @@ mod tests {
 
         #[test]
         fn an_invalid_flag_or_policy_choice_is_never_replaced_by_a_folder_model() {
-            let files = [
-                (
-                    SHARED,
-                    json!({"lead":{"model":"opus"},"sidekick":{"model":"haiku"}}),
-                ),
-                (MANAGED, json!({"sidekick":{"model":"nowhere:x"}})),
-            ];
+            let shared = (
+                SHARED,
+                json!({"lead":{"model":"opus"},"sidekick":{"model":"haiku"}}),
+            );
             for (files, flags) in [
-                (&files[..1], (Some("nowhere:x"), None)),
-                (&files[..], (None, Some("sonnet"))),
+                (vec![shared.clone()], (Some("nowhere:x"), None)),
+                (
+                    vec![
+                        shared.clone(),
+                        (SETTINGS, json!({"lead":{"model":"nowhere:x"}})),
+                    ],
+                    NO_FLAGS,
+                ),
+                (
+                    vec![shared, (MANAGED, json!({"sidekick":{"model":"nowhere:x"}}))],
+                    (None, Some("sonnet")),
+                ),
             ] {
                 assert!(matches!(
-                    choose(files, flags, &[Anthropic], true),
+                    choose(&files, flags, &[Anthropic], true),
                     Err(ModelError::Ref(_))
                 ));
             }

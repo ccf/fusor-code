@@ -229,10 +229,14 @@ settings, the first source that makes a choice wins.
 
 All three Fusor files take [short names or full IDs](#model-names).
 Within one file, `lead.model` wins over the old spelling `model`.
-Fusor still reads `model` and `effortLevel` from Claude Code settings.
-It checks `.claude/settings.local.json`, `.claude/settings.json` and
-`~/.claude/settings.json` just after their Fusor counterparts. A Claude
-`model` can override a lower-priority `model` when no `lead.model` applies.
+With either spelling, `opus` selects Anthropic. To send requests through
+OpenRouter, use `openrouter:anthropic/claude-opus-5.5`.
+
+Both spellings take precedence over a Claude Code `model`. For a lead
+without a Fusor choice, Fusor checks `.claude/settings.local.json`,
+`.claude/settings.json` and `~/.claude/settings.json` in that order before
+using the built-in default. For `effortLevel`, it still checks each Claude
+file immediately after the corresponding Fusor file.
 `FUSOR_HOME` and `CLAUDE_CONFIG_DIR` replace `~/.fusor` and `~/.claude`
 respectively.
 
@@ -254,9 +258,14 @@ Each active model needs a price and access. Suppose your personal lead
 is Opus, you have an Anthropic key and your ChatGPT plan lists Luna but
 omits Astra. Fusor explains why it skipped Astra and names the file. Opus
 leads and Luna stays on your plan, even if you also have an OpenAI key.
-For either role, if a repository model lacks a price or access, Fusor
-checks your personal choice, or uses the default if you have none.
-It leaves the other role and the files alone.
+For either role, Fusor explains each repository model it skips and
+tries the next source. If the local choice cannot run, it checks the
+shared file, then your personal choice. It uses the default if you have
+no personal choice. It leaves the other role and the files alone.
+
+On resume, including `--continue`, the session starts with its original
+lead unless you pass `--model`. The lead must use the original provider.
+Fusor resolves the sidekick and both efforts again at launch.
 
 ### Effort and level
 
@@ -276,8 +285,11 @@ level at launch.
 
 ## Choosing default models
 
-When either `lead.model` or `sidekick.model` is missing from
-`~/.fusor/settings.json`, a new chat offers the pairs your keys and plan can run.
+When your personal `~/.fusor/settings.json` leaves a role unset, a new chat
+can offer the pairs your keys and plan can run. Either `model` or `lead.model`
+counts as a saved lead. A `sidekick.model` of `"none"` starts a solo chat
+without asking you to choose a pair.
+
 Each row shows the lead and sidekick, their list prices per million input
 and output tokens, and where your code goes, including the upstream vendors
 on OpenRouter. The recommended pair comes first. The mark starts on the pair

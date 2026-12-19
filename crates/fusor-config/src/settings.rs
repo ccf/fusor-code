@@ -13,7 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use fusor_protocol::{CacheIntent, CacheTier, Effort, TierFamily};
+use fusor_protocol::{AgentRole, CacheIntent, CacheTier, Effort, TierFamily};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -596,17 +596,17 @@ pub struct Setting<'a, T> {
     pub pointer: &'static str,
 }
 
-/// A personal model may be hidden by the same key in a repository file. Keep
-/// its value and source for fallback without reading any file a second time.
+/// Retain each model with its own source. A higher file can mask its
+/// JSON pointer in the merged object even when the lower choice runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct PersonalModel {
+struct FileModel {
     value: String,
     scope: Scope,
     file: PathBuf,
     pointer: &'static str,
 }
 
-impl PersonalModel {
+impl FileModel {
     fn setting(&self) -> Setting<'_, &str> {
         Setting {
             value: &self.value,
@@ -619,55 +619,49 @@ impl PersonalModel {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct RoleChoices {
-    lead_pointer: Option<&'static str>,
+    lead: Vec<FileModel>,
+    sidekick: Vec<FileModel>,
     effort_pointer: Option<&'static str>,
-    personal_lead: Option<PersonalModel>,
-    personal_sidekick: Option<PersonalModel>,
 }
 
 impl RoleChoices {
-    /// Compare spellings before merging, when we can still tell the order of
-    /// managed drop-ins. The merged settings supply each pointer's value and source.
-    fn consider(&mut self, layer: &Layer) {
-        let value = &layer.value;
-        let lead = value
-            .get("lead")
-            .and_then(|v| v.get("model"))
-            .map(|v| ("/lead/model", v))
-            .or_else(|| value.get("model").map(|v| ("/model", v)));
-        // Claude's plain model still competes only with other plain models.
-        // If the winning Fusor spelling is plain, use the merged /model below.
-        if self.lead_pointer.is_none()
-            && (layer.scope.is_fusor_layer() || matches!(layer.scope, Scope::Managed | Scope::Flag))
-        {
-            self.lead_pointer = lead.map(|(pointer, _)| pointer);
-        }
-        if self.effort_pointer.is_none() {
-            self.effort_pointer = if value.contains_key("pairEffort") {
-                Some("/pairEffort")
-            } else {
-                value.contains_key("effortLevel").then_some("/effortLevel")
+    /// Compare spellings before merging. Both Fusor spellings outrank a
+    /// Claude model. Effort still follows the ordinary file order.
+    fn from_layers(layers: &[Layer]) -> Self {
+        let mut choices = Self::default();
+        let mut claude = Vec::new();
+        for layer in layers {
+            let value = &layer.value;
+            let save = |pointer, value: &str| FileModel {
+                value: value.to_owned(),
+                scope: layer.scope,
+                file: layer.file.clone(),
+                pointer,
             };
-        }
-        if matches!(layer.scope, Scope::FusorUser | Scope::User) {
-            let save = |pointer, value: &Value| {
-                Some(PersonalModel {
-                    value: value.as_str()?.to_owned(),
-                    scope: layer.scope,
-                    file: layer.file.clone(),
-                    pointer,
-                })
-            };
-            if self.personal_lead.is_none() {
-                self.personal_lead = lead.and_then(|(pointer, v)| save(pointer, v));
+            let role = |name: &str| value.get(name)?.get("model")?.as_str();
+            if let Some(model) = role("lead") {
+                choices.lead.push(save("/lead/model", model));
+            } else if let Some(model) = value.get("model").and_then(Value::as_str) {
+                let lead = save("/model", model);
+                if matches!(layer.scope, Scope::Local | Scope::Project | Scope::User) {
+                    claude.push(lead);
+                } else {
+                    choices.lead.push(lead);
+                }
             }
-            if layer.scope == Scope::FusorUser {
-                self.personal_sidekick = value
-                    .get("sidekick")
-                    .and_then(|v| v.get("model"))
-                    .and_then(|v| save("/sidekick/model", v));
+            if let Some(model) = role("sidekick") {
+                choices.sidekick.push(save("/sidekick/model", model));
+            }
+            if choices.effort_pointer.is_none() {
+                choices.effort_pointer = if value.contains_key("pairEffort") {
+                    Some("/pairEffort")
+                } else {
+                    value.contains_key("effortLevel").then_some("/effortLevel")
+                };
             }
         }
+        choices.lead.extend(claude);
+        choices
     }
 }
 
@@ -741,36 +735,41 @@ impl MergedSettings {
         })
     }
 
+    /// Model choices in descending precedence, one per file. An unavailable
+    /// repository choice can fall through to the next file for this role.
+    pub fn model_choices(&self, role: AgentRole) -> impl Iterator<Item = Setting<'_, &str>> {
+        let choices = match role {
+            AgentRole::Lead => &self.roles.lead,
+            AgentRole::Sidekick => &self.roles.sidekick,
+        };
+        choices.iter().map(FileModel::setting)
+    }
+
     /// The lead after comparing `lead.model` and `model` in file order.
     pub fn lead_choice(&self) -> Option<Setting<'_, &str>> {
-        self.setting(self.roles.lead_pointer.unwrap_or("/model"), Value::as_str)
+        self.model_choices(AgentRole::Lead).next()
     }
 
     /// A value of `none` asks for a solo run.
     pub fn sidekick_choice(&self) -> Option<Setting<'_, &str>> {
-        self.setting("/sidekick/model", Value::as_str)
+        self.model_choices(AgentRole::Sidekick).next()
     }
 
-    /// The personal fallback when a folder's lead cannot run.
+    /// The personal fallback when the folder's leads cannot run.
     pub fn personal_lead_choice(&self) -> Option<Setting<'_, &str>> {
-        self.roles
-            .personal_lead
-            .as_ref()
-            .map(PersonalModel::setting)
+        self.model_choices(AgentRole::Lead)
+            .find(|s| matches!(s.scope, Scope::FusorUser | Scope::User))
     }
 
-    /// The personal fallback when a folder's sidekick cannot run.
+    /// The personal fallback when the folder's sidekicks cannot run.
     pub fn personal_sidekick_choice(&self) -> Option<Setting<'_, &str>> {
-        self.roles
-            .personal_sidekick
-            .as_ref()
-            .map(PersonalModel::setting)
+        self.model_choices(AgentRole::Sidekick)
+            .find(|s| s.scope == Scope::FusorUser)
     }
 
     fn own_lead(&self) -> Option<Setting<'_, &str>> {
-        self.lead_choice()
-            .filter(|s| !s.scope.is_repo())
-            .or_else(|| self.personal_lead_choice())
+        self.model_choices(AgentRole::Lead)
+            .find(|s| !s.scope.is_repo())
     }
 
     /// The lead that would apply without the folder's settings.
@@ -1766,11 +1765,10 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
     let mut sources = BTreeMap::new();
     let mut permissions = PermissionSettings::default();
     let mut user_env = BTreeMap::new();
-    let mut roles = RoleChoices::default();
+    let roles = RoleChoices::from_layers(&layers);
     let mut own_default_mode = None;
     let mut own_bad_mode = None;
     for layer in layers {
-        roles.consider(&layer);
         let origin = RuleOrigin {
             scope: layer.scope,
             base_dir: layer.base_dir.clone(),

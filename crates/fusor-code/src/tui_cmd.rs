@@ -570,6 +570,7 @@ mod tests {
                 assert_eq!(picker_provider(flag, &keys, &selection).unwrap(), provider);
                 for delegate in [false, true] {
                     let models = headless::ModelChoices {
+                        resuming: false,
                         flags: (Some(flag), None),
                         settings: &settings,
                         env: &process.env,

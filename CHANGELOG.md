@@ -10,9 +10,9 @@ Entries are written for people who use Fusor or script against it.
 - Keep overrides for one trusted repository in `.fusor/settings.local.json`.
   It takes precedence over the shared `.fusor/settings.json`. Both files
   count in the folder trust question and checks for new allow rules.
-- Set `pairEffort` in either repository file or `~/.fusor/settings.json` to
-  request effort for both roles. It wins over `effortLevel` in the same
-  file. `--effort` still applies only to the lead.
+- Fusor now reads `pairEffort` from your personal `~/.fusor/settings.json`
+  and both repository files. It requests effort for both roles and wins
+  over `effortLevel` in the same file. `--effort` applies only to the lead.
 - The opening chat and `-p` stderr show each role's model, what chose it
   and who pays. They also name the file behind a project's effort and level.
 - Choose GPT-6.3 Astra (`astra`), GPT-6.2 Sol (`sol`) or GPT-6.1 Terra
@@ -29,9 +29,22 @@ Entries are written for people who use Fusor or script against it.
   including `"none"` for a solo lead. A folder's Claude Code `model` can also
   change destinations when it chooses the lead. This applies to scripts too,
   even if the new model costs more. Check trusted projects before upgrading.
+- In a Fusor file, `model` now works like `lead.model`. Both take precedence
+  over a Claude Code `model`. A bare Claude name in either setting selects
+  Anthropic. To use OpenRouter, give the full OpenRouter reference.
 - When a repository model has no price or you lack access to it, Fusor
-  explains why and tries your personal model for that role, or the default
-  if you have none. A repository cannot switch your plan to an API key.
+  explains each skipped choice and tries the next source for that role.
+  After the local file it checks the shared file, then your personal choice,
+  then the default if you have no personal choice. A repository cannot
+  switch your plan to an API key.
+- Managed `model`, `effortLevel` and `profile.level` now outrank `--model`,
+  `--effort` and `--level`, respectively, on a new run. On resume, only
+  `--model` can override the session's original lead.
+- A `--settings` file now outranks your personal file for `model`,
+  `effortLevel` and `profile.level`. Fusor now reads `lead.model`,
+  `sidekick.model`, `pairEffort` and `profile.level` from that file.
+- Setting `sidekick.model` to `"none"` in your personal file now starts a
+  solo run. Fusor used to stop at launch.
 - The `/model` list order and digit shortcuts have changed. OpenAI now lists
   Astra, Sol and Terra above Luna. The OpenRouter rows are now Opus, Haiku,
   then Luna. Check the number beside a model before using its digit key.

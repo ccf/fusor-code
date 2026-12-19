@@ -966,8 +966,15 @@ fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
     let home = banner_home_with_session("animated");
     let mut rig = Rig::spawn_in(open(100), false, home, &["--continue"]);
     rig.assert_animated_first_frame();
-    rig.wait_for_resting_banner();
+    // The final paint inserts the replay and launch notes in the same frame.
+    // At 24 rows the resting tagline is already in scrollback by then.
+    rig.see("resumed session");
     let history = rig.screen_with_history();
+    assert_eq!(
+        rig.foreground_with_history(TAGLINE),
+        Some(TAG_COLOUR),
+        "{history}"
+    );
     let logo = pictured_logo();
     let plain = history
         .lines()
@@ -983,6 +990,8 @@ fn an_animated_banner_stays_whole_above_a_replayed_transcript() {
         "~/project",
         "earlier prompt",
         "earlier reply",
+        "Lead      Opus 5.5  --model        Anthropic API key",
+        "Sidekick  None      --no-delegate",
         "resumed session",
     ] {
         assert_eq!(history.matches(text).count(), 1, "{history}");
@@ -2764,6 +2773,20 @@ impl Rig {
                 )?;
                 Some(cell.fgcolor())
             })
+    }
+
+    fn foreground_with_history(&mut self, text: &str) -> Option<vt100::Color> {
+        let screen = self.parser.screen();
+        let original = screen.scrollback();
+        let page = usize::from(screen.size().0.get());
+        // vt100 clamps the last page to the start of the scrollback.
+        let pages = screen.scrollback_len().div_ceil(page);
+        let colour = (0..=pages).find_map(|n| {
+            self.parser.screen_mut().set_scrollback(n * page);
+            self.foreground(text)
+        });
+        self.parser.screen_mut().set_scrollback(original);
+        colour
     }
 
     fn assert_mode(&self, mode: &str) {

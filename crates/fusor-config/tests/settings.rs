@@ -8,7 +8,7 @@ use fusor_config::{
     ConfigPaths, KeyRef, LaunchBanner, NEVER_READ, ParseReport, ReadFs, RecordingFs,
     SandboxSettings, Scope, StdFs, TrustState, load_settings,
 };
-use fusor_protocol::Effort;
+use fusor_protocol::{AgentRole, Effort};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -249,24 +249,105 @@ fn fusor_choices_are_resolved_per_file_before_merging() {
 }
 
 #[test]
-fn claude_folder_model_and_effort_keep_their_place() {
+fn both_fusor_lead_spellings_keep_their_own_model_and_source_above_claude() {
     let t = Tree::new();
-    write(&t.fusor_user(), json!({"lead":{"model":"opus"}}));
+    write(&t.local(), json!({"model": "sonnet"}));
+    for (file, scope) in [
+        (t.fusor_user(), Scope::FusorUser),
+        (t.fusor_project(), Scope::FusorProject),
+        (t.fusor_local(), Scope::FusorLocal),
+    ] {
+        write(&t.fusor_user(), json!({"lead":{"model":"opus"}}));
+        for (value, pointer) in [
+            (json!({"model":"astra"}), "/model"),
+            (json!({"lead":{"model":"astra"}}), "/lead/model"),
+        ] {
+            write(&file, value);
+            let (settings, report) = load(&t, None);
+            assert!(report.is_empty(), "{report:?}");
+            let choice = settings.lead_choice().unwrap();
+            assert_eq!(choice.value, "astra", "{scope:?} {pointer}");
+            assert_eq!(choice.scope, scope);
+            assert_eq!(choice.file, file);
+            assert_eq!(choice.pointer, pointer);
+        }
+        fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn both_role_choices_fall_through_the_shared_file_before_personal_defaults() {
+    let t = Tree::new();
+    write(
+        &t.fusor_user(),
+        json!({"model":"opus","sidekick":{"model":"haiku"}}),
+    );
+    write(
+        &t.fusor_project(),
+        json!({"lead":{"model":"astra"},"model":"ignored","sidekick":{"model":"none"}}),
+    );
+    write(
+        &t.fusor_local(),
+        json!({"model":"unknown-a","sidekick":{"model":"unknown-b"}}),
+    );
+    let (settings, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    let choices = |role| {
+        settings
+            .model_choices(role)
+            .map(|c| (c.file.to_owned(), c.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        choices(AgentRole::Lead),
+        [
+            (t.fusor_local(), "unknown-a"),
+            (t.fusor_project(), "astra"),
+            (t.fusor_user(), "opus"),
+        ]
+    );
+    assert_eq!(
+        choices(AgentRole::Sidekick),
+        [
+            (t.fusor_local(), "unknown-b"),
+            (t.fusor_project(), "none"),
+            (t.fusor_user(), "haiku"),
+        ]
+    );
+}
+
+#[test]
+fn claude_models_follow_fusor_choices_but_effort_keeps_its_file_order() {
+    let t = Tree::new();
+    write(&t.user(), json!({"model":"haiku"}));
+    write(&t.project(), json!({"model":"luna"}));
     write(
         &t.local(),
         json!({"model":"sonnet","effortLevel":"low", "pairEffort":"medium"}),
     );
     let (settings, report) = load(&t, None);
-    assert_eq!(settings.lead_choice().unwrap().value, "opus");
+    assert_eq!(
+        settings
+            .model_choices(AgentRole::Lead)
+            .map(|s| (s.scope, s.value))
+            .collect::<Vec<_>>(),
+        [
+            (Scope::Local, "sonnet"),
+            (Scope::Project, "luna"),
+            (Scope::User, "haiku")
+        ]
+    );
     assert_eq!(report.unknown_keys, [key(&t.local(), "/pairEffort")]);
     assert_eq!(settings.sidekick_effort(), None);
 
+    write(&t.fusor_user(), json!({"lead":{"model":"opus"}}));
+    assert_eq!(load(&t, None).0.lead_choice().unwrap().value, "opus");
     write(
         &t.fusor_project(),
         json!({"model":"haiku","pairEffort":"high"}),
     );
     let (settings, _) = load(&t, None);
-    assert_eq!(settings.lead_choice().unwrap().value, "sonnet");
+    assert_eq!(settings.lead_choice().unwrap().value, "haiku");
     assert_eq!(settings.lead_effort().unwrap().value, Effort::Low);
     assert_eq!(settings.sidekick_effort().unwrap().value, Effort::High);
     write(

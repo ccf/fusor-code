@@ -103,6 +103,7 @@ pub fn run(as_json: bool) -> u8 {
     let available = keys.available();
     let mut skipped = headless::Skipped::default();
     let chosen = headless::ModelChoices {
+        resuming: false,
         flags: (None, None),
         settings: &settings,
         env: &launch.env,
@@ -114,19 +115,26 @@ pub fn run(as_json: bool) -> u8 {
         &mut skipped,
     );
     let mut folder_cost = folder_cost_settings(&settings, false, false, true);
-    if let Some(setting) = settings.lead_choice().filter(|s| s.scope.is_repo()) {
-        if skipped.lead.is_some() {
+    for (index, setting) in settings
+        .model_choices(fusor_protocol::AgentRole::Lead)
+        .enumerate()
+    {
+        let Some(file) = setting.scope.folder_file() else {
+            break;
+        };
+        if index < skipped.lead.len() {
             report.refused_repo_keys.push(KeyRef {
                 file: setting.file.into(),
                 pointer: setting.pointer.into(),
             });
-        } else if let Some(file) = setting.scope.folder_file() {
+        } else {
             let key = if setting.pointer == "/model" {
                 "model"
             } else {
                 "lead.model"
             };
             folder_cost.insert(0, (key, setting.value.into(), file));
+            break;
         }
     }
     let (lead, model_error, source) = match chosen {
