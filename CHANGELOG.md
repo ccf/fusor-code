@@ -13,6 +13,13 @@ Entries are written for people who use Fusor or script against it.
   plan allowance. Set `"autoCompactBackgroundEnabled": false` in
   `~/.fusor/settings.json` or a `--settings` file to wait until the threshold
   before starting automatic compaction.
+- Run `fusor` without arguments and answer the folder trust question if it
+  appears. If you have no key or usable sign-in, press Enter to **Continue
+  with ChatGPT** or choose one provider's key. Fusor checks and saves that
+  key, or confirms your sign-in, then continues to model choices and chat in
+  the same terminal. A plan alone lets you run GPT-6 Luna solo. You can
+  also add an Anthropic key there and save a pair.
+- Fusor discards typing during a key check or sign-in so it never reaches the chat.
 - Opening the session store upgrades it to schema 4, even before the first
   compaction. Versions 0.1.0 through 0.4.0 refuse a schema 4 store. Close
   older copies before upgrading. Existing logs, journals and blobs stay as written.
@@ -58,7 +65,9 @@ Entries are written for people who use Fusor or script against it.
   Your dollar budget does not count ChatGPT plan turns.
   ```
 
-  Exit codes, `-p` stdout, JSON fields and `fusor stats` are unchanged.
+  When you sign in at the start screen, the usage line appears with the
+  sign-in confirmation on stdout. Only the budget line, if applicable,
+  goes to stderr. `-p` stdout, JSON fields and `fusor stats` are unchanged.
 
 ### Fixed
 

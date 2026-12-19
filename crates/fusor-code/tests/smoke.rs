@@ -89,7 +89,16 @@ fn no_terminal_never_asks() {
          use `fusor -p PROMPT --land in-place` (or `--land hold`).\n"
     );
     assert!(out.stdout.is_empty());
-    assert!(!home.path().join(".fusor/trust.json").exists());
+    for name in [
+        "trust.json",
+        "settings.json",
+        "credentials.json",
+        "host-id",
+        "chatgpt-auth.json",
+        "store.json",
+    ] {
+        assert!(!home.path().join(".fusor").join(name).exists(), "{name}");
+    }
 }
 
 #[test]

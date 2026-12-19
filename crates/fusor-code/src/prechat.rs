@@ -14,6 +14,16 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::exit;
 
+/// Wait for a complete line in cooked mode. Leave it queued for the real
+/// input drain. A timeout fails the test instead of releasing the hold.
+#[cfg(all(feature = "test-rig", debug_assertions))]
+pub(crate) fn rig_wait(switch: &str, stage: &str) {
+    if std::env::var_os(switch).is_some() {
+        eprintln!("[rig {stage}]");
+        assert!(fusor_tools::poll_input(&io::stdin(), std::time::Duration::from_secs(5)).unwrap());
+    }
+}
+
 /// One per interactive process, including across /clear and /resume.
 pub(crate) struct Prechat {
     signals: Signals,
@@ -21,6 +31,8 @@ pub(crate) struct Prechat {
     pub models: Option<crate::launch_plan::Answered>,
     /// Whether the chat being launched is this process's first. The chat's loop sets it.
     pub first_chat: bool,
+    /// True only when the program was invoked with no arguments.
+    pub bare: bool,
 }
 
 /// An unattended launch has no asker.
@@ -92,6 +104,7 @@ impl Prechat {
             folder: None,
             models: None,
             first_chat: true,
+            bare: false,
         })
     }
 
@@ -148,17 +161,20 @@ impl Prechat {
         &mut self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
+        self.clear_input();
+        let result = tokio::task::spawn_blocking(work).await;
+        // Typing during the final check must not reach chat or the shell.
+        self.clear_input();
+        self.show_typing();
+        result.expect("pre-chat work failed")
+    }
+
+    pub(crate) fn clear_input(&self) {
         if let Err(e) = tcflush(io::stdin(), QueueSelector::IFlush) {
             let _ = self.signals.restore();
             eprintln!("fusor: cannot clear terminal input: {e}");
             std::process::exit(i32::from(exit::FAILED));
         }
-        let result = tokio::task::spawn_blocking(work).await;
-        if let Err(e) = self.signals.restore() {
-            eprintln!("fusor: cannot restore the terminal: {e}");
-            std::process::exit(i32::from(exit::FAILED));
-        }
-        result.expect("pre-chat work failed")
     }
 
     /// From here the session handles the first signal as cancellation.
@@ -177,5 +193,63 @@ impl Prechat {
 impl Drop for Prechat {
     fn drop(&mut self) {
         let _ = self.signals.restore();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Prechat;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn typing_during_the_last_key_check_is_discarded() {
+        const CHILD: &str = "FUSOR_TEST_COOKED";
+        if std::env::var_os(CHILD).is_some() {
+            let mut pre = Prechat::new().unwrap();
+            pre.hide_typing().unwrap();
+            pre.cooked(|| {
+                // Hold the check until the terminal has queued a complete line.
+                println!("checking key");
+                assert!(fusor_tools::poll_input(&io::stdin(), Duration::from_secs(5)).unwrap());
+            })
+            .await;
+            assert_eq!(
+                rustix::io::ioctl_fionread(io::stdin()).unwrap(),
+                0,
+                "typed-ahead line would reach chat"
+            );
+            println!("input cleared");
+            return;
+        }
+
+        let mut script = Command::new("script");
+        let run = r#"exec "$EXE" --exact "$FUSOR_TEST_COOKED" --nocapture"#;
+        #[cfg(target_os = "macos")]
+        script.args(["-q", "/dev/null", "sh", "-c", run]);
+        #[cfg(target_os = "linux")]
+        script.args(["-qec", run, "/dev/null"]);
+        let mut child = script
+            .env("SHELL", "/bin/sh")
+            .env("EXE", std::env::current_exe().unwrap())
+            .env(CHILD, std::thread::current().name().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = String::new();
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            let line = line.unwrap();
+            if line.ends_with("checking key") {
+                writeln!(child.stdin.as_mut().unwrap(), "typed ahead").unwrap();
+            }
+            output.push_str(&line);
+            output.push('\n');
+        }
+        assert!(
+            child.wait().unwrap().success() && output.contains("input cleared"),
+            "{output}"
+        );
     }
 }

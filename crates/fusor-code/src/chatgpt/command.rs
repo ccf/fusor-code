@@ -14,7 +14,7 @@ use super::issuer::{Issuer, IssuerClient};
 use super::{store, token};
 use crate::access::{self, Access, Backend, Reason, SelectError, Selection, SignIn, Stop};
 use crate::launch::PLAN_NOTICE;
-use crate::login::{self, LoginArgs, LoginContext, LogoutArgs, Outcome};
+use crate::login::{self, LoginArgs, LoginContext, LogoutArgs, Outcome, SIGNED_IN};
 use crate::{Launch, exit};
 
 impl From<&LoginArgs> for Options {
@@ -111,7 +111,6 @@ impl LogoutArgs {
     }
 }
 
-const SIGNED_IN: &str = "Signed in with ChatGPT.";
 const MISSING_KEY: &str =
     "Your setting providers.openai.auth chooses the API key, but no OpenAI API key was found.";
 
@@ -387,6 +386,35 @@ mod tests {
 
     use super::*;
     use crate::chatgpt::fake::{Browser, FakeIssuer, browse};
+
+    impl LoginArgs {
+        // With a loopback issuer, the real issuer and opener future is never polled.
+        pub(crate) async fn with_test_issuer(
+            &self,
+            command: &LoginContext<'_>,
+            issuer: Option<login::tests::TestIssuer<'_>>,
+            real: impl Future<Output = Result<LoginSuccess, Outcome>>,
+        ) -> Result<LoginSuccess, Outcome> {
+            let Some(issuer) = issuer else {
+                return real.await;
+            };
+            self.sign_in_with(
+                command,
+                issuer.client,
+                true,
+                |warning, url, flag| {
+                    assert!(warning.is_none() && !flag);
+                    issuer.page.send(url.to_owned()).is_ok()
+                },
+                async |lines| {
+                    login::tests::check_account(lines);
+                    *issuer.asked = true;
+                    true
+                },
+            )
+            .await
+        }
+    }
 
     const SUCCESS: &str = "Signed in with ChatGPT.";
     const NOTICE: &str = "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.";

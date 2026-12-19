@@ -178,9 +178,9 @@ A run whose turn completed keeps `subtype: success` and
 
 ## ChatGPT plan access
 
-After you sign in with `fusor login`, unattended jobs on that machine
-that used `OPENAI_API_KEY` use the ChatGPT plan by default. Pass
-`--openai-auth api-key` to keep using the key.
+After you sign in at the `fusor` start screen or with `fusor login`,
+unattended jobs on that machine that used `OPENAI_API_KEY` use the ChatGPT
+plan by default. Pass `--openai-auth api-key` to keep using the key.
 
 Even a job with only an Anthropic key changes if it uses the default pair.
 After sign-in, GPT-6 Luna replaces Haiku as the sidekick and code goes to

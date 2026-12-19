@@ -603,7 +603,7 @@ mod tests {
             &mut self,
             _: &Path,
             _: &MergedSettings,
-            _: Option<ProviderId>,
+            _: crate::setup::KeyStep,
         ) -> Result<KeyOutcome, u8> {
             panic!("unexpected key step")
         }

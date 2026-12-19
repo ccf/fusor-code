@@ -12,12 +12,12 @@ use fusor_provider::pricing::PriceTable;
 use fusor_tui::ask::{Answer, Question, Row};
 use fusor_tui::{model_name, sent_to};
 
-use crate::access::Selection;
+use crate::access::{Access, Selection, SignIn, Stop};
 use crate::headless::{
     LeadModel, ModelError, Models, ProviderKeys, built, choose_models, has_price,
     unused_folder_model,
 };
-use crate::setup::{self, KeyOutcome, KeyStatus};
+use crate::setup::{self, KeyOutcome, KeyStatus, KeyStep};
 use crate::{credentials, exit, launch};
 
 pub(crate) enum Plan {
@@ -195,7 +195,7 @@ pub(crate) trait Prompts {
         &mut self,
         dir: &Path,
         settings: &MergedSettings,
-        only: Option<ProviderId>,
+        step: KeyStep,
     ) -> Result<KeyOutcome, u8>;
     /// Called after a question whose answer leads to no key prompt.
     fn show_typing(&mut self) {}
@@ -227,20 +227,14 @@ impl Prompts for crate::prechat::Asker<'_> {
         &mut self,
         dir: &Path,
         settings: &MergedSettings,
-        only: Option<ProviderId>,
+        step: KeyStep,
     ) -> Result<KeyOutcome, u8> {
         let dir = dir.to_owned();
         // These accessors only honour endpoints and ZDR from the person's Fusor settings.
         let settings = settings.clone();
         // The rig waits here, where the launch question has ended and no prompt is up.
         #[cfg(all(feature = "test-rig", debug_assertions))]
-        if let Some(ms) = std::env::var("FUSOR_RIG_HOLD_BEFORE_KEYS_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
-            eprintln!("[rig before keys]");
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-        }
+        crate::prechat::rig_wait("FUSOR_RIG_HOLD_BEFORE_KEYS", "before keys");
         // Echo stays off from here until `cooked` returns: at each prompt, during each
         // key's check and between one prompt and the next.
         if let Err(e) = self.pre.hide_typing() {
@@ -259,7 +253,7 @@ impl Prompts for crate::prechat::Asker<'_> {
                 setup::key_step(
                     &mut io,
                     (&Default::default(), &Default::default()),
-                    only,
+                    step,
                     &dir,
                     false,
                     false,
@@ -270,6 +264,80 @@ impl Prompts for crate::prechat::Asker<'_> {
         match outcome.stopped {
             Some(code) => Err(code),
             None => Ok(outcome),
+        }
+    }
+}
+
+pub(crate) enum Start {
+    ChatGpt { reconsent: bool },
+    Key(ProviderId),
+}
+
+fn start_question(selection: &Selection, paths: &fusor_config::ConfigPaths) -> Question {
+    let mut text = Vec::new();
+    let snapshot = &selection.snapshot;
+    if snapshot.state == SignIn::Ended
+        || (snapshot.state == SignIn::SignedIn && !snapshot.usable_client)
+    {
+        text.push("Your ChatGPT sign-in ended.".into());
+    } else if snapshot.state == SignIn::SignedIn && !snapshot.plan_usage {
+        text.push("ChatGPT hasn't granted plan usage. Continue with ChatGPT to ask again.".into());
+    }
+    text.push("How would you like to start?".into());
+    let mut rows = vec![Row {
+        label: "Continue with ChatGPT".into(),
+        detail: None,
+        not_offered: if selection.settings_warning(paths).is_some() {
+            Some("Fix your Fusor settings before signing in.".into())
+        } else if selection.access == Some(Access::ApiKey) {
+            Some("Your providers.openai.auth setting requires an API key.".into())
+        } else if selection.base_url_set {
+            Some("Remove providers.openai.baseUrl to use a ChatGPT plan.".into())
+        } else {
+            None
+        },
+    }];
+    rows.extend(setup::PROVIDERS.map(|p| {
+        Row {
+            label: format!("{} API key", setup::display_name(p)),
+            detail: None,
+            not_offered: selection
+                .uses_plan(p)
+                .then(|| "ChatGPT takes precedence. Run fusor setup to add a backup key.".into()),
+        }
+    }));
+    Question {
+        text,
+        rows,
+        marked: Some(0),
+        footer: "↑ ↓ or 1–4 · Enter selects · Esc quits".into(),
+    }
+}
+
+/// Offer one way in before planning. Only a key choice keeps echo off.
+pub(crate) async fn start(
+    io: &mut impl Prompts,
+    launch: &crate::Launch,
+    settings: &MergedSettings,
+    selection: &Selection,
+) -> Result<Start, u8> {
+    check_credentials(io, launch)?;
+    let question = start_question(selection, &launch.paths);
+    match io.question(question).await {
+        Answer::Row(0) => {
+            io.show_typing();
+            Ok(Start::ChatGpt {
+                reconsent: matches!(selection.local_stop(), Some(Stop::NoUsage)),
+            })
+        }
+        Answer::Row(i) if i <= setup::PROVIDERS.len() => {
+            let p = setup::PROVIDERS[i - 1];
+            enter_keys(io, launch, settings, KeyStep::Start(p)).await?;
+            Ok(Start::Key(p))
+        }
+        _ => {
+            io.show_typing();
+            Err(exit::USAGE)
         }
     }
 }
@@ -437,7 +505,7 @@ async fn settle(
             return Ok(kept.selected(&ctx));
         }
         let available = ctx.selection.available(&access.0);
-        let only = match planned {
+        let step = match planned {
             Plan::Run(models) => return Ok((models, None)),
             Plan::LeadAlone(models) => return Ok((models, Some(alone(ctx.selection)))),
             // The question cannot be drawn here, so the launch stops as one that cannot
@@ -473,62 +541,75 @@ async fn settle(
                         *io.models() = Some(row);
                         return Ok(selected);
                     }
-                    Some(Choice::Key(p)) => Some(p),
+                    Some(Choice::Key(p)) => KeyStep::One(p),
                     _ => return Err(exit::USAGE),
                 }
             }
             // With no keys a named lead gives the provider-specific stop for -p.
             // The interactive launch still offers all three keys.
-            Plan::NoKey | Plan::Cannot(_) => None,
+            Plan::NoKey | Plan::Cannot(_) => KeyStep::All,
         };
-        // A file that cannot be read cannot be added to. Say so before asking for a key
-        // or sending one anywhere.
-        // The launch said what is wrong with the file, and its fix, when it read the keys.
-        if credentials::load(dir).is_err() {
-            io.show_typing();
-            io.say(&format!(
-                "Fusor did not ask for a key, because it could not save one in {}. Fix \
-                 that file as said above, then run fusor again.",
-                shown_path(&credentials::path(dir), &launch.paths.home)
-            ));
-            return Err(exit::FAILED);
-        }
-        if only.is_none() {
-            let path = shown_path(&credentials::path(dir), &launch.paths.home);
-            io.say(&format!(
-                "Fusor needs a key from a model provider. None was found in the environment\n\
+        enter_keys(io, launch, ctx.settings, step).await?;
+        launch::reload_keys(launch, access, None)?;
+    }
+}
+
+// A file that cannot be read cannot be added to. Launch already reported the remedy.
+fn check_credentials(io: &mut impl Prompts, launch: &crate::Launch) -> Result<(), u8> {
+    let dir = &launch.paths.fusor_dir;
+    if credentials::load(dir).is_err() {
+        io.show_typing();
+        io.say(&format!(
+            "Fusor did not ask for a key, because it could not save one in {}. Fix \
+             that file as said above, then run fusor again.",
+            shown_path(&credentials::path(dir), &launch.paths.home)
+        ));
+        return Err(exit::FAILED);
+    }
+    Ok(())
+}
+
+async fn enter_keys(
+    io: &mut impl Prompts,
+    launch: &crate::Launch,
+    settings: &MergedSettings,
+    step: KeyStep,
+) -> Result<(), u8> {
+    let dir = &launch.paths.fusor_dir;
+    check_credentials(io, launch)?;
+    if matches!(step, KeyStep::All) {
+        let path = shown_path(&credentials::path(dir), &launch.paths.home);
+        io.say(&format!(
+            "Fusor needs a key from a model provider. None was found in the environment\n\
             or in {path}. An Anthropic key alone is enough to start.\n\
             Keys you type are saved to {path}, readable only by you."
-            ));
-        }
-        let outcome = io.keys(dir, ctx.settings, only).await?;
-        if outcome.save_failed {
-            return Err(exit::FAILED);
-        }
-        let statuses = outcome.providers.values();
-        if only.is_some() || statuses.clone().any(|s| matches!(s, KeyStatus::Usable(_))) {
-            if ctx.selection.snapshot.state == crate::access::SignIn::Missing {
-                *access = launch::keys_and_scanner(launch);
-            } else {
-                // Keep the checked client's scanner and the tokens learned at
-                // snapshot time, including when the key overrides a sign-in.
-                access.0 =
-                    crate::headless::provider_keys(&launch.env, &crate::headless::stored_keys(dir));
-                for (name, value) in access.0.secrets() {
-                    access.1.learn(name, value);
-                }
-            }
-            continue;
-        }
-        io.say(if statuses.clone().any(|s| matches!(s, KeyStatus::Unreachable)) {
-            "The key could not be tested because its provider could not be reached, so Fusor did not start. Nothing was saved. Run fusor again when the network is back."
-        } else if statuses.clone().any(|s| matches!(s, KeyStatus::Refused(_))) {
-            "The key was refused, so Fusor did not start. Nothing was saved. Check the key and run fusor again."
-        } else {
-            "No key entered, so Fusor did not start. Run fusor again when you have one."
-        });
-        return Err(exit::USAGE);
+        ));
     }
+    let outcome = io.keys(dir, settings, step).await?;
+    if outcome.save_failed {
+        return Err(exit::FAILED);
+    }
+    let statuses = outcome.providers.values();
+    let proceed = match step {
+        KeyStep::One(_) => true, // Even a skip returns to the missing-model question.
+        KeyStep::All => statuses.clone().any(|s| matches!(s, KeyStatus::Usable(_))),
+        KeyStep::Start(p) => matches!(outcome.providers.get(&p), Some(KeyStatus::Usable(_))),
+    };
+    if proceed {
+        return Ok(());
+    }
+    let reason = if statuses
+        .clone()
+        .any(|s| matches!(s, KeyStatus::Unreachable))
+    {
+        "The key could not be tested because its provider could not be reached, so Fusor did not start. Nothing was saved. Run fusor again when the network is back."
+    } else if statuses.clone().any(|s| matches!(s, KeyStatus::Refused(_))) {
+        "The key was refused, so Fusor did not start. Nothing was saved. Check the key and run fusor again."
+    } else {
+        "No key entered, so Fusor did not start. Run fusor again when you have one."
+    };
+    io.say(reason);
+    Err(exit::USAGE)
 }
 
 /// Whether this model has what a launch needs of it: a provider in this build, a price
@@ -994,6 +1075,8 @@ mod tests {
     struct Script {
         typed: std::collections::VecDeque<&'static str>,
         prompts: Vec<String>,
+        checks: Vec<ProviderId>,
+        reports: Vec<String>,
         lines: Vec<String>,
         questions: Vec<Question>,
         answer: Option<Answer>,
@@ -1009,12 +1092,17 @@ mod tests {
                 .map(str::to_owned)
         }
 
-        fn check(&mut self, _: ProviderId, key: &str) -> KeyCheck {
+        fn check(&mut self, p: ProviderId, key: &str) -> KeyCheck {
+            self.checks.push(p);
             match key {
                 "test-refused" => Err(("auth".into(), Some(ErrorClass::Auth))),
                 "test-unreachable" => Err(("dropped".into(), Some(ErrorClass::Dropped))),
                 _ => Ok(None),
             }
+        }
+
+        fn report(&mut self, line: &str) {
+            self.reports.push(line.to_owned());
         }
     }
 
@@ -1031,12 +1119,12 @@ mod tests {
             &mut self,
             dir: &Path,
             _: &MergedSettings,
-            only: Option<ProviderId>,
+            step: KeyStep,
         ) -> Result<KeyOutcome, u8> {
             Ok(setup::key_step(
                 self,
                 (&BTreeMap::new(), &Keys::default()),
-                only,
+                step,
                 dir,
                 false,
                 false,
@@ -1144,6 +1232,170 @@ mod tests {
             assert_eq!(self.io.lines.last().unwrap(), last);
             assert!(!credentials::path(&self.launch.paths.fusor_dir).exists());
         }
+
+        async fn start(&mut self, row: usize) -> Result<Start, u8> {
+            self.io.answer = Some(Answer::Row(row));
+            let launch = &self.launch;
+            let (settings, _) = load_settings(&launch.paths, &launch.fs, TrustState::Trusted, None);
+            start(&mut self.io, launch, &settings, &self.selection).await
+        }
+    }
+
+    #[test]
+    fn start_marks_chatgpt_only_when_offered() {
+        use crossterm::event::{
+            Event,
+            KeyCode::{Char, Enter},
+            KeyEvent, KeyModifiers,
+        };
+        use fusor_tui::ask::Step::{Done, Redraw, Wait};
+        use std::time::Duration;
+
+        let mut chat = Chat::new(&[], &[]);
+        let now = Instant::now();
+        let press = |reader: &mut Asking, code, ms| {
+            let t = now + Duration::from_millis(ms);
+            let key = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            assert_eq!(reader.on_event(&key, t), Wait);
+            reader.on_tick(t + Duration::from_millis(50))
+        };
+        let question = || start_question(&chat.selection, &chat.launch.paths);
+        let mut reader = Asking::new(question(), now);
+        assert!(reader.fits(40, 10));
+        assert_eq!(
+            reader
+                .lines(true)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "How would you like to start?",
+                "",
+                "❯ 1. Continue with ChatGPT",
+                "  2. Anthropic API key",
+                "  3. OpenAI API key",
+                "  4. OpenRouter API key",
+                "",
+                "↑ ↓ or 1–4 · Enter selects · Esc quits",
+            ]
+        );
+        assert_eq!(press(&mut reader, Enter, 1100), Done(Answer::Row(0)));
+        let mut reader = Asking::new(question(), now);
+        assert_eq!(press(&mut reader, Char('4'), 1100), Redraw);
+        assert_eq!(press(&mut reader, Enter, 1200), Done(Answer::Row(3)));
+
+        chat.selection.base_url_set = true;
+        let q = start_question(&chat.selection, &chat.launch.paths);
+        assert_eq!(
+            q.rows[0].not_offered.as_deref(),
+            Some("Remove providers.openai.baseUrl to use a ChatGPT plan.")
+        );
+        let mut reader = Asking::new(q, now);
+        assert!(
+            reader
+                .lines(true)
+                .iter()
+                .all(|line| !line.to_string().contains('❯'))
+        );
+        assert_eq!(press(&mut reader, Enter, 1100), Wait);
+        assert_eq!(press(&mut reader, Char('1'), 1200), Wait);
+        assert_eq!(press(&mut reader, Char('2'), 1300), Redraw);
+        assert_eq!(press(&mut reader, Enter, 1400), Done(Answer::Row(1)));
+    }
+
+    #[tokio::test]
+    async fn a_repair_keeps_plan_precedence_and_requests_only_missing_consent() {
+        for missing in ["grant", "client", "usage"] {
+            let mut snapshot = signed_in();
+            match missing {
+                "grant" => snapshot.state = SignIn::Ended,
+                "client" => snapshot.usable_client = false,
+                _ => snapshot.plan_usage = false,
+            }
+            let mut chat = on_plan(&[], snapshot, &[]);
+            let Ok(Start::ChatGpt { reconsent }) = chat.start(0).await else {
+                panic!("repair must return to sign-in");
+            };
+            assert_eq!(reconsent, missing == "usage");
+            let rows = &chat.io.questions[0].rows;
+            assert!(rows[0].not_offered.is_none());
+            assert_eq!(
+                rows[2].not_offered.as_deref(),
+                Some("ChatGPT takes precedence. Run fusor setup to add a backup key.")
+            );
+            assert!(chat.io.prompts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_key_checks_and_saves_only_its_provider() {
+        for (row, provider, prompt, var) in [
+            (1, Anthropic, FIRST, "ANTHROPIC_API_KEY"),
+            (
+                2,
+                OpenAi,
+                "OpenAI API key (Enter to skip): ",
+                "OPENAI_API_KEY",
+            ),
+            (
+                3,
+                OpenRouter,
+                "OpenRouter API key (Enter to skip): ",
+                "OPENROUTER_API_KEY",
+            ),
+        ] {
+            let mut chat = Chat::new(&[], &[KEY]);
+            assert!(matches!(chat.start(row).await, Ok(Start::Key(p)) if p == provider));
+            assert_eq!(chat.io.prompts, [prompt]);
+            assert_eq!(chat.io.checks, [provider]);
+            assert_eq!(
+                chat.io.reports,
+                [format!("Saved. You can also set {var} in your shell.")]
+            );
+            assert!(chat.io.lines.is_empty());
+            let saved = credentials::load(&chat.launch.paths.fusor_dir).unwrap();
+            assert_eq!(saved.0, BTreeMap::from([(provider, KEY.into())]));
+            let scanner = chat.access.1.clone();
+            launch::reload_keys(&chat.launch, &mut chat.access, Some(provider)).unwrap();
+            assert_eq!(chat.access.0.get(provider), Some(KEY));
+            assert_eq!(scanner.known_hits(KEY)[0].kind, var);
+        }
+
+        let mut chat = Chat::new(&[], &["test-refused", KEY]);
+        assert!(matches!(chat.start(1).await, Ok(Start::Key(Anthropic))));
+        assert_eq!(chat.io.prompts, [FIRST; 2]);
+        assert_eq!(chat.io.checks, [Anthropic; 2]);
+        assert_eq!(
+            chat.io.reports,
+            ["Saved. You can also set ANTHROPIC_API_KEY in your shell."]
+        );
+        assert_eq!(keys_and_scanner(&chat.launch).0.get(Anthropic), Some(KEY));
+        for (key, prompts, reason) in [
+            ("", 1, "No key entered"),
+            ("test-refused", 2, "The key was refused"),
+            ("test-unreachable", 1, "The key could not be tested"),
+        ] {
+            let mut chat = Chat::new(&[], &[key, ""]);
+            assert_eq!(chat.start(1).await.err(), Some(2));
+            assert_eq!(chat.io.prompts, vec![FIRST; prompts]);
+            assert!(chat.io.lines.last().unwrap().starts_with(reason));
+            assert!(chat.io.reports.is_empty());
+            assert!(!credentials::path(&chat.launch.paths.fusor_dir).exists());
+        }
+        let mut chat = Chat::new(&[], &[KEY]);
+        chat.file(".fusor/credentials.json", json!(false));
+        assert_eq!(chat.start(1).await.err(), Some(1));
+        assert!(chat.io.questions.is_empty() && chat.io.prompts.is_empty());
+        assert!(chat.io.checks.is_empty() && chat.io.reports.is_empty());
+
+        // Leave the credentials file readable, but obstruct its temporary sibling.
+        let mut chat = Chat::new(&[], &[KEY]);
+        let tmp = format!(".credentials.json.{}", std::process::id());
+        fs::create_dir_all(chat.launch.paths.fusor_dir.join(tmp)).unwrap();
+        assert_eq!(chat.start(1).await.err(), Some(1));
+        assert_eq!(chat.io.checks, [Anthropic]);
+        assert!(chat.io.reports.is_empty());
+        assert!(!credentials::path(&chat.launch.paths.fusor_dir).exists());
     }
 
     #[tokio::test]
@@ -1157,6 +1409,7 @@ mod tests {
         )
         .unwrap();
         chat.access = keys_and_scanner(&chat.launch);
+        let scanner = chat.access.1.clone();
         let winner = &chat.launch.env["ANTHROPIC_API_KEY"];
         assert_eq!(chat.access.0.get(Anthropic), Some(winner.as_str()));
         for value in [winner.as_str(), stored] {
@@ -1165,6 +1418,7 @@ mod tests {
         chat.lead = Some(LUNA);
         chat.io.answer = Some(Answer::Row(1));
         chat.run().await.unwrap();
+        assert!(Arc::ptr_eq(&scanner, &chat.access.1));
         assert_eq!(chat.access.0.get(OpenAi), Some("fake-key-entered"));
         for (_, value) in chat.access.0.secrets() {
             assert!(!chat.access.1.redact(value).text.contains(value));
@@ -1287,7 +1541,7 @@ mod tests {
         setup::key_step(
             &mut chat.io,
             (&chat.launch.env, &Keys::default()),
-            None,
+            KeyStep::All,
             &chat.launch.paths.fusor_dir,
             false,
             false,

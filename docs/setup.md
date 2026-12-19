@@ -1,8 +1,36 @@
 # Keys and models
 
+## First launch
+
+Run `fusor` without arguments. Answer the folder trust question if it
+appears. Whether you remember the folder, trust it once or start without
+its files, the next step is the same. With no provider key or usable
+ChatGPT sign-in, Fusor asks how to start.
+
+```text
+How would you like to start?
+
+❯ 1. Continue with ChatGPT
+  2. Anthropic API key
+  3. OpenAI API key
+  4. OpenRouter API key
+
+↑ ↓ or 1–4 · Enter selects · Esc quits
+```
+
+Wait for a quiet second with the list visible. A fresh Enter takes the
+marked row. Esc or Ctrl+C exits with code 2 and keeps your trust answer.
+If your sign-in ended or lacks plan usage, the list explains why and
+you can sign in again. If a setting prevents sign-in, the first row
+explains what to change and no row is marked.
+
+Any key in the environment or credentials file, or an existing usable
+sign-in, skips this list. Fusor can still ask about a model that cannot
+run. Launches with arguments, including `--trust`, skip the list too.
+
 ## Signing in with ChatGPT
 
-To use your ChatGPT plan, run `fusor login` before starting a chat.
+Choose **Continue with ChatGPT** or run `fusor login` separately.
 On a local desktop, Fusor prints the URL and tries to open your browser.
 
 ```text
@@ -17,8 +45,10 @@ On a shared machine, use `fusor login --no-browser` to print the URL only.
 Otherwise, other local users may see the sign-in state and challenge in
 the arguments to the browser opener.
 
-Back in the terminal, check the account if asked. To keep it, press
-1 and then Enter. When the plan is ready, the command ends with these lines.
+Back in the terminal, check the account if asked. No row is marked.
+To keep the sign-in, press 1 and then Enter. When the plan is ready,
+Fusor shows the following notice and continues in the same terminal.
+Only the separate `fusor login` command adds the last line.
 
 ```text
 Signed in with ChatGPT.
@@ -26,8 +56,12 @@ Fusor uses your plan's allowance, and your credits if you allowed that in ChatGP
 Run fusor to start.
 ```
 
-If you copy the settings URL, stop at `usage`. With only a sign-in, choose
-GPT-6 Luna alone if your plan lists it. For an unattended run, pass
+If you copy the settings URL, stop at `usage`. A plan alone gives no
+default pair. With no named lead, choose GPT-6 Luna alone for this session
+if your plan lists it, or add an Anthropic key to get a choice of pairs.
+The prices shown are list rates per million input and output tokens.
+Plan turns use your allowance and any credits you authorised in ChatGPT.
+They do not count towards a dollar budget. For an unattended run, pass
 `--model openai:gpt-6-luna --no-delegate`. `fusor setup` still asks for keys.
 
 `fusor login --help` explains where Fusor keeps your sign-in.
@@ -65,18 +99,27 @@ Linux without a display. End the current attempt before trying either route.
 
 ## Starting with keys
 
-When you start an interactive session in a trusted folder, pass `--trust` or
-`--no-trust`, answer Yes or No at the trust question, or start in your home
-directory (where Fusor asks no trust question), and Fusor finds no key, it asks
-for Anthropic, OpenAI and OpenRouter keys in that order. A session without the
-folder's files takes no key and no model from the folder. Input is hidden. Press Enter to skip a provider. An Anthropic key
-alone is enough to start.
+Choose a provider on the start screen to enter just that key. Input is
+hidden. Fusor tests the key and saves it in `~/.fusor/credentials.json`
+or `$FUSOR_HOME/credentials.json` with mode 0600. It prints the one line
+that matches your choice and leaves your shell unchanged.
 
-Fusor tests each key you type and saves working keys in
-`~/.fusor/credentials.json` with mode 0600. If a provider refuses a key,
-you can try again at the same prompt. If the provider is unreachable, Fusor
-skips that key without saving it. With no working key, Fusor exits with
-code 2. If a key passes its test but cannot be saved, Fusor exits with code 1.
+```text
+Saved. You can also set ANTHROPIC_API_KEY in your shell.
+Saved. You can also set OPENAI_API_KEY in your shell.
+Saved. You can also set OPENROUTER_API_KEY in your shell.
+```
+
+If the provider refuses the key, you can try again. Skipping the chosen
+key with Enter or failing to reach its provider ends this launch with
+code 2. A failed save exits with code 1.
+
+When a launch with flags such as `--trust` or `--no-trust` needs keys,
+Fusor still asks for Anthropic, OpenAI and OpenRouter keys in order.
+With trust settled, this also applies if `TERM` is missing, empty or
+`dumb`. Press Enter to skip a provider. An Anthropic key alone is enough
+to start. A session without the folder's files takes no key or model
+from the folder.
 
 At a key prompt, and while a key is tested, nothing you type is shown, and
 what you type before a prompt appears answers nothing. This starts at the
@@ -118,7 +161,7 @@ sidekick, or the lead alone, that you chose before. The key option asks only for
 ## Choosing default models
 
 When either `lead.model` or `sidekick.model` is missing from
-`~/.fusor/settings.json`, a new chat offers the pairs your keys can run.
+`~/.fusor/settings.json`, a new chat offers the pairs your keys and plan can run.
 Each row shows the lead and sidekick, their list prices per million input
 and output tokens, and where your code goes, including the upstream vendors
 on OpenRouter. The recommended pair comes first. The mark starts on the pair

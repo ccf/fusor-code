@@ -47,6 +47,51 @@ pub(crate) struct LogoutArgs {
     pub forget: bool,
 }
 
+pub(crate) const SIGNED_IN: &str = "Signed in with ChatGPT.";
+
+/// Use the chat's runtime and input. Only the verified subject and already
+/// open store are needed after reporting the outcome.
+pub(crate) async fn at_start(
+    args: LoginArgs,
+    command: &LoginContext<'_>,
+    input: &mut Input,
+    #[cfg(test)] issuer: Option<tests::TestIssuer<'_>>,
+) -> Result<(String, fusor_store::SessionStore), u8> {
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    if crate::signin_rig::scripted() {
+        return crate::signin_rig::register(command, input).await;
+    }
+    let attempt = args.sign_in(command, can_ask(), present_login_page, async |lines| {
+        confirm_with(lines, input).await
+    });
+    #[cfg(test)]
+    let attempt = args.with_test_issuer(command, issuer, attempt);
+    let success = attempt.await.map_err(|(code, text)| {
+        eprintln!("{text}");
+        code
+    })?;
+    report_start(&success.message(), success.plan_usage)?;
+    Ok((success._sub, success._store))
+}
+
+/// A saved grant without plan usage has its own reconsent remedy. End
+/// this launch there, before checking models or asking for a key.
+pub(crate) fn report_start(message: &str, plan_usage: bool) -> Result<(), u8> {
+    writeln!(io::stdout(), "{message}").map_err(|_| exit::FAILED)?;
+    plan_usage.then_some(()).ok_or(exit::USAGE)
+}
+
+#[cfg(all(feature = "test-rig", debug_assertions))]
+pub(crate) fn rig_page(url: &str, open: impl FnOnce(&str) -> bool) -> bool {
+    show(
+        &mut io::stdout().lock(),
+        None,
+        url,
+        || page_mode(false),
+        open,
+    )
+}
+
 pub(crate) fn can_ask() -> bool {
     io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -98,16 +143,17 @@ fn present_with(
     open: impl FnOnce(&str) -> bool,
 ) -> bool {
     let mut out = io::stdout().lock();
-    let mode = || {
-        route(
-            no_browser,
-            io::stdin().is_terminal(),
-            io::stdout().is_terminal(),
-            cfg!(target_os = "linux"),
-            |name| std::env::var_os(name),
-        )
-    };
-    show(&mut out, warning, url, mode, open)
+    show(&mut out, warning, url, || page_mode(no_browser), open)
+}
+
+fn page_mode(no_browser: bool) -> Option<Page> {
+    route(
+        no_browser,
+        io::stdin().is_terminal(),
+        io::stdout().is_terminal(),
+        cfg!(target_os = "linux"),
+        |name| std::env::var_os(name),
+    )
 }
 
 fn callback_port(url: &str) -> Option<u16> {
@@ -220,6 +266,12 @@ pub(crate) mod tests {
     use std::cell::Cell;
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStrExt;
+
+    pub(crate) struct TestIssuer<'a> {
+        pub client: crate::chatgpt::issuer::IssuerClient,
+        pub page: tokio::sync::oneshot::Sender<String>,
+        pub asked: &'a mut bool,
+    }
 
     const URL: &str = "https://example.test/?state=a&redirect_uri=http%3A%2F%2F127.0.0.1%3A8081%2Fauth%2Fcallback";
     const OPEN: &str = "Opening your browser. If it does not open, use this page:";

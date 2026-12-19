@@ -610,6 +610,7 @@ mod tests {
         f: Fixture,
         r: Rig,
         responses: FakeResponses,
+        snapshots: Mutex<Vec<access::SignIn>>,
         opened: Mutex<Option<OpenedPlan>>,
         scanner: Mutex<Option<Arc<Scanner>>>,
     }
@@ -627,7 +628,9 @@ mod tests {
 
     impl Backend for Local {
         fn snapshot(&self, dir: &Path, scanner: &Scanner) -> Result<access::Snapshot, String> {
-            Bridge.snapshot(dir, scanner)
+            let snapshot = Bridge.snapshot(dir, scanner)?;
+            self.snapshots.lock().unwrap().push(snapshot.state);
+            Ok(snapshot)
         }
 
         fn open_plan(
@@ -687,6 +690,7 @@ mod tests {
                 f: Fixture::new(),
                 r: Rig::start(IN_DATE).await,
                 responses,
+                snapshots: Mutex::default(),
                 opened: Mutex::default(),
                 scanner: Mutex::default(),
             }
@@ -752,6 +756,256 @@ mod tests {
             .await?;
             let source = run.plan.clone();
             Ok((run, source))
+        }
+
+        async fn first(
+            &self,
+            before: Option<Record>,
+            after: Option<Record>,
+            scope: Option<&str>,
+        ) -> Result<launch::Launch, u8> {
+            use crate::chatgpt::fake::{Browser, browse};
+
+            let mut p = self.process();
+            p.env.remove("ANTHROPIC_API_KEY");
+            p.env.remove("OPENAI_API_KEY");
+            let first = before.is_none();
+            let reconsent = before.as_ref().is_some_and(|r| !r.plan_usage);
+            if let Some(record) = before {
+                self.r.write(&record);
+            } else {
+                fs::remove_file(store::path(self.r.dir.path())).unwrap();
+            }
+            let fake = &self.r.fake;
+            launch::tests::first_launch(p, self, async |mut args, ctx| {
+                assert_eq!(self.snapshots.lock().unwrap().len(), 1);
+                assert!(!ctx.has_key && !args.switch && !args.no_browser && args.port.is_none());
+                assert_eq!(args.reconsent, reconsent);
+                // Keep the default port free for parallel tests.
+                args.port = Some(0);
+                let (send, page) = tokio::sync::oneshot::channel();
+                let callback = async {
+                    let page: String = page.await.unwrap();
+                    assert!(page.starts_with(&fake.uri()));
+                    let Some(scope) = scope else {
+                        return browse(&page, Browser::Deny("access_denied")).await;
+                    };
+                    let query = url::Url::parse(&page).unwrap();
+                    let params = query
+                        .query_pairs()
+                        .into_owned()
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    assert_eq!(
+                        params.get("prompt").map(String::as_str),
+                        reconsent.then_some("consent")
+                    );
+                    let claims = json!({"iss": fake.uri(), "sub": SUB, "aud": "fake-client",
+                        "exp": 4102444800u64, "nonce": params["nonce"],
+                        "email": "a@example.test", "email_verified": true});
+                    fake.token_answers(vec![fake.grant(claims, scope)]).await;
+                    browse(
+                        &page,
+                        Browser::Approve {
+                            client_id: first.then_some("fake-client"),
+                        },
+                    )
+                    .await;
+                };
+                let mut asked = false;
+                let issuer = crate::login::tests::TestIssuer {
+                    client: fake.client(),
+                    page: send,
+                    asked: &mut asked,
+                };
+                let mut input = fusor_tui::Input::default();
+                let login = crate::login::at_start(args, ctx, &mut input, Some(issuer));
+                let result = tokio::join!(login, callback).0;
+                assert_eq!(asked, first && scope.is_some());
+                let grant = result?;
+                self.r.rotated();
+                if let Some(change) = &after {
+                    self.r.write(change);
+                }
+                Ok(grant)
+            })
+            .await
+        }
+    }
+
+    // The terminal rig combines the two streams. Capture them separately in
+    // the local issuer tests, using the test binary with only this test active.
+    fn first_output() -> Option<(String, String)> {
+        const CHILD: &str = "FUSOR_TEST_FIRST_SIGNIN";
+        if std::env::var_os(CHILD).is_some() {
+            return None;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{text}{err}");
+        Some((text, err))
+    }
+
+    #[tokio::test]
+    async fn a_first_sign_in_reselects_before_opening_the_plan() {
+        use access::SignIn::{Ended, Missing, SignedIn};
+        if let Some((text, err)) = first_output() {
+            assert_eq!(text.matches(&format!("{SIGNED_IN}\n{USAGE}\n")).count(), 3);
+            assert!(!text.contains(BUDGET) && !text.contains("Run fusor to start."));
+            assert_eq!(
+                err.lines()
+                    .filter(|l| [USAGE, BUDGET, SIGNED_IN].contains(l))
+                    .collect::<Vec<_>>(),
+                [BUDGET]
+            );
+            return;
+        }
+        let ended = Record {
+            state: State::Ended,
+            ..signed_out()
+        };
+        for (before, state) in [
+            (None, Missing),
+            (Some(ended), Ended),
+            (Some(without_plan()), SignedIn),
+        ] {
+            let b = Local::new().await;
+            let capped = state == Ended;
+            if capped {
+                fs::write(
+                    b.r.dir.path().join("settings.json"),
+                    r#"{"maxBudgetUsd":1}"#,
+                )
+                .unwrap();
+            }
+            let run = b.first(before, None, Some(PLAN_SCOPE)).await.unwrap();
+            assert_eq!(*b.snapshots.lock().unwrap(), [state, SignedIn]);
+            let opened = b.opened.lock().unwrap().take().unwrap();
+            assert!(Arc::ptr_eq(&run.deps.provider, &opened.provider));
+            assert_eq!(run.deps.provider.access(), fusor_provider::Access::Plan);
+            assert!(run.openai_key.is_none());
+            let scanner = run.deps.scanner.as_ref().unwrap();
+            assert!(Arc::ptr_eq(
+                scanner,
+                b.scanner.lock().unwrap().as_ref().unwrap()
+            ));
+            // Only the exchange learns the code. A new scanner at reselection
+            // would know the saved tokens but would lose this earlier secret.
+            for token in ["fake-code-1", ACCESS, REFRESH] {
+                assert!(!scanner.known_hits(token).is_empty());
+            }
+            let sessions = run.store.sessions().unwrap().sessions;
+            assert_eq!(sessions.len(), 1);
+            let (id, meta) = &sessions[0];
+            assert_eq!(id, run.deps.session.as_ref().unwrap().id());
+            assert_eq!(meta.model.to_string(), MODEL);
+            run.providers.check_model.as_ref().unwrap()(&meta.model).unwrap();
+            assert!(run.first_run.notes.contains(&expected_notice(capped)));
+            sent(&b.responses, &[ACCESS]).await;
+            assert!(opened.source.drain(WAIT).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_grant_without_plan_usage_stops_before_model_selection() {
+        const END: &str = "end of launch";
+        if let Some((text, err)) = first_output() {
+            let output = text.split_once(END).unwrap().0;
+            assert_eq!(
+                output.lines().last(),
+                Some("Your plan does not grant usage to this app. Run fusor login --reconsent.")
+            );
+            assert!(output.contains(SIGNED_IN) && !output.contains(USAGE));
+            for stream in [output, &err] {
+                assert!(
+                    !stream.contains("OpenAI access changed during sign-in"),
+                    "{stream}"
+                );
+            }
+            return;
+        }
+        let b = Local::new().await;
+        assert_eq!(b.first(None, None, Some("openid")).await.err(), Some(2));
+        println!("{END}");
+        let saved = b.r.record();
+        assert!(saved.state == State::SignedIn && !saved.plan_usage && saved.tokens.is_some());
+        assert!(b.opened.lock().unwrap().is_none());
+        assert!(b.responses.bodies().await.is_empty());
+        assert!(!b.r.dir.path().join("settings.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_denied_first_sign_in_reports_the_failure_and_stops() {
+        if let Some((text, err)) = first_output() {
+            assert_eq!(
+                err.lines().last(),
+                Some("fusor: ChatGPT sign-in was denied (access_denied)")
+            );
+            no_notice(&text);
+            no_notice(&err);
+            return;
+        }
+        let b = Local::new().await;
+        assert_eq!(b.first(None, None, None).await.err(), Some(1));
+        assert!(!store::path(b.r.dir.path()).exists());
+        assert!(b.opened.lock().unwrap().is_none());
+        assert!(b.responses.bodies().await.is_empty());
+        assert_eq!(
+            fs::read_dir(b.r.dir.path().join("sessions"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grant_cannot_change_accounts_on_the_way_to_chat() {
+        for change in [signed_out(), other_account(), without_plan()] {
+            let b = Local::new().await;
+            assert_eq!(
+                b.first(None, Some(change), Some(PLAN_SCOPE)).await.err(),
+                Some(2)
+            );
+            assert_eq!(b.snapshots.lock().unwrap().len(), 2);
+            assert!(b.opened.lock().unwrap().is_none());
+            assert!(b.responses.bodies().await.is_empty());
+            let dir = b.r.dir.path();
+            assert!(!dir.join("settings.json").exists());
+            assert!(!dir.join("credentials.json").exists());
+            assert_eq!(fs::read_dir(dir.join("sessions")).unwrap().count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_sign_in_keeps_the_grant_and_drains_on_a_bad_plan_list() {
+        for (unlisted, named) in [(false, false), (true, false), (false, true)] {
+            let mut b = Local::new().await;
+            let dir = b.r.dir.path();
+            let home = dir.join("settings.json");
+            // A missing key for another lead must not mask a failed plan check.
+            let before = named.then_some(r#"{"lead":{"model":"anthropic:claude-opus-5-5"}}"#);
+            if let Some(text) = before {
+                fs::write(&home, text).unwrap();
+            }
+            b.responses = FakeResponses::start().await;
+            if unlisted {
+                b.responses.models(json!({"data":[{"id":"other"}]})).await;
+            }
+            assert_eq!(b.first(None, None, Some(PLAN_SCOPE)).await.err(), Some(2));
+            sent(&b.responses, &[ACCESS]).await;
+            let opened = b.opened.lock().unwrap().take().unwrap();
+            assert!(opened.source.0.tasks().closed);
+            b.r.rotated();
+            assert_eq!(fs::read_to_string(home).ok().as_deref(), before);
+            assert_eq!(fs::read_dir(dir.join("sessions")).unwrap().count(), 0);
         }
     }
 
@@ -2565,7 +2819,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
 
         // Every line outside this module that names it or reads the launch
         // field. A new one must be added here deliberately.
-        const MENTIONS: [(&str, &str); 6] = [
+        const MENTIONS: [(&str, &str); 7] = [
             (
                 "access.rs",
                 "let backend: Arc<dyn Backend> = Arc::new(crate::chatgpt::bridge::Bridge);",
@@ -2576,6 +2830,10 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                 "use crate::chatgpt::source::{DRAIN_WAIT, PlanSource, drain_plan};",
             ),
             ("launch.rs", "use crate::chatgpt::source::PlanSource;"),
+            (
+                "login.rs",
+                "pub client: crate::chatgpt::issuer::IssuerClient,",
+            ),
             (
                 "tui_cmd.rs",
                 ".map(|s| crate::chatgpt::source::plan_hooks(s, launch.openai_key.clone()));",
@@ -2662,8 +2920,20 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             "keys.get(ProviderId::OpenAi).is_some(),).map_err(|e|e.message(paths))}"
         )));
         let all = files.keys().map(|file| code(file)).collect::<String>();
+        // One definition and one caller of the in-process entry point.
+        // Count unqualified calls as well as calls through the login module.
+        assert_eq!(all.matches("at_start(").count(), 2);
+        assert!(launch.contains("login::at_start(args,ctx,self.input"));
+        let login = code("login.rs");
+        let (production, tests) = login.split_once("#[cfg(test)]pub(crate)modtests{").unwrap();
+        assert!(production.contains("fnat_start("));
+        assert!(tests.contains("pubclient:crate::chatgpt::issuer::IssuerClient,"));
         // LoginArgs can start a sign-in without naming the chatgpt module.
-        assert_eq!(all.matches(".sign_in(").count(), 0);
+        assert_eq!(all.matches(".sign_in(").count(), 1);
+        assert!(code("login.rs").contains(concat!(
+            "args.sign_in(command,can_ask(),present_",
+            "login_page,async|lines|{confirm_with(lines,input).await})"
+        )));
         assert_eq!(all.matches("::sign_in(").count(), 0);
         assert!(code("login.rs").contains(concat!(
             "pub(crate)structLoginContext<'a>{",
@@ -2715,6 +2985,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             .flat_map(str::split_whitespace)
             .collect();
         assert_eq!(auth.matches(".sign_in(").count(), 1);
+        assert_eq!(auth.matches("at_start(").count(), 0);
         assert!(auth.contains(concat!(
             "self.sign_in(&command,login::can_ask(),login::present_",
             "login_page,login::confirm,)"
