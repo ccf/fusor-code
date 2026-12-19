@@ -617,7 +617,7 @@ fn cancelling_start_leaves_only_the_trust_answer() {
         let home = signin_home(json!({}));
         let dir = home.path().join(".fusor");
         let cmd = CommandBuilder::new(fusor());
-        let env = [SIGNIN, DISPLAY, NO_PAUSE];
+        let env = [SIGNIN, DISPLAY, NO_PAUSE, NO_BURST];
         let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
         let settings = settings_bytes(&rig);
         yes(&mut rig);
@@ -906,7 +906,7 @@ fn continue_with_chatgpt_reaches_chat_in_one_process() {
         });
         let project = home.path().join("project");
         let mode = if failed { "start-fail" } else { "start" };
-        let env = [("FUSOR_RIG_SIGNIN", mode), DISPLAY, NO_PAUSE];
+        let env = [("FUSOR_RIG_SIGNIN", mode), DISPLAY, NO_PAUSE, NO_BURST];
         let mut rig = Rig::bare_fresh(home, &project, &[], &env, TRUST_FOOTER);
         let pid = rig.process.child.process_id().unwrap();
         let settings = settings_bytes(&rig);
@@ -951,7 +951,7 @@ fn declining_the_first_account_never_starts_a_chat() {
         home,
         &project,
         &[],
-        &[SIGNIN, DISPLAY, NO_PAUSE],
+        &[SIGNIN, DISPLAY, NO_PAUSE, NO_BURST],
         TRUST_FOOTER,
     );
     yes(&mut rig);
@@ -965,7 +965,7 @@ fn a_first_sign_in_can_add_an_anthropic_key_and_save_the_pair() {
         signin_home(json!({"maxBudgetUsd":1,"providers":{"anthropic":{"baseUrl":anthropic.url}}}));
     trust::commit(&home);
     let project = home.path().join("project");
-    let env = [SIGNIN, DISPLAY, NO_PAUSE];
+    let env = [SIGNIN, DISPLAY, NO_PAUSE, NO_BURST];
     let mut rig = Rig::bare_fresh(home.clone(), &project, &[], &env, TRUST_FOOTER);
     yes(&mut rig);
     sign_in(&mut rig, false, true);
@@ -1929,6 +1929,9 @@ const DEFAULTS: &str = "Pick the models new sessions start with.";
 const NOT_NOW: &str = "No default saved. Fusor will ask again next time.";
 const KEY: (&str, &str) = ("ANTHROPIC_API_KEY", "sk-ant-test-key");
 const NO_PAUSE: (&str, &str) = ("FUSOR_RIG_ASK_PAUSE_MS", "0");
+/// Keys sent one after another are never read as one burst, however late a loaded
+/// machine delivers the first.
+const NO_BURST: (&str, &str) = ("FUSOR_RIG_ASK_BURST_MS", "0");
 
 fn settings_bytes(rig: &Rig) -> Vec<u8> {
     fs::read(rig.home.path().join(".fusor/settings.json")).unwrap()
