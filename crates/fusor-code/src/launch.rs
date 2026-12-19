@@ -5185,6 +5185,81 @@ pub(crate) mod tests {
         assert!(launch.auto_compact);
     }
 
+    #[tokio::test]
+    async fn print_routes_a_bare_claude_lead_from_each_settings_file_through_openrouter() {
+        use crate::headless::{OutputFormat, drive};
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        // Inject a private managed directory while running the normal -p path.
+        for source in [
+            "~/.fusor/settings.json",
+            "--settings override.json",
+            "managed policy",
+            ".fusor/settings.json",
+            ".fusor/settings.local.json",
+        ] {
+            for choice in [json!({"model":"haiku"}), json!({"lead":{"model":"haiku"}})] {
+                let f = Fixture::new();
+                let mut process = f.process();
+                process.env.remove("ANTHROPIC_API_KEY");
+                process
+                    .env
+                    .insert("OPENROUTER_API_KEY".into(), SWITCH_KEY.into());
+                let managed = f.home.path().join("managed");
+                process.paths.managed_dir = Some(managed.clone());
+                let server = MockServer::start().await;
+                let reply =
+                    json!({"choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]});
+                Mock::given(method("POST"))
+                    .and(path("/v1/chat/completions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_raw(
+                        format!("data: {reply}\n\ndata: [DONE]\n\n"),
+                        "text/event-stream",
+                    ))
+                    .mount(&server)
+                    .await;
+                let mut flags = vec!["-p", "hi", "--trust", "--no-delegate"];
+                let personal = process.paths.fusor_dir.join("settings.json");
+                let file = match source {
+                    "~/.fusor/settings.json" => personal.clone(),
+                    "--settings override.json" => {
+                        flags.extend(["--settings", "override.json"]);
+                        f.repo_path().join("override.json")
+                    }
+                    "managed policy" => managed.join("managed-settings.json"),
+                    repo => f.repo_path().join(repo),
+                };
+                let mut home = if file == personal {
+                    choice.clone()
+                } else {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(file, choice.to_string()).unwrap();
+                    json!({})
+                };
+                home["providers"] = json!({"openrouter":{"baseUrl":server.uri()}});
+                fs::create_dir_all(&process.paths.fusor_dir).unwrap();
+                fs::write(personal, home.to_string()).unwrap();
+
+                let run = prepare_in(process, &args(&flags), LaunchMode::Print)
+                    .await
+                    .unwrap_or_else(|code| panic!("{source} {choice} stopped with {code}"));
+                assert!(run.role_lines.contains(source), "{}", run.role_lines);
+                assert_eq!(run.cfg.model.provider, ProviderId::OpenRouter);
+                assert_eq!(drive(run, OutputFormat::Text).await, 0, "{source} {choice}");
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(requests.len(), 1, "{source} {choice}");
+                let body: serde_json::Value = requests[0].body_json().unwrap();
+                assert_eq!(
+                    body["model"], "anthropic/claude-haiku-5.5",
+                    "{source} {choice}"
+                );
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn policy_and_flags_precede_settings_and_a_new_launch_reconsiders_the_folder() {
         for kind in [LaunchMode::Print, LaunchMode::Interactive] {

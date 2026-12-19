@@ -229,8 +229,11 @@ settings, the first source that makes a choice wins.
 
 All three Fusor files take [short names or full IDs](#model-names).
 Within one file, `lead.model` wins over the old spelling `model`.
-With either spelling, `opus` selects Anthropic. To send requests through
-OpenRouter, use `openrouter:anthropic/claude-opus-5.5`.
+If you have an OpenRouter key and no Anthropic key, a bare Claude name
+such as `haiku` in any settings file goes through OpenRouter. This also
+applies to managed settings and the file named by `--settings`. The flag
+`--model haiku` selects Anthropic. To choose the route explicitly, use
+`openrouter:anthropic/claude-haiku-5.5` or `anthropic:claude-haiku-5-5`.
 
 Both spellings take precedence over a Claude Code `model`. For a lead
 without a Fusor choice, Fusor checks `.claude/settings.local.json`,
@@ -265,7 +268,7 @@ no personal choice. It leaves the other role and the files alone.
 
 On resume, including `--continue`, the session starts with its original
 lead unless you pass `--model`. The lead must use the original provider.
-Fusor resolves the sidekick and both efforts again at launch.
+Fusor resolves the sidekick, both efforts and the level again at launch.
 
 ### Effort and level
 

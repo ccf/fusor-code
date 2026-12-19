@@ -210,12 +210,10 @@ impl ModelChoices<'_> {
         let mut label = None;
         let model = match name.map(|n| choose_ref(n, &lookup)).transpose()? {
             Some(Chosen::Model { mut model, one_m }) => {
-                // Only Claude Code settings infer an OpenRouter route. Both
-                // spellings in a Fusor file resolve like a model flag.
-                if matches!(
-                    source,
-                    ModelSource::File(Scope::Local | Scope::Project | Scope::User, _)
-                ) && name.is_some_and(|n| !n.contains(':'))
+                // Infer a route only for a bare name from a settings file.
+                // A model flag or an explicit provider keeps its destination.
+                if source.file().is_some()
+                    && name.is_some_and(|n| !n.contains(':'))
                     && model.provider == ProviderId::Anthropic
                     && self.available.contains(&ProviderId::OpenRouter)
                     && !self.available.contains(&ProviderId::Anthropic)
@@ -2044,19 +2042,47 @@ mod tests {
                         file,
                     );
                 }
-                // A bare Claude name in Fusor means the same thing with either
-                // spelling, even if the only key is for OpenRouter.
                 for value in [json!({"model":"haiku"}), json!({"lead":{"model":"haiku"}})] {
-                    let (models, skipped) =
-                        choose(&[(file, value)], NO_FLAGS, &[OpenRouter], false).unwrap();
-                    if file == PERSONAL {
-                        assert_eq!(models.lead.model.provider, Anthropic);
-                    } else {
-                        assert_eq!(skipped.reasons().count(), 1);
-                        assert_eq!(models.lead.model.model, "anthropic/claude-opus-5.5");
-                    }
+                    check_lead(
+                        choose(&[(file, value)], NO_FLAGS, &[OpenRouter], false).unwrap(),
+                        "openrouter:anthropic/claude-haiku-5.5",
+                        file,
+                    );
                 }
             }
+        }
+
+        #[test]
+        fn only_unqualified_settings_use_the_inferred_openrouter_route() {
+            let files = [(
+                PERSONAL,
+                json!({"model":"haiku","sidekick":{"model":"opus"}}),
+            )];
+            let (models, _) = choose(&files, NO_FLAGS, &[OpenRouter], true).unwrap();
+            assert_eq!(
+                models.sidekick.unwrap().to_string(),
+                "openrouter:anthropic/claude-opus-5.5"
+            );
+
+            let (both, _) = choose(&files, NO_FLAGS, &[Anthropic, OpenRouter], true).unwrap();
+            assert_eq!(both.lead.model.provider, Anthropic);
+            assert_eq!(both.sidekick.unwrap().provider, Anthropic);
+
+            let flags = (Some("haiku"), Some("opus"));
+            let (named, _) = choose(&files, flags, &[OpenRouter], true).unwrap();
+            assert_eq!(named.lead.model.provider, Anthropic);
+            assert_eq!(named.sidekick.unwrap().provider, Anthropic);
+            check_lead(
+                choose(
+                    &[(PERSONAL, json!({"model":"anthropic:haiku"}))],
+                    NO_FLAGS,
+                    &[OpenRouter],
+                    false,
+                )
+                .unwrap(),
+                "anthropic:claude-haiku-5-5",
+                PERSONAL,
+            );
         }
 
         #[test]

@@ -536,10 +536,8 @@ async fn settle(
         .into_iter()
         .flatten()
         .any(|s| matches!(s.scope, Scope::Managed | Scope::Flag));
-    if !fixed
-        && ctx.flags.1.is_none()
-        && let Some(previous) = io.models()
-    {
+    // The answer may itself be a replacement for an unavailable --sidekick-model.
+    if !fixed && let Some(previous) = io.models() {
         // The answer itself is kept as given, for the chats after this one.
         let mut restored = Answered {
             lead: previous.lead.clone(),
@@ -1294,6 +1292,7 @@ mod tests {
         io: Script,
         access: (ProviderKeys, Arc<fusor_secrets::Scanner>),
         lead: Option<&'static str>,
+        sidekick: Option<&'static str>,
         recorded: Option<ModelRef>,
         prices: Result<PriceTable, String>,
         draws: bool,
@@ -1328,6 +1327,7 @@ mod tests {
                     ..Script::default()
                 },
                 lead: None,
+                sidekick: None,
                 recorded: None,
                 draws: true,
                 selection: access::tests::scripted(
@@ -1350,7 +1350,7 @@ mod tests {
             let launch = &self.launch;
             let (settings, _) = load_settings(&launch.paths, &launch.fs, TrustState::Trusted, None);
             let prices = &self.prices;
-            let flags = (self.lead, None);
+            let flags = (self.lead, self.sidekick);
             let ctx = Interactive {
                 launch,
                 settings: &settings,
@@ -2435,6 +2435,36 @@ mod tests {
         assert!(q.text[0].starts_with("The model you named is GPT-6 Luna"));
         let labels: Vec<_> = q.rows.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(labels, ["Enter an OpenAI key", "Quit"]);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_for_a_sidekick_flag_survives_resume_and_clear() {
+        for (row, sidekick) in [(0, Some("claude-haiku-5-5")), (1, None)] {
+            let mut chat = Chat::new(&[Anthropic], &[]);
+            chat.sidekick = Some(LUNA);
+            chat.io.answer = Some(Answer::Row(row));
+            let (first, _) = chat.run().await.unwrap();
+            assert_eq!(first.sidekick.as_ref().map(|m| m.model.as_str()), sidekick);
+
+            // /resume restores the recorded lead. /clear uses the earlier
+            // answer's lead again. Both keep the sidekick or solo decision.
+            chat.recorded = Some(ModelRef {
+                provider: Anthropic,
+                model: "claude-fable-5-2".into(),
+            });
+            chat.lead = Some("anthropic:claude-fable-5-2");
+            let (resumed, _) = chat.run().await.unwrap();
+            assert_eq!(Some(resumed.lead.model), chat.recorded);
+            assert_eq!(resumed.sidekick, first.sidekick);
+
+            chat.recorded = None;
+            chat.lead = None;
+            let (cleared, _) = chat.run().await.unwrap();
+            assert_eq!(cleared.lead.model, first.lead.model);
+            assert_eq!(cleared.sidekick, first.sidekick);
+            assert_eq!(chat.io.questions.len(), 1);
+            assert!(chat.io.prompts.is_empty());
+        }
     }
 
     #[tokio::test]
