@@ -24,6 +24,9 @@ Entries are written for people who use Fusor or script against it.
   counts an interrupted summary in `compactions_failed`. The `Compactions:`
   line also shows the cost when both the installation and failure counts
   are zero.
+- `fusor login` now tries to open your browser on a local desktop and
+  still prints the sign-in URL. Use `--no-browser` to open it yourself.
+  Over SSH or on Linux without a display, Fusor skips the browser.
 - `fusor login` goes straight to the sign-in URL unless a setting needs
   attention. The success line changed from `Signed in as <email>.` to
   `Signed in with ChatGPT.` The reminder beginning

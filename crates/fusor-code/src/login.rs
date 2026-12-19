@@ -26,7 +26,7 @@ pub(crate) struct LoginArgs {
     pub reconsent: bool,
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..), help = "Listen on this loopback port for the browser to return.")]
     pub port: Option<u16>,
-    /// Print the sign-in page without opening a browser. This is the default.
+    /// Print the sign-in page without opening a browser.
     #[arg(long, verbatim_doc_comment)]
     pub no_browser: bool,
 }
@@ -53,10 +53,114 @@ pub(crate) fn can_ask() -> bool {
         && ask::can_ask(std::env::var("TERM").ok().as_deref())
 }
 
-// Both settings print the page. Never pass the URL to a process or a redirected stream.
-pub(crate) fn present(page: &str, _no_browser: bool) -> bool {
+pub(crate) fn present_login_page(warning: Option<&str>, url: &str, no_browser: bool) -> bool {
+    present_with(warning, url, no_browser, crate::opener::open)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Print,
+    Remote,
+    Local,
+}
+
+fn route(
+    no_browser: bool,
+    stdin: bool,
+    stdout: bool,
+    linux: bool,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Page> {
+    if !stdout {
+        return None;
+    }
+    if no_browser
+        || !stdin
+        || !ask::can_ask(var("TERM").as_deref().and_then(|s| s.to_str()))
+        || var("FUSOR_TASK").is_some()
+    {
+        return Some(Page::Print);
+    }
+    let display = |key| var(key).is_some_and(|value| !value.is_empty());
+    if var("SSH_CONNECTION").is_some()
+        || var("SSH_TTY").is_some()
+        || (linux && !display("DISPLAY") && !display("WAYLAND_DISPLAY"))
+    {
+        return Some(Page::Remote);
+    }
+    Some(Page::Local)
+}
+
+fn present_with(
+    warning: Option<&str>,
+    url: &str,
+    no_browser: bool,
+    open: impl FnOnce(&str) -> bool,
+) -> bool {
     let mut out = io::stdout().lock();
-    out.is_terminal() && writeln!(out, "{page}").and_then(|()| out.flush()).is_ok()
+    let mode = || {
+        route(
+            no_browser,
+            io::stdin().is_terminal(),
+            io::stdout().is_terminal(),
+            cfg!(target_os = "linux"),
+            |name| std::env::var_os(name),
+        )
+    };
+    show(&mut out, warning, url, mode, open)
+}
+
+fn callback_port(url: &str) -> Option<u16> {
+    let url = url::Url::parse(url).ok()?;
+    let (_, redirect) = url.query_pairs().find(|(key, _)| key == "redirect_uri")?;
+    url::Url::parse(&redirect).ok()?.port_or_known_default()
+}
+
+fn show(
+    out: &mut impl Write,
+    warning: Option<&str>,
+    url: &str,
+    mode: impl Fn() -> Option<Page>,
+    open: impl FnOnce(&str) -> bool,
+) -> bool {
+    let Some(page) = mode() else { return false };
+    let mut print = || {
+        if let Some(warning) = warning {
+            writeln!(out, "{warning}")?;
+        }
+        match page {
+            Page::Print => writeln!(out, "Open this page in a browser to sign in:")?,
+            Page::Local => writeln!(
+                out,
+                "Opening your browser. If it does not open, use this page:"
+            )?,
+            Page::Remote => {
+                writeln!(out, "No browser on this machine.")?;
+                if warning.is_none()
+                    && let Some(port) = callback_port(url)
+                {
+                    writeln!(
+                        out,
+                        "Forward port {port} or move your sign-in. See docs/setup.md."
+                    )?;
+                }
+            }
+        }
+        writeln!(out, "{url}")?;
+        out.flush()
+    };
+    if print().is_err() {
+        return false;
+    }
+    // Once the URL is visible, keep listening even if the launcher fails.
+    if page == Page::Local && mode() == Some(Page::Local) && !open(url) {
+        let _ = writeln!(
+            out,
+            "Fusor couldn't open the page. Copy the URL above into your browser."
+        )
+        .and_then(|()| out.flush());
+    }
+    true
 }
 
 fn account_question(mut text: Vec<String>) -> Question {
@@ -108,4 +212,353 @@ pub(crate) fn run(command: impl AsyncFnOnce(&Launch) -> Outcome) -> u8 {
         let _ = writeln!(io::stderr(), "{text}");
     }
     code
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const URL: &str = "https://example.test/?state=a&redirect_uri=http%3A%2F%2F127.0.0.1%3A8081%2Fauth%2Fcallback";
+    const OPEN: &str = "Opening your browser. If it does not open, use this page:";
+    const PRINT: &str = "Open this page in a browser to sign in:";
+    const REMOTE: &str = "No browser on this machine.";
+    const HINT: &str = "Forward port 8081 or move your sign-in. See docs/setup.md.";
+
+    pub(crate) fn local_page(
+        warning: Option<&str>,
+        url: &str,
+        no_browser: bool,
+        open: impl FnOnce(&str) -> bool,
+    ) -> String {
+        let mut out = Vec::new();
+        let mode = || {
+            route(no_browser, true, true, false, |key| {
+                (key == "TERM").then(|| "xterm".into())
+            })
+        };
+        assert!(show(&mut out, warning, url, mode, open));
+        String::from_utf8(out).unwrap()
+    }
+
+    pub(crate) fn without_opener(warning: Option<&str>, url: &str, flag: bool) -> bool {
+        present_with(warning, url, flag, |_| panic!("unexpected browser attempt"))
+    }
+
+    pub(crate) fn check_account(lines: Vec<String>) {
+        let question = account_question(lines);
+        assert_eq!(
+            question.text,
+            [
+                "Signed in to ChatGPT as a@example.test.",
+                "Is this your account?"
+            ]
+        );
+        assert_eq!(question.marked, None);
+        assert_eq!(question.rows[0].label, "Yes, keep this sign-in");
+        assert_eq!(question.rows[1].label, "No, discard it");
+    }
+
+    #[test]
+    fn opening_needs_an_explicit_local_terminal_choice() {
+        let local = format!("{OPEN}\n{URL}\n");
+        let manual = format!("{PRINT}\n{URL}\n");
+        let remote = format!("{REMOTE}\n{HINT}\n{URL}\n");
+        let check = |linux, stdin, stdout, no_browser, vars: &[(&str, &OsStr)], expected: &str| {
+            let mode = || {
+                route(no_browser, stdin, stdout, linux, |key| {
+                    vars.iter()
+                        .find(|(k, _)| *k == key)
+                        .map(|(_, v)| OsString::from(v))
+                        .or_else(|| (key == "TERM").then(|| "xterm".into()))
+                })
+            };
+            let mut out = Vec::new();
+            let mut calls = 0;
+            let shown = show(&mut out, None, URL, mode, |url| {
+                assert_eq!(url, URL);
+                calls += 1;
+                true
+            });
+            assert_eq!(shown, stdout);
+            assert_eq!(out, expected.as_bytes());
+            assert_eq!(calls, usize::from(expected == local));
+        };
+        for linux in [false, true] {
+            for stdin in [false, true] {
+                for stdout in [false, true] {
+                    for flag in [false, true] {
+                        let expected = if !stdout {
+                            ""
+                        } else if flag || !stdin {
+                            &manual
+                        } else {
+                            &local
+                        };
+                        check(
+                            linux,
+                            stdin,
+                            stdout,
+                            flag,
+                            &[("DISPLAY", ":0".as_ref())],
+                            expected,
+                        );
+                    }
+                }
+            }
+        }
+        let empty = OsStr::new("");
+        let bytes = OsStr::from_bytes(b"\xff");
+        for linux in [false, true] {
+            for key in ["SSH_CONNECTION", "SSH_TTY", "FUSOR_TASK"] {
+                for value in [empty, bytes] {
+                    let vars = [(key, value), ("DISPLAY", ":0".as_ref())];
+                    let expected = if key == "FUSOR_TASK" {
+                        &manual
+                    } else {
+                        &remote
+                    };
+                    check(linux, true, true, false, &vars, expected);
+                    check(linux, true, true, true, &vars, &manual);
+                }
+            }
+        }
+        for term in [empty, bytes, "dumb".as_ref()] {
+            check(false, true, true, false, &[("TERM", term)], &manual);
+        }
+        assert!(matches!(
+            route(false, true, true, false, |_| None),
+            Some(Page::Print)
+        ));
+        check(false, true, true, false, &[], &local);
+        check(true, true, true, false, &[], &remote);
+        check(true, true, true, true, &[], &manual);
+        for (display, wayland, expected) in [
+            (empty, empty, &remote),
+            (empty, bytes, &local),
+            (bytes, empty, &local),
+        ] {
+            check(
+                true,
+                true,
+                true,
+                false,
+                &[("DISPLAY", display), ("WAYLAND_DISPLAY", wayland)],
+                expected,
+            );
+        }
+        for (mode, expected) in [
+            (Page::Remote, format!("warning\n{REMOTE}\n{URL}\n")),
+            (Page::Print, format!("warning\n{manual}")),
+            (Page::Local, format!("warning\n{local}")),
+        ] {
+            let mut out = Vec::new();
+            assert!(show(
+                &mut out,
+                Some("warning"),
+                URL,
+                || Some(mode),
+                |_| mode == Page::Local
+            ));
+            assert_eq!(out, expected.as_bytes());
+        }
+
+        struct Writer<'a>(&'a Cell<bool>, bool);
+        impl Write for Writer<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.set(true);
+                if self.1 {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        for fail in [true, false] {
+            let flushed = Cell::new(false);
+            let mut out = Writer(&flushed, fail);
+            let mut opened = false;
+            assert_eq!(
+                show(
+                    &mut out,
+                    None,
+                    URL,
+                    || Some(Page::Local),
+                    |_| {
+                        assert!(flushed.get());
+                        opened = true;
+                        true
+                    }
+                ),
+                !fail
+            );
+            assert_eq!(opened, !fail);
+        }
+        let first = Cell::new(true);
+        let mode = || first.replace(false).then_some(Page::Local);
+        assert!(show(&mut Vec::new(), None, URL, mode, |_| panic!(
+            "lost terminal"
+        )));
+        assert!(!show(
+            &mut &mut [][..],
+            None,
+            URL,
+            || Some(Page::Local),
+            |_| panic!("failed write")
+        ));
+    }
+
+    #[test]
+    fn the_opener_gets_no_terminal_and_is_not_run_over_ssh_or_without_a_display() {
+        use crate::opener::tests::{reaped, script, stand_in};
+        use std::{env, fs, path::PathBuf, process::Command, time::Instant};
+
+        const CHILD: &str = "FUSOR_TEST_PAGE_CHILD";
+        const QUERY: &str = "&x=$(echo bad)&quote=';echo $HOME | cat";
+        let url = format!("{URL}{QUERY}");
+        if let Some(program) = env::var_os(CHILD) {
+            let program = PathBuf::from(program);
+            let flag = env::var_os("PRINT_ONLY").is_some();
+            let stdin = env::var_os("REDIRECT_STDIN").is_none();
+            assert_eq!(io::stdin().is_terminal(), stdin);
+            assert_eq!(can_ask(), stdin && env::var("TERM").unwrap() != "dumb");
+            println!("begin page");
+            let start = Instant::now();
+            assert!(present_with(None, &url, flag, |arg| {
+                println!("starting child");
+                stand_in(&program, arg)
+            }));
+            if env::var_os("TIMEOUT").is_some() {
+                reaped(&program.with_extension("pid"), start);
+            }
+            println!("end page");
+            return;
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let program = home.path().join("stand-in");
+        let record = program.with_extension("args");
+        script(
+            &program,
+            r#"
+            printf '%s\n' "$#" "$1" >> "$0.args"
+            echo child-stdout
+            echo child-stderr >&2
+            if [ -t 0 ] || [ -t 1 ] || [ -t 2 ] || ( : </dev/tty ) 2>/dev/null; then exit 1; fi
+            [ "$(pwd)" = / ] || exit 2
+            env > "$0.env"
+        "#,
+        );
+        let run = |extra: &[(&str, &str)], display: bool| {
+            let mut child = Command::new("script");
+            let cmd = r#"if [ "$REDIRECT_STDIN" ]; then exec </dev/null; fi
+                exec "$EXE" --exact "$NAME" --nocapture"#;
+            #[cfg(target_os = "macos")]
+            child.args(["-q", "/dev/null", "sh", "-c", cmd]);
+            #[cfg(target_os = "linux")]
+            child.args(["-qec", cmd, "/dev/null"]);
+            child
+                .env_clear()
+                .env(CHILD, &program)
+                .env("EXE", env::current_exe().unwrap())
+                .env("NAME", std::thread::current().name().unwrap())
+                .env("HOME", home.path())
+                .env("TERM", "xterm")
+                .env("SHELL", "/bin/sh")
+                .env("PATH", "/bin:/usr/bin:/unsafe")
+                .env("BROWSER", "ignore-me")
+                .env("XDG_DATA_DIRS", "/unsafe/data")
+                .env("XDG_DATA_HOME", "/unsafe/home")
+                .env("XDG_CONFIG_HOME", "/unsafe/config")
+                .env("XDG_CONFIG_DIRS", "/unsafe/dirs")
+                .env("OPENAI_API_KEY", "fake-key")
+                .env("HTTPS_PROXY", "fake-proxy")
+                .env("XAUTHORITY", "auth")
+                .env("XDG_RUNTIME_DIR", "runtime")
+                .env("DBUS_SESSION_BUS_ADDRESS", "bus")
+                .env("XDG_CURRENT_DESKTOP", "KDE")
+                .env("XDG_SESSION_TYPE", "x11")
+                .env("DESKTOP_SESSION", "plasma")
+                .env("KDE_FULL_SESSION", "true")
+                .env("KDE_SESSION_VERSION", "6")
+                .env("LANG", "C")
+                .env("LC_ALL", "C")
+                .env("LC_CTYPE", "C")
+                .envs(extra.iter().copied());
+            if display {
+                child.env("DISPLAY", ":0").env("WAYLAND_DISPLAY", "wayland");
+            }
+            let out = child.output().unwrap();
+            let text = String::from_utf8(out.stdout).unwrap().replace('\r', "");
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "{text} {:?}",
+                out.stderr
+            );
+            assert!(!text.contains("child-"), "{text}");
+            text.split_once("begin page\n")
+                .unwrap()
+                .1
+                .split_once("end page")
+                .unwrap()
+                .0
+                .to_owned()
+        };
+        let remote = format!("{REMOTE}\n{HINT}\n{url}\n");
+        let manual = format!("{PRINT}\n{url}\n");
+        for key in ["SSH_TTY", "SSH_CONNECTION"] {
+            assert_eq!(run(&[(key, "")], true), remote);
+        }
+        assert_eq!(run(&[("FUSOR_TASK", "")], true), manual);
+        assert_eq!(run(&[("REDIRECT_STDIN", "1")], true), manual);
+        assert_eq!(run(&[("TERM", "dumb")], true), manual);
+        assert_eq!(run(&[("PRINT_ONLY", "1"), ("SSH_TTY", "")], true), manual);
+        if cfg!(target_os = "linux") {
+            assert_eq!(run(&[], false), remote);
+        }
+        assert!(!record.exists());
+        let opened = format!("{OPEN}\n{url}\nstarting child\n");
+        assert_eq!(run(&[("SSH_CLIENT", "127.0.0.1 1234 22")], true), opened);
+        assert_eq!(fs::read_to_string(&record).unwrap(), format!("1\n{url}\n"));
+        let vars = fs::read_to_string(program.with_extension("env")).unwrap();
+        // The stand-in's /bin/sh adds its own bookkeeping before running env.
+        let mut vars: Vec<_> = vars
+            .lines()
+            .filter(|v| !v.starts_with("PWD=") && !v.starts_with("SHLVL=") && !v.starts_with("_="))
+            .collect();
+        vars.sort();
+        let home_var = format!("HOME={}", home.path().display());
+        let mut expected = vec![home_var.as_str(), "PATH=/usr/bin:/bin"];
+        if cfg!(target_os = "linux") {
+            expected.extend([
+                "DBUS_SESSION_BUS_ADDRESS=bus",
+                "DISPLAY=:0",
+                "WAYLAND_DISPLAY=wayland",
+                "XAUTHORITY=auth",
+                "XDG_RUNTIME_DIR=runtime",
+                "XDG_CURRENT_DESKTOP=KDE",
+                "XDG_SESSION_TYPE=x11",
+                "DESKTOP_SESSION=plasma",
+                "KDE_FULL_SESSION=true",
+                "KDE_SESSION_VERSION=6",
+                "LANG=C",
+                "LC_ALL=C",
+                "LC_CTYPE=C",
+            ]);
+        }
+        expected.sort();
+        assert_eq!(vars, expected);
+        script(&program, r#"echo $$ > "$0.pid"; exec /bin/sleep 12"#);
+        assert_eq!(
+            run(&[("TIMEOUT", "1")], true),
+            format!(
+                "{opened}Fusor couldn't open the page. Copy the URL above into your browser.\n"
+            )
+        );
+    }
 }

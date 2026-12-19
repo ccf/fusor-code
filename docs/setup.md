@@ -3,12 +3,19 @@
 ## Signing in with ChatGPT
 
 To use your ChatGPT plan, run `fusor login` before starting a chat.
-Fusor prints the sign-in URL for you to open.
+On a local desktop, Fusor prints the URL and tries to open your browser.
 
 ```text
-Open this page in a browser to sign in:
+Opening your browser. If it does not open, use this page:
 <url>
 ```
+
+On some Linux desktops the page may fail to open, so keep the command
+running and use the printed URL if that happens.
+
+On a shared machine, use `fusor login --no-browser` to print the URL only.
+Otherwise, other local users may see the sign-in state and challenge in
+the arguments to the browser opener.
 
 Back in the terminal, check the account if asked. To keep it, press
 1 and then Enter. When the plan is ready, the command ends with these lines.
@@ -41,6 +48,20 @@ ChatGPT plan or a metered API key. Your sign-in takes precedence over
 `~/.fusor/settings.json` can set `providers.openai.auth` to `"apiKey"` or
 `"chatgpt"`. The run flag `--openai-auth api-key` or `--openai-auth chatgpt`
 overrides that choice through `/clear` and `/resume`. Fusor never saves the flag.
+
+### Signing in over SSH
+
+Fusor skips the browser over SSH, even with a forwarded display, and on
+Linux without a display. End the current attempt before trying either route.
+
+- **Forward the callback port.** Connect with
+  `ssh -L 1455:127.0.0.1:1455 <remote>`. Run
+  `fusor login --no-browser --port 1455` on the remote machine. Open the
+  printed URL in your local browser and confirm the account in the remote
+  terminal if asked.
+- **Move your sign-in.** Sign in on a machine with a browser. Move only
+  `chatgpt-auth.json` to the remote Fusor home over SSH. Leave no copy
+  behind. Each machine keeps its own `host-id`.
 
 ## Starting with keys
 

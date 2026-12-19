@@ -91,3 +91,43 @@ fn no_terminal_never_asks() {
     assert!(out.stdout.is_empty());
     assert!(!home.path().join(".fusor/trust.json").exists());
 }
+
+#[test]
+fn login_help_and_piped_first_login_never_open_a_page() {
+    let home = tempfile::tempdir().unwrap();
+    let login = |args: &[&str]| {
+        assert_cmd::Command::cargo_bin("fusor")
+            .unwrap()
+            .env_clear()
+            .env("HOME", home.path())
+            .env("TERM", "xterm")
+            .env("DISPLAY", ":0")
+            .current_dir(home.path())
+            .arg("login")
+            .args(args)
+            .write_stdin("1\n")
+            .output()
+            .unwrap()
+    };
+    let help = login(&["--help"]);
+    assert!(help.status.success() && help.stderr.is_empty());
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("Print the sign-in page without opening a browser."));
+    assert!(!text.contains("This is the default.") && !text.contains("https://"));
+    assert!(text.contains(
+        "Fusor saves your sign-in to ~/.fusor/chatgpt-auth.json.\nRun fusor logout to remove it."
+    ));
+    assert!(!home.path().join(".fusor").exists());
+
+    for args in [&[][..], &["--no-browser"]] {
+        let out = login(args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            b"fusor login needs a terminal to confirm the account.\n"
+        );
+        assert!(!home.path().join(".fusor/host-id").exists());
+        assert!(!home.path().join(".fusor/chatgpt-auth.json").exists());
+    }
+}

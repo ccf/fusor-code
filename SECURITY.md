@@ -303,6 +303,9 @@ take precedence and setup never saves them.
 Keep `~/.fusor/chatgpt-auth.json` and `chatgpt-auth.json.tmp` private. Fusor
 writes both with mode 0600. Programs running as you can read them. Never share
 the printed sign-in URL or tokens. Check the account before accepting it.
+By default, Fusor passes the URL to the system opener as an argument that
+other local users may see while it runs, so use `fusor login --no-browser`
+on a shared machine.
 A disconnect in ChatGPT settings may take effect here only at the next
 refresh. `fusor logout --forget` deletes the local record without revoking tokens.
 

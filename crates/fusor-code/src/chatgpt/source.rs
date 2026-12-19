@@ -2715,9 +2715,10 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             .flat_map(str::split_whitespace)
             .collect();
         assert_eq!(auth.matches(".sign_in(").count(), 1);
-        assert!(
-            auth.contains("self.sign_in(&command,login::can_ask(),login::present,login::confirm)")
-        );
+        assert!(auth.contains(concat!(
+            "self.sign_in(&command,login::can_ask(),login::present_",
+            "login_page,login::confirm,)"
+        )));
         // The caller gets the verified subject and open store, never tokens or the email.
         assert!(auth.contains(concat!(
             "pub(crate)structLoginSuccess{",
