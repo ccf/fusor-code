@@ -92,6 +92,7 @@ fn print_mode_asks_nothing() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(out.stdout, b"hello\n");
     let err = stderr_of(&out);
+    assert!(!err.contains("How would you like to start?"), "{err}");
     assert!(!err.contains("Pick the models"), "{err}");
     assert!(
         !err.contains("browser") && !err.contains("sign-in"),
@@ -1709,6 +1710,8 @@ fn print_mode_keeps_exit_2_for_a_named_lead_with_no_sidekick() {
 #[test]
 fn p_with_no_key_names_the_keys_that_work() {
     let env = Env::new();
+    let settings = env.fusor_dir().join("settings.json");
+    let before = fs::read(&settings).unwrap();
     let out = env
         .fusor()
         .env_remove("ANTHROPIC_API_KEY")
@@ -1720,6 +1723,20 @@ fn p_with_no_key_names_the_keys_that_work() {
     let err = stderr_of(&out);
     assert!(err.contains("no provider key found"), "{err}");
     assert!(err.contains("fusor setup"), "{err}");
+    assert!(out.stdout.is_empty());
+    for forbidden in [
+        "How would you like to start?",
+        "Continue with ChatGPT",
+        "browser",
+        "sign-in",
+        "Pick the models",
+    ] {
+        assert!(!err.contains(forbidden), "{err}");
+    }
+    assert_eq!(fs::read(&settings).unwrap(), before);
+    for file in ["chatgpt-auth.json", "host-id", "credentials.json"] {
+        assert!(!env.fusor_dir().join(file).exists(), "{file}");
+    }
     // An OpenAI key alone is refused the same way, naming the keys that work.
     let out = env
         .fusor()

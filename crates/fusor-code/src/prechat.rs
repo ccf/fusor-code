@@ -21,6 +21,8 @@ pub(crate) struct Prechat {
     pub models: Option<crate::launch_plan::Answered>,
     /// Whether the chat being launched is this process's first. The chat's loop sets it.
     pub first_chat: bool,
+    /// True only when the program was invoked with no arguments.
+    pub bare: bool,
 }
 
 /// An unattended launch has no asker.
@@ -92,6 +94,7 @@ impl Prechat {
             folder: None,
             models: None,
             first_chat: true,
+            bare: false,
         })
     }
 
@@ -148,17 +151,20 @@ impl Prechat {
         &mut self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> T {
+        self.clear_input();
+        let result = tokio::task::spawn_blocking(work).await;
+        // Typing during the final check must not reach chat or the shell.
+        self.clear_input();
+        self.show_typing();
+        result.expect("pre-chat work failed")
+    }
+
+    fn clear_input(&self) {
         if let Err(e) = tcflush(io::stdin(), QueueSelector::IFlush) {
             let _ = self.signals.restore();
             eprintln!("fusor: cannot clear terminal input: {e}");
             std::process::exit(i32::from(exit::FAILED));
         }
-        let result = tokio::task::spawn_blocking(work).await;
-        if let Err(e) = self.signals.restore() {
-            eprintln!("fusor: cannot restore the terminal: {e}");
-            std::process::exit(i32::from(exit::FAILED));
-        }
-        result.expect("pre-chat work failed")
     }
 
     /// From here the session handles the first signal as cancellation.

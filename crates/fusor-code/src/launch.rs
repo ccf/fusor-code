@@ -45,7 +45,7 @@ use crate::headless::{
     run_profile, start_delegation, stored_keys, unused_folder_model,
 };
 use crate::prechat::Asker;
-use crate::{Launch as Process, exit, first_run, stats};
+use crate::{Launch as Process, exit, first_run, login, stats};
 
 /// Who the session runs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -447,6 +447,30 @@ pub(crate) fn keys_and_scanner(launch: &Process) -> (ProviderKeys, Arc<Scanner>)
     (keys, Arc::new(scanner))
 }
 
+/// Keep the scanner shared with the account check and any opened client.
+/// The credentials file can change while a question is up.
+pub(crate) fn reload_keys(
+    launch: &Process,
+    access: &mut (ProviderKeys, Arc<Scanner>),
+    saved: Option<ProviderId>,
+) -> Result<(), u8> {
+    let stored = crate::credentials::load(&launch.paths.fusor_dir).map_err(|e| {
+        eprintln!("fusor: {e}");
+        exit::FAILED
+    })?;
+    if let Some(id) = saved
+        && !stored.0.contains_key(&id)
+    {
+        eprintln!("fusor: the saved key is missing. Run fusor again.");
+        return Err(exit::FAILED);
+    }
+    access.0 = provider_keys(&launch.env, &stored);
+    for (name, value) in access.0.secrets() {
+        access.1.learn(name, value);
+    }
+    Ok(())
+}
+
 /// A named tier can be valid for the provider but unavailable on this model.
 fn cache_note(settings: &MergedSettings, m: &ModelRef) -> Option<String> {
     let provider = m.provider.as_str();
@@ -533,6 +557,59 @@ async fn prepare_with(
     prepare_access(launch, args, kind, resume, asker, select, None).await
 }
 
+/// State held across the interactive launch. The terminal and the local
+/// issuer tests use the same selection, planning and session handoff.
+pub(crate) trait LaunchPrompts: crate::launch_plan::Prompts {
+    fn folder(&self) -> Option<first_run::Folder>;
+    fn first_chat(&self) -> bool;
+    fn bare(&self) -> bool;
+    fn stderr_terminal(&self) -> bool;
+    fn hand_over(&self);
+    async fn login(
+        &mut self,
+        args: login::LoginArgs,
+        ctx: &login::LoginContext<'_>,
+    ) -> Result<(String, SessionStore), u8>;
+}
+
+impl LaunchPrompts for Asker<'_> {
+    fn folder(&self) -> Option<first_run::Folder> {
+        self.pre.folder.clone()
+    }
+    fn first_chat(&self) -> bool {
+        self.pre.first_chat
+    }
+    fn bare(&self) -> bool {
+        self.pre.bare
+    }
+    fn stderr_terminal(&self) -> bool {
+        std::io::stderr().is_terminal()
+    }
+    fn hand_over(&self) {
+        self.pre.hand_over();
+    }
+    async fn login(
+        &mut self,
+        args: login::LoginArgs,
+        ctx: &login::LoginContext<'_>,
+    ) -> Result<(String, SessionStore), u8> {
+        login::at_start(args, ctx, self.input).await
+    }
+}
+
+/// Look at the stored grant even when a personal setting selects a key
+/// or blocks the plan. Refresh and model checks come after this decision.
+fn lacks_access(keys: &ProviderKeys, selection: &Selection) -> bool {
+    if !keys.available().is_empty() {
+        return false;
+    }
+    let grant = &selection.snapshot;
+    !(grant.state == access::SignIn::SignedIn
+        && grant.sub.is_some()
+        && grant.plan_usage
+        && grant.usable_client)
+}
+
 struct Preparation<'a> {
     backend: Option<&'a dyn access::Backend>,
     opened: Option<OpenedPlan>,
@@ -545,7 +622,7 @@ pub(crate) async fn prepare_access(
     args: &RunArgs,
     kind: LaunchMode,
     resume: Option<SessionId>,
-    asker: Option<Asker<'_>>,
+    asker: Option<impl LaunchPrompts>,
     select: impl FnOnce(&Process, &MergedSettings, &ProviderKeys, &Scanner) -> Result<Selection, String>,
     backend: Option<&dyn access::Backend>,
 ) -> Result<Launch, u8> {
@@ -567,7 +644,7 @@ async fn assemble(
     args: &RunArgs,
     kind: LaunchMode,
     resume: Option<SessionId>,
-    asker: Option<Asker<'_>>,
+    asker: Option<impl LaunchPrompts>,
     select: impl FnOnce(&Process, &MergedSettings, &ProviderKeys, &Scanner) -> Result<Selection, String>,
     preparing: &mut Preparation<'_>,
 ) -> Result<Launch, u8> {
@@ -605,7 +682,7 @@ async fn assemble(
     let paths = &launch.paths;
     let root = &paths.project_root;
     let folder = match asker.as_ref() {
-        Some(a) => a.pre.folder.clone().ok_or(exit::UNTRUSTED)?,
+        Some(a) => a.folder().ok_or(exit::UNTRUSTED)?,
         None => first_run::unattended(&launch, args)?,
     };
     let state = folder.state_for(root);
@@ -766,6 +843,85 @@ async fn assemble(
     let sidekick_flag = args.sidekick_model.as_deref();
     // Read once: a folder's `model` leads only when it has a price.
     let prices = stats::prices(&paths.fusor_dir);
+    let mut asker = asker;
+    let first_chat = asker.as_ref().is_none_or(LaunchPrompts::first_chat);
+    // Interactive launches already require terminal stdin and stdout.
+    // The hidden prompts also need the person to be able to see stderr.
+    let can_ask = !print && asker.as_ref().is_some_and(LaunchPrompts::stderr_terminal);
+    let draws = can_ask && first_run::can_ask(launch.env.get("TERM").map(String::as_str));
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    let skip = !print && launch.env.contains_key("FUSOR_RIG_SKIP_KEYS");
+    #[cfg(not(all(feature = "test-rig", debug_assertions)))]
+    let skip = false;
+
+    let mut early_store = None;
+    if draws
+        && first_chat
+        && resumed.is_none()
+        && !skip
+        && let Some(io) = asker.as_mut().filter(|a| a.bare())
+        && lacks_access(&access.0, &selection)
+    {
+        use crate::launch_plan::{Start, start};
+
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        if let Some(ms) = launch
+            .env
+            .get("FUSOR_RIG_HOLD_BEFORE_START_MS")
+            .and_then(|s| s.parse().ok())
+        {
+            eprintln!("[rig before start]");
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        let (expected, saved) = match start(io, &launch, &settings, &selection).await? {
+            Start::ChatGpt { reconsent } => {
+                let command = login::LoginContext {
+                    paths,
+                    home: settings.openai_settings(),
+                    has_key: access.0.get(ProviderId::OpenAi).is_some(),
+                    scanner: access.1.clone(),
+                };
+                let args = login::LoginArgs {
+                    reconsent,
+                    ..Default::default()
+                };
+                let (sub, store) = io.login(args, &command).await?;
+                early_store = Some(store);
+                (Some(sub), None)
+            }
+            Start::Key(id) => (None, Some(id)),
+        };
+        reload_keys(&launch, &mut access, saved)?;
+        let fresh = access::with_backend(
+            paths,
+            &access.0,
+            &access.1,
+            args.openai_auth,
+            settings.openai_settings(),
+            preparing.backend,
+        )
+        .map_err(stop)?;
+        // A new key may become the first OpenAI credential. It cannot
+        // authorise a switch to or from an account while the list was up.
+        let changed = match expected {
+            Some(sub) => fresh.launch_sub() != Some(&sub),
+            None => {
+                let (before, after) = (&selection.snapshot, &fresh.snapshot);
+                before.sub != after.sub
+                    || before.state != after.state
+                    || before.plan_usage != after.plan_usage
+                    || before.usable_client != after.usable_client
+                    || selection.uses_plan(ProviderId::OpenAi)
+                        != fresh.uses_plan(ProviderId::OpenAi)
+            }
+        };
+        if changed {
+            eprintln!("OpenAI access changed during sign-in. Run fusor again.");
+            return Err(exit::USAGE);
+        }
+        selection = fresh;
+    }
+    let signed_in_now = early_store.is_some();
     // A folder can change a model, never its destination. Resolve just the
     // personal destinations before deciding whether print needs a list.
     let print_needs_list = || {
@@ -796,17 +952,21 @@ async fn assemble(
             Err(_) => false,
         }
     };
-    let mut early_store = None;
     if let Some(backend) = preparing.backend
         && selection.launch_sub().is_some()
         && (!print || print_needs_list())
     {
-        if resumed.is_none() {
+        if resumed.is_none() && early_store.is_none() {
             early_store = Some(open_store()?);
         }
         preparing.opened = selection
             .open_checked(backend, &paths.fusor_dir, &access.1)
             .await;
+        // A named lead elsewhere must not turn a failed first plan check
+        // into an offer to use a different provider.
+        if signed_in_now && let Some(reason) = selection.blocked_reason() {
+            return Err(stop(reason));
+        }
     }
     let ctx = crate::launch_plan::Interactive {
         launch: &launch,
@@ -816,7 +976,7 @@ async fn assemble(
         prices: &prices,
         may_delegate,
         recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
-        draws: asker.is_some() && first_run::can_ask(launch.env.get("TERM").map(String::as_str)),
+        draws,
     };
     // A launch that stops over its models first names a folder's `model` it did not use.
     let usage = |e: &str, keys: &ProviderKeys| {
@@ -838,8 +998,6 @@ async fn assemble(
     let plan_for = |keys: &ProviderKeys| {
         let available = selection.available(keys);
         #[cfg(all(feature = "test-rig", debug_assertions))]
-        let skip = !print && launch.env.contains_key("FUSOR_RIG_SKIP_KEYS");
-        #[cfg(all(feature = "test-rig", debug_assertions))]
         let available = if skip {
             [ProviderId::Anthropic].into()
         } else {
@@ -854,12 +1012,7 @@ async fn assemble(
         })
         .map_err(|e| usage(&e, keys))
     };
-    let mut asker = asker;
-    let first_chat = asker.as_ref().is_none_or(|a| a.pre.first_chat);
     let mut solo_note = None;
-    // The chat has stdin and stdout on a terminal. A prompt also needs stderr there:
-    // with it redirected the person would be asked for a key they cannot see asked for.
-    let can_ask = std::io::stderr().is_terminal();
     let models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
         let (models, note) =
             crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
@@ -1147,7 +1300,7 @@ async fn assemble(
     // Only once the chat's handler is listening: a failure above still exits under the
     // pre-chat listener.
     if let Some(asker) = asker {
-        asker.pre.hand_over();
+        asker.hand_over();
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
     providers = prepare_clients(providers, used, &keys, &settings, &scanner).map_err(stop)?;
@@ -1160,7 +1313,11 @@ async fn assemble(
     if (print || first_chat)
         && let Some(note) = &plan_notice
     {
-        eprintln!("{note}");
+        if !signed_in_now {
+            eprintln!("{note}");
+        } else if budget.is_some() {
+            eprintln!("{PLAN_BUDGET}");
+        }
     }
     let lead_note = cache_note(&settings, &model);
     if print {
@@ -1950,6 +2107,504 @@ pub(crate) mod tests {
         SignIn, Snapshot,
         tests::{scripted, signed_in},
     };
+
+    use crate::launch_plan::{self, Prompts};
+    use crate::login::{LoginArgs, LoginContext};
+    use crate::setup::{KeyOutcome, KeyStep};
+    use fusor_tui::ask::{Answer, Question};
+
+    // Exercise assemble without owning a terminal. The local issuer supplies
+    // the exchange, and the gate tests count every attempt to get that far.
+    struct Screen<L> {
+        login: L,
+        bare: bool,
+        first: bool,
+        stderr: bool,
+        folder: first_run::Folder,
+        models: Option<launch_plan::Answered>,
+        questions: Vec<Question>,
+        answer: Option<usize>,
+        logins: usize,
+        reads: usize,
+    }
+
+    impl<L> Screen<L> {
+        fn new(login: L) -> Self {
+            Self {
+                login,
+                bare: true,
+                first: true,
+                stderr: true,
+                folder: first_run::Folder::Without,
+                models: None,
+                questions: Vec::new(),
+                answer: None,
+                logins: 0,
+                reads: 0,
+            }
+        }
+
+        fn starts(&self) -> Vec<&Question> {
+            self.questions
+                .iter()
+                .filter(|q| {
+                    q.text
+                        .iter()
+                        .any(|line| line == "How would you like to start?")
+                })
+                .collect()
+        }
+    }
+
+    impl<L> crate::setup::KeyIo for Screen<L> {
+        fn ask(&mut self, _: &str) -> Option<String> {
+            Some(SWITCH_KEY.into())
+        }
+        fn check(&mut self, _: ProviderId, key: &str) -> crate::setup::KeyCheck {
+            assert_eq!(key, SWITCH_KEY);
+            Ok(None)
+        }
+    }
+
+    impl<L> Prompts for &mut Screen<L> {
+        async fn question(&mut self, q: Question) -> Answer {
+            self.questions.push(q);
+            match self.answer {
+                None => Answer::Esc,
+                Some(row) if self.questions.len() == 1 => Answer::Row(row),
+                Some(_) => Answer::Row(0),
+            }
+        }
+        fn models(&mut self) -> &mut Option<launch_plan::Answered> {
+            &mut self.models
+        }
+        async fn keys(
+            &mut self,
+            dir: &Path,
+            _: &MergedSettings,
+            step: KeyStep,
+        ) -> Result<KeyOutcome, u8> {
+            self.reads += 1;
+            let KeyStep::Start(_) = step else {
+                return Err(exit::USAGE);
+            };
+            Ok(crate::setup::key_step(
+                *self,
+                (&Default::default(), &Default::default()),
+                step,
+                dir,
+                false,
+                false,
+                true,
+            ))
+        }
+    }
+
+    impl<L> LaunchPrompts for &mut Screen<L>
+    where
+        L: AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
+    {
+        fn folder(&self) -> Option<first_run::Folder> {
+            Some(self.folder.clone())
+        }
+        fn first_chat(&self) -> bool {
+            self.first
+        }
+        fn bare(&self) -> bool {
+            self.bare
+        }
+        fn stderr_terminal(&self) -> bool {
+            self.stderr
+        }
+        fn hand_over(&self) {}
+        async fn login(
+            &mut self,
+            args: LoginArgs,
+            ctx: &LoginContext<'_>,
+        ) -> Result<(String, SessionStore), u8> {
+            self.logins += 1;
+            (self.login)(args, ctx).await
+        }
+    }
+
+    pub(crate) async fn first_launch(
+        mut p: Process,
+        backend: &dyn access::Backend,
+        login: impl AsyncFnMut(LoginArgs, &LoginContext<'_>) -> Result<(String, SessionStore), u8>,
+    ) -> Result<Launch, u8> {
+        p.env.insert("TERM".into(), "xterm".into());
+        let mut io = Screen::new(login);
+        io.answer = Some(0);
+        let result = prepare_access(
+            p,
+            &args(&[]),
+            LaunchMode::Interactive,
+            None,
+            Some(&mut io),
+            |p, settings, keys, scanner| {
+                access::with_backend(
+                    &p.paths,
+                    keys,
+                    scanner,
+                    None,
+                    settings.openai_settings(),
+                    Some(backend),
+                )
+            },
+            Some(backend),
+        )
+        .await;
+        assert_eq!((io.starts().len(), io.logins, io.reads), (1, 1, 0));
+        result
+    }
+
+    async fn unexpected_login(
+        _: LoginArgs,
+        _: &LoginContext<'_>,
+    ) -> Result<(String, SessionStore), u8> {
+        panic!("unexpected sign-in")
+    }
+
+    #[tokio::test]
+    async fn existing_access_skips_the_start_screen() {
+        use crate::credentials::{self, Keys};
+        let f = Fixture::new();
+        let dir = f.process().paths.fusor_dir;
+        fs::create_dir_all(&dir).unwrap();
+        for id in crate::setup::PROVIDERS {
+            for (env, file) in [(true, false), (false, true), (true, true)] {
+                let mut p = f.process();
+                p.env.insert("TERM".into(), "xterm".into());
+                p.env.remove("ANTHROPIC_API_KEY");
+                if env {
+                    p.env.insert(key_var(id).0.into(), SWITCH_KEY.into());
+                }
+                if file {
+                    credentials::store(&dir, &Keys([(id, DEPLOY.into())].into())).unwrap();
+                }
+                let mut io = Screen::new(unexpected_login);
+                let _ = prepare_access(
+                    p,
+                    &args(&[]),
+                    LaunchMode::Interactive,
+                    None,
+                    Some(&mut io),
+                    |_, _, keys, scanner| {
+                        assert_eq!(keys.get(id), Some(if env { SWITCH_KEY } else { DEPLOY }));
+                        if file {
+                            assert!(!scanner.known_hits(DEPLOY).is_empty());
+                        }
+                        Ok(scripted(Snapshot::missing(), id == ProviderId::OpenAi, &[]))
+                    },
+                    None,
+                )
+                .await;
+                assert_eq!((io.starts().len(), io.logins, io.reads), (0, 0, 0));
+                if file {
+                    fs::remove_file(credentials::path(&dir)).unwrap();
+                }
+            }
+        }
+
+        for (auth, spare, gateway, ended, list_fails) in [
+            ("", false, false, false, false),
+            ("", true, false, false, false),
+            ("apiKey", false, false, false, false),
+            ("chatgpt", true, false, false, false),
+            ("", false, true, false, false),
+            ("", false, false, false, true),
+            ("", true, false, true, false),
+        ] {
+            let mut p = f.process();
+            p.env.remove("ANTHROPIC_API_KEY");
+            p.env.insert("TERM".into(), "xterm".into());
+            if spare {
+                p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            }
+            let mut home = json!({});
+            if !auth.is_empty() {
+                home["auth"] = auth.into();
+            }
+            if gateway {
+                home["baseUrl"] = "http://127.0.0.1:1".into();
+            }
+            fs::write(
+                dir.join("settings.json"),
+                json!({"providers":{"openai":home}}).to_string(),
+            )
+            .unwrap();
+            let mut io = Screen::new(unexpected_login);
+            let result = prepare_access(
+                p,
+                &args(&[]),
+                LaunchMode::Interactive,
+                None,
+                Some(&mut io),
+                |_, settings, _, _| {
+                    let mut record = signed_in();
+                    if ended {
+                        record.state = SignIn::Ended;
+                    }
+                    let selected =
+                        access::select(None, settings.openai_settings(), Ok(record), spare)
+                            .unwrap();
+                    if list_fails {
+                        // The list contains no safe model ID, so the check fails.
+                        Ok(scripted(signed_in(), spare, &["invalid name"]))
+                    } else if auth.is_empty() && !gateway && !ended {
+                        Ok(scripted(signed_in(), spare, &["gpt-6-luna"]))
+                    } else {
+                        Ok(selected)
+                    }
+                },
+                None,
+            )
+            .await;
+            assert_eq!((io.starts().len(), io.logins), (0, 0));
+            if ended || list_fails || gateway {
+                assert!(io.questions.is_empty());
+                assert_eq!(result.err(), Some(exit::USAGE));
+            }
+        }
+        let mut p = f.process();
+        p.env.insert("TERM".into(), "xterm".into());
+        fs::write(dir.join("settings.json"), r#"{"lead":{"model":"anthropic:claude-opus-5-5"},"sidekick":{"model":"openai:gpt-6-luna"}}"#).unwrap();
+        let mut io = Screen::new(unexpected_login);
+        io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+        let _ = prepare_access(
+            p,
+            &args(&[]),
+            LaunchMode::Interactive,
+            None,
+            Some(&mut io),
+            |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (io.questions.len(), io.starts().len(), io.logins),
+            (1, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_key_rejoins_with_fresh_access_and_cannot_switch_to_a_new_plan() {
+        struct AfterKey(bool);
+        impl access::Backend for AfterKey {
+            fn snapshot(&self, _: &Path, scanner: &Scanner) -> Result<Snapshot, String> {
+                assert!(!scanner.known_hits(SWITCH_KEY).is_empty());
+                Ok(if self.0 {
+                    signed_in()
+                } else {
+                    Snapshot::missing()
+                })
+            }
+            fn open_plan(
+                &self,
+                _: &Path,
+                _: &Arc<Scanner>,
+                _: &str,
+                _: bool,
+            ) -> Result<OpenedPlan, String> {
+                panic!("the key answer did not choose a plan")
+            }
+        }
+
+        let f = Fixture::new();
+        for (row, id) in crate::setup::PROVIDERS.into_iter().enumerate() {
+            for changed in [false, true] {
+                let mut p = f.process();
+                p.env.remove("ANTHROPIC_API_KEY");
+                p.env.insert("TERM".into(), "xterm".into());
+                let dir = p.paths.fusor_dir.clone();
+                let settings = dir.join("settings.json");
+                let mut io = Screen::new(unexpected_login);
+                io.answer = Some(row + 1);
+                let result = prepare_access(
+                    p,
+                    &args(&[]),
+                    LaunchMode::Interactive,
+                    None,
+                    Some(&mut io),
+                    |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+                    Some(&AfterKey(changed)),
+                )
+                .await;
+                assert_eq!((io.starts().len(), io.reads, io.logins), (1, 1, 0));
+                if changed {
+                    assert_eq!(result.err(), Some(exit::USAGE));
+                    assert_eq!(io.questions.len(), 1);
+                    assert!(!settings.exists());
+                } else {
+                    let run = result.unwrap();
+                    assert_eq!(run.cfg.model.provider, id);
+                    assert_eq!(io.questions.len(), 2);
+                    assert!(!run.deps.scanner.unwrap().known_hits(SWITCH_KEY).is_empty());
+                    if id != ProviderId::OpenAi {
+                        fs::remove_file(&settings).unwrap();
+                    }
+                }
+                fs::remove_file(crate::credentials::path(&dir)).unwrap();
+                let p = f.process();
+                assert_eq!(
+                    reload_keys(&p, &mut keys_and_scanner(&p), Some(id)),
+                    Err(exit::FAILED)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_empty_bare_launch_asks() {
+        let f = Fixture::new();
+        let empty = || {
+            let mut p = f.process();
+            p.env.insert("TERM".into(), "xterm".into());
+            p.env.remove("ANTHROPIC_API_KEY");
+            p
+        };
+        let dir = empty().paths.fusor_dir;
+        fs::create_dir_all(&dir).unwrap();
+        for case in [
+            "missing",
+            "none",
+            "signed out",
+            "ended",
+            "client",
+            "usage",
+            "forced",
+            "named",
+            "key",
+            "gateway",
+            "unreadable settings",
+            "invalid",
+            "damaged",
+            "flags",
+            "print",
+            "later",
+            "stderr",
+            "dumb",
+            "empty term",
+            "no term",
+        ] {
+            let mut p = empty();
+            let mut io = Screen::new(unexpected_login);
+            let mut record = Snapshot::missing();
+            let mut settings = "{}";
+            let mut flags = args(&[]);
+            match case {
+                "none" => record.state = SignIn::None,
+                "signed out" => record.state = SignIn::SignedOut,
+                "ended" => record.state = SignIn::Ended,
+                "client" => {
+                    record = signed_in();
+                    record.usable_client = false;
+                }
+                "usage" => {
+                    record = signed_in();
+                    record.plan_usage = false;
+                }
+                "forced" => settings = r#"{"providers":{"openai":{"auth":"chatgpt"}}}"#,
+                "named" => settings = r#"{"lead":{"model":"openai:gpt-6-luna"}}"#,
+                "key" => settings = r#"{"providers":{"openai":{"auth":"apiKey"}}}"#,
+                "gateway" => {
+                    settings = r#"{"providers":{"openai":{"baseUrl":"http://127.0.0.1:1"}}}"#
+                }
+                "invalid" => settings = r#"{"providers":{"openai":{"auth":"invalid"}}}"#,
+                "unreadable settings" => settings = "{",
+                "flags" => {
+                    io.bare = false;
+                    flags = args(&["--trust"]);
+                }
+                "print" => flags = args(&["-p", "hi", "--no-delegate"]),
+                "later" => io.first = false,
+                "stderr" => io.stderr = false,
+                "dumb" | "empty term" => {
+                    p.env.insert(
+                        "TERM".into(),
+                        if case == "dumb" { "dumb" } else { "" }.into(),
+                    );
+                }
+                "no term" => {
+                    p.env.remove("TERM");
+                }
+                _ => {}
+            }
+            fs::write(dir.join("settings.json"), settings).unwrap();
+            let kind = if case == "print" {
+                LaunchMode::Print
+            } else {
+                LaunchMode::Interactive
+            };
+            let run = prepare_access(
+                p,
+                &flags,
+                kind,
+                None,
+                Some(&mut io),
+                |p, settings, _, _| {
+                    let snapshot = if case == "damaged" {
+                        Err("damaged".into())
+                    } else {
+                        Ok(record)
+                    };
+                    access::select(None, settings.openai_settings(), snapshot, false)
+                        .map_err(|e| e.message(&p.paths))
+                },
+                None,
+            )
+            .await;
+            assert_eq!(run.err(), Some(exit::USAGE), "{case}");
+            assert_eq!(io.logins, 0);
+            let old = matches!(case, "flags" | "dumb" | "empty term" | "no term" | "later");
+            assert_eq!(io.reads, usize::from(old), "{case}");
+            if old || matches!(case, "stderr" | "print" | "invalid" | "damaged") {
+                assert!(io.starts().is_empty(), "{case}");
+                continue;
+            }
+            let starts = io.starts();
+            assert_eq!(starts.len(), 1, "{case}");
+            let q = starts[0];
+            assert_eq!(
+                q.rows[2].not_offered.is_some(),
+                matches!(case, "forced" | "ended" | "client" | "usage"),
+                "{case}"
+            );
+            assert_eq!(
+                q.rows[0].not_offered.as_deref(),
+                match case {
+                    "key" => Some("Your providers.openai.auth setting requires an API key."),
+                    "gateway" => Some("Remove providers.openai.baseUrl to use a ChatGPT plan."),
+                    "unreadable settings" => Some("Fix your Fusor settings before signing in."),
+                    _ => None,
+                },
+                "{case}"
+            );
+            match case {
+                "ended" | "client" => assert_eq!(q.text[0], "Your ChatGPT sign-in ended."),
+                "usage" => assert_eq!(
+                    q.text[0],
+                    "ChatGPT hasn't granted plan usage. Continue with ChatGPT to ask again."
+                ),
+                _ => assert_eq!(q.text.len(), 1),
+            }
+        }
+        assert!(!dir.join("store.json").exists());
+        // Resume with the original lead but no keys. No first-run list.
+        let (id, _) = started(&f, "--no-trust").await;
+        let mut io = Screen::new(unexpected_login);
+        let _ = prepare_access(
+            empty(),
+            &args(&[]),
+            LaunchMode::Interactive,
+            Some(id),
+            Some(&mut io),
+            |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+            None,
+        )
+        .await;
+        assert!(io.starts().is_empty() && io.reads == 1);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_plan_stop_precedes_resumed_work() {

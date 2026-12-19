@@ -318,6 +318,7 @@ pub(crate) mod tests {
                 ("chatgpt/command.rs".into(), PRESENTER),
                 ("login.rs".into(), "opener"),
                 ("login.rs".into(), PRESENTER),
+                ("login.rs".into(), PRESENTER),
                 ("main.rs".into(), "opener")
             ]
         );

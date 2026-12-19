@@ -140,6 +140,7 @@ enum ConfigCommand {
 
 fn main() -> ExitCode {
     deny_environment_reads();
+    let bare = std::env::args_os().len() == 1;
     let cli = Cli::parse();
     if cli.command.is_none() {
         // Every launch of a session, before anything else it says.
@@ -176,7 +177,7 @@ fn main() -> ExitCode {
             eprintln!("fusor: --approve-exec-config needs -p");
             exit::USAGE
         }
-        None => tui_cmd::run(cli.run),
+        None => tui_cmd::run(cli.run, bare),
     };
     ExitCode::from(code)
 }

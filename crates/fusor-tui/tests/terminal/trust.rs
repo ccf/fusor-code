@@ -1385,6 +1385,10 @@ fn two_enters_start_a_fresh_repository_and_neither_is_asked_again() {
         assert!(rig.output.contains("Saved to ~/.fusor/settings.json: lead"));
         rig.quit();
         let mut again = launch(READY);
+        for run in [&rig, &again] {
+            assert!(!run.output.contains("ChatGPT"), "{}", run.output);
+            assert!(!run.output.contains("start?"), "{}", run.output);
+        }
         for word in ["Yes,", "delegated", "Enter saves", "gained rules"] {
             assert!(!again.output.contains(word), "{}", again.output);
         }

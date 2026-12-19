@@ -55,14 +55,13 @@ Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, wi
   then the lead reviews the diff.
 - **Changes you can hold and undo.** The sidekick works outside your repo; you can hold or
   revert what lands.
-- **One command to start.** `fusor` finds or asks for your key and offers a lead and a
-  sidekick with their prices.
+- **One command to start.** `fusor` offers the pairs you can run and shows their prices.
 - **Your Claude Code setup carries over.** Fusor reads your `CLAUDE.md` files, settings and
   rules as they are.
 - **Cost per model, waste included.** `fusor stats last` shows metered costs and what
   discarded attempts cost.
-- **Continue with ChatGPT.** Use `fusor login` to sign in with your
-  ChatGPT plan without an OpenAI API key.
+- **Continue with ChatGPT.** Sign in at first launch or with `fusor login`
+  to use your plan without an OpenAI API key.
 - **Named pairs, and a new sidekick mid-session.** <sup>soon</sup> Pick `opus+luna`, or
   change either model in the chat.
 
@@ -74,7 +73,12 @@ cd your-project
 fusor
 ```
 
-Fusor asks for a key if it finds neither a key nor a sign-in, then offers models.
+Answer the folder trust question if it appears. With no key or usable sign-in,
+Fusor marks **Continue with ChatGPT** first unless a setting blocks it. Wait
+for a quiet second, then press Enter to sign in, or use ↑ ↓ or a number and
+Enter to choose one provider's key. With a pair available and either default
+unset, you can save both models or choose **Not now**. The chat opens in
+the same terminal.
 
 ## How it works
 
@@ -127,7 +131,7 @@ independent open-source implementation and is not affiliated with it.
   <tr>
     <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/providers/openai-dark.svg"><img src="docs/assets/providers/openai.svg" width="24" height="24" alt="OpenAI"></picture></td>
     <td><b>ChatGPT</b><br>OpenAI</td>
-    <td><b>Continue with ChatGPT</b><br><code>fusor login</code> uses your ChatGPT plan<br>or <code>OPENAI_API_KEY</code></td>
+    <td><b>Continue with ChatGPT</b> or <code>fusor login</code> for your plan<br>or <code>OPENAI_API_KEY</code></td>
     <td>lead, sidekick</td>
   </tr>
   <tr>
@@ -144,10 +148,11 @@ independent open-source implementation and is not affiliated with it.
   </tr>
 </table>
 
-Run `fusor login`. On a local desktop, Fusor tries to open your browser.
-If it doesn't open, use the printed URL. Confirm the account in the terminal
-if asked. When your plan is ready, Fusor shows the usage notice and ends with
-`Run fusor to start.`
+Choose **Continue with ChatGPT** at the start screen or run `fusor login`
+separately. On a local desktop, Fusor tries to open your browser. If it doesn't
+open, use the printed URL. The account question starts unmarked. Check the
+account, then press 1 and Enter to keep it. After sign-in, only the separate
+command ends with `Run fusor to start.`
 
 On a shared machine, use `fusor login --no-browser`. Over SSH, you can
 [forward the callback port or move your sign-in](docs/setup.md#signing-in-over-ssh).
@@ -156,10 +161,14 @@ Your ChatGPT sign-in takes precedence over an OpenAI API key, including in scrip
 `fusor login --status` shows which access a launch would use. Pass `--openai-auth api-key`
 for metered access on one run or set `providers.openai.auth` to `"apiKey"` in
 `~/.fusor/settings.json` to keep using the key. `fusor logout` signs out.
-With only a sign-in, choose a solo lead.
+With only a plan, choose GPT-6 Luna alone for this session if your plan lists
+it, or add an Anthropic key to save a pair.
 
-Fusor reads keys from the environment or its own saved keys. A sign-in counts as
-direct OpenAI access when Fusor recommends a pair.
+Fusor checks the key you enter with input hidden and saves it in
+`~/.fusor/credentials.json`. A key in your shell takes priority over a saved
+key. Any key or usable sign-in skips the start screen, as do launches with
+arguments such as `--trust`. A plan counts as direct OpenAI access when
+Fusor recommends a pair.
 
 | Access | Lead | Sidekick |
 |---|---|---|
@@ -252,9 +261,10 @@ and its allow rules apply only once you trust the project. Read
 ## Status
 
 The current release is 0.4.0. It supports interactive chat, unattended runs, delegation
-and landings on macOS on Apple silicon and on Linux. On a first run, Fusor asks for a
-key if it finds none and offers default models when a pair can run. You can choose
-to have it remember a trusted folder. Lines marked <sup>soon</sup> are not in a release yet.
+and landings on macOS on Apple silicon and on Linux. You can choose to have Fusor
+remember a trusted folder. The new first-run choice between ChatGPT and a key
+is in [Unreleased](CHANGELOG.md#unreleased). Lines marked <sup>soon</sup> are
+not in a release yet.
 See the [roadmap](docs/roadmap.md) for what's planned and in what order.
 
 Only the Anthropic path has been run against a live key so far. A ChatGPT sign-in and one

@@ -25,7 +25,7 @@ use crate::launch::build_provider;
 use crate::{Launch, access, exit, output, stats};
 
 /// The providers setup asks about, in order.
-const PROVIDERS: [ProviderId; 3] = [
+pub(crate) const PROVIDERS: [ProviderId; 3] = [
     ProviderId::Anthropic,
     ProviderId::OpenAi,
     ProviderId::OpenRouter,
@@ -153,6 +153,9 @@ pub(crate) type KeyCheck = Result<Option<Vec<String>>, (String, Option<ErrorClas
 pub(crate) trait KeyIo {
     fn ask(&mut self, prompt: &str) -> Option<String>;
     fn check(&mut self, p: ProviderId, key: &str) -> KeyCheck;
+    fn report(&mut self, line: &str) {
+        println!("{line}");
+    }
     /// The exit code, once a prompt was interrupted or could not be shown. The key step
     /// then asks nothing more and stores nothing. Setup never stops this way.
     fn stopped(&self) -> Option<u8> {
@@ -233,13 +236,22 @@ pub(crate) struct KeyOutcome {
     pub(crate) stopped: Option<u8>,
 }
 
-/// Finds or asks for each provider's key and tests it. `only` limits this to one provider.
+#[derive(Clone, Copy)]
+pub(crate) enum KeyStep {
+    All,
+    /// A missing provider for a model the person wants to run.
+    One(ProviderId),
+    /// A choice on the start screen gets a single confirmation, after saving.
+    Start(ProviderId),
+}
+
+/// Finds or asks for the requested keys and tests them.
 /// Only typed keys that pass are stored. At launch, `again` lets the person
 /// correct a refused key without starting over.
 pub(crate) fn key_step(
     io: &mut dyn KeyIo,
     (env, stored): (&BTreeMap<String, String>, &Keys),
-    only: Option<ProviderId>,
+    step: KeyStep,
     fusor_dir: &Path,
     non_interactive: bool,
     broken: bool,
@@ -247,10 +259,10 @@ pub(crate) fn key_step(
 ) -> KeyOutcome {
     let mut outcome = KeyOutcome::default();
     let mut to_store = Keys::default();
-    for p in PROVIDERS
-        .into_iter()
-        .filter(|&p| only.is_none_or(|id| p == id))
-    {
+    for p in PROVIDERS.into_iter().filter(|&p| match step {
+        KeyStep::All => true,
+        KeyStep::One(id) | KeyStep::Start(id) => id == p,
+    }) {
         let (var, _) = key_var(p);
         let prompt = || format!("{} API key (Enter to skip): ", display_name(p));
         let (mut key, mut source) = if let Some(k) = env.get(var).filter(|k| !k.is_empty()) {
@@ -313,11 +325,13 @@ pub(crate) fn key_step(
             return outcome;
         }
         if let Ok(list) = checked {
-            let count = list
-                .as_ref()
-                .map(|l| format!(", {} models", l.len()))
-                .unwrap_or_default();
-            println!("  {p}: ok, key {}{count}", source.describe());
+            if !matches!(step, KeyStep::Start(_)) {
+                let count = list
+                    .as_ref()
+                    .map(|l| format!(", {} models", l.len()))
+                    .unwrap_or_default();
+                io.report(&format!("  {p}: ok, key {}{count}", source.describe()));
+            }
             outcome.providers.insert(p, KeyStatus::Usable(list));
             if matches!(source, Source::Typed) {
                 to_store.0.insert(p, key);
@@ -341,13 +355,17 @@ pub(crate) fn key_step(
         } else {
             credentials::store(fusor_dir, &to_store)
         };
-        match saved {
-            Ok(()) => println!(
+        match (saved, step) {
+            (Ok(()), KeyStep::Start(p)) => io.report(&format!(
+                "Saved. You can also set {} in your shell.",
+                key_var(p).0
+            )),
+            (Ok(()), _) => io.report(&format!(
                 "Saved {} key(s) to {} (readable only by you)",
                 to_store.0.len(),
                 credentials::path(fusor_dir).display()
-            ),
-            Err(e) => {
+            )),
+            (Err(e), _) => {
                 println!("Could not save the keys: {e}");
                 outcome.save_failed = true;
             }
@@ -445,7 +463,7 @@ pub fn run(non_interactive: bool) -> u8 {
             stopped: None,
         },
         (&launch.env, &stored),
-        None,
+        KeyStep::All,
         fusor_dir,
         non_interactive,
         broken,
@@ -941,7 +959,7 @@ mod tests {
         let result = key_step(
             &mut io,
             (&BTreeMap::new(), &stored),
-            None,
+            KeyStep::All,
             dir.path(),
             false,
             false,
@@ -979,7 +997,7 @@ mod tests {
         let result = key_step(
             &mut io,
             (&env, &saved),
-            None,
+            KeyStep::All,
             dir.path(),
             false,
             false,
@@ -997,7 +1015,7 @@ mod tests {
         let result = key_step(
             &mut io,
             (&env, &saved),
-            None,
+            KeyStep::All,
             dir.path(),
             true,
             false,
@@ -1019,7 +1037,7 @@ mod tests {
         let result = key_step(
             &mut io,
             (&BTreeMap::new(), &Keys::default()),
-            Some(ProviderId::OpenAi),
+            KeyStep::One(ProviderId::OpenAi),
             dir.path(),
             false,
             false,

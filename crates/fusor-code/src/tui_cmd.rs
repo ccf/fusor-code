@@ -39,7 +39,7 @@ enum Target {
 
 /// Runs the chat. Without a terminal on stdin and stdout there is nobody to chat with, so it
 /// prints the usage instead (Ruling T14).
-pub fn run(mut args: RunArgs) -> u8 {
+pub fn run(mut args: RunArgs, bare: bool) -> u8 {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         eprintln!(
             "fusor: the interactive session needs a terminal. To run one prompt without one, \
@@ -82,6 +82,7 @@ pub fn run(mut args: RunArgs) -> u8 {
             }
         }
     };
+    pre.bare = bare;
     // `/clear` and `/resume` end a session and start the next one here, each with a fresh
     // launch.
     let mut notices = None;

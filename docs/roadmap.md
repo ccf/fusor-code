@@ -11,8 +11,8 @@ choose models, and measure when a sidekick helps. The order below is approximate
 
 ### Signing in with ChatGPT
 
-1. **[Continue with ChatGPT][login].** Offer this before the OpenAI key prompt on
-   first run and in `fusor setup`.
+1. **[Continue with ChatGPT in setup][login].** Offer sign-in before the
+   OpenAI key prompt in `fusor setup`.
 2. **[Sign in from chat][chat].** Add `/login` and `/logout` so you can renew access
    and resume the same conversation on your plan.
 

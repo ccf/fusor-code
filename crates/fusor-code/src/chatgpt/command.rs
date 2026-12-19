@@ -14,7 +14,7 @@ use super::issuer::{Issuer, IssuerClient};
 use super::{store, token};
 use crate::access::{self, Access, Backend, Reason, SelectError, Selection, SignIn, Stop};
 use crate::launch::PLAN_NOTICE;
-use crate::login::{self, LoginArgs, LoginContext, LogoutArgs, Outcome};
+use crate::login::{self, LoginArgs, LoginContext, LogoutArgs, Outcome, SIGNED_IN};
 use crate::{Launch, exit};
 
 impl From<&LoginArgs> for Options {
@@ -64,7 +64,7 @@ impl LoginArgs {
             .await
     }
 
-    async fn sign_in_with(
+    pub(super) async fn sign_in_with(
         &self,
         command: &LoginContext<'_>,
         client: IssuerClient,
@@ -111,7 +111,6 @@ impl LogoutArgs {
     }
 }
 
-const SIGNED_IN: &str = "Signed in with ChatGPT.";
 const MISSING_KEY: &str =
     "Your setting providers.openai.auth chooses the API key, but no OpenAI API key was found.";
 
