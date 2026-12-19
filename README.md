@@ -9,7 +9,7 @@ frontier lead model plans the work, reviews the results and talks to you. A chea
 sidekick model does the legwork: searching, editing and running the tests.
 
 > [!NOTE]
-> Fusor is at version 0.4.0, an early release for macOS and Linux. Lines marked
+> Fusor is at version 0.5.0, an early release for macOS and Linux. Lines marked
 > <sup>soon</sup> describe planned features. See [Status](#status).
 
 ## Install
@@ -282,7 +282,7 @@ and instructions and run the lead alone. Read
 
 ## Status
 
-The current release is 0.4.0. It supports interactive chat, unattended runs, delegation
+The current release is 0.5.0. It supports interactive chat, unattended runs, delegation
 and landings on macOS on Apple silicon and on Linux. You can choose to have Fusor
 remember a trusted folder. The new first-run choice between ChatGPT and a key
 is in [Unreleased](CHANGELOG.md#unreleased). Lines marked <sup>soon</sup> are
