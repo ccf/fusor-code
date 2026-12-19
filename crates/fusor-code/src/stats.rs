@@ -123,11 +123,13 @@ impl CompactionWaits {
     /// Called once per validated background ending, including unused work.
     fn finish(
         &mut self,
-        installed: bool,
+        disposition: Option<CompactionDisposition>,
         reason: Option<CompactionReason>,
         waited_ms: Option<u64>,
     ) {
-        self.completed += 1;
+        // A cancelled stream may have cost a wait without ever finishing.
+        self.completed += u32::from(disposition != Some(CompactionDisposition::Cancelled));
+        let installed = disposition.is_none();
         let Some((reason, ms)) = reason.zip(waited_ms) else {
             self.installed_without_wait += u32::from(installed);
             return;
@@ -283,7 +285,7 @@ impl Summary {
                     s.compactions += 1;
                     legacy_installs += u32::from(id.is_none());
                     if info.background {
-                        s.compaction_waits.finish(true, *join_reason, *waited_ms);
+                        s.compaction_waits.finish(None, *join_reason, *waited_ms);
                     }
                 }
                 LogEvent::CompactionClosed {
@@ -299,7 +301,8 @@ impl Summary {
                         s.compactions_failed += 1;
                     }
                     if info.background {
-                        s.compaction_waits.finish(false, *join_reason, *waited_ms);
+                        s.compaction_waits
+                            .finish(Some(*disposition), *join_reason, *waited_ms);
                     }
                 }
                 LogEvent::ModelTurn {
@@ -1905,6 +1908,7 @@ mod tests {
                 (None, interrupted),
                 (Some(Failed), wait(Overflow, 4_000)),
                 (Some(Discarded), wait(Requested, 8_000)),
+                (Some(Discarded), CompactionWait::default()),
             ] {
                 let id = snapshot(store, lead, LUNA, Access::Metered);
                 let event = if close == Some(Failed) {
@@ -1923,11 +1927,11 @@ mod tests {
         });
         let prices = test_prices();
         assert_eq!((s.compactions, s.compactions_failed), (3, 1));
-        assert_eq!(s.compaction_usd, Some(Decimal::new(400212, 6)));
+        assert_eq!(s.compaction_usd, Some(Decimal::new(500212, 6)));
         assert_eq!(
             stats_json(&id, &s, &prices)["compaction_waits"],
             json!({
-                "completed":5, "installed_without_wait":1,
+                "completed":6, "installed_without_wait":1,
                 "threshold":{"joined":2,"waited_ms":9},
                 "overflow":{"joined":1,"waited_ms":4},
                 "requested":{"joined":1,"waited_ms":8},
@@ -1935,7 +1939,7 @@ mod tests {
         );
         let text = stats_text(&id, &s, &prices);
         for row in [
-            "Background compactions: 5 completed, 1 installed without waiting",
+            "Background compactions: 6 completed, 1 installed without waiting",
             "threshold: 2 joined, 9 ms",
             "overflow: 1 joined, 4 ms",
             "requested: 1 joined, 8 ms",
@@ -1947,6 +1951,30 @@ mod tests {
                 .get("compaction_waits")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_cancelled_stream_is_not_a_completed_background_job() {
+        let (id, s) = session_with(|store, lead| {
+            store.append(lead, &prompt()).unwrap();
+            let close = LogEvent::CompactionClosed {
+                id: snapshot(store, lead, LUNA, Access::Metered),
+                disposition: CompactionDisposition::Cancelled,
+                join_reason: Some(CompactionReason::Threshold),
+                waited_ms: Some(7),
+            };
+            store.append(lead, &close).unwrap();
+        });
+        let prices = test_prices();
+        assert_eq!(s.compaction_waits.completed, 0);
+        assert_eq!(s.compaction_waits.threshold.joined, 1);
+        assert_eq!(s.compaction_waits.threshold.waited_ms, 7);
+        assert!(
+            stats_json(&id, &s, &prices)
+                .get("compaction_waits")
+                .is_none()
+        );
+        assert!(!stats_text(&id, &s, &prices).contains("Background compactions"));
     }
 
     #[test]

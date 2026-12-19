@@ -20,6 +20,10 @@ Entries are written for people who use Fusor or script against it.
   completed background compactions. It gives `completed` and
   `installed_without_wait`, plus `joined` and `waited_ms` under `threshold`,
   `overflow` and `requested`. Compaction still runs serially.
+- For compactions logged by this version or later, `fusor stats` no longer
+  counts an interrupted summary in `compactions_failed`. The `Compactions:`
+  line also shows the cost when both the installation and failure counts
+  are zero.
 
 ### Fixed
 

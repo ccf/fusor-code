@@ -109,7 +109,10 @@ impl<'a> Compactions<'a> {
                 }
                 match (model, access, background) {
                     (None, None, None) if record.schema < 4 => self.legacy = Some(*messages),
-                    (Some(model), Some(access), Some(background)) if record.schema == 4 => {
+                    (Some(model), Some(access), Some(background)) => {
+                        if record.schema != 4 {
+                            return Err(corrupt("compaction start requires schema 4"));
+                        }
                         if !crate::session::safe_cut(&self.history, *messages as usize) {
                             return Err(corrupt("impossible compaction cut"));
                         }
@@ -126,7 +129,7 @@ impl<'a> Compactions<'a> {
                             outcome: Outcome::Pending,
                         });
                     }
-                    _ => return Err(corrupt("incomplete or misversioned compaction start")),
+                    _ => return Err(corrupt("incomplete compaction start")),
                 }
             }
             LogEvent::HistoryMessage { message, .. } => {
@@ -148,20 +151,23 @@ impl<'a> Compactions<'a> {
                     .as_mut()
                     .filter(|j| j.link == *link && j.outcome == Outcome::Pending)
                     .ok_or_else(|| corrupt("unmatched or duplicate compaction outcome"))?;
-                if record.schema != 4 || (job.access == Access::Plan) != billing.is_some() {
-                    return Err(corrupt("inconsistent compaction schema or billing"));
+                if record.schema != 4 {
+                    return Err(corrupt("compaction outcome requires schema 4"));
+                }
+                if (job.access == Access::Plan) != billing.is_some() {
+                    return Err(corrupt("summary billing disagrees with access"));
                 }
                 job.outcome = match &record.event {
-                    LogEvent::ModelTurn { request, model, .. }
-                        if model == &job.model.model
-                            && link.messages.checked_add(1) == Some(request.message_count) =>
-                    {
+                    LogEvent::ModelTurn { request, model, .. } if model == &job.model.model => {
+                        if link.messages.checked_add(1) != Some(request.message_count) {
+                            return Err(corrupt("summary message count disagrees with cut"));
+                        }
                         Outcome::Success
                     }
                     LogEvent::ProviderError {
                         model: Some(model), ..
                     } if model == job.model => Outcome::Error,
-                    _ => return Err(corrupt("inconsistent summary model or message count")),
+                    _ => return Err(corrupt("summary model differs from start")),
                 };
                 info.summary = Some(link.messages);
                 info.model = Some(job.model);
@@ -209,29 +215,34 @@ impl<'a> Compactions<'a> {
                     .take()
                     .filter(|j| j.link.id == *id)
                     .ok_or_else(|| corrupt("unmatched compaction ending"))?;
-                if record.schema != 4
-                    || join_reason.is_some() != waited_ms.is_some()
-                    || (!job.background && join_reason.is_some())
-                {
-                    return Err(corrupt("inconsistent compaction schema or wait"));
+                if record.schema != 4 {
+                    return Err(corrupt("compaction ending requires schema 4"));
+                }
+                if join_reason.is_some() != waited_ms.is_some() {
+                    return Err(corrupt("join_reason and waited_ms must appear together"));
+                }
+                if !job.background && join_reason.is_some() {
+                    return Err(corrupt("serial compaction cannot have a wait"));
                 }
                 info.background = job.background;
                 match &record.event {
                     LogEvent::HistoryReplaced {
                         messages, message, ..
-                    } if *messages == job.link.messages
-                        && job.outcome == Outcome::Success
-                        && crate::session::safe_cut(&self.history, *messages as usize) =>
-                    {
+                    } => {
+                        if *messages != job.link.messages {
+                            return Err(corrupt("replacement cut differs from snapshot"));
+                        }
+                        if job.outcome != Outcome::Success {
+                            return Err(corrupt("replacement without a successful summary"));
+                        }
+                        if !crate::session::safe_cut(&self.history, *messages as usize) {
+                            return Err(corrupt("unsafe replacement cut"));
+                        }
                         self.history.splice(..*messages as usize, [message]);
                     }
                     LogEvent::CompactionClosed { disposition, .. }
                         if job.outcome.permits(*disposition) => {}
-                    _ => {
-                        return Err(corrupt(
-                            "compaction ending disagrees with its outcome or cut",
-                        ));
-                    }
+                    _ => return Err(corrupt("compaction disposition disagrees with outcome")),
                 }
             }
             LogEvent::HistoryReplaced { .. } => return Err(corrupt("missing compaction id")),

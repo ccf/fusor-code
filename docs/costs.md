@@ -15,10 +15,14 @@ For linked attempts, `compactions_failed` counts failures and rejections.
 Cancelled, discarded and unfinished attempts add to neither count.
 
 Only logs with completed background compactions have a wait breakdown.
-In `fusor stats --json`, `compaction_waits` gives `completed` and
-`installed_without_wait`, plus `joined` and total `waited_ms` for each first
-wait reason (`threshold`, `overflow` and `requested`). A wait shorter than a
-millisecond counts as a join. Serial calls have no wait entry.
+In `fusor stats --json`, `compaction_waits.completed` counts background jobs
+that installed a summary, failed, were rejected or were discarded. It excludes
+cancelled and unfinished jobs. `installed_without_wait` counts only summaries
+installed without a join.
+
+For each first wait reason (`threshold`, `overflow` and `requested`), `joined`
+and total `waited_ms` include waits that ended in cancellation. A wait shorter
+than a millisecond counts as a join. Serial calls have no wait entry.
 
 ## Cache tiers
 

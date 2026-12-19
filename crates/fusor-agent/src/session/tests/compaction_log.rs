@@ -317,6 +317,13 @@ fn inconsistent_committed_links_are_refused() {
         messages: 2,
         ..link
     };
+    // Unlike the cut after the assistant reply, this one is safe on its own.
+    let short_cut = CompactionLink {
+        messages: 1,
+        ..link
+    };
+    assert_eq!(link.messages, 3);
+    assert!(safe_cut(&s.history, short_cut.messages as usize));
     let success = answer(&s, &req, msg(Role::Assistant, "hidden"), Some(link));
     let mut wrong_count = success.clone();
     if let LogEvent::ModelTurn { request, .. } = &mut wrong_count {
@@ -335,6 +342,7 @@ fn inconsistent_committed_links_are_refused() {
         vec![failure(&s, Some(link)), install.clone()],
         vec![success.clone(), replacement(wrong_id)],
         vec![success.clone(), replacement(wrong_cut)],
+        vec![success.clone(), replacement(short_cut)],
         vec![success.clone(), install.clone(), install],
         vec![start],
     ] {
@@ -376,6 +384,81 @@ fn inconsistent_committed_links_are_refused() {
         Err(SessionError::Store(StoreError::Corrupt(_)))
     ));
     assert_eq!(store.read_log(&id).unwrap(), before);
+}
+
+#[test]
+fn invalid_compaction_records_name_the_broken_rule() {
+    use CompactionDisposition::{Cancelled, Discarded, Failed, Rejected};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (s, link, req) = snapshot(dir.path());
+    let success = answer(&s, &req, msg(Role::Assistant, "hidden"), Some(link));
+    let install = replacement(link);
+    let start = link.id as usize;
+    let turn = s.log(&success).unwrap() as usize;
+    let end = s.log(&install).unwrap() as usize;
+    let mut log = s.store.read_log(s.id()).unwrap();
+    let LogEvent::CompactionStarted { background, .. } = &mut log[start].event else {
+        unreachable!()
+    };
+    *background = Some(false);
+    assert!(crate::classify_compactions(&log).all(|row| row.is_ok()));
+
+    let mut billed = success.clone();
+    if let LogEvent::ModelTurn { billing, .. } = &mut billed {
+        *billing = Some(Billing::Plan);
+    }
+    let mut other_model = success.clone();
+    if let LogEvent::ModelTurn { model, .. } = &mut other_model {
+        *model = "another-model".into();
+    }
+    let mut other_provider = failure(&s, Some(link));
+    if let LogEvent::ProviderError {
+        model: Some(model), ..
+    } = &mut other_provider
+    {
+        model.provider = ProviderId::OpenAi;
+    }
+    let close = |disposition, join_reason, waited_ms| LogEvent::CompactionClosed {
+        id: link.id,
+        disposition,
+        join_reason,
+        waited_ms,
+    };
+    let disposition = "compaction disposition disagrees with outcome";
+    let model = "summary model differs from start";
+    let serial = log[start].event.clone();
+    let waited = close(Rejected, Some(CompactionReason::Threshold), Some(0));
+    // Replacing the turn tests a pending job. Replacing the install tests
+    // a job with a successful provider outcome.
+    for (at, schema, event, why) in [
+        (end, 4, close(Failed, None, None), disposition),
+        (turn, 4, close(Rejected, None, None), disposition),
+        (end, 4, close(Cancelled, None, None), disposition),
+        (turn, 4, close(Discarded, None, None), disposition),
+        (turn, 4, billed, "summary billing disagrees with access"),
+        (turn, 4, other_model, model),
+        (turn, 4, other_provider, model),
+        (start, 3, serial, "compaction start requires schema 4"),
+        (turn, 3, success, "compaction outcome requires schema 4"),
+        (end, 3, install, "compaction ending requires schema 4"),
+        (end, 4, waited, "serial compaction cannot have a wait"),
+        (
+            end,
+            4,
+            close(Rejected, None, Some(0)),
+            "join_reason and waited_ms must appear together",
+        ),
+    ] {
+        let mut records = log[..=at].to_vec();
+        records[at].schema = schema;
+        records[at].event = event;
+        let error = crate::classify_compactions(&records).find_map(Result::err);
+        assert!(
+            matches!(&error, Some(StoreError::Corrupt(message)) if *message == format!("seq {at}: {why}")),
+            "expected {why} at {at}, got {error:?}"
+        );
+    }
 }
 
 #[test]
