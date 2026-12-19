@@ -650,7 +650,10 @@ impl Session {
             Boundary::Overflow => self.last_ok,
             _ => self.history.len(),
         };
-        if self.turn.is_cancelled() {
+        // A serial attempt checks its budget and cut before logging the
+        // start. The send then observes Esc and closes it as cancelled.
+        let serial = required.is_some() && !self.background.has_job();
+        if !serial && self.turn.is_cancelled() {
             return Ok((Compacted::Interrupted, false));
         }
 
@@ -686,7 +689,7 @@ impl Session {
         // Recheck the choice and cancellation before paying for that call.
         let mut used_job = false;
         let result = loop {
-            if self.turn.is_cancelled() {
+            if !serial && self.turn.is_cancelled() {
                 break Compacted::Interrupted;
             }
             if boundary.withdrawn(&self.switch) {

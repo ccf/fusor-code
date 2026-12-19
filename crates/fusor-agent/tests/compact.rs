@@ -3719,6 +3719,119 @@ async fn interrupted_compaction_tells_the_ui_it_ended() {
 }
 
 #[tokio::test]
+async fn exhausted_overflow_refusal_wins_over_a_simultaneous_interrupt() {
+    interrupt_before_overflow_summary(true).await;
+}
+
+#[tokio::test]
+async fn serial_overflow_interrupted_before_send_logs_cancellation_and_ends_its_notice() {
+    interrupt_before_overflow_summary(false).await;
+}
+
+async fn interrupt_before_overflow_summary(exhaust: bool) {
+    use fusor_protocol::SessionOutcome;
+
+    let e = env();
+    let billed = usage(50, 1);
+    let fake = Arc::new(FakeProvider::new(vec![
+        read("r", "f.txt", 100),
+        Err(ProviderError {
+            usage: Some(billed),
+            ..err(ErrorClass::ContextOverflow).unwrap_err()
+        }),
+        end("done"),
+    ]));
+    let provider = Arc::new(InFlight {
+        inner: fake.clone(),
+        action: Mutex::new(None),
+    });
+    let interrupt = Arc::new(TurnInterrupt::new());
+    let (tx, mut live) = mpsc::unbounded_channel();
+    let inbox = Arc::new(AtSafePoint::default());
+    let mut deps = session_deps(
+        &e,
+        provider.clone(),
+        Opts {
+            inbox: Some(inbox.clone()),
+            live: Some(tx),
+            interrupt: Some(interrupt.clone()),
+            ..Opts::default()
+        },
+    );
+    // Arm Esc for the poll that returns the second request's refusal.
+    *inbox.0.lock().unwrap() = Some(Box::new(move || {
+        *provider.action.lock().unwrap() = Some(Box::new(move || interrupt.fire()));
+    }));
+    let price = &prices().models[MODEL];
+    let cost = turn_cost(price, &usage(100, 10)) + turn_cost(price, &billed);
+    let mut config = cfg(None);
+    config.budget_usd = exhaust.then_some(cost);
+    deps.meter = Arc::new(SpendMeter::new(config.budget_usd, None));
+    let mut s = Session::new(deps, config).unwrap();
+    let out = s.run("go".into(), CancellationToken::new()).await;
+    let records = e.store.read_log(s.id()).unwrap();
+    let log: Vec<_> = records.iter().map(|r| &r.event).collect();
+    let notices: Vec<_> = live_events(&mut live)
+        .into_iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                LiveEvent::CompactionStarted { .. }
+                    | LiveEvent::CompactionDone { .. }
+                    | LiveEvent::Paused(Pause::Interrupted | Pause::BudgetReached)
+            )
+        })
+        .collect();
+    assert!(matches!(log[..], [
+        LogEvent::SessionStarted { .. }, LogEvent::HistoryMessage { .. },
+        LogEvent::ModelTurn { compaction: None, .. }, LogEvent::ToolCall { .. },
+        LogEvent::ToolResult { .. }, LogEvent::HistoryMessage { .. },
+        LogEvent::ProviderError { class: ErrorClass::ContextOverflow, usage: Some(u), compaction: None, .. },
+        ..
+    ] if *u == billed));
+    if exhaust {
+        assert_eq!(
+            out,
+            TurnOutcome::Failed {
+                class: ErrorClass::ContextOverflow
+            }
+        );
+        assert_eq!(s.spend_usd(), cost);
+        assert_eq!(fake.requests().len(), 2);
+        assert!(notices.is_empty());
+        assert!(matches!(
+            log[7..],
+            [LogEvent::SessionEnded {
+                outcome: SessionOutcome::Failed {
+                    class: ErrorClass::ContextOverflow
+                }
+            }]
+        ));
+    } else {
+        assert_eq!(out, completed("done"));
+        assert!(matches!(log[7..], [
+            LogEvent::CompactionStarted { reason: CompactionReason::Overflow, messages: 1, background: Some(false), .. },
+            LogEvent::CompactionClosed { id, disposition: CompactionDisposition::Cancelled, join_reason: None, waited_ms: None },
+            LogEvent::HistoryMessage { .. }, LogEvent::ModelTurn { compaction: None, .. },
+            LogEvent::SessionEnded { outcome: SessionOutcome::Completed }
+        ] if *id == records[7].seq));
+        assert_eq!(
+            notices,
+            [
+                LiveEvent::CompactionStarted {
+                    reason: CompactionReason::Overflow
+                },
+                LiveEvent::CompactionDone { accepted: false },
+                LiveEvent::Paused(Pause::Interrupted),
+            ]
+        );
+        let sent = fake.requests();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(texts(sent[2].messages.last().unwrap()), ["go on"]);
+    }
+}
+
+#[tokio::test]
 async fn interrupted_overflow_compaction_leaves_the_next_overflow_its_attempt() {
     // Esc during an overflow's summary pauses the session; the request after the resume
     // overflows again and gets its own compaction rather than failing the turn.

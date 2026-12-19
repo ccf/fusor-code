@@ -340,31 +340,48 @@ async fn requested_changes() {
         Fits,
         Fallback,
         FailedFallback,
+        FailedFallbackAtThreshold,
         Cancel,
         Replace,
         Error,
     }
     use Choice::*;
-    for choice in [Fits, Fallback, FailedFallback, Cancel, Replace, Error] {
+    for choice in [
+        Fits,
+        Fallback,
+        FailedFallback,
+        FailedFallbackAtThreshold,
+        Cancel,
+        Replace,
+        Error,
+    ] {
         let e = env();
         let joined = if choice == Error {
             err(ErrorClass::Dropped)
         } else {
             good()
         };
-        let fallback = if choice == FailedFallback {
-            end("")
+        let fallback = match choice {
+            FailedFallback => end(""),
+            FailedFallbackAtThreshold => billed_error(ErrorClass::Invalid),
+            _ => summary("full", BG_AT, 7),
+        };
+        let opening = if choice == FailedFallbackAtThreshold {
+            summary("one", BG_AT, 10)
         } else {
-            summary("full", BG_AT, 7)
+            first()
         };
         let (mut s, mut d) = Driver::new(
             &e,
-            vec![first(), end("done")],
+            vec![opening, end("done")],
             vec![joined, fallback],
             false,
         );
         let switch = s.model_switch();
-        let full = matches!(choice, Fallback | FailedFallback);
+        let full = matches!(
+            choice,
+            Fallback | FailedFallback | FailedFallbackAtThreshold
+        );
         let out = d
             .run(&mut s, async |d| {
                 d.idle().await;
@@ -419,6 +436,12 @@ async fn requested_changes() {
                     // install this ready candidate under its ordinary limit.
                     Fits | Cancel => assert_eq!(next.messages, candidate),
                     Fallback => assert_eq!(next.messages.len(), 1),
+                    FailedFallbackAtThreshold => {
+                        // The compatible job missed the destination limit.
+                        // Its one fallback used this boundary's attempt.
+                        assert_eq!(started(&d.log()), [(Threshold, 1), (Requested, 3)]);
+                        assert_eq!(next.messages, d.held.requests()[2].messages[..3]);
+                    }
                     FailedFallback | Error | Replace => {
                         assert_eq!(next.messages[0], req.messages[0])
                     }
@@ -469,10 +492,10 @@ async fn requested_changes() {
             assert_eq!(started(&log)[1], (Requested, 3));
             assert_eq!(
                 closed(&log),
-                if choice == Fallback {
-                    vec![Discarded]
-                } else {
-                    vec![Discarded, Rejected]
+                match choice {
+                    Fallback => vec![Discarded],
+                    FailedFallbackAtThreshold => vec![Discarded, Failed],
+                    _ => vec![Discarded, Rejected],
                 }
             );
         }
@@ -1253,6 +1276,83 @@ async fn rejected_ready_install_at_threshold_does_not_send_another_summary() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn rejected_ready_install_below_threshold_allows_a_later_serial_summary() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct UnreadableOnce(AtomicBool);
+    impl Compactor for UnreadableOnce {
+        fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
+            if self.0.swap(false, Ordering::Relaxed) {
+                Unreadable.reinject()
+            } else {
+                Fixed("current plan").reinject()
+            }
+        }
+    }
+
+    let e = env();
+    let (mut s, mut d) = Driver::with_compactor(
+        &e,
+        vec![first(), summary("two", BG_AT, 10), end("done")],
+        vec![good(), summary("full", BG_AT, 11)],
+        false,
+        Some(Arc::new(UnreadableOnce(AtomicBool::new(true)))),
+    );
+    let out = d
+        .run(&mut s, async |d| {
+            d.idle().await;
+            d.ready().await;
+            d.chat.send("next");
+            let next = d.release(2).await;
+            assert_eq!(closed(&d.log()), [Rejected]);
+            assert!(replaced(&d.log()).is_empty());
+            assert_eq!(next.messages[0], d.held.requests()[0].messages[0]);
+            assert_eq!(texts(&next.messages[1]), ["one"]);
+            assert_eq!(texts(&next.messages[2]), ["next"]);
+            d.chat.wait(Pause::EndTurn).await;
+            assert!(!live_events(&mut d.live).iter().any(compaction_notice));
+
+            // Only this ordinary answer reached the hard threshold.
+            d.chat.send("third");
+            let serial = d.held.wait_for(3).await;
+            assert_eq!(started(&d.log()), [(Threshold, 1), (Threshold, 5)]);
+            assert!(matches!(
+                d.log().last(),
+                Some(LogEvent::CompactionStarted {
+                    background: Some(false),
+                    ..
+                })
+            ));
+            assert_eq!(serial.messages[..3], next.messages);
+            assert_eq!(texts(&serial.messages[3]), ["two"]);
+            assert_eq!(texts(&serial.messages[4]), ["third"]);
+            assert_eq!(serial.messages[5..], [instruction()]);
+            d.joining(Threshold).await;
+            d.held.release_at(3);
+            let last = d.release(4).await;
+            assert_eq!(last.messages.len(), 1);
+            assert_eq!(
+                texts(&last.messages[0]),
+                [
+                    "<fusor_summary>\nfull\n</fusor_summary>",
+                    "current plan",
+                    "Continue from here."
+                ]
+            );
+            assert_eq!(replaced(&d.log()), [(5, last.messages[0].clone())]);
+            d.chat.wait(Pause::EndTurn).await;
+            d.chat.quit();
+        })
+        .await;
+    assert_eq!(out, completed("done"));
+    assert_wait_ended(&mut d, true);
+    assert_eq!(
+        rebuild_requests(&e.store, s.id()).unwrap(),
+        d.held.requests()
+    );
 }
 
 #[tokio::test]
