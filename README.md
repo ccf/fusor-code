@@ -176,10 +176,14 @@ Fusor recommends a pair.
 | OpenRouter, without both direct providers | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
-With only an OpenAI key, GPT-6 Luna can work alone. Name your own models with `--model` and
-`--sidekick-model`, as an alias or `provider:model`, or switch the lead during a chat with
-`/model`. `--level max` raises both models' effort and the delegation limits. More in
-[Keys and models](docs/setup.md).
+With only an OpenAI key and no lead named, Fusor offers GPT-6 Luna alone.
+For either role you can name GPT-6.3 Astra (`astra`), GPT-6.2 Sol (`sol`),
+GPT-6.1 Terra (`terra`) or GPT-6 Luna (`luna`). Run `fusor --model astra --no-delegate`
+to start Astra alone, or `fusor --model astra --sidekick-model terra` to give it a sidekick.
+
+Both flags take a [short name or full `provider:model` reference](docs/setup.md#model-names).
+In chat, switch the lead with `/model` or type `/model openai:gpt-6.3-astra`.
+`--level max` raises both models' effort and the delegation limits.
 
 ## In a chat
 

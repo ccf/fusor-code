@@ -307,6 +307,27 @@ async fn reasoning_items_replay_verbatim() {
 }
 
 #[test]
+fn gpt_six_efforts_reach_both_responses_bodies() {
+    for id in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-sol"] {
+        let mut r = req(vec![first_user()]);
+        r.model = id.into();
+        for (effort, wire) in [
+            (Effort::Low, "low"),
+            (Effort::Medium, "medium"),
+            (Effort::High, "high"),
+            (Effort::XHigh, "xhigh"),
+            (Effort::Max, "max"),
+        ] {
+            r.effort = effort;
+            for body in [build_body(&r), build_plan_body(&r)] {
+                assert_eq!(body["model"], id);
+                assert_eq!(body["reasoning"]["effort"], wire, "{id} {effort:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn effort_max_clamps_to_the_models_highest() {
     // GPT-6 models accept `max`.
     assert_eq!(effort_for("gpt-6-luna", Effort::Max), "max");

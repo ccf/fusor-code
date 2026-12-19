@@ -97,6 +97,25 @@ fn the_chat_shows_one_plan_notice_after_the_clear() {
 }
 
 #[test]
+fn astra_starts_a_solo_chat_by_id_or_alias() {
+    for model in ["openai:gpt-6.3-astra", "astra"] {
+        let home = Rig::home(false, vec![reply("from Astra")]);
+        let project = home.path().join("project");
+        let mut rig = Rig::bare_fresh(
+            home,
+            &project,
+            &["--trust", "--model", model, "--no-delegate"],
+            &[("OPENAI_API_KEY", "sk-FAKE-openai")],
+            "Ready · Lead: GPT-6.3 Astra",
+        );
+        rig.see("Delegation: Off");
+        rig.send("hello\r");
+        rig.see("from Astra");
+        rig.quit();
+    }
+}
+
+#[test]
 fn openai_auth_survives_clear_and_resume_in_both_directions() {
     let home = Rig::home(false, vec![reply("earlier reply")]);
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();

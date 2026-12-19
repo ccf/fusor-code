@@ -32,6 +32,48 @@ fn a_long_prompt_turn_is_priced_per_tier() {
 }
 
 #[test]
+fn astra_sol_and_terra_price_the_whole_request_above_272000_prompt_tokens() {
+    let table = builtin();
+    // [30m, 12h] costs in USD. For example, with 30m writes Astra costs
+    // 100,000*8 + 150,000*0.40 + 22,000*10 + 1,000*40 = 1,120,000 µ$ at the boundary.
+    // One more write changes every rate to 16, 0.80, 20 and 60 respectively.
+    for (id, at, above) in [
+        (
+            "openai:gpt-6.3-astra",
+            ["1.12", "1.34"],
+            ["2.22002", "2.66004"],
+        ),
+        (
+            "openai:gpt-6.2-sol",
+            ["0.28", "0.335"],
+            ["0.555005", "0.66501"],
+        ),
+        (
+            "openai:gpt-6.1-terra",
+            ["0.14", "0.1675"],
+            ["0.2775025", "0.332505"],
+        ),
+    ] {
+        let price = table.require(id).unwrap();
+        for (writes, [short, long]) in [(22_000, at), (22_001, above)] {
+            for (tier, cost) in [(CacheTier::M30, short), (CacheTier::H12, long)] {
+                let usage = Usage {
+                    input: 100_000,
+                    cache_read: 150_000,
+                    output: 1_000,
+                    ..Usage::with_write(tier, writes)
+                };
+                assert_eq!(
+                    turn_cost(price, &usage),
+                    d(cost),
+                    "{id} {tier:?} {writes} writes"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_price_row_with_a_tier_outside_the_family_is_refused() {
     let bad = r#"{"as_of": "2026-11-11", "source": "s", "models": {
         "openai:gpt-6-luna": {"base": {"input":"1", "output":"2", "cache_read":"0",
@@ -263,7 +305,7 @@ fn builtin_table_has_the_dated_source_and_exact_rates() {
         t.source,
         "https://platform.claude.com/docs/en/about-claude/pricing"
     );
-    assert_eq!(t.models.len(), 9);
+    assert_eq!(t.models.len(), 12);
 
     let opus = t.lookup("claude-opus-5-5").unwrap();
     assert_eq!(opus.base.input, d("4.00"));
@@ -432,7 +474,7 @@ fn absent_override_file_is_ignored() {
     let dir = Scratch::new("absent");
     let path = dir.0.join("prices.json");
     let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
-    assert_eq!(t.models.len(), 9);
+    assert_eq!(t, builtin());
 }
 
 #[test]
@@ -725,8 +767,7 @@ fn prices_key_by_provider_and_bare_means_anthropic() {
 fn every_builtin_model_has_a_context_window() {
     let t = builtin();
     for (model, p) in &t.models {
-        // OpenAI documents 1,050,000 for GPT-6 Luna, direct or through OpenRouter; every Claude
-        // model has 1,000,000.
+        // GPT models have 1,050,000 tokens and Claude models have 1,000,000 on either route.
         let want = if model.starts_with("openai:") || model.starts_with("openrouter:openai/") {
             1_050_000
         } else {
@@ -752,4 +793,39 @@ fn an_override_may_set_or_omit_the_context_window() {
     let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
     assert_eq!(t.models["openai:gpt-x"].context_window, Some(400_000));
     assert_eq!(t.models["openai:gpt-y"].context_window, None);
+}
+
+#[test]
+fn overriding_rates_keeps_the_bundled_window_for_the_same_reference() {
+    let s = Scratch::new("bundled-window");
+    let path = s.0.join("prices.json");
+    let rates = json!({"input":"1", "output":"1", "cache_read":"1",
+                       "cache_write_5m":"1", "cache_write_1h":"1"});
+    let file = json!({"models": {
+        "openai:gpt-6.3-astra": {"base": rates},
+        "openrouter:openai/gpt-6-luna": {"base": rates},
+        "openai:gpt-6-luna": {"base": rates, "context_window": 400_000},
+        "claude-opus-5-5": {"base": rates},
+        "claude-haiku-5-5": {"base": rates, "context_window": 200_000},
+        "anthropic:claude-haiku-5-5": {"base": rates},
+        "claude-fable-5-1": {"base": rates},
+        "openai:claude-opus-5-5": {"base": rates}
+    }});
+    fs::write(&path, file.to_string()).unwrap();
+    let t = load_price_table(BUILTIN_PRICES, Some(&path)).unwrap();
+    for (id, window) in [
+        ("openai:gpt-6.3-astra", Some(1_050_000)),
+        ("openrouter:openai/gpt-6-luna", Some(1_050_000)),
+        ("openai:gpt-6-luna", Some(400_000)),
+        ("claude-opus-5-5", Some(1_000_000)),
+        ("claude-haiku-5-5", Some(200_000)),
+        ("anthropic:claude-haiku-5-5", Some(1_000_000)),
+        ("claude-fable-5-1", None),
+        ("openai:claude-opus-5-5", None),
+    ] {
+        let price = t.require(id).unwrap();
+        assert_eq!(price.base.input, d("1"), "{id}");
+        assert!(price.long_prompt.is_none(), "{id}");
+        assert_eq!(price.context_window, window, "{id}");
+    }
 }

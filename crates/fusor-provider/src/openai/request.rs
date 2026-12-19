@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 
 use crate::anthropic::INVALID_JSON_KEY;
 use crate::cache::RequestCache;
+use crate::catalogue;
 use crate::provider::ModelRequest;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -57,14 +58,6 @@ pub fn is_patch_operation(input: &Value) -> bool {
             .all(|k| ["type", "path", "diff"].contains(&k.as_str()))
 }
 
-/// The highest `reasoning.effort` each model accepts, from its model page. A model not
-/// listed gets at most `high`, which every reasoning model accepts.
-const HIGHEST_EFFORT: &[(&str, Effort)] = &[
-    ("gpt-6-luna", Effort::Max),
-    ("gpt-6-sol", Effort::Max),
-    ("gpt-5.5", Effort::XHigh),
-];
-
 /// The model families that reason, by id prefix. Any other model, such as `gpt-4.1`,
 /// rejects the `reasoning` field, so it is sent without it.
 const REASONING_FAMILIES: &[&str] = &["gpt-5", "gpt-6", "o1", "o3", "o4"];
@@ -85,10 +78,15 @@ const EFFORTS: [Effort; 5] = [
 
 /// The wire value of `effort` for `model`, clamped to the highest the model accepts.
 pub fn effort_for(model: &str, effort: Effort) -> &'static str {
-    let highest = HIGHEST_EFFORT
-        .iter()
-        .find(|(id, _)| *id == model)
-        .map_or(Effort::High, |(_, e)| *e);
+    let highest = match catalogue::find(ProviderId::OpenAi, model) {
+        Some(row) => row.highest_effort,
+        // Older IDs can still be priced in a personal table.
+        None => match model {
+            "gpt-6-sol" => Effort::Max,
+            "gpt-5.5" => Effort::XHigh,
+            _ => Effort::High,
+        },
+    };
     let rank = |e: Effort| EFFORTS.iter().position(|x| *x == e).unwrap_or(0);
     match EFFORTS[rank(effort).min(rank(highest))] {
         Effort::Low => "low",

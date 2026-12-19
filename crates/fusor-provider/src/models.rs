@@ -2,25 +2,14 @@
 //! resolved to the full model ids the API, the price table and the session log use; and
 //! model references, `provider:model` (Ruling P1).
 //!
-//! The table follows the Anthropic API column of Claude Code's model configuration docs,
+//! The Claude aliases follow the Anthropic API column of Claude Code's model configuration docs,
 //! <https://code.claude.com/docs/en/model-config#model-aliases>.
 
 use std::fmt;
 
 use fusor_protocol::{ModelRef, ProviderId};
 
-/// Each alias, the model id it stands for, and the variable that redirects it.
-pub const ALIASES: &[(&str, &str, &str)] = &[
-    ("opus", "claude-opus-5-5", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-    ("best", "claude-opus-5-5", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-    (
-        "sonnet",
-        "claude-sonnet-5-5",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    ),
-    ("haiku", "claude-haiku-5-5", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-    ("fable", "claude-fable-5-2", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
-];
+use crate::catalogue::{Model, by_alias};
 
 /// The suffix that selects a model's 1M-token context window, matched in any case.
 const ONE_M_SUFFIX: &str = "[1m]";
@@ -80,25 +69,35 @@ pub fn choose(model: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Choic
         "opusplan" => return Ok(Choice::OpusPlan),
         _ => {}
     }
-    let (name, mut one_m) = strip_one_m(model);
-    let id = match ALIASES.iter().find(|(alias, _, _)| *alias == name) {
-        Some((_, target, var)) => match env(var).filter(|v| !v.is_empty()) {
-            Some(over) => {
-                let (over, over_one_m) = strip_one_m(&over);
-                if is_name(over) {
-                    return Err(OverrideError {
-                        var,
-                        alias: over.to_owned(),
-                    });
-                }
-                one_m |= over_one_m;
-                over.to_owned()
-            }
-            None => (*target).to_owned(),
-        },
-        None => name.to_owned(),
-    };
-    Ok(Choice::Model(Resolved { id, one_m }))
+    let (name, one_m) = strip_one_m(model);
+    resolve(name, one_m, by_alias(name), env).map(Choice::Model)
+}
+
+fn resolve(
+    name: &str,
+    one_m: bool,
+    alias: Option<&Model>,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Resolved, OverrideError> {
+    if let Some(var) = alias.and_then(|m| m.override_var)
+        && let Some(value) = env(var).filter(|v| !v.is_empty())
+    {
+        let (id, suffix) = strip_one_m(&value);
+        if is_name(id) {
+            return Err(OverrideError {
+                var,
+                alias: id.to_owned(),
+            });
+        }
+        return Ok(Resolved {
+            id: id.to_owned(),
+            one_m: one_m || suffix,
+        });
+    }
+    Ok(Resolved {
+        id: alias.map_or(name, |m| m.direct.1).to_owned(),
+        one_m,
+    })
 }
 
 /// A model name that does not say which provider runs it.
@@ -161,28 +160,15 @@ pub enum Chosen {
     OpusPlan,
 }
 
-/// Resolves a `--model`, `--sidekick-model` or settings value in one pass (Ruling P1):
-/// `default` and `opusplan` first, then the provider. Aliases resolve as [`choose`]
-/// resolves them, to Anthropic models, bare or as `anthropic:<alias>`; a trailing `[1m]`,
-/// on the name or on the override variable it resolved through, is recorded, and is an
-/// error on any other provider's model. `provider:model` names its provider, a bare
-/// `claude-*` name or alias means Anthropic and a bare `gpt-*` name means OpenAI. Any other
-/// bare name is an error naming the form.
+/// Resolve a flag or setting. An explicit provider takes precedence over aliases
+/// and ID prefixes. Only direct Anthropic models can carry the `[1m]` suffix.
 pub fn choose_ref(s: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Chosen, ModelRefError> {
     match s {
         "default" => return Ok(Chosen::Default),
         "opusplan" => return Ok(Chosen::OpusPlan),
         _ => {}
     }
-    let anthropic = |name: &str| -> Result<Resolved, ModelRefError> {
-        match choose(name, env)? {
-            Choice::Model(r) => Ok(r),
-            Choice::Default | Choice::OpusPlan => Err(ModelRefError::Bare {
-                name: name.to_owned(),
-            }),
-        }
-    };
-    let (provider, model, one_m) = match s.split_once(':') {
+    let (prefix, raw) = match s.split_once(':') {
         Some((p, rest)) => {
             let provider = ProviderId::ALL
                 .into_iter()
@@ -193,28 +179,26 @@ pub fn choose_ref(s: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Chose
             if rest.is_empty() {
                 return Err(ModelRefError::NoModel { provider });
             }
-            match provider {
-                ProviderId::Anthropic => {
-                    let r = anthropic(rest)?;
-                    (provider, r.id, r.one_m)
-                }
-                _ => (provider, rest.to_owned(), strip_one_m(rest).1),
+            if provider == ProviderId::Anthropic && matches!(rest, "default" | "opusplan") {
+                return Err(ModelRefError::Bare {
+                    name: rest.to_owned(),
+                });
             }
+            (Some(provider), rest)
         }
-        None => {
-            let r = anthropic(s)?;
-            // An alias is Anthropic's, whatever its override variable names.
-            let alias = ALIASES.iter().any(|(a, _, _)| *a == strip_one_m(s).0);
-            let provider = if alias || r.id.starts_with("claude-") {
-                ProviderId::Anthropic
-            } else if r.id.starts_with("gpt-") {
-                ProviderId::OpenAi
-            } else {
-                return Err(ModelRefError::Bare { name: s.to_owned() });
-            };
-            (provider, r.id, r.one_m)
-        }
+        None => (None, s),
     };
+    let (name, suffix) = strip_one_m(raw);
+    // Resolve only aliases belonging to the named provider. An override can
+    // change the ID, but the alias still belongs to its original provider.
+    let alias = by_alias(name).filter(|m| prefix.is_none_or(|p| p == m.direct.0));
+    let provider = match prefix.or_else(|| alias.map(|m| m.direct.0)) {
+        Some(p) => p,
+        None if name.starts_with("claude-") => ProviderId::Anthropic,
+        None if name.starts_with("gpt-") => ProviderId::OpenAi,
+        None => return Err(ModelRefError::Bare { name: s.to_owned() }),
+    };
+    let Resolved { id: model, one_m } = resolve(name, suffix, alias, env)?;
     if provider != ProviderId::Anthropic && one_m {
         return Err(ModelRefError::OneMNotAnthropic { name: s.to_owned() });
     }
@@ -311,7 +295,7 @@ pub fn retired_replacement(model: &str, offered: &[String]) -> Option<String> {
 
 /// An alias, `default` or `opusplan`: a name, not a model id.
 fn is_name(value: &str) -> bool {
-    matches!(value, "default" | "opusplan") || ALIASES.iter().any(|(a, _, _)| *a == value)
+    matches!(value, "default" | "opusplan") || by_alias(value).is_some()
 }
 
 fn strip_one_m(model: &str) -> (&str, bool) {
@@ -327,7 +311,6 @@ fn strip_one_m(model: &str) -> (&str, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pricing::{BUILTIN_PRICES, load_price_table};
 
     fn none(_: &str) -> Option<String> {
         None
@@ -423,7 +406,7 @@ mod tests {
 
     #[test]
     fn an_override_naming_an_alias_is_an_error() {
-        for value in ["opus", "fable[1m]", "default", "opusplan"] {
+        for value in ["opus", "fable[1m]", "astra", "default", "opusplan"] {
             let env =
                 |var: &str| (var == "ANTHROPIC_DEFAULT_FABLE_MODEL").then(|| value.to_owned());
             let err = choose("fable", &env).unwrap_err();
@@ -463,16 +446,5 @@ mod tests {
         assert_eq!(id("mystery"), "mystery");
         // Aliases are matched exactly, as written in the docs.
         assert_eq!(id("Opus"), "Opus");
-    }
-
-    #[test]
-    fn every_alias_target_has_a_builtin_price() {
-        let table = load_price_table(BUILTIN_PRICES, None).expect("the built-in table loads");
-        for (alias, id, _) in ALIASES {
-            assert!(
-                table.lookup(id).is_some(),
-                "`{alias}` -> `{id}` has no price"
-            );
-        }
     }
 }

@@ -3,6 +3,7 @@
 
 pub mod anthropic;
 pub mod cache;
+pub mod catalogue;
 pub mod destination;
 pub mod errors;
 pub mod models;

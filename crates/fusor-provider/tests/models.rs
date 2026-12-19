@@ -1,7 +1,9 @@
 //! Model references: `provider:model`, and the bare names that keep working (Ruling P1).
 
-use fusor_protocol::{ModelRef, ProviderId};
+use fusor_protocol::{Effort, ModelRef, ProviderId};
+use fusor_provider::catalogue::{self, MODELS, Tier};
 use fusor_provider::models::parse_model_ref;
+use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 
 fn none(_: &str) -> Option<String> {
     None
@@ -12,6 +14,59 @@ fn mref(provider: ProviderId, model: &str) -> ModelRef {
         provider,
         model: model.into(),
     }
+}
+
+#[test]
+fn the_catalogue_has_explicit_names_efforts_and_priced_routes_in_tier_order() {
+    use Tier::{Lead, Sidekick};
+
+    assert_eq!(
+        MODELS.iter().map(|m| (m.tier, m.name)).collect::<Vec<_>>(),
+        [
+            (Lead, "Fable 5.2"),
+            (Lead, "GPT-6.3 Astra"),
+            (Lead, "Opus 5.5"),
+            (Lead, "GPT-6.2 Sol"),
+            (Sidekick, "Sonnet 5.5"),
+            (Sidekick, "GPT-6.1 Terra"),
+            (Sidekick, "Haiku 5.5"),
+            (Sidekick, "GPT-6 Luna"),
+        ]
+    );
+    let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    let mut routes = Vec::new();
+    for row in MODELS {
+        assert!(!row.description.is_empty());
+        assert!(!row.aliases.is_empty());
+        for &alias in row.aliases {
+            let target = mref(row.direct.0, row.direct.1);
+            assert_eq!(parse_model_ref(alias, &none).unwrap(), target, "{alias}");
+            assert_eq!(parse_model_ref(&target.to_string(), &none).unwrap(), target);
+        }
+        for (provider, id) in row.references() {
+            let model = mref(provider, id);
+            assert!(
+                prices.require_ref(&model).unwrap().context_window.is_some(),
+                "{model}"
+            );
+            let listed = catalogue::find(provider, id).unwrap();
+            assert_eq!(listed.name, row.name);
+            assert_ne!(listed.name, id);
+            assert_eq!(listed.highest_effort, Effort::Max, "{model}");
+            if provider == ProviderId::OpenRouter {
+                routes.push(id);
+            }
+        }
+    }
+    assert_eq!(
+        routes,
+        [
+            "anthropic/claude-opus-5.5",
+            "anthropic/claude-haiku-5.5",
+            "openai/gpt-6-luna"
+        ]
+    );
+    assert!(catalogue::find(ProviderId::OpenAi, "gpt-6-sol").is_none());
 }
 
 #[test]
@@ -29,7 +84,7 @@ fn parses_provider_prefixed_and_bare_models() {
         parse("anthropic:claude-haiku-5-5").unwrap(),
         mref(ProviderId::Anthropic, "claude-haiku-5-5")
     );
-    // Aliases resolve first, to Anthropic models.
+    // Claude aliases resolve to Anthropic models.
     assert_eq!(
         parse("opus").unwrap(),
         mref(ProviderId::Anthropic, "claude-opus-5-5")
@@ -69,9 +124,36 @@ fn parses_provider_prefixed_and_bare_models() {
 }
 
 #[test]
+fn gpt_aliases_resolve_only_at_openai() {
+    for (alias, id) in [
+        ("astra", "gpt-6.3-astra"),
+        ("sol", "gpt-6.2-sol"),
+        ("terra", "gpt-6.1-terra"),
+        ("luna", "gpt-6-luna"),
+    ] {
+        for s in [alias.to_owned(), format!("openai:{alias}")] {
+            let m = parse_model_ref(&s, &|_| panic!("unexpected override for {s}")).unwrap();
+            assert_eq!(m, mref(ProviderId::OpenAi, id));
+        }
+    }
+    // A name from a different provider remains a literal id at the named provider.
+    for (provider, name) in [
+        (ProviderId::OpenAi, "opus"),
+        (ProviderId::Anthropic, "astra"),
+        (ProviderId::OpenRouter, "luna"),
+        (ProviderId::Local, "best"),
+    ] {
+        let s = format!("{provider}:{name}");
+        assert_eq!(parse_model_ref(&s, &none).unwrap(), mref(provider, name));
+    }
+}
+
+#[test]
 fn the_one_m_suffix_is_for_anthropic_models_only() {
     let parse = |s: &str| parse_model_ref(s, &none);
     for s in [
+        "astra[1M]",
+        "openai:sol[1m]",
         "openai:gpt-6-luna[1m]",
         "gpt-6-luna[1m]",
         "openrouter:openai/gpt-6-luna[1m]",

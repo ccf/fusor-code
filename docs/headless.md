@@ -21,8 +21,10 @@ sidekicks' merged work reaches it only at the end of the run.
   a sparse checkout or `core.autocrlf=true`), or when the first snapshot of
   your tree fails. Fusor prints one line saying why, and the JSON result
   records it in `fusor.delegation`.
-- `--model ID` and `--sidekick-model ID` pick the lead and sidekick models,
-  as an alias or `provider:model`. Without them, the lead is the `lead.model`
+- `--model ID` and `--sidekick-model ID` pick the lead and sidekick by
+  [short name or full ID](setup.md#model-names). For example, pass
+  `--model astra --no-delegate` to run GPT-6.3 Astra alone.
+  Without the model flags, the lead is the `lead.model`
   setting in `~/.fusor/settings.json`, else Claude Code's `model` setting; the
   sidekick is the `sidekick.model` setting. Anything left unnamed comes from
   the default pairing. Direct access to Anthropic and OpenAI

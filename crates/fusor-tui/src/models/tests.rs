@@ -10,6 +10,7 @@ use fusor_agent::{
 };
 use fusor_protocol::ProviderId::{Anthropic, OpenAi, OpenRouter};
 use fusor_protocol::{CacheTier, CompactionReason, ErrorClass, LogEvent, ModelRef, ProviderId};
+use fusor_provider::catalogue;
 use fusor_provider::pricing::{BUILTIN_PRICES, PriceTable, load_price_table};
 use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
 use ratatui::buffer::Cell;
@@ -19,10 +20,7 @@ use rust_decimal::Decimal;
 use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthStr;
 
-use super::{
-    Cursor, Facts, Group, NAMES, PICKER_CAP, SUPERSEDED, WarningFacts, estimate, groups, name,
-    vendor_name,
-};
+use super::{Cursor, Facts, Group, PICKER_CAP, WarningFacts, estimate, groups, name, vendor_name};
 use crate::app::{App, PromptInput};
 use crate::tests::{Env, chat, chat_sized, end, env, has, launch, rows};
 use crate::{Chat, TuiLaunch};
@@ -49,27 +47,26 @@ fn a_model_with_no_name_row_shows_its_id() {
 #[test]
 fn every_name_row_has_a_bundled_price_row() {
     let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
-    for &(provider, id, _) in NAMES {
-        let reference = model(provider, id);
+    for row in catalogue::names() {
+        let reference = model(row.provider, row.id);
         assert!(prices.lookup_ref(&reference).is_some(), "{reference}");
+        assert_eq!(name(&reference), row.name);
     }
 }
 
 #[test]
-fn a_superseded_model_keeps_its_name_row() {
-    for &(provider, id) in SUPERSEDED {
-        assert!(
-            NAMES.iter().any(|row| (row.0, row.1) == (provider, id)),
-            "{id}"
-        );
+fn a_superseded_model_keeps_its_name_but_no_current_row() {
+    for row in catalogue::names().filter(|row| row.superseded) {
+        assert_ne!(name(&model(row.provider, row.id)), row.id);
+        assert!(catalogue::find(row.provider, row.id).is_none());
     }
 }
 
 #[test]
 fn the_names_table_has_no_duplicate_ids() {
     let mut seen = HashSet::new();
-    for &(provider, id, _) in NAMES {
-        assert!(seen.insert((provider, id)), "duplicate {provider}:{id}");
+    for row in catalogue::names() {
+        assert!(seen.insert((row.provider, row.id)), "duplicate {}", row.id);
     }
 }
 
@@ -471,10 +468,11 @@ async fn a_single_spare_row_above_goes_to_the_picker() {
     // Four models and their provider take 12 rows, leaving one spare.
     let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
     l.cfg.model = model(OpenAi, LUNA);
-    let price = l.deps.prices.models[OPUS_ID].clone();
-    l.deps.prices.models = [LUNA, "two", "three", "four"]
-        .map(|id| (format!("openai:{id}"), price.clone()))
-        .into();
+    l.deps.prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    l.deps
+        .prices
+        .models
+        .retain(|id, _| id.starts_with("openai:"));
     let mut c = chat_sized(l, 80, 13);
     c.draw().unwrap();
     area(&mut c, 10);
@@ -1071,26 +1069,31 @@ fn wide_launch(e: &Env, keyed: &[ProviderId]) -> TuiLaunch {
 #[tokio::test]
 async fn select_lead_lists_every_provider_with_a_priced_model() {
     let e = env();
-    let l = wide_launch(&e, &[Anthropic, OpenAi]);
-    let price = &l.deps.prices.models["openai:gpt-6-luna"].base;
-    let rates = format!("${} in / ${} out", price.input, price.output);
-    let mut c = opened(l);
-    // The list would take 17 rows with its blank ones. The area is capped at 14, so the
-    // blank rows go and every row still shows.
+    let mut c = opened(wide_launch(&e, &[Anthropic, OpenAi]));
+    // The last provider is one row below the visible area.
     let top = area(&mut c, 14).y;
     let mut expected: Vec<_> = ROOMY.into_iter().filter(|s| !s.is_empty()).collect();
-    let luna = format!("    5. GPT-6 Luna        Fast and affordable{rates:>52}");
-    let router = format!("  ▸ OpenRouter (3 models){:>71}", "no key");
-    expected.splice(7..7, ["  ▾ OpenAI", &luna, &router]);
-    expected.extend(["", ""]);
+    let title = format!("Select lead{:>85}", "1-10 of 11");
+    expected[0] = &title;
+    expected.splice(7..7, [
+        "  ▾ OpenAI",
+        "    5. GPT-6.3 Astra     For complex coding work                                 $8 in / $40 out",
+        "    6. GPT-6.2 Sol       For everyday coding                                     $2 in / $10 out",
+        "    7. GPT-6.1 Terra     Lower-cost coding                                        $1 in / $5 out",
+        "    8. GPT-6 Luna        Fast and affordable                                $0.10 in / $0.50 out",
+    ]);
     assert_eq!(
         c.live_region().lines().take(14).collect::<Vec<_>>(),
         expected
     );
     assert_eq!(super::picker_rows(c.app.ctl.as_ref().unwrap()), 14);
+    c.type_str("8");
+    press(&mut c, KeyCode::Down);
+    let router = format!("❯ ▸ OpenRouter (3 models){:>71}", "no key");
+    assert_eq!(c.live_region().lines().nth(11), Some(router.as_str()));
     for x in 0..96 {
         assert!(
-            c.term.backend().buffer()[(x, top + 9)]
+            c.term.backend().buffer()[(x, top + 11)]
                 .modifier
                 .contains(Modifier::DIM)
         );
@@ -1162,7 +1165,7 @@ async fn a_superseded_row_goes_when_the_lead_moves_to_another_provider() {
     c.draw().unwrap();
     area(&mut c, 14);
     assert!(!c.live_region().contains("Fable 5.1"));
-    assert!(c.live_region().contains("❯   5. GPT-6 Luna ✓"));
+    assert!(c.live_region().contains("❯   8. GPT-6 Luna ✓"));
     close_picker(&mut c);
     c.quit().await;
 }
@@ -1174,8 +1177,8 @@ async fn a_provider_with_no_key_counts_only_the_models_it_lists() {
     l.cfg.model = model(OpenAi, LUNA);
     let mut c = opened(l);
     let screen = rendered(&c.app, 100, 13);
-    assert!(screen[3].starts_with("  ▸ Anthropic (4 models)"));
-    assert!(screen[3].ends_with("no key"));
+    assert!(screen[2].starts_with("  ▸ Anthropic (4 models)"));
+    assert!(screen[2].ends_with("no key"));
     close_picker(&mut c);
     c.quit().await;
 }
@@ -1184,7 +1187,7 @@ async fn a_provider_with_no_key_counts_only_the_models_it_lists() {
 async fn a_provider_with_no_key_does_not_open_and_says_what_to_set() {
     let e = env();
     let mut c = opened(wide_launch(&e, &[Anthropic, OpenAi]));
-    c.type_str("5");
+    c.type_str("8");
     press(&mut c, KeyCode::Down);
     let screen = c.live_region();
     assert!(screen.contains("❯ ▸ OpenRouter (3 models)"));
@@ -1219,20 +1222,21 @@ async fn a_filter_does_not_open_a_provider_with_no_key() {
 async fn with_a_key_openrouter_lists_every_vendor() {
     let e = env();
     let mut c = opened(wide_launch(&e, &ALL));
-    c.type_str("7");
-    // Eleven rows in an area capped at 14, which shows ten: the list scrolls.
+    // Nine is the last digit shortcut. The two remaining models scroll into view.
+    c.type_str("9");
+    press(&mut c, KeyCode::Down);
     let screen = rendered(&c.app, 100, 20);
-    assert_eq!(screen[0], format!("Select lead{:>85}", "1-10 of 11"));
+    assert_eq!(screen[0], format!("Select lead{:>85}", "4-13 of 14"));
     assert_eq!(screen[9], "  ▾ OpenRouter");
-    assert!(screen[10].starts_with("    6. Opus 5.5 "));
-    assert!(screen[11].starts_with("❯   7. GPT-6 Luna "));
+    assert!(screen[10].starts_with("    9. Opus 5.5 "));
+    assert!(screen[11].starts_with("❯      Haiku 5.5 "));
     assert_eq!(screen[14..], ["", "", "", "", "", ""]);
     press(&mut c, KeyCode::Down);
     let last = rendered(&c.app, 100, 20);
-    assert_eq!(last[0], format!("Select lead{:>85}", "2-11 of 11"));
-    assert!(last[11].starts_with("❯   8. Haiku 5.5 "));
+    assert_eq!(last[0], format!("Select lead{:>85}", "5-14 of 14"));
+    assert!(last[11].starts_with("❯      GPT-6 Luna "));
     assert_eq!(
-        screen[12],
+        last[12],
         "openai/gpt-6-luna · sent to OpenAI through OpenRouter, from the next turn · 1,050k window"
     );
     close_picker(&mut c);
@@ -1268,7 +1272,7 @@ async fn the_list_does_not_change_when_the_lead_moves() {
     c.draw().unwrap();
     area(&mut c, 14);
     let after = rendered(&c.app, 100, 20);
-    assert!(after[8].contains("GPT-6 Luna ✓"));
+    assert!(after[11].contains("GPT-6 Luna ✓"));
     for i in 2..12 {
         assert_eq!(before[i].replace(" ✓", "  "), after[i].replace(" ✓", "  "));
     }
@@ -1604,7 +1608,7 @@ async fn a_waiting_row_of_another_destination_says_next_turn() {
 
 #[tokio::test]
 async fn the_detail_forms_fit_96_columns_for_the_longest_bundled_id() {
-    let longest = NAMES.iter().map(|row| row.1.len()).max().unwrap();
+    let longest = catalogue::names().map(|row| row.id.len()).max().unwrap();
     assert_eq!(HAIKU_ROUTED.len(), longest);
     let e = env();
     let mut l = routed_launch(&e);
@@ -1649,9 +1653,9 @@ async fn a_detail_line_that_cannot_fit_is_cut_with_an_ellipsis() {
     // Waiting at OpenRouter: what Enter left waiting is said before the cut.
     c.send(&format!("/model openrouter:{HAIKU_ROUTED}"));
     c.send("/model");
-    c.type_str("3");
+    c.type_str("2");
     let screen = rendered(&c.app, 100, 10);
-    assert!(screen[7].contains("Haiku 5.5 →"));
+    assert!(screen[6].contains("Haiku 5.5 →"));
     assert_eq!(
         detail_for(&c.app, &model(OpenRouter, HAIKU_ROUTED)),
         "anthropic/claude-haiku-5.5 · waits for the next request · sent to Anthropic through OpenRouter · 1,000k window"
@@ -2059,7 +2063,7 @@ async fn a_bare_price_key_with_a_colon_is_listed() {
     l.deps.prices = prices;
     let mut c = opened(l);
     let screen = rendered(&c.app, 100, 16);
-    assert!(screen[9].contains("▸ OpenAI (2 models)"));
+    assert!(screen[9].contains("▸ OpenAI (5 models)"));
     assert!(screen[9].ends_with("no key"));
     assert_eq!(
         screen[7],
@@ -2072,15 +2076,13 @@ async fn a_bare_price_key_with_a_colon_is_listed() {
 #[tokio::test]
 async fn a_provider_with_one_model_says_1_model() {
     let e = env();
-    let mut l = launch(&e, Arc::new(FakeProvider::default()), None);
-    l.cfg.model = model(OpenAi, LUNA);
-    let price = l.deps.prices.models[OPUS_ID].clone();
-    l.deps.prices.models = [(l.cfg.model.to_string(), price)].into();
-    let mut c = opened(l);
-    press(&mut c, KeyCode::Left);
+    let mut c = opened(wide_launch(&e, &[OpenAi]));
+    c.type_str("/astra");
+    press(&mut c, KeyCode::Up);
     let screen = rendered(&c.app, 100, 10);
-    assert_eq!(screen[3], "❯ ▸ OpenAI (1 model)");
-    assert_eq!(screen[5], "OpenAI · 1 model");
+    assert_eq!(screen[3], "❯ ▾ OpenAI");
+    assert_eq!(screen[6], "OpenAI · 1 model");
+    press(&mut c, KeyCode::Esc);
     close_picker(&mut c);
     c.quit().await;
 }
@@ -3061,6 +3063,37 @@ fn check_record(e: &Env, c: &Chat<TestBackend>, asked: bool, dollars: Option<Dec
 const TO_LUNA: &str = "/model openai:gpt-6-luna";
 
 #[tokio::test]
+async fn astra_can_lead_from_the_list_or_a_typed_id() {
+    for list in [true, false] {
+        let e = env();
+        let mut l = wide_launch(&e, &[Anthropic, OpenAi]);
+        let new = Arc::new(FakeProvider::new(vec![end("hello")]).with_id(OpenAi));
+        l.providers.add_fake(new.clone());
+        let mut c = chat(l);
+        if list {
+            c.send("/model");
+            c.type_str("/astra");
+            press(&mut c, KeyCode::Enter);
+            assert!(c.live_region().contains("❯   1. GPT-6.3 Astra"));
+            c.app.pause();
+            press(&mut c, KeyCode::Enter);
+        } else {
+            c.send("/model openai:gpt-6.3-astra");
+        }
+        assert!(
+            c.live_region()
+                .contains("Change the lead to GPT-6.3 Astra?")
+        );
+        confirm(&mut c);
+        c.send("go");
+        c.idle().await;
+        assert_eq!(new.requests()[0].model, "gpt-6.3-astra");
+        assert!(c.app.status_line().contains("Lead: GPT-6.3 Astra"));
+        c.quit().await;
+    }
+}
+
+#[tokio::test]
 async fn a_key_change_keeps_the_warning_and_estimate() {
     let e = env();
     let mut l = wide_launch(&e, &ALL);
@@ -3114,9 +3147,7 @@ async fn a_plan_refusal_applies_to_typed_and_picked_direct_models() {
     c.send(TO_LUNA);
     assert_eq!(c.app.notice.as_deref(), Some("not switched: not listed"));
     c.send("/model");
-    for _ in 0..4 {
-        press(&mut c, KeyCode::Down);
-    }
+    c.type_str("8");
     press(&mut c, KeyCode::Enter);
     assert_eq!(
         c.app.picker.as_ref().unwrap().refusal.as_deref(),
@@ -3331,7 +3362,7 @@ async fn an_enter_typed_with_the_command_does_not_confirm_a_new_destination() {
 async fn a_new_destination_needs_a_draw_even_after_a_quiet_second() {
     let e = env();
     let mut c = opened(wide_launch(&e, &ALL));
-    c.type_str("5");
+    c.type_str("8");
     assert!(c.app.warning.is_none());
     c.on_event(key(KeyCode::Enter));
     for code in [KeyCode::Enter, KeyCode::Char('c')] {
@@ -3375,9 +3406,7 @@ async fn enter_on_another_providers_row_asks_and_then_waits_for_the_next_turn() 
     l.providers.add_fake(new.clone());
     let mut c = answered(l).await;
     c.send("/model");
-    for _ in 0..4 {
-        press(&mut c, KeyCode::Down);
-    }
+    c.type_str("8");
     press(&mut c, KeyCode::Enter);
     assert!(c.app.picker.is_some() && c.live_region().contains("Change the lead to GPT-6 Luna?"));
     confirm(&mut c);
@@ -5245,7 +5274,9 @@ async fn a_refusal_of_a_pick_is_the_pickers_and_goes_at_the_next_key() {
 async fn at_80_columns_an_openrouter_row_keeps_where_and_when() {
     let e = env();
     let mut c = opened(wide_launch(&e, &ALL));
-    c.type_str("7");
+    c.type_str("9");
+    press(&mut c, KeyCode::Down);
+    press(&mut c, KeyCode::Down);
     let screen = rendered(&c.app, 80, 14);
     assert_eq!(
         screen[12],
@@ -5268,28 +5299,27 @@ async fn the_picker_is_never_taller_than_14_rows_and_scrolls_to_the_model_in_use
             .models
             .insert(format!("openai:gpt-extra-{i:02}"), price.clone());
     }
-    let lead = model(OpenRouter, HAIKU_ROUTED);
-    l.cfg.model = lead.clone();
+    l.cfg.model = model(OpenRouter, "openai/gpt-6-luna");
     l.deps.provider = (l.providers.build)(OpenRouter).unwrap();
     let mut c = opened(l);
     assert_eq!(super::picker_rows(c.app.ctl.as_ref().unwrap()), 14);
     area(&mut c, 14);
-    // 3 providers and 4 + 41 + 3 models. The cursor opens on the model in use, the last.
+    // 3 providers and 4 + 44 + 3 models. The cursor opens on the model in use, the last.
     let screen: Vec<_> = c.live_region().lines().map(str::to_owned).collect();
     assert_eq!(screen[14..].concat(), "");
-    assert_eq!(screen[0], format!("Select lead{:>85}", "42-51 of 51"));
-    assert!(screen[11].starts_with("❯      Haiku 5.5 ✓"), "{screen:#?}");
-    assert!(screen[12].starts_with("anthropic/claude-haiku-5.5 · sent to Anthropic through"));
+    assert_eq!(screen[0], format!("Select lead{:>85}", "45-54 of 54"));
+    assert!(screen[11].starts_with("❯      GPT-6 Luna ✓"), "{screen:#?}");
+    assert!(screen[12].starts_with("openai/gpt-6-luna · sent to OpenAI through"));
     assert_eq!(screen[13], FOOTER);
     close_picker(&mut c);
     area(&mut c, 10);
     c.quit().await;
 
-    // With every bundled provider keyed the list is one row longer than the area shows.
+    // With every bundled provider keyed the list has four more rows than the area shows.
     let mut c = opened(wide_launch(&e, &ALL));
     area(&mut c, 14);
     let screen = c.live_region();
-    assert!(screen.starts_with(&format!("Select lead{:>85}", "1-10 of 11")));
+    assert!(screen.starts_with(&format!("Select lead{:>85}", "1-10 of 14")));
     assert!(screen.contains("❯   2. Opus 5.5 ✓"));
     close_picker(&mut c);
     c.quit().await;
