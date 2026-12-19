@@ -102,7 +102,7 @@ fn safe_slug(id: &str, scanner: &Scanner) -> bool {
         && scanner.scan(id).is_empty()
 }
 
-/// Setup projects the next launch without a run flag.
+/// Project a launch without a run flag using only the local sign-in record.
 pub(crate) fn for_launch(
     paths: &ConfigPaths,
     keys: &ProviderKeys,
@@ -258,23 +258,30 @@ impl Selection {
             && matches!(&self.models, Some(Ok((ids, scanner))) if safe_slug(&model.model, scanner) && !ids.contains(&model.model))
     }
 
-    pub fn check_role(&self, role: &str, model: &ModelRef) -> Result<(), String> {
+    /// A report can check the grant and the requested name locally. Launch
+    /// must also verify that the plan lists this exact ID in `check_role`.
+    pub fn check_role_offline(&self, model: &ModelRef, scanner: &Scanner) -> Result<(), String> {
         if !self.uses_plan(model.provider) {
             return Ok(());
         }
         if let Some(stop) = self.local_stop() {
             return Err(stop_text(stop, self.has_key));
         }
-        let (ids, scanner) = self
-            .models
-            .as_ref()
-            .ok_or(LIST_FAILED)?
-            .as_ref()
-            .map_err(String::clone)?;
-        let slug = &model.model;
-        if !safe_slug(slug, scanner) {
+        if !safe_slug(&model.model, scanner) {
             return Err("The requested ChatGPT plan model name is not valid.".into());
         }
+        Ok(())
+    }
+
+    pub fn check_role(&self, role: &str, model: &ModelRef) -> Result<(), String> {
+        if !self.uses_plan(model.provider) {
+            return Ok(());
+        }
+        let Some(Ok((ids, scanner))) = &self.models else {
+            return Err(self.blocked_reason().unwrap_or_else(|| LIST_FAILED.into()));
+        };
+        self.check_role_offline(model, scanner)?;
+        let slug = &model.model;
         if ids.contains(slug) {
             return Ok(());
         }

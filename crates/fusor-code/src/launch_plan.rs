@@ -128,21 +128,13 @@ fn plan_roles(
     }
     // A malformed personal fallback can be replaced in a chat, just
     // like a missing key. Policy, flags and unattended runs still stop.
-    let invalid = |which, error: ModelError| {
-        let (flag, setting) = match which {
-            Which::Lead => (ctx.flags.0, settings.lead_choice()),
-            _ => (ctx.flags.1, settings.sidekick_choice()),
-        };
-        if !ctx.draws
-            || flag.is_some()
-            || setting.is_some_and(|s| matches!(s.scope, Scope::Managed | Scope::Flag))
-        {
+    let invalid = |role, error: ModelError| {
+        if !ctx.draws || ctx.has_model_override(role) {
             return Err(error.to_string());
         }
-        let role = if which == Which::Lead {
-            "lead"
-        } else {
-            "sidekick"
+        let (which, role) = match role {
+            AgentRole::Lead => (Which::Lead, "lead"),
+            AgentRole::Sidekick => (Which::Sidekick, "sidekick"),
         };
         Ok(Plan::Cannot(Cannot {
             kept: None,
@@ -168,7 +160,7 @@ fn plan_roles(
                 today: e.to_string(),
             }));
         }
-        Err(e) => return invalid(Which::Lead, e),
+        Err(e) => return invalid(AgentRole::Lead, e),
     };
     let prices = prices.as_ref().map_err(String::clone)?;
 
@@ -210,7 +202,7 @@ fn plan_roles(
         match choices.add_sidekick(&mut models, Some(&check_folder), skipped) {
             Ok(()) => {}
             Err(ModelError::NoSidekick { .. }) => return Ok(Plan::LeadAlone(models)),
-            Err(e) => return invalid(Which::Sidekick, e),
+            Err(e) => return invalid(AgentRole::Sidekick, e),
         }
         if let Some(m) = &models.sidekick
             && let Some(stop) = check(Which::Sidekick, "sidekick", m, &models.sidekick_source)?
@@ -753,6 +745,21 @@ impl Interactive<'_> {
             .map_err(|reason| format!("cannot run: {}", reason.trim_end_matches('.')))
     }
 
+    /// A malformed name has no resolved source. Check the same precedence
+    /// for the failing role and for the role we would keep in a replacement.
+    fn has_model_override(&self, role: AgentRole) -> bool {
+        let flag = match role {
+            AgentRole::Lead => self.flags.0,
+            AgentRole::Sidekick => self.flags.1,
+        };
+        flag.is_some()
+            || self
+                .settings
+                .model_choices(role)
+                .next()
+                .is_some_and(|s| matches!(s.scope, Scope::Managed | Scope::Flag))
+    }
+
     /// When one role cannot run, keep a working explicit choice for the
     /// other role on every row, including a deliberate solo choice.
     fn other_role(
@@ -778,6 +785,7 @@ impl Interactive<'_> {
         let retained = match choices.choose_role(role, Some(&check), reasons) {
             Ok(choice) => choice,
             Err(ModelError::NoPairing(_)) => return Ok(None),
+            Err(ModelError::Ref(_)) if !self.has_model_override(role) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         };
         if let Some(m) = &retained.model
@@ -1347,8 +1355,16 @@ mod tests {
         }
 
         async fn run(&mut self) -> Result<(Models, Option<DelegationNote>), u8> {
+            self.run_with_settings(None).await
+        }
+
+        async fn run_with_settings(
+            &mut self,
+            flag_file: Option<&Path>,
+        ) -> Result<(Models, Option<DelegationNote>), u8> {
             let launch = &self.launch;
-            let (settings, _) = load_settings(&launch.paths, &launch.fs, TrustState::Trusted, None);
+            let (settings, _) =
+                load_settings(&launch.paths, &launch.fs, TrustState::Trusted, flag_file);
             let prices = &self.prices;
             let flags = (self.lead, self.sidekick);
             let ctx = Interactive {
@@ -2239,6 +2255,62 @@ mod tests {
         assert_eq!(models.lead.model.model, "claude-opus-5-5");
         assert!(models.sidekick.is_none());
         assert!(chat.io.questions[0].text[0].contains("unknown provider"));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_personal_role_does_not_hide_the_replacement_pair() {
+        for (lead, sidekick, problem) in [
+            ("unknown:x", "astra", "unknown provider"),
+            ("astra", "unknown:x", "no OpenAI key"),
+            ("unknown:x", "unknown:y", "unknown provider"),
+            ("claude-unpriced", "unknown:x", "no price row"),
+        ] {
+            let mut chat = Chat::new(&[Anthropic], &[]);
+            let saved = json!({"lead":{"model":lead},"sidekick":{"model":sidekick}});
+            chat.file(SAVED, saved.clone());
+            chat.io.answer = Some(Answer::Row(0));
+            let (models, _) = chat
+                .run()
+                .await
+                .unwrap_or_else(|code| panic!("{saved} stopped with {code}"));
+            assert_eq!(chat.io.questions.len(), 1);
+            let q = &chat.io.questions[0];
+            assert!(q.text[0].contains(problem), "{:?}", q.text);
+            assert_eq!(q.rows[0].label, "Use Opus 5.5 ✦ Haiku 5.5 for this session");
+            assert_eq!(models.lead.model.model, "claude-opus-5-5");
+            assert_eq!(models.sidekick.unwrap().model, "claude-haiku-5-5");
+            assert!(chat.io.prompts.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unusable_sidekick_override_still_stops_the_replacement_question() {
+        for name in ["unknown:x", "luna"] {
+            for source in ["--sidekick-model", "--settings", "managed"] {
+                let mut chat = Chat::new(&[Anthropic], &[]);
+                chat.file(SAVED, json!({"lead":{"model":"astra"}}));
+                let choice = json!({"sidekick":{"model":name}});
+                let mut file = None;
+                match source {
+                    "--sidekick-model" => chat.sidekick = Some(name),
+                    "--settings" => {
+                        chat.file("override.json", choice);
+                        file = Some(chat.launch.paths.home.join("override.json"));
+                    }
+                    _ => {
+                        chat.launch.paths.managed_dir =
+                            Some(chat.launch.paths.home.join("managed"));
+                        chat.file("managed/managed-settings.json", choice);
+                    }
+                }
+                assert_eq!(
+                    chat.run_with_settings(file.as_deref()).await.err(),
+                    Some(2),
+                    "{source} {name}"
+                );
+                assert!(chat.io.questions.is_empty());
+            }
+        }
     }
 
     #[tokio::test]

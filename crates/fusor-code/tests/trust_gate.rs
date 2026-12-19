@@ -2977,3 +2977,192 @@ fn the_report_distinguishes_an_unavailable_local_model_from_the_shared_model_use
         json!([{"file":env.repo_path().join(".fusor/settings.json"),"setting":"model","value":"sonnet"}])
     );
 }
+
+const PLAN_UNCHECKED: &str = "not checked: depends on your plan's model list";
+
+fn report_with_astra() -> Env {
+    let env = Env::new();
+    set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "lead",
+        json!({"model":"astra"}),
+    );
+    // A custom OpenAI URL would itself block a plan.
+    env.write_fusor_settings(json!({"lead":{"model":"opus"}, "providers":{}}));
+    assert!(env.fusor().arg("trust").output().unwrap().status.success());
+    env
+}
+
+fn report_sign_in(env: &Env) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let record = json!({
+        "version":1, "issuer":"https://auth.openai.com", "state":"signed_in",
+        "account":{"sub":"fake-sub","email":null}, "clients":{"fake-sub":"fake-client"},
+        "pending_client":null, "plan_usage":true, "notice_shown":false,
+        "tokens":{"access_token":"fake-access", "refresh_token":"fake-refresh",
+            "scope":"chatgpt.tokens.use.direct", "expires_at":"2099-01-01T00:00:00Z",
+            "earliest_refresh_at":"2099-01-01T00:00:00Z", "refresh_issued_at":"2099-01-01T00:00:00Z"}
+    });
+    let file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(env.fusor_dir().join("chatgpt-auth.json"))
+        .unwrap();
+    serde_json::to_writer(file, &record).unwrap();
+}
+
+fn model_report(env: &Env, key: bool) -> (Value, String) {
+    let run = |json: bool| {
+        let mut cmd = env.fusor();
+        cmd.args(["config", "report"]);
+        if key {
+            cmd.env("OPENAI_API_KEY", common::OPENAI_TEST_KEY);
+        }
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        for secret in [
+            common::OPENAI_TEST_KEY,
+            "fake-access",
+            "fake-refresh",
+            "fake-sub",
+        ] {
+            assert!(!text.contains(secret));
+        }
+        text
+    };
+    (json(run(true).as_bytes()), run(false))
+}
+
+#[test]
+fn model_report_leaves_the_repository_choice_unchecked_on_a_plan_even_with_a_spare_key() {
+    let env = report_with_astra();
+    report_sign_in(&env);
+    let record = env.fusor_dir().join("chatgpt-auth.json");
+    let before = fs::read(&record).unwrap();
+    for key in [false, true] {
+        let (report, text) = model_report(&env, key);
+        assert_eq!(report["model"], "openai:gpt-6.3-astra", "{report:#}");
+        assert_eq!(report["model_check"], PLAN_UNCHECKED);
+        assert!(report["model_error"].is_null());
+        assert_eq!(report["refused_repo_keys"], json!([]));
+        assert_eq!(
+            report["folder_cost_settings"],
+            json!([{
+                "setting":"lead.model","value":"astra","file":env.repo_path().join(".fusor/settings.json")
+            }])
+        );
+        assert!(
+            text.contains("openai:gpt-6.3-astra") && text.contains(PLAN_UNCHECKED),
+            "{text}"
+        );
+        assert!(
+            !text.contains("claude-opus") && !text.contains("Refused in repo"),
+            "{text}"
+        );
+        assert_eq!(fs::read(&record).unwrap(), before);
+    }
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn model_report_checks_the_selected_key_without_needing_the_plan_list() {
+    let env = report_with_astra();
+    for signed_in in [false, true] {
+        if signed_in {
+            report_sign_in(&env);
+            env.write_fusor_settings(
+                json!({"lead":{"model":"opus"},"providers":{"openai":{"auth":"apiKey"}}}),
+            );
+        }
+        for key in [false, true] {
+            let (report, text) = model_report(&env, key);
+            let expected = if key {
+                "openai:gpt-6.3-astra"
+            } else {
+                "claude-opus-5-5"
+            };
+            assert_eq!(report["model"], expected, "{report:#}");
+            assert_eq!(
+                report["refused_repo_keys"].as_array().unwrap().is_empty(),
+                key
+            );
+            assert!(report["model_check"].is_null() && !text.contains(PLAN_UNCHECKED));
+            assert!(text.contains(&format!("Model: {expected}")), "{text}");
+        }
+    }
+}
+
+#[test]
+fn model_report_skips_a_locally_blocked_plan_and_an_unpriced_plan_candidate() {
+    let env = report_with_astra();
+    env.write_fusor_settings(
+        json!({"lead":{"model":"opus"},"providers":{"openai":{"auth":"chatgpt"}}}),
+    );
+    // There is no grant. A spare OpenAI key cannot change the selected access.
+    let (report, text) = model_report(&env, true);
+    assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
+    assert_eq!(report["refused_repo_keys"][0]["pointer"], "/lead/model");
+    assert!(!text.contains(PLAN_UNCHECKED));
+    report_sign_in(&env);
+    set_in_folder(
+        &env,
+        ".fusor/settings.local.json",
+        "model",
+        json!("openai:unpriced"),
+    );
+    let (report, text) = model_report(&env, false);
+    assert_eq!(report["model"], "openai:gpt-6.3-astra");
+    assert_eq!(
+        report["refused_repo_keys"],
+        json!([{
+            "pointer":"/model","file":env.repo_path().join(".fusor/settings.local.json")
+        }])
+    );
+    assert_eq!(report["model_check"], PLAN_UNCHECKED);
+    assert!(text.contains(PLAN_UNCHECKED));
+}
+
+#[test]
+fn model_report_does_not_guess_access_when_selection_itself_failed() {
+    let env = report_with_astra();
+    env.write_fusor_settings(
+        json!({"lead":{"model":"opus"},"providers":{"openai":{"auth":"bad"}}}),
+    );
+    let (report, text) = model_report(&env, true);
+    assert!(report["model"].is_null(), "{report:#}");
+    assert!(
+        report["model_error"]
+            .as_str()
+            .unwrap()
+            .contains("providers.openai.auth")
+    );
+    assert_eq!(report["refused_repo_keys"], json!([]));
+    assert_eq!(report["folder_cost_settings"], json!([]));
+    assert!(text.contains("providers.openai.auth") && !text.contains(PLAN_UNCHECKED));
+}
+
+#[test]
+fn model_report_can_reject_a_bad_plan_model_name_offline_even_when_priced() {
+    let env = report_with_astra();
+    report_sign_in(&env);
+    let id = "openai:bad name";
+    set_in_folder(&env, ".fusor/settings.json", "lead", json!({"model":id}));
+    fs::write(
+        env.fusor_dir().join("prices.json"),
+        json!({"models":{id:{"base":{
+            "input":"1","output":"1","cache_read":"1","cache_write_5m":"1","cache_write_1h":"1"
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (report, text) = model_report(&env, true);
+    assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
+    assert_eq!(report["refused_repo_keys"][0]["pointer"], "/lead/model");
+    assert!(!text.contains(PLAN_UNCHECKED));
+}

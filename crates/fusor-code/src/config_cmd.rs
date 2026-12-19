@@ -12,7 +12,9 @@ use fusor_policy::{PermissionMode, Policy, RuleError};
 use serde_json::{Value, json};
 
 use crate::launch::{folder_cost_settings, folder_loosened_mode, settings_mode};
-use crate::{Launch, exit, first_run, headless, stats};
+use crate::{Launch, access, exit, first_run, headless, stats};
+
+const PLAN_UNCHECKED: &str = "not checked: depends on your plan's model list";
 
 enum Trust {
     Listed(TrustView),
@@ -51,6 +53,44 @@ fn report_settings(
     }
     let (settings, report) = load_settings(paths, fs, TrustState::Untrusted, None);
     (trust, settings, report)
+}
+
+/// Use launch's local access selection without opening a provider. A candidate
+/// that needs a live list check keeps its place ahead of lower settings.
+fn report_lead(
+    launch: &Launch,
+    settings: &MergedSettings,
+    skipped: &mut headless::Skipped,
+) -> Result<(headless::Models, Option<&'static str>), String> {
+    let (keys, scanner) = crate::launch::keys_and_scanner(launch);
+    let selection = access::for_launch(&launch.paths, &keys, &scanner, || {
+        settings.openai_settings()
+    })?;
+    let available = selection.available(&keys);
+    let prices = stats::prices(&launch.paths.fusor_dir);
+    let check = |model: &fusor_protocol::ModelRef| {
+        crate::launch_plan::check_candidate(model, &prices, &available)?;
+        selection.check_role_offline(model, &scanner)
+    };
+    let models = headless::ModelChoices {
+        resuming: false,
+        flags: (None, None),
+        settings,
+        env: &launch.env,
+        available: &available,
+    }
+    .choose_models(false, Some(&check), skipped)
+    .map_err(|e| e.to_string())?;
+    let model_check = if selection.uses_plan(models.lead.model.provider) {
+        // Only repository models pass through the fallback check above.
+        if models.lead_source.folder().is_none() {
+            check(&models.lead.model)?;
+        }
+        Some(PLAN_UNCHECKED)
+    } else {
+        None
+    };
+    Ok((models, model_check))
 }
 
 pub fn run(as_json: bool) -> u8 {
@@ -96,24 +136,8 @@ pub fn run(as_json: bool) -> u8 {
         &paths.home,
         &paths.fusor_dir,
     );
-    // A run with this config would stop on a bad override variable; the report says why.
-    let keys = headless::provider_keys(&launch.env, &headless::stored_keys(&paths.fusor_dir));
-    // As at launch, a folder's `model` leads only when it has a price.
-    let prices = stats::prices(&paths.fusor_dir);
-    let available = keys.available();
     let mut skipped = headless::Skipped::default();
-    let chosen = headless::ModelChoices {
-        resuming: false,
-        flags: (None, None),
-        settings: &settings,
-        env: &launch.env,
-        available: &available,
-    }
-    .choose_models(
-        false,
-        Some(&|m| crate::launch_plan::check_candidate(m, &prices, &available)),
-        &mut skipped,
-    );
+    let chosen = report_lead(&launch, &settings, &mut skipped);
     let mut folder_cost = folder_cost_settings(&settings, false, false, true);
     for (index, setting) in settings
         .model_choices(fusor_protocol::AgentRole::Lead)
@@ -127,7 +151,7 @@ pub fn run(as_json: bool) -> u8 {
                 file: setting.file.into(),
                 pointer: setting.pointer.into(),
             });
-        } else {
+        } else if chosen.is_ok() {
             let key = if setting.pointer == "/model" {
                 "model"
             } else {
@@ -137,9 +161,9 @@ pub fn run(as_json: bool) -> u8 {
             break;
         }
     }
-    let (lead, model_error, source) = match chosen {
-        Ok(models) => (Some(models.lead), None, models.lead_source),
-        Err(e) => (None, Some(e.to_string()), headless::ModelSource::Default),
+    let (lead, model_check, model_error, source) = match chosen {
+        Ok((models, check)) => (Some(models.lead), check, None, models.lead_source),
+        Err(e) => (None, None, Some(e), headless::ModelSource::Default),
     };
     let unsupported_model = lead
         .as_ref()
@@ -159,6 +183,9 @@ pub fn run(as_json: bool) -> u8 {
         doc["model"] = json!(lead.as_ref().map(|l| model_name(&l.model)));
         doc["model_1m"] = json!(lead.as_ref().is_some_and(|l| l.one_m));
         doc["model_error"] = json!(model_error);
+        if let Some(check) = model_check {
+            doc["model_check"] = json!(check);
+        }
         if let Some((file, note)) = &unsupported_model {
             doc["unsupported"]
                 .as_array_mut()
@@ -189,7 +216,8 @@ pub fn run(as_json: bool) -> u8 {
                 } else {
                     ""
                 };
-                println!("Model: {}{one_m}", safe(&model_name(&lead.model)));
+                let check = model_check.map_or_else(String::new, |s| format!(" ({s})"));
+                println!("Model: {}{one_m}{check}", safe(&model_name(&lead.model)));
             }
             (None, Some(e)) => println!("Model: none, since {}", safe(e)),
             (None, None) => {}
