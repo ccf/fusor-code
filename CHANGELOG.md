@@ -31,6 +31,13 @@ Entries are written for people who use Fusor or script against it.
   cap and model aliases in Fusor from now on. Only permission rules and mode
   follow edits to Claude Code settings. On first launch or in `fusor setup`
   you can review the proposed defaults before saving.
+- In chat, typed commands such as `/model opus` now use `modelAliases`.
+  Your personal alias overrides the matching environment variable.
+- Fusor matches imported folder choices by the repository's full path.
+  A new worktree or a moved repository does not inherit the old path's choices.
+- Effort and the compaction window in `.fusor/settings.json` now take
+  precedence over `effortLevel` and `autoCompactWindow` in
+  `.claude/settings.local.json`.
 - **A trusted repository can now send your code to a different provider or
   OpenRouter vendor without asking again.** Both repository Fusor files can
   override personal models with `lead.model` (or `model`) and `sidekick.model`,

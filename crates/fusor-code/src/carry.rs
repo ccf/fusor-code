@@ -3,14 +3,12 @@
 //! joins that set, even on its second launch.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::DirBuilder;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
 use fusor_config::{
     ConfigPaths, MODEL_ALIASES, MergedSettings, ReadFs, Scope, TrustState,
-    load_settings_with_personal, read_imports,
+    load_settings_with_personal, personal_import_defaults, read_imports_with_rejections,
 };
 use fusor_protocol::{AgentRole, ModelRef, ProviderId};
 use fusor_secrets::Scanner;
@@ -20,12 +18,13 @@ use fusor_tui::{model_name, shown_safely};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::defaults::{NotSaved, is_claude_path, update_settings};
+use crate::defaults::{NotSaved, SettingsLock, is_claude_path};
 use crate::headless::{ModelChoices, ModelSource, ResolvedModel, RunArgs, parse_budget};
 use crate::launch_plan::{Interactive, Prompts, shown_path};
 use crate::{Launch, credentials, exit};
 
 const STATE: &str = "settings-import.json";
+const STATE_VERSION: u32 = 1;
 const FOLDER: [&str; 4] = [
     "model",
     "effortLevel",
@@ -38,6 +37,15 @@ const FOLDER: [&str; 4] = [
 /// An explicitly chosen personal lead outranked every Claude model.
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 struct Pending {
+    // Zero in memory means we read the original unversioned state.
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    dynamic_lead: bool,
+    // A folder can have asked for the default pairing even when another
+    // lead was imported as the person's fallback everywhere else.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    dynamic_folders: BTreeSet<PathBuf>,
     personal: BTreeSet<String>,
     folders: BTreeMap<PathBuf, BTreeSet<String>>,
     imported_lead: Option<String>,
@@ -51,21 +59,60 @@ enum History {
     Saved,
 }
 
-impl Pending {
-    fn read(launch: &Launch) -> Result<(Self, History), String> {
-        let home = &launch.paths.fusor_dir;
-        let file = home.join(STATE);
-        let error = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
-        match launch.fs.read(&file) {
-            Ok(bytes) => {
-                return Ok((
-                    serde_json::from_slice(&bytes).map_err(|e| error(&e))?,
-                    History::Saved,
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(error(&e)),
+/// Cache the two files together for launch or setup. Otherwise a slow
+/// provider check can pair old settings with another launch's new state.
+/// A missing home needs no lock and stays absent if the person cancels.
+pub(crate) fn snapshot_fs(launch: &Launch) -> Result<fusor_config::OnceFs<'_>, String> {
+    let home = &launch.paths.fusor_dir;
+    let failed = |e| format!("{}: {e}", shown_path(home, &launch.paths.home));
+    let _lock = match std::fs::File::open(home) {
+        Ok(dir) => {
+            dir.lock_shared().map_err(failed)?;
+            Some(dir)
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(failed(e)),
+    };
+    let snapshot = fusor_config::OnceFs::new(&launch.fs);
+    // OnceFs caches errors as well. Let the normal loaders report them.
+    let _ = snapshot.read(&home.join(STATE));
+    let _ = snapshot.read(&home.join("settings.json"));
+    Ok(snapshot)
+}
+
+impl Pending {
+    fn from_file(paths: &ConfigPaths, fs: &dyn ReadFs) -> Result<Option<Self>, String> {
+        let file = paths.fusor_dir.join(STATE);
+        let path = shown_path(&file, &paths.home);
+        let bytes = match fs.read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
+        let recover = |reason: &str| {
+            format!(
+                "{path} {reason}. You can delete this file to recheck Claude settings and previously used folders. Fusor keeps saved choices, but removed imports may return."
+            )
+        };
+        let invalid = |_| recover("is corrupt");
+        let doc: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+        if let Some(v) = doc.get("version").and_then(Value::as_u64)
+            && v != u64::from(STATE_VERSION)
+        {
+            return Err(recover(&format!("has unsupported version {v}")));
+        }
+        serde_json::from_value(doc).map(Some).map_err(invalid)
+    }
+
+    fn read(
+        paths: &ConfigPaths,
+        fs: &dyn ReadFs,
+        warnings: &mut Vec<String>,
+    ) -> Result<(Self, History), String> {
+        if let Some(state) = Self::from_file(paths, fs)? {
+            return Ok((state, History::Saved));
+        }
+        let home = &paths.fusor_dir;
         // Snapshot only roots. Inspect a folder's settings when it is next
         // used and trusted, never while visiting another repository.
         let mut folders = BTreeMap::new();
@@ -73,17 +120,29 @@ impl Pending {
         if home.join("sessions").is_dir() {
             let store = SessionStore::open(home).map_err(|e| e.to_string())?;
             let list = store.sessions().map_err(|e| e.to_string())?;
+            for (id, _) in list.unreadable {
+                warnings.push(format!("skipped session {id} during settings import because its meta.json could not be read."));
+            }
             for (id, meta) in list.sessions {
                 if meta.parent.is_some() {
                     continue;
                 }
                 history = History::Upgrading;
-                if !folders.contains_key(&meta.project_root)
-                    && fusor_tui::resume::folder_files_notice(&store, &id, true).is_none()
-                {
-                    folders
-                        .entry(meta.project_root)
-                        .or_insert_with(|| FOLDER.map(String::from).into());
+                if folders.contains_key(&meta.project_root) {
+                    continue;
+                }
+                let Ok(journal) = store.read_journal(&id) else {
+                    let root = shown_path(&meta.project_root, &paths.home);
+                    warnings.push(format!("skipped {root} during settings import because session {id}'s journal.jsonl could not be read."));
+                    continue;
+                };
+                if !journal.iter().any(|r| {
+                    matches!(
+                        r.entry,
+                        fusor_protocol::journal::JournalEntry::FolderFiles { loaded: false }
+                    )
+                }) {
+                    folders.insert(meta.project_root, FOLDER.map(String::from).into());
                 }
             }
         }
@@ -95,6 +154,9 @@ impl Pending {
             .collect();
         Ok((
             Self {
+                version: STATE_VERSION,
+                dynamic_lead: false,
+                dynamic_folders: BTreeSet::new(),
                 personal,
                 folders,
                 imported_lead: None,
@@ -102,6 +164,40 @@ impl Pending {
             },
             history,
         ))
+    }
+
+    /// Only retire the keys this proposal completed. Other launches may
+    /// have finished a different repository or unmasked different flags.
+    fn complete(&mut self, before: &Self, after: &Self) {
+        self.version = STATE_VERSION;
+        for root in after.dynamic_folders.difference(&before.dynamic_folders) {
+            if self
+                .folders
+                .get(root)
+                .is_some_and(|keys| keys.contains("model"))
+            {
+                self.dynamic_folders.insert(root.clone());
+            }
+        }
+        if self.personal.contains("model") && !after.personal.contains("model") {
+            self.imported_lead.clone_from(&after.imported_lead);
+            self.dynamic_lead = after.dynamic_lead;
+        }
+        self.defaults_chosen |= after.defaults_chosen;
+        self.personal
+            .retain(|key| !before.personal.contains(key) || after.personal.contains(key));
+        self.folders.retain(|root, keys| {
+            if let Some(prior) = before.folders.get(root) {
+                keys.retain(|key| {
+                    !prior.contains(key)
+                        || after
+                            .folders
+                            .get(root)
+                            .is_some_and(|left| left.contains(key))
+                });
+            }
+            !keys.is_empty()
+        });
     }
 
     fn save(&self, paths: &ConfigPaths) -> Result<(), NotSaved> {
@@ -112,11 +208,6 @@ impl Pending {
                 "refusing to write to Claude Code's files",
             )));
         }
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&paths.fusor_dir)
-            .map_err(failed)?;
         let bytes = serde_json::to_vec(self).map_err(|e| failed(e.into()))?;
         credentials::write_whole(&file, &bytes, 0o600).map_err(failed)
     }
@@ -141,6 +232,20 @@ impl Change {
             &paths.fusor_dir
         };
         shown_path(&dir.join("settings.json"), &paths.home)
+    }
+
+    fn still_pending(&self, state: &Pending, paths: &ConfigPaths) -> bool {
+        if self.source.is_repo() {
+            state
+                .folders
+                .get(&paths.project_root)
+                .is_some_and(|keys| keys.contains(&self.key))
+        } else if let Some(alias) = self.target.strip_prefix("modelAliases.") {
+            state.personal.contains(alias)
+        } else {
+            // Explicit answers in setup are edits, even after an import.
+            self.source == Scope::FusorUser || state.personal.contains(&self.key)
+        }
     }
 
     fn destination(&self, paths: &ConfigPaths) -> String {
@@ -197,8 +302,9 @@ impl Import<'_> {
         ask: bool,
         check: impl Fn(&ModelRef) -> Result<(), String>,
     ) -> Result<Proposal, String> {
-        let (pending, history) = Pending::read(self.launch)?;
         let paths = &self.launch.paths;
+        let mut warnings = Vec::new();
+        let (pending, history) = Pending::read(paths, self.fs, &mut warnings)?;
         let root = &paths.project_root;
         let folder = self.trust == TrustState::Trusted && pending.folders.contains_key(root);
         let review = self.args.is_none() || (ask && history == History::New);
@@ -207,6 +313,8 @@ impl Import<'_> {
             before: pending.clone(),
             initial: history != History::Saved,
             settings: settings.clone(),
+            warnings,
+            notices: vec![],
             changes: vec![],
             deferred: vec![],
             lead: None,
@@ -217,7 +325,9 @@ impl Import<'_> {
             original: Value::Null,
         };
         let pending = &mut proposal.pending;
-        if self.args.is_some() && pending.personal.is_empty() && !folder {
+        pending.version = STATE_VERSION;
+        let dynamic = self.trust == TrustState::Trusted && pending.dynamic_folders.contains(root);
+        if self.args.is_some() && pending.personal.is_empty() && !folder && !dynamic {
             return Ok(proposal);
         }
         let doc = self
@@ -227,8 +337,8 @@ impl Import<'_> {
             .and_then(|bytes| serde_json::from_slice::<Map<String, Value>>(&bytes).ok())
             .unwrap_or_default();
         proposal.original = Value::Object(doc.clone());
-        let own = &proposal.original;
-        let imports = read_imports(
+        let (own, imported) = personal_import_defaults(paths, doc.clone(), self.trust);
+        let (imports, rejected) = read_imports_with_rejections(
             paths,
             self.fs,
             if folder {
@@ -246,13 +356,29 @@ impl Import<'_> {
         };
         let mut aliases = settings.clone();
         let scanner = self.scanner;
+        let mut blocked = BTreeMap::new();
         for (alias, var) in MODEL_ALIASES {
             if !pending.personal.remove(alias) || own["modelAliases"].get(alias).is_some() {
                 continue;
             }
-            let Some((source, value)) = [Scope::FusorUser, Scope::User]
-                .into_iter()
-                .find_map(|s| Some((s, original(s, "env")?.get(var)?.as_str()?)))
+            let Some((source, value)) =
+                [Scope::FusorUser, Scope::User]
+                    .into_iter()
+                    .find_map(|scope| {
+                        if rejected.contains(&(scope, var.to_owned())) {
+                            return Some((
+                                scope,
+                                Err("it contains whitespace or control characters"),
+                            ));
+                        }
+                        let id = original(scope, "env")?.get(var)?.as_str()?;
+                        let value = if scanner.redact(id).hits.is_empty() {
+                            Ok(id)
+                        } else {
+                            Err("it looks like a secret")
+                        };
+                        Some((scope, value))
+                    })
             else {
                 continue;
             };
@@ -260,9 +386,22 @@ impl Import<'_> {
                 pending.personal.insert(alias.into());
                 continue;
             }
-            if !scanner.redact(value).hits.is_empty() {
-                continue;
-            }
+            let value = match value {
+                Ok(id) => id,
+                Err(reason) => {
+                    let dir = if source == Scope::User {
+                        &paths.claude_dir
+                    } else {
+                        &paths.fusor_dir
+                    };
+                    let file = shown_path(&dir.join("settings.json"), &paths.home);
+                    let warning = format!("skipped env.{var} in {file} because {reason}.");
+                    pending.personal.insert(alias.into());
+                    blocked.insert(alias, warning.clone());
+                    proposal.warnings.push(warning);
+                    continue;
+                }
+            };
             if !aliases.value["modelAliases"].is_object() {
                 aliases.value["modelAliases"] = json!({});
             }
@@ -282,12 +421,30 @@ impl Import<'_> {
             resuming: false,
             env: &self.launch.env,
         };
-        let personal_lead = own.pointer("/lead/model").or_else(|| own.get("model"));
+        let personal_lead = own
+            .pointer("/lead/model")
+            .or_else(|| own.get("model"))
+            .and_then(Value::as_str);
+        // A missing or still-pending record can mean the settings rename
+        // succeeded but the state rename did not. Recover the personal lead's
+        // provenance before deciding whether another folder is eligible.
+        if pending.personal.contains("model")
+            && pending.imported_lead.is_none()
+            && let Some(stored) = personal_lead
+            && let Some(name) = original(Scope::User, "model").and_then(Value::as_str)
+            && !matches!(name, "default" | "opusplan")
+            && let Ok(choice) = models.resolve(
+                AgentRole::Lead,
+                Some(name),
+                ModelSource::File(Scope::User, paths.claude_dir.join("settings.json")),
+            )
+            && choice.model.is_some_and(|m| full(&m) == stored)
+        {
+            pending.imported_lead = Some(stored.to_owned());
+            pending.defaults_chosen = true;
+        }
         let explicit_lead =
-            personal_lead.is_some_and(|v| v.as_str() != pending.imported_lead.as_deref());
-        let imported = root
-            .to_str()
-            .and_then(|r| own.get("importedFolders")?.get(r));
+            personal_lead.is_some() && personal_lead != pending.imported_lead.as_deref();
         let flags = self.args;
         for key in FOLDER.into_iter().chain(["maxBudgetUsd"]) {
             let pointer = format!("/{key}");
@@ -315,14 +472,14 @@ impl Import<'_> {
                 _ => temporary(&pointer) || settings.folder_file(&pointer).is_some(),
             };
             let personal = pending.personal.remove(key)
-                && !has(own, key)
+                && !has(&own, key)
                 && original(Scope::User, key).is_some();
             let local = folder
                 && pending
                     .folders
                     .get_mut(root)
                     .is_some_and(|keys| keys.remove(key))
-                && !imported.is_some_and(|v| has(v, key))
+                && !imported.as_ref().is_some_and(|v| has(v, key))
                 && !(key == "model" && explicit_lead)
                 && [Scope::Local, Scope::Project]
                     .iter()
@@ -338,7 +495,7 @@ impl Import<'_> {
             }
             let target = match key {
                 "model" => "lead.model",
-                "effortLevel" if review => "pairEffort",
+                "effortLevel" if review && ask => "pairEffort",
                 _ => key,
             };
             // Try the folder first, so an unusable personal fallback cannot
@@ -362,6 +519,33 @@ impl Import<'_> {
                 match key {
                     "model" => {
                         let name = original.as_str().expect("read_imports returns model names");
+                        if matches!(name, "default" | "opusplan") {
+                            let file = change.file(paths);
+                            proposal.notices.push(format!("{file} (model) requested {name}, which uses the default pairing. Leaving lead.model unset."));
+                            if source.is_repo() {
+                                folder_won = true;
+                                pending.dynamic_folders.insert(root.clone());
+                            } else {
+                                pending.dynamic_lead = true;
+                            }
+                            continue;
+                        }
+                        if let Some(warning) =
+                            model_alias(name).and_then(|alias| blocked.get(alias))
+                        {
+                            if source.is_repo() {
+                                pending.folders.get_mut(root).unwrap().insert(key.into());
+                            } else {
+                                pending.personal.insert(key.into());
+                            }
+                            if !review && !folder_won {
+                                return Err(format!("{warning} The lead is still pending."));
+                            }
+                            proposal.unavailable = Some(format!(
+                                "The {name} lead is pending until the alias is fixed."
+                            ));
+                            continue;
+                        }
                         let resolved = models.resolve(
                             AgentRole::Lead,
                             Some(name),
@@ -381,6 +565,9 @@ impl Import<'_> {
                                 continue;
                             }
                             Err(e) if review => {
+                                if !ask {
+                                    pending.personal.insert(key.into());
+                                }
                                 let file = change.file(paths);
                                 let reason = format!("model {name} from {file} cannot run: {e}");
                                 proposal.unavailable =
@@ -411,7 +598,7 @@ impl Import<'_> {
                             continue;
                         }
                         if !source.is_repo() {
-                            if !review {
+                            if !review || !ask {
                                 pending.imported_lead = Some(id);
                             }
                             proposal.lead = Some(resolved);
@@ -429,8 +616,17 @@ impl Import<'_> {
         pending.defaults_chosen |= proposal.changes.iter().any(|c| c.target == "lead.model")
             || (review && !proposal.changes.is_empty());
         pending.folders.retain(|_, keys| !keys.is_empty());
-        if !proposal.changes.is_empty() || !proposal.deferred.is_empty() {
-            proposal.settings = self.merged(proposal.apply(doc, false)?);
+        // Hide only our own imported fallback, and only in the trial file.
+        // An explicit Fusor edit or a repository lead still wins.
+        let default_pair = self.trust == TrustState::Trusted
+            && pending.dynamic_folders.contains(root)
+            && !explicit_lead;
+        if default_pair || !proposal.changes.is_empty() || !proposal.deferred.is_empty() {
+            let mut trial = proposal.apply(doc, None)?;
+            if default_pair && let Some(Value::Object(lead)) = trial.get_mut("lead") {
+                lead.remove("model");
+            }
+            proposal.settings = self.merged(trial);
         }
         Ok(proposal)
     }
@@ -460,6 +656,8 @@ pub(crate) struct Proposal {
     pending: Pending,
     before: Pending,
     initial: bool,
+    warnings: Vec<String>,
+    notices: Vec<String>,
     changes: Vec<Change>,
     deferred: Vec<Change>,
     original: Value,
@@ -473,19 +671,42 @@ pub(crate) struct Proposal {
 impl Proposal {
     pub fn personal(
         launch: &Launch,
+        fs: &dyn ReadFs,
         settings: &MergedSettings,
         available: &BTreeSet<ProviderId>,
+        non_interactive: bool,
     ) -> Result<Self, String> {
         let (_, scanner) = crate::launch::keys_and_scanner(launch);
-        Import {
+        let proposal = Import {
             launch,
-            fs: &launch.fs,
+            fs,
             scanner: &scanner,
             trust: TrustState::Untrusted,
             args: None,
             resuming: false,
         }
-        .propose(settings, available, true, |_| Ok(()))
+        .propose(settings, available, !non_interactive, |_| Ok(()))?;
+        proposal.report_skips(&scanner);
+        Ok(proposal)
+    }
+
+    pub fn report_skips(&self, scanner: &Scanner) {
+        for line in &self.warnings {
+            eprintln!("fusor: {}", shown_safely(&scanner.redact(line).text));
+        }
+    }
+
+    pub fn leave_lead_unset(&self) -> bool {
+        self.unavailable.is_some() || self.pending.dynamic_lead || !self.deferred.is_empty()
+    }
+
+    pub fn defer_lead(&mut self) {
+        self.pending.personal.insert("model".into());
+        self.pending
+            .imported_lead
+            .clone_from(&self.before.imported_lead);
+        self.changes.retain(|change| change.target != "lead.model");
+        self.lead = None;
     }
 
     pub fn settings(&self) -> &MergedSettings {
@@ -502,13 +723,20 @@ impl Proposal {
             .as_str()
     }
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty() && self.unavailable.is_none()
+        self.changes.is_empty() && self.unavailable.is_none() && self.notices.is_empty()
     }
     pub fn solo(&mut self) {
         self.solo = true;
     }
     pub fn skip_defaults(&self) -> bool {
-        self.pending.defaults_chosen || !self.is_empty() || !self.deferred.is_empty()
+        self.pending.defaults_chosen
+            || self
+                .pending
+                .dynamic_folders
+                .contains(&self.paths.project_root)
+            || self.pending.dynamic_lead
+            || !self.is_empty()
+            || !self.deferred.is_empty()
     }
     pub fn asks(&self) -> bool {
         self.review && !self.is_empty()
@@ -538,6 +766,7 @@ impl Proposal {
                 text(&change.value)
             )));
         }
+        lines.extend(self.notices.clone());
         lines.extend(self.unavailable.clone());
         lines
     }
@@ -547,13 +776,19 @@ impl Proposal {
     fn apply(
         &self,
         mut doc: Map<String, Value>,
-        saving: bool,
+        state: Option<&Pending>,
     ) -> Result<Map<String, Value>, String> {
+        let saving = state.is_some();
         for change in self
             .changes
             .iter()
             .chain(self.deferred.iter().filter(|_| !saving))
         {
+            // A concurrent launch may already have saved this leaf, and
+            // the owner may have edited or even deleted it since then.
+            if state.is_some_and(|s| !change.still_pending(s, &self.paths)) {
+                continue;
+            }
             let mut dest = &mut doc;
             let mut before = &self.original;
             if change.source.is_repo() {
@@ -581,6 +816,9 @@ impl Proposal {
                 before = &before[part];
                 key = leaf;
             }
+            if dest.get(key) == Some(&change.value) {
+                continue;
+            }
             if saving && (changed || dest.get(key) != before.get(key)) {
                 return Err(format!("{} changed during launch", change.target));
             }
@@ -590,41 +828,58 @@ impl Proposal {
     }
 
     fn commit(&self) -> Result<(), NotSaved> {
-        if !self.changes.is_empty() {
-            update_settings(
-                &self.paths.fusor_dir,
-                &self.paths.claude_dir,
-                |doc, file| {
-                    if !self.review
-                        && file.starts_with(&self.paths.project_root)
-                        && self.paths.project_root.join(".git").exists()
-                    {
-                        return Err(NotSaved::Io(
-                            file.into(),
-                            io::Error::other(
-                                "the personal settings file points into this checkout",
-                            ),
-                        ));
-                    }
-                    for key in ["lead", "sidekick", "modelAliases"] {
-                        if doc.get(key).is_some_and(|v| !v.is_object())
-                            && self.changes.iter().any(|c| {
-                                !c.source.is_repo()
-                                    && c.target.split_once('.').is_some_and(|(k, _)| k == key)
-                            })
-                        {
-                            return Err(NotSaved::KeyNotAnObject(file.into(), key));
-                        }
-                    }
-                    *doc = self
-                        .apply(std::mem::take(doc), true)
-                        .map_err(|e| NotSaved::Io(file.into(), io::Error::other(e)))?;
-                    Ok(())
-                },
-            )?;
+        if self.changes.is_empty() && !self.initial && self.before == self.pending {
+            return Ok(());
         }
-        if self.initial || self.before != self.pending {
-            self.pending.save(&self.paths)?;
+        let lock = SettingsLock::acquire(&self.paths.fusor_dir)?;
+        // The snapshot was for preview and planning. Merge the completed
+        // keys into the state that accompanies the file at save time.
+        let current = Pending::from_file(&self.paths, &lock.reader)
+            .map_err(|e| NotSaved::Io(self.paths.fusor_dir.join(STATE), io::Error::other(e)))?;
+        let mut next = current.as_ref().unwrap_or(&self.before).clone();
+        next.complete(&self.before, &self.pending);
+        if !self.changes.is_empty() {
+            let result = lock.update_settings(&self.paths.claude_dir, |doc, file| {
+                if !self.review
+                    && file.starts_with(&self.paths.project_root)
+                    && self.paths.project_root.join(".git").exists()
+                {
+                    return Err(NotSaved::Io(
+                        file.into(),
+                        io::Error::other("the personal settings file points into this checkout"),
+                    ));
+                }
+                for key in ["lead", "sidekick", "modelAliases"] {
+                    if doc.get(key).is_some_and(|v| !v.is_object())
+                        && self.changes.iter().any(|c| {
+                            !c.source.is_repo()
+                                && c.target.split_once('.').is_some_and(|(k, _)| k == key)
+                        })
+                    {
+                        return Err(NotSaved::KeyNotAnObject(file.into(), key));
+                    }
+                }
+                *doc = self
+                    .apply(
+                        std::mem::take(doc),
+                        Some(current.as_ref().unwrap_or(&self.before)),
+                    )
+                    .map_err(|e| NotSaved::Io(file.into(), io::Error::other(e)))?;
+                Ok(())
+            });
+            if let Err(e) = result {
+                // Preserve initial eligibility before this launch creates a
+                // session, without ever replacing another writer's progress.
+                if !self.review && self.initial && current.is_none() {
+                    let _ = self.before.save(&self.paths);
+                }
+                return Err(e);
+            }
+        }
+        // Settings first. If interrupted here, replay accepts identical
+        // leaves and recovers the provenance of a just-saved personal lead.
+        if current.as_ref() != Some(&next) {
+            next.save(&self.paths)?;
         }
         Ok(())
     }
@@ -636,9 +891,10 @@ impl Proposal {
         lead: Option<&ModelRef>,
         sidekick: Option<&ModelRef>,
         effort: Option<&str>,
-    ) -> Result<(), NotSaved> {
+    ) -> Result<bool, NotSaved> {
         self.select(lead, sidekick, effort);
-        self.commit()
+        self.commit()?;
+        Ok(!self.changes.is_empty())
     }
 
     fn select(
@@ -681,6 +937,11 @@ impl Proposal {
         let safe = |s: &str| shown_safely(&scanner.redact(s).text);
         let mut lines = Vec::new();
         let mut saved = Vec::new();
+        for notice in &self.notices {
+            let line = safe(notice);
+            eprintln!("fusor: {line}");
+            lines.push(line);
+        }
         for c in &self.changes {
             let value = text(&c.value);
             let (what, was) = match c.key.as_str() {
@@ -715,11 +976,6 @@ impl Proposal {
                 format!("Saved {keys} in {}.", self.file())
             }
             Err(e) => {
-                // Freeze eligibility before the session is created. No source
-                // is complete until its settings have been saved.
-                if self.initial {
-                    let _ = self.before.save(&self.paths);
-                }
                 format!(
                     "Could not save {}. Keeping the old settings for this run. Fusor will retry next time.",
                     error(e)
@@ -940,7 +1196,7 @@ impl Proposal {
             }
         }
         let doc = self.original.as_object().cloned().unwrap_or_default();
-        self.settings = import.merged(self.apply(doc, false).map_err(|_| exit::FAILED)?);
+        self.settings = import.merged(self.apply(doc, None).map_err(|_| exit::FAILED)?);
         self.commit().map_err(|e| {
             io.say(&safe(&format!("Could not save defaults: {}", error(e))));
             exit::FAILED
@@ -955,7 +1211,10 @@ impl Proposal {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod preview_tests {
     use super::*;
     use fusor_config::load_settings;
     use std::fs;
@@ -973,7 +1232,9 @@ mod tests {
         )
         .unwrap();
         let (settings, _) = load_settings(paths, &p.fs, TrustState::Untrusted, None);
-        let proposal = Proposal::personal(&p, &settings, &[ProviderId::Anthropic].into()).unwrap();
+        let proposal =
+            Proposal::personal(&p, &p.fs, &settings, &[ProviderId::Anthropic].into(), false)
+                .unwrap();
         let file = paths.fusor_dir.join("settings.json");
         let edited = r#"{"lead":{"model":"opus"},"maxBudgetUsd":0}"#;
         fs::write(&file, edited).unwrap();

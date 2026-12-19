@@ -48,7 +48,7 @@ pub(crate) fn write_models(
         .unwrap_or_else(|| {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
         });
-    update_settings(fusor_dir, &claude_dir, |doc, file| {
+    SettingsLock::acquire(fusor_dir)?.update_settings(&claude_dir, |doc, file| {
         for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
             let Some(model) = model else { continue };
             let entry = doc.entry(key).or_insert_with(|| json!({}));
@@ -62,64 +62,88 @@ pub(crate) fn write_models(
     })
 }
 
-pub(crate) fn update_settings(
-    fusor_dir: &Path,
-    claude_dir: &Path,
-    edit: impl FnOnce(&mut serde_json::Map<String, Value>, &Path) -> Result<(), NotSaved>,
-) -> Result<(), NotSaved> {
-    let path = fusor_dir.join("settings.json");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(fusor_dir)
-        .map_err(|e| NotSaved::Io(path.clone(), e))?;
-    // The rename for a linked file replaces its target. The guard below
-    // excludes Claude files. A link that names nothing resolves to
-    // itself, so the new file takes its place.
-    let file = fs::canonicalize(&path).unwrap_or(path);
-    let failed = |e| NotSaved::Io(file.clone(), e);
-    if is_claude_path(&file, claude_dir) {
-        return Err(failed(io::Error::other(
-            "refusing to write to Claude Code's files",
-        )));
-    }
-    // The config reader, which refuses a stored login file.
-    let env = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"]
-        .into_iter()
-        .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
-        .collect();
-    let reader = StdFs::new(&env);
-    let (mut doc, mode) = match reader.read(&file) {
-        Ok(bytes) => {
-            let Ok(Value::Object(doc)) = serde_json::from_slice(&bytes) else {
-                return Err(NotSaved::NotAnObject(file));
-            };
-            (
-                doc,
-                fs::metadata(&file).map_err(failed)?.permissions().mode() & 0o777,
-            )
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Default::default(), 0o600),
-        Err(e) => return Err(failed(e)),
-    };
-    edit(&mut doc, &file)?;
-    let mut bytes = serde_json::to_vec_pretty(&doc).expect("a map serializes");
-    bytes.push(b'\n');
-    if mode == 0o600 {
-        return credentials::write_whole(&file, &bytes, mode).map_err(failed);
-    }
-    // write_whole creates with the process umask. Restore an existing file's
-    // other permissions before the final rename, so even a failed chmod
-    // leaves the original intact. Both names are beside the resolved target.
-    let id = getrandom::u64().map_err(|e| failed(io::Error::other(e.to_string())))?;
-    let staged = file.with_file_name(format!(".settings-{id:016x}"));
-    credentials::write_whole(&staged, &bytes, 0o600).map_err(failed)?;
-    fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
-        .and_then(|()| fs::rename(&staged, &file))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&staged);
+/// Lock the stable directory, since both JSON files are replaced by rename.
+/// Opening a fresh descriptor makes writers in this process serialize too.
+/// Never hold the lock while asking a question or checking a provider.
+pub(crate) struct SettingsLock<'a> {
+    dir: &'a Path,
+    _lock: fs::File,
+    pub reader: StdFs,
+}
+
+impl<'a> SettingsLock<'a> {
+    pub fn acquire(dir: &'a Path) -> Result<Self, NotSaved> {
+        let failed = |e| NotSaved::Io(dir.into(), e);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(failed)?;
+        let lock = fs::File::open(dir).map_err(failed)?;
+        lock.lock().map_err(failed)?;
+        let env = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"]
+            .into_iter()
+            .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
+            .collect();
+        Ok(Self {
+            dir,
+            _lock: lock,
+            reader: StdFs::new(&env),
         })
-        .map_err(failed)
+    }
+
+    pub fn update_settings(
+        &self,
+        claude_dir: &Path,
+        edit: impl FnOnce(&mut serde_json::Map<String, Value>, &Path) -> Result<(), NotSaved>,
+    ) -> Result<(), NotSaved> {
+        let path = self.dir.join("settings.json");
+        // The rename for a linked file replaces its target. The guard below
+        // excludes Claude files. A link that names nothing resolves to
+        // itself, so the new file takes its place.
+        let file = fs::canonicalize(&path).unwrap_or(path);
+        let failed = |e| NotSaved::Io(file.clone(), e);
+        if is_claude_path(&file, claude_dir) {
+            return Err(failed(io::Error::other(
+                "refusing to write to Claude Code's files",
+            )));
+        }
+        let (mut doc, mode) = match self.reader.read(&file) {
+            Ok(bytes) => {
+                let Ok(Value::Object(doc)) = serde_json::from_slice(&bytes) else {
+                    return Err(NotSaved::NotAnObject(file));
+                };
+                (
+                    doc,
+                    fs::metadata(&file).map_err(failed)?.permissions().mode() & 0o777,
+                )
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Default::default(), 0o600),
+            Err(e) => return Err(failed(e)),
+        };
+        let previous = doc.clone();
+        edit(&mut doc, &file)?;
+        if previous == doc {
+            return Ok(());
+        }
+        let mut bytes = serde_json::to_vec_pretty(&doc).expect("a map serializes");
+        bytes.push(b'\n');
+        if mode == 0o600 {
+            return credentials::write_whole(&file, &bytes, mode).map_err(failed);
+        }
+        // write_whole creates with the process umask. Restore an existing file's
+        // other permissions before the final rename, so even a failed chmod
+        // leaves the original intact. Both names are beside the resolved target.
+        let id = getrandom::u64().map_err(|e| failed(io::Error::other(e.to_string())))?;
+        let staged = file.with_file_name(format!(".settings-{id:016x}"));
+        credentials::write_whole(&staged, &bytes, 0o600).map_err(failed)?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
+            .and_then(|()| fs::rename(&staged, &file))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&staged);
+            })
+            .map_err(failed)
+    }
 }
 
 pub(crate) fn is_claude_path(file: &Path, claude_dir: &Path) -> bool {
@@ -379,6 +403,37 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::{NotSaved, write_pairing};
+
+    #[test]
+    fn another_settings_writer_waits_for_the_same_directory_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let lock = fs::File::open(&home).unwrap();
+        lock.lock().unwrap();
+        let (ready, start) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+            ready.send(()).unwrap();
+            write_pairing(&home, &pair.lead, &pair.sidekick).unwrap();
+            done.send(()).unwrap();
+        });
+        start.recv().unwrap();
+        assert_eq!(
+            finished.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let file = dir.path().join("settings.json");
+        fs::write(&file, r#"{"maxBudgetUsd":0}"#).unwrap();
+        drop(lock);
+        writer.join().unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved["maxBudgetUsd"], 0);
+        assert!(saved["lead"]["model"].is_string());
+    }
 
     #[test]
     fn a_new_settings_file_is_0600_and_an_existing_one_keeps_its_mode() {

@@ -61,7 +61,10 @@ and the shared effort unset, or decline all suggestions.
 Fusor records which settings are still pending in
 `~/.fusor/settings-import.json`. Once you save, it remembers even the
 choices you declined. Editing Claude Code settings or removing a saved
-value from Fusor won't bring the suggestion back.
+value from Fusor won't bring the suggestion back. If the import record is
+corrupt or from an unsupported version, Fusor stops. Deleting that record
+makes Fusor recheck Claude settings and previous folders. Your saved Fusor
+settings stay in place, but a removed import may come back.
 
 ### Upgrading
 
@@ -76,12 +79,16 @@ For example, if your Claude Code `model` was `sonnet` and `effortLevel` was
 OpenRouter or a `[1m]` request. A flag such as `--model opus` defers the
 model import until a run that needs it. Effort, aliases, compaction and
 the dollar cap can still come across while the flag is set. Fusor never
-saves a flag, policy or resumed model as a default.
+saves a flag, policy or resumed model as a default. The Claude choices
+`default` and `opusplan` keep using the default pairing for the available
+providers. Fusor leaves the lead unset for those choices.
 
 If a previous session loaded the repository's files, Fusor checks its old
-choices when you next run there with trust. They go under `importedFolders` in your personal file, keyed by the full path
-to the repository root. For example, your personal lead can stay Opus
-while Sonnet leads in just one repository. Only `lead.model`, `effortLevel`,
+choices when you next run there with trust. They go under `importedFolders`
+in your personal file, keyed by the full path to the repository root. A
+new worktree or a moved repository has a different path. For example, your
+personal lead can stay Opus while Sonnet leads in just one repository.
+Only `lead.model`, `effortLevel`,
 `autoCompactEnabled` and `autoCompactWindow` can go there. Both repository
 Fusor files still take precedence. Fusor writes nothing to the checkout.
 In a new checkout, only permissions come from Claude Code settings.
@@ -416,8 +423,10 @@ and prints where code will be sent.
 On the first import, review the [Claude Code suggestions](#claude-code-settings)
 before saving. Choose `e` to edit the lead, sidekick or effort. Enter cancels
 the save. `fusor setup --non-interactive` prints the preview and accepts
-available suggestions without asking. Running setup again works with your
-saved Fusor settings.
+available suggestions without asking. It keeps `effortLevel` on the lead
+alone. If the suggested lead cannot run, unattended setup leaves it pending,
+saves independent settings and exits with code 1. Run setup again when you
+have access or choose another lead interactively.
 
 Setup keeps a model you have saved there when it can run: its provider has a
 working key, it has a price, and this build supports its provider. A kept

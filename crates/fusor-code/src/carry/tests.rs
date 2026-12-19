@@ -1,0 +1,273 @@
+use std::fs;
+
+use clap::Parser;
+use fusor_config::load_settings;
+use fusor_protocol::{CacheIntent, CacheTier, Effort, SessionMeta, Timestamp};
+
+use super::*;
+use crate::launch::tests::Fixture;
+
+const OPUS: &str = "anthropic:claude-opus-5-5";
+const SONNET: &str = "anthropic:claude-sonnet-5-5";
+const HAIKU: &str = "anthropic:claude-haiku-5-5";
+
+/// Two previously used repositories sharing one Fusor home.
+fn folders(f: &Fixture) -> [Launch; 2] {
+    let a = f.process();
+    let mut b = f.process();
+    b.paths.project_root = b.paths.home.join("second");
+    b.paths.cwd = b.paths.project_root.clone();
+    fs::create_dir_all(b.paths.cwd.join(".git")).unwrap();
+    fs::create_dir_all(&a.paths.claude_dir).unwrap();
+    fs::write(
+        a.paths.claude_dir.join("settings.json"),
+        r#"{"model":"opus"}"#,
+    )
+    .unwrap();
+    let store = SessionStore::open(&a.paths.fusor_dir).unwrap();
+    for (p, name) in [(&a, "sonnet"), (&b, "haiku")] {
+        let root = &p.paths.project_root;
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::write(
+            root.join(".claude/settings.local.json"),
+            json!({"model":name}).to_string(),
+        )
+        .unwrap();
+        store
+            .create_session(&SessionMeta {
+                created_at: Timestamp::now(),
+                cwd: root.clone(),
+                project_root: root.clone(),
+                model: ModelRef {
+                    provider: ProviderId::Anthropic,
+                    model: format!("claude-{name}-5-5"),
+                },
+                effort: Effort::Medium,
+                cache_intent: CacheIntent::Long,
+                cache_tier: CacheTier::H1,
+                unattended: true,
+                fusor_version: "0.0.1".into(),
+                parent: None,
+                role: AgentRole::Lead,
+                approve_exec_config: false,
+            })
+            .unwrap();
+    }
+    [a, b]
+}
+
+fn snapshot(p: &Launch, extra: &[&str]) -> Proposal {
+    snapshot_with_fs(p, &p.fs, extra)
+}
+
+fn snapshot_with_fs(p: &Launch, fs: &dyn ReadFs, extra: &[&str]) -> Proposal {
+    let (settings, _) = load_settings(&p.paths, fs, TrustState::Trusted, None);
+    let cli = crate::Cli::parse_from(
+        ["fusor", "-p", "hi", "--trust", "--no-delegate"]
+            .into_iter()
+            .chain(extra.iter().copied()),
+    );
+    Import {
+        launch: p,
+        fs,
+        scanner: &Scanner::empty(),
+        trust: TrustState::Trusted,
+        args: Some(&cli.run),
+        resuming: false,
+    }
+    .propose(
+        &settings,
+        &[ProviderId::Anthropic].into(),
+        false,
+        |_| Ok(()),
+    )
+    .unwrap()
+}
+
+fn save(proposal: Proposal) {
+    let lines = proposal.upgrade(&Scanner::empty());
+    assert!(
+        !lines.iter().any(|s| s.contains("Could not save")),
+        "{lines:?}"
+    );
+}
+
+/// Check the transition, then several unrelated fresh reads of the same home.
+fn check_later_launches(a: &Launch, b: &Launch) {
+    for _ in 0..3 {
+        for (p, expected) in [(b, HAIKU), (a, SONNET)] {
+            let proposal = snapshot(p, &[]);
+            assert_eq!(proposal.settings().lead_choice().unwrap().value, expected);
+            save(proposal);
+            let (saved, _) = load_settings(&p.paths, &p.fs, TrustState::Trusted, None);
+            assert_eq!(saved.lead_choice().unwrap().value, expected);
+        }
+    }
+    let (own, _) = load_settings(&a.paths, &a.fs, TrustState::Untrusted, None);
+    assert_eq!(own.lead_choice().unwrap().value, OPUS);
+}
+
+#[test]
+fn overlapping_first_launches_merge_their_completed_folders_and_identical_lead() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    let first = snapshot(&a, &[]);
+    let second = snapshot(&b, &[]);
+    save(first);
+    save(second);
+    let (pending, _) = Pending::read(&a.paths, &a.fs, &mut vec![]).unwrap();
+    assert!(pending.folders.is_empty(), "{:?}", pending.folders);
+    check_later_launches(&a, &b);
+}
+
+#[test]
+fn deleting_state_after_a_does_not_cancel_b() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    save(snapshot(&a, &[]));
+    fs::remove_file(a.paths.fusor_dir.join(STATE)).unwrap();
+    check_later_launches(&a, &b);
+}
+
+#[test]
+fn interrupted_settings_then_state_write_does_not_cancel_b() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    // Defer both lead imports so a state file already exists when A saves.
+    save(snapshot(&a, &["--model", "fable"]));
+    let state = a.paths.fusor_dir.join(STATE);
+    let before = fs::read(&state).unwrap();
+    save(snapshot(&a, &[]));
+    // Simulate a crash after replacing settings.json, before replacing state.
+    fs::write(state, before).unwrap();
+    check_later_launches(&a, &b);
+}
+
+#[test]
+fn a_failed_concurrent_save_leaves_the_successful_launch_state_in_place() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    let second = snapshot(&b, &[]);
+    save(snapshot(&a, &[]));
+    let state = a.paths.fusor_dir.join(STATE);
+    let completed = fs::read_to_string(&state).unwrap();
+    let file = a.paths.fusor_dir.join("settings.json");
+    let settings = fs::read(&file).unwrap();
+    fs::write(&file, "{").unwrap();
+    let lines = second.upgrade(&Scanner::empty());
+    assert!(
+        lines.iter().any(|line| line.contains("Could not save")),
+        "{lines:?}"
+    );
+    assert_eq!(fs::read_to_string(state).unwrap(), completed);
+    fs::write(file, settings).unwrap();
+    check_later_launches(&a, &b);
+}
+
+#[test]
+fn a_launch_cannot_pair_old_settings_with_another_launchs_new_state() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    let fs = snapshot_fs(&a).unwrap();
+    let _ = load_settings(&a.paths, &fs, TrustState::Trusted, None);
+    save(snapshot(&a, &[]));
+    let prior = snapshot_with_fs(&a, &fs, &[]);
+    assert_eq!(
+        prior.settings().lead_choice().map(|s| s.value),
+        Some(SONNET)
+    );
+    save(prior);
+    check_later_launches(&a, &b);
+}
+
+#[test]
+fn a_late_import_cannot_restore_an_already_saved_then_deleted_leaf() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    let late = snapshot(&b, &[]);
+    save(snapshot(&a, &[]));
+    let file = a.paths.fusor_dir.join("settings.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    doc.as_object_mut().unwrap().remove("lead");
+    fs::write(&file, doc.to_string()).unwrap();
+    save(late);
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert!(saved.get("lead").is_none(), "{saved}");
+    assert_eq!(
+        saved["importedFolders"][b.paths.project_root.to_str().unwrap()]["lead"]["model"],
+        HAIKU
+    );
+}
+
+#[test]
+fn interrupted_writes_recover_the_personal_lead_before_revisiting_the_first_folder() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    let first = snapshot(&a, &[]);
+    let file = a.paths.fusor_dir.join("settings.json");
+    let intended = first.apply(Map::new(), Some(&first.before)).unwrap();
+    fs::write(&file, serde_json::to_vec(&intended).unwrap()).unwrap();
+    save(snapshot(&a, &[]));
+    check_later_launches(&a, &b);
+}
+
+#[test]
+fn a_folder_request_for_the_default_pairing_does_not_pick_up_an_imported_personal_model() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    fs::write(
+        a.paths.claude_dir.join("settings.json"),
+        r#"{"model":"fable"}"#,
+    )
+    .unwrap();
+    fs::write(
+        a.paths.project_root.join(".claude/settings.local.json"),
+        r#"{"model":"default"}"#,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let run = snapshot(&a, &[]);
+        assert!(run.settings().lead_choice().is_none());
+        save(run);
+        let other = snapshot(&b, &[]);
+        assert_eq!(other.settings().lead_choice().unwrap().value, HAIKU);
+        save(other);
+    }
+    let file = a.paths.fusor_dir.join("settings.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-fable-5-2");
+    assert!(
+        saved["importedFolders"]
+            .get(a.paths.project_root.to_str().unwrap())
+            .is_none()
+    );
+    saved["lead"]["model"] = json!("sonnet");
+    fs::write(file, saved.to_string()).unwrap();
+    assert_eq!(
+        snapshot(&a, &[]).settings().lead_choice().unwrap().value,
+        "sonnet"
+    );
+}
+
+#[test]
+fn a_preversioned_state_retains_completed_keys_when_upgraded() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    save(snapshot(&a, &[]));
+    save(snapshot(&b, &[]));
+    let state = a.paths.fusor_dir.join(STATE);
+    let mut old: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    for key in ["version", "dynamic_lead"] {
+        old.as_object_mut().unwrap().remove(key);
+    }
+    fs::write(&state, old.to_string()).unwrap();
+    fs::write(
+        a.paths.claude_dir.join("settings.json"),
+        r#"{"maxBudgetUsd":0}"#,
+    )
+    .unwrap();
+    check_later_launches(&a, &b);
+    let updated: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(updated["version"], 1);
+    assert!(updated["personal"].as_array().unwrap().is_empty());
+}

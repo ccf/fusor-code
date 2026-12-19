@@ -778,6 +778,66 @@ fn model_alias_in_settings_resolves_and_is_priced() {
 }
 
 #[test]
+fn alias_ids_keep_colons_and_slashes_and_require_their_own_price() {
+    const OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";
+    for id in [
+        "us.anthropic.claude-opus-5-5-v1:0",
+        "custom/claude-opus-5-5",
+    ] {
+        for from_file in [true, false] {
+            let env = Env::new();
+            env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+            let mut claude = json!({"model":"opus"});
+            if from_file {
+                claude["env"] = json!({OPUS:id});
+            }
+            env.write_claude_settings(claude.clone());
+            let run = || {
+                let mut cmd = env.fusor();
+                if !from_file {
+                    cmd.env(OPUS, id);
+                }
+                cmd.args(RUN).arg("--trust").output().unwrap()
+            };
+            let full = format!("anthropic:{id}");
+            let unpriced = run();
+            assert_eq!(unpriced.status.code(), Some(2), "{unpriced:?}");
+            assert!(
+                stderr_of(&unpriced).contains(&format!("no price for model `{full}`")),
+                "{unpriced:?}"
+            );
+            assert!(env.requests().is_empty());
+
+            fs::write(
+                env.fusor_dir().join("prices.json"),
+                json!({"models": {(full.clone()): {"base": {
+                    "input":"15", "output":"75", "cache_write_5m":"18.75",
+                    "cache_write_1h":"30", "cache_read":"1.5"
+                }}}})
+                .to_string(),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let out = run();
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(body(env.requests().last().unwrap())["model"], id);
+                let saved = json_out(&fs::read(env.fusor_dir().join("settings.json")).unwrap());
+                assert_eq!(saved["lead"]["model"], full);
+                if from_file {
+                    assert_eq!(saved["modelAliases"]["opus"], id);
+                } else {
+                    assert!(saved.get("modelAliases").is_none());
+                }
+            }
+            assert_eq!(
+                fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+                claude.to_string()
+            );
+        }
+    }
+}
+
+#[test]
 fn alias_override_variables_apply_from_user_level_only() {
     // The user's settings `env` redirects `fable`; the process env redirects `sonnet`.
     let env = Env::new();

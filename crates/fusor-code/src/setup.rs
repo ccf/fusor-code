@@ -436,7 +436,14 @@ pub fn run(non_interactive: bool) -> u8 {
         return exit::FAILED;
     }
     // Only `~/.fusor/settings.json`'s endpoints count, so no repo config is read.
-    let (settings, _) = load_settings(paths, &launch.fs, TrustState::Untrusted, None);
+    let snapshot = match crate::carry::snapshot_fs(&launch) {
+        Ok(fs) => fs,
+        Err(reason) => {
+            eprintln!("fusor: {reason}");
+            return exit::FAILED;
+        }
+    };
+    let (settings, _) = load_settings(paths, &snapshot, TrustState::Untrusted, None);
     // A credentials file that is not keys is replaced when setup saves one, with a copy kept
     // beside it; unattended, setup stops first, since it would ask for nothing to save.
     let mut broken = false;
@@ -500,14 +507,18 @@ pub fn run(non_interactive: bool) -> u8 {
         .collect();
 
     let prices = stats::prices(fusor_dir);
-    let mut proposal = match Proposal::personal(&launch, &settings, &available) {
-        Ok(p) => p,
-        Err(why) => {
-            eprintln!("fusor: {why}");
-            return exit::FAILED;
-        }
-    };
-    if !proposal.is_empty() {
+    let mut proposal =
+        match Proposal::personal(&launch, &snapshot, &settings, &available, non_interactive) {
+            Ok(p) => p,
+            Err(why) => {
+                eprintln!("fusor: {why}");
+                return exit::FAILED;
+            }
+        };
+    // A previous `default` or `opusplan` import must not turn into a
+    // hard-coded pairing on the next unattended setup. Review lets a
+    // person explicitly choose either role on a later interactive setup.
+    if !proposal.is_empty() || proposal.leave_lead_unset() {
         let mut keys = stored;
         keys.0.extend(outcome.typed.0.clone());
         let review = Review {
@@ -518,8 +529,18 @@ pub fn run(non_interactive: bool) -> u8 {
             available,
         };
         let choices = match review.choose(&proposal, keys, &rt, non_interactive) {
-            Ok(Some(choices)) => choices,
-            Ok(None) => {
+            Ok(Decision::Save(choices)) => choices,
+            Ok(Decision::DeferLead(reason)) => {
+                // Unattended setup cannot confirm a replacement. The cap,
+                // compaction, aliases and lead-only effort are independent.
+                eprintln!("fusor: {reason} Leaving the lead pending for the next run.");
+                proposal.defer_lead();
+                if let Err(e) = proposal.save(None, None, None) {
+                    return save_failed(e);
+                }
+                return exit::FAILED;
+            }
+            Ok(Decision::Cancel) => {
                 println!("No settings or keys saved.");
                 return exit::FAILED;
             }
@@ -535,21 +556,18 @@ pub fn run(non_interactive: bool) -> u8 {
         if choices.solo {
             proposal.solo();
         }
-        if let Err(e) = proposal.save(
-            settings
-                .personal_lead_choice()
-                .is_none()
-                .then_some(&choices.lead),
-            choices
-                .sidekick
-                .as_ref()
-                .filter(|_| settings.personal_sidekick_choice().is_none()),
+        let wrote = match proposal.save(
+            choices.write_lead.then_some(&choices.lead),
+            choices.sidekick.as_ref().filter(|_| choices.write_sidekick),
             choices.effort.as_deref(),
         ) {
-            return save_failed(e);
-        }
+            Ok(wrote) => wrote,
+            Err(e) => return save_failed(e),
+        };
         show_prices(prices, &choices.lead, choices.sidekick.as_ref(), fusor_dir);
-        println!("Saved defaults to {}", file.display());
+        if wrote {
+            println!("Saved defaults to {}", file.display());
+        }
         return exit::OK;
     }
     outcome.save(&mut io, KeyStep::All, fusor_dir, broken);
@@ -850,9 +868,17 @@ struct Review<'a> {
     available: BTreeSet<ProviderId>,
 }
 
+enum Decision {
+    Save(Choices),
+    DeferLead(String),
+    Cancel,
+}
+
 struct Choices {
     lead: ModelRef,
     sidekick: Option<ModelRef>,
+    write_lead: bool,
+    write_sidekick: bool,
     // Only an explicit choice to turn off delegation writes "none".
     solo: bool,
     effort: Option<String>,
@@ -867,7 +893,7 @@ impl Review<'_> {
         stored: Keys,
         rt: &tokio::runtime::Runtime,
         non_interactive: bool,
-    ) -> Result<Option<Choices>, String> {
+    ) -> Result<Decision, String> {
         let paths = &self.launch.paths;
         let keys = crate::headless::provider_keys(&self.launch.env, &stored);
         let scanner = std::sync::Arc::new(fusor_secrets::Scanner::new(
@@ -919,19 +945,26 @@ impl Review<'_> {
         let saved_lead = self.settings.personal_lead_choice();
         let saved_sidekick = self.settings.personal_sidekick_choice();
         let defaults = default_pairing(&self.available).ok();
+        // The pairing behind `default` or `opusplan` depends on the keys at
+        // launch. Show it here, but only save a role the person actually edits.
+        let mut write_lead = saved_lead.is_none() && !proposal.leave_lead_unset();
+        let mut write_sidekick = saved_sidekick.is_none() && !proposal.leave_lead_unset();
         let mut lead = if let Some(saved) = saved_lead {
             resolve(AgentRole::Lead, saved.value)?
-        } else {
-            proposal
-                .lead()
-                .filter(|m| match check("lead", m) {
-                    Ok(()) => true,
-                    Err(why) => {
-                        println!("{}", safe(&format!("Suggested lead {m} {why}.")));
-                        false
+        } else if let Some(model) = proposal.lead() {
+            match check("lead", model) {
+                Ok(()) => Some(model.clone()),
+                Err(why) => {
+                    let reason = safe(&format!("Suggested lead {model} {why}."));
+                    if non_interactive {
+                        return Ok(Decision::DeferLead(reason));
                     }
-                })
-                .cloned()
+                    println!("{reason}");
+                    None
+                }
+            }
+        } else {
+            None
         }
         .or_else(|| defaults.as_ref().map(|pair| pair.lead.clone()));
         let mut solo = false;
@@ -969,15 +1002,17 @@ impl Review<'_> {
                     };
                     match answer.as_str() {
                         "y" | "yes" => {
-                            return Ok(Some(Choices {
+                            return Ok(Decision::Save(Choices {
                                 lead: model.clone(),
                                 sidekick,
+                                write_lead,
+                                write_sidekick,
                                 solo,
                                 effort,
                             }));
                         }
                         "e" | "edit" => {}
-                        _ => return Ok(None),
+                        _ => return Ok(Decision::Cancel),
                     }
                 }
                 Err(why)
@@ -991,7 +1026,7 @@ impl Review<'_> {
                     println!("{why}");
                     let answer = response("Choose other models? [e to edit, Enter to cancel] ");
                     if !matches!(answer.to_ascii_lowercase().as_str(), "e" | "edit") {
-                        return Ok(None);
+                        return Ok(Decision::Cancel);
                     }
                 }
             }
@@ -999,12 +1034,14 @@ impl Review<'_> {
                 let name = response("Lead (model name, Enter to keep): ");
                 if !name.is_empty() {
                     lead = resolve(AgentRole::Lead, &name)?;
+                    write_lead = true;
                 }
             }
             if saved_sidekick.is_none() {
                 let name = response("Sidekick (model name, none, Enter to keep): ");
                 if !name.is_empty() {
                     sidekick = resolve(AgentRole::Sidekick, &name)?;
+                    write_sidekick = true;
                     solo = sidekick.is_none();
                 }
             }

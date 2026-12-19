@@ -749,7 +749,7 @@ async fn assemble(
         eprintln!("{line}");
         code
     };
-    let snapshot = fusor_config::OnceFs::new(&launch.fs);
+    let snapshot = crate::carry::snapshot_fs(&launch).map_err(fail)?;
     let (settings, mut report, mode_moved) = first_run::load_noting(
         paths,
         &snapshot,
@@ -1058,6 +1058,7 @@ async fn assemble(
             })
             .map_err(fail)?;
     }
+    proposal.report_skips(&access.1);
     let carried = proposal.skip_defaults();
     let reviewed = proposal.asks();
     if reviewed {

@@ -767,6 +767,119 @@ fn setup_remembers_a_declined_effort_and_a_solo_choice() {
 }
 
 #[test]
+fn unattended_setup_keeps_the_imported_effort_on_the_lead_alone() {
+    let env = Env::new();
+    all_models(&env);
+    save_models(&env, Some(SAVED_OPUS), Some(SAVED_HAIKU));
+    let mut expected = settings(&env);
+    expected["effortLevel"] = json!("max");
+    let original = json!({"effortLevel":"max"});
+    env.write_claude_settings(original.clone());
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    let all = text(&out);
+    assert!(out.status.success(), "{all}");
+    assert_eq!(settings(&env), expected, "{all}");
+    assert!(
+        all.contains("effortLevel")
+            && !all.contains("pairEffort")
+            && !all.contains("Shared effort"),
+        "{all}"
+    );
+    assert_eq!(
+        fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+        original.to_string()
+    );
+}
+
+#[test]
+fn unattended_setup_leaves_an_unavailable_lead_pending_for_the_next_run() {
+    let env = Env::new();
+    all_models(&env);
+    let original = json!({"model":"fable", "maxBudgetUsd":0});
+    env.write_claude_settings(original.clone());
+    let file = env.home.path().join(".claude/settings.json");
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    let all = text(&out);
+    assert!(all.contains(FABLE) && all.contains("not offered"), "{all}");
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pending"),
+        "{all}"
+    );
+    let saved = settings(&env);
+    assert!(saved.get("lead").is_none(), "{all}");
+    assert_eq!(saved["maxBudgetUsd"], 0);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original.to_string());
+
+    // No Anthropic key, and no default pairing to offer instead.
+    let out = setup(&env, &BOTH_KEYS[1..], &["--non-interactive"], "");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        all.contains(FABLE) && all.contains("no Anthropic API key"),
+        "{all}"
+    );
+    assert_eq!(settings(&env), saved);
+
+    // The same key now has access to Fable.
+    env.rt.block_on(env.mock.reset());
+    serve_models(&env, &[OPUS, HAIKU, FABLE], &[LUNA], &[]);
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        settings(&env)["lead"]["model"],
+        format!("anthropic:{FABLE}")
+    );
+    assert_eq!(fs::read_to_string(file).unwrap(), original.to_string());
+}
+
+#[test]
+fn setup_does_not_pin_the_pairings_lead_for_a_default_claude_choice() {
+    for name in ["default", "opusplan"] {
+        for args in [&["--non-interactive"][..], &[]] {
+            let env = Env::new();
+            all_models(&env);
+            let original = json!({"model":name});
+            env.write_claude_settings(original.clone());
+            let before = fs::read(settings_file(&env)).unwrap();
+            let out = setup(&env, &BOTH_KEYS, args, "\ny\n");
+            let all = text(&out);
+            assert!(out.status.success(), "{all}");
+            assert!(settings(&env).get("lead").is_none(), "{name}: {all}");
+            assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+            assert!(all.contains(name), "{all}");
+            assert!(!all.contains("Saved defaults to"), "{all}");
+            let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+            let all = text(&out);
+            assert!(out.status.success(), "{all}");
+            assert_eq!(fs::read(settings_file(&env)).unwrap(), before, "{all}");
+            assert!(!all.contains("Saved defaults to"), "{all}");
+            assert_eq!(
+                fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+                original.to_string()
+            );
+        }
+    }
+}
+
+#[test]
+fn an_interactive_setup_can_edit_roles_after_importing_a_dynamic_pair() {
+    let env = Env::new();
+    all_models(&env);
+    env.write_claude_settings(json!({"model":"default"}));
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    assert!(out.status.success(), "{}", text(&out));
+    let out = setup(&env, &BOTH_KEYS, &[], "\ne\nhaiku\nnone\ny\n");
+    assert!(out.status.success(), "{}", text(&out));
+    let saved = settings(&env);
+    assert_eq!(saved["lead"]["model"], SAVED_HAIKU);
+    assert_eq!(saved["sidekick"]["model"], "none");
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(settings(&env), saved);
+}
+
+#[test]
 fn unattended_setup_keeps_the_route_and_window_request_on_a_second_setup() {
     let env = Env::new();
     all_models(&env);

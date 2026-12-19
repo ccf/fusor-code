@@ -8,7 +8,7 @@
 //! repo files cannot set endpoints, keys or environment that would redirect
 //! or leak credentials: each such key is reported and dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -80,13 +80,11 @@ pub const MODEL_ALIASES: [(&str, &str); 4] = [
     ("fable", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
 ];
 
-// A literal ID can be custom and can include the [1m] suffix. The provider checks
-// reserved aliases at resolution time and explains which override needs fixing.
+// An override is a literal Anthropic ID, even when it contains a colon
+// or slash. The provider checks for reserved aliases at resolution time.
 fn alias_id(value: &Value) -> bool {
     value.as_str().is_some_and(|s| {
-        !s.is_empty()
-            && !s.contains([':', '/'])
-            && !s.contains(|c: char| c.is_whitespace() || c.is_control())
+        !s.is_empty() && !s.contains(|c: char| c.is_whitespace() || c.is_control())
     })
 }
 
@@ -1052,15 +1050,25 @@ pub const PROJECT_SETTINGS_FILES: [(Scope, &str); 4] = [
     (Scope::Project, ".claude/settings.json"),
 ];
 
-/// Inputs to the one-time mapping, in their original spelling and scope. Keep an invalid
-/// budget intact so launch can refuse it instead of accidentally running without a cap.
+/// Inputs to the one-time mapping, in their original spelling and scope.
+pub type ImportCandidates = BTreeMap<Scope, Map<String, Value>>;
+
+/// Read eligible settings. Preserve invalid budgets so launch can refuse them
+/// instead of accidentally running without a cap.
 /// Unlike the normal loader this does not merge sources or read managed or flag files.
-pub fn read_imports(
+pub fn read_imports(paths: &ConfigPaths, fs: &dyn ReadFs, trust: TrustState) -> ImportCandidates {
+    read_imports_with_rejections(paths, fs, trust).0
+}
+
+/// Also return the source and names of rejected overrides, never their values.
+/// Empty strings and non-strings did not supply a model under the old rules.
+pub fn read_imports_with_rejections(
     paths: &ConfigPaths,
     fs: &dyn ReadFs,
     trust: TrustState,
-) -> BTreeMap<Scope, Map<String, Value>> {
+) -> (ImportCandidates, BTreeSet<(Scope, String)>) {
     let mut imports = BTreeMap::new();
+    let mut rejected = BTreeSet::new();
     let mut read = |scope: Scope, file: PathBuf| {
         let Some(mut value) = read_object(fs, &file, scope, &mut ParseReport::default()) else {
             return;
@@ -1070,7 +1078,18 @@ pub fn read_imports(
                 let Some(env) = v.as_object_mut() else {
                     return false;
                 };
-                env.retain(|k, v| MODEL_ALIASES.iter().any(|(_, var)| k == var) && alias_id(v));
+                env.retain(|k, v| {
+                    if !MODEL_ALIASES.iter().any(|(_, var)| k == var) {
+                        return false;
+                    }
+                    if alias_id(v) {
+                        return true;
+                    }
+                    if v.as_str().is_some_and(|s| !s.is_empty()) {
+                        rejected.insert((scope, k.clone()));
+                    }
+                    false
+                });
                 !env.is_empty()
             }
             _ if scope == Scope::FusorUser => false,
@@ -1094,7 +1113,7 @@ pub fn read_imports(
             }
         }
     }
-    imports
+    (imports, rejected)
 }
 
 /// Reads, sanitises and merges every settings file. Nothing here fails: unreadable files
@@ -1218,6 +1237,24 @@ fn load(
     let mut merged = merge(layers, cache_pins);
     merged.openai = openai;
     (merged, report)
+}
+
+/// The two personal layers before merging with the repository, flags or policy.
+/// Import must check the same valid leaves that launch uses. The original
+/// document is still needed separately when merging edits at save time.
+pub fn personal_import_defaults(
+    paths: &ConfigPaths,
+    mut doc: Map<String, Value>,
+    trust: TrustState,
+) -> (Value, Option<Value>) {
+    let file = paths.fusor_dir.join("settings.json");
+    let mut report = ParseReport::default();
+    sanitise(&mut doc, Scope::FusorUser, &file, &mut report);
+    let folder = doc
+        .remove("importedFolders")
+        .filter(|_| trust == TrustState::Trusted)
+        .and_then(|v| imported_folder(v, &paths.project_root, &file, &mut report));
+    (Value::Object(doc), folder.map(Value::Object))
 }
 
 /// Read just the entry for this full repository path. The entry cannot grant permissions,

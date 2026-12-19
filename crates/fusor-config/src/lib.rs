@@ -25,10 +25,11 @@ pub use instructions::{
 pub use paths::{ConfigPaths, TasksDirError};
 pub use report::{FolderSkip, KeyRef, ParseReport};
 pub use settings::{
-    DEFAULT_CAP_CHARS, DEFAULT_MAX_WAIT_MINUTES, FUSOR_KEYS, LaunchBanner, MODEL_ALIASES,
-    MergedSettings, OpenAiAuthChoice, OpenAiSettings, PROJECT_SETTINGS_FILES, PermissionSettings,
-    RuleOrigin, SandboxSettings, Scope, Setting, TrustState, is_secret_name, load_settings,
-    load_settings_with_personal, read_imports,
+    DEFAULT_CAP_CHARS, DEFAULT_MAX_WAIT_MINUTES, FUSOR_KEYS, ImportCandidates, LaunchBanner,
+    MODEL_ALIASES, MergedSettings, OpenAiAuthChoice, OpenAiSettings, PROJECT_SETTINGS_FILES,
+    PermissionSettings, RuleOrigin, SandboxSettings, Scope, Setting, TrustState, is_secret_name,
+    load_settings, load_settings_with_personal, personal_import_defaults, read_imports,
+    read_imports_with_rejections,
 };
 pub use trust::{
     ContentKind, RecordLimit, TrustError, TrustStore, TrustView, record_limit, too_broad,

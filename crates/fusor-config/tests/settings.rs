@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use fusor_config::{
     ConfigPaths, KeyRef, LaunchBanner, NEVER_READ, ParseReport, ReadFs, RecordingFs,
     SandboxSettings, Scope, StdFs, TrustState, load_settings, load_settings_with_personal,
-    read_imports,
+    read_imports, read_imports_with_rejections,
 };
 use fusor_protocol::{AgentRole, Effort};
 use serde_json::{Value, json};
@@ -162,7 +162,7 @@ fn import_candidates_are_bounded_by_trust_type_and_scope() {
         "autoCompactWindow":"big", "env":{
             "ANTHROPIC_DEFAULT_OPUS_MODEL":2,
             "ANTHROPIC_DEFAULT_SONNET_MODEL":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-nested"},
-            "ANTHROPIC_DEFAULT_HAIKU_MODEL":"openai:gpt-6-luna",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude invalid",
             "ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-\ninvalid"
         }
     });
@@ -170,6 +170,56 @@ fn import_candidates_are_bounded_by_trust_type_and_scope() {
         write(&f, invalid.clone());
     }
     assert!(read_imports(&t.paths(), &fs, TrustState::Trusted).is_empty());
+}
+
+#[test]
+fn alias_ids_keep_colons_and_slashes_in_imports_and_personal_settings() {
+    const OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";
+    let t = Tree::new();
+    for id in [
+        "us.anthropic.claude-opus-5-5-v1:0",
+        "custom/claude-opus-5-5",
+    ] {
+        write(&t.user(), json!({"env":{OPUS:id}}));
+        write(
+            &t.fusor_user(),
+            json!({"env":{OPUS:id},"modelAliases":{"opus":id}}),
+        );
+        let imports = read_imports(&t.paths(), &std_fs(), TrustState::Untrusted);
+        for scope in [Scope::User, Scope::FusorUser] {
+            assert_eq!(imports[&scope]["env"][OPUS], id);
+        }
+        let (settings, report) = load(&t, None);
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(settings.user_env(OPUS).as_deref(), Some(id));
+    }
+}
+
+#[test]
+fn rejected_aliases_name_only_nonempty_personal_overrides_that_could_change_a_model() {
+    let t = Tree::new();
+    let env = json!({"env":{
+        "ANTHROPIC_DEFAULT_OPUS_MODEL":"bad id",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL":"bad\u{1b}id",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL":"",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL":false,
+        "OTHER":"unrelated setting"
+    }});
+    for path in [t.fusor_user(), t.user(), t.project(), t.local()] {
+        write(&path, env.clone());
+    }
+    let (imports, refused) =
+        read_imports_with_rejections(&t.paths(), &std_fs(), TrustState::Trusted);
+    assert!(imports.is_empty());
+    assert_eq!(refused.len(), 4);
+    for scope in [Scope::FusorUser, Scope::User] {
+        for var in [
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        ] {
+            assert!(refused.contains(&(scope, var.into())));
+        }
+    }
 }
 
 #[test]
@@ -511,7 +561,7 @@ fn aliases_merge_by_name_without_reading_old_env_or_folder_overrides() {
         ("OPUS", Some("claude-policy")),
         ("SONNET", Some("claude-flag")),
         ("HAIKU", None),
-        ("FABLE", Some("claude-fable")),
+        ("FABLE", Some("openrouter:anthropic/claude-fable-5.1")),
         ("BEST", None),
     ] {
         assert_eq!(
