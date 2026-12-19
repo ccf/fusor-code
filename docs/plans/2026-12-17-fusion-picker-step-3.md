@@ -614,6 +614,8 @@ Where the area cannot show the title, those rows and the answer row together, En
 
 ### The screens
 
+> The screens in 3h, 3j and 3k are superseded by [the model picker](../specs/2026-12-19-model-picker.md#what-the-person-sees). Parts 3b to 3e still cover changing the sidekick.
+
 `Picker` gains `screen: Screen`, one of `Fusion`, `Lead`, `Sidekick`; a cursor for each; `alone: bool`; and `used_up: Vec<ModelRef>`.
 
 - **`/model`** with a supervisor opens Select fusion. With none it opens Select lead (D12).

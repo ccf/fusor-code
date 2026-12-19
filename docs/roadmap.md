@@ -14,9 +14,9 @@ to measure when a sidekick helps. The order below is approximate.
 
 ### Choosing models
 
-- **[Change the sidekick mid-session][picker].** With `/model sidekick`, new attempts
-  use your pick and running ones keep their model. A switch can restart work
-  waiting on a provider limit. Fusor would ask before sending code somewhere new.
+- **[Model picker][picker].** Choose the lead and sidekick side by side in
+  `/model` and set effort for both with one scale. New attempts use your pick.
+  Running attempts keep their model. Fusor asks before sending code somewhere new.
 - **[Named pairs][pairs].** Pick both models with `/model opus+luna`, or choose each
   separately. For each pair used this session, the [picker][picker] would show
   its blended list rate and the sidekick's share of tokens.
@@ -39,8 +39,8 @@ to measure when a sidekick helps. The order below is approximate.
   and link to Manage usage from `/status`.
 - **[Sign-in notices][login].** Remember when you acknowledge the plan notice, reuse a
   recent model list and warn at sign-in if the default sidekick is missing.
-- **[Unpriced models][login].** Choose a plan model without a listed rate and get
-  help setting an unknown context window.
+- **[Unpriced models][login].** Get help adding a price and context window
+  before using a plan model that has no listed rate.
 - **[Sign-in recovery][login].** Revoke unsaved access if confirmation is interrupted,
   explain plan-sharing refusals and add `--device` help. [Device-code sign-in][device]
   depends on OpenAI support and permission.
@@ -54,8 +54,8 @@ to measure when a sidekick helps. The order below is approximate.
 - **[Personal instructions][first].** Set preferences for both models across projects
   in `~/.fusor/FUSOR.md`. List loaded files with `/instructions` and edit yours
   with `fusor config instructions`.
-- **[First-run picker][defaults].** Pick and save your default pair on the same
-  screen you'll use in chat.
+- **[First-run picker][defaults].** Pick and save your models and effort on the
+  same screen in a new chat and in `fusor setup`.
 - **[Project instructions][first].** In a trusted folder, fall back to `AGENTS.md`
   if the search up the directory tree finds no `CLAUDE.md` variant.
 - **[Memory across sessions][memory] (proposal).** Keep personal and project notes
@@ -64,8 +64,8 @@ to measure when a sidekick helps. The order below is approximate.
 - **[Saved pairs][save].** Name your own pairs, save a default with `/model save`,
   restore the last pair on resume and use `--fusion` in scripts. At a
   [plan limit][limit], switch sidekicks for this session only.
-- **[More pairs][models].** Add Astra, Sol and Terra so you can pick `astra+terra`
-  or `sol+luna`.
+- **[More pairs][models].** Add GPT-6.3 Astra, GPT-6.2 Sol and GPT-6.1 Terra.
+  Choose Astra as lead with `--model` or `/model`, or pick `astra+terra` or `sol+luna`.
 - **Gemini (no design yet).** Use a Google API key to choose Gemini as lead or sidekick.
 - **[Cache counts for scripts][tiers].** Retire `cache_write_5m` and `cache_write_1h`.
   Scripts can read `cache_writes` in `fusor stats --json` and `-p` JSON model usage.
@@ -172,6 +172,10 @@ Several ideas here draw on Perplexity's
   and use [`fusor tune`][timing] to compare models and effort levels on your tasks.
 - **[Sidekick pools][pools].** Route different tasks to different providers or
   let the lead plan parallel steps with a model for each.
+- **[Streams][streams] (no design yet).** After [two sidekicks at once][b1],
+  choose how many streams run independent parts of a job at the same time.
+  Each stream has a lead, sidekick and critic, its own worktree and a share
+  of the budget. Merge one result at a time.
 - **[Integrations][rollout].** Connect other applications through an SDK, export
   task logs by choice and share pairing profiles.
 - **[Further possibilities][later] (no design yet).** Work across repositories,
@@ -188,14 +192,14 @@ Several ideas here draw on Perplexity's
 [chat]: specs/2026-12-15-chatgpt-sign-in.md#10-signing-in-and-out-from-the-chat
 [device]: specs/2026-12-15-chatgpt-sign-in.md#11-the-device-code-sign-in-wanted-blocked-on-openai
 [scope]: specs/2026-12-15-chatgpt-sign-in.md#scope
-[picker]: plans/2026-12-17-fusion-picker-step-3.md
+[picker]: specs/2026-12-19-model-picker.md
 [pairs]: specs/2026-12-15-live-model-pairing.md#2-fusions
 [save]: plans/2026-12-17-fusion-picker-step-3.md#for-step-4
 [limit]: specs/2026-12-15-live-model-pairing.md#9-the-sign-in-design
-[models]: specs/2026-12-15-live-model-pairing.md#build-order
+[models]: specs/2026-12-19-model-picker.md#the-catalogue
 [startup]: specs/2026-12-17-first-run.md#3-every-other-stop
 [first]: specs/2026-12-17-first-run.md#4-fusorfusormd
-[defaults]: specs/2026-12-17-first-run.md#2-first-run-defaults
+[defaults]: specs/2026-12-19-model-picker.md#defaults
 [memory]: specs/2026-12-17-first-run.md#5-memory-a-sketch-not-for-this-build
 [tiers]: specs/2026-12-14-provider-cache-tiers.md#7-what-a-person-sees
 [lifetimes]: specs/2026-12-14-provider-cache-tiers.md#what-the-providers-offer
@@ -224,5 +228,6 @@ Several ideas here draw on Perplexity's
 [runs]: specs/2026-11-12-fusion-architecture.md#autonomous-runs
 [rollout]: specs/2026-11-12-fusion-architecture.md#rollout
 [pools]: specs/2026-11-12-fusion-architecture.md#sidekick-pools-and-ultraflow
+[streams]: specs/2026-12-19-model-picker.md#streams
 [later]: specs/2026-11-12-fusion-architecture.md#later
 [non-goals]: specs/2026-11-12-fusion-architecture.md#non-goals
