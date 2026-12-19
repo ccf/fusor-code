@@ -42,17 +42,47 @@ pub(crate) fn write_models(
     lead: Option<&ModelRef>,
     sidekick: Option<&ModelRef>,
 ) -> Result<(), NotSaved> {
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
+        });
+    update_settings(fusor_dir, &claude_dir, |doc, file| {
+        for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
+            let Some(model) = model else { continue };
+            let entry = doc.entry(key).or_insert_with(|| json!({}));
+            // Something else under that name is the person's own text. It is not replaced.
+            if !entry.is_object() {
+                return Err(NotSaved::KeyNotAnObject(file.to_owned(), key));
+            }
+            entry["model"] = json!(model.to_string());
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn update_settings(
+    fusor_dir: &Path,
+    claude_dir: &Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, Value>, &Path) -> Result<(), NotSaved>,
+) -> Result<(), NotSaved> {
     let path = fusor_dir.join("settings.json");
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(fusor_dir)
         .map_err(|e| NotSaved::Io(path.clone(), e))?;
-    // A linked file is written through the link, whatever it names: the rename below
-    // replaces the link's target, never the link. A link that names nothing resolves to
+    // The rename for a linked file replaces its target. The guard below
+    // excludes Claude files. A link that names nothing resolves to
     // itself, so the new file takes its place.
     let file = fs::canonicalize(&path).unwrap_or(path);
     let failed = |e| NotSaved::Io(file.clone(), e);
+    if is_claude_path(&file, claude_dir) {
+        return Err(failed(io::Error::other(
+            "refusing to write to Claude Code's files",
+        )));
+    }
     // The config reader, which refuses a stored login file.
     let env = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"]
         .into_iter()
@@ -72,15 +102,7 @@ pub(crate) fn write_models(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Default::default(), 0o600),
         Err(e) => return Err(failed(e)),
     };
-    for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
-        let Some(model) = model else { continue };
-        let entry = doc.entry(key).or_insert_with(|| json!({}));
-        // Something else under that name is the person's own text. It is not replaced.
-        if !entry.is_object() {
-            return Err(NotSaved::KeyNotAnObject(file, key));
-        }
-        entry["model"] = json!(model.to_string());
-    }
+    edit(&mut doc, &file)?;
     let mut bytes = serde_json::to_vec_pretty(&doc).expect("a map serializes");
     bytes.push(b'\n');
     if mode == 0o600 {
@@ -98,6 +120,16 @@ pub(crate) fn write_models(
             let _ = fs::remove_file(&staged);
         })
         .map_err(failed)
+}
+
+pub(crate) fn is_claude_path(file: &Path, claude_dir: &Path) -> bool {
+    let parent = file.parent().unwrap_or(file);
+    let resolved = fs::canonicalize(parent).unwrap_or_else(|_| parent.into());
+    resolved
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".claude"))
+        || resolved.starts_with(fs::canonicalize(claude_dir).unwrap_or_else(|_| claude_dir.into()))
+        || fs::canonicalize(claude_dir.join("settings.json")).is_ok_and(|p| p == file)
 }
 
 /// Everything needed for a choice, including the warning, comes from this row.
@@ -721,15 +753,14 @@ mod tests {
     #[tokio::test]
     async fn the_recommended_pair_is_first_and_the_mark_is_on_the_pair_in_use() {
         let mut chat = Chat::new(&[Anthropic, OpenAi]);
-        chat.file(CLAUDE, json!({"model":"fable"}));
-        chat.file(SETTINGS, json!({"sidekick":{"model":HAIKU}}));
+        chat.file(SETTINGS, json!({"lead":{"model":FABLE}}));
         chat.run([Esc]).await.unwrap();
         let q = chat.io.questions.pop().unwrap();
         assert_eq!(q.marked, Some(2));
         assert_eq!(q.rows.len(), 4);
         assert!(q.rows[0].label.starts_with("Opus 5.5 ✦ GPT-6 Luna"));
         assert!(q.rows[0].label.ends_with("recommended"));
-        assert!(q.rows[2].label.starts_with("Fable 5.2 ✦ Haiku 5.5"));
+        assert!(q.rows[2].label.starts_with("Fable 5.2 ✦ GPT-6 Luna"));
         assert!(q.rows[2].label.ends_with("in use"));
     }
 
@@ -798,8 +829,7 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
     #[tokio::test]
     async fn a_pick_within_the_same_destinations_asks_nothing_more() {
         let mut chat = Chat::new(&[Anthropic, OpenAi]);
-        chat.file(CLAUDE, json!({"model":"fable"}));
-        chat.file(SETTINGS, json!({}));
+        chat.file(SETTINGS, json!({"lead":{"model":FABLE}}));
         chat.io.edit = Some(chat.home.path().join(SETTINGS));
         let models = chat.run([Row(1)]).await.unwrap();
         assert_eq!(chat.io.questions.len(), 1);
@@ -861,13 +891,13 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
     async fn a_model_in_the_claude_settings_file_is_not_a_default() {
         let mut chat = Chat::new(&[Anthropic, OpenAi]);
         chat.file(CLAUDE, json!({"model":"fable"}));
-        chat.run([Row(2)]).await.unwrap();
+        chat.run([Row(0)]).await.unwrap();
         let q = &chat.io.questions[0];
-        assert_eq!(q.marked, Some(2));
-        assert!(q.rows[2].label.starts_with("Fable 5.2 ✦ GPT-6 Luna"));
+        assert_eq!(q.marked, Some(0));
+        assert!(!q.rows.iter().any(|row| row.label.contains("Fable")));
         assert_eq!(
             chat.saved(),
-            json!({"lead":{"model":FABLE},"sidekick":{"model":LUNA}})
+            json!({"lead":{"model":OPUS},"sidekick":{"model":LUNA}})
         );
         assert_eq!(
             fs::read_to_string(chat.home.path().join(CLAUDE)).unwrap(),
@@ -901,24 +931,18 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
     }
 
     #[tokio::test]
-    async fn a_lead_from_a_folders_model_is_not_in_use_and_is_never_saved() {
+    async fn a_claude_folder_model_is_neither_in_use_nor_saved_as_a_default() {
         let mut chat = Chat::new(&[Anthropic, OpenAi, OpenRouter]);
-        chat.file(CLAUDE, json!({"model":"fable"}));
+        chat.file(SETTINGS, json!({"lead":{"model":FABLE}}));
         chat.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
         let models = chat.run([Row(3)]).await.unwrap();
-        assert_eq!(
-            chat.io.lines[0],
-            "This folder's model (.claude/settings.json) runs this session and is not offered as a default."
-        );
         let q = chat.io.questions.pop().unwrap();
         assert_eq!(q.marked, Some(3));
         let drawn = screen(q);
         assert!(!drawn.contains("Sonnet"));
-        // The folder's model leads this session, so no pair is the one in use; the line
-        // above says so. The person's own pair keeps the mark.
-        assert!(!drawn.contains("in use"), "{drawn}");
+        assert!(drawn.contains("in use"), "{drawn}");
         assert!(drawn.contains("recommended"), "{drawn}");
-        assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
+        assert_eq!(models.lead.model.to_string(), FABLE);
         assert_eq!(
             chat.saved(),
             json!({"lead":{"model":FABLE},"sidekick":{"model":LUNA}})

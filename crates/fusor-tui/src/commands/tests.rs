@@ -200,6 +200,27 @@ async fn the_status_line_shows_the_id_of_a_model_with_no_name() {
 }
 
 #[tokio::test]
+async fn typed_model_uses_launch_aliases_including_best_and_leaves_ids_alone() {
+    let e = env();
+    let fake = Arc::new(FakeProvider::new(vec![
+        end("one"),
+        end("two"),
+        end("three"),
+    ]));
+    let mut l = launch_with_other(&e, fake.clone());
+    l.model_aliases
+        .insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), OTHER.into());
+    let mut c = chat(l);
+    for name in ["best", FIRST, "opus"] {
+        c.send(&format!("/model {name}"));
+        c.send("hello");
+        c.idle().await;
+    }
+    assert_eq!(models(&fake), [OTHER, FIRST, OTHER]);
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn model_switch_applies_to_the_next_request() {
     let e = env();
     let fake = Arc::new(FakeProvider::new(vec![end("one"), end("two")]));

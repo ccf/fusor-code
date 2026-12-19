@@ -1,4 +1,4 @@
-//! Settings files already in Claude Code format, plus Fusor's own layer, merged by scope.
+//! Fusor settings and Claude Code permission rules, merged by scope.
 //!
 //! Scalars take the highest scope. Lists concatenate from highest to lowest, deduplicated
 //! with the first occurrence kept. Objects merge key by key. When two scopes disagree on
@@ -72,7 +72,25 @@ pub const DEFAULT_MAX_WAIT_MINUTES: u64 = 60;
 /// The range `autoCompactWindow` is clamped to, in tokens.
 const AUTO_COMPACT_WINDOW: (u64, u64) = (100_000, 1_000_000);
 
-/// Fusor's own keys. Policy and `--settings` also accept the role settings.
+/// Model alias names and their corresponding environment overrides.
+pub const MODEL_ALIASES: [(&str, &str); 4] = [
+    ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
+    ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
+    ("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+    ("fable", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
+];
+
+// A literal ID can be custom and can include the [1m] suffix. The provider checks
+// reserved aliases at resolution time and explains which override needs fixing.
+fn alias_id(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        !s.is_empty()
+            && !s.contains([':', '/'])
+            && !s.contains(|c: char| c.is_whitespace() || c.is_control())
+    })
+}
+
+/// Fusor's own keys. Policy and `--settings` also accept the role settings and aliases.
 /// A trailing `.*` accepts anything below the key.
 pub const FUSOR_KEYS: &[&str] = &[
     "updateCheck",
@@ -82,6 +100,8 @@ pub const FUSOR_KEYS: &[&str] = &[
     "lead.model",
     "sidekick.model",
     "pairEffort",
+    "modelAliases.*",
+    "importedFolders.*",
     "sidekick.keepRemoteCredentials",
     "profile.level",
     // Fusor's sandbox, honoured only from `~/.fusor/settings.json` (Ruling S38).
@@ -128,6 +148,8 @@ const REPO_REFUSED_KEYS: &[&str] = &[
     "fallbackModel",
     "advisorModel",
     "modelOverrides",
+    "modelAliases",
+    "importedFolders",
     "output.capChars",
     // Hands remote credentials to sidekicks (Ruling 16).
     "sidekick.keepRemoteCredentials",
@@ -216,7 +238,7 @@ const RULE_LISTS: &[&str] = &[
 ];
 
 /// Known keys whose children are free-form names, each holding a string.
-const MAP_KEYS: &[&str] = &["env"];
+const MAP_KEYS: &[&str] = &["env", "modelAliases"];
 
 /// The known-key list: the settings-key index of the config-format inventory, as dotted
 /// paths, split by the scopes the index allows. A parent of a listed path is known too; a
@@ -625,11 +647,9 @@ struct RoleChoices {
 }
 
 impl RoleChoices {
-    /// Compare spellings before merging. Both Fusor spellings outrank a
-    /// Claude model. Effort still follows the ordinary file order.
+    /// Compare spellings within a file before merging.
     fn from_layers(layers: &[Layer]) -> Self {
         let mut choices = Self::default();
-        let mut claude = Vec::new();
         for layer in layers {
             let value = &layer.value;
             let save = |pointer, value: &str| FileModel {
@@ -642,12 +662,7 @@ impl RoleChoices {
             if let Some(model) = role("lead") {
                 choices.lead.push(save("/lead/model", model));
             } else if let Some(model) = value.get("model").and_then(Value::as_str) {
-                let lead = save("/model", model);
-                if matches!(layer.scope, Scope::Local | Scope::Project | Scope::User) {
-                    claude.push(lead);
-                } else {
-                    choices.lead.push(lead);
-                }
+                choices.lead.push(save("/model", model));
             }
             if let Some(model) = role("sidekick") {
                 choices.sidekick.push(save("/sidekick/model", model));
@@ -660,7 +675,6 @@ impl RoleChoices {
                 };
             }
         }
-        choices.lead.extend(claude);
         choices
     }
 }
@@ -673,9 +687,6 @@ pub struct MergedSettings {
     /// names the highest scope that contributed to it.
     pub sources: BTreeMap<String, (Scope, PathBuf)>,
     permissions: PermissionSettings,
-    /// The string `env` entries of the user-level files, `~/.fusor` over `~/.claude`.
-    /// A repo entry of the same name shadows these in `value` but not here.
-    user_env: BTreeMap<String, String>,
     roles: RoleChoices,
     /// The highest-precedence mode outside the folder; failing a string, the JSON text of
     /// the first one that is present and is not one.
@@ -706,10 +717,17 @@ impl MergedSettings {
             .collect()
     }
 
-    /// One `env` entry as the user-level files (`~/.fusor`, then `~/.claude`) set it,
-    /// whatever a repo or managed file sets for the same name.
+    /// The Fusor alias override to consult before a process environment variable.
+    /// Old `env` entries are inputs to [read_imports] alone.
     pub fn user_env(&self, name: &str) -> Option<String> {
-        self.user_env.get(name).cloned()
+        let (alias, _) = MODEL_ALIASES.into_iter().find(|(_, var)| *var == name)?;
+        Some(
+            self.value
+                .get("modelAliases")?
+                .get(alias)?
+                .as_str()?
+                .to_owned(),
+        )
     }
 
     /// The file the `model` setting came from.
@@ -758,7 +776,7 @@ impl MergedSettings {
     /// The personal fallback when the folder's leads cannot run.
     pub fn personal_lead_choice(&self) -> Option<Setting<'_, &str>> {
         self.model_choices(AgentRole::Lead)
-            .find(|s| matches!(s.scope, Scope::FusorUser | Scope::User))
+            .find(|s| s.scope == Scope::FusorUser)
     }
 
     /// The personal fallback when the folder's sidekicks cannot run.
@@ -1034,6 +1052,51 @@ pub const PROJECT_SETTINGS_FILES: [(Scope, &str); 4] = [
     (Scope::Project, ".claude/settings.json"),
 ];
 
+/// Inputs to the one-time mapping, in their original spelling and scope. Keep an invalid
+/// budget intact so launch can refuse it instead of accidentally running without a cap.
+/// Unlike the normal loader this does not merge sources or read managed or flag files.
+pub fn read_imports(
+    paths: &ConfigPaths,
+    fs: &dyn ReadFs,
+    trust: TrustState,
+) -> BTreeMap<Scope, Map<String, Value>> {
+    let mut imports = BTreeMap::new();
+    let mut read = |scope: Scope, file: PathBuf| {
+        let Some(mut value) = read_object(fs, &file, scope, &mut ParseReport::default()) else {
+            return;
+        };
+        value.retain(|key, v| match key.as_str() {
+            "env" if !scope.is_repo() => {
+                let Some(env) = v.as_object_mut() else {
+                    return false;
+                };
+                env.retain(|k, v| MODEL_ALIASES.iter().any(|(_, var)| k == var) && alias_id(v));
+                !env.is_empty()
+            }
+            _ if scope == Scope::FusorUser => false,
+            "model" => v.is_string(),
+            "effortLevel" => effort_of(v).is_some(),
+            "autoCompactEnabled" => v.is_boolean(),
+            "autoCompactWindow" => v.as_u64().is_some_and(|w| !scope.is_repo() || w > 0),
+            "maxBudgetUsd" => scope == Scope::User,
+            _ => false,
+        });
+        if !value.is_empty() {
+            imports.insert(scope, value);
+        }
+    };
+    read(Scope::FusorUser, paths.fusor_dir.join("settings.json"));
+    read(Scope::User, paths.claude_dir.join("settings.json"));
+    if trust == TrustState::Trusted {
+        for (scope, file) in PROJECT_SETTINGS_FILES {
+            if !scope.is_fusor_layer() {
+                read(scope, paths.project_root.join(file));
+            }
+        }
+    }
+    imports
+}
+
 /// Reads, sanitises and merges every settings file. Nothing here fails: unreadable files
 /// and dropped keys go in the report and the other layers still apply.
 pub fn load_settings(
@@ -1041,6 +1104,28 @@ pub fn load_settings(
     fs: &dyn ReadFs,
     trust: TrustState,
     flag_file: Option<&Path>,
+) -> (MergedSettings, ParseReport) {
+    load(paths, fs, trust, flag_file, None)
+}
+
+/// Resolve a proposed personal file with exactly the same checks and precedence as a
+/// saved one, including the launch on which a write fails.
+pub fn load_settings_with_personal(
+    paths: &ConfigPaths,
+    fs: &dyn ReadFs,
+    trust: TrustState,
+    flag_file: Option<&Path>,
+    personal: Map<String, Value>,
+) -> MergedSettings {
+    load(paths, fs, trust, flag_file, Some(personal)).0
+}
+
+fn load(
+    paths: &ConfigPaths,
+    fs: &dyn ReadFs,
+    trust: TrustState,
+    flag_file: Option<&Path>,
+    mut personal: Option<Map<String, Value>>,
 ) -> (MergedSettings, ParseReport) {
     let mut report = ParseReport::default();
     let mut files: Vec<(Scope, PathBuf, PathBuf)> = Vec::new();
@@ -1086,25 +1171,41 @@ pub fn load_settings(
     let mut openai = OpenAiSettings::default();
     for (scope, file, base_dir) in files {
         let errors = report.file_errors.len();
-        let Some(mut value) = read_object(fs, &file, scope, &mut report) else {
-            // As in folder_rules, only a missing optional file reports nothing.
-            if scope == Scope::FusorUser && report.file_errors.len() != errors {
-                openai = OpenAiSettings {
+        let mut value = read_object(fs, &file, scope, &mut report);
+        if scope == Scope::FusorUser {
+            // Importing defaults must never change access. In particular a malformed
+            // personal file still prevents plan access when we preview a failed save.
+            openai = match &value {
+                Some(value) => OpenAiSettings::read(value),
+                None if report.file_errors.len() != errors => OpenAiSettings {
                     auth: OpenAiAuthChoice::Unreadable,
                     base_url_set: true,
-                };
-            }
-            continue;
-        };
+                },
+                None => OpenAiSettings::default(),
+            };
+            value = personal.take().or(value);
+        }
+        let Some(mut value) = value else { continue };
         let bad_mode = (!scope.is_repo())
             .then(|| unreadable_mode(&value))
             .flatten();
-        if scope == Scope::FusorUser {
-            openai = OpenAiSettings::read(&value);
-        }
         sanitise(&mut value, scope, &file, &mut report);
         if scope == Scope::FusorUser {
             cache_pins = read_cache_pins(&mut value, &file, &mut report);
+            // A separate layer lets a folder's old lead-only effort precede the personal
+            // pair effort without changing the sidekick. Both Fusor folder files win.
+            if let Some(folders) = value.remove("importedFolders")
+                && trust == TrustState::Trusted
+                && let Some(imported) = imported_folder(folders, root, &file, &mut report)
+            {
+                layers.push(Layer {
+                    scope,
+                    file: file.clone(),
+                    base_dir: base_dir.clone(),
+                    value: imported,
+                    bad_mode: None,
+                });
+            }
         }
         layers.push(Layer {
             scope,
@@ -1117,6 +1218,48 @@ pub fn load_settings(
     let mut merged = merge(layers, cache_pins);
     merged.openai = openai;
     (merged, report)
+}
+
+/// Read just the entry for this full repository path. The entry cannot grant permissions,
+/// redefine aliases, choose an endpoint or supply any other personal setting.
+fn imported_folder(
+    folders: Value,
+    root: &Path,
+    file: &Path,
+    report: &mut ParseReport,
+) -> Option<Map<String, Value>> {
+    let Value::Object(mut folders) = folders else {
+        report.file_errors.push((
+            file.to_owned(),
+            "/importedFolders: expected an object; entry skipped".into(),
+        ));
+        return None;
+    };
+    let root = root.to_str()?;
+    let entry = folders.remove(root)?;
+    let pointer = format!("/importedFolders/{}", escape(root));
+    let Value::Object(mut entry) = entry else {
+        report.file_errors.push((
+            file.to_owned(),
+            format!("{pointer}: expected an object; entry skipped"),
+        ));
+        return None;
+    };
+    let known = Known {
+        keys: [
+            "lead.model",
+            "effortLevel",
+            "autoCompactEnabled",
+            "autoCompactWindow",
+        ]
+        .into_iter()
+        .map(segments)
+        .collect(),
+    };
+    check_keys(&mut entry, &mut Vec::new(), &pointer, &known, file, report);
+    check_typed_leaves(&mut entry, file, report);
+    check_folder_compaction(&mut entry, file, report);
+    Some(entry)
 }
 
 fn managed_drop_ins(fs: &dyn ReadFs, dir: &Path, report: &mut ParseReport) -> Vec<PathBuf> {
@@ -1263,6 +1406,33 @@ pub(crate) fn sanitise(
     }
     let known = Known::new(scope);
     check_keys(value, &mut Vec::new(), "", &known, file, report);
+    if matches!(scope, Scope::User | Scope::Local | Scope::Project) {
+        // Keep existing diagnostics for unsupported and refused settings. Only these
+        // four leaves can contribute to a launch or a policy reload.
+        value.retain(|name, _| name == "permissions");
+        if let Some(Value::Object(perms)) = value.get_mut("permissions") {
+            perms.retain(|k, _| matches!(k.as_str(), "allow" | "ask" | "deny" | "defaultMode"));
+            remove_if_emptied(value, "permissions");
+        }
+    }
+    if let Some(Value::Object(aliases)) = value.get_mut("modelAliases") {
+        aliases.retain(|name, v| {
+            if !MODEL_ALIASES.iter().any(|(alias, _)| name == alias) {
+                report
+                    .unknown_keys
+                    .push(key_ref(format!("/modelAliases/{}", escape(name))));
+                return false;
+            }
+            if !alias_id(v) {
+                report.file_errors.push((
+                    file.to_owned(),
+                    format!("/modelAliases/{name}: expected an Anthropic model ID; entry skipped"),
+                ));
+                return false;
+            }
+            true
+        });
+    }
     check_typed_leaves(value, file, report);
     if scope.is_repo() {
         check_folder_compaction(value, file, report);
@@ -1386,7 +1556,7 @@ fn repo_refused_keys(scope: Scope) -> Vec<Vec<&'static str>> {
         lists.push(USER_LOCAL_OR_MANAGED_KEYS);
     }
     if !scope.is_fusor_layer() {
-        // Claude files still accept only the plain `model` spelling.
+        // Keep reporting forbidden role settings in Claude files.
         lists.push(&["lead.model", "sidekick.model"]);
     }
     lists.into_iter().flatten().map(|k| segments(k)).collect()
@@ -1459,6 +1629,7 @@ impl Known {
                     "sidekick.model",
                     "pairEffort",
                     "profile.level",
+                    "modelAliases",
                 ]
                 .map(segments),
             );
@@ -1764,7 +1935,6 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
     let mut value = Map::new();
     let mut sources = BTreeMap::new();
     let mut permissions = PermissionSettings::default();
-    let mut user_env = BTreeMap::new();
     let roles = RoleChoices::from_layers(&layers);
     let mut own_default_mode = None;
     let mut own_bad_mode = None;
@@ -1806,14 +1976,6 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
                 }
             }
         }
-        if matches!(layer.scope, Scope::User | Scope::FusorUser) {
-            let entries = layer.value.get("env").and_then(Value::as_object);
-            for (k, v) in entries.into_iter().flatten() {
-                if let Some(v) = v.as_str() {
-                    user_env.entry(k.clone()).or_insert_with(|| v.to_owned());
-                }
-            }
-        }
         let source = (layer.scope, layer.file);
         merge_object(&mut value, layer.value, "", &source, &mut sources);
     }
@@ -1821,7 +1983,6 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
         value: Value::Object(value),
         sources,
         permissions,
-        user_env,
         roles,
         // A mode one of the person's files names stands over one that cannot be read.
         own_default_mode: own_default_mode.or(own_bad_mode),
@@ -1920,52 +2081,11 @@ mod tests {
             value: serde_json::json!({ "providers": { "anthropic": { "baseUrl": "https://x.example" } } }),
             sources: BTreeMap::from([(pointer, (scope, PathBuf::from("/f")))]),
             permissions: PermissionSettings::default(),
-            user_env: BTreeMap::new(),
             roles: RoleChoices::default(),
             own_default_mode: None,
             cache_pins: BTreeMap::new(),
             openai: OpenAiSettings::default(),
         }
-    }
-
-    #[test]
-    fn user_env_reads_only_user_level_entries() {
-        let layer = |scope: Scope, env: Value| Layer {
-            scope,
-            file: PathBuf::from(format!("/{scope:?}")),
-            base_dir: PathBuf::from("/"),
-            value: serde_json::json!({ "env": env })
-                .as_object()
-                .unwrap()
-                .clone(),
-            bad_mode: None,
-        };
-        const FABLE: &str = "ANTHROPIC_DEFAULT_FABLE_MODEL";
-        const OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";
-        const HAIKU: &str = "ANTHROPIC_DEFAULT_HAIKU_MODEL";
-        // Highest precedence first, as `load_settings` orders them.
-        let merged = merge(
-            vec![
-                layer(Scope::Managed, serde_json::json!({ HAIKU: "managed" })),
-                layer(
-                    Scope::Project,
-                    serde_json::json!({ FABLE: "repo", OPUS: "repo" }),
-                ),
-                layer(Scope::FusorUser, serde_json::json!({ OPUS: "fusor-user" })),
-                layer(
-                    Scope::User,
-                    serde_json::json!({ FABLE: "user", OPUS: "user" }),
-                ),
-            ],
-            BTreeMap::new(),
-        );
-        // A repo value that shadows the user's in the merged `env` does not hide it.
-        assert_eq!(merged.env()[FABLE], "repo");
-        assert_eq!(merged.user_env(FABLE), Some("user".to_owned()));
-        // ~/.fusor outranks ~/.claude.
-        assert_eq!(merged.user_env(OPUS), Some("fusor-user".to_owned()));
-        // Nothing user-level set it.
-        assert_eq!(merged.user_env(HAIKU), None);
     }
 
     #[test]
@@ -1977,7 +2097,6 @@ mod tests {
                 (scope, PathBuf::from("/f")),
             )]),
             permissions: PermissionSettings::default(),
-            user_env: BTreeMap::new(),
             roles: RoleChoices::default(),
             own_default_mode: None,
             cache_pins: BTreeMap::new(),
@@ -2043,7 +2162,6 @@ mod tests {
                     .map(|p| (p.to_string(), (scope, PathBuf::from("/f"))))
                     .collect(),
                 permissions: PermissionSettings::default(),
-                user_env: BTreeMap::new(),
                 roles: RoleChoices::default(),
                 own_default_mode: None,
                 cache_pins: BTreeMap::new(),

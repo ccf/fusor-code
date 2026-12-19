@@ -41,8 +41,8 @@ use crate::chatgpt::source::PlanSource;
 use crate::headless::{
     DEFAULT_BASE_URL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENROUTER_BASE_URL, Delegation,
     DelegationIn, Land, LoadOptions, ModelChoices, ModelSource, ProviderKeys, RunArgs, Skipped,
-    built, cache_intent, cancel_on_signals, destinations, key_var, parse_budget, policy_loader,
-    provider_keys, run_limits, run_profile, start_delegation, stored_keys, with_flag,
+    built, cache_intent, cancel_on_signals, destinations, key_var, policy_loader, provider_keys,
+    run_limits, run_profile, start_delegation, stored_keys, with_flag,
 };
 use crate::prechat::Asker;
 use crate::{Launch as Process, exit, first_run, login, stats};
@@ -418,6 +418,8 @@ pub(crate) struct Launch {
     pub role_lines: String,
     /// The sidekicks' model, when the run delegates.
     pub sidekick: Option<ModelRef>,
+    /// Personal and higher-priority alias overrides for typed /model choices.
+    pub model_aliases: std::collections::BTreeMap<String, String>,
     /// The cache intent for a model selected with `/model`.
     pub cache_intent: fusor_tui::TierChoice,
     /// The compaction threshold for a model selected with `/model`.
@@ -747,9 +749,10 @@ async fn assemble(
         eprintln!("{line}");
         code
     };
+    let snapshot = fusor_config::OnceFs::new(&launch.fs);
     let (settings, mut report, mode_moved) = first_run::load_noting(
         paths,
-        &launch.fs,
+        &snapshot,
         state,
         args.settings.as_deref(),
         accepted.as_deref(),
@@ -764,19 +767,23 @@ async fn assemble(
             return Err(exit::USAGE);
         }
     }
-    let budget = match (args.max_budget_usd, settings.value.get("maxBudgetUsd")) {
-        (None, Some(value)) => {
-            let amount = value
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| value.to_string());
-            Some(parse_budget(&amount).map_err(|e| {
-                eprintln!("fusor: invalid maxBudgetUsd setting: {e}");
-                exit::USAGE
-            })?)
+    let session_budget = |s: &MergedSettings| {
+        let managed = s
+            .sources
+            .get("/maxBudgetUsd")
+            .is_some_and(|(scope, _)| *scope == Scope::Managed);
+        if let Some(cap) = args.max_budget_usd
+            && !managed
+        {
+            return Ok(Some(cap));
         }
-        (flag, _) => flag,
+        s.value
+            .get("maxBudgetUsd")
+            .map(crate::carry::budget)
+            .transpose()
+            .map_err(fail)
     };
+    session_budget(&settings)?;
     // Ruling S45's stand-in, removed by Task 29: nothing reads the switch yet, so a run the
     // user asked to sandbox must not start unsandboxed. Exit 4, as when the sandbox is
     // unavailable.
@@ -960,14 +967,38 @@ async fn assemble(
         selection = fresh;
     }
     let signed_in_now = early_store.is_some();
+    // A key entered at the ordinary key step can change a bare Claude
+    // name's route. Collect it before resolving anything to save.
+    if !skip
+        && can_ask
+        && selection.available(&access.0).is_empty()
+        && let Some(io) = asker.as_mut()
+    {
+        crate::launch_plan::enter_keys(io, &launch, &settings, crate::setup::KeyStep::All).await?;
+        reload_keys(&launch, &mut access, None)?;
+    }
     // A repository can introduce either plan role. Check price and key
     // availability now, but defer the exact ID check until the list arrives.
+    let import = crate::carry::Import {
+        launch: &launch,
+        fs: &snapshot,
+        scanner: &access.1,
+        trust: state,
+        args: Some(args),
+        resuming: resumed.is_some(),
+    };
+    let available = selection.available(&access.0);
+    let mut proposal = import
+        .propose(&settings, &available, draws && first_chat, |m| {
+            crate::launch_plan::check_candidate(m, &prices, &available)
+        })
+        .map_err(fail)?;
     let print_needs_list = || {
         let available = selection.available(&access.0);
         let choices = ModelChoices {
             resuming: resume.is_some(),
             flags: (lead_flag, sidekick_flag),
-            settings: &settings,
+            settings: proposal.settings(),
             env: &launch.env,
             available: &available,
         };
@@ -1019,6 +1050,30 @@ async fn assemble(
         recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
         draws,
     };
+    if selection.launch_sub().is_some() && state == TrustState::Trusted {
+        // A plan can decline a folder's lead even with a valid price.
+        proposal = import
+            .propose(&settings, &available, draws && first_chat, |m| {
+                ctx.check_folder(m, &available)
+            })
+            .map_err(fail)?;
+    }
+    let carried = proposal.skip_defaults();
+    let reviewed = proposal.asks();
+    if reviewed {
+        let io = asker
+            .as_mut()
+            .expect("only a drawing chat reviews defaults");
+        let answer = proposal.ask(io, &import, ctx, &available).await;
+        io.show_typing();
+        answer?;
+    }
+    let settings = proposal.settings().clone();
+    let budget = session_budget(&settings)?;
+    let ctx = crate::launch_plan::Interactive {
+        settings: &settings,
+        ..ctx
+    };
     let mut skipped = Skipped::default();
     let mut reported = std::collections::HashSet::new();
     let launch_scanner = access.1.clone();
@@ -1057,9 +1112,14 @@ async fn assemble(
     };
     let mut solo_note = None;
     let mut models = if let Some(asker) = asker.as_mut().filter(|_| can_ask) {
-        let (models, note) =
-            crate::launch_plan::with_defaults(asker, ctx, &mut access, plan_for, first_chat)
-                .await?;
+        let (models, note) = crate::launch_plan::with_defaults(
+            asker,
+            ctx,
+            &mut access,
+            plan_for,
+            first_chat && !carried,
+        )
+        .await?;
         solo_note = note;
         models
     } else {
@@ -1104,6 +1164,9 @@ async fn assemble(
         }
     };
     let (keys, scanner) = access;
+    if !reviewed {
+        left_out.extend(proposal.upgrade(&scanner));
+    }
     if resume.is_some() && args.model.is_none() {
         models.lead_source = ModelSource::Session;
     }
@@ -1782,6 +1845,17 @@ async fn assemble(
         role_lines,
         sidekick: sidekick_model,
         cache_note,
+        model_aliases: fusor_config::MODEL_ALIASES
+            .into_iter()
+            .filter_map(|(_, var)| {
+                Some((
+                    var.into(),
+                    settings
+                        .user_env(var)
+                        .or_else(|| launch.env.get(var).cloned())?,
+                ))
+            })
+            .collect(),
         cache_intent: {
             let settings = settings.clone();
             Arc::new(move |m: &ModelRef| cache_intent(&settings, m, false))
@@ -4780,10 +4854,10 @@ pub(crate) mod tests {
     async fn a_launch_and_a_resume_both_carry_the_folders_cost_settings_into_the_chat() {
         let f = Fixture::new();
         let id = delegated_session(&f, &[]).await;
-        let dir = f.repo_path().join(".claude");
+        let dir = f.repo_path().join(".fusor");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("settings.json"), r#"{"effortLevel":"high"}"#).unwrap();
-        let line = "effortLevel high comes from .claude/settings.json in this folder.";
+        let line = "effortLevel high comes from .fusor/settings.json in this folder.";
         let kind = LaunchMode::Interactive;
         for resume in [None, Some(id)] {
             let launch = prepare_resuming(f.process(), &args(&["--trust"]), kind, resume)
@@ -4831,7 +4905,7 @@ pub(crate) mod tests {
         let claude = f.process().paths.claude_dir;
         fs::create_dir_all(&claude).unwrap();
         fs::write(claude.join("settings.json"), r#"{"model":"haiku"}"#).unwrap();
-        let dir = f.repo_path().join(".claude");
+        let dir = f.repo_path().join(".fusor");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("settings.json"), r#"{"model":"opus"}"#).unwrap();
         let check = async |flags: &[&str], resume, source: &str| {
@@ -4847,9 +4921,10 @@ pub(crate) mod tests {
             drop(run);
             wait_for_lead_lock(&store, &id).await;
         };
-        check(&["--trust"], None, ".claude/settings.json").await;
+        check(&["--trust"], None, ".fusor/settings.json").await;
         check(&["--trust", "--model", "claude-opus-5-5"], None, "--model").await;
         check(&["--trust"], Some(id), "session").await;
+        fs::remove_file(dir.join("settings.json")).unwrap();
         let own = f.process().paths.fusor_dir;
         fs::write(
             own.join("settings.json"),
@@ -4891,13 +4966,13 @@ pub(crate) mod tests {
     async fn a_folders_mode_in_force_is_among_the_chats_first_notes_once() {
         let f = Fixture::new();
         let id = delegated_session(&f, &[]).await;
-        let dir = f.repo_path().join(".claude");
+        let dir = f.repo_path().join(".fusor");
         fs::create_dir_all(&dir).unwrap();
         let folder = r#"{"permissions":{"defaultMode":"acceptEdits"},"effortLevel":"high"}"#;
         fs::write(dir.join("settings.json"), folder).unwrap();
         let lines = [
-            "permission mode acceptEdits comes from .claude/settings.json in this folder.",
-            "effortLevel high comes from .claude/settings.json in this folder.",
+            "permission mode acceptEdits comes from .fusor/settings.json in this folder.",
+            "effortLevel high comes from .fusor/settings.json in this folder.",
         ];
         assert_eq!(first_notes(&f, &["--trust"], None).await, lines);
         assert_eq!(first_notes(&f, &["--trust"], Some(id)).await, lines);
@@ -5124,6 +5199,432 @@ pub(crate) mod tests {
             };
             assert_eq!(launch.cfg.model.to_string(), "anthropic:claude-opus-5-5");
             assert_eq!(launch.deps.provider.id(), ProviderId::Anthropic);
+        }
+    }
+
+    fn put(path: &Path, value: serde_json::Value) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_temporary_alias_is_used_without_baking_it_into_the_lead() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            let f = Fixture::new();
+            let paths = f.process().paths;
+            let file = paths.fusor_dir.join("settings.json");
+            put(
+                &paths.claude_dir.join("settings.json"),
+                json!({"model":"best",
+                "env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-sonnet-5-5"}}),
+            );
+            put(
+                &f.repo_path().join("flags.json"),
+                json!({"modelAliases":{"opus":"claude-haiku-5-5"}}),
+            );
+            let flags = args(&[
+                "-p",
+                "hi",
+                "--trust",
+                "--no-delegate",
+                "--settings",
+                "flags.json",
+            ]);
+            let first = prepare_in(f.process(), &flags, kind).await.unwrap();
+            assert_eq!(first.cfg.model.model, "claude-haiku-5-5");
+            assert!(!file.exists());
+            let flags = args(&["-p", "hi", "--trust", "--no-delegate"]);
+            let later = prepare_in(f.process(), &flags, kind).await.unwrap();
+            assert_eq!(later.cfg.model.model, "claude-sonnet-5-5");
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5");
+            assert_eq!(saved["modelAliases"]["opus"], "claude-sonnet-5-5");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_leaves_the_lead_for_the_first_new_session_only() {
+        let f = Fixture::new();
+        let paths = f.process().paths;
+        let file = paths.fusor_dir.join("settings.json");
+        let mode = LaunchMode::Interactive;
+        let flags = args(&["--trust", "--no-delegate"]);
+        let original = prepare_in(f.process(), &flags, mode).await.unwrap();
+        let id = *original.deps.session.as_ref().unwrap().id();
+        drop(original);
+        fs::remove_file(paths.fusor_dir.join("settings-import.json")).unwrap();
+        put(
+            &paths.claude_dir.join("settings.json"),
+            json!({"model":"sonnet","effortLevel":"high"}),
+        );
+        let resumed = prepare_resuming(f.process(), &flags, mode, Some(id))
+            .await
+            .unwrap();
+        assert_eq!(resumed.cfg.model.model, "claude-opus-5-5");
+        assert_eq!(resumed.cfg.effort, Effort::High);
+        let read =
+            || serde_json::from_slice::<serde_json::Value>(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(read(), json!({"effortLevel":"high"}));
+        let next = prepare_in(f.process(), &flags, mode).await.unwrap();
+        assert_eq!(next.cfg.model.model, "claude-sonnet-5-5");
+        assert_eq!(read()["lead"]["model"], "anthropic:claude-sonnet-5-5");
+    }
+
+    #[tokio::test]
+    async fn a_fresh_folder_and_a_past_no_trust_session_do_not_import_folder_settings() {
+        let f = Fixture::new();
+        let paths = f.process().paths;
+        let mode = LaunchMode::Print;
+        prepare_in(f.process(), &args(&["--no-trust", "-p", "hi"]), mode)
+            .await
+            .unwrap();
+        fs::remove_file(paths.fusor_dir.join("settings-import.json")).unwrap();
+        put(
+            &f.repo_path().join(".claude/settings.json"),
+            json!({"model":"sonnet","effortLevel":"high"}),
+        );
+        let run = prepare_in(
+            f.process(),
+            &args(&["--trust", "--no-delegate", "-p", "hi"]),
+            mode,
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.cfg.model.model, "claude-opus-5-5");
+        assert!(!paths.fusor_dir.join("settings.json").exists());
+    }
+
+    #[tokio::test]
+    async fn explicit_fusor_and_managed_choices_do_not_become_imports() {
+        let f = Fixture::new();
+        let paths = f.process().paths;
+        let mode = LaunchMode::Print;
+        let policy = f.home.path().join("policy");
+        put(
+            &policy.join("managed-settings.json"),
+            json!({"lead":{"model":"haiku"},"maxBudgetUsd":2,"pairEffort":"high"}),
+        );
+        put(
+            &paths.claude_dir.join("settings.json"),
+            json!({"model":"sonnet","maxBudgetUsd":5,"effortLevel":"low"}),
+        );
+        let mut p = f.process();
+        p.paths.managed_dir = Some(policy);
+        let run = prepare_in(
+            p,
+            &args(&[
+                "--trust",
+                "--no-delegate",
+                "-p",
+                "hi",
+                "--max-budget-usd",
+                "10",
+            ]),
+            mode,
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.cfg.model.model, "claude-haiku-5-5");
+        assert_eq!(run.cfg.effort, Effort::High);
+        assert_eq!(run.cfg.budget_usd, Some(2.into()));
+        let file = paths.fusor_dir.join("settings.json");
+        assert!(!file.exists());
+        let later = prepare_in(
+            f.process(),
+            &args(&["--trust", "--no-delegate", "-p", "hi"]),
+            mode,
+        )
+        .await
+        .unwrap();
+        assert_eq!(later.cfg.model.model, "claude-sonnet-5-5");
+        assert_eq!(later.cfg.effort, Effort::Low);
+        assert_eq!(later.cfg.budget_usd, Some(5.into()));
+    }
+
+    // Each row records the effective choices of the pre-upgrade reader. Compare
+    // the actual launch config both on the transition and after Claude changes.
+    #[tokio::test]
+    async fn the_upgrade_preserves_the_old_launch_table_in_both_modes() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            for (claude, own, router, expected, effort, compact, cap) in [
+                (
+                    json!({"model":"sonnet","effortLevel":"low","autoCompactWindow":180000,"maxBudgetUsd":8}),
+                    json!({}),
+                    false,
+                    "anthropic:claude-sonnet-5-5",
+                    Effort::Low,
+                    Some(153000),
+                    Some(8),
+                ),
+                (
+                    json!({"model":"best[1m]","effortLevel":"high","autoCompactEnabled":false,"maxBudgetUsd":0,
+                     "env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-haiku-5-5"}}),
+                    json!({}),
+                    true,
+                    "openrouter:anthropic/claude-haiku-5.5",
+                    Effort::High,
+                    None,
+                    Some(0),
+                ),
+                (
+                    json!({"model":"opus","effortLevel":"max","autoCompactWindow":80000}),
+                    json!({"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-sonnet-5-5"}}),
+                    false,
+                    "anthropic:claude-sonnet-5-5",
+                    Effort::Max,
+                    Some(85000),
+                    None,
+                ),
+                (
+                    json!({"model":"haiku", "effortLevel":"high","autoCompactEnabled":false, "maxBudgetUsd":1}),
+                    json!({"lead":{"model":"sonnet"},"pairEffort":"low","autoCompactEnabled":true, "maxBudgetUsd":7}),
+                    false,
+                    "anthropic:claude-sonnet-5-5",
+                    Effort::Low,
+                    Some(850000),
+                    Some(7),
+                ),
+            ] {
+                let f = Fixture::new();
+                let paths = f.process().paths;
+                let source = paths.claude_dir.join("settings.json");
+                let target = paths.fusor_dir.join("settings.json");
+                put(&source, claude.clone());
+                put(&target, own.clone());
+                for first in [true, false] {
+                    let bytes = fs::read(&source).unwrap();
+                    let mut p = f.process();
+                    if router {
+                        p.env.remove("ANTHROPIC_API_KEY");
+                        p.env.insert("OPENROUTER_API_KEY".into(), SWITCH_KEY.into());
+                    }
+                    let flags = args(&["-p", "hi", "--trust", "--no-delegate"]);
+                    let run = prepare_in(p, &flags, kind).await.unwrap();
+                    assert_eq!(run.cfg.model.to_string(), expected, "{claude}");
+                    assert_eq!(run.cfg.effort, effort);
+                    assert_eq!(run.cfg.compact_at, compact);
+                    assert_eq!(run.meter.limit(), cap.map(Into::into));
+                    let saved: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+                    if own.get("pairEffort").is_none() {
+                        assert_eq!(saved["effortLevel"], claude["effortLevel"]);
+                        assert!(saved.get("pairEffort").is_none());
+                        assert!(saved.get("sidekick").is_none());
+                        if kind == LaunchMode::Interactive {
+                            assert_eq!(
+                                run.first_run
+                                    .notes
+                                    .iter()
+                                    .any(|n| n.contains("Your lead effort was")),
+                                first
+                            );
+                        }
+                    } else {
+                        assert_eq!(saved, own);
+                    }
+                    if router {
+                        assert_eq!(saved["lead"]["model"], format!("{expected}[1m]"));
+                    }
+                    assert_eq!(fs::read(&source).unwrap(), bytes);
+                    put(
+                        &source,
+                        json!({"model":"fable","maxBudgetUsd":"bad","effortLevel":"medium"}),
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_is_local_to_each_previous_root_and_never_writes_a_checkout() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            let f = Fixture::new();
+            let paths = f.process().paths;
+            let make = |root: &Path| {
+                let mut p = f.process();
+                p.paths.project_root = root.into();
+                p.paths.cwd = root.into();
+                p
+            };
+            let a = f.repo_path();
+            let b = f.home.path().canonicalize().unwrap().join("second");
+            let c = b.with_file_name("new");
+            let flags = args(&["-p", "hi", "--trust", "--no-delegate"]);
+            for root in [&a, &b, &c] {
+                fs::create_dir_all(root.join(".git")).unwrap();
+                if root != &c {
+                    prepare_in(make(root), &flags, kind).await.unwrap();
+                }
+            }
+            // Only sessions predate this release.
+            fs::remove_file(paths.fusor_dir.join("settings-import.json")).unwrap();
+            put(
+                &paths.claude_dir.join("settings.json"),
+                json!({"model":"opus","effortLevel":"low"}),
+            );
+            for (root, name, id) in [
+                (&a, "sonnet", "claude-sonnet-5-5"),
+                (&b, "haiku", "claude-haiku-5-5"),
+                (&c, "haiku", "claude-opus-5-5"),
+            ] {
+                let file = root.join(".claude/settings.local.json");
+                put(
+                    &file,
+                    json!({"model":name,"effortLevel":"high","autoCompactEnabled":false,"autoCompactWindow":125000,"maxBudgetUsd":0}),
+                );
+                let before = fs::read(&file).unwrap();
+                for _ in 0..2 {
+                    let run = prepare_in(make(root), &flags, kind).await.unwrap();
+                    assert_eq!(run.cfg.model.model, id);
+                    assert_eq!(
+                        run.cfg.effort,
+                        if root == &c {
+                            Effort::Low
+                        } else {
+                            Effort::High
+                        }
+                    );
+                    assert_eq!(run.auto_compact, root == &c);
+                    assert_eq!(run.meter.limit(), None);
+                }
+                assert_eq!(fs::read(file).unwrap(), before);
+                assert!(!root.join(".fusor").exists());
+            }
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(paths.fusor_dir.join("settings.json")).unwrap())
+                    .unwrap();
+            assert_eq!(saved["lead"]["model"], "anthropic:claude-opus-5-5");
+            assert_eq!(saved["importedFolders"].as_object().unwrap().len(), 2);
+            assert_eq!(
+                saved["importedFolders"][a.to_str().unwrap()]["autoCompactWindow"],
+                125000
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upgrade_keeps_the_old_choices_and_retries_a_failed_save() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            let f = Fixture::new();
+            let paths = f.process().paths;
+            let source = paths.claude_dir.join("settings.json");
+            let target = paths.fusor_dir.join("settings.json");
+            put(
+                &source,
+                json!({"effortLevel":"low","model":"sonnet","maxBudgetUsd":0}),
+            );
+            let before = fs::read(&source).unwrap();
+            fs::create_dir_all(&paths.fusor_dir).unwrap();
+            // The failed launch's session must not make this new checkout
+            // eligible for a folder import on retry.
+            put(
+                &paths.project_root.join(".claude/settings.json"),
+                json!({"model":"haiku"}),
+            );
+            fs::write(&target, "{").unwrap();
+            for first in [true, false] {
+                let run = prepare_in(
+                    f.process(),
+                    &args(&["-p", "hi", "--trust", "--no-delegate"]),
+                    kind,
+                )
+                .await
+                .unwrap();
+                assert_eq!(run.cfg.model.model, "claude-sonnet-5-5");
+                assert_eq!(run.cfg.effort, Effort::Low);
+                assert_eq!(run.meter.limit(), Some(0.into()));
+                if first {
+                    assert_eq!(fs::read(&target).unwrap(), b"{");
+                    if kind == LaunchMode::Interactive {
+                        assert!(
+                            run.first_run
+                                .notes
+                                .iter()
+                                .any(|n| n.contains("not a JSON object") && n.contains("retry"))
+                        );
+                    }
+                    fs::remove_file(&target).unwrap();
+                } else {
+                    assert!(
+                        fs::read_to_string(&target)
+                            .unwrap()
+                            .contains("anthropic:claude-sonnet-5-5")
+                    );
+                }
+                assert_eq!(fs::read(&source).unwrap(), before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn first_chat_previews_every_mapping_and_can_cancel_without_saving() {
+        for cancel in [true, false] {
+            let f = Fixture::new();
+            let mut p = f.process();
+            p.env.insert("TERM".into(), "xterm".into());
+            let dir = p.paths.fusor_dir.clone();
+            let source = p.paths.claude_dir.join("settings.json");
+            put(
+                &source,
+                json!({"model":"best","effortLevel":"max","maxBudgetUsd":0,"autoCompactEnabled":false,
+                "autoCompactWindow":200000,"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-sonnet-5-5",
+                 "ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-haiku-5-5","ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-haiku-5-5",
+                 "ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1","KEY":"never-copy"},"hooks":{"bad":"never-copy"}}),
+            );
+            let before = fs::read(&source).unwrap();
+            let mut io = Screen::new(unexpected_login);
+            io.answer = (!cancel).then_some(0);
+            let result = prepare_access(
+                p,
+                &args(&[]),
+                LaunchMode::Interactive,
+                None,
+                Some(&mut io),
+                |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+                None,
+            )
+            .await;
+            let text = io.questions[0].text.join("\n");
+            for s in [
+                "~/.claude/settings.json",
+                "~/.fusor/settings.json",
+                "model",
+                "best",
+                "lead.model",
+                "anthropic:claude-sonnet-5-5",
+                "pairEffort",
+                "effortLevel",
+                "max",
+                "maxBudgetUsd",
+                "autoCompactWindow",
+                "200000",
+                "autoCompactEnabled",
+                "false",
+                "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "modelAliases.opus",
+                "modelAliases.sonnet",
+                "modelAliases.haiku",
+                "modelAliases.fable",
+            ] {
+                assert!(text.contains(s), "{s}: {text}");
+            }
+            assert!(!text.contains("never-copy"));
+            let file = dir.join("settings.json");
+            if cancel {
+                assert!(!file.exists() && !dir.join("settings-import.json").exists());
+            } else {
+                let run = result.unwrap();
+                assert_eq!(run.cfg.model.model, "claude-sonnet-5-5");
+                assert_eq!(run.cfg.effort, Effort::Max);
+                let saved: serde_json::Value =
+                    serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+                assert_eq!(saved["pairEffort"], "max");
+                assert_eq!(saved["modelAliases"].as_object().unwrap().len(), 4);
+                assert_eq!(saved["maxBudgetUsd"], 0);
+                assert!(!saved.to_string().contains("never-copy"));
+            }
+            assert_eq!(fs::read(source).unwrap(), before);
         }
     }
 

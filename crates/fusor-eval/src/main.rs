@@ -78,7 +78,7 @@ struct RunArgs {
 const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
 /// The full model id for `--model`, as `fusor -p` resolves it: an alias's override
-/// variable comes from the user-level settings `env`, then this process's environment.
+/// variable comes from the Fusor `modelAliases`, then this process's environment.
 /// `default` and `opusplan` give the default.
 fn lead_model(model: &str) -> Result<String, ModelRefError> {
     let env: BTreeMap<String, String> = std::env::vars_os()

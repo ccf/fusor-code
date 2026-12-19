@@ -138,6 +138,7 @@ pub(crate) fn launch(
     TuiLaunch {
         deps,
         cfg,
+        model_aliases: Default::default(),
         providers: no_providers(),
         plan_hooks: None,
         key_before: false,

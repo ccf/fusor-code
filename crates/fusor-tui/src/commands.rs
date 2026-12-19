@@ -2,6 +2,7 @@
 //! mode (Ruling T11). A command never reaches the lead: what it says goes into the
 //! transcript, and why it did nothing into the notice.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,6 +26,7 @@ pub type ToolCwd = Arc<dyn Fn() -> PathBuf + Send + Sync>;
 pub struct Controls {
     /// The lead's model in use.
     pub model: ModelRef,
+    pub model_aliases: BTreeMap<String, String>,
     /// Launch caches one client per provider. Keep its access across switches and undos.
     pub plan_provider: Option<ProviderId>,
     pub plan_hooks: Option<crate::PlanHooks>,
@@ -260,8 +262,7 @@ fn model(app: &mut App, arg: &str) {
         }
         return;
     }
-    let env = |var: &str| std::env::var(var).ok();
-    let parsed = parse_model_ref(arg, &env);
+    let parsed = parse_model_ref(arg, &|var| ctl.model_aliases.get(var).cloned());
     // A plus joins two models in a later form, unless it is in the id of a priced model.
     let priced = |m: &ModelRef| ctl.switch.prices().lookup_ref(m).is_some();
     let pair = arg.contains('+') && !parsed.as_ref().is_ok_and(priced);

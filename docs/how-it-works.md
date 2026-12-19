@@ -218,10 +218,12 @@ To choose your own:
   with their list prices and where each sends code. The one you pick is saved to `lead.model` and
   `sidekick.model` in `~/.fusor/settings.json`. **Not now** saves nothing, and Fusor asks
   again next time.
-- `fusor setup` tests your keys and saves the recommended pair to the same settings. It
-  keeps a saved model that can still run. A role with nothing saved, or with a model that
-  cannot run, gets the recommended model. Setup asks first if that would send code
-  somewhere new.
+- On first launch or in `fusor setup`, you can [bring over Claude Code defaults](setup.md#claude-code-settings)
+  once. The suggested lead comes from your personal `model`. You choose the sidekick
+  separately.
+- `fusor setup` tests your keys and keeps a saved model that can still run. For
+  a role you leave open, setup suggests the recommended model. Setup asks before
+  replacing an unavailable saved model if that would send code somewhere new.
 - In a trusted repository, `.fusor/settings.local.json` overrides the shared
   `.fusor/settings.json`. Either file can override your personal choice for one or
   both roles. Use `"sidekick": {"model": "none"}` to run the lead alone.

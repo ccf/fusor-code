@@ -456,10 +456,9 @@ fn setup_says_a_key_it_could_not_reach_its_provider_for_was_not_checked() {
     assert!(!line.contains("refused"), "{line}");
 }
 
-// A `~/.fusor/settings.json` that is a link is written through the link, whatever file
-// it names: here the person keeps one settings file for both tools.
+// A shared symlink must not turn a Fusor save into an edit of Claude's settings.
 #[test]
-fn setup_writes_through_a_link_to_the_claude_settings_file() {
+fn setup_does_not_write_through_a_link_to_the_claude_settings_file() {
     let env = Env::new();
     all_models(&env);
     let link = env.fusor_dir().join("settings.json");
@@ -479,19 +478,31 @@ fn setup_writes_through_a_link_to_the_claude_settings_file() {
         &["--non-interactive"],
         "",
     );
-    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     assert!(
         fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink()
     );
-    let saved: Value = serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
-    assert_eq!(saved["lead"]["model"], "anthropic:claude-opus-5-5");
-    assert_eq!(saved["sidekick"]["model"], "anthropic:claude-haiku-5-5");
-    assert_eq!(saved["output"]["capChars"], 1234);
-    assert_eq!(saved["updateCheck"], false);
-    assert_eq!(saved["providers"], shared["providers"]);
+    assert_eq!(fs::read_to_string(target).unwrap(), shared.to_string());
+}
+
+#[test]
+fn setup_writes_nothing_when_both_config_directories_name_the_same_folder() {
+    let env = Env::new();
+    all_models(&env);
+    let dir = env.fusor_dir();
+    let before = fs::read(settings_file(&env)).unwrap();
+    let out = setup(
+        &env,
+        &[("CLAUDE_CONFIG_DIR", dir.to_str().unwrap())],
+        &[],
+        &format!("{TEST_KEY}\n\n\n"),
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+    assert!(!dir.join("credentials.json").exists());
 }
 
 const FABLE: &str = "claude-fable-5-2";
@@ -586,6 +597,199 @@ const SAVED_HAIKU: &str = "anthropic:claude-haiku-5-5";
 
 fn settings_file(env: &Env) -> std::path::PathBuf {
     env.fusor_dir().join("settings.json")
+}
+
+#[test]
+fn setup_previews_the_mapping_before_saving_and_cancel_leaves_it_for_next_time() {
+    let env = Env::new();
+    serve_models(&env, &[OPUS, HAIKU, FABLE], &[LUNA], &[]);
+    let original = json!({
+        "model": "best",
+        "effortLevel": "max",
+        "autoCompactEnabled": false,
+        "autoCompactWindow": 165000,
+        "maxBudgetUsd": 0,
+        "env": {
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": FABLE,
+            "ANTHROPIC_API_KEY": "sk-ant-test-never-import",
+            "OTHER": "unrelated-value"
+        },
+        "hooks": {"PreToolUse": "unsafe-command"}
+    });
+    env.write_claude_settings(original.clone());
+    let claude = env.home.path().join(".claude/settings.json");
+    let before = fs::read(settings_file(&env)).unwrap();
+    let out = setup(
+        &env,
+        &[],
+        &[],
+        &format!("{TEST_KEY}\n{OPENAI_TEST_KEY}\n\nn\n"),
+    );
+    let all = text(&out);
+    no_key_printed(&out);
+    for shown in [
+        "~/.claude/settings.json",
+        "~/.fusor/settings.json",
+        "best",
+        "lead.model",
+        "anthropic:claude-fable-5-2",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "modelAliases.opus",
+        "effortLevel",
+        "pairEffort",
+        "max",
+        "autoCompactEnabled",
+        "false",
+        "autoCompactWindow",
+        "165000",
+        "maxBudgetUsd",
+    ] {
+        assert!(all.contains(shown), "missing {shown}: {all}");
+    }
+    for forbidden in [
+        "sk-ant-test-never-import",
+        "unrelated-value",
+        "unsafe-command",
+    ] {
+        assert!(!all.contains(forbidden), "{all}");
+    }
+    assert_eq!(fs::read(settings_file(&env)).unwrap(), before);
+    assert!(!env.fusor_dir().join("credentials.json").exists());
+    assert_eq!(fs::read_to_string(&claude).unwrap(), original.to_string());
+
+    let out = setup(&env, &BOTH_KEYS, &[], "\ny\n");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let mut saved = settings(&env);
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-fable-5-2");
+    assert_eq!(saved["sidekick"]["model"], "openai:gpt-6-luna");
+    assert_eq!(saved["pairEffort"], "max");
+    assert_eq!(saved["modelAliases"], json!({"opus": FABLE}));
+    assert_eq!(saved["autoCompactEnabled"], false);
+    assert_eq!(saved["autoCompactWindow"], 165000);
+    assert_eq!(saved["maxBudgetUsd"], 0);
+    for key in ["env", "hooks", "effortLevel", "model"] {
+        assert!(saved.get(key).is_none());
+    }
+    assert_eq!(fs::read_to_string(&claude).unwrap(), original.to_string());
+
+    saved.as_object_mut().unwrap().remove("pairEffort");
+    fs::write(settings_file(&env), saved.to_string()).unwrap();
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(!text(&out).contains("effortLevel"));
+    assert_eq!(settings(&env), saved);
+    assert_eq!(fs::read_to_string(&claude).unwrap(), original.to_string());
+}
+
+#[test]
+fn setup_keeps_explicit_fusor_settings_and_only_brings_across_missing_values() {
+    let env = Env::new();
+    all_models(&env);
+    let existing = json!({
+        "model": "haiku", "sidekick": {"model":"none"},
+        "effortLevel":"low", "autoCompactWindow": 180000, "maxBudgetUsd": 3,
+        "modelAliases": {"opus": OPUS},
+        "env": {"ANTHROPIC_DEFAULT_HAIKU_MODEL": HAIKU}
+    });
+    env.write_fusor_settings(existing);
+    let mut expected = settings(&env);
+    expected["autoCompactEnabled"] = json!(false);
+    expected["modelAliases"]["haiku"] = json!(HAIKU);
+    let original = json!({
+        "model":"opus", "effortLevel":"high", "autoCompactEnabled":false,
+        "autoCompactWindow":220000, "maxBudgetUsd":5,
+        "env":{"ANTHROPIC_DEFAULT_OPUS_MODEL": FABLE, "ANTHROPIC_DEFAULT_HAIKU_MODEL": FABLE}
+    });
+    env.write_claude_settings(original.clone());
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(text(&out).contains("ANTHROPIC_DEFAULT_HAIKU_MODEL"));
+    assert_eq!(settings(&env), expected);
+    assert_eq!(
+        fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+        original.to_string()
+    );
+}
+
+#[test]
+fn setup_shows_an_unavailable_suggestion_and_lets_each_choice_change() {
+    let env = Env::new();
+    all_models(&env);
+    let original = json!({"model":"fable", "effortLevel":"xhigh"});
+    env.write_claude_settings(original.clone());
+    let out = setup(&env, &BOTH_KEYS, &[], "\ne\nhaiku\nopus\nmedium\ny\n");
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert!(all.contains(FABLE) && all.contains("not offered"), "{all}");
+    let saved = settings(&env);
+    assert_eq!(saved["lead"]["model"], SAVED_HAIKU);
+    assert_eq!(saved["sidekick"]["model"], SAVED_OPUS);
+    assert_eq!(saved["pairEffort"], "medium");
+    assert_eq!(
+        fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+        original.to_string()
+    );
+}
+
+#[test]
+fn setup_allows_a_working_choice_even_when_the_recommended_pair_is_unavailable() {
+    let env = Env::new();
+    serve_models(&env, &[HAIKU], &[], &[]);
+    env.write_claude_settings(json!({"model":"fable"}));
+    let out = setup(&env, &BOTH_KEYS, &[], "\ne\nhaiku\nnone\ny\n");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let saved = settings(&env);
+    assert_eq!(saved["lead"]["model"], SAVED_HAIKU);
+    assert_eq!(saved["sidekick"]["model"], "none");
+}
+
+#[test]
+fn setup_remembers_a_declined_effort_and_a_solo_choice() {
+    let env = Env::new();
+    all_models(&env);
+    let original = json!({"model":"haiku", "effortLevel":"high", "maxBudgetUsd":1});
+    env.write_claude_settings(original.clone());
+    let out = setup(&env, &BOTH_KEYS, &[], "\ne\n\nnone\nunset\ny\n");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let saved = settings(&env);
+    assert_eq!(saved["lead"]["model"], SAVED_HAIKU);
+    assert_eq!(saved["sidekick"]["model"], "none");
+    assert_eq!(saved["maxBudgetUsd"], 1);
+    assert!(saved.get("pairEffort").is_none());
+    assert!(saved.get("effortLevel").is_none());
+    let out = setup(&env, &BOTH_KEYS, &["--non-interactive"], "");
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert_eq!(settings(&env), saved);
+    assert_eq!(
+        fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+        original.to_string()
+    );
+}
+
+#[test]
+fn unattended_setup_keeps_the_route_and_window_request_on_a_second_setup() {
+    let env = Env::new();
+    all_models(&env);
+    let original = json!({"model":"opus[1m]"});
+    env.write_claude_settings(original.clone());
+    for first in [true, false] {
+        let out = setup(
+            &env,
+            &[("OPENROUTER_API_KEY", OPENROUTER_TEST_KEY)],
+            &["--non-interactive"],
+            "",
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+        assert_eq!(text(&out).contains("~/.claude/settings.json"), first);
+        assert_eq!(
+            settings(&env)["lead"]["model"],
+            "openrouter:anthropic/claude-opus-5.5[1m]"
+        );
+        assert_eq!(
+            fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+            original.to_string()
+        );
+    }
 }
 
 // A check that got no answer says nothing about the key. The saved pair is kept, and

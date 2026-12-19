@@ -1,6 +1,7 @@
 //! The `fusor` command-line interface.
 
 mod access;
+mod carry;
 mod config_cmd;
 
 mod chatgpt;

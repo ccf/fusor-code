@@ -28,6 +28,69 @@ Any key in the environment or credentials file, or an existing usable
 sign-in, skips this list. Fusor can still ask about a model that cannot
 run. Launches with arguments, including `--trust`, skip the list too.
 
+## Claude Code settings
+
+In your first chat or in `fusor setup`, Fusor shows what it can bring
+over from `~/.claude/settings.json`. Each suggestion includes the original
+file, key and value, and what Fusor would save in `~/.fusor/settings.json`.
+Fusor keeps your existing choices and leaves Claude Code's files alone.
+
+| In Claude Code | In your personal Fusor file |
+|---|---|
+| `model` | `lead.model` with the full provider and model ID. Choose the sidekick separately. |
+| `effortLevel` | `pairEffort` if you confirm a shared effort. On upgrade it stays lead-only. |
+| `autoCompactEnabled`, `autoCompactWindow` | The same keys, with the window in tokens. |
+| `maxBudgetUsd` | The same dollar cap on metered work, including zero. |
+| `env.ANTHROPIC_DEFAULT_OPUS_MODEL` | `modelAliases.opus` (also used for `best`) |
+| `env.ANTHROPIC_DEFAULT_SONNET_MODEL` | `modelAliases.sonnet` |
+| `env.ANTHROPIC_DEFAULT_HAIKU_MODEL` | `modelAliases.haiku` |
+| `env.ANTHROPIC_DEFAULT_FABLE_MODEL` | `modelAliases.fable` |
+
+Fusor looks up aliases before suggesting a lead. For each alias, an existing
+`modelAliases` entry wins. Next comes an old `env` override in your personal
+Fusor file, then one in Claude Code. No other environment entries,
+credentials or commands come across.
+
+Check where the lead will run. Fusor explains any price or access problem
+with a suggestion. You can change the lead and adjust shared effort before
+saving. An effort of `xhigh` or `max` stays as it is until you change it.
+In chat, choose **Save these defaults** to accept the changes. Press Esc
+at the preview to exit without saving. You can also leave individual roles
+and the shared effort unset, or decline all suggestions.
+
+Fusor records which settings are still pending in
+`~/.fusor/settings-import.json`. Once you save, it remembers even the
+choices you declined. Editing Claude Code settings or removing a saved
+value from Fusor won't bring the suggestion back.
+
+### Upgrading
+
+If you've already used Fusor, it keeps the choices you relied on. Before
+the first request that needs one, Fusor tells you what was in effect and
+where it came from. It then reports what it saved to
+`~/.fusor/settings.json`. This also happens [in scripts](headless.md#upgrading).
+
+For example, if your Claude Code `model` was `sonnet` and `effortLevel` was
+`high`, Fusor saves the resolved model as `lead.model` and keeps
+`"effortLevel": "high"` for the lead alone. It preserves a route through
+OpenRouter or a `[1m]` request. A flag such as `--model opus` defers the
+model import until a run that needs it. Effort, aliases, compaction and
+the dollar cap can still come across while the flag is set. Fusor never
+saves a flag, policy or resumed model as a default.
+
+If a previous session loaded the repository's files, Fusor checks its old
+choices when you next run there with trust. They go under `importedFolders` in your personal file, keyed by the full path
+to the repository root. For example, your personal lead can stay Opus
+while Sonnet leads in just one repository. Only `lead.model`, `effortLevel`,
+`autoCompactEnabled` and `autoCompactWindow` can go there. Both repository
+Fusor files still take precedence. Fusor writes nothing to the checkout.
+In a new checkout, only permissions come from Claude Code settings.
+
+From then on, change these settings in Fusor. Deleting an imported value
+leaves it unset. If a save fails, Fusor reports the error, uses the old
+value for that run and retries the next time it needs the setting.
+An invalid dollar cap still stops the launch.
+
 ## Signing in with ChatGPT
 
 Choose **Continue with ChatGPT** or run `fusor login` separately.
@@ -176,12 +239,17 @@ list the OpenAI model you choose.
 | Haiku 5.5 | `haiku` | `anthropic:claude-haiku-5-5` |
 | GPT-6 Luna | `luna` | `openai:gpt-6-luna` |
 
-The table shows what the short names mean by default. For Claude, an
-environment variable such as `ANTHROPIC_DEFAULT_OPUS_MODEL` can change which
-model a short name selects. Use the full ID to pin a particular model.
+The table shows what the short names mean by default. To change a Claude
+short name, set its full Anthropic ID in your personal `~/.fusor/settings.json`,
+for example `{"modelAliases": {"opus": "claude-opus-5-5"}}`. This choice wins
+over `ANTHROPIC_DEFAULT_OPUS_MODEL` in your shell, which in turn wins over
+the built-in name. `best` follows `opus`. The same order applies to `sonnet`,
+`haiku` and `fable`. A full model ID skips alias lookup.
 An explicit provider prefix always wins. For example, `openai:astra`
 selects GPT-6.3 Astra, while `anthropic:astra` looks for the literal ID
-`astra` at Anthropic. Only direct Anthropic models accept the `[1m]` suffix.
+`astra` at Anthropic. On the command line only direct Anthropic models accept
+the `[1m]` suffix. When Fusor imports a Claude name that used OpenRouter, it
+keeps both the route and any `[1m]` request in your settings.
 
 For OpenRouter, use `openrouter:anthropic/claude-opus-5.5`,
 `openrouter:anthropic/claude-haiku-5.5` or `openrouter:openai/gpt-6-luna`.
@@ -235,11 +303,13 @@ applies to managed settings and the file named by `--settings`. The flag
 `--model haiku` selects Anthropic. To choose the route explicitly, use
 `openrouter:anthropic/claude-haiku-5.5` or `anthropic:claude-haiku-5-5`.
 
-Both spellings take precedence over a Claude Code `model`. For a lead
-without a Fusor choice, Fusor checks `.claude/settings.local.json`,
-`.claude/settings.json` and `~/.claude/settings.json` in that order before
-using the built-in default. For `effortLevel`, it still checks each Claude
-file immediately after the corresponding Fusor file.
+For `permissions.allow`, `permissions.ask`, `permissions.deny` and
+`permissions.defaultMode`, each Claude Code file comes immediately after
+its Fusor counterpart. That puts `.claude/settings.local.json` ahead of
+`.fusor/settings.json`, `.claude/settings.json` ahead of your personal
+Fusor file and `~/.claude/settings.json` last. Rules from all these files
+apply. Fusor checks deny, then ask, then allow. A folder cannot loosen a
+mode you set. Changes to permissions still take effect after the import.
 `FUSOR_HOME` and `CLAUDE_CONFIG_DIR` replace `~/.fusor` and `~/.claude`
 respectively.
 
@@ -295,8 +365,9 @@ without asking you to choose a pair.
 
 Each row shows the lead and sidekick, their list prices per million input
 and output tokens, and where your code goes, including the upstream vendors
-on OpenRouter. The recommended pair comes first. The mark starts on the pair
-in use, which can include a lead from your own `~/.claude/settings.json`.
+on OpenRouter. The recommended pair comes first. When you have
+[Claude Code suggestions](#claude-code-settings), you review those defaults
+and choose the two roles separately instead.
 
 Use ↑ or ↓ or a number to move the mark. Enter saves both models and uses
 them for this session. If the pair adds a destination, Fusor asks you to
@@ -304,16 +375,14 @@ confirm first. Choose **Back** or press Esc there to return to the list.
 On the list, **Not now** or Esc keeps the current models and leaves the
 choice for next time. Ctrl+C exits with code 130 without saving a pair.
 
-Even if the lead works alone here, you can save a pair for later. If a
-Claude Code file in the folder chose the lead, that lead stays in use for
-this session. Fusor offers your own pair for your personal defaults.
+Even if the lead works alone here, you can save a pair for later.
 
 Fusor skips the question if managed policy, a model flag, `--settings` or
 either repository Fusor file chooses a role. It also skips the question
 when no pair can run, on resume, after `/clear` and in print mode (`-p`).
 It is asked only on a terminal that can draw it: not when the error output
 is redirected, and not when `TERM` is unset, empty or `dumb`. There the chat
-starts with the pair your keys give and saves nothing. On such a terminal the
+starts with the pair your keys give. On such a terminal the
 question about a model that cannot run is not asked either: Fusor prints the
 reason in one line and exits with code 2.
 
@@ -324,8 +393,8 @@ To make that your default, set `lead.model` to `openai:gpt-6-luna` in
 `~/.fusor/settings.json`.
 
 The chat and `fusor setup` both keep other settings and the file's existing
-permissions. They follow a link to its target, whatever file that is, and
-replace the file in one rename. A link that names no file is replaced by a
+permissions. They replace the file in one rename and never write through
+a link into Claude Code's settings. A link that names no file is replaced by a
 new file. A new file gets mode 0600 in a directory created with mode 0700.
 The file is rewritten as plain JSON: its keys keep their values and their
 order, but not their spacing, a key written twice is kept once,
@@ -344,12 +413,18 @@ is refused, it asks for a replacement (Enter keeps the stored one). It writes
 the pairing to `lead.model` and `sidekick.model` in `~/.fusor/settings.json`
 and prints where code will be sent.
 
+On the first import, review the [Claude Code suggestions](#claude-code-settings)
+before saving. Choose `e` to edit the lead, sidekick or effort. Enter cancels
+the save. `fusor setup --non-interactive` prints the preview and accepts
+available suggestions without asking. Running setup again works with your
+saved Fusor settings.
+
 Setup keeps a model you have saved there when it can run: its provider has a
 working key, it has a price, and this build supports its provider. A kept
 model stays exactly as it is stored, an alias such as `opus` included, and
 setup shows what the alias names today. With both models kept, setup says
-`Keeping your saved models` and leaves the file as it is. It fills a role
-that has no saved model with the recommended one, and writes only that role.
+`Keeping your saved models`. Setup uses the recommended model for any role
+that still has no choice.
 To change a saved model, edit `lead.model` or `sidekick.model` in the file.
 
 Setup checks a kept model against its provider's model list, as it checks
@@ -378,7 +453,9 @@ save a key you typed, it says why and exits with code 1.
 ## Automatic compaction
 
 The lead normally compacts at 85% of its context window, or of
-`autoCompactWindow` if you set a smaller window. In sessions without a dollar
+`autoCompactWindow` if you set a smaller window. Fusor clamps this setting
+to 100,000–1,000,000 tokens. You can set it and `autoCompactEnabled` in
+your personal file or either repository Fusor file. In sessions without a dollar
 limit, it can start preparing a summary in the background at 90% of that
 threshold. For a million-token window, preparation can start at 765,000
 tokens. At 850,000 the lead waits if the summary is still running.

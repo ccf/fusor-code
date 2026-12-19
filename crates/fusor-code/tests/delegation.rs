@@ -2712,3 +2712,29 @@ fn p_pair_effort_is_resolved_for_each_role_then_clamped_when_sent() {
         }
     }
 }
+
+#[test]
+fn a_carried_lead_effort_never_reaches_the_sidekick() {
+    let env = fix_repo();
+    let claude = json!({"model":"opus", "effortLevel":"low",
+        "permissions":{"allow":[format!("Bash({CHECK})")]}});
+    env.write_claude_settings(claude.clone());
+    env.script(vec![(
+        LEAD,
+        lead_delegates(&brief(&["a.txt"], &[CHECK], false)),
+    )]);
+    env.script_openai(openai_sidekick(&[("a.txt", "broken", "fixed")]));
+    let out = run_with_openai(&env, "in-place", &[]);
+    assert!(out.status.success(), "{}", trace(&env, &out));
+    assert!(!env.openai_requests().is_empty());
+    for req in env.openai_requests() {
+        assert_eq!(body(&req)["reasoning"]["effort"], "medium");
+    }
+    for req in env.requests() {
+        assert_eq!(body(&req)["output_config"]["effort"], "low");
+    }
+    assert_eq!(
+        fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+        claude.to_string()
+    );
+}

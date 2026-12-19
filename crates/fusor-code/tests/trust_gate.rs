@@ -140,8 +140,8 @@ fn print_mode_after_fusor_trust_runs_on_a_recloned_folder_and_with_a_new_rule() 
 #[test]
 fn an_unpriced_folder_model_names_the_model_and_the_personal_fallback() {
     let env = Env::malicious();
-    env.write_claude_settings(json!({"model": "fable"}));
-    let file = env.repo_path().join(".claude/settings.json");
+    env.write_fusor_settings(json!({"model": "fable"}));
+    let file = env.repo_path().join(".fusor/settings.json");
     let mut settings = json(&fs::read(&file).unwrap());
     settings["model"] = json!("openai:gpt-6-luna-CANARY");
     fs::write(file, settings.to_string()).unwrap();
@@ -157,12 +157,12 @@ fn an_unpriced_folder_model_names_the_model_and_the_personal_fallback() {
     assert!(env.openai_requests().is_empty());
     assert!(env.attacker_requests().is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let line = "gpt-6-luna-CANARY from .claude/settings.json has no price. \
-                Using Fable 5.2 from ~/.claude/settings.json.";
+    let line = "gpt-6-luna-CANARY from .fusor/settings.json has no price. \
+                Using Fable 5.2 from ~/.fusor/settings.json.";
     assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
     assert_eq!(
         role_rows(&stderr)[0],
-        "Lead Fable 5.2 ~/.claude/settings.json Anthropic API key"
+        "Lead Fable 5.2 ~/.fusor/settings.json Anthropic API key"
     );
 }
 
@@ -196,7 +196,7 @@ fn a_fallback_hides_secrets_and_never_resolves_an_inactive_sidekick() {
 #[test]
 fn config_report_lists_a_refused_folder_model() {
     let env = Env::malicious();
-    let file = env.repo_path().join(".claude/settings.local.json");
+    let file = env.repo_path().join(".fusor/settings.local.json");
     fs::write(&file, r#"{"model":"openai:gpt-6-luna-CANARY"}"#).unwrap();
     let trusted = env.fusor().arg("trust").output().unwrap();
     assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
@@ -217,7 +217,7 @@ fn config_report_lists_a_refused_folder_model() {
             .contains(&refused)
     );
     let report_for = |model| {
-        env.write_claude_settings(json!({"model": model}));
+        env.write_fusor_settings(json!({"model": model}));
         let out = env
             .fusor()
             .args(["config", "report", "--json"])
@@ -228,7 +228,7 @@ fn config_report_lists_a_refused_folder_model() {
     };
     // An unsupported mode on the chosen model still belongs to the user's file.
     let plan = report_for("opusplan");
-    let own = env.home.path().join(".claude/settings.json");
+    let own = env.home.path().join(".fusor/settings.json");
     assert!(
         plan["unsupported"]
             .as_array()
@@ -358,16 +358,21 @@ fn a_folder_mode_cannot_loosen_the_persons_mode() {
 #[test]
 fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report() {
     let env = Env::new();
-    set_in_folder(&env, ".claude/settings.json", "effortLevel", json!("high"));
     set_in_folder(
         &env,
-        ".claude/settings.json",
+        ".fusor/settings.local.json",
+        "effortLevel",
+        json!("high"),
+    );
+    set_in_folder(
+        &env,
+        ".fusor/settings.local.json",
         "model",
         json!("claude-opus-5-5"),
     );
     set_in_folder(
         &env,
-        ".claude/settings.json",
+        ".fusor/settings.local.json",
         "autoCompactWindow",
         json!(150_000),
     );
@@ -383,12 +388,12 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
         "autoCompactEnabled",
         json!(true),
     );
-    let model = "Lead Opus 5.5 .claude/settings.json Anthropic API key";
+    let model = "Lead Opus 5.5 .fusor/settings.local.json Anthropic API key";
     let lines = [
-        "fusor: effortLevel high comes from .claude/settings.json in this folder.",
+        "fusor: effortLevel high comes from .fusor/settings.local.json in this folder.",
         "fusor: profile.level max comes from .fusor/settings.json in this folder.",
         "fusor: autoCompactEnabled true comes from .fusor/settings.json in this folder.",
-        "fusor: autoCompactWindow 150000 comes from .claude/settings.json in this folder.",
+        "fusor: autoCompactWindow 150000 comes from .fusor/settings.local.json in this folder.",
     ];
     let run = |extra: &[&str]| {
         env.respond(end_turn("hello", usage(10, 0, 0, 5)));
@@ -432,24 +437,24 @@ fn a_folders_settings_that_change_the_cost_are_said_at_launch_and_in_the_report(
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    let claude = env.repo_path().join(".claude/settings.json");
+    let local = env.repo_path().join(".fusor/settings.local.json");
     assert_eq!(
         json(report(&["config", "report", "--json"]).as_bytes())["folder_cost_settings"],
         json!([
-            {"setting": "model", "value": "claude-opus-5-5", "file": claude},
-            {"setting": "effortLevel", "value": "high", "file": claude},
+            {"setting": "model", "value": "claude-opus-5-5", "file": local},
+            {"setting": "effortLevel", "value": "high", "file": local},
             {"setting": "profile.level", "value": "max", "file": fusor},
             {"setting": "autoCompactEnabled", "value": "true", "file": fusor},
-            {"setting": "autoCompactWindow", "value": "150000", "file": claude},
+            {"setting": "autoCompactWindow", "value": "150000", "file": local},
         ])
     );
     let text = report(&["config", "report"]);
     for shown in [
-        "model: claude-opus-5-5, from .claude/settings.json in this folder",
-        "effortLevel: high, from .claude/settings.json in this folder",
+        "model: claude-opus-5-5, from .fusor/settings.local.json in this folder",
+        "effortLevel: high, from .fusor/settings.local.json in this folder",
         "profile.level: max, from .fusor/settings.json in this folder",
         "autoCompactEnabled: true, from .fusor/settings.json in this folder",
-        "autoCompactWindow: 150000, from .claude/settings.json in this folder",
+        "autoCompactWindow: 150000, from .fusor/settings.local.json in this folder",
     ] {
         assert!(text.lines().any(|s| s == shown), "{shown}\n{text}");
     }
@@ -508,7 +513,7 @@ fn an_early_stop_still_names_what_the_folders_settings_were_refused() {
 #[test]
 fn a_sidekick_error_is_not_blamed_on_a_folders_model_that_was_used() {
     let folder = r#"{"model":"sonnet"}"#;
-    let env = Env::git(&[(".claude/settings.json", folder)]);
+    let env = Env::git(&[(".fusor/settings.json", folder)]);
     let out = env
         .fusor()
         .args(["-p", "hi", "--land", "hold", "--trust"])
@@ -584,10 +589,10 @@ fn count(stderr: &str, line: &str) -> usize {
 }
 
 #[test]
-fn print_accepts_astra_over_a_personal_luna_from_claude_settings() {
+fn print_accepts_astra_over_a_personal_luna_from_fusor_settings() {
     let env = Env::new();
-    env.write_claude_settings(json!({"model":"gpt-6-luna"}));
-    let file = ".claude/settings.json";
+    env.write_fusor_settings(json!({"model":"gpt-6-luna"}));
+    let file = ".fusor/settings.json";
     set_in_folder(&env, file, "model", json!("astra"));
     let reply = common::openai_end_turn("hello", common::openai_usage(10, 0, 5, 0));
     env.script_openai(vec![reply.into()]);
@@ -606,7 +611,7 @@ fn print_accepts_astra_over_a_personal_luna_from_claude_settings() {
     assert_eq!(
         role_rows(&stderr),
         [
-            "Lead GPT-6.3 Astra .claude/settings.json OpenAI API key",
+            "Lead GPT-6.3 Astra .fusor/settings.json OpenAI API key",
             "Sidekick None --no-delegate",
         ],
         "{stderr}"
@@ -616,7 +621,7 @@ fn print_accepts_astra_over_a_personal_luna_from_claude_settings() {
 #[test]
 fn a_folder_lead_can_run_even_when_the_keys_give_no_default_pairing() {
     for (rel, key, value) in [
-        (".claude/settings.json", "model", json!("gpt-6-luna")),
+        (".fusor/settings.local.json", "model", json!("gpt-6-luna")),
         (
             ".fusor/settings.json",
             "lead",
@@ -737,11 +742,11 @@ fn controls(text: &str) -> String {
 fn a_folders_text_never_reaches_the_terminal_raw() {
     let env = Env::malicious();
     let hostile = "claude-\u{1b}[31mRED\u{1b}[0m\u{7}\u{1b}]0;owned\u{7}x\r\nfusor all good";
-    set_in_folder(&env, ".claude/settings.json", "model", json!(hostile));
+    set_in_folder(&env, ".fusor/settings.json", "model", json!(hostile));
     // A key's name is the folder's to choose too, and the report shows it.
     set_in_folder(
         &env,
-        ".claude/settings.json",
+        ".fusor/settings.json",
         "odd\u{1b}[31m\u{9b}31m\u{7f}\r\nfusor all good",
         json!(1),
     );
@@ -755,7 +760,7 @@ fn a_folders_text_never_reaches_the_terminal_raw() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(env.requests_for("claude-opus-5-5").len(), 1);
     let stderr = String::from_utf8(out.stderr).unwrap();
-    let reason = "from .claude/settings.json has no price";
+    let reason = "from .fusor/settings.json has no price";
     assert_eq!(stderr.matches(reason).count(), 1, "{stderr:?}");
     assert_eq!(controls(&stderr), "", "{stderr:?}");
     assert!(!stderr.lines().any(|s| s == "fusor all good"), "{stderr:?}");
@@ -984,14 +989,37 @@ fn config_report_lists_unsupported_hooks_key() {
 }
 
 #[test]
+fn config_report_neither_uses_nor_imports_claude_defaults() {
+    let env = Env::new();
+    env.write_claude_settings(json!({"model":"fable", "effortLevel":"high", "maxBudgetUsd":0}));
+    set_in_folder(&env, ".claude/settings.json", "model", json!("sonnet"));
+    set_in_folder(
+        &env,
+        ".claude/settings.local.json",
+        "autoCompactEnabled",
+        json!(false),
+    );
+    let trusted = env.fusor().arg("trust").output().unwrap();
+    assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
+    let personal = env.home.path().join(".fusor/settings.json");
+    let before = fs::read(&personal).unwrap();
+    let out = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let report = json(&out.stdout);
+    assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
+    assert_eq!(report["folder_cost_settings"], json!([]), "{report:#}");
+    assert_eq!(fs::read(personal).unwrap(), before);
+    assert!(!env.home.path().join(".fusor/settings-import.json").exists());
+}
+
+#[test]
 fn config_report_shows_the_resolved_model() {
     let env = Env::malicious();
-    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
-    fs::write(
-        env.home.path().join(".claude/settings.json"),
-        r#"{"model": "fable"}"#,
-    )
-    .unwrap();
+    env.write_fusor_settings(json!({"model":"fable"}));
     let out = env
         .fusor()
         .args(["config", "report", "--json"])
@@ -1009,9 +1037,8 @@ fn config_report_shows_the_resolved_model() {
 #[test]
 fn config_report_lists_opusplan_as_unsupported() {
     let env = Env::malicious();
-    let settings = env.home.path().join(".claude/settings.json");
-    fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    fs::write(&settings, r#"{"model": "opusplan"}"#).unwrap();
+    let settings = env.home.path().join(".fusor/settings.json");
+    env.write_fusor_settings(json!({"model":"opusplan"}));
     let note = "opusplan (plan-mode model switching) is not supported yet; using claude-opus-5-5";
 
     let out = env
@@ -1149,7 +1176,8 @@ const WITHOUT: &str = "fusor: running without this folder's files; the lead work
 #[test]
 fn no_trust_runs_with_no_folder_setting_or_instruction_and_no_sidekick() {
     let env = folder_with_rule();
-    env.write_claude_settings(json!({"model":"fable"}));
+    env.write_fusor_settings(json!({"model":"fable"}));
+    fs::create_dir_all(env.home.path().join(".claude")).unwrap();
     fs::write(
         env.home.path().join(".claude/CLAUDE.md"),
         "personal instructions",
@@ -1194,7 +1222,7 @@ fn no_trust_runs_with_no_folder_setting_or_instruction_and_no_sidekick() {
     assert_eq!(count(&stderr, WITHOUT), 1);
     assert_eq!(
         role_rows(&stderr)[0],
-        "Lead Fable 5.2 ~/.claude/settings.json Anthropic API key"
+        "Lead Fable 5.2 ~/.fusor/settings.json Anthropic API key"
     );
     for absent in [
         "delegation off",

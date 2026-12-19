@@ -663,7 +663,7 @@ fn check_credentials(io: &mut impl Prompts, launch: &crate::Launch) -> Result<()
     Ok(())
 }
 
-async fn enter_keys(
+pub(crate) async fn enter_keys(
     io: &mut impl Prompts,
     launch: &crate::Launch,
     settings: &MergedSettings,
@@ -731,7 +731,7 @@ pub(crate) struct Interactive<'a> {
 }
 
 impl Interactive<'_> {
-    fn check_folder(
+    pub(crate) fn check_folder(
         &self,
         model: &ModelRef,
         available: &BTreeSet<ProviderId>,
@@ -1127,14 +1127,21 @@ mod tests {
             assert_eq!(c.today, "missing openai");
             assert_eq!(c.source, None);
 
-            let claude = ".claude/settings.json";
-            let Plan::Cannot(c) = with_keys(&[], claude, json!({"model": "fable"}), delegate)
-            else {
+            let Plan::Cannot(c) = with_keys(&[], SAVED, json!({"model": "fable"}), delegate) else {
                 panic!("the Anthropic key is missing");
             };
             assert_eq!((c.which, c.why), (Which::Lead, Why::NoKey(Anthropic)));
             assert_eq!(c.today, "missing anthropic");
-            assert!(c.source.unwrap().ends_with(claude));
+            assert_eq!(c.source, None);
+            assert!(matches!(
+                with_keys(
+                    &[],
+                    ".claude/settings.json",
+                    json!({"model": "fable"}),
+                    delegate
+                ),
+                Plan::NoKey
+            ));
 
             let saved = json!({"lead": {"model": "unknown:x"}});
             assert!(matches!(
@@ -1167,13 +1174,12 @@ mod tests {
         assert_eq!(c.today, "missing openai");
 
         // A missing lead key also takes precedence over the lack of a default sidekick.
-        let claude = ".claude/settings.json";
-        let Plan::Cannot(c) = with_keys(&[OpenAi], claude, json!({"model":"fable"}), true) else {
+        let Plan::Cannot(c) = with_keys(&[OpenAi], SAVED, json!({"model":"fable"}), true) else {
             panic!("missing Anthropic key");
         };
         assert_eq!(c.which, Which::Lead);
         assert_eq!(c.why, Why::NoKey(Anthropic));
-        assert!(c.source.unwrap().ends_with(claude));
+        assert_eq!(c.source, None);
     }
 
     #[test]
@@ -1602,7 +1608,7 @@ mod tests {
         for named in [false, true] {
             let mut chat = Chat::new(&[], &[KEY, "", ""]);
             if named {
-                chat.file(".claude/settings.json", json!({"model":"fable"}));
+                chat.file(SAVED, json!({"model":"fable"}));
             }
             assert!(chat.access.1.known_hits(KEY).is_empty());
             let (models, _) = chat.run().await.unwrap();
@@ -1765,7 +1771,7 @@ mod tests {
         for row in 0..2 {
             let mut chat = Chat::new(&[Anthropic], &[]);
             chat.file(SAVED, json!({"sidekick":{"model":LUNA}}));
-            chat.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
+            chat.file("repo/.fusor/settings.json", json!({"model":"sonnet"}));
             chat.io.answer = Some(Answer::Row(row));
             let (models, _) = chat.run().await.unwrap();
             let q = &chat.io.questions[0];
@@ -1777,7 +1783,7 @@ mod tests {
             );
             assert_eq!(q.rows[1].label, "Use Sonnet 5.5 alone for this session");
             assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
-            assert_eq!(models.lead_source.folder(), Some(".claude/settings.json"));
+            assert_eq!(models.lead_source.folder(), Some(".fusor/settings.json"));
             assert_eq!(
                 models.sidekick.map(|m| m.model),
                 (row == 0).then(|| "claude-haiku-5-5".into())
@@ -1845,16 +1851,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_model_from_the_claude_settings_file_is_named_as_such() {
+    async fn the_launch_question_ignores_claude_models_outside_the_import() {
         let chat = Chat::new(&[OpenAi], &[]);
         chat.file(".claude/settings.json", json!({"model":"fable"}));
         chat.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
         let q = chat.question().await;
         assert_eq!(
             q.text,
-            [
-                "The model in ~/.claude/settings.json is Fable 5.2 (anthropic:claude-fable-5-2), but no Anthropic key was found."
-            ]
+            ["With an OpenAI key alone, no default fusion can run."]
         );
     }
 
@@ -2218,11 +2222,11 @@ mod tests {
     #[tokio::test]
     async fn a_folder_can_replace_luna_when_the_plan_lists_astra() {
         let mut chat = on_plan(&[], signed_in(), &[SIDEKICK, "gpt-6.3-astra"]);
-        chat.file(".claude/settings.json", json!({"model":LUNA}));
-        chat.file("repo/.claude/settings.json", json!({"model":"astra"}));
+        chat.file(SAVED, json!({"model":LUNA}));
+        chat.file("repo/.fusor/settings.json", json!({"model":"astra"}));
         let models = chat.run().await.unwrap().0;
         assert_eq!(models.lead.model.model, "gpt-6.3-astra");
-        assert_eq!(models.lead_source.folder(), Some(".claude/settings.json"));
+        assert_eq!(models.lead_source.folder(), Some(".fusor/settings.json"));
     }
 
     #[tokio::test]
@@ -2393,13 +2397,13 @@ mod tests {
         let mut chat = on_plan(&[], signed_in(), &[SIDEKICK]);
         let prices = &mut chat.prices.as_mut().unwrap().models;
         prices.insert("openai:other".into(), prices[LUNA].clone());
-        let folder = "repo/.claude/settings.json";
-        chat.file(".claude/settings.json", json!({"model":LUNA}));
+        let folder = "repo/.fusor/settings.json";
+        chat.file(SAVED, json!({"model":LUNA}));
         chat.file(folder, json!({"model":"openai:other"}));
         let models = chat.run().await.unwrap().0;
         assert_eq!(models.lead.model, luna());
         assert_eq!(models.lead_source.folder(), None);
-        chat.file(".claude/settings.json", json!({"model":"openai:other"}));
+        chat.file(SAVED, json!({"model":"openai:other"}));
         chat.file(folder, json!({"model":LUNA}));
         assert_eq!(chat.run().await.unwrap().0.lead.model, luna());
     }

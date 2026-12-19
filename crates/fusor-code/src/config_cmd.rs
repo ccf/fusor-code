@@ -346,11 +346,18 @@ mod tests {
         let root = &paths.project_root;
         let mut store = TrustStore::load(&paths.fusor_dir, &paths.home).unwrap();
         store.remember(root, &Default::default()).unwrap();
-        fs::write(root.join(".claude/settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        fs::create_dir(root.join(".fusor")).unwrap();
+        fs::write(root.join(".fusor/settings.json"), r#"{"model":"sonnet"}"#).unwrap();
+        fs::write(
+            root.join(".claude/settings.local.json"),
+            r#"{"model":"fable","permissions":{"deny":["Write"]}}"#,
+        )
+        .unwrap();
         let reads = Reads::default();
         let (trust, settings, _) = report_settings(&paths, &reads, Some(&store));
         assert!(matches!(trust, Trust::Remembered(_)));
         assert_eq!(settings.model().as_deref(), Some("sonnet"));
+        assert_eq!(settings.permissions().deny.len(), 1);
         for (_, name) in PROJECT_SETTINGS_FILES {
             assert_eq!(
                 reads

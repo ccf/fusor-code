@@ -302,7 +302,13 @@ fn eval_alias_overrides_follow_user_settings_then_process_env() {
     fs::create_dir_all(h.path("claude")).unwrap();
     fs::write(
         h.path("claude/settings.json"),
-        r#"{"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-fable-5-1"}}"#,
+        r#"{"env": {"ANTHROPIC_DEFAULT_FABLE_MODEL": "claude-opus-5-5"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(h.path("fusor-home")).unwrap();
+    fs::write(
+        h.path("fusor-home/settings.json"),
+        r#"{"modelAliases":{"fable":"claude-fable-5-1"}}"#,
     )
     .unwrap();
     h.run(

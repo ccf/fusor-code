@@ -1163,6 +1163,7 @@ async fn delegating_with(
     let l = TuiLaunch {
         deps,
         cfg,
+        model_aliases: Default::default(),
         plan_hooks: None,
         key_before: false,
         providers: crate::tests::no_providers(),
