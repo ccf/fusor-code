@@ -391,6 +391,113 @@ fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal(
 }
 
 #[test]
+fn the_claude_preview_can_be_cancelled_then_confirmed_on_the_next_launch() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    trust_project(&home);
+    let settings = home.path().join(".fusor/settings.json");
+    let state = home.path().join(".fusor/settings-import.json");
+    let before = r#"{"launchBanner":"off","sidekick":{"model":"haiku"}}"#;
+    fs::write(&settings, before).unwrap();
+    let source = home.path().join(".claude/settings.json");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let original = r#"{"model":"sonnet", "effortLevel":"high", "autoCompactWindow":180000}"#;
+    fs::write(&source, original).unwrap();
+    for cancel in [true, false] {
+        let mut rig = Rig::bare_fresh(
+            home.clone(),
+            &project,
+            &[],
+            &[KEY, NO_PAUSE, NO_BURST],
+            "Save these defaults",
+        );
+        rig.assert_no_chat();
+        for text in [
+            "From ~/.claude/settings.json",
+            "Save in ~/.fusor/settings.json",
+            "model",
+            "sonnet",
+            "lead.model",
+            "anthropic:claude-sonnet-5-5",
+            "effortLevel",
+            "pairEffort",
+            "high",
+            "autoCompactWindow",
+            "180000",
+        ] {
+            rig.see(text);
+        }
+        assert_eq!(fs::read(&settings).unwrap(), before.as_bytes());
+        assert!(!state.exists());
+        if cancel {
+            rig.send("\x1b");
+            rig.wait_for_exit(2);
+            assert_eq!(fs::read(&settings).unwrap(), before.as_bytes());
+            assert!(!state.exists());
+        } else {
+            rig.send("1");
+            rig.see("❯ 1. Save these defaults");
+            rig.send("\r");
+            rig.see("Ready · Lead: Sonnet 5.5");
+            rig.quit();
+            let saved = settings_value(&rig);
+            assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5");
+            assert_eq!(saved["sidekick"]["model"], "haiku");
+            assert_eq!(saved["pairEffort"], "high");
+            assert_eq!(saved["autoCompactWindow"], 180000);
+            assert!(state.is_file());
+        }
+        assert_eq!(fs::read(&source).unwrap(), original.as_bytes());
+    }
+}
+
+#[test]
+fn an_upgrade_names_the_old_lead_and_lead_only_effort_once_in_chat() {
+    let home = Rig::home(false, vec![reply("first answer")]);
+    let project = home.path().join("project");
+    let settings = home.path().join(".fusor/settings.json");
+    fs::write(
+        &settings,
+        r#"{"launchBanner":"off","sidekick":{"model":"haiku"}}"#,
+    )
+    .unwrap();
+    // Leave the previous session in place, without any record of an import.
+    let mut old = Rig::bare_fresh(home.clone(), &project, &CHAT, &[KEY], READY);
+    old.send("hello\r");
+    old.see("first answer");
+    old.quit();
+    let state = home.path().join(".fusor/settings-import.json");
+    if state.exists() {
+        fs::remove_file(&state).unwrap();
+    }
+    let source = home.path().join(".claude/settings.json");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    let original = r#"{"model": "sonnet", "effortLevel": "high"}"#;
+    fs::write(&source, original).unwrap();
+    let mut rig = repository_chat(&home, &[], &[KEY]);
+    rig.see("Your lead was Sonnet 5.5 from ~/.claude/settings.json (model).");
+    rig.see("Your lead effort was high from ~/.claude/settings.json (effortLevel).");
+    rig.see("Saved lead.model and effortLevel in ~/.fusor/settings.json.");
+    rig.see("Ready · Lead: Sonnet 5.5");
+    let saved = settings_value(&rig);
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5");
+    assert_eq!(saved["effortLevel"], "high");
+    assert!(saved.get("pairEffort").is_none());
+    assert_eq!(fs::read(&source).unwrap(), original.as_bytes());
+    rig.quit();
+
+    let changed = r#"{"model":"haiku","permissions":{"defaultMode":"plan"}}"#;
+    fs::write(&source, changed).unwrap();
+    let mut again = repository_chat(&home, &[], &[KEY]);
+    again.see("Ready · Lead: Sonnet 5.5");
+    again.assert_mode("plan");
+    assert!(!again.screen().contains("Your lead was"));
+    assert_eq!(settings_value(&again), saved);
+    assert_eq!(fs::read(source).unwrap(), changed.as_bytes());
+    again.quit();
+}
+
+#[test]
 fn a_bare_fusor_with_no_key_asks_for_one_then_opens_the_chat_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project");
@@ -2111,9 +2218,8 @@ fn settings_value(rig: &Rig) -> Value {
 
 // A folder with rules meets the same steps after a deliberate Yes as an ordinary folder
 // does after Enter: the trust question (with its rules shown), then the defaults
-// question. The folder's accepted settings name a model too. It runs this session and is
-// never a row of the defaults question, whose pairs are the person's. The accepted rule
-// is in force once the chat opens.
+// question. A model in a fresh checkout's Claude file has no effect on the defaults
+// or the running session. The accepted rule is in force once the chat opens.
 #[test]
 fn a_folder_with_rules_answered_yes_meets_the_defaults_question_with_only_the_persons_pairs() {
     let home = Rig::home(false, ask());
@@ -2153,17 +2259,12 @@ fn a_folder_with_rules_answered_yes_meets_the_defaults_question_with_only_the_pe
         "{screen}"
     );
     assert_eq!(rows[1], "2. Not now", "{screen}");
-    assert!(
-        screen.contains(
-            "This folder's model (.claude/settings.json) runs this session and is not offered \
-             as a default."
-        ),
-        "{screen}"
-    );
+    assert!(!screen.contains("This folder's model"), "{screen}");
     rig.send("\x1b");
     rig.see(READY);
     assert_eq!(rig.output.matches(NOT_NOW).count(), 1, "{}", rig.output);
     assert_eq!(settings_bytes(&rig), before);
+    rig.assert_launch_row("Lead Opus 5.5 built-in default Anthropic API key");
     // The rule the person accepted approves the command with no question.
     rig.send("make it\r");
     rig.see("finished the tool");

@@ -151,12 +151,14 @@ directory and its subfolders on future runs without checking for new rules.
   it until you restart and accept it. This holds even when you approve a model's
   edit to that file. The rule stays out of force and `/clear` stops with exit 2.
 - **Trust lets a project choose where code goes.** A change to `lead.model`,
-  `model` or `sidekick.model` can send code to a different provider or OpenRouter
-  vendor without another question. A model change can also raise costs, as can
+  `model` or `sidekick.model` in either project Fusor file can send code to
+  a different provider or OpenRouter vendor without another question.
+  A model change can also raise costs, as can
   `pairEffort`, `effortLevel`, `profile.level`, `autoCompactEnabled` and
   `autoCompactWindow`. Fusor names the source of each project choice in use at
   launch. The project cannot set provider endpoints, credentials, how you pay
-  for a provider or the session's dollar limit.
+  for a provider or the session's dollar limit. In Claude Code settings, only
+  permission rules and mode follow edits after the [one-time upgrade](docs/setup.md#upgrading).
 - `fusor trust --list` shows what is saved, and `fusor trust --forget [DIR]`
   removes the entry for DIR and for the project that holds it. Known limits of
   the trust file:

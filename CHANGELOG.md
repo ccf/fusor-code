@@ -23,24 +23,34 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- **Fusor brings Claude Code defaults across once.** On upgrade, before the first
+  request that depends on a setting, Fusor names the old value and its source,
+  saves it to `~/.fusor/settings.json` and reports what it saved. In `-p` this
+  happens without prompting and the notice goes to stderr. Folder choices stay
+  with their trusted repository. Change the lead, effort, compaction, dollar
+  cap and model aliases in Fusor from now on. Only permission rules and mode
+  follow edits to Claude Code settings. On first launch or in `fusor setup`
+  you can review the proposed defaults before saving.
+- In chat, typed commands such as `/model opus` now use `modelAliases`.
+  Your personal alias overrides the matching environment variable.
+- Fusor matches imported folder choices by the repository's full path.
+  A new worktree or a moved repository does not inherit the old path's choices.
+- Effort and the compaction window in `.fusor/settings.json` now take
+  precedence over `effortLevel` and `autoCompactWindow` in
+  `.claude/settings.local.json`.
 - **A trusted repository can now send your code to a different provider or
   OpenRouter vendor without asking again.** Both repository Fusor files can
   override personal models with `lead.model` (or `model`) and `sidekick.model`,
-  including `"none"` for a solo lead. A folder's Claude Code `model` can also
-  change destinations when it chooses the lead. This applies to scripts too,
-  even if the new model costs more. Check trusted projects before upgrading.
-- In a Fusor file, `model` now works like `lead.model`. Both take precedence
-  over a Claude Code `model`. If you have an OpenRouter key and no Anthropic
-  key, Fusor routes a bare Claude name such as `haiku` in any settings file
+  including `"none"` for a solo lead. This applies to scripts too, even if the
+  new model costs more. Check trusted projects before upgrading.
+- In a Fusor file, `model` now works like `lead.model`. If you have an OpenRouter
+  key and no Anthropic key, Fusor routes a bare Claude name such as `haiku` in settings
   through OpenRouter. The flag `--model haiku` still selects Anthropic.
 - When a repository model has no price or you lack access to it, Fusor
   explains each skipped choice and tries the next source for that role.
   After the local file it checks the shared file, then your personal choice,
   then the default if you have no personal choice. A repository cannot
   switch your plan to an API key.
-- If the model in `.claude/settings.local.json` cannot run, Fusor now tries
-  the model in `.claude/settings.json` before your personal Claude Code
-  choice. This applies even when the repository has no Fusor settings files.
 - Managed `effortLevel` and `profile.level` now outrank `--effort` and
   `--level`, respectively, in both new and resumed sessions. Managed
   `model` outranks `--model` in a new session.

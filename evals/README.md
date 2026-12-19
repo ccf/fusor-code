@@ -215,9 +215,10 @@ tools, without the key.
 `python3`, and accepts edits. It denies `git push`, publishing and network deploy tools.
 Every arm uses the same profile.
 
-`--trust` also makes Fusor load `.fusor/settings.local.json`,
+`--trust` also makes Fusor read permissions from `.fusor/settings.local.json`,
 `.claude/settings.local.json`, `.fusor/settings.json` and `.claude/settings.json`
-from the task repo, in that order.
+in the task repo, in that order. Only the two Fusor files can set models,
+effort, level or compaction in the fresh checkout.
 Each result row's `permissions_sha256` covers the profile and those four
 files, read from the repo after `setup` and just before the agent starts, so rows that
 share a hash ran under the same permission settings. The hash is the SHA-256 of five

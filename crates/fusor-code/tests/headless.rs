@@ -92,6 +92,10 @@ fn print_mode_asks_nothing() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(out.stdout, b"hello\n");
     let err = stderr_of(&out);
+    assert!(
+        !err.contains("Your lead was") && !err.contains("Saved "),
+        "{err}"
+    );
     assert!(!err.contains("How would you like to start?"), "{err}");
     assert!(!err.contains("Pick the models"), "{err}");
     assert!(
@@ -771,6 +775,66 @@ fn model_alias_in_settings_resolves_and_is_priced() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(body(&default.requests()[0])["model"], "claude-opus-5-5");
+}
+
+#[test]
+fn alias_ids_keep_colons_and_slashes_and_require_their_own_price() {
+    const OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";
+    for id in [
+        "us.anthropic.claude-opus-5-5-v1:0",
+        "custom/claude-opus-5-5",
+    ] {
+        for from_file in [true, false] {
+            let env = Env::new();
+            env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+            let mut claude = json!({"model":"opus"});
+            if from_file {
+                claude["env"] = json!({OPUS:id});
+            }
+            env.write_claude_settings(claude.clone());
+            let run = || {
+                let mut cmd = env.fusor();
+                if !from_file {
+                    cmd.env(OPUS, id);
+                }
+                cmd.args(RUN).arg("--trust").output().unwrap()
+            };
+            let full = format!("anthropic:{id}");
+            let unpriced = run();
+            assert_eq!(unpriced.status.code(), Some(2), "{unpriced:?}");
+            assert!(
+                stderr_of(&unpriced).contains(&format!("no price for model `{full}`")),
+                "{unpriced:?}"
+            );
+            assert!(env.requests().is_empty());
+
+            fs::write(
+                env.fusor_dir().join("prices.json"),
+                json!({"models": {(full.clone()): {"base": {
+                    "input":"15", "output":"75", "cache_write_5m":"18.75",
+                    "cache_write_1h":"30", "cache_read":"1.5"
+                }}}})
+                .to_string(),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let out = run();
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(body(env.requests().last().unwrap())["model"], id);
+                let saved = json_out(&fs::read(env.fusor_dir().join("settings.json")).unwrap());
+                assert_eq!(saved["lead"]["model"], full);
+                if from_file {
+                    assert_eq!(saved["modelAliases"]["opus"], id);
+                } else {
+                    assert!(saved.get("modelAliases").is_none());
+                }
+            }
+            assert_eq!(
+                fs::read_to_string(env.home.path().join(".claude/settings.json")).unwrap(),
+                claude.to_string()
+            );
+        }
+    }
 }
 
 #[test]
@@ -2154,10 +2218,10 @@ fn the_1m_flag_survives_a_provider_prefix() {
         "{out:?}"
     );
     assert_eq!(body(&env.requests()[0])["model"], "claude-opus-5-5");
-    // `config report` says so too.
-    env.write_claude_settings(json!({
+    // `config report` uses the saved alias with a Fusor model.
+    env.write_fusor_settings(json!({
         "model": "anthropic:opus",
-        "env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5[1m]"},
+        "modelAliases": {"opus": "claude-opus-5-5[1m]"},
     }));
     let out = env
         .fusor()
@@ -2336,5 +2400,127 @@ fn a_key_run_keeps_its_bytes() {
             assert_eq!(result.iter().filter(|&&b| b == b'\n').count(), 1);
         }
         key_runs::check(&env, &out, format);
+    }
+}
+
+#[test]
+fn print_carries_over_each_unmasked_setting_once_and_only_permissions_stay_live() {
+    let env = Env::new();
+    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+    env.write_claude_settings(json!({
+        "model":"sonnet[1m]", "effortLevel":"high", "autoCompactEnabled":false,
+        "autoCompactWindow":180000, "maxBudgetUsd":8,
+        "env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-haiku-5-5","OTHER":"private"},
+        "permissions":{"defaultMode":"plan"}
+    }));
+    let original = env.home.path().join(".claude/settings.json");
+    let bytes = fs::read(&original).unwrap();
+    let file = env.fusor_dir().join("settings.json");
+    let read = || json_out(&fs::read(&file).unwrap());
+    let run = |args: &[&str]| {
+        let out = env
+            .fusor()
+            .args(RUN)
+            .arg("--trust")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"hello\n");
+        stderr_of(&out)
+    };
+    let first = run(&[
+        "--model",
+        "haiku",
+        "--effort",
+        "low",
+        "--max-budget-usd",
+        "3",
+    ]);
+    assert!(!first.contains("Your lead was"), "{first}");
+    let saved = read();
+    assert_eq!(saved["autoCompactEnabled"], false);
+    assert_eq!(saved["autoCompactWindow"], 180000);
+    assert_eq!(saved["modelAliases"], json!({"opus":"claude-haiku-5-5"}));
+    for key in [
+        "lead",
+        "sidekick",
+        "effortLevel",
+        "pairEffort",
+        "env",
+        "permissions",
+        "maxBudgetUsd",
+    ] {
+        assert!(saved.get(key).is_none(), "{saved}");
+    }
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+    let next = run(&[]);
+    for text in [
+        "Your lead was",
+        "~/.claude/settings.json (model)",
+        "Your lead effort was high",
+        "Saved lead.model",
+        "1M context was asked for",
+    ] {
+        assert!(next.contains(text), "{next}");
+    }
+    let mut saved = read();
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5[1m]");
+    assert_eq!(saved["maxBudgetUsd"], 8);
+    assert_eq!(saved["effortLevel"], "high");
+    assert!(saved.get("pairEffort").is_none());
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+    env.write_claude_settings(
+        json!({"model":"haiku", "effortLevel":"low", "maxBudgetUsd":0,
+        "permissions":{"defaultMode":"dontAsk", "deny":["Read"]}}),
+    );
+    let edited = fs::read(&original).unwrap();
+    let again = run(&[]);
+    assert!(!again.contains("Your lead was"), "{again}");
+    assert_eq!(
+        body(env.requests().last().unwrap())["model"],
+        "claude-sonnet-5-5"
+    );
+    let vars = [("HOME".into(), env.home.path().display().to_string())].into();
+    let fs = fusor_config::StdFs::new(&vars);
+    let paths = fusor_config::ConfigPaths::from_env(&vars, &env.repo_path(), &fs);
+    let (settings, _) =
+        fusor_config::load_settings(&paths, &fs, fusor_config::TrustState::Trusted, None);
+    assert_eq!(
+        settings.permissions().default_mode.as_deref(),
+        Some("dontAsk")
+    );
+    assert_eq!(settings.permissions().deny[0].0, "Read");
+    saved.as_object_mut().unwrap().remove("lead");
+    fs::write(&file, saved.to_string()).unwrap();
+    run(&[]);
+    assert_eq!(
+        body(env.requests().last().unwrap())["model"],
+        "claude-opus-5-5"
+    );
+    assert_eq!(read(), saved);
+    assert_eq!(fs::read(original).unwrap(), edited);
+}
+
+#[test]
+fn print_an_invalid_claude_cap_stops_before_a_request_and_zero_is_saved_alone() {
+    let env = Env::new();
+    for value in [json!(-1), json!("bad"), json!(0)] {
+        env.write_claude_settings(json!({"maxBudgetUsd":value}));
+        let source = env.home.path().join(".claude/settings.json");
+        let bytes = fs::read(&source).unwrap();
+        let out = env.fusor().args(RUN).arg("--trust").output().unwrap();
+        let err = stderr_of(&out);
+        let saved = json_out(&fs::read(env.fusor_dir().join("settings.json")).unwrap());
+        if value == 0 {
+            assert_eq!(saved["maxBudgetUsd"], 0);
+            assert!(err.contains("Saved maxBudgetUsd"), "{err}");
+        } else {
+            assert_eq!(out.status.code(), Some(2));
+            assert!(err.contains("invalid maxBudgetUsd"), "{err}");
+            assert!(saved.get("maxBudgetUsd").is_none());
+        }
+        assert!(env.requests().is_empty());
+        assert_eq!(fs::read(source).unwrap(), bytes);
     }
 }

@@ -37,6 +37,7 @@ use crate::Rule;
 use crate::settings::{REPO_ALLOWED_MODES, TrustState};
 
 const TRUST_FILE: &str = "trust.json";
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 const MAX_RULES: usize = 200;
 const MAX_RULE_BYTES: usize = 16 * 1024;
@@ -88,10 +89,9 @@ impl fmt::Display for TrustError {
             ),
             Self::Busy { path, waited } => write!(
                 f,
-                "waited {} seconds for the lock on {p}: another fusor may be writing, so try \
-                 again; if none is running, remove {p}",
-                waited.as_secs_f64(),
-                p = path.display()
+                "{}, so try again; if none is running, remove {}",
+                busy_message(path, *waited),
+                path.display()
             ),
             Self::InsecureLock { path, reason } => write!(
                 f,
@@ -237,7 +237,7 @@ impl TrustStore {
             file,
             home,
             contents,
-            lock_wait: Duration::from_secs(5),
+            lock_wait: LOCK_WAIT,
         })
     }
 
@@ -637,18 +637,56 @@ fn lock_within(dir: &Path, wait: Duration, euid: u32) -> Result<Lock, TrustError
         .map_err(io_err(&path))?;
     // On the handle, so it is the file that gets locked.
     check_lock(&path, &file.metadata().map_err(io_err(&path))?, euid)?;
+    match try_within(wait, || file.try_lock()) {
+        Ok(()) => Ok(Lock(file)),
+        Err(TryLockError::Error(e)) => Err(io_err(&path)(e)),
+        Err(TryLockError::WouldBlock) => Err(TrustError::Busy { path, waited: wait }),
+    }
+}
+
+fn busy_message(path: &Path, waited: Duration) -> String {
+    format!(
+        "waited {} seconds for the lock on {}: another fusor may be writing",
+        waited.as_secs_f64(),
+        path.display()
+    )
+}
+
+/// Hold a shared lock on the opened Fusor home while reading both settings files.
+pub fn lock_settings_shared(dir: &File, path: &Path) -> io::Result<()> {
+    settings_lock(path, || dir.try_lock_shared())
+}
+
+/// Hold the exclusive directory lock across both settings file replacements.
+pub fn lock_settings_exclusive(dir: &File, path: &Path) -> io::Result<()> {
+    settings_lock(path, || dir.try_lock())
+}
+
+fn settings_lock(path: &Path, attempt: impl Fn() -> Result<(), TryLockError>) -> io::Result<()> {
+    try_within(LOCK_WAIT, attempt).map_err(|err| match err {
+        TryLockError::Error(e) => e,
+        // This handle names the directory itself. Never suggest removing it.
+        TryLockError::WouldBlock => {
+            io::Error::new(io::ErrorKind::TimedOut, busy_message(path, LOCK_WAIT))
+        }
+    })
+}
+
+fn try_within(
+    wait: Duration,
+    attempt: impl Fn() -> Result<(), TryLockError>,
+) -> Result<(), TryLockError> {
     let start = Instant::now();
     loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(Lock(file)),
-            Err(TryLockError::Error(e)) => return Err(io_err(&path)(e)),
+        match attempt() {
             Err(TryLockError::WouldBlock) => {
                 let remaining = wait.saturating_sub(start.elapsed());
                 std::thread::sleep(remaining.min(Duration::from_millis(50)));
                 if start.elapsed() >= wait {
-                    return Err(TrustError::Busy { path, waited: wait });
+                    return Err(TryLockError::WouldBlock);
                 }
             }
+            result => return result,
         }
     }
 }

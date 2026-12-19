@@ -961,11 +961,10 @@ fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
     fs::create_dir(project.join(".claude")).unwrap();
     fs::write(
         project.join(".claude/settings.json"),
-        r#"{"permissions":{"defaultMode":"acceptEdits"},"model":"claude-opus-5-5"}"#,
+        r#"{"permissions":{"defaultMode":"acceptEdits"},"model":"claude-sonnet-5-5"}"#,
     )
     .unwrap();
-    // No lead is saved in this home, or the folder's `model` would not lead. So the
-    // defaults question is asked first, and it does not offer the folder's model.
+    // This new checkout contributes only permission settings from Claude Code.
     let mut rig = Rig::bare_fresh(
         home,
         &project,
@@ -981,11 +980,8 @@ fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
     let screen = rig.trimmed_screen();
     let line = "permission mode acceptEdits comes from .claude/settings.json in this folder.";
     assert_eq!(screen.matches(line).count(), 1, "{screen}");
-    rig.assert_launch_row("Lead Opus 5.5 .claude/settings.json Anthropic API key");
-    assert!(
-        !screen.contains("model claude-opus-5-5 comes from"),
-        "{screen}"
-    );
+    rig.assert_launch_row("Lead Opus 5.5 built-in default Anthropic API key");
+    assert!(!screen.contains("Sonnet"), "{screen}");
     rig.assert_mode("acceptEdits");
     rig.quit();
 }

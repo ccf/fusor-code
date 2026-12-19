@@ -2994,7 +2994,13 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             "pubpaths:&'aConfigPaths,pubhome:OpenAiSettings,",
             "pubhas_key:bool,pubscanner:Arc<Scanner>,}"
         )));
-        assert_eq!(all.matches(".open_checked(").count(), 1);
+        // Setup also verifies the proposed models against the selected
+        // plan before offering to save them. Both use the same access gate.
+        assert_eq!(all.matches(".open_checked(").count(), 2);
+        let setup = code("setup.rs");
+        assert!(
+            setup.contains("selection.open_checked(backend.as_ref(),&paths.fusor_dir,&scanner)")
+        );
         assert!(launch.contains("selection.open_checked(backend,&paths.fusor_dir,&access.1)"));
         assert!(launch.contains("selection.launch_sub().is_some()"));
         assert!(launch.contains("args.openai_auth,settings.openai_settings(),"));

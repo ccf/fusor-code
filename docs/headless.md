@@ -106,7 +106,7 @@ Other flags that matter for an unattended run:
   [default efforts](setup.md#effort-and-level) for roles with no request.
 - `--permission-mode` takes `default`, `acceptEdits`, `plan`, `dontAsk` or
   `bypassPermissions`.
-- `--settings FILE` applies a settings file over user and project settings.
+- `--settings FILE` applies a file in Fusor's format over user and project settings.
 - `--trust` trusts the project for this run only, without recording it. It
   accepts the allow rules and permission mode in `.fusor/settings.local.json`,
   `.claude/settings.local.json`, `.fusor/settings.json` and `.claude/settings.json`
@@ -196,6 +196,26 @@ A run whose turn completed keeps `subtype: success` and
 `landed` and `held` (the landings written or held, with their addresses),
 `cost_by_model`, `sidekick_usd`, `profile` and `approve_exec_config`.
 
+## Upgrading
+
+If your script relies on Claude Code settings, `-p` brings the effective
+defaults across once, without prompting. Before the first request, Fusor
+names each value and its source, saves it in `~/.fusor/settings.json`
+and reports what it saved. Both notices go to stderr. Stdout stays
+available for the answer or JSON.
+
+For example, a run with `--model opus` can still import a lead-only
+`effortLevel`, compaction settings, a dollar cap and model aliases. Fusor
+waits for a run that needs the old lead before saving it. A cap of zero
+still counts. An invalid cap stops the launch. If saving fails, Fusor
+reports the error, uses the old value for this run and retries next time.
+
+An [old repository choice](setup.md#upgrading) stays specific to that
+trusted repository. A new checkout gets only permission rules and mode
+from its Claude Code settings. After the import, only `permissions.allow`,
+`permissions.ask`, `permissions.deny` and `permissions.defaultMode` follow
+edits to Claude Code settings files. Fusor never writes to those files.
+
 ## ChatGPT plan access
 
 After you sign in at the `fusor` start screen or with `fusor login`,
@@ -219,7 +239,8 @@ Fusor uses your plan's allowance, and your credits if you allowed that in ChatGP
 ```
 
 With a dollar budget, even zero, the notice is two lines.
-`--max-budget-usd` takes precedence over `maxBudgetUsd`.
+Managed `maxBudgetUsd` takes precedence over `--max-budget-usd`, then
+`--settings`, then your personal `maxBudgetUsd`.
 
 ```text
 Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.

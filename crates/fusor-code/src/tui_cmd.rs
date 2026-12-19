@@ -370,6 +370,7 @@ async fn chat(
     let tui = TuiLaunch {
         deps: launch.deps,
         cfg: launch.cfg,
+        model_aliases: launch.model_aliases,
         providers: launch.providers,
         plan_hooks,
         key_before: *key_before,

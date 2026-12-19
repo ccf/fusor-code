@@ -42,62 +42,118 @@ pub(crate) fn write_models(
     lead: Option<&ModelRef>,
     sidekick: Option<&ModelRef>,
 ) -> Result<(), NotSaved> {
-    let path = fusor_dir.join("settings.json");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(fusor_dir)
-        .map_err(|e| NotSaved::Io(path.clone(), e))?;
-    // A linked file is written through the link, whatever it names: the rename below
-    // replaces the link's target, never the link. A link that names nothing resolves to
-    // itself, so the new file takes its place.
-    let file = fs::canonicalize(&path).unwrap_or(path);
-    let failed = |e| NotSaved::Io(file.clone(), e);
-    // The config reader, which refuses a stored login file.
-    let env = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"]
-        .into_iter()
-        .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
-        .collect();
-    let reader = StdFs::new(&env);
-    let (mut doc, mode) = match reader.read(&file) {
-        Ok(bytes) => {
-            let Ok(Value::Object(doc)) = serde_json::from_slice(&bytes) else {
-                return Err(NotSaved::NotAnObject(file));
-            };
-            (
-                doc,
-                fs::metadata(&file).map_err(failed)?.permissions().mode() & 0o777,
-            )
+    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".claude")
+        });
+    SettingsLock::acquire(fusor_dir)?.update_settings(&claude_dir, |doc, file| {
+        for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
+            let Some(model) = model else { continue };
+            let entry = doc.entry(key).or_insert_with(|| json!({}));
+            // Something else under that name is the person's own text. It is not replaced.
+            if !entry.is_object() {
+                return Err(NotSaved::KeyNotAnObject(file.to_owned(), key));
+            }
+            entry["model"] = json!(model.to_string());
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (Default::default(), 0o600),
-        Err(e) => return Err(failed(e)),
-    };
-    for (key, model) in [("lead", lead), ("sidekick", sidekick)] {
-        let Some(model) = model else { continue };
-        let entry = doc.entry(key).or_insert_with(|| json!({}));
-        // Something else under that name is the person's own text. It is not replaced.
-        if !entry.is_object() {
-            return Err(NotSaved::KeyNotAnObject(file, key));
-        }
-        entry["model"] = json!(model.to_string());
-    }
-    let mut bytes = serde_json::to_vec_pretty(&doc).expect("a map serializes");
-    bytes.push(b'\n');
-    if mode == 0o600 {
-        return credentials::write_whole(&file, &bytes, mode).map_err(failed);
-    }
-    // write_whole creates with the process umask. Restore an existing file's
-    // other permissions before the final rename, so even a failed chmod
-    // leaves the original intact. Both names are beside the resolved target.
-    let id = getrandom::u64().map_err(|e| failed(io::Error::other(e.to_string())))?;
-    let staged = file.with_file_name(format!(".settings-{id:016x}"));
-    credentials::write_whole(&staged, &bytes, 0o600).map_err(failed)?;
-    fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
-        .and_then(|()| fs::rename(&staged, &file))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&staged);
+        Ok(())
+    })
+}
+
+/// Lock the stable directory, since both JSON files are replaced by rename.
+/// Opening a fresh descriptor makes writers in this process serialize too.
+/// Never hold the lock while asking a question or checking a provider.
+pub(crate) struct SettingsLock<'a> {
+    dir: &'a Path,
+    _lock: fs::File,
+    pub reader: StdFs,
+}
+
+impl<'a> SettingsLock<'a> {
+    pub fn acquire(dir: &'a Path) -> Result<Self, NotSaved> {
+        let failed = |e| NotSaved::Io(dir.into(), e);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(failed)?;
+        let lock = fs::File::open(dir).map_err(failed)?;
+        fusor_config::lock_settings_exclusive(&lock, dir).map_err(failed)?;
+        let env = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"]
+            .into_iter()
+            .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
+            .collect();
+        Ok(Self {
+            dir,
+            _lock: lock,
+            reader: StdFs::new(&env),
         })
-        .map_err(failed)
+    }
+
+    pub fn update_settings(
+        &self,
+        claude_dir: &Path,
+        edit: impl FnOnce(&mut serde_json::Map<String, Value>, &Path) -> Result<(), NotSaved>,
+    ) -> Result<(), NotSaved> {
+        let path = self.dir.join("settings.json");
+        // The rename for a linked file replaces its target. The guard below
+        // excludes Claude files. A link that names nothing resolves to
+        // itself, so the new file takes its place.
+        let file = fs::canonicalize(&path).unwrap_or(path);
+        let failed = |e| NotSaved::Io(file.clone(), e);
+        if is_claude_path(&file, claude_dir) {
+            return Err(failed(io::Error::other(
+                "refusing to write to Claude Code's files",
+            )));
+        }
+        let (mut doc, mode) = match self.reader.read(&file) {
+            Ok(bytes) => {
+                let Ok(Value::Object(doc)) = serde_json::from_slice(&bytes) else {
+                    return Err(NotSaved::NotAnObject(file));
+                };
+                (
+                    doc,
+                    fs::metadata(&file).map_err(failed)?.permissions().mode() & 0o777,
+                )
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Default::default(), 0o600),
+            Err(e) => return Err(failed(e)),
+        };
+        let previous = doc.clone();
+        edit(&mut doc, &file)?;
+        if previous == doc {
+            return Ok(());
+        }
+        let mut bytes = serde_json::to_vec_pretty(&doc).expect("a map serializes");
+        bytes.push(b'\n');
+        if mode == 0o600 {
+            return credentials::write_whole(&file, &bytes, mode).map_err(failed);
+        }
+        // write_whole creates with the process umask. Restore an existing file's
+        // other permissions before the final rename, so even a failed chmod
+        // leaves the original intact. Both names are beside the resolved target.
+        let id = getrandom::u64().map_err(|e| failed(io::Error::other(e.to_string())))?;
+        let staged = file.with_file_name(format!(".settings-{id:016x}"));
+        credentials::write_whole(&staged, &bytes, 0o600).map_err(failed)?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(mode))
+            .and_then(|()| fs::rename(&staged, &file))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&staged);
+            })
+            .map_err(failed)
+    }
+}
+
+pub(crate) fn is_claude_path(file: &Path, claude_dir: &Path) -> bool {
+    let parent = file.parent().unwrap_or(file);
+    let resolved = fs::canonicalize(parent).unwrap_or_else(|_| parent.into());
+    resolved
+        .components()
+        .any(|c| c.as_os_str().eq_ignore_ascii_case(".claude"))
+        || resolved.starts_with(fs::canonicalize(claude_dir).unwrap_or_else(|_| claude_dir.into()))
+        || fs::canonicalize(claude_dir.join("settings.json")).is_ok_and(|p| p == file)
 }
 
 /// Everything needed for a choice, including the warning, comes from this row.
@@ -302,6 +358,9 @@ pub(crate) async fn ask_defaults(
             "Not saved: {key} in {path} is not an object. Fix or remove it, and Fusor will ask \
              again next time."
         ),
+        Err(NotSaved::Io(_, e)) if e.kind() == io::ErrorKind::TimedOut => {
+            format!("Not saved: {e}. Fusor will ask again next time.")
+        }
         Err(NotSaved::Io(_, e)) => {
             format!("Not saved: {path}: {e}. Fusor will ask again next time.")
         }
@@ -347,6 +406,80 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::{NotSaved, write_pairing};
+
+    #[test]
+    fn a_busy_settings_directory_times_out_and_preserves_the_file() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let file = home.join("settings.json");
+        let original = r#"{"maxBudgetUsd":0}"#;
+        fs::write(&file, original).unwrap();
+        let lock = fs::File::open(&home).unwrap();
+        lock.lock_shared().unwrap();
+        let (done, finished) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+            let start = Instant::now();
+            let result = write_pairing(&home, &pair.lead, &pair.sidekick);
+            let _ = done.send((start.elapsed(), result));
+        });
+        // Release the lock even if the writer regresses to an unbounded wait.
+        let result = finished.recv_timeout(Duration::from_secs(8));
+        drop(lock);
+        writer.join().unwrap();
+        let (elapsed, result) = result.expect("the writer must time out");
+        assert!(elapsed >= Duration::from_secs(5));
+        let Err(NotSaved::Io(path, e)) = result else {
+            panic!("expected a busy error, got {result:?}");
+        };
+        assert_eq!(path, dir.path());
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        let message = e.to_string();
+        assert!(
+            message.contains("waited 5 seconds for the lock on"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&dir.path().display().to_string()),
+            "{message}"
+        );
+        assert!(!message.contains("remove"), "{message}");
+        assert_eq!(fs::read_to_string(file).unwrap(), original);
+    }
+
+    #[test]
+    fn another_settings_writer_waits_for_the_same_directory_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let lock = fs::File::open(&home).unwrap();
+        lock.lock().unwrap();
+        let (ready, start) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+            ready.send(()).unwrap();
+            write_pairing(&home, &pair.lead, &pair.sidekick).unwrap();
+            done.send(()).unwrap();
+        });
+        start.recv().unwrap();
+        assert_eq!(
+            finished.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        let file = dir.path().join("settings.json");
+        fs::write(&file, r#"{"maxBudgetUsd":0}"#).unwrap();
+        drop(lock);
+        writer.join().unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        assert_eq!(saved["maxBudgetUsd"], 0);
+        assert!(saved["lead"]["model"].is_string());
+    }
 
     #[test]
     fn a_new_settings_file_is_0600_and_an_existing_one_keeps_its_mode() {
@@ -721,15 +854,14 @@ mod tests {
     #[tokio::test]
     async fn the_recommended_pair_is_first_and_the_mark_is_on_the_pair_in_use() {
         let mut chat = Chat::new(&[Anthropic, OpenAi]);
-        chat.file(CLAUDE, json!({"model":"fable"}));
-        chat.file(SETTINGS, json!({"sidekick":{"model":HAIKU}}));
+        chat.file(SETTINGS, json!({"lead":{"model":FABLE}}));
         chat.run([Esc]).await.unwrap();
         let q = chat.io.questions.pop().unwrap();
         assert_eq!(q.marked, Some(2));
         assert_eq!(q.rows.len(), 4);
         assert!(q.rows[0].label.starts_with("Opus 5.5 ✦ GPT-6 Luna"));
         assert!(q.rows[0].label.ends_with("recommended"));
-        assert!(q.rows[2].label.starts_with("Fable 5.2 ✦ Haiku 5.5"));
+        assert!(q.rows[2].label.starts_with("Fable 5.2 ✦ GPT-6 Luna"));
         assert!(q.rows[2].label.ends_with("in use"));
     }
 
@@ -798,8 +930,7 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
     #[tokio::test]
     async fn a_pick_within_the_same_destinations_asks_nothing_more() {
         let mut chat = Chat::new(&[Anthropic, OpenAi]);
-        chat.file(CLAUDE, json!({"model":"fable"}));
-        chat.file(SETTINGS, json!({}));
+        chat.file(SETTINGS, json!({"lead":{"model":FABLE}}));
         chat.io.edit = Some(chat.home.path().join(SETTINGS));
         let models = chat.run([Row(1)]).await.unwrap();
         assert_eq!(chat.io.questions.len(), 1);
@@ -861,13 +992,13 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
     async fn a_model_in_the_claude_settings_file_is_not_a_default() {
         let mut chat = Chat::new(&[Anthropic, OpenAi]);
         chat.file(CLAUDE, json!({"model":"fable"}));
-        chat.run([Row(2)]).await.unwrap();
+        chat.run([Row(0)]).await.unwrap();
         let q = &chat.io.questions[0];
-        assert_eq!(q.marked, Some(2));
-        assert!(q.rows[2].label.starts_with("Fable 5.2 ✦ GPT-6 Luna"));
+        assert_eq!(q.marked, Some(0));
+        assert!(!q.rows.iter().any(|row| row.label.contains("Fable")));
         assert_eq!(
             chat.saved(),
-            json!({"lead":{"model":FABLE},"sidekick":{"model":LUNA}})
+            json!({"lead":{"model":OPUS},"sidekick":{"model":LUNA}})
         );
         assert_eq!(
             fs::read_to_string(chat.home.path().join(CLAUDE)).unwrap(),
@@ -901,24 +1032,18 @@ No row is marked. Press ↑ ↓ or 1 to 2, then Enter."
     }
 
     #[tokio::test]
-    async fn a_lead_from_a_folders_model_is_not_in_use_and_is_never_saved() {
+    async fn a_claude_folder_model_is_neither_in_use_nor_saved_as_a_default() {
         let mut chat = Chat::new(&[Anthropic, OpenAi, OpenRouter]);
-        chat.file(CLAUDE, json!({"model":"fable"}));
+        chat.file(SETTINGS, json!({"lead":{"model":FABLE}}));
         chat.file("repo/.claude/settings.json", json!({"model":"sonnet"}));
         let models = chat.run([Row(3)]).await.unwrap();
-        assert_eq!(
-            chat.io.lines[0],
-            "This folder's model (.claude/settings.json) runs this session and is not offered as a default."
-        );
         let q = chat.io.questions.pop().unwrap();
         assert_eq!(q.marked, Some(3));
         let drawn = screen(q);
         assert!(!drawn.contains("Sonnet"));
-        // The folder's model leads this session, so no pair is the one in use; the line
-        // above says so. The person's own pair keeps the mark.
-        assert!(!drawn.contains("in use"), "{drawn}");
+        assert!(drawn.contains("in use"), "{drawn}");
         assert!(drawn.contains("recommended"), "{drawn}");
-        assert_eq!(models.lead.model.model, "claude-sonnet-5-5");
+        assert_eq!(models.lead.model.to_string(), FABLE);
         assert_eq!(
             chat.saved(),
             json!({"lead":{"model":FABLE},"sidekick":{"model":LUNA}})

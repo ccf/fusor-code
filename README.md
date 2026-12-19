@@ -56,8 +56,8 @@ Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, wi
 - **Changes you can hold and undo.** The sidekick works outside your repo; you can hold or
   revert what lands.
 - **One command to start.** `fusor` offers the pairs you can run and shows their prices.
-- **Your Claude Code setup carries over.** Fusor reads your `CLAUDE.md` files, settings and
-  rules as they are.
+- **Your Claude Code setup carries over.** Fusor keeps reading your instructions
+  and permissions in place. You can [bring your defaults across once](#coming-from-claude-code).
 - **Cost per model, waste included.** `fusor stats last` shows metered costs and what
   discarded attempts cost.
 - **Continue with ChatGPT.** Sign in at first launch or with `fusor login`
@@ -252,10 +252,21 @@ numbers for your own sessions. More in [Costs and cache tiers](docs/costs.md).
 
 ## Coming from Claude Code
 
-Fusor reads settings and instructions that are already in Claude Code's format:
-`settings.json`, the `CLAUDE.md` hierarchy, `.claude/rules` and imports. Hooks, MCP servers
-and plugins are not supported yet. `fusor config report` lists what loading a project's
-configuration skipped, refused or does not support yet.
+Fusor keeps reading the `CLAUDE.md` hierarchy, `.claude/rules` and imports.
+From Claude Code settings files, only `permissions.allow`, `permissions.ask`,
+`permissions.deny` and `permissions.defaultMode` follow later edits.
+
+On first launch or in `fusor setup`, review [what to bring across](docs/setup.md#claude-code-settings)
+from `~/.claude/settings.json`. Your model becomes a suggested lead. You can also
+bring over effort, compaction, your dollar cap and four Claude model aliases.
+
+**Upgrading?** Before the first request that depends on an old choice, Fusor
+shows what it used and saves it to `~/.fusor/settings.json`. In `-p` the notice
+goes to stderr. A trusted folder's old choices stay specific to that folder.
+Make future changes in Fusor's files. Fusor leaves Claude Code's files untouched.
+
+Hooks, MCP servers and plugins are not supported yet. `fusor config report`
+lists what loading a project's configuration skipped, refused or does not support yet.
 
 ## Security
 

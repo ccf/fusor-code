@@ -28,7 +28,7 @@ mod tool_rows;
 mod transcript;
 mod tty;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -173,6 +173,8 @@ mod plan_hooks {
 pub struct TuiLaunch {
     pub deps: SessionDeps,
     pub cfg: LeadConfig,
+    /// Launch's alias overrides keyed by environment variable, for typed `/model` names.
+    pub model_aliases: BTreeMap<String, String>,
     pub providers: LeadProviders,
     pub plan_hooks: Option<PlanHooks>,
     /// The previous chat in this process ended with the API key chosen.
@@ -682,6 +684,7 @@ impl<B: Backend + Clone> Chat<B> {
         let TuiLaunch {
             mut deps,
             cfg,
+            model_aliases,
             providers,
             plan_hooks,
             key_before,
@@ -844,6 +847,7 @@ impl<B: Backend + Clone> Chat<B> {
         }
         app.ctl = Some(commands::Controls {
             model,
+            model_aliases,
             plan_provider,
             plan_hooks,
             switch: session.model_switch(),

@@ -189,7 +189,7 @@ pub(crate) struct RoleChoice {
 }
 
 impl ModelChoices<'_> {
-    fn resolve(
+    pub(crate) fn resolve(
         &self,
         role: AgentRole,
         name: Option<&str>,
@@ -208,7 +208,16 @@ impl ModelChoices<'_> {
                 .or_else(|| self.env.get(var).cloned())
         };
         let mut label = None;
-        let model = match name.map(|n| choose_ref(n, &lookup)).transpose()? {
+        // A bare Claude alias can have requested [1m] before the settings
+        // reader inferred OpenRouter. The saved reference already has its route.
+        let routed = name
+            .filter(|n| source.file().is_some() && n.starts_with("openrouter:anthropic/"))
+            .and_then(|n| n.strip_suffix("[1m]"));
+        let model = match routed
+            .or(name)
+            .map(|n| choose_ref(n, &lookup))
+            .transpose()?
+        {
             Some(Chosen::Model { mut model, one_m }) => {
                 // Infer a route only for a bare name from a settings file.
                 // A model flag or an explicit provider keeps its destination.
@@ -225,7 +234,7 @@ impl ModelChoices<'_> {
                 }
                 ResolvedModel {
                     model,
-                    one_m,
+                    one_m: one_m || routed.is_some(),
                     unsupported: None,
                 }
             }
@@ -1146,6 +1155,7 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         launch_banner: _,
         profile,
         sidekick: _,
+        model_aliases: _,
         cache_intent: _,
         compact_at: _,
         auto_compact: _,
@@ -1740,7 +1750,6 @@ mod tests {
         use super::*;
         use ProviderId::{Anthropic, OpenAi, OpenRouter};
 
-        const PROJECT: &str = "repo/.claude/settings.json";
         const SHARED: &str = "repo/.fusor/settings.json";
         const LOCAL: &str = "repo/.fusor/settings.local.json";
         const PERSONAL: &str = "home/.fusor/settings.json";
@@ -1793,8 +1802,8 @@ mod tests {
         fn with_folder_model(own: &str, folder: &str, keys: &[ProviderId]) -> (Models, Skipped) {
             choose(
                 &[
-                    ("home/.claude/settings.json", json!({"model": own})),
-                    (PROJECT, json!({"model": folder})),
+                    ("home/.fusor/settings.json", json!({"model": own})),
+                    (SHARED, json!({"model": folder})),
                 ],
                 NO_FLAGS,
                 keys,
@@ -1824,7 +1833,7 @@ mod tests {
                 check_lead(
                     with_folder_model("opus", name, &[Anthropic, OpenAi]),
                     expected,
-                    PROJECT,
+                    SHARED,
                 );
             }
         }
@@ -1842,14 +1851,14 @@ mod tests {
                     check_lead(
                         with_folder_model("openai:gpt-6-luna", name, keys),
                         &format!("openai:{id}"),
-                        PROJECT,
+                        SHARED,
                     );
                 }
             }
             check_lead(
                 with_folder_model("gpt-6-luna", "opus", &[Anthropic, OpenAi]),
                 "anthropic:claude-opus-5-5",
-                PROJECT,
+                SHARED,
             );
             check_lead(
                 choose(
@@ -1880,7 +1889,7 @@ mod tests {
                 check_lead(
                     with_folder_model("openrouter:anthropic/claude-opus-5.5", name, &[OpenRouter]),
                     expected,
-                    PROJECT,
+                    SHARED,
                 );
             }
         }
@@ -1891,13 +1900,13 @@ mod tests {
                 &[
                     (
                         PERSONAL,
-                        json!({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-haiku-5-5"}}),
+                        json!({"modelAliases": {"sonnet": "claude-haiku-5-5"}}),
                     ),
                     (
-                        "repo/.claude/settings.local.json",
+                        "repo/.fusor/settings.local.json",
                         json!({
                             "model": "sonnet",
-                            "env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-folder"}
+                            "modelAliases": {"sonnet": "claude-folder"}
                         }),
                     ),
                 ],
@@ -1909,7 +1918,7 @@ mod tests {
             check_lead(
                 result,
                 "anthropic:claude-haiku-5-5",
-                "repo/.claude/settings.local.json",
+                "repo/.fusor/settings.local.json",
             );
         }
 
@@ -1933,7 +1942,7 @@ mod tests {
                 assert!(line.contains("no OpenAI API key"), "{line}");
             }
             for keys in [&[][..], &[OpenAi]] {
-                let folder = [(PROJECT, json!({"model": "sonnet"}))];
+                let folder = [(SHARED, json!({"model": "sonnet"}))];
                 assert!(matches!(
                     choose(&folder, NO_FLAGS, keys, false),
                     Err(ModelError::NoPairing(_))
@@ -1948,14 +1957,14 @@ mod tests {
                 assert_eq!(models.lead.model.to_string(), "anthropic:claude-fable-5-2");
                 assert!(matches!(
                     models.lead_source,
-                    ModelSource::File(Scope::User, _)
+                    ModelSource::File(Scope::FusorUser, _)
                 ));
                 let [reason] = skipped.lead.as_slice() else {
                     panic!("expected one skipped lead")
                 };
                 assert!(reason.contains(name), "{reason}");
                 assert!(
-                    reason.contains("from .claude/settings.json cannot run"),
+                    reason.contains("from .fusor/settings.json cannot run"),
                     "{reason}"
                 );
             }
@@ -1967,11 +1976,11 @@ mod tests {
             assert_eq!(models.lead.model.to_string(), "anthropic:claude-fable-5-2");
             assert_eq!(
                 skipped.lead,
-                ["claude-unpriced-9 from .claude/settings.json has no price."]
+                ["claude-unpriced-9 from .fusor/settings.json has no price."]
             );
             let own = choose(
                 &[(
-                    "home/.claude/settings.json",
+                    "home/.fusor/settings.json",
                     json!({"model": "claude-unpriced-9"}),
                 )],
                 NO_FLAGS,
@@ -1982,7 +1991,7 @@ mod tests {
             check_lead(
                 own,
                 "anthropic:claude-unpriced-9",
-                "home/.claude/settings.json",
+                "home/.fusor/settings.json",
             );
         }
 
@@ -2146,7 +2155,7 @@ mod tests {
                 for own in ["fable", "openai:gpt-6-luna"] {
                     let result = with_folder_model(own, name, &[Anthropic, OpenAi]);
                     assert_eq!(result.0.lead.unsupported.is_some(), name == "opusplan");
-                    check_lead(result, "anthropic:claude-opus-5-5", PROJECT);
+                    check_lead(result, "anthropic:claude-opus-5-5", SHARED);
                 }
             }
         }

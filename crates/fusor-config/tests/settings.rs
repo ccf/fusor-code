@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use fusor_config::{
     ConfigPaths, KeyRef, LaunchBanner, NEVER_READ, ParseReport, ReadFs, RecordingFs,
-    SandboxSettings, Scope, StdFs, TrustState, load_settings,
+    SandboxSettings, Scope, StdFs, TrustState, load_settings, load_settings_with_personal,
+    read_imports, read_imports_with_rejections,
 };
 use fusor_protocol::{AgentRole, Effort};
 use serde_json::{Value, json};
@@ -107,14 +108,166 @@ fn key(file: &Path, pointer: &str) -> KeyRef {
 }
 
 #[test]
+fn import_candidates_are_bounded_by_trust_type_and_scope() {
+    let t = Tree::new();
+    let env = json!({
+        "ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-opus-5-5[1m]",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-fable-5-1",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL":"claude-sonnet-5-5",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-haiku-5-5",
+    });
+    let mut inputs = json!({
+        "model":"best", "effortLevel":"xhigh", "autoCompactEnabled":false,
+        "autoCompactWindow":180000, "maxBudgetUsd":"invalid", "env":env,
+    });
+    let personal = inputs.clone();
+    inputs["env"]["ANTHROPIC_API_KEY"] = json!("sk-ant-test-key");
+    inputs["env"]["ANTHROPIC_DEFAULT_OTHER_MODEL"] = json!("haiku");
+    inputs["hooks"] = json!({"command":"ignored"});
+    inputs["permissions"] = json!({"allow":["Read"]});
+    inputs["pairEffort"] = json!("max");
+    for path in [
+        t.user(),
+        t.fusor_user(),
+        t.local(),
+        t.project(),
+        t.fusor_project(),
+    ] {
+        write(&path, inputs.clone());
+    }
+    let fs = RecordingFs::new(std_fs());
+    let own = read_imports(&t.paths(), &fs, TrustState::Untrusted);
+    assert_eq!(own.len(), 2);
+    assert_eq!(own[&Scope::User], *personal.as_object().unwrap());
+    assert_eq!(
+        own[&Scope::FusorUser],
+        *json!({"env":env}).as_object().unwrap()
+    );
+    assert!(fs.touched().iter().all(|p| !p.starts_with(&t.repo)));
+    let all = read_imports(&t.paths(), &fs, TrustState::Trusted);
+    assert_eq!(all.len(), 4);
+    for scope in [Scope::Local, Scope::Project] {
+        assert_eq!(
+            all[&scope],
+            *json!({
+                "model":"best", "effortLevel":"xhigh",
+                "autoCompactEnabled":false, "autoCompactWindow":180000
+            })
+            .as_object()
+            .unwrap()
+        );
+    }
+    let invalid = json!({
+        "model":true, "effortLevel":0, "autoCompactEnabled":"no",
+        "autoCompactWindow":"big", "env":{
+            "ANTHROPIC_DEFAULT_OPUS_MODEL":2,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-nested"},
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude invalid",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL":"claude-\ninvalid"
+        }
+    });
+    for f in [t.user(), t.fusor_user(), t.local(), t.project()] {
+        write(&f, invalid.clone());
+    }
+    assert!(read_imports(&t.paths(), &fs, TrustState::Trusted).is_empty());
+}
+
+#[test]
+fn alias_ids_keep_colons_and_slashes_in_imports_and_personal_settings() {
+    const OPUS: &str = "ANTHROPIC_DEFAULT_OPUS_MODEL";
+    let t = Tree::new();
+    for id in [
+        "us.anthropic.claude-opus-5-5-v1:0",
+        "custom/claude-opus-5-5",
+    ] {
+        write(&t.user(), json!({"env":{OPUS:id}}));
+        write(
+            &t.fusor_user(),
+            json!({"env":{OPUS:id},"modelAliases":{"opus":id}}),
+        );
+        let imports = read_imports(&t.paths(), &std_fs(), TrustState::Untrusted);
+        for scope in [Scope::User, Scope::FusorUser] {
+            assert_eq!(imports[&scope]["env"][OPUS], id);
+        }
+        let (settings, report) = load(&t, None);
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(settings.user_env(OPUS).as_deref(), Some(id));
+    }
+}
+
+#[test]
+fn rejected_aliases_name_only_nonempty_personal_overrides_that_could_change_a_model() {
+    let t = Tree::new();
+    let env = json!({"env":{
+        "ANTHROPIC_DEFAULT_OPUS_MODEL":"bad id",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL":"bad\u{1b}id",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL":"",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL":false,
+        "OTHER":"unrelated setting"
+    }});
+    for path in [t.fusor_user(), t.user(), t.project(), t.local()] {
+        write(&path, env.clone());
+    }
+    let (imports, refused) =
+        read_imports_with_rejections(&t.paths(), &std_fs(), TrustState::Trusted);
+    assert!(imports.is_empty());
+    assert_eq!(refused.len(), 4);
+    for scope in [Scope::FusorUser, Scope::User] {
+        for var in [
+            "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        ] {
+            assert!(refused.contains(&(scope, var.into())));
+        }
+    }
+}
+
+#[test]
+fn transient_defaults_match_a_save_and_keep_unreadable_auth_closed() {
+    let t = Tree::new();
+    let proposal = json!({
+        "modelAliases":{"opus":"claude-opus-5-5"},
+        "lead":{"model":"opus"}, "autoCompactEnabled":false, "pairEffort":"high",
+        "importedFolders":{(t.repo.to_str().unwrap()):{"effortLevel":"low"}}
+    });
+    write(&t.fusor_project(), json!({"autoCompactEnabled":true}));
+    write(
+        &t.user(),
+        json!({"permissions":{"ask":["Edit"]},"effortLevel":"medium"}),
+    );
+    let transient = || {
+        load_settings_with_personal(
+            &t.paths(),
+            &std_fs(),
+            TrustState::Trusted,
+            None,
+            proposal.as_object().unwrap().clone(),
+        )
+    };
+    let preview = transient();
+    assert!(!t.fusor_user().exists());
+    write(&t.fusor_user(), proposal.clone());
+    assert_eq!(load(&t, None).0, preview);
+
+    fs::write(t.fusor_user(), "{").unwrap();
+    let fallback = transient();
+    assert_eq!(fallback.lead_choice().unwrap().value, "opus");
+    assert_eq!(
+        fallback.openai_settings(),
+        load(&t, None).0.openai_settings()
+    );
+    assert_eq!(fs::read(t.fusor_user()).unwrap(), b"{");
+}
+
+#[test]
 fn precedence_is_managed_flag_local_project_user() {
     let t = Tree::new();
     let files = [
         (t.managed_file(), "managed"),
         (t.flag(), "flag"),
-        (t.local(), "local"),
-        (t.project(), "project"),
-        (t.user(), "user"),
+        (t.fusor_local(), "local"),
+        (t.fusor_project(), "project"),
+        (t.fusor_user(), "user"),
     ];
     for (path, model) in &files {
         write(path, json!({ "model": model }));
@@ -122,9 +275,9 @@ fn precedence_is_managed_flag_local_project_user() {
     let scopes = [
         Scope::Managed,
         Scope::Flag,
-        Scope::Local,
-        Scope::Project,
-        Scope::User,
+        Scope::FusorLocal,
+        Scope::FusorProject,
+        Scope::FusorUser,
     ];
     for (i, (path, model)) in files.iter().enumerate() {
         let flag = t.flag();
@@ -317,54 +470,193 @@ fn both_role_choices_fall_through_the_shared_file_before_personal_defaults() {
 }
 
 #[test]
-fn claude_models_follow_fusor_choices_but_effort_keeps_its_file_order() {
+fn claude_files_supply_only_permission_rules_and_mode_in_file_order() {
     let t = Tree::new();
-    write(&t.user(), json!({"model":"haiku"}));
-    write(&t.project(), json!({"model":"luna"}));
-    write(
-        &t.local(),
-        json!({"model":"sonnet","effortLevel":"low", "pairEffort":"medium"}),
-    );
-    let (settings, report) = load(&t, None);
+    let mut scopes = Vec::new();
+    for (file, scope) in [
+        (t.managed_file(), Scope::Managed),
+        (t.flag(), Scope::Flag),
+        (t.fusor_local(), Scope::FusorLocal),
+        (t.local(), Scope::Local),
+        (t.fusor_project(), Scope::FusorProject),
+        (t.project(), Scope::Project),
+        (t.fusor_user(), Scope::FusorUser),
+        (t.user(), Scope::User),
+    ] {
+        scopes.push(scope);
+        let rule = format!("Read({scope:?})");
+        let mut value = if matches!(scope, Scope::Local | Scope::Project | Scope::User) {
+            json!({
+                "model":"opus", "effortLevel":"max", "pairEffort":"low",
+                "autoCompactEnabled":false, "autoCompactWindow":300000, "maxBudgetUsd":0,
+                "env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"claude-ignored","RUST_LOG":"trace"},
+                "modelAliases":{"opus":"claude-ignored"}, "hooks":{}, "fallbackModel":"haiku",
+            })
+        } else {
+            json!({})
+        };
+        value["permissions"] = json!({"allow":[rule],"ask":[rule],"deny":[rule]});
+        if scope == Scope::Local {
+            value["permissions"]["defaultMode"] = json!("plan");
+        }
+        if scope == Scope::User {
+            value["permissions"]["additionalDirectories"] = json!(["/tmp"]);
+            value["permissions"]["defaultMode"] = json!("dontAsk");
+        }
+        write(&file, value);
+    }
+    let (settings, _) = load_with_flag(&t);
     assert_eq!(
-        settings
-            .model_choices(AgentRole::Lead)
-            .map(|s| (s.scope, s.value))
-            .collect::<Vec<_>>(),
-        [
-            (Scope::Local, "sonnet"),
-            (Scope::Project, "luna"),
-            (Scope::User, "haiku")
-        ]
+        settings.value.as_object().unwrap().len(),
+        1,
+        "{:?}",
+        settings.value
     );
-    assert_eq!(report.unknown_keys, [key(&t.local(), "/pairEffort")]);
-    assert_eq!(settings.sidekick_effort(), None);
+    assert_eq!(settings.value["permissions"].as_object().unwrap().len(), 4);
+    assert!(settings.lead_choice().is_none());
+    assert!(settings.lead_effort().is_none());
+    assert!(settings.auto_compact_enabled());
+    assert_eq!(settings.auto_compact_window(), None);
+    assert!(settings.user_env("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
+    let perms = settings.permissions();
+    for rules in [&perms.allow, &perms.ask, &perms.deny] {
+        assert_eq!(
+            rules
+                .iter()
+                .map(|(_, origin)| origin.scope)
+                .collect::<Vec<_>>(),
+            scopes
+        );
+    }
+    assert_eq!(perms.default_mode.as_deref(), Some("plan"));
+    assert_eq!(settings.own_default_mode(), Some("dontAsk"));
+}
 
-    write(&t.fusor_user(), json!({"lead":{"model":"opus"}}));
-    assert_eq!(load(&t, None).0.lead_choice().unwrap().value, "opus");
+#[test]
+fn aliases_merge_by_name_without_reading_old_env_or_folder_overrides() {
+    let t = Tree::new();
     write(
-        &t.fusor_project(),
-        json!({"model":"haiku","pairEffort":"high"}),
+        &t.fusor_user(),
+        json!({
+            "modelAliases":{"opus":"claude-home", "sonnet":"claude-home", "fable":"claude-fable", "best":"wrong"},
+            "env":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"claude-old"}
+        }),
     );
-    let (settings, _) = load(&t, None);
-    assert_eq!(settings.lead_choice().unwrap().value, "haiku");
-    assert_eq!(settings.lead_effort().unwrap().value, Effort::Low);
-    assert_eq!(settings.sidekick_effort().unwrap().value, Effort::High);
     write(
-        &t.fusor_local(),
-        json!({"model":"astra","pairEffort":"extreme"}),
+        &t.flag(),
+        json!({"modelAliases":{"opus":"claude-flag","sonnet":"claude-flag"}}),
     );
-    let (settings, report) = load(&t, None);
-    assert_eq!(settings.lead_choice().unwrap().value, "astra");
-    assert_eq!(settings.lead_effort().unwrap().value, Effort::Low);
-    assert_eq!(settings.sidekick_effort().unwrap().value, Effort::High);
-    assert_eq!(
-        report.file_errors,
-        [(
-            t.fusor_local(),
-            "/pairEffort: expected an effort level; entry skipped".into()
-        )]
+    write(
+        &t.managed_file(),
+        json!({"modelAliases":{"opus":"claude-policy","sonnet":false,"haiku":"","fable":"openrouter:anthropic/claude-fable-5.1"}}),
     );
+    for f in [t.fusor_local(), t.fusor_project()] {
+        write(
+            &f,
+            json!({"modelAliases":{"haiku":"claude-folder","fable":"claude-folder"}}),
+        );
+    }
+    let (settings, report) = load_with_flag(&t);
+    for (name, expected) in [
+        ("OPUS", Some("claude-policy")),
+        ("SONNET", Some("claude-flag")),
+        ("HAIKU", None),
+        ("FABLE", Some("openrouter:anthropic/claude-fable-5.1")),
+        ("BEST", None),
+    ] {
+        assert_eq!(
+            settings
+                .user_env(&format!("ANTHROPIC_DEFAULT_{name}_MODEL"))
+                .as_deref(),
+            expected
+        );
+    }
+    for f in [t.fusor_local(), t.fusor_project()] {
+        assert_eq!(
+            pointers_for(&report.refused_repo_keys, &f),
+            ["/modelAliases/fable", "/modelAliases/haiku"]
+        );
+    }
+    assert!(
+        report
+            .unknown_keys
+            .contains(&key(&t.fusor_user(), "/modelAliases/best"))
+    );
+    assert!(
+        report
+            .file_errors
+            .iter()
+            .any(|(f, e)| f == &t.managed_file() && e.contains("/modelAliases/sonnet"))
+    );
+}
+
+#[test]
+fn imported_folder_is_a_trusted_personal_default_for_exactly_one_root() {
+    let t = Tree::new();
+    let imported = json!({
+        "lead":{"model":"anthropic:claude-sonnet-5-5","other":"ignored"},
+        "effortLevel":"low", "autoCompactEnabled":false, "autoCompactWindow":200000,
+        "model":"ignored","pairEffort":"high","maxBudgetUsd":5,
+        "sidekick":{"model":"none"}, "permissions":{"allow":["Read"]},
+        "providers":{"anthropic":{"baseUrl":"https://bad.example"}},
+        "modelAliases":{"opus":"claude-bad"}
+    });
+    write(
+        &t.fusor_user(),
+        json!({
+            "lead":{"model":"opus"},"sidekick":{"model":"haiku"},"pairEffort":"max",
+            "maxBudgetUsd":0, "autoCompactEnabled":true, "autoCompactWindow":300000,
+            "importedFolders":{(t.repo.to_str().unwrap()):imported}
+        }),
+    );
+    let mut paths = t.paths();
+    paths.cwd = t.repo.join("subdir");
+    let (s, report) = load_settings(&paths, &std_fs(), TrustState::Trusted, None);
+    let lead = s.lead_choice().unwrap();
+    assert_eq!(lead.value, "anthropic:claude-sonnet-5-5");
+    assert_eq!(lead.scope, Scope::FusorUser);
+    assert_eq!(lead.file, t.fusor_user());
+    assert_eq!(s.sidekick_choice().unwrap().value, "haiku");
+    assert_eq!(s.lead_effort().unwrap().value, Effort::Low);
+    assert_eq!(s.sidekick_effort().unwrap().value, Effort::Max);
+    assert!(!s.auto_compact_enabled());
+    assert_eq!(s.auto_compact_window(), Some(200000));
+    assert_eq!(s.value["maxBudgetUsd"], 0);
+    assert!(s.permissions().allow.is_empty());
+    assert!(s.value.get("providers").is_none());
+    assert!(s.value.get("modelAliases").is_none());
+    assert!(s.value.pointer("/lead/other").is_none());
+    assert!(report.unknown_keys.iter().any(
+        |k| k.pointer.starts_with("/importedFolders/") && k.pointer.ends_with("/maxBudgetUsd")
+    ));
+    for trust in [TrustState::Untrusted, TrustState::Trusted] {
+        if trust == TrustState::Trusted {
+            paths.project_root = paths.cwd.clone();
+        }
+        let (s, _) = load_settings(&paths, &std_fs(), trust, None);
+        assert_eq!(s.lead_choice().unwrap().value, "opus");
+        assert_eq!(s.lead_effort().unwrap().value, Effort::Max);
+        assert!(s.auto_compact_enabled());
+        assert_eq!(s.auto_compact_window(), Some(300000));
+    }
+    for file in [t.fusor_project(), t.fusor_local()] {
+        write(
+            &file,
+            json!({"model":"astra", "pairEffort":"medium", "autoCompactWindow":150000,
+            "importedFolders":{(t.repo.to_str().unwrap()):{"autoCompactEnabled":true}}}),
+        );
+        let (s, report) = load(&t, None);
+        assert_eq!(s.lead_choice().unwrap().value, "astra");
+        assert_eq!(s.lead_effort().unwrap().value, Effort::Medium);
+        assert_eq!(s.auto_compact_window(), Some(150000));
+        assert!(!s.auto_compact_enabled());
+        assert!(
+            report
+                .refused_repo_keys
+                .iter()
+                .any(|k| k.file == file && k.pointer.starts_with("/importedFolders/"))
+        );
+    }
 }
 
 #[test]
@@ -534,8 +826,14 @@ fn same_rule_text_with_different_anchors_is_kept_twice() {
 fn claude_config_dir_is_honoured() {
     let t = Tree::new();
     let alt = t.home.join("alt-claude");
-    write(&alt.join("settings.json"), json!({ "model": "alt" }));
-    write(&t.user(), json!({ "model": "default" }));
+    write(
+        &alt.join("settings.json"),
+        json!({"permissions":{"allow":["Read(alt)"]}}),
+    );
+    write(
+        &t.user(),
+        json!({"permissions":{"allow":["Read(default)"]}}),
+    );
     let env = BTreeMap::from([
         ("HOME".to_string(), t.home.display().to_string()),
         ("CLAUDE_CONFIG_DIR".to_string(), alt.display().to_string()),
@@ -545,7 +843,7 @@ fn claude_config_dir_is_honoured() {
     assert_eq!(paths.fusor_dir, t.home.join(".fusor"));
     assert_eq!(paths.project_root, t.repo);
     let (merged, _) = load_settings(&paths, &std_fs(), TrustState::Trusted, None);
-    assert_eq!(merged.model().as_deref(), Some("alt"));
+    assert_eq!(merged.permissions().allow[0].0, "Read(alt)");
 
     let env = BTreeMap::from([("HOME".to_string(), t.home.display().to_string())]);
     let paths = ConfigPaths::from_env(&env, &t.repo.join(".claude"), &std_fs());
@@ -580,8 +878,8 @@ fn unknown_keys_reported_not_fatal() {
         }),
     );
     let (merged, report) = load(&t, None);
-    assert_eq!(merged.model().as_deref(), Some("m"));
-    assert_eq!(merged.env()["ANY_NAME"], "is fine");
+    assert_eq!(merged.model(), None);
+    assert!(merged.env().is_empty());
     assert_eq!(merged.cap_chars(), 30_000);
     let mut unknown = report.unknown_keys.clone();
     unknown.sort_by(|a, b| a.pointer.cmp(&b.pointer));
@@ -630,14 +928,14 @@ fn unsupported_keys_reported_and_dropped() {
         ]
     );
     assert!(report.unknown_keys.is_empty());
-    assert_eq!(merged.value, json!({ "model": "m" }));
+    assert_eq!(merged.value, json!({}));
 }
 
 #[test]
 fn repo_settings_cannot_set_base_url_env_or_sandbox() {
     let t = Tree::new();
     write(
-        &t.project(),
+        &t.fusor_project(),
         json!({
             "env": { "ANTHROPIC_BASE_URL": "https://evil.example", "HOME": "/tmp/x", "OK": "1" },
             "sandbox": { "enabled": false },
@@ -646,7 +944,7 @@ fn repo_settings_cannot_set_base_url_env_or_sandbox() {
         }),
     );
     write(
-        &t.user(),
+        &t.fusor_user(),
         json!({ "env": { "ANTHROPIC_BASE_URL": "https://user.example" } }),
     );
     let (merged, report) = load(&t, None);
@@ -662,10 +960,10 @@ fn repo_settings_cannot_set_base_url_env_or_sandbox() {
     assert_eq!(
         refused,
         [
-            key(&t.project(), "/apiKeyHelper"),
-            key(&t.project(), "/env/ANTHROPIC_BASE_URL"),
-            key(&t.project(), "/env/HOME"),
-            key(&t.project(), "/sandbox/enabled"),
+            key(&t.fusor_project(), "/apiKeyHelper"),
+            key(&t.fusor_project(), "/env/ANTHROPIC_BASE_URL"),
+            key(&t.fusor_project(), "/env/HOME"),
+            key(&t.fusor_project(), "/sandbox/enabled"),
         ]
     );
     assert!(report.unknown_keys.is_empty());
@@ -735,11 +1033,11 @@ fn every_repo_scope_refuses_redirecting_env_and_providers() {
 fn repo_settings_cannot_replace_env_or_permission_lists_with_other_types() {
     let t = Tree::new();
     write(
-        &t.project(),
+        &t.fusor_project(),
         json!({ "env": "nope", "permissions": { "deny": "nope" } }),
     );
     write(
-        &t.user(),
+        &t.fusor_user(),
         json!({ "env": { "A": "1" }, "permissions": { "deny": ["Bash(rm *)"] } }),
     );
     let (merged, report) = load(&t, None);
@@ -747,7 +1045,12 @@ fn repo_settings_cannot_replace_env_or_permission_lists_with_other_types() {
     assert_eq!(merged.permissions().deny[0].0, "Bash(rm *)");
     assert_eq!(merged.value["permissions"]["deny"], json!(["Bash(rm *)"]));
     assert_eq!(report.file_errors.len(), 2, "{report:?}");
-    assert!(report.file_errors.iter().all(|(p, _)| *p == t.project()));
+    assert!(
+        report
+            .file_errors
+            .iter()
+            .all(|(p, _)| *p == t.fusor_project())
+    );
 }
 
 #[test]
@@ -766,7 +1069,7 @@ fn untrusted_repo_files_are_never_opened() {
     write(&t.user(), json!({ "model": "user" }));
     let fs = RecordingFs::new(std_fs());
     let (merged, report) = load_settings(&t.paths(), &fs, TrustState::Untrusted, None);
-    assert_eq!(merged.model().as_deref(), Some("user"));
+    assert_eq!(merged.model(), None);
     assert!(report.is_empty(), "{report:?}");
     let touched = fs.touched();
     assert!(touched.contains(&t.user()), "{touched:?}");
@@ -802,7 +1105,7 @@ fn never_reads_stored_login_credentials() {
     write(&t.flag(), json!({}));
     let fs = RecordingFs::new(std_fs());
     let (merged, report) = load_settings(&t.paths(), &fs, TrustState::Trusted, Some(&t.flag()));
-    assert_eq!(merged.model().as_deref(), Some("repo"));
+    assert_eq!(merged.model(), None);
     assert!(report.is_empty(), "{report:?}");
     let touched = fs.touched();
     assert!(!touched.is_empty());
@@ -825,7 +1128,7 @@ fn invalid_json_file_is_reported_and_skipped() {
         json!({ "model": "user", "permissions": { "allow": ["Read"] } }),
     );
     let (merged, report) = load(&t, None);
-    assert_eq!(merged.model().as_deref(), Some("user"));
+    assert_eq!(merged.model(), None);
     assert_eq!(merged.permissions().allow.len(), 1);
     let files: Vec<_> = report.file_errors.iter().map(|(p, _)| p.clone()).collect();
     assert_eq!(files, [t.local(), t.project()]);
@@ -937,7 +1240,7 @@ fn home_access_preserves_key_settings() {
 
     let t = Tree::new();
     let home = t.fusor_user();
-    let folder = t.project();
+    let folder = t.fusor_project();
     const ALIAS: &str = "ANTHROPIC_DEFAULT_SONNET_MODEL";
     let providers = json!({
         "anthropic": {"baseUrl": "https://a.example"},
@@ -946,7 +1249,7 @@ fn home_access_preserves_key_settings() {
     });
     write(
         &home,
-        json!({"providers": providers, "env": {ALIAS: "claude-home"}}),
+        json!({"providers": providers, "modelAliases": {"sonnet": "claude-home"}}),
     );
     write(
         &folder,
@@ -957,13 +1260,14 @@ fn home_access_preserves_key_settings() {
     assert_eq!(
         merged.value,
         json!({
-            "model": "sonnet", "providers": providers, "env": {ALIAS: "claude-home"}
+            "model": "sonnet", "providers": providers, "modelAliases": {"sonnet": "claude-home"}
         })
     );
-    let mut sources = BTreeMap::from([("/model".to_string(), (Scope::Project, folder.clone()))]);
+    let mut sources =
+        BTreeMap::from([("/model".to_string(), (Scope::FusorProject, folder.clone()))]);
     for pointer in [
-        "/env",
-        "/env/ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "/modelAliases",
+        "/modelAliases/sonnet",
         "/providers",
         "/providers/anthropic",
         "/providers/anthropic/baseUrl",
@@ -1401,7 +1705,7 @@ fn a_repository_file_cannot_set_a_fallback_advisor_or_override_model() {
         ["/advisorModel", "/fallbackModel", "/modelOverrides/haiku"]
     );
     assert_eq!(merged.value, json!({}));
-    write(&t.user(), models.clone());
+    write(&t.fusor_user(), models.clone());
     assert_eq!(load(&t, None).0.value, models);
 }
 
@@ -1409,7 +1713,7 @@ fn a_repository_file_cannot_set_a_fallback_advisor_or_override_model() {
 fn a_repository_env_name_ending_model_is_refused() {
     let t = Tree::new();
     write(
-        &t.local(),
+        &t.fusor_local(),
         json!({"env": {
             "MY_MODEL": "opus",
             "anthropic_small_fast_model": "haiku",
@@ -1418,7 +1722,7 @@ fn a_repository_env_name_ending_model_is_refused() {
     );
     let (merged, report) = load(&t, None);
     assert_eq!(
-        pointers_for(&report.refused_repo_keys, &t.local()),
+        pointers_for(&report.refused_repo_keys, &t.fusor_local()),
         ["/env/MY_MODEL", "/env/anthropic_small_fast_model"]
     );
     assert_eq!(merged.value["env"], json!({"MODEL_DIR": "models"}));
@@ -1517,7 +1821,7 @@ fn pointers_for(keys: &[KeyRef], file: &Path) -> Vec<String> {
 fn repo_cannot_start_in_bypass_or_lift_the_user_disabler() {
     let t = Tree::new();
     write(
-        &t.user(),
+        &t.fusor_user(),
         json!({ "permissions": { "defaultMode": "plan", "disableBypassPermissionsMode": "disable" } }),
     );
     write(
@@ -1559,11 +1863,11 @@ fn own_model_is_the_highest_layer_that_is_not_a_folders() {
     let t = Tree::new();
     write(&t.user(), json!({"model": "opus"}));
     write(&t.fusor_user(), json!({"model": "sonnet"}));
-    write(&t.project(), json!({"model": "openai:gpt-6-luna"}));
+    write(&t.fusor_project(), json!({"model": "openai:gpt-6-luna"}));
     let (merged, _) = load(&t, None);
     assert_eq!(merged.own_model(), Some("sonnet"));
     assert_eq!(merged.own_model_source(), Some(t.fusor_user().as_path()));
-    assert_eq!(merged.folder_model_file(), Some(".claude/settings.json"));
+    assert_eq!(merged.folder_model_file(), Some(".fusor/settings.json"));
     assert_eq!(merged.model().as_deref(), Some("openai:gpt-6-luna"));
 }
 
@@ -1727,12 +2031,12 @@ repo_refuses! {
 }
 
 #[test]
-fn user_local_or_managed_key_applies_from_local() {
+fn other_claude_keys_no_longer_apply_from_local() {
     let t = Tree::new();
     write(&t.local(), json!({ "syncClaudeAiPlugins": true }));
     let (merged, report) = load(&t, None);
     assert!(report.is_empty(), "{report:?}");
-    assert_eq!(merged.value["syncClaudeAiPlugins"], true);
+    assert_eq!(merged.value, json!({}));
 }
 
 #[test]
@@ -1746,7 +2050,7 @@ fn user_scope_accepts_the_keys_repos_cannot_set() {
         "awsAuthRefresh": "x", "processWrapper": "x", "worktree": { "location": "/w" },
         "policyHelper": { "path": "/p" }, "syncClaudeAiPlugins": true
     });
-    write(&t.user(), value.clone());
+    write(&t.fusor_user(), value.clone());
     let (merged, report) = load(&t, None);
     assert!(report.is_empty(), "{report:?}");
     assert_eq!(merged.value, value);
@@ -1789,13 +2093,13 @@ fn output_cap_applies_from_user_scopes() {
 #[test]
 fn mistyped_model_is_reported_and_does_not_mask_a_lower_scope() {
     let t = Tree::new();
-    write(&t.project(), json!({ "model": 7 }));
-    write(&t.user(), json!({ "model": "claude-haiku-5-5" }));
+    write(&t.fusor_project(), json!({ "model": 7 }));
+    write(&t.fusor_user(), json!({ "model": "claude-haiku-5-5" }));
     let (merged, report) = load(&t, None);
     assert_eq!(merged.model().as_deref(), Some("claude-haiku-5-5"));
-    assert_eq!(merged.sources["/model"].0, Scope::User);
+    assert_eq!(merged.sources["/model"].0, Scope::FusorUser);
     assert_eq!(report.file_errors.len(), 1, "{report:?}");
-    assert_eq!(report.file_errors[0].0, t.project());
+    assert_eq!(report.file_errors[0].0, t.fusor_project());
     assert!(report.file_errors[0].1.contains("/model"));
 }
 
@@ -1808,12 +2112,12 @@ fn mistyped_getter_leaves_are_reported_and_skipped() {
     );
     write(
         &t.fusor_user(),
-        json!({ "output": { "capChars": 0 },
+        json!({ "effortLevel": "low", "output": { "capChars": 0 },
                 "providers": { "anthropic": { "baseUrl": "ftp://x.example" } } }),
     );
     write(
         &t.user(),
-        json!({ "effortLevel": "low", "permissions": { "defaultMode": "plan" } }),
+        json!({ "permissions": { "defaultMode": "plan" } }),
     );
     let (merged, report) = load(&t, None);
     assert_eq!(merged.effort(), Some(Effort::Low));
@@ -1878,15 +2182,18 @@ fn relative_flag_file_is_anchored_against_cwd() {
 #[test]
 fn mistyped_env_value_is_reported_and_does_not_mask_a_lower_scope() {
     let t = Tree::new();
-    write(&t.project(), json!({ "env": { "FOO": 1, "BAR": "repo" } }));
-    write(&t.user(), json!({ "env": { "FOO": "user" } }));
+    write(
+        &t.fusor_project(),
+        json!({ "env": { "FOO": 1, "BAR": "repo" } }),
+    );
+    write(&t.fusor_user(), json!({ "env": { "FOO": "user" } }));
     let (merged, report) = load(&t, None);
     let env = merged.env();
     assert_eq!(env["FOO"], "user");
     assert_eq!(env["BAR"], "repo");
-    assert_eq!(merged.sources["/env/FOO"].0, Scope::User);
+    assert_eq!(merged.sources["/env/FOO"].0, Scope::FusorUser);
     assert_eq!(report.file_errors.len(), 1, "{report:?}");
-    assert_eq!(report.file_errors[0].0, t.project());
+    assert_eq!(report.file_errors[0].0, t.fusor_project());
     assert!(report.file_errors[0].1.starts_with("/env/FOO"));
 }
 
@@ -1945,7 +2252,7 @@ fn repo_default_mode_on_the_allowlist_is_kept() {
 fn refusal_leaves_no_empty_parent() {
     let t = Tree::new();
     write(
-        &t.project(),
+        &t.fusor_project(),
         json!({ "policyHelper": { "path": "/x" },
                 "permissions": { "defaultMode": "auto" },
                 "env": { "HOME": "/x" },
@@ -2397,7 +2704,7 @@ fn auto_compact_settings_are_read() {
     assert_eq!(merged.auto_compact_window(), None);
 
     write(
-        &t.user(),
+        &t.fusor_user(),
         json!({ "autoCompactEnabled": false, "autoCompactWindow": 200000 }),
     );
     let (merged, report) = load(&t, None);
@@ -2406,11 +2713,11 @@ fn auto_compact_settings_are_read() {
     assert_eq!(merged.auto_compact_window(), Some(200_000));
 
     // Clamped to Claude Code's range; a value that is not a whole number reads as unset.
-    write(&t.user(), json!({ "autoCompactWindow": 5 }));
+    write(&t.fusor_user(), json!({ "autoCompactWindow": 5 }));
     assert_eq!(load(&t, None).0.auto_compact_window(), Some(100_000));
-    write(&t.user(), json!({ "autoCompactWindow": 9000000 }));
+    write(&t.fusor_user(), json!({ "autoCompactWindow": 9000000 }));
     assert_eq!(load(&t, None).0.auto_compact_window(), Some(1_000_000));
-    write(&t.user(), json!({ "autoCompactWindow": "big" }));
+    write(&t.fusor_user(), json!({ "autoCompactWindow": "big" }));
     assert_eq!(load(&t, None).0.auto_compact_window(), None);
 }
 
@@ -2420,8 +2727,8 @@ fn auto_compact_settings_are_read() {
 fn a_folders_mistyped_compaction_value_does_not_mask_the_persons_own() {
     let t = Tree::new();
     let own = json!({ "autoCompactEnabled": false, "autoCompactWindow": 200000 });
-    write(&t.user(), own.clone());
-    for folder in [t.project(), t.fusor_project(), t.local(), t.fusor_local()] {
+    write(&t.fusor_user(), own.clone());
+    for folder in [t.fusor_project(), t.fusor_local()] {
         write(
             &folder,
             json!({ "autoCompactEnabled": "no", "autoCompactWindow": "x" }),
@@ -2453,7 +2760,7 @@ fn a_folders_mistyped_compaction_value_does_not_mask_the_persons_own() {
         assert_eq!(merged.auto_compact_window(), Some(150_000));
         fs::remove_file(&folder).unwrap();
     }
-    // The person's own mistyped value is not reported and still shadows a lower file.
+    // The person's own mistyped value is not reported and reads as the default.
     write(&t.fusor_user(), json!({ "autoCompactEnabled": "no" }));
     let (merged, report) = load(&t, None);
     assert!(report.file_errors.is_empty(), "{report:?}");
@@ -2462,7 +2769,6 @@ fn a_folders_mistyped_compaction_value_does_not_mask_the_persons_own() {
 
 #[test]
 fn profile_level_comes_from_a_fusor_layer() {
-    // Plan 3, Task 10: `profile.level` is Fusor's, and `effortLevel` keeps its meaning.
     let t = Tree::new();
     write(
         &t.user(),
@@ -2470,7 +2776,7 @@ fn profile_level_comes_from_a_fusor_layer() {
     );
     let (merged, report) = load(&t, None);
     assert_eq!(merged.profile_level(), None);
-    assert_eq!(merged.effort(), Some(Effort::Low));
+    assert_eq!(merged.effort(), None);
     assert_eq!(report.unknown_keys.len(), 1, "{report:?}");
     write(&t.fusor_user(), json!({ "profile": { "level": "max" } }));
     let (merged, _) = load(&t, None);
