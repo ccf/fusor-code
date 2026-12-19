@@ -8,6 +8,18 @@ stats are read. If a price changed in between, their cost reflects the new
 price. A delegated run's cost, turn count (`num_turns`) and token usage include
 its sidekick sessions as well as the lead's.
 
+Summary requests count toward usage even if their summaries go unused.
+`fusor stats` includes metered summary charges in the total and shows their
+share as `compaction_usd` in JSON. `compactions` counts installations.
+For linked attempts, `compactions_failed` counts failures and rejections.
+Cancelled, discarded and unfinished attempts add to neither count.
+
+Only logs with completed background compactions have a wait breakdown.
+In `fusor stats --json`, `compaction_waits` gives `completed` and
+`installed_without_wait`, plus `joined` and total `waited_ms` for each first
+wait reason (`threshold`, `overflow` and `requested`). A wait shorter than a
+millisecond counts as a join. Serial calls have no wait entry.
+
 ## Cache tiers
 
 A `fusor -p` run without delegation uses the short cache tier (five minutes

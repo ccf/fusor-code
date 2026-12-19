@@ -15,9 +15,9 @@ mod usage;
 
 pub use cache::{CacheIntent, CacheTier, TierFamily};
 pub use event::{
-    AgentRole, AskClass, Billing, BlobRef, CompactionReason, Decision, ErrorClass,
-    InstructionPlacement, LogEvent, ParentRef, RequestMeta, SessionMeta, SessionOutcome,
-    UndeliveredEvent,
+    Access, AgentRole, AskClass, Billing, BlobRef, CompactionDisposition, CompactionLink,
+    CompactionReason, Decision, ErrorClass, InstructionPlacement, LogEvent, ParentRef, RequestMeta,
+    SessionMeta, SessionOutcome, UndeliveredEvent,
 };
 pub use message::{ContentBlock, Message, Role, ToolSpec};
 pub use timestamp::Timestamp;

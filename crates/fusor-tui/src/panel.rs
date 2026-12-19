@@ -209,7 +209,11 @@ fn prompt_boundary(log: &[LogRecord]) -> Option<PromptBoundary<'_>> {
     let mut previous = None;
     let mut work = None;
     let mut boundary = None;
-    for record in log {
+    for row in fusor_agent::classify_compactions(log) {
+        let (record, info) = row.ok()?;
+        if info.summary.is_some() {
+            continue;
+        }
         match &record.event {
             LogEvent::SessionStarted { .. } | LogEvent::SessionResumed { .. } => {
                 previous = Some(PromptBoundary {

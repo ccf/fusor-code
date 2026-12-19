@@ -788,6 +788,7 @@ async fn a_restored_plan_step_keeps_its_mark() {
             stop: StopReason::EndTurn,
             duration_ms: 1,
             billing,
+            compaction: None,
         };
         store.append(child.lock(), &event).unwrap();
     }
@@ -798,6 +799,7 @@ async fn a_restored_plan_step_keeps_its_mark() {
         usage: Some(reply.usage),
         message: None,
         billing: Some(Billing::Plan),
+        compaction: None,
     };
     store.append(child.lock(), &attempt).unwrap();
     drop(child);

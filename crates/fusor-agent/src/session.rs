@@ -1,5 +1,6 @@
 //! The lead session: the model loop, tool calls through the policy, logging and limits.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -13,10 +14,10 @@ use fusor_policy::{Policy, PolicyOverlay, ToolCall, evaluate};
 use fusor_protocol::journal::AnswerSource;
 use fusor_protocol::task::TaskId;
 use fusor_protocol::{
-    AgentRole, Billing, CacheIntent, CacheTier, CompactionReason, ContentBlock, Decision, Effort,
-    ErrorClass, InstructionPlacement, LogEvent, Message, ModelRef, ParentRef, ProviderId,
-    RequestMeta, Role, SessionMeta, SessionOutcome, StopReason, Timestamp, ToolSpec,
-    UndeliveredEvent, Usage, timestamp,
+    AgentRole, Billing, CacheIntent, CacheTier, CompactionDisposition, CompactionLink,
+    CompactionReason, ContentBlock, Decision, Effort, ErrorClass, InstructionPlacement, LogEvent,
+    Message, ModelRef, ParentRef, ProviderId, RequestMeta, Role, SessionMeta, SessionOutcome,
+    StopReason, Timestamp, ToolSpec, UndeliveredEvent, Usage, timestamp,
 };
 use fusor_provider::anthropic::INVALID_JSON_KEY;
 use fusor_provider::cache::family;
@@ -1335,6 +1336,7 @@ impl Session {
                                 .collect(),
                         ),
                         billing,
+                        compaction: None,
                     };
                     if let Err(err) = store.append(lock, &ev) {
                         halted = Some(Halt::Log(err));
@@ -1536,6 +1538,7 @@ impl Session {
                 stop: stop.clone(),
                 duration_ms,
                 billing,
+                compaction: None,
             })?;
             self.set_context(ContextReading {
                 tokens: self.prompt_tokens,
@@ -1819,15 +1822,24 @@ impl Session {
         let mut req = self.request(n);
         req.messages.push(instruction());
         req.origins.push(None);
-        self.log(&LogEvent::CompactionStarted {
+        let messages = u32::try_from(n)
+            .map_err(|_| StoreError::Corrupt("compaction cut exceeds u32".into()))?;
+        let id = self.log(&LogEvent::CompactionStarted {
             reason,
-            messages: u32::try_from(n).unwrap_or(u32::MAX),
+            messages,
+            model: Some(model.clone()),
+            access: Some(access),
+            background: Some(false),
         })?;
+        let link = CompactionLink { id, messages };
         self.show(LiveEvent::CompactionStarted { reason });
         let started = self.clock.now();
         let sent = tokio::select! {
             biased;
-            _ = self.turn.cancelled() => return Ok(Preparation::Interrupted),
+            _ = self.turn.cancelled() => {
+                self.close_compaction(id, CompactionDisposition::Cancelled)?;
+                return Ok(Preparation::Interrupted);
+            }
             r = stream_turn(provider.as_ref(), &req, None) => r,
         };
         match sent {
@@ -1853,7 +1865,9 @@ impl Session {
                             .collect(),
                     ),
                     billing,
+                    compaction: Some(link),
                 })?;
+                self.close_compaction(id, CompactionDisposition::Failed)?;
                 if matches!(e.class, ErrorClass::SignInEnded | ErrorClass::PlanLimit) {
                     return Ok(Preparation::PlanStopped(e.class));
                 }
@@ -1879,6 +1893,7 @@ impl Session {
                     stop: stop.clone(),
                     duration_ms: millis(self.clock.now(), started),
                     billing,
+                    compaction: Some(link),
                 })?;
                 let summary = message_text(&message);
                 let accepted = stop == StopReason::EndTurn
@@ -1886,18 +1901,35 @@ impl Session {
                     && !summary.trim().is_empty()
                     && usage.output.saturating_mul(2) < usage.prompt_tokens();
                 if accepted {
-                    Ok(Preparation::Ready(Prepared { n, summary }))
+                    Ok(Preparation::Ready(Prepared { link, summary }))
                 } else {
+                    self.close_compaction(id, CompactionDisposition::Rejected)?;
                     Ok(Preparation::Rejected { transient: false })
                 }
             }
         }
     }
 
+    fn close_compaction(
+        &self,
+        id: u64,
+        disposition: CompactionDisposition,
+    ) -> Result<(), StoreError> {
+        self.log(&LogEvent::CompactionClosed {
+            id,
+            disposition,
+            join_reason: None,
+            waited_ms: None,
+        })?;
+        Ok(())
+    }
+
     /// Read the current plan only at installation. Once the summary has finished,
     /// install it before handling a late interrupt at the next loop boundary.
-    fn install(&mut self, Prepared { n, summary }: Prepared) -> Result<Compacted, StoreError> {
+    fn install(&mut self, Prepared { link, summary }: Prepared) -> Result<Compacted, StoreError> {
+        let n = link.messages as usize;
         if !self.can_compact(n) {
+            self.close_compaction(link.id, CompactionDisposition::Rejected)?;
             return Ok(Compacted::Rejected);
         }
         let mut content = vec![text(format!(
@@ -1909,6 +1941,7 @@ impl Session {
                 Ok(blocks) => content.extend(blocks),
                 Err(e) => {
                     tracing::error!(error = %e, "re-injected state unavailable; compaction rejected");
+                    self.close_compaction(link.id, CompactionDisposition::Rejected)?;
                     return Ok(Compacted::Rejected);
                 }
             }
@@ -1932,8 +1965,11 @@ impl Session {
             content,
         };
         self.log(&LogEvent::HistoryReplaced {
-            messages: u32::try_from(n).unwrap_or(u32::MAX),
+            messages: link.messages,
             message: message.clone(),
+            id: Some(link.id),
+            join_reason: None,
+            waited_ms: None,
         })?;
         // A tail of paused replies alone does not retain the last user message.
         self.spoke &= self.history[n..].iter().any(|m| m.role == Role::User);
@@ -2454,8 +2490,8 @@ impl Session {
         })
     }
 
-    fn log(&self, ev: &LogEvent) -> Result<(), StoreError> {
-        self.store.append(&self.lock, ev).map(|_| ())
+    fn log(&self, ev: &LogEvent) -> Result<u64, StoreError> {
+        self.store.append(&self.lock, ev)
     }
 
     /// Sends `ev` to the live channel, if there is one and anyone still reads it.
@@ -2602,7 +2638,7 @@ fn charge_attempt(
 }
 
 struct Prepared {
-    n: usize,
+    link: CompactionLink,
     summary: String,
 }
 
@@ -2717,7 +2753,7 @@ fn text(s: String) -> ContentBlock {
 
 /// Only a continuation can end in assistant replies. Such a run must stay
 /// entirely in the tail, including any calls awaiting the continuation.
-fn safe_cut(history: &[Message], n: usize) -> bool {
+pub(crate) fn safe_cut(history: &[impl Borrow<Message>], n: usize) -> bool {
     n > 0
         && history.split_at_checked(n).is_some_and(|(prefix, tail)| {
             complete_rounds(prefix, false) && complete_rounds(tail, true)
@@ -2726,9 +2762,10 @@ fn safe_cut(history: &[Message], n: usize) -> bool {
 
 /// Calls from consecutive replies form one batch. Only the following user
 /// message can close it, even if individual results are already in the log.
-fn complete_rounds(history: &[Message], continuation: bool) -> bool {
+fn complete_rounds(history: &[impl Borrow<Message>], continuation: bool) -> bool {
     let mut open = Vec::new();
     for message in history {
+        let message = message.borrow();
         if message.role == Role::Assistant {
             for block in &message.content {
                 if let ContentBlock::ToolUse { id, .. } = block {
@@ -2751,7 +2788,10 @@ fn complete_rounds(history: &[Message], continuation: bool) -> bool {
             return false;
         }
     }
-    continuation || history.last().is_none_or(|m| m.role != Role::Assistant)
+    continuation
+        || history
+            .last()
+            .is_none_or(|m| m.borrow().role != Role::Assistant)
 }
 
 /// Whether a request with this flushed history starts a turn. `spoke` says that the last
@@ -2820,37 +2860,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn preparing_leaves_history_untouched() {
-        use crate::{DenyAll, FakeProvider, ScriptedTurn};
+    mod compaction_log;
+
+    fn fixture(root: &Path) -> (SessionDeps, LeadConfig) {
+        use crate::{DenyAll, FakeProvider};
         use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
         use fusor_provider::retry::FakeClock;
 
-        struct Plan(Mutex<Option<String>>);
-        impl Compactor for Plan {
-            fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
-                Ok(vec![text(
-                    guard(&self.0).take().expect("read the plan once"),
-                )])
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let plan = Arc::new(Plan(Mutex::new(Some("old plan".into()))));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let usage = Usage {
-            input: 400,
-            output: 20,
-            ..Usage::default()
-        };
-        let fake = Arc::new(FakeProvider::new(vec![Ok(ScriptedTurn {
-            message: msg(Role::Assistant, "  summary  "),
-            usage,
-            stop: StopReason::EndTurn,
-        })]));
         let deps = SessionDeps {
-            provider: fake.clone(),
+            provider: Arc::new(FakeProvider::default()),
             tools: ToolRegistry::m0_default(),
             policy: Policy::new(
                 fusor_policy::PermissionMode::Default,
@@ -2881,8 +2899,8 @@ mod tests {
             on_demand_fs: None,
             task_mark: None,
             scanner: None,
-            live: Some(tx),
-            compactor: Some(plan.clone()),
+            live: None,
+            compactor: None,
             interrupt: None,
         };
         let cfg = LeadConfig {
@@ -2902,6 +2920,40 @@ mod tests {
             delegation: false,
             compact_at: None,
         };
+        (deps, cfg)
+    }
+
+    #[tokio::test]
+    async fn preparing_leaves_history_untouched() {
+        use crate::{FakeProvider, ScriptedTurn};
+
+        struct Plan(Mutex<Option<String>>);
+        impl Compactor for Plan {
+            fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
+                Ok(vec![text(
+                    guard(&self.0).take().expect("read the plan once"),
+                )])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plan = Arc::new(Plan(Mutex::new(Some("old plan".into()))));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let usage = Usage {
+            input: 400,
+            output: 20,
+            ..Usage::default()
+        };
+        let fake = Arc::new(FakeProvider::new(vec![Ok(ScriptedTurn {
+            message: msg(Role::Assistant, "  summary  "),
+            usage,
+            stop: StopReason::EndTurn,
+        })]));
+        let (mut deps, cfg) = fixture(root);
+        deps.provider = fake.clone();
+        deps.live = Some(tx);
+        deps.compactor = Some(plan.clone());
         let mut s = Session::new(deps, cfg).unwrap();
         s.history = vec![
             msg(Role::User, "first"),

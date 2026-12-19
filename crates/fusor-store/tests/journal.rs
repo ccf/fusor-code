@@ -163,7 +163,7 @@ fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     let path = session_file(tmp.path(), &id, "journal.jsonl");
     let mut f = OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(
-        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":4,"entry":{"type":"future_thing"}}"#,
+        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":5,"entry":{"type":"future_thing"}}"#,
     )
     .unwrap();
     f.write_all(b"\n").unwrap();
@@ -172,8 +172,8 @@ fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     assert!(matches!(
         store.read_journal(&id),
         Err(StoreError::NewerSchema {
-            found: 4,
-            supported: 3
+            found: 5,
+            supported: 4
         })
     ));
     assert!(matches!(
@@ -206,28 +206,28 @@ fn journal_record_with_unknown_fields_still_reads() {
 }
 
 #[test]
-fn v1_store_migrates_to_v3() {
+fn v1_store_migrates_to_v4() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("store.json"), br#"{"schema":1}"#).unwrap();
     SessionStore::open(tmp.path()).unwrap();
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(tmp.path().join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 3 }));
+    assert_eq!(store_json, serde_json::json!({ "schema": 4 }));
 }
 
 #[test]
-fn new_store_writes_v3_without_migrating() {
+fn new_store_writes_v4_without_migrating() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("home");
     SessionStore::open(&root).unwrap();
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 3 }));
+    assert_eq!(store_json, serde_json::json!({ "schema": 4 }));
     // Opening it again is a no-op.
     SessionStore::open(&root).unwrap();
     assert_eq!(
         fs::read(root.join("store.json")).unwrap(),
-        br#"{"schema":3}"#
+        br#"{"schema":4}"#
     );
 }
 

@@ -882,6 +882,7 @@ fn turn_on(
         stop: StopReason::ToolUse,
         duration_ms: ms,
         billing: None,
+        compaction: None,
     };
     (ended, event)
 }
@@ -923,11 +924,20 @@ fn write_log_on(
     let mut lines = String::new();
     let mut records = vec![(t0, LogEvent::SessionStarted { meta })];
     records.extend(turns(t0));
+    // The old-style compaction fixtures predate links.
+    let schema = if records
+        .iter()
+        .any(|(_, event)| matches!(event, LogEvent::CompactionStarted { model: None, .. }))
+    {
+        3
+    } else {
+        SCHEMA_VERSION
+    };
     for (seq, (ts, event)) in records.into_iter().enumerate() {
         let record = LogRecord {
             seq: seq as u64,
             ts,
-            schema: SCHEMA_VERSION,
+            schema,
             event,
         };
         lines.push_str(&serde_json::to_string(&record).unwrap());
@@ -1302,6 +1312,7 @@ fn a_failed_attempt_after_a_model_switch_is_priced_at_the_switched_model() {
         }),
         message: None,
         billing: None,
+        compaction: None,
     };
     let id = one_task_fixture(
         &env,
@@ -1338,6 +1349,7 @@ fn stats_billed_failed_requests_in_an_abandoned_takeover_are_wasted() {
                 }),
                 message: None,
                 billing: None,
+                compaction: None,
             },
         )
     };
@@ -1702,6 +1714,7 @@ fn failed(at: Timestamp, input: u64) -> (Timestamp, LogEvent) {
         }),
         message: None,
         billing: None,
+        compaction: None,
     };
     (at, e)
 }
@@ -1726,12 +1739,18 @@ fn stats_count_compactions_and_their_cost() {
                 LogEvent::CompactionStarted {
                     reason: fusor_protocol::CompactionReason::Threshold,
                     messages: 3,
+                    model: None,
+                    access: None,
+                    background: None,
                 },
             ),
             sized(at(20), 4, "0.25"),
             (
                 at(21),
                 LogEvent::HistoryReplaced {
+                    id: None,
+                    join_reason: None,
+                    waited_ms: None,
                     messages: 3,
                     message: summary_message.clone(),
                 },
@@ -1743,6 +1762,9 @@ fn stats_count_compactions_and_their_cost() {
                 LogEvent::CompactionStarted {
                     reason: fusor_protocol::CompactionReason::Threshold,
                     messages: 3,
+                    model: None,
+                    access: None,
+                    background: None,
                 },
             ),
             sized(at(40), 4, "0.5"),
@@ -1753,6 +1775,9 @@ fn stats_count_compactions_and_their_cost() {
                 LogEvent::CompactionStarted {
                     reason: fusor_protocol::CompactionReason::Overflow,
                     messages: 1,
+                    model: None,
+                    access: None,
+                    background: None,
                 },
             ),
             failed(at(42), 1_000_000),
@@ -1763,6 +1788,7 @@ fn stats_count_compactions_and_their_cost() {
     let v = stats_of(&env, &id);
     assert_eq!(v["compactions"], 1);
     assert_eq!(v["compactions_failed"], 2);
+    assert!(v.get("compaction_waits").is_none());
     // Both summary turns and the billed summary attempt, priced at the session's model ($4
     // per million input tokens).
     assert_eq!(
@@ -1809,6 +1835,9 @@ fn an_unbilled_summary_failure_ends_the_compaction() {
                 LogEvent::CompactionStarted {
                     reason: fusor_protocol::CompactionReason::Threshold,
                     messages: 3,
+                    model: None,
+                    access: None,
+                    background: None,
                 },
             ),
             (
@@ -1820,6 +1849,7 @@ fn an_unbilled_summary_failure_ends_the_compaction() {
                     usage: None,
                     message: None,
                     billing: None,
+                    compaction: None,
                 },
             ),
             failed(at(13), 1_000_000),
@@ -1834,6 +1864,200 @@ fn an_unbilled_summary_failure_ends_the_compaction() {
         decimal(&v["total"]["cost_usd"]),
         Decimal::from_str("4.04").unwrap()
     );
+}
+
+/// The CLI only resumes interactively. Reopen its store with a scripted lead
+/// and room for exactly one more ordinary answer.
+fn resume_interleaved(
+    env: &Env,
+    store: Arc<SessionStore>,
+    id: &fusor_store::SessionId,
+) -> (fusor_agent::Session, Arc<fusor_agent::FakeProvider>) {
+    use fusor_agent::{
+        CreatedSession, DenyAll, FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps,
+        SpendMeter,
+    };
+    use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
+    use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+    use fusor_provider::retry::FakeClock;
+    use fusor_tools::{ProcessGroups, ToolRegistry};
+
+    let session = CreatedSession::reopen(&store, id).unwrap();
+    let cfg = LeadConfig {
+        model: session.meta().model.clone(),
+        effort: Effort::Medium,
+        max_tokens: LeadConfig::DEFAULT_MAX_TOKENS,
+        cache_intent: CacheIntent::Long,
+        max_turns: Some(4),
+        budget_usd: None,
+        retry: Default::default(),
+        cap_chars: 30_000,
+        final_tool: None,
+        role: fusor_protocol::AgentRole::Lead,
+        delegation: false,
+        compact_at: None,
+    };
+    let fake = Arc::new(FakeProvider::new(vec![Ok(ScriptedTurn {
+        message: Message {
+            role: Role::Assistant,
+            content: vec![],
+        },
+        stop: StopReason::EndTurn,
+        usage: Usage::default(),
+    })]));
+    let deps = SessionDeps {
+        provider: fake.clone(),
+        tools: ToolRegistry::m0_default(),
+        policy: Policy::new(
+            PermissionMode::Default,
+            true,
+            &env.repo_path(),
+            env.home.path(),
+            &env.fusor_dir(),
+        ),
+        store,
+        prices: load_price_table(BUILTIN_PRICES, None).unwrap(),
+        instructions: vec![],
+        on_demand: None,
+        groups: Arc::new(ProcessGroups::new()),
+        clock: Arc::new(FakeClock::new()),
+        cwd: env.repo_path(),
+        project_root: env.repo_path(),
+        session: Some(session),
+        approver: Arc::new(DenyAll),
+        overlay: Arc::new(PolicyOverlay::new()),
+        inbox: None,
+        meter: Arc::new(SpendMeter::new(None, None)),
+        task: None,
+        parent_env: None,
+        timeout_cap: None,
+        system: None,
+        stored: None,
+        nonces: None,
+        on_demand_fs: None,
+        task_mark: None,
+        scanner: None,
+        live: None,
+        compactor: None,
+        interrupt: None,
+    };
+    (Session::resume(deps, cfg).unwrap(), fake)
+}
+
+#[test]
+fn interleaved_summary_rebuilds_by_id() {
+    let env = Env::new();
+    let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
+    let now = Timestamp::now();
+    let meta = meta_for("claude-opus-5-5", None, now);
+    let (id, lock) = store.create_session(&meta).unwrap();
+    let append = |event| {
+        store
+            .append(&lock, &serde_json::from_value(event).unwrap())
+            .unwrap()
+    };
+    let prefix = store
+        .put_blob(&lock, br#"{"system":[],"tools":[]}"#)
+        .unwrap();
+    let other = store
+        .put_blob(&lock, br#"{"system":[{"text":"snapshot"}],"tools":[]}"#)
+        .unwrap();
+    let text = |s: &str| json!([{"type":"text","text":s}]);
+    let user = |s: &str| json!({"role":"user","content":text(s)});
+    let turn = |n, cost, stop: &str, blocks| {
+        let mut event = json!(sized(now, n, cost).1);
+        event["stop"] = json!(stop);
+        event["request"]["prefix"] = json!(prefix);
+        event["message"]["content"] = blocks;
+        event
+    };
+    append(json!({"type":"session_started","meta":meta}));
+    append(json!({"type":"history_message","message":user("prefix")}));
+    // The unfinished legacy job still counts as a failure. Its pending
+    // guess must not steal the next ordinary answer.
+    append(json!({"type":"compaction_started","reason":"threshold","messages":0}));
+    let seq = append(json!({
+        "type":"compaction_started","reason":"threshold","messages":1,
+        "model":meta.model,"access":"metered","background":true
+    }));
+    append(turn(1, "0.01", "pause_turn", text("one")));
+    append(json!(failed(now, 1_000).1));
+    let call = json!([{"type":"tool_use","id":"e","name":"Edit","input":{}}]);
+    append(turn(2, "0.02", "tool_use", call));
+    for (_, event) in edit_call(now, "e", "Edit", fusor_protocol::Decision::Allow, false) {
+        append(json!(event));
+    }
+    append(
+        json!({"type":"history_message","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"e","content":"ok","is_error":false}
+        ]}}),
+    );
+    let mut summary = turn(2, "0.25", "end_turn", text("brief"));
+    summary["request"]["prefix"] = json!(other);
+    summary["compaction"] = json!({"id":seq,"messages":1});
+    append(summary);
+    let replacement = user("<fusor_summary>brief</fusor_summary>");
+    append(json!({"type":"history_replaced","id":seq,"messages":1,"message":replacement}));
+    append(turn(4, "0.03", "end_turn", text("done")));
+    drop(lock);
+
+    let rebuilt = fusor_agent::rebuild_requests(&store, &id).unwrap();
+    assert_eq!(rebuilt.len(), 4);
+    assert_eq!(rebuilt[1].messages.len(), 2);
+    assert!(rebuilt[1].system.is_empty());
+    assert_eq!(rebuilt[2].system[0].text, "snapshot");
+    assert!(rebuilt[3].system.is_empty());
+    assert_eq!(
+        json!(rebuilt[2].messages),
+        json!([user("prefix"), user(fusor_agent::COMPACT_INSTRUCTION)])
+    );
+    assert_eq!(json!(rebuilt[3].messages[0]), replacement);
+    assert_eq!(rebuilt[3].messages[1], rebuilt[1].messages[1]);
+    let v = stats_of(&env, &id.to_string());
+    assert_eq!(v["turns"], 4);
+    assert_eq!(v["compactions"], 1);
+    assert_eq!(v["compactions_failed"], 1);
+    assert_eq!(v["compaction_usd"], "0.25");
+    assert_eq!(decimal(&v["total"]["cost_usd"]), Decimal::new(314, 3));
+    assert_eq!(v["cold_resumes"]["count"], 0);
+    assert_eq!(v["unexpected_misses"][1]["turn"], 4);
+    assert_eq!(v["compaction_waits"]["installed_without_wait"], 1);
+
+    let (mut resumed, fake) = resume_interleaved(&env, store.clone(), &id);
+    assert_eq!(resumed.spend_usd(), decimal(&v["total"]["cost_usd"]));
+    let outcome = env
+        .rt
+        .block_on(resumed.run("again".into(), tokio_util::sync::CancellationToken::new()));
+    assert!(
+        matches!(outcome, fusor_agent::TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].messages[..4], rebuilt[3].messages);
+    assert_eq!(requests[0].origins[..4], rebuilt[3].origins);
+    assert_eq!(json!(requests[0].messages[4].content), text("done"));
+    assert_eq!(json!(requests[0].messages[5]), user("again"));
+    fake.assert_tool_pairing();
+
+    // A second ending must fail the CLI too.
+    store
+        .append(
+            resumed.lock(),
+            &LogEvent::CompactionClosed {
+                id: seq,
+                disposition: fusor_protocol::CompactionDisposition::Discarded,
+                join_reason: None,
+                waited_ms: None,
+            },
+        )
+        .unwrap();
+    let out = env
+        .fusor()
+        .args(["stats", &id.to_string(), "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
 }
 
 #[test]
@@ -1878,6 +2102,7 @@ fn a_run_past_the_threshold_compacts_and_stats_show_it() {
     let v = stats_of(&env, "last");
     assert_eq!(v["compactions"], 1);
     assert_eq!(v["compactions_failed"], 0);
+    assert!(v.get("compaction_waits").is_none());
     // 900,000 input tokens at $4 and 300 output at $20 per million.
     assert_eq!(
         decimal(&v["compaction_usd"]),

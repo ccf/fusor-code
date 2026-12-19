@@ -3,6 +3,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
+pub use fusor_protocol::Access;
 use fusor_protocol::{
     CacheIntent, ContentBlock, Effort, ErrorClass, Message, ProviderId, StopReason, ToolSpec, Usage,
 };
@@ -77,15 +78,6 @@ impl fmt::Display for ProviderError {
 }
 
 impl std::error::Error for ProviderError {}
-
-/// Who pays for a request this provider serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    /// An API key billed per token. Dollar budgets count these requests.
-    Metered,
-    /// The person's ChatGPT plan. Fusor cannot price these requests.
-    Plan,
-}
 
 /// A model provider that streams responses.
 #[async_trait]

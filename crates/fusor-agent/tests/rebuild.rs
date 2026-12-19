@@ -87,6 +87,7 @@ fn a_failure_with_no_model_after_a_lead_switch_is_priced_at_the_switched_model()
                     usage: Some(usage),
                     message: None,
                     billing: None,
+                    compaction: None,
                 },
             ),
         ];
@@ -137,6 +138,7 @@ mod billing {
             stop: StopReason::EndTurn,
             duration_ms: 1,
             billing: None,
+            compaction: None,
         }
     }
 
@@ -148,6 +150,7 @@ mod billing {
             usage,
             message: None,
             billing: None,
+            compaction: None,
         }
     }
 
@@ -258,16 +261,131 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-#[test]
-fn old_logs_still_rebuild() {
+fn old_log() -> (tempfile::TempDir, SessionId) {
     let tmp = tempfile::tempdir().unwrap();
-    copy_dir(&fixture().join("fusor"), &tmp.path().join("fusor"));
-    let store = SessionStore::open(&tmp.path().join("fusor")).unwrap();
+    copy_dir(&fixture().join("fusor"), tmp.path());
     let id: SessionId = std::fs::read_to_string(fixture().join("session_id"))
         .unwrap()
         .trim()
         .parse()
         .unwrap();
+    (tmp, id)
+}
+
+#[test]
+fn legacy_and_linked_compactions_share_a_log() {
+    use fusor_protocol::{ContentBlock, Message, Role};
+    use serde_json::json;
+    use std::fs;
+
+    let (tmp, id) = old_log();
+    let dir = tmp.path().join("sessions").join(id.to_string());
+    let path = dir.join("log.jsonl");
+    let marker = tmp.path().join("store.json");
+    fs::write(&marker, br#"{"schema":3}"#).unwrap();
+    fs::write(dir.join("live.lock"), []).unwrap();
+
+    // Use the old writer's turn and prefix as-is, changing only the count.
+    let mut old = fs::read_to_string(&path).unwrap();
+    let turn: serde_json::Value = serde_json::from_str(old.lines().rev().nth(1).unwrap()).unwrap();
+    let blob = dir.join("blobs").join(
+        turn["event"]["request"]["prefix"]["sha256"]
+            .as_str()
+            .unwrap(),
+    );
+    let prefix = fs::read(&blob).unwrap();
+    let mut seq = old.lines().count();
+    let turn = |n| {
+        let mut event = turn["event"].clone();
+        event["request"]["message_count"] = json!(n);
+        event
+    };
+    let mut append = |event| {
+        let record = json!({"seq":seq, "ts":"2026-12-18T00:00:00Z", "schema":2, "event":event});
+        old.push_str(&format!("{record}\n"));
+        seq += 1;
+    };
+    let start = |n| json!({"type":"compaction_started","reason":"threshold","messages":n});
+    let user = |text: &str| Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: text.into(),
+            extra: Default::default(),
+        }],
+    };
+    let prompt = |text: &str| json!({"type":"history_message","message":user(text)});
+    let model = json!({"provider":"anthropic","model":"claude-opus-5-5"});
+    let resume = json!({"type":"session_resumed","fusor_version":"test","model":model});
+    append(resume.clone());
+    append(start(6));
+    append(turn(7));
+    append(json!({"type":"history_replaced","messages":6,"message":user("legacy")}));
+    // Each interruption clears a guess before a count-matching ordinary turn.
+    append(start(1));
+    append(prompt("tail"));
+    append(turn(2));
+    append(prompt("after error"));
+    append(start(3));
+    append(json!({"type":"provider_error","class":"dropped","attempt":1}));
+    append(turn(4));
+    append(prompt("after resume"));
+    append(start(5));
+    append(resume);
+    append(turn(6));
+    append(prompt("after upgrade"));
+    append(start(7));
+    fs::write(&path, &old).unwrap();
+
+    let store = SessionStore::open(tmp.path()).unwrap();
+    assert_eq!(fs::read(marker).unwrap(), br#"{"schema":4}"#);
+    assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
+    assert_eq!(fs::read(blob).unwrap(), prefix);
+    let legacy = rebuild_requests(&store, &id).unwrap();
+    let instruction = user(fusor_agent::COMPACT_INSTRUCTION);
+    assert_eq!(legacy[3].messages[6], instruction);
+    assert_eq!(legacy[4].messages, [user("legacy"), user("tail")]);
+    assert_eq!(legacy[5].messages[3], user("after error"));
+    assert_eq!(legacy[6].messages[5], user("after resume"));
+
+    let lock = store.lock_session(&id).unwrap().unwrap();
+    let append = |event| {
+        store
+            .append(&lock, &serde_json::from_value(event).unwrap())
+            .unwrap()
+    };
+    let job = append(json!({
+        "type":"compaction_started","reason":"threshold","messages":6,
+        "model":model,"access":"metered","background":true
+    }));
+    let ordinary = append(turn(8));
+    let mut summary = turn(7);
+    summary["compaction"] = json!({"id":job,"messages":6});
+    append(summary);
+    append(json!({"type":"history_replaced","messages":6,"id":job,"message":user("linked")}));
+    append(turn(4));
+    let mixed = rebuild_requests(&store, &id).unwrap();
+    let log = store.read_log(&id).unwrap();
+    let schemas = log[job as usize..]
+        .iter()
+        .map(|r| r.schema)
+        .collect::<Vec<_>>();
+    assert_eq!(schemas, [4, 2, 4, 4, 2]);
+    assert_eq!(mixed[..7], legacy);
+    assert_eq!(mixed[7].messages[7], user("after upgrade"));
+    assert_eq!(mixed[8].messages[6], instruction);
+    assert_eq!(mixed[9].messages[0], user("linked"));
+    assert_eq!(mixed[9].messages[1..3], mixed[7].messages[6..]);
+    assert_eq!(mixed[9].messages[3].role, Role::Assistant);
+    let bytes = fs::read_to_string(path).unwrap();
+    assert!(bytes.starts_with(&old));
+    let line = bytes.lines().nth(ordinary as usize).unwrap();
+    assert!(!line.contains("compaction"));
+}
+
+#[test]
+fn old_logs_still_rebuild() {
+    let (tmp, id) = old_log();
+    let store = SessionStore::open(tmp.path()).unwrap();
 
     let rebuilt = rebuild_requests(&store, &id).unwrap();
     assert_eq!(rebuilt.len(), 3);
@@ -383,6 +501,7 @@ mod origins {
                 stop: StopReason::EndTurn,
                 duration_ms: 0,
                 billing: None,
+                compaction: None,
             });
         }
         rebuild_requests(&store, &id).unwrap()

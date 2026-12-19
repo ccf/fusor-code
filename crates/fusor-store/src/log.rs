@@ -34,6 +34,17 @@ impl Record for LogRecord {
 
     fn write_schema(body: &LogEvent) -> u32 {
         match body {
+            LogEvent::CompactionStarted { model: Some(_), .. }
+            | LogEvent::ModelTurn {
+                compaction: Some(_),
+                ..
+            }
+            | LogEvent::ProviderError {
+                compaction: Some(_),
+                ..
+            }
+            | LogEvent::HistoryReplaced { id: Some(_), .. }
+            | LogEvent::CompactionClosed { .. } => 4,
             LogEvent::ModelTurn {
                 request, billing, ..
             } if billing.is_some() || request.max_tokens.is_none() => 3,

@@ -100,6 +100,16 @@ impl LoggedCache {
     }
 }
 
+/// Who pays for a request this provider serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    /// An API key billed per token. Dollar budgets count these requests.
+    Metered,
+    /// The person's ChatGPT plan. Fusor cannot price these requests.
+    Plan,
+}
+
 /// How a request was paid for when it was not metered. Key requests omit the mark.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -286,6 +296,8 @@ pub enum LogEvent {
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         billing: Option<Billing>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction: Option<CompactionLink>,
     },
     ToolCall {
         id: String,
@@ -319,6 +331,8 @@ pub enum LogEvent {
         message: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         billing: Option<Billing>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction: Option<CompactionLink>,
     },
     SessionEnded {
         outcome: SessionOutcome,
@@ -341,18 +355,37 @@ pub enum LogEvent {
         kinds: Vec<String>,
         count: u32,
     },
-    /// The lead starts compacting: it sends its first `messages` history messages with the
-    /// fixed compaction instruction. The next `ModelTurn` whose request holds `messages + 1`
-    /// messages is the summary's; neither the instruction nor the reply joins the history.
+    /// The record's sequence number identifies this snapshot in the session.
+    /// Before schema 4 only the reason and cut were recorded.
     CompactionStarted {
         reason: CompactionReason,
         messages: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<Access>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<bool>,
     },
-    /// The summary was accepted: the first `messages` history messages became `message`,
-    /// and the messages after them follow it unchanged.
+    /// Commit the replacement of the first `messages` entries, keeping the tail.
     HistoryReplaced {
         messages: u32,
         message: Message,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join_reason: Option<CompactionReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waited_ms: Option<u64>,
+    },
+    /// End a compaction without changing history. Only provider outcomes carry usage.
+    CompactionClosed {
+        id: u64,
+        disposition: CompactionDisposition,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join_reason: Option<CompactionReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waited_ms: Option<u64>,
     },
     /// The lead's or the sidekicks' model changed. Written to the lead's log when the change
     /// takes effect, before the first request that uses it.
@@ -371,6 +404,23 @@ pub enum LogEvent {
         #[serde(default)]
         confirmed: bool,
     },
+}
+
+/// The start sequence and the number of messages captured for a summary request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionLink {
+    pub id: u64,
+    pub messages: u32,
+}
+
+/// Why a compaction ended without a replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionDisposition {
+    Failed,
+    Rejected,
+    Cancelled,
+    Discarded,
 }
 
 /// Why the lead compacts.

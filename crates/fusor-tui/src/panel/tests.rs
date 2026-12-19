@@ -1304,6 +1304,78 @@ async fn reopen_chat(
 }
 
 #[test]
+fn summary_is_never_an_inbox_wait() {
+    use crate::resume::transcript_tail;
+    use crate::tests::text;
+
+    let user = |s| json!({"role":"user", "content":[text(s)]});
+    let link = json!({"id":6, "messages":2});
+    let summary = json!({
+        "type":"model_turn", "model":LEAD, "compaction":link,
+        "request":{"effort":"medium", "cache_intent":CacheIntent::Long, "cache_tier":H1,
+            "max_tokens":1024, "prefix":{"sha256":"abc", "len":4}, "message_count":3},
+        "message":{"role":"assistant","content":[text("hidden summary")]},
+        "usage":fusor_protocol::Usage::default(), "cost_usd":"0.1",
+        "stop":"end_turn", "duration_ms":3
+    });
+    let error = json!({
+        "type":"provider_error", "class":"overloaded", "attempt":1,
+        "model":model(LEAD), "compaction":link
+    });
+    let install = json!({
+        "type":"history_replaced", "id":6, "messages":2, "message":user("replacement")
+    });
+    let close = json!({"type":"compaction_closed", "id":6, "disposition":"failed"});
+    let visible = |log: &[LogRecord]| {
+        transcript_tail(log, Path::new("."), &Scanner::empty())
+            .into_iter()
+            .map(|row| row.text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for (outcome, ending, note) in [
+        (summary, install, "\n\n  Conversation compacted"),
+        (error, close, ""),
+    ] {
+        let events = json!([
+            {"type":"session_resumed", "model":model(LEAD), "fusor_version":"test"},
+            {"type":"history_message", "message":user("check"), "typed":[0]},
+            {"type":"tool_call", "id":"a", "name":"Read", "input":{}, "decision":"allow"},
+            {"type":"tool_result", "id":"a", "content":"ok", "is_error":false, "duration_ms":1},
+            {"type":"history_message", "message":user("result a"), "typed":[]},
+            {"type":"compaction_started", "reason":"threshold", "messages":2,
+                "model":model(LEAD), "access":"metered", "background":true},
+            {"type":"history_message", "message":user("task finished"), "typed":[]},
+            outcome,
+            {"type":"history_message", "message":user("another task finished"), "typed":[]},
+            {"type":"tool_call", "id":"b", "name":"Read", "input":{}, "decision":"allow"},
+            {"type":"tool_result", "id":"b", "content":"ok", "is_error":false, "duration_ms":1},
+            {"type":"history_message", "message":user("next"), "typed":[0]},
+            ending
+        ]);
+        let log: Vec<_> = serde_json::from_value::<Vec<LogEvent>>(events)
+            .unwrap()
+            .into_iter()
+            .zip(1..)
+            .map(|(event, seq)| LogRecord {
+                seq,
+                ts: (SystemTime::UNIX_EPOCH + Duration::from_secs(seq)).into(),
+                schema: fusor_store::SCHEMA_VERSION,
+                event,
+            })
+            .collect();
+        // Neither the hidden EndTurn nor the later task establishes an
+        // inbox drain. The next prompt could already be queued.
+        let boundary = prompt_boundary(&log).unwrap();
+        assert_eq!(boundary.before, log[3].ts);
+        assert!(boundary.wake.is_none());
+        let ordinary = "  resumed\n\n› check\n\n  Read 2 files\n\n› next";
+        assert_eq!(visible(&log[..log.len() - 1]), ordinary);
+        assert_eq!(visible(&log), format!("{ordinary}{note}"));
+    }
+}
+
+#[test]
 fn a_delivery_does_not_date_the_next_prompt_queued_during_that_flush() {
     use crate::tests::text;
 

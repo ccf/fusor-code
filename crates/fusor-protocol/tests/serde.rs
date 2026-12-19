@@ -135,6 +135,7 @@ fn metered_records() -> [LogEvent; 2] {
             stop: StopReason::EndTurn,
             duration_ms: 25,
             billing: None,
+            compaction: None,
         },
         LogEvent::ProviderError {
             class: ErrorClass::Overloaded,
@@ -146,6 +147,7 @@ fn metered_records() -> [LogEvent; 2] {
             usage: Some(usage),
             message: Some("busy".into()),
             billing: None,
+            compaction: None,
         },
     ]
 }
@@ -171,6 +173,24 @@ fn a_metered_record_is_unchanged() {
     for (event, line) in metered_records().into_iter().zip(lines) {
         assert_eq!(serde_json::to_string(&event).unwrap(), line);
         assert_eq!(serde_json::from_str::<LogEvent>(line).unwrap(), event);
+    }
+}
+
+#[test]
+fn compaction_endings_omit_only_absent_waits() {
+    let endings = [
+        json!({"type":"history_replaced","messages":2,"message":{"role":"user","content":[]},"id":7}),
+        json!({"type":"compaction_closed","id":7,"disposition":"rejected"}),
+    ];
+    for mut ending in endings {
+        for waited in [None, Some(0), Some(123)] {
+            if let Some(ms) = waited {
+                ending["join_reason"] = json!("overflow");
+                ending["waited_ms"] = json!(ms);
+            }
+            let event: LogEvent = serde_json::from_value(ending.clone()).unwrap();
+            assert_eq!(serde_json::to_value(event).unwrap(), ending);
+        }
     }
 }
 
@@ -621,6 +641,7 @@ fn log_events_match_golden_lines() {
             stop: StopReason::ToolUse,
             duration_ms: 900,
             billing: None,
+            compaction: None,
         },
         LogEvent::ToolCall {
             id: "toolu_1".into(),
@@ -648,6 +669,7 @@ fn log_events_match_golden_lines() {
             usage: None,
             message: None,
             billing: None,
+            compaction: None,
         },
         LogEvent::ProviderError {
             class: ErrorClass::Dropped,
@@ -662,6 +684,7 @@ fn log_events_match_golden_lines() {
             }),
             message: None,
             billing: None,
+            compaction: None,
         },
         LogEvent::ProviderError {
             class: ErrorClass::Invalid,
@@ -670,6 +693,7 @@ fn log_events_match_golden_lines() {
             usage: None,
             message: Some("the request was not sent: it held the value of MY_TOKEN".into()),
             billing: None,
+            compaction: None,
         },
         LogEvent::SessionEnded {
             outcome: SessionOutcome::Paused {
@@ -784,6 +808,7 @@ fn the_two_plan_classes_have_snake_case_names() {
             usage: None,
             message: None,
             billing: None,
+            compaction: None,
         };
         let bytes = serde_json::to_vec(&event).unwrap();
         assert_eq!(serde_json::from_slice::<LogEvent>(&bytes).unwrap(), event);
@@ -812,6 +837,7 @@ fn failed_attempt_model_and_pointer_source_round_trip() {
             }),
             message: None,
             billing: None,
+            compaction: None,
         },
         LogEvent::ToolResult {
             id: "toolu_1".into(),
