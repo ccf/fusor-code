@@ -681,6 +681,18 @@ async fn assemble(
     for line in &left_out {
         eprintln!("fusor: {line}");
     }
+    // The keys decide the default pairing, so they are found first: the environment's,
+    // then the credentials file's (Ruling P8).
+    let mut access = keys_and_scanner(&launch);
+    let selection = select(&launch, &settings, &access.0, &access.1);
+    if let Ok(selected) = &selection
+        && let Some(warning) = selected.settings_warning(paths)
+    {
+        eprintln!("fusor: {warning}");
+        // Keep the summary for any other problems.
+        let file = paths.fusor_dir.join("settings.json");
+        report.file_errors.retain(|(path, _)| *path != file);
+    }
     report.merge(skipped);
     if !report.is_empty() {
         eprintln!(
@@ -689,14 +701,11 @@ async fn assemble(
         );
     }
 
-    // The keys decide the default pairing, so they are found first: the environment's,
-    // then the credentials file's (Ruling P8).
-    let mut access = keys_and_scanner(&launch);
     let stop = |reason: String| {
         eprintln!("fusor: {reason}");
         exit::USAGE
     };
-    let mut selection = select(&launch, &settings, &access.0, &access.1).map_err(stop)?;
+    let mut selection = selection.map_err(stop)?;
     let open_store = || {
         SessionStore::open(&paths.fusor_dir).map_err(|e| {
             eprintln!("fusor: {e}");
@@ -1055,11 +1064,11 @@ async fn assemble(
         providers = providers.with(opened.provider.clone());
     }
     #[cfg(all(feature = "test-rig", debug_assertions))]
-    let scripted = if !print
+    let scripted = if (!print || args.no_delegate)
         && !selection.uses_plan(ProviderId::OpenAi)
         && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER")
     {
-        // The terminal rig runs without keys and never constructs a network client.
+        // Scripted runs never construct a network client.
         used.clear();
         providers = providers.with(scripted_provider(path, model.provider, &scanner));
         true

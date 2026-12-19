@@ -171,6 +171,11 @@ impl<'a> Commands<'a> {
         if let Err(outcome) = self.selection() {
             return outcome;
         }
+        // A new record would make the unreadable choice of payer matter again.
+        if self.home.auth == OpenAiAuthChoice::Unreadable {
+            let text = SelectError::UnreadableSettings.message(self.paths);
+            return (exit::USAGE, format!("fusor: {text}"));
+        }
         let ctx = Ctx {
             fusor_dir: dir,
             client: &Arc::new(client),
@@ -745,6 +750,33 @@ mod tests {
         let (code, text) = attempt(launch, fake, REGISTER, false, async |_| true).await;
         assert_eq!(code, 0);
         text
+    }
+
+    #[tokio::test]
+    async fn unreadable_home_settings_allow_status_but_not_a_new_sign_in() {
+        let (_home, mut launch, fake) = fixture().await;
+        let dir = &launch.paths.fusor_dir;
+        fs::write(dir.join("settings.json"), "{").unwrap();
+        let cmd = Commands::new(&launch);
+        let (code, status) = cmd.status();
+        assert_eq!(code, 0);
+        assert!(status.starts_with("ChatGPT sign-in: no record\n"));
+        assert!(status.ends_with("OpenAI access: none (no sign-in or API key)"));
+        let blocked = cmd
+            .run_login(args(), fake.client(), true, |_, _| panic!(), never)
+            .await;
+        assert_eq!(blocked.0, 2);
+        assert!(blocked.1.contains("Could not load ~/.fusor/settings.json"));
+        assert_eq!(
+            fake.requests_to("/.well-known/openid-configuration").await,
+            0
+        );
+        launch
+            .env
+            .insert("OPENAI_API_KEY".into(), "fake-key".into());
+        let (code, status) = Commands::new(&launch).status();
+        assert_eq!(code, 0);
+        assert!(status.ends_with("OpenAI access: API key (no ChatGPT sign-in)"));
     }
 
     #[tokio::test]
