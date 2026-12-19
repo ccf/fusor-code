@@ -221,10 +221,19 @@ fn resume_at_each_compaction_record() {
         if last != "start" {
             put_rule(&mut s, "after");
         }
+        let close = |disposition| {
+            s.log(&LogEvent::CompactionClosed {
+                id: link.id,
+                disposition,
+                join_reason: None,
+                waited_ms: None,
+            })
+            .map(|_| ())
+        };
         let mut expected = Decimal::ONE;
         match last {
             "start" => {}
-            "cancelled" => s.close_compaction(link.id, Cancelled).unwrap(),
+            "cancelled" => close(Cancelled).unwrap(),
             "error" | "failed" => {
                 s.log(&failure(&s, Some(link))).unwrap();
                 expected += turn_cost(
@@ -235,7 +244,7 @@ fn resume_at_each_compaction_record() {
                     },
                 );
                 if last == "failed" {
-                    s.close_compaction(link.id, Failed).unwrap();
+                    close(Failed).unwrap();
                 }
             }
             _ => {
@@ -261,8 +270,8 @@ fn resume_at_each_compaction_record() {
                                 .unwrap();
                         }
                     }
-                    "discarded" => s.close_compaction(link.id, Discarded).unwrap(),
-                    "rejected" => s.close_compaction(link.id, Rejected).unwrap(),
+                    "discarded" => close(Discarded).unwrap(),
+                    "rejected" => close(Rejected).unwrap(),
                     _ => {}
                 }
             }
@@ -271,6 +280,8 @@ fn resume_at_each_compaction_record() {
         let mut origins = s.origins.clone();
         let mut placed = s.placed.clone();
         let (s, _) = resume(s);
+        assert_eq!(s.background.attempted, last != "install", "{last}");
+        assert!(!s.running());
         if last == "install" {
             history = vec![msg(Role::User, "installed"), msg(Role::System, "after")];
             origins = vec![None, None];

@@ -127,6 +127,7 @@ fn cfg() -> LeadConfig {
         role: AgentRole::Lead,
         delegation: false,
         compact_at: None,
+        compact_background: true,
     }
 }
 
@@ -3004,6 +3005,7 @@ async fn interrupt_during_a_summary_ends_the_compaction_and_the_session_goes_on(
     d.live = Some(tx);
     let mut c = cfg();
     c.compact_at = Some(100);
+    c.compact_background = false;
     let mut s = Session::new(d, c).unwrap();
     let id = *s.id();
     let run = tokio::spawn(async move { s.run("go".into(), go()).await });

@@ -3829,6 +3829,139 @@ async fn a_wait_that_ends_as_the_run_ends_starts_no_sidekick() {
 
 // ---- compaction (plan 3, Task 7) ----
 
+#[tokio::test]
+async fn install_reads_the_current_plan() {
+    use fusor_agent::{HeldProvider, Inbox, LeadEvent, LiveEvent, SafePoint, Session};
+    use fusor_protocol::CompactionDisposition;
+    use tokio::sync::{Mutex, mpsc};
+
+    struct Delivery(Mutex<mpsc::Receiver<Vec<LeadEvent>>>);
+    #[async_trait::async_trait]
+    impl Inbox for Delivery {
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint::default()
+        }
+        async fn wait(&self, _: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            self.0.lock().await.recv().await
+        }
+    }
+
+    for broken in [false, true] {
+        let h = H::new(Opts::default()).await;
+        let gone = h.add_step("obsolete work").await;
+        let mut first = end("initial answer").unwrap();
+        first.usage.input = 92_000;
+        let held = Arc::new(HeldProvider::indexed(
+            vec![Ok(first), end("done")],
+            vec![end("summary")],
+        ));
+        let (tx, rx) = mpsc::channel(1);
+        let (live, mut notices) = mpsc::unbounded_channel();
+        let mut deps = h.lead_deps(None);
+        deps.provider = held.clone();
+        deps.compactor = Some(h.sup.compactor());
+        deps.inbox = Some(Arc::new(Delivery(Mutex::new(rx))));
+        deps.live = Some(live);
+        let mut cfg = lead_cfg();
+        cfg.compact_at = Some(100_000);
+        let mut lead = Session::new(deps, cfg).unwrap();
+        let control = async {
+            held.wait_for(0).await;
+            held.release_at(0);
+            let summary = held.wait_for(1).await;
+            assert_eq!(summary.messages.len(), 2);
+            held.release_at(1);
+            while notices.recv().await.unwrap() != LiveEvent::SpendChanged {}
+
+            // Finish two tasks after the summary has already been paid for.
+            // Their actual deliveries stay in the tail, while only the active
+            // task belongs in the newly constructed plan and report blocks.
+            let mut delivery = Vec::new();
+            let kept = h.add_step("new work").await;
+            for (task, step, note) in [("t1", &gone, "old note"), ("t2", &kept, "fresh note")] {
+                h.router.sidekick(task, writes_done(note));
+                let started = h.start(step, &done_brief()).await;
+                assert!(!started.is_error, "{}", started.content);
+                delivery.extend(h.next_events().await.unwrap());
+            }
+            let out = h
+                .tool(
+                    "Plan",
+                    json!({"action":"retract","step":gone,"reason":"obsolete"}),
+                )
+                .await;
+            assert!(!out.is_error, "{}", out.content);
+            delivery.extend(h.next_events().await.unwrap());
+            let journal = h
+                .repo
+                .fusor
+                .join("sessions")
+                .join(h.lead_id())
+                .join("journal.jsonl");
+            let saved = journal.with_extension("bak");
+            if broken {
+                fs::rename(&journal, &saved).unwrap();
+                fs::create_dir(&journal).unwrap();
+            }
+            tx.send(delivery.clone()).await.unwrap();
+            drop(tx);
+            let next = held.wait_for(2).await;
+            if broken {
+                fs::remove_dir(&journal).unwrap();
+                fs::rename(&saved, &journal).unwrap();
+                assert_eq!(next.messages[0], summary.messages[0]);
+            } else {
+                let replacement = &next.messages[0].content;
+                let ContentBlock::Text { text: plan, .. } = &replacement[1] else {
+                    panic!()
+                };
+                assert!(
+                    plan.contains("new work") && plan.contains("t2 (step"),
+                    "{plan}"
+                );
+                assert!(!plan.contains("obsolete work") && !plan.contains("t1 (step"));
+                let ContentBlock::Text { text: notes, .. } = &replacement[2] else {
+                    panic!()
+                };
+                let fresh = envelopes(notes);
+                assert_eq!(fresh.len(), 1, "{replacement:?} {delivery:?}");
+                let (nonce, body) = &fresh[0];
+                assert_eq!(body, "fresh note");
+                assert!(h.nonces.find_issued(nonce).is_some());
+                assert!(!delivery.iter().any(|event| event.text.contains(nonce)));
+                assert_eq!(replacement.len(), 4);
+            }
+            assert_eq!(next.messages[1].content, [text("initial answer")]);
+            assert_eq!(
+                next.messages[2].content,
+                delivery.iter().map(|ev| text(&ev.text)).collect::<Vec<_>>()
+            );
+            held.release_at(2);
+        };
+        let (out, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(lead.run("work".into(), CancellationToken::new()), control)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, TurnOutcome::Completed { .. }));
+        let log = h.repo.store.read_log(lead.id()).unwrap();
+        assert_eq!(
+            log.iter().any(|r| matches!(
+                r.event,
+                LogEvent::CompactionClosed {
+                    disposition: CompactionDisposition::Rejected,
+                    ..
+                }
+            )),
+            broken
+        );
+        assert_eq!(
+            rebuild_requests(&h.repo.store, lead.id()).unwrap(),
+            held.requests()
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn reinject_fails_when_the_journal_cannot_be_read() {
     let h = H::new(Opts::default()).await;

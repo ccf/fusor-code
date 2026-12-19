@@ -154,6 +154,8 @@ pub(crate) struct Replay {
     pub(crate) prompt_tokens: u64,
     /// The message count of the last ordinary turn, reset by a compaction.
     pub(crate) last_ok: usize,
+    /// A restart forgets the job, but does not grant another paid attempt.
+    pub(crate) attempted: bool,
 }
 
 impl Replay {
@@ -262,6 +264,7 @@ impl Replay {
                 self.history.push(message.clone());
                 self.origins.push(None);
             }
+            LogEvent::CompactionStarted { .. } if info.background => self.attempted = true,
             LogEvent::HistoryReplaced {
                 messages, message, ..
             } => {
@@ -282,6 +285,7 @@ impl Replay {
                 );
                 self.prompt_tokens = 0;
                 self.last_ok = 0;
+                self.attempted = false;
             }
             LogEvent::ToolResult {
                 id,

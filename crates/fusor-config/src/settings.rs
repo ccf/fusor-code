@@ -104,6 +104,7 @@ const UNSUPPORTED: &[&str] = &[
 const REPO_REFUSED_KEYS: &[&str] = &[
     "updateCheck",
     "launchBanner",
+    "autoCompactBackgroundEnabled",
     "apiKeyHelper",
     "awsAuthRefresh",
     "awsCredentialExport",
@@ -703,6 +704,14 @@ impl MergedSettings {
             != Some(false)
     }
 
+    /// Allow preparation before the threshold in an uncapped session.
+    pub fn auto_compact_background_enabled(&self) -> bool {
+        self.value
+            .get("autoCompactBackgroundEnabled")
+            .and_then(Value::as_bool)
+            != Some(false)
+    }
+
     /// From `autoCompactWindow`, clamped to Claude Code's range of 100,000 to 1,000,000
     /// tokens; a value that is not a whole number reads as unset.
     pub fn auto_compact_window(&self) -> Option<u64> {
@@ -1101,7 +1110,7 @@ pub(crate) fn sanitise(
         }
         report.unsupported.extend(pointers.into_iter().map(key_ref));
     }
-    let known = Known::new(scope.is_fusor_layer());
+    let known = Known::new(scope);
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     check_typed_leaves(value, file, report);
     if scope.is_repo() {
@@ -1276,14 +1285,17 @@ struct Known {
 }
 
 impl Known {
-    fn new(fusor_layer: bool) -> Self {
-        let fusor = FUSOR_KEYS.iter().filter(|_| fusor_layer);
-        let keys = KNOWN_KEY_LISTS
+    fn new(scope: Scope) -> Self {
+        let fusor = FUSOR_KEYS.iter().filter(|_| scope.is_fusor_layer());
+        let mut keys: Vec<_> = KNOWN_KEY_LISTS
             .iter()
             .flat_map(|list| list.iter())
             .chain(fusor)
             .map(|k| segments(k.strip_suffix(".*").unwrap_or(k)))
             .collect();
+        if matches!(scope, Scope::FusorUser | Scope::Flag) {
+            keys.push(vec!["autoCompactBackgroundEnabled"]);
+        }
         Self { keys }
     }
 
@@ -1433,8 +1445,13 @@ fn read_cache_pins(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 15] = [
+    let checks: [(&[&str], &str, Check); 16] = [
         (&["updateCheck"], "a boolean", Value::is_boolean),
+        (
+            &["autoCompactBackgroundEnabled"],
+            "a boolean",
+            Value::is_boolean,
+        ),
         (&["launchBanner"], "animated, static or off", |v| {
             LaunchBanner::parse(v).is_some()
         }),

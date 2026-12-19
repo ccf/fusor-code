@@ -743,6 +743,7 @@ pub mod sup {
             role: AgentRole::Lead,
             delegation: true,
             compact_at: None,
+            compact_background: true,
         }
     }
 

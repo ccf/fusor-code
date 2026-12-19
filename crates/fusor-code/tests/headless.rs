@@ -160,6 +160,240 @@ fn print_mode_output_is_unchanged() {
 }
 
 #[test]
+fn a_delegated_unattended_final_answer_starts_no_compaction() {
+    // A supervisor supplies an inbox even with no work left to continue the run.
+    let env = Env::git(&[]);
+    env.respond(end_turn("done", usage(800_000, 0, 0, 10)));
+    let out = env
+        .fusor()
+        .args(RUN)
+        .args(["--trust", "--output-format", "json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let result = json_out(&out.stdout);
+    assert_eq!(result["fusor"]["delegation"], "on");
+    assert_eq!(result["result"], "done");
+    assert!(events(&env.log(), "compaction_started").is_empty());
+    assert_eq!(env.requests().len(), 1);
+}
+
+#[test]
+fn a_delegated_unattended_run_starts_preparation_when_a_report_continues_it() {
+    use std::sync::{Mutex, mpsc};
+    use wiremock::{Mock, Request, ResponseTemplate, matchers::path};
+
+    let env = Env::git(&[]);
+    let u = usage(100, 0, 0, 10);
+    let plan = tool_call(
+        "p",
+        "Plan",
+        json!({"action":"add", "text":"Read the greeting"}),
+        u,
+    );
+    let start = tool_call(
+        "d",
+        "Delegate",
+        json!({
+            "action":"start", "step":"s1", "brief":{
+                "kind":"query","goal":"What is the greeting?", "files":["README.md"],
+                "constraints":[], "acceptance":[], "may_edit_tests":false, "capabilities":{},
+                "budget":{"usd_cents":100,"wall_clock_s":600},"hints":[]
+            }
+        }),
+        u,
+    );
+    let replies = Mutex::new(
+        [plan, start, end_turn("waiting", usage(800_000, 0, 0, 10))]
+            .into_iter()
+            .enumerate(),
+    );
+    let report = openai_tool_call(
+        "rep",
+        "Report",
+        json!({
+            "claimed_status":"done","open_questions":[],"notes":"found it",
+            "findings":[{"path":"README.md","start_line":1,"end_line":1,"quote":"hello"}]
+        }),
+        openai_usage(100, 10, 5, 1),
+    );
+    // The report may arrive only after the lead has asked for its third reply.
+    let (tx, rx) = mpsc::channel();
+    let rx = Mutex::new(rx);
+    let sse = |body: String| ResponseTemplate::new(200).set_body_raw(body, "text/event-stream");
+    env.rt.block_on(async {
+        Mock::given(path("/v1/messages"))
+            .respond_with(move |_: &Request| {
+                let Some((index, reply)) = replies.lock().unwrap().next() else {
+                    // Either the summary or the next ordinary request can arrive first.
+                    return sse(end_turn("done", u));
+                };
+                if index == 2 {
+                    tx.send(()).unwrap();
+                }
+                sse(reply)
+            })
+            .mount(&env.mock)
+            .await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(move |_: &Request| {
+                rx.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+                sse(report.clone())
+            })
+            .mount(&env.openai)
+            .await;
+    });
+    let out = env
+        .fusor()
+        .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+        .args(RUN)
+        .args([
+            "--trust",
+            "--model",
+            "anthropic:claude-opus-5-5",
+            "--sidekick-model",
+            "openai:gpt-6-luna",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.child_dirs().len(), 1);
+    let log = common::read_log(&env.lead_dir());
+    let starts = events(&log, "compaction_started");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["background"], true);
+    let before = log
+        .iter()
+        .take_while(|row| row["event"]["type"] != "compaction_started")
+        .last()
+        .unwrap();
+    assert_eq!(before["event"]["type"], "history_message", "{before}");
+    assert!(
+        before["event"]["message"].to_string().contains("found it"),
+        "{before}"
+    );
+}
+
+#[test]
+fn unattended_compaction_stays_quiet() {
+    let fixture = |background: bool, hold: bool| {
+        let env = Env::new();
+        if !background {
+            env.write_fusor_settings(json!({"autoCompactBackgroundEnabled": false}));
+        }
+        // The tool call crosses the threshold, so the next ordinary answer
+        // requires the summary in both modes.
+        let call = tool_call(
+            "g",
+            "Glob",
+            json!({"pattern":"*"}),
+            usage(900_000, 0, 0, 40),
+        );
+        let summary = end_turn("private summary", usage(800_000, 0, 0, 300));
+        let summary = if hold {
+            common::delayed(summary, Duration::from_secs(60))
+        } else {
+            summary.into()
+        };
+        env.script(vec![(
+            "claude-opus-5-5",
+            vec![
+                call.into(),
+                summary,
+                end_turn("done", usage(2_000, 0, 0, 25)).into(),
+            ],
+        )]);
+        env
+    };
+    let args = [
+        "-p",
+        "list files",
+        "--trust",
+        "--no-delegate",
+        "--output-format",
+    ];
+    for format in ["text", "json", "stream-json"] {
+        let run = |background| {
+            let env = fixture(background, false);
+            let output = env.fusor().args(args).arg(format).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stderr = stderr_of(&output);
+            assert!(
+                !stderr.contains("private summary") && !stderr.to_lowercase().contains("compact"),
+                "{stderr}"
+            );
+            let log = env.log();
+            let start = events(&log, "compaction_started")[0];
+            assert_eq!(start["background"], background);
+            assert_eq!(start["messages"], if background { 1 } else { 3 });
+            assert_eq!(events(&log, "history_replaced").len(), 1);
+            if format == "text" {
+                assert_eq!(output.stdout, b"done\n");
+                return Value::Null;
+            }
+            let mut lines: Vec<_> = output
+                .stdout
+                .split(|b| *b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(json_out)
+                .collect();
+            let mut result = lines.pop().unwrap();
+            if format == "stream-json" {
+                assert_eq!(lines, log);
+            } else {
+                assert!(lines.is_empty());
+            }
+            assert_eq!(result["result"], "done");
+            assert_eq!(result["num_turns"], 3);
+            assert_eq!(result["usage"]["input_tokens"], 1_702_000);
+            assert_eq!(result["usage"]["output_tokens"], 365);
+            assert_eq!(result["total_cost_usd"], 6.8153);
+            assert!(!result.to_string().contains("private summary"));
+            assert!(!result.to_string().contains("compaction"));
+            result.as_object_mut().unwrap().remove("duration_ms");
+            result.as_object_mut().unwrap().remove("session_id");
+            result
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    let env = fixture(true, true);
+    let mut child = env
+        .fusor_std()
+        .args(args)
+        .arg("json")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while env.requests().len() < 2 {
+        if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("no summary request: {:?}", child.wait_with_output());
+        }
+        std::thread::yield_now();
+    }
+    send("INT", child.id());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    let result = json_out(&out.stdout);
+    assert_eq!(result["num_turns"], 1);
+    assert_eq!(result["total_cost_usd"], 3.6008);
+    let log = env.log();
+    assert_eq!(
+        events(&log, "compaction_closed")[0]["disposition"],
+        "cancelled"
+    );
+    assert_eq!(log.last().unwrap()["event"]["outcome"], "interrupted");
+    assert!(events(&log, "history_replaced").is_empty());
+    assert_eq!(env.requests().len(), 2);
+}
+
+#[test]
 fn text_output_prints_the_final_message() {
     let env = Env::new();
     env.respond(end_turn("hello there", usage(10, 0, 0, 5)));

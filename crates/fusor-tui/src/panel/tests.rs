@@ -926,6 +926,7 @@ fn lead_cfg(delegation: bool) -> LeadConfig {
         role: AgentRole::Lead,
         delegation,
         compact_at: None,
+        compact_background: true,
     }
 }
 

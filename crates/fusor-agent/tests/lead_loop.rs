@@ -112,6 +112,7 @@ fn cfg() -> LeadConfig {
         role: AgentRole::Lead,
         delegation: false,
         compact_at: None,
+        compact_background: true,
     }
 }
 
@@ -1144,6 +1145,7 @@ async fn only_the_summary_attempts_link_to_their_compaction_starts() {
         script,
         LeadConfig {
             compact_at: Some(AT),
+            compact_background: false,
             ..cfg()
         },
     );
@@ -2051,6 +2053,7 @@ fn a_working_directory_name_cannot_close_the_environment_block() {
 fn sidekick_cfg() -> LeadConfig {
     let mut c = cfg();
     c.role = AgentRole::Sidekick;
+    c.compact_background = false;
     c.retry.max_wait = Duration::ZERO;
     c
 }
@@ -2824,6 +2827,7 @@ mod plan_access {
             deps,
             LeadConfig {
                 compact_at: Some(100),
+                compact_background: false,
                 ..cfg()
             },
         )
@@ -3257,24 +3261,200 @@ mod plan_access {
 
     #[tokio::test]
     async fn a_key_choice_during_a_threshold_summary_routes_the_next_request() {
+        switch_during_serial_summary(CompactionReason::Threshold, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_key_choice_during_a_serial_overflow_summary_retries_the_resend_on_the_key() {
+        for background in [false, true] {
+            switch_during_serial_summary(CompactionReason::Overflow, background).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_choice_during_a_requested_summary_installs_it_before_switching_models() {
+        for background in [false, true] {
+            switch_during_serial_summary(CompactionReason::Requested, background).await;
+        }
+    }
+
+    async fn switch_during_serial_summary(reason: CompactionReason, background: bool) {
+        use CompactionReason::{Overflow, Requested, Threshold};
+
         let e = env();
-        let (mut deps, _, _) = chat_on_plan(&e, vec![], vec![]);
-        let held = HeldRefusal::at(
-            FakeProvider::new(vec![glob_turn("g"), end("summary")]).on_plan(),
-            2,
-        );
+        let (mut deps, _, inbox) = chat_on_plan(&e, vec![], vec![]);
+        deps.prices.models.insert(OTHER.into(), price());
+        let meter = deps.meter.clone();
+        let mut plan_script = vec![glob_turn("g")];
+        let mut key_script = Vec::new();
+        if reason == Overflow {
+            plan_script.push(err(ErrorClass::ContextOverflow, None));
+            // This failure must retry the ordinary resend. A second summary
+            // here would have only one attempt and fail recovery.
+            key_script.push(err(ErrorClass::Overloaded, None));
+        }
+        plan_script.push(end("plan summary"));
+        key_script.push(end("done"));
+        let count = plan_script.len();
+        let held = HeldRefusal::at(FakeProvider::new(plan_script).on_plan(), count);
         deps.provider = held.clone();
-        let key = Arc::new(FakeProvider::new(vec![end("done")]));
-        let mut config = cfg();
-        config.compact_at = Some(100);
-        let mut s = Session::new(deps, config).unwrap();
+        let key = Arc::new(FakeProvider::new(key_script));
+        let mut s = Session::new(
+            deps,
+            LeadConfig {
+                compact_background: background,
+                compact_at: (reason == Threshold).then_some(100),
+                ..cfg()
+            },
+        )
+        .unwrap();
+        if reason == Requested {
+            let switch = s.model_switch();
+            *inbox.between_requests.lock().unwrap() = Some(Box::new(move || {
+                switch
+                    .request(SwitchRequest {
+                        compact_always: true,
+                        ..SwitchRequest::new(other_model(), CacheIntent::Long, None)
+                    })
+                    .unwrap();
+            }));
+        }
         held.answer_during(&mut s, key.clone()).await;
-        assert_eq!(held.inner.requests().len(), 2);
-        assert_eq!(key.requests().len(), 1);
-        let log = attempts(&e, &s);
-        assert_plan_turn(&log[1], usage(10));
-        assert_eq!(keys(&log[2]), TURN_KEYS);
-        assert_eq!(s.spend_usd(), turn_cost(&price(), &usage(10)));
+        assert!(!s.access_switch().on_plan());
+
+        let plan = held.inner.requests();
+        assert_eq!(plan.len(), count);
+        let summary = &plan[count - 1];
+        let cut = if reason == Overflow { 1 } else { 3 };
+        assert_eq!(summary.model, MODEL);
+        assert_eq!(summary.messages.len(), cut + 1);
+        assert_eq!(
+            summary.messages[cut].content,
+            [text(fusor_agent::COMPACT_INSTRUCTION)]
+        );
+        let replacement = Message {
+            role: Role::User,
+            content: vec![
+                text("<fusor_summary>\nplan summary\n</fusor_summary>"),
+                text("Continue from here."),
+            ],
+        };
+        let mut expected = plan[0].clone();
+        expected.messages = vec![replacement.clone()];
+        expected.origins = vec![None];
+        if reason == Overflow {
+            expected
+                .messages
+                .extend_from_slice(&plan[1].messages[cut..]);
+            expected.origins.extend_from_slice(&plan[1].origins[cut..]);
+            assert_eq!(last_results(&expected)[0].0, "g");
+        } else if reason == Requested {
+            expected.model = OTHER.into();
+        }
+        let sent = key.requests();
+        assert_eq!(sent.len(), if reason == Overflow { 2 } else { 1 });
+        for request in &sent {
+            assert_eq!(request, &expected);
+        }
+
+        let log = events(&e.store, s.id());
+        let mut starts = log
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| matches!(event, LogEvent::CompactionStarted { .. }));
+        let (index, start) = starts.next().unwrap();
+        assert!(starts.next().is_none());
+        assert!(matches!(start, LogEvent::CompactionStarted {
+            reason: why, access: Some(Access::Plan), background: Some(false), messages, ..
+        } if *why == reason && *messages as usize == cut));
+        let after = &log[index + 1..];
+        assert!(matches!(after, [
+            LogEvent::ModelTurn { billing: Some(Billing::Plan), compaction: Some(link), .. },
+            LogEvent::HistoryReplaced { id: Some(id), messages, message, .. },
+            ..
+        ] if *id == link.id && *messages as usize == cut && *message == replacement));
+        assert!(
+            !log.iter()
+                .any(|ev| matches!(ev, LogEvent::CompactionClosed { .. }))
+        );
+        if reason == Overflow {
+            assert!(matches!(
+                &after[2..],
+                [
+                    LogEvent::ProviderError {
+                        class: ErrorClass::Overloaded,
+                        attempt: 1,
+                        compaction: None,
+                        billing: None,
+                        ..
+                    },
+                    LogEvent::ModelTurn {
+                        compaction: None,
+                        billing: None,
+                        ..
+                    },
+                    LogEvent::SessionEnded {
+                        outcome: SessionOutcome::Completed
+                    },
+                ]
+            ));
+        } else if reason == Requested {
+            assert!(matches!(&after[2], LogEvent::ModelSwitch { to, .. } if *to == other_model()));
+        }
+
+        let records = attempts(&e, &s);
+        assert_eq!(records.len(), count + sent.len());
+        assert_plan_turn(&records[0], usage(500));
+        assert_plan_turn(&records[count - 1], usage(10));
+        assert_eq!(keys(records.last().unwrap()), TURN_KEYS);
+        let cost = turn_cost(&price(), &usage(10));
+        assert_eq!(s.spend_usd(), cost);
+        let mut total = usage(500);
+        total.add(&usage(10));
+        total.add(&usage(10));
+        assert_eq!(meter.totals(), (cost, true, Some(total)));
+
+        // A plan request has no output limit on the wire or in the log.
+        let mut successful = [plan[0].clone(), summary.clone(), expected];
+        successful[0].max_tokens = 0;
+        successful[1].max_tokens = 0;
+        assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), successful);
+    }
+
+    #[tokio::test]
+    async fn a_late_plan_stop_on_a_serial_overflow_summary_does_not_pause_a_move_to_the_key() {
+        use fusor_protocol::CompactionDisposition;
+
+        for class in [ErrorClass::PlanLimit, ErrorClass::SignInEnded] {
+            let e = env();
+            let (mut deps, _, inbox) = chat_on_plan(&e, vec![], vec![]);
+            let script = vec![
+                glob_turn("g"),
+                err(ErrorClass::ContextOverflow, None),
+                err(class.clone(), Some(usage(7))),
+            ];
+            let held = HeldRefusal::at(FakeProvider::new(script).on_plan(), 3);
+            deps.provider = held.clone();
+            let key = Arc::new(FakeProvider::new(vec![end("done")]));
+            let mut s = Session::new(deps, cfg()).unwrap();
+            held.answer_during(&mut s, key.clone()).await;
+            assert_eq!(inbox.waits(), [Pause::EndTurn]);
+            assert_eq!(key.requests(), [held.inner.requests()[1].clone()]);
+            assert_eq!(s.spend_usd(), turn_cost(&price(), &usage(10)));
+
+            let log = events(&e.store, s.id());
+            let starts = summaries(&log, CompactionReason::Overflow);
+            assert_eq!(starts.len(), 1);
+            assert!(matches!(starts[0], [
+                LogEvent::ProviderError {
+                    class: stopped, usage: Some(billed), billing: Some(Billing::Plan),
+                    compaction: Some(link), ..
+                },
+                LogEvent::CompactionClosed { id, disposition: CompactionDisposition::Failed, .. },
+                LogEvent::ModelTurn { billing: None, compaction: None, .. },
+                LogEvent::SessionEnded { outcome: SessionOutcome::Completed },
+            ] if *stopped == class && *billed == usage(7) && *id == link.id));
+        }
     }
 
     #[tokio::test]

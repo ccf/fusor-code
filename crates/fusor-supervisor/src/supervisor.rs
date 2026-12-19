@@ -1938,6 +1938,7 @@ impl Supervisor {
             delegation: false,
             // Compaction for sidekicks is Later (plan 3).
             compact_at: None,
+            compact_background: false,
         };
         let meta = cfg.meta(
             &work,

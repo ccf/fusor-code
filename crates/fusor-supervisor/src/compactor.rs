@@ -23,6 +23,11 @@ pub(crate) struct PlanCompactor {
 }
 
 impl Compactor for PlanCompactor {
+    fn plan_epoch(&self) -> Option<u64> {
+        let stops = self.sup.upgrade()?.plan_stops();
+        (stops.closed.is_empty() && !stops.on_key).then_some(stops.seq)
+    }
+
     fn reinject(&self) -> Result<Vec<ContentBlock>, String> {
         let Some(sup) = self.sup.upgrade() else {
             return Ok(Vec::new());

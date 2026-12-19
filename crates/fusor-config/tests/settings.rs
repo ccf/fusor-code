@@ -2046,6 +2046,48 @@ fn invalid_launch_banner_values_are_reported_and_skipped() {
 }
 
 #[test]
+fn background_compaction_only_takes_the_fusor_home_and_flag() {
+    let t = Tree::new();
+    let pointer = "/autoCompactBackgroundEnabled";
+    let off = json!({"autoCompactBackgroundEnabled": false});
+    let on = json!({"autoCompactBackgroundEnabled": true});
+    assert!(load(&t, None).0.auto_compact_background_enabled());
+    for path in [t.managed_file(), t.user()] {
+        write(&path, off.clone());
+    }
+    let (merged, report) = load(&t, None);
+    assert!(merged.auto_compact_background_enabled());
+    assert!(!merged.sources.contains_key(pointer));
+    assert_eq!(report.unknown_keys.len(), 2);
+
+    write(&t.fusor_user(), off);
+    for path in [t.project(), t.local(), t.fusor_project()] {
+        write(&path, on.clone());
+        let (merged, report) = load(&t, None);
+        assert!(report.refused_repo_keys.contains(&key(&path, pointer)));
+        assert!(!merged.auto_compact_background_enabled());
+        assert!(merged.auto_compact_enabled());
+        assert_eq!(merged.sources[pointer].0, Scope::FusorUser);
+    }
+    write(&t.flag(), on);
+    let (merged, _) = load(&t, Some(&t.flag()));
+    assert!(merged.auto_compact_background_enabled());
+    assert_eq!(merged.sources[pointer].0, Scope::Flag);
+
+    write(&t.flag(), json!({"autoCompactBackgroundEnabled": "false"}));
+    let (merged, report) = load(&t, Some(&t.flag()));
+    assert!(!merged.auto_compact_background_enabled());
+    assert_eq!(merged.sources[pointer].0, Scope::FusorUser);
+    assert_eq!(
+        report.file_errors,
+        [(
+            t.flag(),
+            format!("{pointer}: expected a boolean; entry skipped")
+        )]
+    );
+}
+
+#[test]
 fn auto_compact_settings_are_read() {
     let t = Tree::new();
     let (merged, _) = load(&t, None);

@@ -133,6 +133,7 @@ pub(crate) fn launch(
         role: AgentRole::Lead,
         delegation: false,
         compact_at: None,
+        compact_background: true,
     };
     TuiLaunch {
         deps,
@@ -580,6 +581,7 @@ async fn compaction_shows_a_line_when_it_starts_and_ends() {
         end("two"),
     ]));
     let mut l = launch(&e, fake.clone(), None);
+    l.cfg.compact_background = false;
     l.cfg.compact_at = Some(50);
     let mut c = chat(l);
     c.send("hello");
@@ -594,6 +596,219 @@ async fn compaction_shows_a_line_when_it_starts_and_ends() {
     assert!(!has(&lines, "SUMMARY TEXT"), "{}", c.screen());
     assert_eq!(fake.requests().len(), 3);
     c.quit().await;
+}
+
+#[tokio::test]
+async fn background_compaction_tracks_the_live_turn_and_replacement() {
+    for ready in [false, true] {
+        for replace in [false, true] {
+            let e = env();
+            let (mut c, held) = background_chat(&e, 850_000).await;
+            c.send("second");
+            c.pump_until(|c| c.live_region().contains("in flight"))
+                .await;
+            let interrupted = held.wait_for(2).await;
+            c.assert_estimate(
+                800_000 + size::tokens(size::message_bytes(&interrupted.messages[1..])),
+            );
+            if ready {
+                finish_in_background(&mut c, &held).await;
+            }
+            if replace {
+                c.type_str("instead");
+                c.on_event(ctrl('x'));
+                c.on_event(ctrl('s'));
+            } else {
+                c.on_event(key(KeyCode::Esc));
+                c.idle().await;
+                assert!(!has(&c.committed(), "Conversation compacted"));
+                c.send("instead");
+            }
+            c.pump_until(|c| c.live_region().contains("replacement answer"))
+                .await;
+            let resumed = held.wait_for(3).await;
+            assert_eq!(last_texts(&held.requests(), 3), ["instead"]);
+            assert_eq!(resumed.messages[1..3], interrupted.messages[1..3]);
+            assert_eq!(resumed.messages[0] != interrupted.messages[0], ready);
+            if ready {
+                c.assert_estimate(size::tokens(
+                    size::prefix_len(&resumed.system, &resumed.tools)
+                        + size::message_bytes(&resumed.messages),
+                ));
+            } else {
+                finish_in_background(&mut c, &held).await;
+            }
+            held.release_at(3);
+            c.idle().await;
+            assert_eq!(c.app.status.context.unwrap().tokens, 100);
+            assert!(!c.app.status.context.unwrap().estimated);
+            c.send("continue");
+            c.pump_until(|c| c.live_region().contains("last answer"))
+                .await;
+            let last = held.wait_for(4).await;
+            assert!(
+                json!(last.messages[0])
+                    .to_string()
+                    .contains("private summary")
+            );
+            if !ready {
+                c.assert_estimate(size::tokens(
+                    size::prefix_len(&last.system, &last.tools)
+                        + size::message_bytes(&last.messages),
+                ));
+            }
+            held.release_at(4);
+            c.idle().await;
+            let lines = c.committed().join("\n");
+            assert_eq!(
+                lines.matches("Conversation compacted").count(),
+                1,
+                "{lines}"
+            );
+            assert!(
+                !lines.contains("Compacting") && !lines.contains("private summary"),
+                "{lines}"
+            );
+            c.quit().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn esc_interrupts_only_the_wait_for_background_compaction() {
+    let e = env();
+    let (mut c, held) = background_chat(&e, 800_000).await;
+    c.send("second");
+    c.pump_until(|c| has(&c.committed(), "Compacting the conversation"))
+        .await;
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    let lines = c.committed().join("\n");
+    assert!(lines.contains("interrupted"), "{lines}");
+    assert!(!lines.contains("did not finish"), "{lines}");
+    assert!(!lines.contains("Conversation compacted"), "{lines}");
+    finish_in_background(&mut c, &held).await;
+    c.send("continue");
+    let req = held.wait_for(2).await;
+    assert!(
+        json!(req.messages[0])
+            .to_string()
+            .contains("private summary")
+    );
+    held.release_at(2);
+    c.idle().await;
+    let lines = c.committed().join("\n");
+    assert_eq!(
+        lines.matches("Conversation compacted").count(),
+        1,
+        "{lines}"
+    );
+    assert!(!lines.contains("did not finish"), "{lines}");
+    c.quit().await;
+}
+
+async fn background_chat(e: &Env, threshold: u64) -> (Chat<TestBackend>, Arc<HeldProvider>) {
+    let mut first = end("first").unwrap();
+    first.usage.input = 800_000;
+    let mut summary = end("private summary").unwrap();
+    summary.usage.input = 930_000;
+    let held = Arc::new(HeldProvider::indexed(
+        vec![
+            Ok(first),
+            end("in flight"),
+            end("replacement answer"),
+            end("last answer"),
+        ],
+        vec![Ok(summary)],
+    ));
+    let mut l = launch(e, held.clone(), None);
+    l.cfg.compact_at = Some(threshold);
+    l.compact_at = Arc::new(move |_| Some(threshold));
+    l.auto_compact = true;
+    let mut c = chat_sized(l, 160, 30);
+    c.send("hello");
+    held.wait_for(0).await;
+    held.release_at(0);
+    c.idle().await;
+    held.wait_for(1).await;
+    assert!(c.live_region().contains("Context: 80%"));
+    assert!(c.live_region().contains("Cost: $4.00"));
+    (c, held)
+}
+
+async fn finish_in_background(c: &mut Chat<TestBackend>, held: &HeldProvider) {
+    let reading = c.app.status.context;
+    held.release_at(1);
+    let event = tokio::time::timeout(Duration::from_secs(10), c.live.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event, LiveEvent::SpendChanged);
+    c.on_live(event);
+    c.draw().unwrap();
+    assert_eq!(c.app.status.context, reading);
+    assert!(c.live_region().contains("Cost: $8.65"), "{}", c.screen());
+    assert!(!c.screen().contains("private summary"));
+    assert!(!has(&c.committed(), "Conversation compacted"));
+}
+
+#[tokio::test]
+async fn background_compaction_ends_with_the_chat() {
+    use fusor_protocol::CompactionDisposition::{Cancelled, Discarded};
+
+    for ready in [false, true] {
+        for command in ["/quit", "/clear", "/resume"] {
+            let e = env();
+            let (mut c, held) = background_chat(&e, 850_000).await;
+            if ready {
+                finish_in_background(&mut c, &held).await;
+            }
+            c.on_event(key(KeyCode::Esc));
+            assert!(!c.app.busy && !c.app.interrupting);
+            assert!(c.live_region().contains("Context: 80%"));
+            c.send(command);
+            let ended = tokio::time::timeout(
+                Duration::from_secs(10),
+                c.run_loop(futures::stream::pending()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ended.cleared, command == "/clear");
+            assert_eq!(ended.resume, command == "/resume");
+            assert_eq!(held.requests().len(), 2);
+            let log = e.store.read_log(&ended.id).unwrap();
+            let closed: Vec<_> = log
+                .iter()
+                .filter_map(|r| match r.event {
+                    LogEvent::CompactionClosed { disposition, .. } => Some(disposition),
+                    LogEvent::HistoryReplaced { .. } => panic!("unexpected install on {command}"),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(closed, [if ready { Discarded } else { Cancelled }]);
+            assert!(matches!(
+                log.last().unwrap().event,
+                LogEvent::SessionEnded { .. }
+            ));
+            if ended.cleared || ended.resume {
+                let fake = Arc::new(FakeProvider::new(vec![end("ok")]));
+                let mut next = launch(&e, fake.clone(), None);
+                if ended.resume {
+                    next.deps.session =
+                        Some(fusor_agent::CreatedSession::reopen(&e.store, &ended.id).unwrap());
+                    next.resume = Some(Resumed::default());
+                }
+                let mut next = chat(next);
+                next.send("new");
+                next.idle().await;
+                let messages = &fake.requests()[0].messages;
+                assert_eq!(messages.len(), if ended.resume { 3 } else { 1 });
+                assert!(!json!(messages).to_string().contains("private summary"));
+                assert!(!has(&next.committed(), "Conversation compacted"));
+                next.quit().await;
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -619,6 +834,7 @@ async fn context_tracks_the_installed_history() {
             end("ordinary reply"),
         ]));
         let mut l = launch(&e, held.clone(), None);
+        l.cfg.compact_background = false;
         l.deps.prices.models.get_mut(MODEL).unwrap().context_window = Some(100_000);
         l.cfg.compact_at = Some(60_000);
         l.compact_at = Arc::new(|_| Some(60_000));
@@ -2041,6 +2257,7 @@ async fn esc_during_a_summary_ends_the_compaction_and_the_chat_goes_on() {
         end("two"),
     ]));
     let mut l = launch(&e, held.clone(), None);
+    l.cfg.compact_background = false;
     l.cfg.compact_at = Some(50);
     let mut c = chat(l);
     held.release();
