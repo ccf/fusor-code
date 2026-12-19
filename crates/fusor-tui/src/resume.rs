@@ -88,15 +88,6 @@ pub fn moved_note(records: &[LogRecord], model: &ModelRef) -> Option<String> {
     ))
 }
 
-/// The prompt of the last answered request in `records`, in tokens: the status line's
-/// context when a session is resumed.
-pub fn last_context(records: &[LogRecord]) -> Option<u64> {
-    records.iter().rev().find_map(|r| match &r.event {
-        LogEvent::ModelTurn { usage, .. } => Some(usage.prompt_tokens()),
-        _ => None,
-    })
-}
-
 /// The transcript of a session's log, as the chat showed it, cut to its last
 /// [`TAIL_LINES`] rows, with a note above them saying how many were left out.
 ///

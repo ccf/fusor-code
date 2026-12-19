@@ -345,20 +345,22 @@ impl Replay {
         Ok(None)
     }
 
-    /// The tool calls of the history's last message, when it is an assistant turn that no
-    /// message answers yet: a session that stopped mid-tool.
+    /// Repair the whole trailing exchange. A paused reply can carry a call
+    /// even when its continuation has none.
     pub(crate) fn unanswered(&self) -> Vec<String> {
-        match self.history.last() {
-            Some(m) if m.role == Role::Assistant => m
-                .content
-                .iter()
-                .filter_map(|b| match b {
-                    ContentBlock::ToolUse { id, .. } => Some(id.clone()),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        }
+        let start = self
+            .history
+            .iter()
+            .rposition(|m| m.role != Role::Assistant)
+            .map_or(0, |i| i + 1);
+        self.history[start..]
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }
 

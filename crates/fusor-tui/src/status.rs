@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use fusor_agent::SpendMeter;
+use fusor_agent::{ContextReading, SpendMeter};
 use fusor_policy::PermissionMode;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -39,8 +39,8 @@ pub struct Status {
     pub effort: String,
     /// The model's context window in tokens, when the price table knows it.
     pub window: Option<u64>,
-    /// The last answered request's prompt, in tokens; `None` before the first answer.
-    pub context: Option<u64>,
+    /// The lead's latest measured prompt or estimate of the current history.
+    pub context: Option<ContextReading>,
     /// The session's meter: the lead's spend and its sidekicks'.
     pub meter: Option<Arc<SpendMeter>>,
     pub mode: PermissionMode,
@@ -62,16 +62,23 @@ impl Default for Status {
 }
 
 impl Status {
-    fn context_percent(&self) -> Option<u64> {
-        self.window
-            .map(|w| self.context.unwrap_or(0).saturating_mul(100) / w.max(1))
+    fn context_percent(&self) -> Option<String> {
+        let window = self.window?;
+        let tokens = self.context.map_or(0, |c| c.tokens);
+        let percent = tokens.saturating_mul(100) / window.max(1);
+        let mark = if self.context.is_some_and(|c| c.estimated) {
+            "~"
+        } else {
+            ""
+        };
+        Some(format!("{mark}{percent}%"))
     }
 
-    /// How much of the model's window the last request used, for `/status`.
+    /// How much of the model's window is in use, for `/status`.
     pub fn context_use(&self) -> String {
         match self.context_percent() {
             None => "context: window unknown".into(),
-            Some(percent) => format!("context {percent}%"),
+            Some(percent) => format!("context {percent}"),
         }
     }
 
@@ -221,7 +228,7 @@ impl App {
         let (state, lead, ready) = self.state_and_lead(width, exhausted, &c);
         let context = s
             .context_percent()
-            .map_or_else(|| "Window unknown".into(), |p| format!("{p}%"));
+            .unwrap_or_else(|| "Window unknown".into());
         // Follow the lead's compaction threshold, using the same share of the
         // full window even if automatic compaction is disabled.
         let threshold = self
@@ -232,7 +239,7 @@ impl App {
         let high = s
             .context
             .zip(threshold)
-            .is_some_and(|(used, at)| used >= at);
+            .is_some_and(|(used, at)| used.tokens >= at);
 
         // Keep a prefix of each row. Drop help, cost, context, effort, then lead.
         let first = fit_row(

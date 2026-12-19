@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use fusor_agent::{FakeProvider, SpendMeter};
+use fusor_agent::{ContextReading, FakeProvider, SpendMeter};
 use fusor_policy::PermissionMode;
 use fusor_protocol::ProviderId;
 use ratatui::backend::TestBackend;
@@ -421,7 +421,10 @@ async fn status_colours_distinguish_labels_values_and_attention() {
     let sky = Color::Rgb(59, 157, 255);
     let text = Color::Reset;
     let deep = Color::Rgb(255, 154, 60);
-    app.status.context = Some(849_999);
+    app.status.context = Some(ContextReading {
+        tokens: 849_999,
+        estimated: false,
+    });
     check(
         app,
         &[
@@ -438,7 +441,10 @@ async fn status_colours_distinguish_labels_values_and_attention() {
             ("Off", text),
         ],
     );
-    app.status.context = Some(850_000);
+    app.status.context = Some(ContextReading {
+        tokens: 850_000,
+        estimated: false,
+    });
     app.status.mode = PermissionMode::Plan;
     app.status.delegating = false;
     meter.charge(Decimal::ONE);
