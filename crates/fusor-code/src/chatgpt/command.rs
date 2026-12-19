@@ -50,7 +50,7 @@ impl LoginArgs {
         &self,
         command: &LoginContext<'_>,
         terminal: bool,
-        show: impl FnOnce(&str, bool) -> bool,
+        show: impl FnOnce(Option<&str>, &str, bool) -> bool,
         ask: impl AsyncFnOnce(Vec<String>) -> bool,
     ) -> Result<LoginSuccess, Outcome> {
         let client = IssuerClient::new(Issuer::openai())
@@ -64,7 +64,7 @@ impl LoginArgs {
         command: &LoginContext<'_>,
         client: IssuerClient,
         terminal: bool,
-        show: impl FnOnce(&str, bool) -> bool,
+        show: impl FnOnce(Option<&str>, &str, bool) -> bool,
         ask: impl AsyncFnOnce(Vec<String>) -> bool,
     ) -> Result<LoginSuccess, Outcome> {
         let dir = &command.paths.fusor_dir;
@@ -80,7 +80,8 @@ impl LoginArgs {
             client: &Arc::new(client),
             scanner: &command.scanner,
         };
-        let present = |url: &str, flag| show(&page(command.home, command.has_key, url), flag);
+        let warning = page_warning(command.home, command.has_key);
+        let present = |url: &str, flag| show(warning.as_deref(), url, flag);
         let grant = authenticate(&ctx, &Options::from(self), terminal, present, ask)
             .await
             .map_err(|error| command.failure(error))?;
@@ -109,14 +110,13 @@ const SIGNED_IN: &str = "Signed in with ChatGPT.";
 const MISSING_KEY: &str =
     "Your setting providers.openai.auth chooses the API key, but no OpenAI API key was found.";
 
-fn page(home: OpenAiSettings, has_key: bool, url: &str) -> String {
-    let warning = match (home.auth, has_key) {
-        (OpenAiAuthChoice::ApiKey, false) => format!("{MISSING_KEY} Your code goes to OpenAI either way.\n"),
-        (OpenAiAuthChoice::ApiKey, true) => "Your setting providers.openai.auth keeps OpenAI requests on your API key, which is metered. Signing in changes nothing until you change it. Your code goes to OpenAI either way.\n".into(),
-        _ if home.base_url_set => format!("{}\n", access::stop_text(Stop::BaseUrl, has_key)),
-        _ => String::new(),
-    };
-    format!("{warning}Open this page in a browser to sign in:\n{url}")
+fn page_warning(home: OpenAiSettings, has_key: bool) -> Option<String> {
+    match (home.auth, has_key) {
+        (OpenAiAuthChoice::ApiKey, false) => Some(format!("{MISSING_KEY} Your code goes to OpenAI either way.")),
+        (OpenAiAuthChoice::ApiKey, true) => Some("Your setting providers.openai.auth keeps OpenAI requests on your API key, which is metered. Signing in changes nothing until you change it. Your code goes to OpenAI either way.".into()),
+        _ if home.base_url_set => Some(access::stop_text(Stop::BaseUrl, has_key)),
+        _ => None,
+    }
 }
 
 pub(super) async fn authenticate(
@@ -410,23 +410,27 @@ mod tests {
             cmd.has_key = has_key;
             cmd.home = OpenAiSettings { auth, base_url_set };
             let mut port = 0;
-            let show = |text: &str, _| {
-                let url = text.rsplit_once('\n').unwrap().1;
+            let show = |actual: Option<&str>, url: &str, flag| {
+                assert_eq!(actual, warning);
+                let text = login::tests::local_page(actual, url, flag, |_| panic!());
                 let prefix = warning.map_or(String::new(), |line| format!("{line}\n"));
                 assert_eq!(
                     text,
-                    format!("{prefix}Open this page in a browser to sign in:\n{url}")
+                    format!("{prefix}Open this page in a browser to sign in:\n{url}\n")
                 );
                 assert!(url.starts_with(&fake.uri()));
                 let redirect = param(url, "redirect_uri").unwrap();
                 port = url::Url::parse(&redirect).unwrap().port().unwrap();
                 false
             };
-            let result = args()
-                .sign_in_with(&cmd, fake.client(), true, show, never)
-                .await
-                .err()
-                .unwrap();
+            let result = LoginArgs {
+                no_browser: true,
+                ..args()
+            }
+            .sign_in_with(&cmd, fake.client(), true, show, never)
+            .await
+            .err()
+            .unwrap();
             assert_eq!(result.0, 1);
             assert!(result.1.starts_with("Could not show the sign-in page."));
             assert_ne!(port, 0);
@@ -445,8 +449,8 @@ mod tests {
                 let (_home, launch, fake) = fixture().await;
                 // A returning account may reach presentation without a terminal.
                 sign_in(&launch, &fake).await;
-                let show = |page: &str, flag| {
-                    let shown = login::present(page, flag);
+                let show = |warning: Option<&str>, url: &str, flag| {
+                    let shown = login::tests::piped(warning, url, flag);
                     assert!(!shown);
                     shown
                 };
@@ -521,7 +525,14 @@ mod tests {
         let storage = "Fusor saves your sign-in to ~/.fusor/chatgpt-auth.json.";
         let logout = "Run fusor logout to remove it.";
         assert!(help.contains(&format!("{storage}\n{logout}\n")), "{help}");
-        let ordinary = page(OpenAiSettings::default(), false, "https://example.test/");
+        assert!(
+            help.lines().any(|line| line
+                .trim_end()
+                .ends_with("Print the sign-in page without opening a browser.")),
+            "{help}"
+        );
+        assert!(!help.contains("This is the default."));
+        let ordinary = login::tests::local_page(None, "https://example.test/", false, |_| true);
         assert!(!ordinary.contains(storage) && !ordinary.contains(logout));
     }
 
@@ -569,8 +580,7 @@ mod tests {
             assert_eq!(opts.switch, form.contains("--switch"));
             assert_eq!(opts.reconsent, consent);
             args.port = Some(0);
-            let show = |page: &str, flag| {
-                let url = page.lines().last().unwrap();
+            let show = |_: Option<&str>, url: &str, flag| {
                 let prompt = param(url, "prompt");
                 assert_eq!(prompt.as_deref(), consent.then_some("consent"));
                 assert_eq!(flag, form.contains("--no-browser"));
@@ -621,8 +631,23 @@ mod tests {
         scope: &str,
         ask: impl AsyncFnOnce(Vec<String>) -> bool,
     ) -> Result<LoginSuccess, Outcome> {
+        attempt_presenting(launch, fake, browser, args, scope, |_, _, _| {}, ask).await
+    }
+
+    async fn attempt_presenting(
+        launch: &Launch,
+        fake: &FakeIssuer,
+        browser: Browser<'_>,
+        args: LoginArgs,
+        scope: &str,
+        present: impl FnOnce(Option<&str>, &str, bool),
+        ask: impl AsyncFnOnce(Vec<String>) -> bool,
+    ) -> Result<LoginSuccess, Outcome> {
         let (send, page) = oneshot::channel();
-        let show = |text: &str, _| send.send(text.lines().last().unwrap().to_owned()).is_ok();
+        let show = |warning: Option<&str>, url: &str, flag| {
+            present(warning, url, flag);
+            send.send(url.to_owned()).is_ok()
+        };
         let sub = if args.switch { "second" } else { "first" };
         let command = LoginContext::new(launch);
         let sign_in = args.sign_in_with(&command, fake.client(), true, show, ask);
@@ -643,6 +668,74 @@ mod tests {
             browse(&page, browser).await;
         };
         tokio::join!(sign_in, browser).0
+    }
+
+    #[tokio::test]
+    async fn the_opener_failure_still_accepts_a_callback() {
+        use crate::opener::tests::{script, stand_in};
+        for failure in [
+            "missing",
+            "permission",
+            "exit",
+            "signal",
+            "timeout",
+            "no-browser",
+        ] {
+            let (home, launch, fake) = fixture().await;
+            let program = home.path().join("stand-in");
+            match failure {
+                "permission" => fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap(),
+                "exit" => script(&program, "echo raw-error >&2; exit 17"),
+                "signal" => script(&program, "kill -TERM $$"),
+                "timeout" => script(&program, "exec /bin/sleep 12"),
+                _ => {}
+            }
+            let no_browser = failure == "no-browser";
+            let args = LoginArgs {
+                no_browser,
+                ..args()
+            };
+            let show = |warning: Option<&str>, url: &str, flag| {
+                assert_eq!(flag, no_browser);
+                let mut tried = false;
+                let page = login::tests::local_page(warning, url, flag, |arg| {
+                    assert_eq!(arg, url);
+                    tried = true;
+                    stand_in(&program, arg)
+                });
+                assert_eq!(tried, !flag);
+                let expected = if flag {
+                    format!("Open this page in a browser to sign in:\n{url}\n")
+                } else {
+                    format!(
+                        "Opening your browser. If it does not open, use this page:\n{url}\nFusor couldn't open the page. Copy the URL above into your browser.\n"
+                    )
+                };
+                assert_eq!(page, expected, "{failure}");
+                assert!(!store::path(&launch.paths.fusor_dir).exists());
+            };
+            let mut asked = false;
+            let ask = async |lines| {
+                login::tests::check_account(lines);
+                asked = true;
+                true
+            };
+            let result =
+                attempt_presenting(&launch, &fake, REGISTER, args, flow::PLAN_SCOPE, show, ask)
+                    .await;
+            assert!(asked);
+            assert_eq!(
+                login_outcome(result),
+                (0, format!("{SUCCESS}\n{NOTICE}\n{INVITATION}"))
+            );
+            assert!(
+                store::load(&launch.paths.fusor_dir)
+                    .unwrap()
+                    .unwrap()
+                    .tokens
+                    .is_some()
+            );
+        }
     }
 
     #[test]
@@ -692,7 +785,7 @@ mod tests {
         let marker = || fs::read_to_string(&root).unwrap();
         fs::write(&root, r#"{"schema":5}"#).unwrap();
         let blocked = args()
-            .sign_in_with(&cmd, fake.client(), true, |_, _| panic!(), never)
+            .sign_in_with(&cmd, fake.client(), true, |_, _, _| panic!(), never)
             .await
             .err()
             .unwrap();
@@ -705,8 +798,8 @@ mod tests {
         assert_eq!(cmd.status().0, 0);
         assert_eq!(marker(), r#"{"schema":2}"#);
         let mut shown = false;
-        let show = |page: &str, _| {
-            assert!(page.lines().last().unwrap().starts_with(&fake.uri()));
+        let show = |_: Option<&str>, url: &str, _| {
+            assert!(url.starts_with(&fake.uri()));
             assert_eq!(marker(), r#"{"schema":4}"#);
             assert!(!store::path(dir).exists());
             shown = true;
@@ -738,7 +831,7 @@ mod tests {
         let mut login = args();
         login.no_browser = true;
         let no = login
-            .sign_in_with(&cmd, fake.client(), false, |_, _| panic!(), never)
+            .sign_in_with(&cmd, fake.client(), false, |_, _, _| panic!(), never)
             .await
             .err()
             .unwrap();
@@ -913,7 +1006,7 @@ mod tests {
         )
         .unwrap();
         let cmd = LoginContext::new(&launch);
-        let show = |_: &str, _| panic!("unexpected sign-in page");
+        let show = |_: Option<&str>, _: &str, _| panic!("unexpected sign-in page");
         let blocked = args()
             .sign_in_with(&cmd, fake.client(), true, show, never)
             .await
@@ -941,7 +1034,7 @@ mod tests {
         assert!(status.starts_with("ChatGPT sign-in: no record\n"));
         assert!(status.ends_with("OpenAI access: none (no sign-in or API key)"));
         let blocked = args()
-            .sign_in_with(&cmd, fake.client(), true, |_, _| panic!(), never)
+            .sign_in_with(&cmd, fake.client(), true, |_, _, _| panic!(), never)
             .await
             .err()
             .unwrap();

@@ -13,6 +13,7 @@ mod launch;
 mod launch_plan;
 mod login;
 mod no_files;
+mod opener;
 mod output;
 mod prechat;
 mod setup;
