@@ -3,6 +3,7 @@ mod common;
 
 use std::fs;
 use std::process::Output;
+use std::time::{Duration, Instant};
 
 use common::{Env, TEST_KEY, body, end_turn, usage};
 use serde_json::{Value, json};
@@ -65,7 +66,10 @@ fn a_corrupt_state_file_explains_recovery_and_never_starts_a_request() {
     let err = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        err.contains(STATE) && err.to_lowercase().contains("delete") && err.contains("Claude"),
+        err.contains(STATE)
+            && err.to_lowercase().contains("delete")
+            && err.contains("Claude")
+            && err.contains("repository choices not yet carried over"),
         "{err}"
     );
     assert_eq!(fs::read(file).unwrap(), b"{");
@@ -87,7 +91,8 @@ fn a_future_import_state_version_is_refused_like_corrupt_state() {
         err.contains(STATE)
             && err.contains("999")
             && err.to_lowercase().contains("delete")
-            && err.contains("Claude"),
+            && err.contains("Claude")
+            && err.contains("repository choices not yet carried over"),
         "{err}"
     );
     assert_eq!(env.requests().len(), 1);
@@ -191,4 +196,100 @@ fn unreadable_session_metadata_or_journal_is_named_once_on_stderr() {
             "{err}"
         );
     }
+}
+
+#[test]
+fn an_unused_rejected_alias_is_reported_only_on_the_first_launch() {
+    let env = home();
+    let key = "ANTHROPIC_DEFAULT_FABLE_MODEL";
+    env.write_claude_settings(json!({"model":"sonnet","env":{key:"my fable"}}));
+    for expected in [1, 0, 0] {
+        let err = success(&env);
+        assert_eq!(
+            err.lines().filter(|s| s.contains(key)).count(),
+            expected,
+            "{err}"
+        );
+        assert_eq!(
+            body(env.requests().last().unwrap())["model"],
+            "claude-sonnet-5-5"
+        );
+        assert!(!err.contains("my fable"));
+    }
+}
+
+// Keep a regression to unbounded locking from hanging the test suite.
+// Exit 5 proves we got through launch and the zero cap stayed in force.
+fn capped_launch(env: &Env) -> String {
+    let out = env
+        .fusor()
+        .args(["-p", "hello", "--trust", "--no-delegate"])
+        .timeout(Duration::from_secs(12))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert!(env.requests().is_empty());
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn check_busy_line(err: &str, action: &str) {
+    let lines: Vec<_> = err
+        .lines()
+        .filter(|line| line.contains("waited 5 seconds for the lock on"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{err}");
+    assert!(
+        lines[0].contains(".fusor") && lines[0].contains(action),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_busy_shared_snapshot_uses_the_saved_cap_and_says_so_once() {
+    let env = home();
+    env.write_fusor_settings(json!({"maxBudgetUsd":0}));
+    // Nothing left to import, so only the shared reader can contend.
+    capped_launch(&env);
+    let state = fs::read(env.fusor_dir().join(STATE)).unwrap();
+    let held = fs::File::open(env.fusor_dir()).unwrap();
+    held.lock().unwrap();
+    let start = Instant::now();
+    let err = capped_launch(&env);
+    assert!(start.elapsed() >= Duration::from_secs(5), "{err}");
+    check_busy_line(&err, "settings as read");
+    assert_eq!(fs::read(env.fusor_dir().join(STATE)).unwrap(), state);
+}
+
+#[test]
+fn a_busy_exclusive_import_keeps_the_old_choices_then_retries_both_files() {
+    let env = home();
+    env.write_claude_settings(json!({"model":"sonnet","effortLevel":"low","maxBudgetUsd":0}));
+    let settings = env.fusor_dir().join("settings.json");
+    let before = fs::read(&settings).unwrap();
+    let state = env.fusor_dir().join(STATE);
+    // A shared reader can still take its snapshot. Only the two-file
+    // commit's exclusive lock should time out.
+    let held = fs::File::open(env.fusor_dir()).unwrap();
+    held.lock_shared().unwrap();
+    let start = Instant::now();
+    let err = capped_launch(&env);
+    assert!(start.elapsed() >= Duration::from_secs(5), "{err}");
+    check_busy_line(&err, "retry");
+    assert!(err.contains("Keeping the old settings"), "{err}");
+    assert_eq!(fs::read(&settings).unwrap(), before);
+    assert!(!state.exists());
+    let meta: Value =
+        serde_json::from_slice(&fs::read(env.sessions()[0].join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["model"]["model"], "claude-sonnet-5-5", "{meta}");
+    assert_eq!(meta["effort"], "low");
+    drop(held);
+    let retry = capped_launch(&env);
+    assert!(retry.contains("Saved lead.model"), "{retry}");
+    let saved = read(&env, "settings.json");
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5");
+    assert_eq!(saved["effortLevel"], "low");
+    assert_eq!(saved["maxBudgetUsd"], 0);
+    assert!(state.is_file());
+    let next = capped_launch(&env);
+    assert!(!next.contains("Your lead was"), "{next}");
 }

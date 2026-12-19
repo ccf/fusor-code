@@ -749,7 +749,8 @@ async fn assemble(
         eprintln!("{line}");
         code
     };
-    let snapshot = crate::carry::snapshot_fs(&launch).map_err(fail)?;
+    let (snapshot, busy) = crate::carry::snapshot_fs(&launch).map_err(fail)?;
+    let can_save = busy.is_none();
     let (settings, mut report, mode_moved) = first_run::load_noting(
         paths,
         &snapshot,
@@ -807,6 +808,11 @@ async fn assemble(
     // What a session without the folder's files left out of the person's own instruction
     // files and of the folder's `.fusorignore`: said here and in the chat's first notes.
     let mut left_out = crate::no_files::skip_lines(&skipped);
+    if let Some(reason) = busy {
+        left_out.push(format!(
+            "{reason}. Continuing with the settings as read. Fusor will retry any pending import next time."
+        ));
+    }
     for line in &left_out {
         eprintln!("fusor: {line}");
     }
@@ -988,8 +994,11 @@ async fn assemble(
         resuming: resumed.is_some(),
     };
     let available = selection.available(&access.0);
+    // On a shared timeout we can still resolve the old values, including
+    // the cap. Do not ask to save from an unlocked snapshot or wait twice.
+    let review_defaults = draws && first_chat && can_save;
     let mut proposal = import
-        .propose(&settings, &available, draws && first_chat, |m| {
+        .propose(&settings, &available, review_defaults, |m| {
             crate::launch_plan::check_candidate(m, &prices, &available)
         })
         .map_err(fail)?;
@@ -1053,7 +1062,7 @@ async fn assemble(
     if selection.launch_sub().is_some() && state == TrustState::Trusted {
         // A plan can decline a folder's lead even with a valid price.
         proposal = import
-            .propose(&settings, &available, draws && first_chat, |m| {
+            .propose(&settings, &available, review_defaults, |m| {
                 ctx.check_folder(m, &available)
             })
             .map_err(fail)?;
@@ -1067,7 +1076,7 @@ async fn assemble(
             .expect("only a drawing chat reviews defaults");
         let answer = proposal.ask(io, &import, ctx, &available).await;
         io.show_typing();
-        answer?;
+        left_out.extend(answer?);
     }
     let settings = proposal.settings().clone();
     let budget = session_budget(&settings)?;
@@ -1118,7 +1127,7 @@ async fn assemble(
             ctx,
             &mut access,
             plan_for,
-            first_chat && !carried,
+            first_chat && !carried && can_save,
         )
         .await?;
         solo_note = note;
@@ -1165,7 +1174,7 @@ async fn assemble(
         }
     };
     let (keys, scanner) = access;
-    if !reviewed {
+    if !reviewed && can_save {
         left_out.extend(proposal.upgrade(&scanner));
     }
     if resume.is_some() && args.model.is_none() {
@@ -5556,6 +5565,58 @@ pub(crate) mod tests {
                 assert_eq!(fs::read(&source).unwrap(), before);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_busy_first_chat_save_keeps_the_selected_lead_and_the_cap() {
+        let f = Fixture::new();
+        let mut p = f.process();
+        let home = p.paths.fusor_dir.clone();
+        fs::create_dir_all(&home).unwrap();
+        p.env.insert("TERM".into(), "xterm".into());
+        put(
+            &p.paths.claude_dir.join("settings.json"),
+            json!({"model":"sonnet","maxBudgetUsd":0}),
+        );
+        let held = fs::File::open(&home).unwrap();
+        held.lock_shared().unwrap();
+        // Release the lock even on a regression to an unbounded wait.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+            drop(held);
+        });
+        let mut io = Screen::new(unexpected_login);
+        io.answer = Some(0);
+        let run = prepare_access(
+            p,
+            &args(&[]),
+            LaunchMode::Interactive,
+            None,
+            Some(&mut io),
+            |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.cfg.model.model, "claude-sonnet-5-5");
+        assert_eq!(run.meter.limit(), Some(0.into()));
+        assert!(
+            run.first_run
+                .notes
+                .iter()
+                .any(|s| s.contains("waited 5 seconds") && s.contains("retry"))
+        );
+        assert!(
+            !home.join("settings.json").exists() && !home.join("settings-import.json").exists()
+        );
+        drop(release);
+        holder.join().unwrap();
+        let retry = prepare_in(f.process(), &args(&["--no-trust"]), LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(retry.meter.limit(), Some(0.into()));
+        assert!(home.join("settings.json").exists());
     }
 
     #[tokio::test]

@@ -63,8 +63,12 @@ Fusor records which settings are still pending in
 choices you declined. Editing Claude Code settings or removing a saved
 value from Fusor won't bring the suggestion back. If the import record is
 corrupt or from an unsupported version, Fusor stops. Deleting that record
-makes Fusor recheck Claude settings and previous folders. Your saved Fusor
-settings stay in place, but a removed import may come back.
+makes Fusor recheck Claude settings. Fusor treats existing personal settings
+as your own and keeps choices already saved for individual repositories.
+**Deleting the record gives up repository choices not yet carried over.**
+For example, if Fusor already saved Opus as your personal lead, it will keep
+Opus in a repository whose Sonnet choice had yet to be imported. A removed
+personal import may also come back.
 
 ### Upgrading
 
@@ -94,8 +98,10 @@ Fusor files still take precedence. Fusor writes nothing to the checkout.
 In a new checkout, only permissions come from Claude Code settings.
 
 From then on, change these settings in Fusor. Deleting an imported value
-leaves it unset. If a save fails, Fusor reports the error, uses the old
-value for that run and retries the next time it needs the setting.
+leaves it unset. If another process holds the settings lock, Fusor waits up
+to five seconds. On timeout, the launch continues with the settings it read,
+including your dollar cap. If a save fails, Fusor reports the error, uses the
+old value for that run and retries the next time it needs the setting.
 An invalid dollar cap still stops the launch.
 
 ## Signing in with ChatGPT

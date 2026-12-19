@@ -46,6 +46,10 @@ struct Pending {
     // lead was imported as the person's fallback everywhere else.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     dynamic_folders: BTreeSet<PathBuf>,
+    // Keep a rejected alias pending for repair, but only warn once.
+    // Store the alias name alone, never the rejected value.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    reported_aliases: BTreeSet<String>,
     personal: BTreeSet<String>,
     folders: BTreeMap<PathBuf, BTreeSet<String>>,
     imported_lead: Option<String>,
@@ -62,22 +66,30 @@ enum History {
 /// Cache the two files together for launch or setup. Otherwise a slow
 /// provider check can pair old settings with another launch's new state.
 /// A missing home needs no lock and stays absent if the person cancels.
-pub(crate) fn snapshot_fs(launch: &Launch) -> Result<fusor_config::OnceFs<'_>, String> {
+pub(crate) fn snapshot_fs(
+    launch: &Launch,
+) -> Result<(fusor_config::OnceFs<'_>, Option<String>), String> {
     let home = &launch.paths.fusor_dir;
     let failed = |e| format!("{}: {e}", shown_path(home, &launch.paths.home));
-    let _lock = match std::fs::File::open(home) {
-        Ok(dir) => {
-            dir.lock_shared().map_err(failed)?;
-            Some(dir)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+    let (_lock, busy) = match std::fs::File::open(home) {
+        Ok(dir) => match fusor_config::lock_settings_shared(&dir, home) {
+            Ok(()) => (Some(dir), None),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                (None, Some(shown_safely(&e.to_string())))
+            }
+            Err(e) => return Err(failed(e)),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
         Err(e) => return Err(failed(e)),
     };
     let snapshot = fusor_config::OnceFs::new(&launch.fs);
+    // Even on timeout, read state first. A settings rename can then
+    // leave us with a pending import and its saved value, never a new
+    // completion record paired with an old file missing the cap.
     // OnceFs caches errors as well. Let the normal loaders report them.
     let _ = snapshot.read(&home.join(STATE));
     let _ = snapshot.read(&home.join("settings.json"));
-    Ok(snapshot)
+    Ok((snapshot, busy))
 }
 
 impl Pending {
@@ -91,7 +103,9 @@ impl Pending {
         };
         let recover = |reason: &str| {
             format!(
-                "{path} {reason}. You can delete this file to recheck Claude settings and previously used folders. Fusor keeps saved choices, but removed imports may return."
+                "{path} {reason}. You can delete this file to recheck Claude settings. \
+                 Fusor keeps saved settings, but you give up repository choices not yet carried over \
+                 and removed imports may return."
             )
         };
         let invalid = |_| recover("is corrupt");
@@ -157,6 +171,7 @@ impl Pending {
                 version: STATE_VERSION,
                 dynamic_lead: false,
                 dynamic_folders: BTreeSet::new(),
+                reported_aliases: BTreeSet::new(),
                 personal,
                 folders,
                 imported_lead: None,
@@ -170,6 +185,8 @@ impl Pending {
     /// have finished a different repository or unmasked different flags.
     fn complete(&mut self, before: &Self, after: &Self) {
         self.version = STATE_VERSION;
+        self.reported_aliases
+            .extend(after.reported_aliases.iter().cloned());
         for root in after.dynamic_folders.difference(&before.dynamic_folders) {
             if self
                 .folders
@@ -398,7 +415,9 @@ impl Import<'_> {
                     let warning = format!("skipped env.{var} in {file} because {reason}.");
                     pending.personal.insert(alias.into());
                     blocked.insert(alias, warning.clone());
-                    proposal.warnings.push(warning);
+                    if pending.reported_aliases.insert(alias.into()) {
+                        proposal.warnings.push(warning);
+                    }
                     continue;
                 }
             };
@@ -425,10 +444,16 @@ impl Import<'_> {
             .pointer("/lead/model")
             .or_else(|| own.get("model"))
             .and_then(Value::as_str);
-        // A missing or still-pending record can mean the settings rename
-        // succeeded but the state rename did not. Recover the personal lead's
-        // provenance before deciding whether another folder is eligible.
-        if pending.personal.contains("model")
+        // Without a record, a saved lead belongs to the person even if
+        // Claude names the same model. Keep it out of the frozen pending
+        // set too, in case an unrelated import is interrupted.
+        if proposal.initial && personal_lead.is_some() {
+            proposal.before.personal.remove("model");
+        }
+        // Only a record that predates this launch can show that the
+        // settings rename succeeded while completion was still pending.
+        if history == History::Saved
+            && pending.personal.contains("model")
             && pending.imported_lead.is_none()
             && let Some(stored) = personal_lead
             && let Some(name) = original(Scope::User, "model").and_then(Value::as_str)
@@ -455,7 +480,7 @@ impl Import<'_> {
                         || settings
                             .lead_choice()
                             .is_some_and(|s| matches!(s.scope, Scope::Managed | Scope::Flag))
-                        || (settings.folder_model_file().is_some()
+                        || (settings.lead_choice().is_some_and(|s| s.scope.is_repo())
                             && models
                                 .choose_role(AgentRole::Lead, Some(&check), &mut Vec::new())
                                 .is_ok_and(|role| role.source.folder().is_some()))
@@ -500,7 +525,8 @@ impl Import<'_> {
             };
             // Try the folder first, so an unusable personal fallback cannot
             // break a working folder. Also save the personal choice for elsewhere.
-            let mut folder_won = false;
+            let mut folder_won =
+                key == "model" && (dynamic || imported.as_ref().is_some_and(|v| has(v, "model")));
             for source in [Scope::Local, Scope::Project, Scope::User] {
                 if (source.is_repo() && (!local || folder_won)) || (!source.is_repo() && !personal)
                 {
@@ -538,7 +564,10 @@ impl Import<'_> {
                             } else {
                                 pending.personal.insert(key.into());
                             }
-                            if !review && !folder_won {
+                            if !review {
+                                if folder_won {
+                                    continue;
+                                }
                                 return Err(format!("{warning} The lead is still pending."));
                             }
                             proposal.unavailable = Some(format!(
@@ -839,7 +868,14 @@ impl Proposal {
         let mut next = current.as_ref().unwrap_or(&self.before).clone();
         next.complete(&self.before, &self.pending);
         if !self.changes.is_empty() {
-            let result = lock.update_settings(&self.paths.claude_dir, |doc, file| {
+            // Freeze eligibility before the first settings rename. An
+            // automatic upgrade can still start a session if saving fails,
+            // so do this even before trying to read a malformed file.
+            let freeze = current.is_none();
+            if freeze && !self.review {
+                self.before.save(&self.paths)?;
+            }
+            lock.update_settings(&self.paths.claude_dir, |doc, file| {
                 if !self.review
                     && file.starts_with(&self.paths.project_root)
                     && self.paths.project_root.join(".git").exists()
@@ -865,19 +901,16 @@ impl Proposal {
                         Some(current.as_ref().unwrap_or(&self.before)),
                     )
                     .map_err(|e| NotSaved::Io(file.into(), io::Error::other(e)))?;
-                Ok(())
-            });
-            if let Err(e) = result {
-                // Preserve initial eligibility before this launch creates a
-                // session, without ever replacing another writer's progress.
-                if !self.review && self.initial && current.is_none() {
-                    let _ = self.before.save(&self.paths);
+                // A rejected preview must leave no record. Only freeze
+                // once the person's answer passes the concurrent edit check.
+                if freeze && self.review {
+                    self.before.save(&self.paths)?;
                 }
-                return Err(e);
-            }
+                Ok(())
+            })?;
         }
-        // Settings first. If interrupted here, replay accepts identical
-        // leaves and recovers the provenance of a just-saved personal lead.
+        // Record completion last. Interrupted writes can recover against
+        // the frozen pending set and accept identical leaves on retry.
         if current.as_ref() != Some(&next) {
             next.save(&self.paths)?;
         }
@@ -976,9 +1009,12 @@ impl Proposal {
                 format!("Saved {keys} in {}.", self.file())
             }
             Err(e) => {
+                let reason = match e {
+                    NotSaved::Io(_, e) if e.kind() == io::ErrorKind::TimedOut => e.to_string(),
+                    other => format!("Could not save {}", error(other)),
+                };
                 format!(
-                    "Could not save {}. Keeping the old settings for this run. Fusor will retry next time.",
-                    error(e)
+                    "{reason}. Keeping the old settings for this run. Fusor will retry next time."
                 )
             }
         };
@@ -1033,13 +1069,14 @@ fn question(
 impl Proposal {
     /// Keep the normal pre-chat questions. Changing one answer never commits
     /// the others until the person has seen the resulting defaults together.
+    /// Return any timeout notice so it survives the chat's first redraw.
     pub async fn ask(
         &mut self,
         io: &mut impl Prompts,
         import: &Import<'_>,
         ctx: Interactive<'_>,
         available: &BTreeSet<ProviderId>,
-    ) -> Result<(), u8> {
+    ) -> Result<Option<String>, u8> {
         let safe = |s: &str| shown_safely(&import.scanner.redact(s).text);
         let mut lines = self.preview();
         let mut lead = self.lead().cloned();
@@ -1197,16 +1234,26 @@ impl Proposal {
         }
         let doc = self.original.as_object().cloned().unwrap_or_default();
         self.settings = import.merged(self.apply(doc, None).map_err(|_| exit::FAILED)?);
-        self.commit().map_err(|e| {
-            io.say(&safe(&format!("Could not save defaults: {}", error(e))));
-            exit::FAILED
-        })?;
+        match self.commit() {
+            Ok(()) => {}
+            Err(NotSaved::Io(_, e)) if e.kind() == io::ErrorKind::TimedOut => {
+                let line = safe(&format!(
+                    "{e}. Using these settings for this run. Fusor will retry the import next time."
+                ));
+                io.say(&line);
+                return Ok(Some(line));
+            }
+            Err(e) => {
+                io.say(&safe(&format!("Could not save defaults: {}", error(e))));
+                return Err(exit::FAILED);
+            }
+        }
         if self.changes.is_empty() {
             io.say("No Claude settings copied.");
         } else {
             io.say(&format!("Saved defaults in {}.", self.file()));
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1218,6 +1265,35 @@ mod preview_tests {
     use super::*;
     use fusor_config::load_settings;
     use std::fs;
+
+    #[test]
+    fn freezing_an_unrelated_import_does_not_put_an_existing_lead_up_for_recovery() {
+        let f = crate::launch::tests::Fixture::new();
+        let p = f.process();
+        let paths = &p.paths;
+        fs::create_dir_all(&paths.fusor_dir).unwrap();
+        fs::create_dir_all(&paths.claude_dir).unwrap();
+        fs::write(
+            paths.fusor_dir.join("settings.json"),
+            r#"{"lead":{"model":"anthropic:claude-opus-5-5"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.claude_dir.join("settings.json"),
+            r#"{"model":"opus","maxBudgetUsd":3}"#,
+        )
+        .unwrap();
+        let (settings, _) = load_settings(paths, &p.fs, TrustState::Untrusted, None);
+        let propose = || {
+            Proposal::personal(&p, &p.fs, &settings, &[ProviderId::Anthropic].into(), true).unwrap()
+        };
+        let first = propose();
+        // Interrupt the save with only the frozen starting state on disk.
+        first.before.save(paths).unwrap();
+        let retry = propose();
+        assert_eq!(retry.pending.imported_lead, None);
+        assert!(!first.before.personal.contains("model"));
+    }
 
     #[test]
     fn a_choice_made_while_the_preview_is_open_is_not_overwritten() {

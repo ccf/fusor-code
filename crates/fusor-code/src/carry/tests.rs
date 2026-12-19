@@ -121,12 +121,135 @@ fn overlapping_first_launches_merge_their_completed_folders_and_identical_lead()
 }
 
 #[test]
-fn deleting_state_after_a_does_not_cancel_b() {
+fn deleting_state_keeps_a_but_gives_up_the_pending_choice_for_b() {
     let fixture = Fixture::new();
     let [a, b] = folders(&fixture);
     save(snapshot(&a, &[]));
+    let file = a.paths.fusor_dir.join("settings.json");
+    let saved = fs::read(&file).unwrap();
     fs::remove_file(a.paths.fusor_dir.join(STATE)).unwrap();
+    for _ in 0..3 {
+        for (p, expected) in [(&b, OPUS), (&a, SONNET)] {
+            let next = snapshot(p, &[]);
+            assert_eq!(next.settings().lead_choice().unwrap().value, expected);
+            save(next);
+        }
+    }
+    assert_eq!(fs::read(file).unwrap(), saved);
+}
+
+#[test]
+fn matching_a_claude_model_does_not_make_a_personal_lead_an_import() {
+    for (personal, alias, file, folder) in [
+        (OPUS, "opus", "settings.local.json", "sonnet"),
+        (SONNET, "sonnet", "settings.json", "opus"),
+    ] {
+        let fixture = Fixture::new();
+        let [a, _] = folders(&fixture);
+        let path = a.paths.fusor_dir.join("settings.json");
+        let own = json!({"lead":{"model":personal}}).to_string();
+        fs::write(&path, &own).unwrap();
+        fs::write(
+            a.paths.claude_dir.join("settings.json"),
+            json!({"model":alias}).to_string(),
+        )
+        .unwrap();
+        let claude = a.paths.project_root.join(".claude");
+        fs::remove_file(claude.join("settings.local.json")).unwrap();
+        fs::write(claude.join(file), json!({"model":folder}).to_string()).unwrap();
+        for _ in 0..3 {
+            let run = snapshot(&a, &[]);
+            assert_eq!(
+                run.settings().lead_choice().unwrap().value,
+                personal,
+                "{file}"
+            );
+            assert!(run.upgrade(&Scanner::empty()).is_empty());
+            assert_eq!(fs::read_to_string(&path).unwrap(), own);
+        }
+    }
+}
+
+#[test]
+fn a_failed_initial_freeze_cannot_leave_an_unrecorded_personal_lead() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    // Occupy write_whole's temporary with a directory, even when run as root.
+    let blocked = a
+        .paths
+        .fusor_dir
+        .join(format!(".{STATE}.{}", std::process::id()));
+    fs::create_dir(&blocked).unwrap();
+    let first = snapshot(&a, &[]);
+    assert_eq!(first.settings().lead_choice().unwrap().value, SONNET);
+    assert!(first.commit().is_err());
+    assert!(!a.paths.fusor_dir.join("settings.json").exists());
+    assert!(!a.paths.fusor_dir.join(STATE).exists());
+    fs::remove_dir(blocked).unwrap();
     check_later_launches(&a, &b);
+}
+
+#[test]
+fn an_identical_leaf_written_after_preview_satisfies_the_pending_import() {
+    let fixture = Fixture::new();
+    let [a, b] = folders(&fixture);
+    fs::write(
+        a.paths.claude_dir.join("settings.json"),
+        r#"{"model":"opus","maxBudgetUsd":0}"#,
+    )
+    .unwrap();
+    let first = snapshot(&a, &[]);
+    // This edit has no accompanying completion record, so the pending
+    // leaf must be compared with the value in the file at save time.
+    let file = a.paths.fusor_dir.join("settings.json");
+    fs::write(&file, r#"{"maxBudgetUsd":0}"#).unwrap();
+    save(first);
+    let pending = Pending::from_file(&a.paths, &a.fs).unwrap().unwrap();
+    assert!(!pending.personal.contains("maxBudgetUsd"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap()["maxBudgetUsd"],
+        0
+    );
+    check_later_launches(&a, &b);
+}
+
+#[test]
+fn a_saved_folder_lead_keeps_an_unusable_personal_candidate_pending() {
+    for own in [
+        json!({"model":"opus","env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"my opus"}}),
+        json!({"model":"bogus-model"}),
+    ] {
+        let fixture = Fixture::new();
+        let [a, _] = folders(&fixture);
+        fs::write(a.paths.claude_dir.join("settings.json"), own.to_string()).unwrap();
+        for _ in 0..3 {
+            let run = snapshot(&a, &[]);
+            assert_eq!(run.settings().lead_choice().unwrap().value, SONNET);
+            save(run);
+            let pending = Pending::from_file(&a.paths, &a.fs).unwrap().unwrap();
+            assert!(pending.personal.contains("model"), "{own}");
+            let (saved, _) = load_settings(&a.paths, &a.fs, TrustState::Trusted, None);
+            assert_eq!(saved.lead_choice().unwrap().value, SONNET);
+        }
+    }
+}
+
+#[test]
+fn a_working_fusor_folder_lead_masks_the_claude_models_under_either_spelling() {
+    for choice in [json!({"model":"haiku"}), json!({"lead":{"model":"haiku"}})] {
+        let fixture = Fixture::new();
+        let [a, _] = folders(&fixture);
+        let folder = a.paths.project_root.join(".fusor");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("settings.json"), choice.to_string()).unwrap();
+        let run = snapshot(&a, &[]);
+        let lead = run.settings().lead_choice().unwrap();
+        assert_eq!(lead.value, "haiku");
+        assert_eq!(lead.scope, Scope::FusorProject);
+        let lines = run.upgrade(&Scanner::empty());
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(!a.paths.fusor_dir.join("settings.json").exists());
+    }
 }
 
 #[test]
@@ -168,7 +291,8 @@ fn a_failed_concurrent_save_leaves_the_successful_launch_state_in_place() {
 fn a_launch_cannot_pair_old_settings_with_another_launchs_new_state() {
     let fixture = Fixture::new();
     let [a, b] = folders(&fixture);
-    let fs = snapshot_fs(&a).unwrap();
+    let (fs, busy) = snapshot_fs(&a).unwrap();
+    assert!(busy.is_none());
     let _ = load_settings(&a.paths, &fs, TrustState::Trusted, None);
     save(snapshot(&a, &[]));
     let prior = snapshot_with_fs(&a, &fs, &[]);
@@ -204,9 +328,13 @@ fn interrupted_writes_recover_the_personal_lead_before_revisiting_the_first_fold
     let fixture = Fixture::new();
     let [a, b] = folders(&fixture);
     let first = snapshot(&a, &[]);
-    let file = a.paths.fusor_dir.join("settings.json");
-    let intended = first.apply(Map::new(), Some(&first.before)).unwrap();
-    fs::write(&file, serde_json::to_vec(&intended).unwrap()).unwrap();
+    // The starting state survived the first rename. The process died
+    // after settings.json was replaced but before recording completion.
+    first.before.save(&a.paths).unwrap();
+    let state = a.paths.fusor_dir.join(STATE);
+    let frozen = fs::read(&state).unwrap();
+    save(first);
+    fs::write(state, frozen).unwrap();
     save(snapshot(&a, &[]));
     check_later_launches(&a, &b);
 }

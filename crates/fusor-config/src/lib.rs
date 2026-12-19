@@ -32,5 +32,6 @@ pub use settings::{
     read_imports_with_rejections,
 };
 pub use trust::{
-    ContentKind, RecordLimit, TrustError, TrustStore, TrustView, record_limit, too_broad,
+    ContentKind, RecordLimit, TrustError, TrustStore, TrustView, lock_settings_exclusive,
+    lock_settings_shared, record_limit, too_broad,
 };

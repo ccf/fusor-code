@@ -437,8 +437,8 @@ pub fn run(non_interactive: bool) -> u8 {
     }
     // Only `~/.fusor/settings.json`'s endpoints count, so no repo config is read.
     let snapshot = match crate::carry::snapshot_fs(&launch) {
-        Ok(fs) => fs,
-        Err(reason) => {
+        Ok((fs, None)) => fs,
+        Ok((_, Some(reason))) | Err(reason) => {
             eprintln!("fusor: {reason}");
             return exit::FAILED;
         }
@@ -853,6 +853,12 @@ fn save_failed(error: NotSaved) -> u8 {
                      and run fusor setup again",
             file.display()
         ),
+        NotSaved::Io(_, error) if error.kind() == io::ErrorKind::TimedOut => {
+            println!(
+                "Could not save the pairing: {}",
+                fusor_tui::shown_safely(&error.to_string())
+            )
+        }
         NotSaved::Io(file, error) => {
             println!("Could not save the pairing: {}: {error}", file.display())
         }

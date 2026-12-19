@@ -80,7 +80,7 @@ impl<'a> SettingsLock<'a> {
             .create(dir)
             .map_err(failed)?;
         let lock = fs::File::open(dir).map_err(failed)?;
-        lock.lock().map_err(failed)?;
+        fusor_config::lock_settings_exclusive(&lock, dir).map_err(failed)?;
         let env = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "HOME"]
             .into_iter()
             .filter_map(|k| Some((k.to_owned(), std::env::var(k).ok()?)))
@@ -358,6 +358,9 @@ pub(crate) async fn ask_defaults(
             "Not saved: {key} in {path} is not an object. Fix or remove it, and Fusor will ask \
              again next time."
         ),
+        Err(NotSaved::Io(_, e)) if e.kind() == io::ErrorKind::TimedOut => {
+            format!("Not saved: {e}. Fusor will ask again next time.")
+        }
         Err(NotSaved::Io(_, e)) => {
             format!("Not saved: {path}: {e}. Fusor will ask again next time.")
         }
@@ -403,6 +406,49 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::{NotSaved, write_pairing};
+
+    #[test]
+    fn a_busy_settings_directory_times_out_and_preserves_the_file() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let file = home.join("settings.json");
+        let original = r#"{"maxBudgetUsd":0}"#;
+        fs::write(&file, original).unwrap();
+        let lock = fs::File::open(&home).unwrap();
+        lock.lock_shared().unwrap();
+        let (done, finished) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let pair = default_pairing(&[ProviderId::Anthropic].into()).unwrap();
+            let start = Instant::now();
+            let result = write_pairing(&home, &pair.lead, &pair.sidekick);
+            let _ = done.send((start.elapsed(), result));
+        });
+        // Release the lock even if the writer regresses to an unbounded wait.
+        let result = finished.recv_timeout(Duration::from_secs(8));
+        drop(lock);
+        writer.join().unwrap();
+        let (elapsed, result) = result.expect("the writer must time out");
+        assert!(elapsed >= Duration::from_secs(5));
+        let Err(NotSaved::Io(path, e)) = result else {
+            panic!("expected a busy error, got {result:?}");
+        };
+        assert_eq!(path, dir.path());
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        let message = e.to_string();
+        assert!(
+            message.contains("waited 5 seconds for the lock on"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&dir.path().display().to_string()),
+            "{message}"
+        );
+        assert!(!message.contains("remove"), "{message}");
+        assert_eq!(fs::read_to_string(file).unwrap(), original);
+    }
 
     #[test]
     fn another_settings_writer_waits_for_the_same_directory_lock() {
