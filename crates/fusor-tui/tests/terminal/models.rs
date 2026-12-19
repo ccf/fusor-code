@@ -36,10 +36,88 @@ fn openai_auth_overrides_bad_home_auth_in_both_resume_picker_checks() {
     rig.wait_for_exit(0);
 }
 
-#[test]
-fn openai_auth_survives_clear_and_resume_in_both_directions() {
+fn save_rig_sign_in(dir: &Path) {
     use std::os::unix::fs::OpenOptionsExt;
 
+    let file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("chatgpt-auth.json"))
+        .unwrap();
+    let record = json!({
+        "version":1, "issuer":"https://auth.openai.com", "state":"signed_in",
+        "account":{"sub":"fake-sub","email":null}, "clients":{"fake-sub":"fake-client"},
+        "pending_client":null, "plan_usage":true, "notice_shown":false,
+        "tokens":{"access_token":"fake-access", "refresh_token":"fake-refresh",
+            "scope":"chatgpt.tokens.use.direct", "expires_at":"2099-01-01T00:00:00Z",
+            "earliest_refresh_at":"2099-01-01T00:00:00Z", "refresh_issued_at":"2026-01-01T00:00:00Z"}
+    });
+    serde_json::to_writer(file, &record).unwrap();
+}
+
+#[test]
+fn the_chat_shows_one_plan_notice_after_the_clear() {
+    let home = Rig::home(false, vec![]);
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let dir = home.path().join(".fusor");
+    fs::write(dir.join("signin-rig"), "").unwrap();
+    save_rig_sign_in(&dir);
+    let notice = "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.";
+    let budget = "Your dollar budget does not count ChatGPT plan turns.";
+    for (cols, capped) in [(100, false), (120, true)] {
+        let mut cmd = CommandBuilder::new(fusor());
+        cmd.args(["--trust", "--no-delegate", "--model", "openai:gpt-6-luna"]);
+        if capped {
+            cmd.args(["--max-budget-usd", "1"]);
+        }
+        let mut rig = Rig::start_command(
+            open(cols),
+            None,
+            home.clone(),
+            home.path().join("project"),
+            cmd,
+            &[("FUSOR_RIG_SIGNIN", "lead-limit")],
+            READY,
+        );
+
+        // The first clear removes stderr. Only the indented transcript note remains.
+        let screen = rig.trimmed_screen();
+        let (start, end) = notice.split_at(usize::from(cols) - 2);
+        let mut expected = format!("  {}\n  {end}\n", start.trim_end());
+        if capped {
+            expected.push_str(&format!("  {budget}\n"));
+        }
+        assert!(screen.contains(&expected), "{screen}");
+        assert_eq!(
+            screen.matches("Fusor uses your plan").count(),
+            1,
+            "{screen}"
+        );
+        assert_eq!(
+            screen.matches(budget).count(),
+            usize::from(capped),
+            "{screen}"
+        );
+        assert!(!rig.output.contains("Signed in with ChatGPT."));
+        // At 100 columns the URL fits on its own row. Select through 'usage' only.
+        if cols == 100 {
+            let vt = rig.parser.screen();
+            let row = vt
+                .rows(0, cols)
+                .position(|r| r.contains("https://"))
+                .unwrap() as u16;
+            assert_eq!(
+                vt.contents_between(row, 2, row, 2 + 34),
+                "https://chatgpt.com/settings/usage"
+            );
+        }
+        rig.quit();
+    }
+}
+
+#[test]
+fn openai_auth_survives_clear_and_resume_in_both_directions() {
     let home = Rig::home(false, vec![reply("earlier reply")]);
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let dir = home.path().join(".fusor");
@@ -57,21 +135,7 @@ fn openai_auth_survives_clear_and_resume_in_both_directions() {
     first.see(READY);
     first.quit();
 
-    let file = fs::File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dir.join("chatgpt-auth.json"))
-        .unwrap();
-    let record = json!({
-        "version":1, "issuer":"https://auth.openai.com", "state":"signed_in",
-        "account":{"sub":"fake-sub","email":null}, "clients":{"fake-sub":"fake-client"},
-        "pending_client":null, "plan_usage":true, "notice_shown":false,
-        "tokens":{"access_token":"fake-access", "refresh_token":"fake-refresh",
-            "scope":"chatgpt.tokens.use.direct", "expires_at":"2099-01-01T00:00:00Z",
-            "earliest_refresh_at":"2099-01-01T00:00:00Z", "refresh_issued_at":"2026-01-01T00:00:00Z"}
-    });
-    serde_json::to_writer(file, &record).unwrap();
+    save_rig_sign_in(&dir);
     for (setting, flag, payer) in [
         (json!({"auth":"apiKey"}), "chatgpt", "ChatGPT plan"),
         (json!({}), "api-key", "API key"),

@@ -189,7 +189,22 @@ OpenAI on the ChatGPT plan. Pass `--openai-auth api-key` or
 
 A blocked plan launch exits 2. This includes jobs that rely on the plan
 after the sign-in ends. `-p` never asks, signs in or switches to a backup
-key. Plan notices go to stderr.
+key.
+
+Every `-p` run with plan access writes a notice to stderr before work
+starts. Without a dollar budget, the notice is one line.
+
+```text
+Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.
+```
+
+With a dollar budget, even zero, the notice is two lines.
+`--max-budget-usd` takes precedence over `maxBudgetUsd`.
+
+```text
+Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.
+Your dollar budget does not count ChatGPT plan turns.
+```
 
 If Fusor cannot read `~/.fusor/settings.json` and this machine has a ChatGPT
 sign-in record, Fusor exits 2 at launch. This also applies after you sign out

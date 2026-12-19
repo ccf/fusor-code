@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use fusor_config::{ConfigPaths, OpenAiAuthChoice, OpenAiSettings, TrustState, load_settings};
+use fusor_config::{OpenAiAuthChoice, OpenAiSettings, TrustState, load_settings};
 use fusor_protocol::ProviderId;
-use fusor_secrets::Scanner;
 use fusor_store::SessionStore;
 use time::SignedDuration;
 use tokio::sync::oneshot;
@@ -14,7 +13,8 @@ use super::flow::{self, Ctx, Options, SignInError, SignOut, SignedIn};
 use super::issuer::{Issuer, IssuerClient};
 use super::{store, token};
 use crate::access::{self, Access, Backend, Reason, SelectError, Selection, SignIn, Stop};
-use crate::login::{self, LoginArgs, LogoutArgs, Outcome};
+use crate::launch::PLAN_NOTICE;
+use crate::login::{self, LoginArgs, LoginContext, LogoutArgs, Outcome};
 use crate::{Launch, exit};
 
 impl From<&LoginArgs> for Options {
@@ -35,18 +35,62 @@ fn failed(error: impl std::fmt::Display) -> Outcome {
 impl LoginArgs {
     pub(crate) fn run(self) -> u8 {
         login::run(async |launch| {
-            let command = Commands::new(launch);
+            let command = LoginContext::new(launch);
             if self.status {
                 return command.status();
             }
-            let client = match IssuerClient::new(Issuer::openai()) {
-                Ok(client) => client,
-                Err(e) => return command.note_remaining_key(failed(e)),
-            };
-            let ask = login::can_ask();
-            command
-                .run_login(self, client, ask, login::present, login::confirm)
-                .await
+            let result = self
+                .sign_in(&command, login::can_ask(), login::present, login::confirm)
+                .await;
+            login_outcome(result)
+        })
+    }
+
+    pub(crate) async fn sign_in(
+        &self,
+        command: &LoginContext<'_>,
+        terminal: bool,
+        show: impl FnOnce(&str, bool) -> bool,
+        ask: impl AsyncFnOnce(Vec<String>) -> bool,
+    ) -> Result<LoginSuccess, Outcome> {
+        let client = IssuerClient::new(Issuer::openai())
+            .map_err(|e| command.note_remaining_key(failed(e)))?;
+        self.sign_in_with(command, client, terminal, show, ask)
+            .await
+    }
+
+    async fn sign_in_with(
+        &self,
+        command: &LoginContext<'_>,
+        client: IssuerClient,
+        terminal: bool,
+        show: impl FnOnce(&str, bool) -> bool,
+        ask: impl AsyncFnOnce(Vec<String>) -> bool,
+    ) -> Result<LoginSuccess, Outcome> {
+        let dir = &command.paths.fusor_dir;
+        let store = SessionStore::open(dir).map_err(failed)?;
+        command.selection()?;
+        // A new record would make the unreadable choice of payer matter again.
+        if command.home.auth == OpenAiAuthChoice::Unreadable {
+            let text = SelectError::UnreadableSettings.message(command.paths);
+            return Err((exit::USAGE, format!("fusor: {text}")));
+        }
+        let ctx = Ctx {
+            fusor_dir: dir,
+            client: &Arc::new(client),
+            scanner: &command.scanner,
+        };
+        let present = |url: &str, flag| show(&page(command.home, command.has_key, url), flag);
+        let grant = authenticate(&ctx, &Options::from(self), terminal, present, ask)
+            .await
+            .map_err(|error| command.failure(error))?;
+        Ok(LoginSuccess {
+            _sub: grant.claims.sub,
+            _store: store,
+            plan_usage: grant.plan_usage,
+            old_tokens_revoked: grant.old_tokens_revoked,
+            home: command.home,
+            has_key: command.has_key,
         })
     }
 }
@@ -54,33 +98,25 @@ impl LoginArgs {
 impl LogoutArgs {
     pub(crate) fn run(self) -> u8 {
         login::run(async |launch| {
-            Commands::new(launch)
+            LoginContext::new(launch)
                 .run_logout(self.forget, || IssuerClient::new(Issuer::openai()))
                 .await
         })
     }
 }
 
+const SIGNED_IN: &str = "Signed in with ChatGPT.";
 const MISSING_KEY: &str =
     "Your setting providers.openai.auth chooses the API key, but no OpenAI API key was found.";
 
 fn page(home: OpenAiSettings, has_key: bool, url: &str) -> String {
-    let pay = match (home.auth, has_key) {
-        (OpenAiAuthChoice::ApiKey, false) => format!("{MISSING_KEY} Your code goes to OpenAI either way."),
-        (OpenAiAuthChoice::ApiKey, true) => "Your setting providers.openai.auth keeps OpenAI requests on your API key, which is metered. Signing in changes nothing until you change it. Your code goes to OpenAI either way.".into(),
-        _ => "Your ChatGPT plan will pay for OpenAI requests. Your code goes to OpenAI as it does with an API key.".into(),
+    let warning = match (home.auth, has_key) {
+        (OpenAiAuthChoice::ApiKey, false) => format!("{MISSING_KEY} Your code goes to OpenAI either way.\n"),
+        (OpenAiAuthChoice::ApiKey, true) => "Your setting providers.openai.auth keeps OpenAI requests on your API key, which is metered. Signing in changes nothing until you change it. Your code goes to OpenAI either way.\n".into(),
+        _ if home.base_url_set => format!("{}\n", access::stop_text(Stop::BaseUrl, has_key)),
+        _ => String::new(),
     };
-    let warning = if home.base_url_set {
-        format!("{}\n", access::stop_text(Stop::BaseUrl, has_key))
-    } else {
-        String::new()
-    };
-    format!(
-        "Continue with ChatGPT\n{pay}\n\
-        The sign-in is kept in ~/.fusor/chatgpt-auth.json. fusor logout (or /logout) removes it.\n\
-        Turns on your ChatGPT plan use your plan's allowance. If you allowed it in ChatGPT, they can also spend your credits. Fusor cannot show what they cost; dollar budgets do not count them.\n\
-        {warning}Open this page in a browser to sign in:\n{url}"
-    )
+    format!("{warning}Open this page in a browser to sign in:\n{url}")
 }
 
 pub(super) async fn authenticate(
@@ -120,14 +156,71 @@ fn revocation(revoked: Option<bool>) -> &'static str {
     }
 }
 
-struct Commands<'a> {
-    paths: &'a ConfigPaths,
+pub(crate) struct LoginSuccess {
+    // An in-process launch needs the verified subject and this already-open store.
+    pub _sub: String,
+    pub _store: SessionStore,
+    pub plan_usage: bool,
+    old_tokens_revoked: Option<bool>,
     home: OpenAiSettings,
     has_key: bool,
-    scanner: Arc<Scanner>,
 }
 
-impl<'a> Commands<'a> {
+impl LoginSuccess {
+    fn plan_ready(&self) -> bool {
+        self.plan_usage && self.home.auth != OpenAiAuthChoice::ApiKey && !self.home.base_url_set
+    }
+
+    pub(crate) fn message(&self) -> String {
+        let mut lines = Vec::new();
+        let forced_key = self.home.auth == OpenAiAuthChoice::ApiKey;
+        if !forced_key && self.has_key {
+            lines.push(r#"Your ChatGPT sign-in takes precedence over your OpenAI API key. To use the key, set providers.openai.auth to "apiKey" in ~/.fusor/settings.json."#.into());
+        }
+        if let Some(revoked) = self.old_tokens_revoked {
+            lines.push(if revoked {
+                "Previous tokens revoked.".into()
+            } else {
+                "Fusor could not confirm revocation of the previous tokens. Disconnect the previous sign-in in ChatGPT's settings.".into()
+            });
+        }
+        lines.push(SIGNED_IN.into());
+        if self.plan_ready() {
+            lines.push(PLAN_NOTICE.into());
+        }
+        if forced_key {
+            lines.push(if self.has_key {
+                "Your setting providers.openai.auth keeps OpenAI on your API key. Nothing changes."
+                    .into()
+            } else {
+                MISSING_KEY.into()
+            });
+        } else if self.home.base_url_set {
+            lines.push(access::stop_text(Stop::BaseUrl, self.has_key));
+        }
+        if !self.plan_usage {
+            lines.push(format!(
+                "Your plan does not grant usage to this app. Run fusor login --reconsent{}",
+                access::key_clause(self.has_key)
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+fn login_outcome(result: Result<LoginSuccess, Outcome>) -> Outcome {
+    let success = match result {
+        Ok(success) => success,
+        Err(outcome) => return outcome,
+    };
+    let mut text = success.message();
+    if success.plan_ready() {
+        text.push_str("\nRun fusor to start.");
+    }
+    (exit::OK, text)
+}
+
+impl<'a> LoginContext<'a> {
     fn new(launch: &'a Launch) -> Self {
         let paths = &launch.paths;
         let (settings, _) = load_settings(paths, &launch.fs, TrustState::Untrusted, None);
@@ -154,68 +247,6 @@ impl<'a> Commands<'a> {
     fn selected_key(&self) -> bool {
         let keyed = |s: Selection| s.access == Some(Access::ApiKey);
         self.has_key && self.selection().is_ok_and(keyed)
-    }
-
-    async fn run_login(
-        &self,
-        args: LoginArgs,
-        client: IssuerClient,
-        terminal: bool,
-        show: impl FnOnce(&str, bool) -> bool,
-        ask: impl AsyncFnOnce(Vec<String>) -> bool,
-    ) -> Outcome {
-        let dir = &self.paths.fusor_dir;
-        if let Err(e) = SessionStore::open(dir) {
-            return failed(e);
-        }
-        if let Err(outcome) = self.selection() {
-            return outcome;
-        }
-        // A new record would make the unreadable choice of payer matter again.
-        if self.home.auth == OpenAiAuthChoice::Unreadable {
-            let text = SelectError::UnreadableSettings.message(self.paths);
-            return (exit::USAGE, format!("fusor: {text}"));
-        }
-        let ctx = Ctx {
-            fusor_dir: dir,
-            client: &Arc::new(client),
-            scanner: &self.scanner,
-        };
-        let opts = Options::from(&args);
-        let present = |url: &str, flag| show(&page(self.home, self.has_key, url), flag);
-        match authenticate(&ctx, &opts, terminal, present, ask).await {
-            Ok(grant) => self.stored(grant),
-            Err(error) => self.failure(error),
-        }
-    }
-
-    fn stored(&self, grant: SignedIn) -> Outcome {
-        let name = account(grant.claims.email.as_deref(), Some(&grant.claims.sub));
-        let mut text = format!("Signed in as {name}.");
-        if self.home.auth == OpenAiAuthChoice::ApiKey {
-            text.push('\n');
-            text.push_str(if self.has_key {
-                "Your setting providers.openai.auth keeps OpenAI on your API key. Nothing changes."
-            } else {
-                MISSING_KEY
-            });
-        } else if self.has_key {
-            text.push_str("\nYour ChatGPT sign-in takes precedence over your OpenAI API key. To use the key, set providers.openai.auth to \"apiKey\" in ~/.fusor/settings.json.");
-        }
-        if !grant.plan_usage {
-            text.push_str(
-                "\nYour plan does not grant usage to this app. Run fusor login --reconsent",
-            );
-            text.push_str(access::key_clause(self.has_key));
-        }
-        if let Some(revoked) = grant.old_tokens_revoked {
-            text.push_str(if revoked {
-                "\nPrevious tokens revoked."
-            } else {
-                "\nFusor could not confirm revocation of the previous tokens. Disconnect the previous sign-in in ChatGPT's settings."
-            });
-        }
-        (exit::OK, text)
     }
 
     fn failure(&self, error: SignInError) -> Outcome {
@@ -344,7 +375,7 @@ impl<'a> Commands<'a> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use fusor_config::StdFs;
+    use fusor_config::{ConfigPaths, StdFs};
     use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
     use std::{env, fs, io, process, time::Duration};
@@ -352,43 +383,50 @@ mod tests {
     use super::*;
     use crate::chatgpt::fake::{Browser, FakeIssuer, browse};
 
+    const SUCCESS: &str = "Signed in with ChatGPT.";
+    const NOTICE: &str = "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.";
+    const INVITATION: &str = "Run fusor to start.";
+    const PRECEDENCE: &str = r#"Your ChatGPT sign-in takes precedence over your OpenAI API key. To use the key, set providers.openai.auth to "apiKey" in ~/.fusor/settings.json."#;
+    const GATEWAY: &str = "providers.openai.baseUrl is set, and a ChatGPT plan request goes only to https://api.openai.com. Remove the setting, or pass --openai-auth api-key to keep the gateway on the key.";
+    const GATEWAY_NO_KEY: &str = "providers.openai.baseUrl is set, and a ChatGPT plan request goes only to https://api.openai.com. Remove the setting, or set an OpenAI API key and pass --openai-auth api-key to keep the gateway on the key.";
+
     #[tokio::test]
     async fn a_setting_for_the_key_changes_the_disclosure_before_the_browser() {
         let (_home, launch, fake) = fixture().await;
-        let normal = "Your ChatGPT plan will pay for OpenAI requests. Your code goes to OpenAI as it does with an API key.";
         let key = "Your setting providers.openai.auth keeps OpenAI requests on your API key, which is metered. Signing in changes nothing until you change it. Your code goes to OpenAI either way.";
         let missing = "Your setting providers.openai.auth chooses the API key, but no OpenAI API key was found. Your code goes to OpenAI either way.";
-        let warning = "providers.openai.baseUrl is set, and a ChatGPT plan request goes only to https://api.openai.com. Remove the setting, or pass --openai-auth api-key to keep the gateway on the key.\n";
-        let mut cmd = Commands::new(&launch);
-        for (auth, has_key, second, extra) in [
-            (OpenAiAuthChoice::Auto, true, normal, ""),
-            (OpenAiAuthChoice::ApiKey, true, key, ""),
-            (OpenAiAuthChoice::ApiKey, false, missing, ""),
-            (OpenAiAuthChoice::ChatGpt, true, normal, warning),
+        let mut cmd = LoginContext::new(&launch);
+        use OpenAiAuthChoice::*;
+        for (auth, has_key, base_url_set, warning) in [
+            (Auto, false, false, None),
+            (Auto, true, false, None),
+            (ApiKey, true, false, Some(key)),
+            (ApiKey, false, false, Some(missing)),
+            (ChatGpt, true, true, Some(GATEWAY)),
+            (Auto, false, true, Some(GATEWAY_NO_KEY)),
+            (ApiKey, true, true, Some(key)),
+            (ApiKey, false, true, Some(missing)),
         ] {
             cmd.has_key = has_key;
-            cmd.home = OpenAiSettings {
-                auth,
-                base_url_set: !extra.is_empty(),
-            };
-            let expected = format!(
-                "Continue with ChatGPT\n{second}\n\
-                The sign-in is kept in ~/.fusor/chatgpt-auth.json. fusor logout (or /logout) removes it.\n\
-                Turns on your ChatGPT plan use your plan's allowance. If you allowed it in ChatGPT, they can also spend your credits. Fusor cannot show what they cost; dollar budgets do not count them.\n\
-                {extra}Open this page in a browser to sign in:"
-            );
+            cmd.home = OpenAiSettings { auth, base_url_set };
             let mut port = 0;
             let show = |text: &str, _| {
-                let (lines, url) = text.rsplit_once('\n').unwrap();
-                assert_eq!(lines, expected);
+                let url = text.rsplit_once('\n').unwrap().1;
+                let prefix = warning.map_or(String::new(), |line| format!("{line}\n"));
+                assert_eq!(
+                    text,
+                    format!("{prefix}Open this page in a browser to sign in:\n{url}")
+                );
                 assert!(url.starts_with(&fake.uri()));
                 let redirect = param(url, "redirect_uri").unwrap();
                 port = url::Url::parse(&redirect).unwrap().port().unwrap();
                 false
             };
-            let result = cmd
-                .run_login(args(), fake.client(), true, show, never)
-                .await;
+            let result = args()
+                .sign_in_with(&cmd, fake.client(), true, show, never)
+                .await
+                .err()
+                .unwrap();
             assert_eq!(result.0, 1);
             assert!(result.1.starts_with("Could not show the sign-in page."));
             assert_ne!(port, 0);
@@ -412,9 +450,12 @@ mod tests {
                     assert!(!shown);
                     shown
                 };
-                Commands::new(&launch)
-                    .run_login(args(), fake.client(), login::can_ask(), show, never)
-                    .await
+                let command = LoginContext::new(&launch);
+                login_outcome(
+                    args()
+                        .sign_in_with(&command, fake.client(), login::can_ask(), show, never)
+                        .await,
+                )
             });
             process::exit(code.into());
         }
@@ -471,6 +512,19 @@ mod tests {
         Cli::try_parse_from(std::iter::once("fusor").chain(args.split_whitespace())).unwrap()
     }
 
+    #[test]
+    fn login_help_names_storage_and_logout() {
+        let help = crate::Cli::try_parse_from(["fusor", "login", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        let storage = "Fusor saves your sign-in to ~/.fusor/chatgpt-auth.json.";
+        let logout = "Run fusor logout to remove it.";
+        assert!(help.contains(&format!("{storage}\n{logout}\n")), "{help}");
+        let ordinary = page(OpenAiSettings::default(), false, "https://example.test/");
+        assert!(!ordinary.contains(storage) && !ordinary.contains(logout));
+    }
+
     #[tokio::test]
     async fn the_login_parser_passes_the_four_options_unchanged() {
         let help = Cli::try_parse_from(["fusor", "--help"])
@@ -522,8 +576,12 @@ mod tests {
                 assert_eq!(flag, form.contains("--no-browser"));
                 false
             };
-            let cmd = Commands::new(&launch);
-            let result = cmd.run_login(args, fake.client(), true, show, never).await;
+            let cmd = LoginContext::new(&launch);
+            let result = args
+                .sign_in_with(&cmd, fake.client(), true, show, never)
+                .await
+                .err()
+                .unwrap();
             assert_eq!(result.1, "Could not show the sign-in page.");
         }
     }
@@ -551,11 +609,23 @@ mod tests {
         switch: bool,
         ask: impl AsyncFnOnce(Vec<String>) -> bool,
     ) -> Outcome {
+        let args = LoginArgs { switch, ..args() };
+        login_outcome(attempt_with(launch, fake, browser, args, flow::PLAN_SCOPE, ask).await)
+    }
+
+    async fn attempt_with(
+        launch: &Launch,
+        fake: &FakeIssuer,
+        browser: Browser<'_>,
+        args: LoginArgs,
+        scope: &str,
+        ask: impl AsyncFnOnce(Vec<String>) -> bool,
+    ) -> Result<LoginSuccess, Outcome> {
         let (send, page) = oneshot::channel();
         let show = |text: &str, _| send.send(text.lines().last().unwrap().to_owned()).is_ok();
-        let args = LoginArgs { switch, ..args() };
-        let command = Commands::new(launch);
-        let sign_in = command.run_login(args, fake.client(), true, show, ask);
+        let sub = if args.switch { "second" } else { "first" };
+        let command = LoginContext::new(launch);
+        let sign_in = args.sign_in_with(&command, fake.client(), true, show, ask);
         let browser = async {
             let Ok(page) = page.await else { return };
             if matches!(browser, Browser::Deny(_)) {
@@ -567,10 +637,9 @@ mod tests {
                 assert!(fusor_tools::poll_input(&std::io::stdin(), timeout).unwrap());
             }
             let nonce = param(&page, "nonce").unwrap();
-            let claims = json!({"iss": fake.uri(), "sub": "first", "aud": "fake-id",
+            let claims = json!({"iss": fake.uri(), "sub": sub, "aud": "fake-id",
                 "exp": 4102444800u64, "nonce": nonce, "email": "a@example.test", "email_verified": true});
-            fake.token_answers(vec![fake.grant_with(claims, flow::PLAN_SCOPE, json!({}))])
-                .await;
+            fake.token_answers(vec![fake.grant(claims, scope)]).await;
             browse(&page, browser).await;
         };
         tokio::join!(sign_in, browser).0
@@ -617,14 +686,16 @@ mod tests {
     #[tokio::test]
     async fn fusor_login_opens_the_store_and_migrates_it() {
         let (_home, launch, fake) = fixture().await;
-        let cmd = Commands::new(&launch);
+        let cmd = LoginContext::new(&launch);
         let dir = &launch.paths.fusor_dir;
         let root = dir.join("store.json");
         let marker = || fs::read_to_string(&root).unwrap();
         fs::write(&root, r#"{"schema":4}"#).unwrap();
-        let blocked = cmd
-            .run_login(args(), fake.client(), true, |_, _| panic!(), never)
-            .await;
+        let blocked = args()
+            .sign_in_with(&cmd, fake.client(), true, |_, _| panic!(), never)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(blocked.0, 1);
         assert!(blocked.1.starts_with("fusor: session store schema 4"));
         let discovery = "/.well-known/openid-configuration";
@@ -641,9 +712,11 @@ mod tests {
             shown = true;
             false
         };
-        let stopped = cmd
-            .run_login(args(), fake.client(), true, show, never)
-            .await;
+        let stopped = args()
+            .sign_in_with(&cmd, fake.client(), true, show, never)
+            .await
+            .err()
+            .unwrap();
         assert!(shown && stopped.0 == 1);
     }
 
@@ -659,14 +732,16 @@ mod tests {
             "login":true,"answer":"yes"}"#,
         )
         .unwrap();
-        let cmd = Commands::new(&launch);
+        let cmd = LoginContext::new(&launch);
         assert!(!cmd.has_key && cmd.home == OpenAiSettings::default());
         assert_eq!(cmd.status().0, 0);
         let mut login = args();
         login.no_browser = true;
-        let no = cmd
-            .run_login(login, fake.client(), false, |_, _| panic!(), never)
-            .await;
+        let no = login
+            .sign_in_with(&cmd, fake.client(), false, |_, _| panic!(), never)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(no.0, 2);
         assert_eq!(no.1, "fusor login needs a terminal to confirm the account.");
         let root = &launch.paths.fusor_dir;
@@ -696,7 +771,7 @@ mod tests {
             .insert("OPENAI_API_KEY".into(), "fake-key".into());
         let deny = Browser::Deny("access_denied");
         let note = "\nYour OpenAI API key stays in use.";
-        let cmd = Commands::new(&launch);
+        let cmd = LoginContext::new(&launch);
         let dir = &launch.paths.fusor_dir;
         let timeout = SignInError::Listen(crate::chatgpt::listener::ListenError::TimedOut);
         let expected = format!("fusor: timed out waiting for sign-in{note}");
@@ -714,8 +789,10 @@ mod tests {
         assert_eq!(denied(false).await.1, message);
         fs::remove_file(settings).unwrap();
         let stored = sign_in(&launch, &fake).await;
-        let start = "Signed in as a@example.test.\nYour ChatGPT sign-in takes precedence";
-        assert!(stored.starts_with(start));
+        assert_eq!(
+            stored,
+            format!("{PRECEDENCE}\n{SUCCESS}\n{NOTICE}\n{INVITATION}")
+        );
         let changed = cmd.failure(SignInError::AccountChanged);
         assert!(!changed.1.contains(note));
         assert_eq!(denied(true).await.1, message);
@@ -727,10 +804,12 @@ mod tests {
     #[tokio::test]
     async fn login_and_logout_without_a_key_only_name_a_key_when_forced() {
         let (_home, launch, fake) = fixture().await;
-        let signed_in = "Signed in as a@example.test.";
-        assert_eq!(sign_in(&launch, &fake).await, signed_in);
+        assert_eq!(
+            sign_in(&launch, &fake).await,
+            format!("{SUCCESS}\n{NOTICE}\n{INVITATION}")
+        );
         fake.revocation_answers(vec![200]).await;
-        let cmd = Commands::new(&launch);
+        let cmd = LoginContext::new(&launch);
         let result = cmd.run_logout(false, || Ok(fake.client())).await;
         assert_eq!(
             result,
@@ -742,7 +821,73 @@ mod tests {
         let missing = "Your setting providers.openai.auth chooses the API key, but no OpenAI API key was found.";
         assert_eq!(
             sign_in(&launch, &fake).await,
-            format!("{signed_in}\n{missing}")
+            format!("{SUCCESS}\n{missing}")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_login_invites_a_new_launch() {
+        let (_home, mut launch, fake) = fixture().await;
+        let ending = format!("{SUCCESS}\n{NOTICE}\n{INVITATION}");
+        fake.revocation_answers(vec![200]).await;
+        let declined = attempt(&launch, &fake, REGISTER, false, async |_| false).await;
+        assert_eq!(declined, (1, DECLINED.into()));
+        assert_eq!(sign_in(&launch, &fake).await, ending);
+        let again = LoginArgs {
+            no_browser: true,
+            reconsent: true,
+            ..args()
+        };
+        let renewed = attempt_with(&launch, &fake, REGISTER, again, flow::PLAN_SCOPE, never)
+            .await
+            .unwrap();
+        assert_eq!(renewed._sub, "first");
+        assert!(renewed.plan_usage && renewed._store.latest_lead().unwrap().is_none());
+        assert_eq!(renewed.message(), format!("{SUCCESS}\n{NOTICE}"));
+        assert_eq!(login_outcome(Ok(renewed)), (0, ending.clone()));
+        let status = LoginContext::new(&launch).status().1;
+        assert!(status.contains("Account: a@example.test\n"));
+        assert!(!status.contains(NOTICE) && !status.contains(INVITATION));
+
+        let limited = attempt_with(&launch, &fake, REGISTER, args(), "openid", never)
+            .await
+            .unwrap();
+        assert!(!limited.plan_usage);
+        let remedy = "Your plan does not grant usage to this app. Run fusor login --reconsent.";
+        assert_eq!(
+            login_outcome(Ok(limited)),
+            (0, format!("{SUCCESS}\n{remedy}"))
+        );
+        let settings = launch.paths.fusor_dir.join("settings.json");
+        fs::write(
+            &settings,
+            r#"{"providers":{"openai":{"baseUrl":"https://example.test"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sign_in(&launch, &fake).await,
+            format!("{SUCCESS}\n{GATEWAY_NO_KEY}")
+        );
+        launch
+            .env
+            .insert("OPENAI_API_KEY".into(), "fake-key".into());
+        assert_eq!(
+            sign_in(&launch, &fake).await,
+            format!("{PRECEDENCE}\n{SUCCESS}\n{GATEWAY}")
+        );
+        fs::write(&settings, r#"{"providers":{"openai":{"auth":"apiKey"}}}"#).unwrap();
+        let key =
+            "Your setting providers.openai.auth keeps OpenAI on your API key. Nothing changes.";
+        assert_eq!(sign_in(&launch, &fake).await, format!("{SUCCESS}\n{key}"));
+        fs::remove_file(settings).unwrap();
+        fake.revocation_answers(vec![200]).await;
+        let switched = attempt(&launch, &fake, REGISTER, true, async |_| true).await;
+        assert_eq!(
+            switched,
+            (
+                0,
+                format!("{PRECEDENCE}\nPrevious tokens revoked.\n{ending}")
+            )
         );
     }
 
@@ -757,14 +902,16 @@ mod tests {
         let (_home, mut launch, fake) = fixture().await;
         let dir = &launch.paths.fusor_dir;
         fs::write(dir.join("settings.json"), "{").unwrap();
-        let cmd = Commands::new(&launch);
+        let cmd = LoginContext::new(&launch);
         let (code, status) = cmd.status();
         assert_eq!(code, 0);
         assert!(status.starts_with("ChatGPT sign-in: no record\n"));
         assert!(status.ends_with("OpenAI access: none (no sign-in or API key)"));
-        let blocked = cmd
-            .run_login(args(), fake.client(), true, |_, _| panic!(), never)
-            .await;
+        let blocked = args()
+            .sign_in_with(&cmd, fake.client(), true, |_, _| panic!(), never)
+            .await
+            .err()
+            .unwrap();
         assert_eq!(blocked.0, 2);
         assert!(blocked.1.contains("Could not load ~/.fusor/settings.json"));
         assert_eq!(
@@ -774,7 +921,7 @@ mod tests {
         launch
             .env
             .insert("OPENAI_API_KEY".into(), "fake-key".into());
-        let (code, status) = Commands::new(&launch).status();
+        let (code, status) = LoginContext::new(&launch).status();
         assert_eq!(code, 0);
         assert!(status.ends_with("OpenAI access: API key (no ChatGPT sign-in)"));
     }
@@ -783,10 +930,10 @@ mod tests {
     async fn status_never_writes_or_contacts_the_issuer() {
         let (_home, launch, fake) = fixture().await;
         let dir = &launch.paths.fusor_dir;
-        let cmd = Commands::new(&launch);
+        let cmd = LoginContext::new(&launch);
         assert_eq!(cmd.status(), (0,"ChatGPT sign-in: no record\nAccount: none\nPlan usage: not signed in\nRefresh token expires: not applicable\nOpenAI access: none (no sign-in or API key)".into()));
         assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
-        let mut forced = Commands::new(&launch);
+        let mut forced = LoginContext::new(&launch);
         forced.home.auth = OpenAiAuthChoice::Invalid;
         assert_eq!(forced.status().0, 2);
         forced.home.auth = OpenAiAuthChoice::ApiKey;
@@ -869,7 +1016,7 @@ mod tests {
             .env
             .insert("OPENAI_API_KEY".into(), "fake-key".into());
         let dir = &launch.paths.fusor_dir;
-        let cmd = Commands::new(&launch);
+        let cmd = LoginContext::new(&launch);
         let logout = || cmd.run_logout(false, || Ok(fake.client()));
         let forget = || cmd.run_logout(true, || panic!());
         let absent = (0, "Not signed in to ChatGPT.".into());

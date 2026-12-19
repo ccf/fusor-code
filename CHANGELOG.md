@@ -5,6 +5,15 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Changed
+
+- `fusor login` now goes straight to the sign-in URL unless a setting needs
+  attention. It shows the usage notice once the plan is ready and ends with
+  `Run fusor to start.` The result no longer repeats your email address.
+- Runs with ChatGPT plan access now print one usage line to stderr before
+  work starts, without the `fusor: ` prefix. A second line appears only
+  when you set a dollar budget.
+
 ### Fixed
 
 - The status row and `/status` show the conversation's context use after compaction

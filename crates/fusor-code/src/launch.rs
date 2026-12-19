@@ -1151,11 +1151,16 @@ async fn assemble(
     }
     // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
     providers = prepare_clients(providers, used, &keys, &settings, &scanner).map_err(stop)?;
-    // Only the first chat clears these lines. Later chats show the notes directly.
-    if opened.is_some() && (print || first_chat) {
-        for line in PLAN_NOTICES {
-            eprintln!("fusor: {line}");
-        }
+    // Only the first chat clears these lines. Later chats show the note directly.
+    let plan_notice = if opened.is_some() && budget.is_some() {
+        Some(format!("{PLAN_NOTICE}\n{PLAN_BUDGET}"))
+    } else {
+        opened.map(|_| PLAN_NOTICE.to_owned())
+    };
+    if (print || first_chat)
+        && let Some(note) = &plan_notice
+    {
+        eprintln!("{note}");
     }
     let lead_note = cache_note(&settings, &model);
     if print {
@@ -1573,8 +1578,8 @@ async fn assemble(
                 first_run.notes.splice(0..0, warning);
             }
             first_run.notes.extend(left_out);
-            if !print && opened.is_some() {
-                first_run.notes.extend(PLAN_NOTICES.map(str::to_owned));
+            if !print {
+                first_run.notes.extend(plan_notice);
             }
             first_run
                 .notes
@@ -1738,10 +1743,8 @@ pub(crate) fn key_provider(
 }
 
 const UNAVAILABLE: &str = "ChatGPT plan access is unavailable. Run fusor login.";
-pub(crate) const PLAN_NOTICES: [&str; 2] = [
-    "ChatGPT plan turns are outside dollar budgets. Set a limit for Fusor at https://chatgpt.com/settings/usage.",
-    "Turns on your ChatGPT plan use your plan's allowance. If you allowed it in ChatGPT, they can also spend your credits. Fusor cannot show what they cost; dollar budgets do not count them.",
-];
+pub(crate) const PLAN_NOTICE: &str = "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.";
+const PLAN_BUDGET: &str = "Your dollar budget does not count ChatGPT plan turns.";
 
 fn prepare_clients(
     mut providers: Providers,
@@ -3175,6 +3178,8 @@ pub(crate) mod tests {
             assert_eq!(launch.meter.spent(), Decimal::ONE);
             assert!(!launch.meter.exhausted());
             assert!(launch.meter.has_plan());
+            // Plan history does not give this key-only resume plan access.
+            assert!(launch.first_run.notes.is_empty());
         }
     }
 

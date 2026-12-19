@@ -2503,13 +2503,14 @@ mod signin {
         let expected =
             format!("fusor: ChatGPT plan limit reached; {stop}; then fusor --resume {id}.");
         for line in [
-            "fusor: ChatGPT plan turns are outside dollar budgets. Set a limit for Fusor at https://chatgpt.com/settings/usage.",
-            "fusor: Turns on your ChatGPT plan use your plan's allowance. If you allowed it in ChatGPT, they can also spend your credits. Fusor cannot show what they cost; dollar budgets do not count them.",
+            "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.",
             &expected,
         ] {
             assert_eq!(err.lines().filter(|l| *l == line).count(), 1, "{err}");
         }
         assert_eq!(err.matches("ChatGPT plan limit reached").count(), 1);
+        assert!(!err.contains("Your dollar budget does not count ChatGPT plan turns."));
+        assert!(!err.contains("Signed in with ChatGPT."));
         assert!(!err.contains('?') && !err.contains("not now"));
         assert_eq!(err.contains("--openai-auth"), lead);
         assert_eq!(
