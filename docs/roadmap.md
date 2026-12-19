@@ -67,8 +67,7 @@ to measure when a sidekick helps. The order below is approximate.
 - **[Saved pairs][save].** Name your own pairs, save a default with `/model save`,
   restore the last pair on resume and use `--fusion` in scripts. At a
   [plan limit][limit], switch sidekicks for this session only.
-- **[More pairs][models].** Add GPT-6.3 Astra, GPT-6.2 Sol and GPT-6.1 Terra.
-  Choose Astra as lead with `--model` or `/model`, or pick `astra+terra` or `sol+luna`.
+- **[More pairs][models].** Pick `astra+terra` or `sol+luna` by name in `/model`.
 - **Gemini (no design yet).** Use a Google API key to choose Gemini as lead or sidekick.
 - **[Cache counts for scripts][tiers].** Retire `cache_write_5m` and `cache_write_1h`.
   Scripts can read `cache_writes` in `fusor stats --json` and `-p` JSON model usage.
@@ -199,7 +198,7 @@ Several ideas here draw on Perplexity's
 [pairs]: specs/2026-12-15-live-model-pairing.md#2-fusions
 [save]: plans/2026-12-17-fusion-picker-step-3.md#for-step-4
 [limit]: specs/2026-12-15-live-model-pairing.md#9-the-sign-in-design
-[models]: specs/2026-12-19-model-picker.md#the-catalogue
+[models]: specs/2026-12-19-model-picker.md#settings-flags-and-commands
 [startup]: specs/2026-12-17-first-run.md#3-every-other-stop
 [first]: specs/2026-12-17-first-run.md#4-fusorfusormd
 [defaults]: specs/2026-12-19-model-picker.md#defaults

@@ -216,8 +216,9 @@ To choose your own:
   keeps a saved model that can still run. A role with nothing saved, or with a model that
   cannot run, gets the recommended model. Setup asks first if that would send code
   somewhere new.
-- `--model` and `--sidekick-model` choose the lead and the sidekick for one session, as an
-  alias or `provider:model`.
+- `--model` and `--sidekick-model` choose the lead and sidekick for one session by
+  [short name or full ID](setup.md#model-names). With OpenAI access, for example,
+  `fusor --model sol --sidekick-model luna` pairs GPT-6.2 Sol with GPT-6 Luna.
 - `/model` switches the lead during a chat. The sidekick stays the same for the whole
   session.
 - `--no-delegate` runs the lead alone.
@@ -228,7 +229,8 @@ delegation limits and the routing rules for two levels:
 
 - **standard**, the default: both models at medium effort.
 - **max**, with `--level max` or the `profile.level` setting: the lead at high effort and
-  the sidekick at high, or extra high for GPT-6 Luna. Each step gets up to three attempts
+  the sidekick at high, or extra high for GPT-6 Luna paired with Opus 5.5 directly or
+  through OpenRouter. Each step gets up to three attempts
   and five lead decisions, and its budget cap rises to $20 and 10,800 seconds.
 
 Every pair gets the same instructions today. The profiles differ only in the sidekick's

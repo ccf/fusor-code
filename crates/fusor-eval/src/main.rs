@@ -7,7 +7,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use fusor_config::{ConfigPaths, StdFs, TrustState, load_settings};
 use fusor_eval::manifest::MAX_TIMEOUT_S;
 use fusor_eval::runner::{INTERRUPTED_EXIT, RunConfig, run};
-use fusor_provider::models::{Choice, OverrideError, choose, opusplan_note};
+use fusor_protocol::ProviderId;
+use fusor_provider::models::{Chosen, ModelRefError, choose_ref, opusplan_note};
 use rust_decimal::Decimal;
 
 /// Runs Fusor over a sample task set and records the outcome and cost of each task.
@@ -79,7 +80,7 @@ const DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// The full model id for `--model`, as `fusor -p` resolves it: an alias's override
 /// variable comes from the user-level settings `env`, then this process's environment.
 /// `default` and `opusplan` give the default.
-fn lead_model(model: &str) -> Result<String, OverrideError> {
+fn lead_model(model: &str) -> Result<String, ModelRefError> {
     let env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
@@ -89,10 +90,20 @@ fn lead_model(model: &str) -> Result<String, OverrideError> {
     // Untrusted: no repo file is read, only user-level and managed ones.
     let (settings, _) = load_settings(&paths, &fs, TrustState::Untrusted, None);
     let lookup = |var: &str| settings.user_env(var).or_else(|| env.get(var).cloned());
-    Ok(match choose(model, &lookup)? {
-        Choice::Model(r) => r.id,
-        Choice::Default => DEFAULT_MODEL.to_owned(),
-        Choice::OpusPlan => {
+    Ok(match choose_ref(model, &lookup)? {
+        // Keep the harness's bare Claude IDs. Qualify other IDs so the child
+        // cannot reinterpret a literal Anthropic override such as `astra`.
+        Chosen::Model { model: m, .. }
+            if m.provider == ProviderId::Anthropic
+                && m.model.starts_with("claude-")
+                && !m.model.contains(':')
+                && !model.contains(':') =>
+        {
+            m.model
+        }
+        Chosen::Model { model, .. } => model.to_string(),
+        Chosen::Default => DEFAULT_MODEL.to_owned(),
+        Chosen::OpusPlan => {
             eprintln!("fusor-eval: {}", opusplan_note(DEFAULT_MODEL));
             DEFAULT_MODEL.to_owned()
         }

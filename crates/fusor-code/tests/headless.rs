@@ -1745,6 +1745,37 @@ fn credentials_file_readable_by_group_is_refused() {
 }
 
 #[test]
+fn astra_leads_alone_by_full_reference_or_alias() {
+    for model in ["openai:gpt-6.3-astra", "astra"] {
+        let env = Env::new();
+        let response = openai_end_turn("hello", openai_usage(10, 0, 5, 0))
+            .replace("gpt-6-luna", "gpt-6.3-astra");
+        env.script_openai(vec![response.into()]);
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+            .args(["-p", "say hello", "--trust", "--output-format", "json"])
+            .args(["--model", model, "--no-delegate"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{model}: {out:?}");
+        let result = json_out(&out.stdout);
+        assert_eq!(result["result"], "hello");
+        assert_eq!(result["fusor"]["delegation"], "off: --no-delegate");
+        assert_eq!(
+            result["fusor"]["cost_by_model"],
+            json!({"openai:gpt-6.3-astra": "0.00028"})
+        );
+        let requests = env.openai_requests();
+        assert_eq!(requests.len(), 1);
+        let sent = body(&requests[0]);
+        assert_eq!(sent["model"], "gpt-6.3-astra");
+        assert_eq!(sent["max_output_tokens"], 64_000);
+    }
+}
+
+#[test]
 fn print_mode_keeps_its_text_for_an_openai_key_alone() {
     let env = Env::new();
     let out = env

@@ -2039,6 +2039,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_cannot_replace_luna_even_if_the_plan_lists_astra() {
+        let mut chat = on_plan(&[], signed_in(), &[SIDEKICK, "gpt-6.3-astra"]);
+        chat.file(".claude/settings.json", json!({"model":LUNA}));
+        chat.file("repo/.claude/settings.json", json!({"model":"astra"}));
+        let models = chat.run().await.unwrap().0;
+        assert_eq!(models.lead.model, luna());
+        assert_eq!(models.folder_model, None);
+        assert_eq!(models.refused_model, Some(".claude/settings.json"));
+    }
+
+    #[tokio::test]
     async fn a_model_the_plan_does_not_list_stops_launch_with_the_list() {
         for saved in [
             json!({}),

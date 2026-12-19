@@ -118,8 +118,8 @@ impl From<NoPairing> for ModelError {
 /// The run's models (Ruling P9), each name resolved once with its provider named (Ruling
 /// P1). The lead is `--model`, else the Fusor setting `lead.model`, else Claude Code's
 /// `model` setting, else the default pairing's lead (Ruling P10). A folder's `model`
-/// may change the lead only at that same destination, and only to a model `priced` accepts,
-/// so a launch never stops on a name the folder chose. `default` and `opusplan`
+/// cannot replace a direct OpenAI lead, whether on a key or a plan. Elsewhere it may
+/// choose only an eligible model at the same destination. `default` and `opusplan`
 /// fall back to the pairing's lead too. A bare Claude model from `model` goes through
 /// OpenRouter when only an OpenRouter key (of Anthropic's and OpenRouter's) is present.
 /// The sidekick, resolved only when `delegate`, is `--sidekick-model`, else
@@ -181,7 +181,8 @@ pub(crate) fn choose_models(
         && let Some(file) = settings.folder_model_file()
         && let Some(name) = settings.model()
     {
-        if let Ok(candidate) = resolve(Some(&name))
+        if lead.model.provider != ProviderId::OpenAi
+            && let Ok(candidate) = resolve(Some(&name))
             && Destination::of(&candidate.model) == Destination::of(&lead.model)
             && eligible(&candidate.model)
         {
@@ -1695,6 +1696,22 @@ mod tests {
                     Some(PROJECT),
                     None,
                 );
+            }
+        }
+
+        #[test]
+        fn a_repository_model_cannot_replace_the_persons_openai_lead() {
+            for keys in [&[OpenAi][..], &[Anthropic, OpenAi]] {
+                for own in ["gpt-6-luna", "openai:gpt-6-luna"] {
+                    for name in ["astra", "gpt-6.3-astra", "openai:astra", "sol", "terra"] {
+                        check(
+                            with_folder_model(own, name, keys),
+                            "openai:gpt-6-luna",
+                            None,
+                            Some(PROJECT),
+                        );
+                    }
+                }
             }
         }
 

@@ -4890,6 +4890,20 @@ pub(crate) mod tests {
             (launch.compact_at)(&launch.cfg.model),
             launch.cfg.compact_at
         );
+        for model in fusor_provider::catalogue::MODELS {
+            let threshold = if model.direct.0 == ProviderId::OpenAi {
+                892_500
+            } else {
+                850_000
+            };
+            for (provider, id) in model.references() {
+                let target = ModelRef {
+                    provider,
+                    model: id.into(),
+                };
+                assert_eq!((launch.compact_at)(&target), Some(threshold), "{target}");
+            }
+        }
         // A model with no known window gets none, and the chat can tell why.
         let unknown = ModelRef {
             model: "no-such-model".into(),

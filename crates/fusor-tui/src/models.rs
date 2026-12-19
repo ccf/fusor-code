@@ -6,8 +6,8 @@ use std::collections::{BTreeSet, HashSet};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use fusor_protocol::ProviderId::{Anthropic, Local, OpenAi, OpenRouter};
 use fusor_protocol::{CacheTier, ModelRef, ProviderId};
-use fusor_provider::Destination;
 use fusor_provider::pricing::{ModelPrice, PriceTable};
+use fusor_provider::{Destination, catalogue};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style, Stylize};
@@ -27,62 +27,10 @@ pub(crate) const PICKER_FLOOR: u16 = 10;
 pub(crate) const PICKER_CAP: u16 = 14;
 const MAX_WIDTH: u16 = 96;
 
-type NameRow = (ProviderId, &'static str, (&'static str, &'static str));
-
-const NAMES: &[NameRow] = &[
-    (Anthropic, "claude-fable-5-2", ("Fable 5.2", "Most capable")),
-    (
-        Anthropic,
-        "claude-fable-5-1",
-        ("Fable 5.1", "Earlier Fable"),
-    ),
-    (
-        Anthropic,
-        "claude-opus-5-5",
-        ("Opus 5.5", "For long coding work"),
-    ),
-    (
-        Anthropic,
-        "claude-sonnet-5-5",
-        ("Sonnet 5.5", "Routine work, lower price"),
-    ),
-    (
-        Anthropic,
-        "claude-haiku-5-5",
-        ("Haiku 5.5", "Fast and cheap"),
-    ),
-    (OpenAi, "gpt-6-luna", ("GPT-6 Luna", "Fast and affordable")),
-    (
-        OpenRouter,
-        "anthropic/claude-opus-5.5",
-        ("Opus 5.5", "For long coding work"),
-    ),
-    (
-        OpenRouter,
-        "openai/gpt-6-luna",
-        ("GPT-6 Luna", "Fast and affordable"),
-    ),
-    (
-        OpenRouter,
-        "anthropic/claude-haiku-5.5",
-        ("Haiku 5.5", "Fast and cheap"),
-    ),
-];
-
-/// Models a newer one of the same line has replaced. The picker leaves them out unless
-/// one is in use or waits; they keep their names and prices, and can still be typed.
-const SUPERSEDED: &[(ProviderId, &str)] = &[
-    // By claude-fable-5-2.
-    (Anthropic, "claude-fable-5-1"),
-];
-
 fn label(model: &ModelRef) -> (&str, &'static str) {
-    for &(provider, id, text) in NAMES {
-        if provider == model.provider && id == model.model {
-            return text;
-        }
-    }
-    (&model.model, "")
+    catalogue::names()
+        .find(|row| row.provider == model.provider && row.id == model.model)
+        .map_or((&model.model, ""), |row| (row.name, row.description))
 }
 
 pub fn name(model: &ModelRef) -> String {
@@ -151,10 +99,11 @@ fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> V
             continue;
         };
         let mut models = Vec::new();
-        for &(p, id, _) in NAMES {
-            if p == provider {
-                models.push(id);
-                extra.remove(id);
+        for row in catalogue::names().filter(|row| row.provider == provider) {
+            extra.remove(row.id);
+            let matches = |m: &ModelRef| m.provider == provider && m.model == row.id;
+            if !row.superseded || matches(lead) || waiting.is_some_and(matches) {
+                models.push(row.id);
             }
         }
         models.extend(extra);
@@ -163,9 +112,6 @@ fn groups(prices: &PriceTable, lead: &ModelRef, waiting: Option<&ModelRef>) -> V
             .map(|id| ModelRef {
                 provider,
                 model: id.to_owned(),
-            })
-            .filter(|m| {
-                !SUPERSEDED.contains(&(provider, &m.model)) || m == lead || Some(m) == waiting
             })
             .collect();
         groups.push(Group {

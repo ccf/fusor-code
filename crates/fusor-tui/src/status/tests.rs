@@ -5,6 +5,8 @@ use std::sync::Arc;
 use fusor_agent::{ContextReading, FakeProvider, SpendMeter};
 use fusor_policy::PermissionMode;
 use fusor_protocol::ProviderId;
+use fusor_provider::catalogue::MODELS;
+use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
 use ratatui::backend::TestBackend;
 use ratatui::style::{Color, Modifier};
 use rust_decimal::Decimal;
@@ -164,6 +166,47 @@ fn the_working_hint_uses_only_the_space_left_after_the_lead() {
             "{width}: {first}"
         );
         assert_eq!(first.contains("Ctrl+C"), width >= 68, "{width}: {first}");
+    }
+}
+
+#[tokio::test]
+async fn every_listed_model_displays_its_cost_and_stops_at_the_budget() {
+    let prices = load_price_table(BUILTIN_PRICES, None).unwrap();
+    for row in MODELS {
+        for (provider, id) in row.references() {
+            let e = env();
+            // A tenth of a million input tokens, still at base rates on every route.
+            let mut turn = crate::tests::end("done").unwrap();
+            turn.usage.input = 100_000;
+            turn.usage.output = 0;
+            let fake = Arc::new(FakeProvider::new(vec![Ok(turn)]).with_id(provider));
+            let mut l = launch(&e, fake.clone(), None);
+            l.cfg.model = fusor_protocol::ModelRef {
+                provider,
+                model: id.into(),
+            };
+            l.deps.prices = prices.clone();
+            let cost = prices.require_ref(&l.cfg.model).unwrap().base.input / Decimal::TEN;
+            l.cfg.budget_usd = Some(cost);
+            l.deps.meter = Arc::new(SpendMeter::new(Some(cost), None));
+            let mut c = chat(l);
+            c.send("go");
+            c.idle().await;
+            let [first, _] = drawn_status(&c.app, 120);
+            assert!(
+                first.starts_with(&format!("Budget reached · Lead: {}", row.name)),
+                "{first}"
+            );
+            assert!(first.contains(&format!("Cost: ${cost:.2}")), "{first}");
+            c.send("again");
+            let ended = c.run_loop(futures::stream::pending()).await;
+            assert_eq!(
+                ended.outcome,
+                Some(fusor_agent::TurnOutcome::BudgetReached),
+                "{id}"
+            );
+            assert_eq!(fake.requests().len(), 1);
+        }
     }
 }
 

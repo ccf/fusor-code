@@ -455,6 +455,10 @@ fn openrouter_effort_is_clamped_to_the_upstream() {
     // An OpenAI upstream clamps as the OpenAI provider does.
     assert_eq!(effort("openai/gpt-5.5", Effort::Max), "xhigh");
     assert_eq!(effort(LUNA, Effort::Max), "max");
+    // A personal price can enable an upstream without a bundled route.
+    for id in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-sol"] {
+        assert_eq!(effort(&format!("openai/{id}"), Effort::Max), "max", "{id}");
+    }
     assert_eq!(effort("openai/gpt-5.5", Effort::Low), "low");
     // A Claude upstream takes what Anthropic's own API takes.
     assert_eq!(effort(OPUS, Effort::Max), "max");
@@ -462,4 +466,6 @@ fn openrouter_effort_is_clamped_to_the_upstream() {
     // Any other upstream gets at most `high`.
     assert_eq!(effort("meta/llama-5", Effort::Max), "high");
     assert_eq!(effort("meta/llama-5", Effort::Medium), "medium");
+    assert_eq!(effort("other/claude-opus-5-5", Effort::Max), "high");
+    assert_eq!(effort("claude-opus-5-5", Effort::Max), "high");
 }

@@ -5,8 +5,24 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+### Added
+
+- Choose GPT-6.3 Astra (`astra`), GPT-6.2 Sol (`sol`) or GPT-6.1 Terra
+  (`terra`) as lead or sidekick with an OpenAI key or a ChatGPT plan that
+  lists the model. GPT-6 Luna now has the short name `luna`. Run
+  `fusor --model astra --no-delegate` to start Astra alone, or switch the
+  lead in chat with `/model astra`. Default pairs are unchanged.
+
 ### Changed
 
+- The `/model` list order and digit shortcuts have changed. OpenAI now lists
+  Astra, Sol and Terra above Luna. The OpenRouter rows are now Opus, Haiku,
+  then Luna. Check the number beside a model before using its digit key.
+- `openai:astra`, `openai:sol`, `openai:terra` and `openai:luna` now select
+  GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra and GPT-6 Luna respectively.
+  Fusor previously treated the text after `openai:` as a literal ID.
+- When you override a current model's price in `~/.fusor/prices.json` and
+  omit `context_window`, automatic compaction uses the model's built-in window.
 - In sessions without a dollar limit, the lead can keep working while it
   summarises earlier messages. Chat shows `Conversation compacted` when the
   summary takes effect. Even an unused summary can cost money or use ChatGPT

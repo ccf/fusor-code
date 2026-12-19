@@ -158,6 +158,43 @@ its original provider and, on OpenRouter, at the same upstream vendor. When
 another destination than the lead you chose, Fusor asks again and keeps the
 sidekick, or the lead alone, that you chose before. The key option asks only for the missing key and saves it if it passes the check.
 
+## Model names
+
+Use a short name or a full `provider:model` reference with `--model` for the
+lead and `--sidekick-model` for the sidekick. You can use any of these models
+in either role if you have access. If you're using a ChatGPT plan, it must
+list the OpenAI model you choose.
+
+| Model | Short name | Direct reference |
+|---|---|---|
+| Fable 5.2 | `fable` | `anthropic:claude-fable-5-2` |
+| GPT-6.3 Astra | `astra` | `openai:gpt-6.3-astra` |
+| Opus 5.5 | `opus`, `best` | `anthropic:claude-opus-5-5` |
+| GPT-6.2 Sol | `sol` | `openai:gpt-6.2-sol` |
+| Sonnet 5.5 | `sonnet` | `anthropic:claude-sonnet-5-5` |
+| GPT-6.1 Terra | `terra` | `openai:gpt-6.1-terra` |
+| Haiku 5.5 | `haiku` | `anthropic:claude-haiku-5-5` |
+| GPT-6 Luna | `luna` | `openai:gpt-6-luna` |
+
+The table shows what the short names mean by default. For Claude, an
+environment variable such as `ANTHROPIC_DEFAULT_OPUS_MODEL` can change which
+model a short name selects. Use the full ID to pin a particular model.
+An explicit provider prefix always wins. For example, `openai:astra`
+selects GPT-6.3 Astra, while `anthropic:astra` looks for the literal ID
+`astra` at Anthropic. Only direct Anthropic models accept the `[1m]` suffix.
+
+For OpenRouter, use `openrouter:anthropic/claude-opus-5.5`,
+`openrouter:anthropic/claude-haiku-5.5` or `openrouter:openai/gpt-6-luna`.
+These are the three OpenRouter routes with built-in prices.
+
+If you replace a price for a model or route listed here in
+`~/.fusor/prices.json`, you can omit `context_window` to keep its built-in
+window for automatic compaction.
+
+Run `fusor --model openai:gpt-6.3-astra --no-delegate` to start Astra alone.
+In chat, choose it from `/model` or type `/model astra`. This changes only
+the lead for this session.
+
 ## Choosing default models
 
 When either `lead.model` or `sidekick.model` is missing from
@@ -185,10 +222,11 @@ starts with the pair your keys give and saves nothing. On such a terminal the
 question about a model that cannot run is not asked either: Fusor prints the
 reason in one line and exits with code 2.
 
-With only an OpenAI key no pair can run, so this question is not asked.
-The question about a model that cannot run offers GPT-6 Luna alone at each
-launch. To make that your default, set `lead.model` to `openai:gpt-6-luna`
-in `~/.fusor/settings.json`.
+With only an OpenAI key, Fusor has no default pair and skips this question.
+You can name both models yourself with `fusor --model astra --sidekick-model terra`.
+If you leave the lead unset, Fusor offers GPT-6 Luna alone at each launch.
+To make that your default, set `lead.model` to `openai:gpt-6-luna` in
+`~/.fusor/settings.json`.
 
 The chat and `fusor setup` both keep other settings and the file's existing
 permissions. They follow a link to its target, whatever file that is, and

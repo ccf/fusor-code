@@ -3,6 +3,63 @@
   "source": "https://platform.claude.com/docs/en/about-claude/pricing",
   "context_window_source": "https://platform.claude.com/docs/en/about-claude/models/overview",
   "models": {
+    "openai:gpt-6.3-astra": {
+      "source": "https://developers.openai.com/api/docs/pricing (Standard, GPT-6.3 Astra; checked 2026-12-19); context window from https://developers.openai.com/api/docs/models/gpt-6.3-astra (checked 2026-12-19)",
+      "context_window": 1050000,
+      "base": {
+        "input": "8.00",
+        "output": "40.00",
+        "cache_read": "0.40",
+        "cache_write": {"30m": "10.00", "12h": "20.00"}
+      },
+      "long_prompt": {
+        "threshold": 272000,
+        "rates": {
+          "input": "16.00",
+          "output": "60.00",
+          "cache_read": "0.80",
+          "cache_write": {"30m": "20.00", "12h": "40.00"}
+        }
+      }
+    },
+    "openai:gpt-6.2-sol": {
+      "source": "https://developers.openai.com/api/docs/pricing (Standard, GPT-6.2 Sol; checked 2026-12-19); context window from https://developers.openai.com/api/docs/models/gpt-6.2-sol (checked 2026-12-19)",
+      "context_window": 1050000,
+      "base": {
+        "input": "2.00",
+        "output": "10.00",
+        "cache_read": "0.10",
+        "cache_write": {"30m": "2.50", "12h": "5.00"}
+      },
+      "long_prompt": {
+        "threshold": 272000,
+        "rates": {
+          "input": "4.00",
+          "output": "15.00",
+          "cache_read": "0.20",
+          "cache_write": {"30m": "5.00", "12h": "10.00"}
+        }
+      }
+    },
+    "openai:gpt-6.1-terra": {
+      "source": "https://developers.openai.com/api/docs/pricing (Standard, GPT-6.1 Terra; checked 2026-12-19); context window from https://developers.openai.com/api/docs/models/gpt-6.1-terra (checked 2026-12-19)",
+      "context_window": 1050000,
+      "base": {
+        "input": "1.00",
+        "output": "5.00",
+        "cache_read": "0.05",
+        "cache_write": {"30m": "1.25", "12h": "2.50"}
+      },
+      "long_prompt": {
+        "threshold": 272000,
+        "rates": {
+          "input": "2.00",
+          "output": "7.50",
+          "cache_read": "0.10",
+          "cache_write": {"30m": "2.50", "12h": "5.00"}
+        }
+      }
+    },
     "openai:gpt-6-luna": {
       "source": "https://developers.openai.com/api/docs/pricing (Standard, GPT-6; checked 2026-11-15); context window from https://developers.openai.com/api/docs/models/gpt-6-luna (checked 2026-11-16)",
       "context_window": 1050000,

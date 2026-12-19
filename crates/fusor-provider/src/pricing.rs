@@ -20,7 +20,7 @@ use serde::de::{Error as _, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use time::Date;
 
-use crate::cache;
+use crate::{cache, catalogue};
 
 /// The built-in price table.
 pub const BUILTIN_PRICES: &str = include_str!("../prices.json");
@@ -284,7 +284,8 @@ impl<'de> Deserialize<'de> for OverrideFile {
 }
 
 /// Loads the built-in table, then applies the override file if `override_path` names one
-/// that exists. A missing override file is not an error.
+/// that exists. A missing override file is not an error. For catalogue models an
+/// override without a context window keeps the bundled window for that reference.
 pub fn load_price_table(
     builtin: &str,
     override_path: Option<&Path>,
@@ -294,7 +295,11 @@ pub fn load_price_table(
         origin: origin.to_owned(),
         error,
     })?;
-    let mut models = convert(file.models, origin)?;
+    let mut table = PriceTable {
+        as_of: file.as_of,
+        source: file.source,
+        models: convert(file.models, origin)?,
+    };
 
     if let Some(path) = override_path {
         let text = match std::fs::read_to_string(path) {
@@ -314,15 +319,17 @@ pub fn load_price_table(
                     origin: origin.clone(),
                     error,
                 })?;
-            models.extend(convert(over.models, &origin)?);
+            let mut overrides = convert(over.models, &origin)?;
+            // Look up windows before merging so a bare Claude override cannot
+            // supply the window for a qualified override in the same file.
+            for (key, price) in &mut overrides {
+                price.context_window = price.context_window.or_else(|| table.listed_window(key));
+            }
+            table.models.extend(overrides);
         }
     }
 
-    Ok(PriceTable {
-        as_of: file.as_of,
-        source: file.source,
-        models,
-    })
+    Ok(table)
 }
 
 fn convert(
@@ -354,16 +361,23 @@ fn convert(
         .collect()
 }
 
-/// The cache family of a `provider:model` row in prices or stats. Bare price keys are
-/// Anthropic models.
-pub fn row_family(key: &str) -> TierFamily {
+/// Price rows name exact ids, with Anthropic implied for bare keys.
+fn row_model(key: &str) -> Option<(ProviderId, &str)> {
     let Some((provider, model)) = key.split_once(':') else {
-        return TierFamily::Anthropic;
+        return Some((ProviderId::Anthropic, key));
     };
     ProviderId::ALL
         .into_iter()
         .find(|id| id.as_str() == provider)
-        .map_or(TierFamily::ProviderDecided, |id| cache::family(id, model))
+        .map(|id| (id, model))
+}
+
+/// The cache family of a `provider:model` row in prices or stats. Bare price keys are
+/// Anthropic models.
+pub fn row_family(key: &str) -> TierFamily {
+    row_model(key).map_or(TierFamily::ProviderDecided, |(provider, model)| {
+        cache::family(provider, model)
+    })
 }
 
 impl RateEntry {
@@ -419,6 +433,16 @@ impl RateEntry {
 }
 
 impl PriceTable {
+    fn listed_window(&self, key: &str) -> Option<u64> {
+        let (provider, id) = row_model(key)?;
+        catalogue::find(provider, id)?;
+        let model = ModelRef {
+            provider,
+            model: id.to_owned(),
+        };
+        self.lookup_ref(&model)?.context_window
+    }
+
     pub fn lookup(&self, model: &str) -> Option<&ModelPrice> {
         self.models.get(model)
     }
