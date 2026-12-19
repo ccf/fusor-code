@@ -205,10 +205,10 @@ fn wait_for(pid: libc::pid_t) {
     while unsafe { libc::waitpid(pid, &mut status, 0) } == -1 && errno() == libc::EINTR {}
 }
 
-/// What the guard needs to close its descriptors without allocating: the descriptor limit,
-/// and on macOS a buffer for the list of its open descriptors, both made before the fork.
+/// A bound for the fallback scan and, on macOS, space for the child's
+/// descriptor list. Prepare both before the fork.
 struct FdList {
-    max_fd: libc::c_int,
+    max_fd: Option<libc::c_int>,
     #[cfg(target_os = "macos")]
     buf: Vec<libc::proc_fdinfo>,
 }
@@ -216,7 +216,7 @@ struct FdList {
 impl FdList {
     fn new() -> Self {
         Self {
-            max_fd: max_fd(),
+            max_fd: Some(max_fd()),
             #[cfg(target_os = "macos")]
             buf: {
                 // SAFETY: a null buffer asks for the size of the list.
@@ -314,65 +314,102 @@ fn group_empty(pgid: i32) -> bool {
     unsafe { libc::kill(-pgid, 0) == -1 && errno() == libc::ESRCH }
 }
 
-/// Closes every descriptor from 3 up except `keep`: those `proc_pidinfo(PROC_PIDLISTFDS)`
-/// lists, or, if the list may be cut short, a `close` loop to `RLIMIT_NOFILE`. The list is the
-/// guard's own, taken after the fork, so it is complete; it spares a million `close` calls
-/// when the limit is that high.
-///
-/// # Safety
-/// Only in the forked guard.
-#[cfg(target_os = "macos")]
-unsafe fn close_from_3_except(keep: libc::c_int, fds: &mut FdList) {
-    let per = std::mem::size_of::<libc::proc_fdinfo>();
-    let cap = fds.buf.capacity();
+/// Keep only standard input, output and error across exec. Rust's spawn error
+/// pipe must remain writable until exec succeeds, so set close-on-exec in the
+/// child instead of closing the pipe along with the inherited descriptors.
+pub fn close_fds_on_exec(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    let mut fds = FdList::new();
+    // Lowering RLIMIT_NOFILE doesn't close existing descriptors above it.
+    // Cover those too, or refuse the fallback if we can't establish a bound.
+    fds.max_fd = fds.max_fd.and_then(|mut limit| {
+        for entry in std::fs::read_dir("/dev/fd").ok()? {
+            let fd: i32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            limit = limit.max(fd.checked_add(1)?);
+        }
+        Some(limit)
+    });
+    // SAFETY: all storage and the loop bound are prepared before fork. The hook
+    // uses only the guard's descriptor syscalls and async-signal-safe fcntl.
     unsafe {
-        let bytes = libc::proc_pidinfo(
-            libc::getpid(),
-            libc::PROC_PIDLISTFDS,
-            0,
-            fds.buf.as_mut_ptr().cast(),
-            (cap * per) as libc::c_int,
-        );
-        if bytes > 0 && (bytes as usize) < cap * per {
-            for i in 0..bytes as usize / per {
-                let fd = (*fds.buf.as_ptr().add(i)).proc_fd;
-                if fd > 2 && fd != keep {
-                    libc::close(fd);
+        command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            if close_range(3, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) {
+                return Ok(());
+            }
+            fds.sweep(|fd| {
+                if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error);
+                    }
                 }
-            }
-            return;
-        }
-        for fd in 3..fds.max_fd {
-            if fd != keep {
-                libc::close(fd);
-            }
-        }
+                Ok(())
+            })
+        });
     }
 }
 
-/// Closes every descriptor from 3 up except `keep`: `close_range` around it, or a loop to
-/// `RLIMIT_NOFILE` on a kernel without `close_range`.
+/// Close every descriptor from 3 up except the guard's report pipe.
 ///
 /// # Safety
 /// Only in the forked guard.
-#[cfg(target_os = "linux")]
 unsafe fn close_from_3_except(keep: libc::c_int, fds: &mut FdList) {
-    let range = |first: libc::c_int, last: libc::c_uint| unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            first as libc::c_uint,
-            last,
-            0 as libc::c_uint,
-        ) == 0
-    };
-    let ok =
-        (keep <= 3 || range(3, (keep - 1) as libc::c_uint)) && range(keep + 1, libc::c_uint::MAX);
-    if !ok {
-        for fd in 3..fds.max_fd {
-            if fd != keep {
-                unsafe { libc::close(fd) };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if (keep <= 3 || close_range(3, (keep - 1) as libc::c_uint, 0))
+            && close_range(keep + 1, libc::c_uint::MAX, 0)
+        {
+            return;
+        }
+    }
+    let _ = fds.sweep(|fd| {
+        if fd != keep {
+            unsafe { libc::close(fd) };
+        }
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn close_range(first: libc::c_int, last: libc::c_uint, flags: libc::c_uint) -> bool {
+    unsafe { libc::syscall(libc::SYS_close_range, first as libc::c_uint, last, flags) == 0 }
+}
+
+impl FdList {
+    /// Visit descriptors above stderr in the child without allocating. On macOS
+    /// a complete list spares a million syscalls when the limit is that high.
+    /// Fall back to the bounded scan if the list may be truncated
+    /// or the Linux kernel lacks the requested close_range operation.
+    fn sweep(&mut self, visit: impl Fn(libc::c_int) -> io::Result<()>) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        // SAFETY: the preallocated buffer holds cap entries. Read only complete
+        // entries within the byte count returned by proc_pidinfo.
+        unsafe {
+            let per = std::mem::size_of::<libc::proc_fdinfo>();
+            let cap = self.buf.capacity();
+            let bytes = libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDLISTFDS,
+                0,
+                self.buf.as_mut_ptr().cast(),
+                (cap * per) as libc::c_int,
+            );
+            if bytes > 0 && (bytes as usize) < cap * per {
+                for i in 0..bytes as usize / per {
+                    let fd = (*self.buf.as_ptr().add(i)).proc_fd;
+                    if fd > 2 {
+                        visit(fd)?;
+                    }
+                }
+                return Ok(());
             }
         }
+        let limit = self
+            .max_fd
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))?;
+        (3..limit).try_for_each(visit)
     }
 }
 
@@ -478,6 +515,14 @@ mod tests {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     use super::*;
+
+    #[test]
+    fn closing_inherited_descriptors_preserves_exec_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = Command::new(dir.path().join("missing"));
+        close_fds_on_exec(&mut command);
+        assert_eq!(command.spawn().unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
 
     /// The write end the panicking hook reports its pid on.
     static HOOK_FD: AtomicI32 = AtomicI32::new(-1);

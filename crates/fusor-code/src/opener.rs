@@ -55,7 +55,9 @@ fn run(program: &Path, url: &str) -> bool {
             command.env(key, value);
         }
     }
-    // SAFETY: setsid is async-signal-safe. Propagate failure through spawn.
+    fusor_tools::guard::close_fds_on_exec(&mut command);
+    // SAFETY: this hook only calls async-signal-safe setsid and converts its
+    // error without allocating. Both hooks report failures through spawn.
     unsafe {
         command.pre_exec(|| rustix::process::setsid().map(|_| ()).map_err(Into::into));
     }
@@ -110,6 +112,54 @@ pub(crate) mod tests {
     pub(crate) fn stand_in(path: &Path, url: &str) -> bool {
         assert_ne!(path, Path::new(super::PROGRAM));
         super::run(path, url)
+    }
+
+    #[test]
+    fn the_opener_inherits_only_the_standard_descriptors() {
+        use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd};
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        use std::{env, os::fd::AsRawFd, process::Command};
+
+        // Keep the inheritable file out of processes started by parallel tests.
+        const CHILD: &str = "FUSOR_TEST_OPENER_FDS";
+        if env::var_os(CHILD).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("stand-in");
+        // Re-exec to drop the shell's script descriptor. The glob's directory
+        // descriptor is already closed by the time we check each entry.
+        script(
+            &program,
+            r#"
+            exec /bin/sh -c '
+                for fd in /dev/fd/*; do
+                    if [ -e "$fd" ]; then echo "$fd"; fi
+                done
+            ' > "$0.fds"
+        "#,
+        );
+        let extra = fs::File::create(dir.path().join("private")).unwrap();
+        assert!(extra.as_raw_fd() > 2);
+        let high = fcntl_dupfd_cloexec(&extra, 64).unwrap();
+        fcntl_setfd(&extra, FdFlags::empty()).unwrap();
+        fcntl_setfd(&high, FdFlags::empty()).unwrap();
+        // An inherited descriptor can outlive a reduction of the open-file limit.
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(32);
+        setrlimit(Resource::Nofile, limit).unwrap();
+        assert!(stand_in(&program, "https://example.test/"));
+        assert_eq!(fcntl_getfd(&extra).unwrap(), FdFlags::empty());
+        assert_eq!(fcntl_getfd(&high).unwrap(), FdFlags::empty());
+        let fds = fs::read_to_string(program.with_extension("fds")).unwrap();
+        assert_eq!(fds, "/dev/fd/0\n/dev/fd/1\n/dev/fd/2\n");
     }
 
     #[test]
@@ -223,7 +273,13 @@ pub(crate) mod tests {
                         r#"if!url.starts_with("https://"){returnfalse;}"#,
                         "letmutcommand=Command::new(program);",
                         r#"command.arg(url).current_dir("/").env_clear()"#,
+                        r#".env("PATH","/usr/bin:/bin")"#,
+                        ".stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());",
+                        "forkeyinKEEP{ifletSome(value)=std::env::var_os(key){command.env(key,value);}}",
+                        "fusor_tools::guard::close_fds_on_exec(&mutcommand);",
+                        "unsafe{command.pre_exec(||rustix::process::setsid().map(|_|()).map_err(Into::into));}",
                     )));
+                    assert_eq!(code.matches(".pre_exec(").count(), 1);
                     assert_eq!(code.matches(".arg").count(), 1);
                     assert_eq!(code.matches(".spawn()").count(), 1);
                     for forbidden in [
