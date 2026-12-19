@@ -5,6 +5,8 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Added
 
 - `fusor login` prints a URL for you to open. Fusor does not open a browser.
