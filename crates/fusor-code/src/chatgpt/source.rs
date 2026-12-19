@@ -2662,6 +2662,14 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             "keys.get(ProviderId::OpenAi).is_some(),).map_err(|e|e.message(paths))}"
         )));
         let all = files.keys().map(|file| code(file)).collect::<String>();
+        // LoginArgs can start a sign-in without naming the chatgpt module.
+        assert_eq!(all.matches(".sign_in(").count(), 0);
+        assert_eq!(all.matches("::sign_in(").count(), 0);
+        assert!(code("login.rs").contains(concat!(
+            "pub(crate)structLoginContext<'a>{",
+            "pubpaths:&'aConfigPaths,pubhome:OpenAiSettings,",
+            "pubhas_key:bool,pubscanner:Arc<Scanner>,}"
+        )));
         assert_eq!(all.matches(".open_checked(").count(), 1);
         assert!(launch.contains("selection.open_checked(backend,&paths.fusor_dir,&access.1)"));
         assert!(launch.contains("selection.launch_sub().is_some()"));
@@ -2701,6 +2709,21 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
         assert_eq!(auth.matches("plan_openai(").count(), 2);
         assert_eq!(auth.matches("PlanSource::new(").count(), 1);
         assert_eq!(auth.matches("OpenAiProvider::plan").count(), 1);
+        let auth: String = auth
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(str::split_whitespace)
+            .collect();
+        assert_eq!(auth.matches(".sign_in(").count(), 1);
+        assert!(
+            auth.contains("self.sign_in(&command,login::can_ask(),login::present,login::confirm)")
+        );
+        // The caller gets the verified subject and open store, never tokens or the email.
+        assert!(auth.contains(concat!(
+            "pub(crate)structLoginSuccess{",
+            "pub_sub:String,pub_store:SessionStore,pubplan_usage:bool,",
+            "old_tokens_revoked:Option<bool>,home:OpenAiSettings,has_key:bool,}"
+        )));
         for cmd in ["Login", "Logout"] {
             assert!(code("main.rs").contains(&format!("Some(Command::{cmd}(args))=>args.run(),")));
         }

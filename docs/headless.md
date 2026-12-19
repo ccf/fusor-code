@@ -191,8 +191,8 @@ A blocked plan launch exits 2. This includes jobs that rely on the plan
 after the sign-in ends. `-p` never asks, signs in or switches to a backup
 key.
 
-Every `-p` run with plan access writes a notice to stderr before work
-starts. Without a dollar budget, the notice is one line.
+Every `-p` run with a role on the ChatGPT plan writes a notice to stderr
+before work starts. Without a dollar budget, the notice is one line.
 
 ```text
 Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.

@@ -889,12 +889,45 @@ mod tests {
                 format!("{PRECEDENCE}\nPrevious tokens revoked.\n{ending}")
             )
         );
+
+        let (_home, launch, fake) = fixture().await;
+        sign_in(&launch, &fake).await;
+        fake.revocation_answers(vec![400]).await;
+        let switched = attempt(&launch, &fake, REGISTER, true, async |_| true).await;
+        let warning = "Fusor could not confirm revocation of the previous tokens. Disconnect the previous sign-in in ChatGPT's settings.";
+        assert_eq!(switched, (0, format!("{warning}\n{ending}")));
     }
 
     async fn sign_in(launch: &Launch, fake: &FakeIssuer) -> String {
         let (code, text) = attempt(launch, fake, REGISTER, false, async |_| true).await;
         assert_eq!(code, 0);
         text
+    }
+
+    #[tokio::test]
+    async fn invalid_home_auth_stops_sign_in_before_discovery() {
+        let (_home, launch, fake) = fixture().await;
+        fs::write(
+            launch.paths.fusor_dir.join("settings.json"),
+            r#"{"providers":{"openai":{"auth":"bogus"}}}"#,
+        )
+        .unwrap();
+        let cmd = LoginContext::new(&launch);
+        let show = |_: &str, _| panic!("unexpected sign-in page");
+        let blocked = args()
+            .sign_in_with(&cmd, fake.client(), true, show, never)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(blocked.0, 2);
+        assert_eq!(
+            blocked.1,
+            r#"fusor: providers.openai.auth in ~/.fusor/settings.json must be "chatgpt" or "apiKey"."#
+        );
+        assert_eq!(
+            fake.requests_to("/.well-known/openid-configuration").await,
+            0
+        );
     }
 
     #[tokio::test]

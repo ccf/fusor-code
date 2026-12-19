@@ -7,12 +7,32 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
-- `fusor login` now goes straight to the sign-in URL unless a setting needs
-  attention. It shows the usage notice once the plan is ready and ends with
-  `Run fusor to start.` The result no longer repeats your email address.
-- Runs with ChatGPT plan access now print one usage line to stderr before
-  work starts, without the `fusor: ` prefix. A second line appears only
-  when you set a dollar budget.
+- `fusor login` goes straight to the sign-in URL unless a setting needs
+  attention. The success line changed from `Signed in as <email>.` to
+  `Signed in with ChatGPT.` The reminder beginning
+  `Your ChatGPT sign-in takes precedence over your OpenAI API key.` and
+  `Previous tokens revoked.` now come before it when applicable. When the
+  plan is ready, the usage notice follows, then `Run fusor to start.`
+  If `providers.openai.baseUrl` blocks plan use, gateway guidance follows
+  the success line instead.
+- `fusor login --help` adds two lines.
+
+  ```text
+  Fusor saves your sign-in to ~/.fusor/chatgpt-auth.json.
+  Run fusor logout to remove it.
+  ```
+
+- Runs with ChatGPT plan access replace the old stderr notices, including
+  `fusor: ChatGPT plan turns are outside dollar budgets. …`, with the
+  following lines before work starts. The second appears only with a
+  dollar budget, including zero.
+
+  ```text
+  Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.
+  Your dollar budget does not count ChatGPT plan turns.
+  ```
+
+  Exit codes, `-p` stdout, JSON fields and `fusor stats` are unchanged.
 
 ### Fixed
 
