@@ -390,8 +390,6 @@ pub(crate) struct Launch {
     /// Whether automatic compaction is on, for a `/model` change to a model with no known
     /// window to say that compaction is off.
     pub auto_compact: bool,
-    /// Whether the lead can prepare a summary ahead of the threshold.
-    pub compact_background: bool,
     /// Explains a named cache tier the selected model cannot use.
     pub cache_note: Option<String>,
     /// Whether `deps.session` is an earlier session reopened, to continue it.
@@ -1199,6 +1197,7 @@ async fn assemble(
         role: AgentRole::Lead,
         delegation: false,
         compact_at,
+        compact_background: settings.auto_compact_background_enabled(),
     };
     // Recorded with `--no-delegate` too, where nothing merges, so runs stay comparable.
     let mut meta = cfg.meta(
@@ -1552,7 +1551,6 @@ async fn assemble(
             fusor_agent::compact_at(window, auto_compact, auto_window)
         }),
         auto_compact,
-        compact_background: settings.auto_compact_background_enabled(),
         resumed: resume.is_some(),
         reconciled,
         first_run: {
@@ -4190,6 +4188,24 @@ pub(crate) mod tests {
             };
             assert_eq!(launch.cfg.model.to_string(), "anthropic:claude-opus-5-5");
             assert_eq!(launch.deps.provider.id(), ProviderId::Anthropic);
+        }
+    }
+
+    #[tokio::test]
+    async fn both_launches_put_the_compaction_setting_in_the_lead_config() {
+        for mode in [LaunchMode::Interactive, LaunchMode::Print] {
+            let f = Fixture::new();
+            let dir = f.process().paths.fusor_dir;
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("settings.json"),
+                r#"{"autoCompactBackgroundEnabled":false}"#,
+            )
+            .unwrap();
+            let flags = args(&["-p", "hi", "--trust", "--no-delegate"]);
+            let launch = prepare_in(f.process(), &flags, mode).await.unwrap();
+            assert!(launch.cfg.compact_at.is_some());
+            assert!(!launch.cfg.compact_background);
         }
     }
 

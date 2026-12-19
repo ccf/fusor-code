@@ -206,19 +206,45 @@ async fn overflow_joins_before_retry() {
     assert!(replaced(&d.log()).is_empty());
 }
 
+fn compaction_notice(event: &LiveEvent) -> bool {
+    matches!(
+        event,
+        LiveEvent::CompactionStarted { .. }
+            | LiveEvent::CompactionDone { .. }
+            | LiveEvent::CompactionInstalled(_)
+    )
+}
+
 // Driver::joining consumed the first wait notice. A serial fallback
 // continues that same wait, ending it with one outcome.
 fn assert_wait_ended(d: &mut Driver<'_>, accepted: bool) {
     let notices: Vec<_> = live_events(&mut d.live)
         .into_iter()
-        .filter(|event| {
-            matches!(
-                event,
-                LiveEvent::CompactionStarted { .. } | LiveEvent::CompactionDone { .. }
-            )
-        })
+        .filter(compaction_notice)
         .collect();
     assert_eq!(notices, [LiveEvent::CompactionDone { accepted }]);
+}
+
+// After the start seen by Driver::joining, close the original wait exactly
+// once before announcing the new choice. No second wait opens.
+fn assert_wait_closed_before_switch(d: &mut Driver<'_>, from: &str, to: &str) {
+    let notices: Vec<_> = live_events(&mut d.live)
+        .into_iter()
+        .filter(|event| {
+            compaction_notice(event) || matches!(event, LiveEvent::ModelSwitched { .. })
+        })
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            LiveEvent::CompactionDone { accepted: false },
+            LiveEvent::ModelSwitched {
+                from: model(from),
+                to: model(to),
+                undone: None
+            },
+        ]
+    );
 }
 
 #[tokio::test]
@@ -422,6 +448,22 @@ async fn requested_changes() {
                 ..
             }
         )));
+        if choice == Cancel {
+            // Reconsideration can still install the same job on the old
+            // lead. That must be the only ending of the waiting notice.
+            let notices: Vec<_> = live_events(&mut d.live)
+                .into_iter()
+                .filter(compaction_notice)
+                .collect();
+            assert!(
+                matches!(notices.as_slice(), [LiveEvent::CompactionInstalled(_)]),
+                "{notices:?}"
+            );
+        }
+        if choice == Replace {
+            assert_eq!(closed(&log), [Discarded]);
+            assert_wait_closed_before_switch(&mut d, MODEL, NO_WINDOW);
+        }
         if full {
             assert_wait_ended(&mut d, choice == Fallback);
             assert_eq!(started(&log)[1], (Requested, 3));
@@ -1064,4 +1106,169 @@ async fn a_new_choice_during_a_stale_wait_rechecks_the_threshold() {
     assert_eq!(out, completed("done"));
     assert_eq!(started(&d.log()), [(Threshold, 1)]);
     assert_eq!(closed(&d.log()), [Discarded]);
+    assert_wait_closed_before_switch(&mut d, OTHER, MODEL);
+}
+
+#[tokio::test]
+async fn returning_to_the_same_model_and_client_cannot_revive_a_job() {
+    let e = env();
+    let (mut s, mut d) = Driver::new(
+        &e,
+        vec![first(), end("two"), end("three"), end("done")],
+        vec![good()],
+        false,
+    );
+    let switch = s.model_switch();
+    let out = d
+        .run(&mut s, async |d| {
+            d.idle().await;
+            // Neither change supplies a replacement provider. Both the client
+            // and the model match the snapshot when the summary finishes.
+            for (i, name) in [(2, OTHER), (3, MODEL)] {
+                switch.request(change(name, Some(BG_AT))).unwrap();
+                d.chat.send("continue");
+                assert_eq!(d.release(i).await.model, name);
+                d.chat.wait(Pause::EndTurn).await;
+            }
+            assert_eq!(switches(&d.log()), [(MODEL, OTHER), (OTHER, MODEL)]);
+            d.ready().await;
+            d.chat.send("last");
+            let next = d.held.wait_for(4).await;
+            // Check before shutdown, which would discard even a compatible job.
+            assert_eq!(closed(&d.log()), [Discarded]);
+            assert!(replaced(&d.log()).is_empty());
+            assert_eq!(next.messages[0], d.held.requests()[0].messages[0]);
+            d.held.release_at(4);
+            d.chat.wait(Pause::EndTurn).await;
+            d.chat.quit();
+        })
+        .await;
+    assert_eq!(out, completed("done"));
+    assert_eq!(started(&d.log()), [(Threshold, 1)]);
+}
+
+#[tokio::test]
+async fn rejected_ready_install_at_threshold_does_not_send_another_summary() {
+    let e = env();
+    let (inbox, mut chat) = chat();
+    let held = Arc::new(HeldProvider::indexed(
+        vec![summary("one", BG_AT, 10), end("done")],
+        vec![good(), good()],
+    ));
+    let mut deps = session_deps(
+        &e,
+        held.clone(),
+        Opts {
+            inbox: Some(inbox),
+            compactor: Some(Arc::new(Unreadable)),
+            ..Opts::default()
+        },
+    );
+    deps.policy.unattended = false;
+    let mut s = Session::new(deps, cfg(Some(BG_AT))).unwrap();
+    let id = *s.id();
+    let watch = async {
+        let first = held.wait_for(0).await;
+        held.release_at(0);
+        chat.wait(Pause::EndTurn).await;
+        held.wait_for(1).await;
+        held.release_at(1);
+        wait_log(&e, &id, summary_logged).await;
+        chat.send("next");
+        let next = held.wait_for(2).await;
+        let log = events(&e.store, &id);
+        assert_eq!(closed(&log), [Rejected]);
+        assert_eq!(started(&log), [(Threshold, 1)]);
+        assert!(replaced(&log).is_empty());
+        assert_eq!(next.messages[0], first.messages[0]);
+        assert_eq!(texts(&next.messages[1]), ["one"]);
+        assert_eq!(texts(&next.messages[2]), ["next"]);
+        assert_eq!(next.messages.len(), 3);
+        held.release_at(2);
+        chat.wait(Pause::EndTurn).await;
+        chat.quit();
+    };
+    let (out, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+    assert_eq!(out, completed("done"));
+}
+
+#[tokio::test]
+async fn overflow_retries_an_oversized_join_once_at_the_latest_safe_input() {
+    for advance in [false, true] {
+        let e = env();
+        let mut ordinary = vec![first()];
+        if advance {
+            ordinary.push(read("later", "f.txt", BG_START));
+        }
+        ordinary.extend([err(ErrorClass::ContextOverflow), end("done")]);
+        // Valid by the provider's usage, but the candidate fails the local
+        // size estimate. The serial attempt is not subject to that limit.
+        let large = summary(&"x".repeat(3 * BG_START as usize), 3 * BG_START, BG_START);
+        let (mut s, mut d) = Driver::new(&e, ordinary, vec![large, good()], false);
+        let cut = if advance { 3 } else { 1 };
+        let out = d
+            .run(&mut s, async |d| {
+                d.idle().await;
+                d.chat.send("next");
+                if advance {
+                    d.release(2).await;
+                }
+                let i = 2 + usize::from(advance);
+                let refused = d.release(i).await;
+                d.joining(Overflow).await;
+                d.clock.time.sleep(Duration::from_millis(23)).await;
+                d.held.release_at(1);
+                let ended = wait_log(&e, &d.id, |ev| matches!(ev, LogEvent::SessionEnded { .. }));
+                let serial = tokio::select! {
+                    req = d.release(i + 1) => req,
+                    _ = ended => panic!("overflow ended without a serial attempt"),
+                };
+                assert_eq!(serial.messages[..cut], refused.messages[..cut]);
+                assert_eq!(serial.origins[..cut], refused.origins[..cut]);
+                assert_eq!(serial.messages[cut..], [instruction()]);
+                assert_eq!(serial.origins[cut..], [None]);
+                let retry = d.release(i + 2).await;
+                assert_eq!(
+                    texts(&retry.messages[0])[0],
+                    "<fusor_summary>\nshort\n</fusor_summary>"
+                );
+                assert_eq!(retry.messages[1..], refused.messages[cut..]);
+                assert_eq!(retry.origins[1..], refused.origins[cut..]);
+                d.chat.wait(Pause::EndTurn).await;
+                d.chat.quit();
+            })
+            .await;
+        assert_eq!(out, completed("done"));
+        assert_wait_ended(&mut d, true);
+        let records = e.store.read_log(s.id()).unwrap();
+        let ids: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r.event {
+                LogEvent::CompactionStarted { background, .. } => Some((r.seq, background)),
+                _ => None,
+            })
+            .collect();
+        let [(first, Some(true)), (second, Some(false))] = ids[..] else {
+            panic!("expected one fresh serial id: {ids:?}");
+        };
+        assert!(first < second);
+        let log = d.log();
+        assert_eq!(started(&log), [(Threshold, 1), (Overflow, cut as u32)]);
+        assert_eq!(closed(&log), [Discarded]);
+        assert!(log.contains(&LogEvent::CompactionClosed {
+            id: first,
+            disposition: Discarded,
+            join_reason: Some(Overflow),
+            waited_ms: Some(23),
+        }));
+        assert!(log.iter().any(|ev| matches!(ev, LogEvent::HistoryReplaced {
+            id: Some(id), messages, join_reason: None, waited_ms: None, ..
+        } if *id == second && *messages == cut as u32)));
+        let mut sent = d.held.requests();
+        sent.remove(2 + usize::from(advance));
+        if advance {
+            sent.swap(1, 2);
+        }
+        assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
+    }
 }

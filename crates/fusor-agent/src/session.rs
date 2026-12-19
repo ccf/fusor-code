@@ -87,6 +87,8 @@ pub struct LeadConfig {
     /// The prompt size, in tokens, at which the session compacts its history before the
     /// next request ([`crate::compact_at`]); `None` compacts only on a context overflow.
     pub compact_at: Option<u64>,
+    /// Whether this lead may start a summary ahead of the threshold.
+    pub compact_background: bool,
 }
 
 impl LeadConfig {
@@ -1032,6 +1034,7 @@ impl Session {
                 if resent {
                     break;
                 }
+                let had_job = self.background.has_job();
                 match self.compact(Boundary::Requested(&pending, limit)).await? {
                     Compacted::Reconsider => continue,
                     Compacted::Interrupted => return Ok(ControlFlow::Break(())),
@@ -1047,7 +1050,8 @@ impl Session {
                         why = SwitchDrop::StillTooLarge;
                     }
                 }
-                requested = true;
+                // A failed serial request still gets the usual threshold check.
+                requested |= had_job;
             }
             let rejected = why == SwitchDrop::CompactionFailed;
             // False if the choice was cancelled or replaced during its summary. An
@@ -1588,8 +1592,12 @@ impl Session {
                 cost_usd: cost,
             });
 
+            // An unattended supervisor can have an inbox even at the
+            // final answer. Let the next flush prove there is more work.
             if !resent
-                && (matches!(stop, StopReason::EndTurn) && self.inbox.is_some()
+                && (matches!(stop, StopReason::EndTurn)
+                    && self.inbox.is_some()
+                    && !self.policy.unattended
                     || matches!(stop, StopReason::ToolUse | StopReason::MaxTokens)
                         && has_tool_use(&message))
             {
@@ -2771,6 +2779,7 @@ mod tests {
             role: AgentRole::Lead,
             delegation: false,
             compact_at: None,
+            compact_background: true,
         };
         (deps, cfg)
     }
@@ -2897,7 +2906,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn install_checks_the_cut_and_interrupt_just_before_commit() {
+    async fn serial_install_checks_the_cut_but_commits_through_a_late_interrupt() {
         use crate::{FakeProvider, ScriptedTurn};
         struct Interrupt(CancellationToken);
         impl Compactor for Interrupt {
@@ -2928,7 +2937,7 @@ mod tests {
             else {
                 panic!("summary refused")
             };
-            let (outcome, expected) = if unsafe_cut {
+            if unsafe_cut {
                 // A result without its matching call makes the tail unsafe.
                 s.history.push(Message {
                     role: Role::User,
@@ -2940,19 +2949,29 @@ mod tests {
                     }],
                 });
                 s.origins.push(None);
-                (Compacted::Rejected, CompactionDisposition::Rejected)
             } else {
                 s.compactor = Some(Arc::new(Interrupt(s.turn.clone())));
-                (Compacted::Interrupted, CompactionDisposition::Discarded)
-            };
+            }
             let before = s.history.clone();
-            assert_eq!(s.install(prepared, None).unwrap(), outcome);
-            assert_eq!(s.history, before);
+            let outcome = s.install(prepared, None).unwrap();
             let log = s.store.read_log(s.id()).unwrap();
-            assert!(
-                matches!(log.last().unwrap().event, LogEvent::CompactionClosed { id, disposition, .. }
-                if disposition == expected && id == log[2].seq)
-            );
+            if unsafe_cut {
+                assert_eq!(outcome, Compacted::Rejected);
+                assert_eq!(s.history, before);
+                assert!(
+                    matches!(log.last().unwrap().event, LogEvent::CompactionClosed {
+                    id, disposition: CompactionDisposition::Rejected, ..
+                } if id == log[2].seq)
+                );
+            } else {
+                assert!(s.turn.is_cancelled());
+                assert_eq!(outcome, Compacted::Accepted);
+                assert!(
+                    matches!(&log.last().unwrap().event, LogEvent::HistoryReplaced {
+                    id: Some(id), message, ..
+                } if *id == log[2].seq && message == &s.history[0])
+                );
+            }
             assert!(s.spend > Decimal::ZERO);
         }
     }
@@ -2972,7 +2991,7 @@ mod tests {
         cfg.compact_at = Some(100_000);
         let (tx, mut rx) = mpsc::unbounded_channel();
         deps.live = Some(tx);
-        deps.provider = Arc::new(FakeProvider::new(vec![Ok(ScriptedTurn {
+        let provider = Arc::new(FakeProvider::new(vec![Ok(ScriptedTurn {
             message: msg(Role::Assistant, "paid"),
             usage: Usage {
                 input: 90_000,
@@ -2981,6 +3000,7 @@ mod tests {
             },
             stop: StopReason::EndTurn,
         })]));
+        deps.provider = provider.clone();
         let mut s = Session::new(deps, cfg).unwrap();
         s.push_history(msg(Role::User, "original"), &[0], vec![])
             .unwrap();
@@ -2990,9 +3010,18 @@ mod tests {
         s.speculate().unwrap();
         s.collect(None).await.unwrap();
         let paid = s.spend;
+        // A later successful input belongs to the same history until installation.
+        s.push_history(msg(Role::User, "next"), &[0], vec![])
+            .unwrap();
+        s.last_ok = 2;
+        s.background.last_input = Some(s.source());
         s.compactor = Some(Arc::new(Interrupt(s.turn.clone())));
         assert_eq!(s.automatic().await.unwrap(), Compacted::Interrupted);
-        assert_eq!(s.history, [msg(Role::User, "original")]);
+        assert_eq!(
+            s.history,
+            [msg(Role::User, "original"), msg(Role::User, "next")]
+        );
+        assert!(s.background.attempted);
         while let Ok(event) = rx.try_recv() {
             assert!(!matches!(event, LiveEvent::CompactionDone { .. }));
         }
@@ -3000,7 +3029,17 @@ mod tests {
         s.push_history(msg(Role::User, "replacement"), &[0], vec![])
             .unwrap();
         assert_eq!(s.automatic().await.unwrap(), Compacted::Accepted);
-        assert_eq!(s.history[1], msg(Role::User, "replacement"));
+        assert_eq!(
+            s.history[1..],
+            [msg(Role::User, "next"), msg(Role::User, "replacement")]
+        );
+        // A commit consumes the only job and retires even that later input.
+        assert!(!s.background.attempted);
+        assert!(s.background.last_input.is_none());
+        let installed = s.history.clone();
+        assert_ne!(s.automatic().await.unwrap(), Compacted::Accepted);
+        assert_eq!(s.history, installed);
+        assert_eq!(provider.requests().len(), 1);
         assert_eq!(s.spend, paid);
     }
 

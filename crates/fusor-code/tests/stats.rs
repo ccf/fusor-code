@@ -1913,6 +1913,7 @@ fn resume_inputs(
         role: fusor_protocol::AgentRole::Lead,
         delegation: false,
         compact_at: None,
+        compact_background: true,
     };
     let deps = SessionDeps {
         provider,

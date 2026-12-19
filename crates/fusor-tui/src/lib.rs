@@ -196,8 +196,6 @@ pub struct TuiLaunch {
     /// Whether automatic compaction is on. A change to a model with no known window then
     /// says that compaction is off, as launch does.
     pub auto_compact: bool,
-    /// Whether the lead can prepare a summary ahead of the threshold.
-    pub compact_background: bool,
     /// A startup note when a named cache tier is unavailable on a chosen model.
     pub cache_note: Option<String>,
     /// Why the lead works alone, for `/status`.
@@ -696,7 +694,6 @@ impl<B: Backend + Clone> Chat<B> {
             cache_intent,
             compact_at,
             auto_compact,
-            compact_background,
             cache_note,
             delegation_off,
             resume,
@@ -835,7 +832,6 @@ impl<B: Backend + Clone> Chat<B> {
             };
             (code, e.to_string())
         })?;
-        session.set_compact_background(compact_background);
         // The resumed session has rebuilt its prefix and repaired unanswered calls.
         app.status.context = session.context();
         app.has_answered = session.has_answered();

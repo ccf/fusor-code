@@ -112,6 +112,7 @@ fn cfg() -> LeadConfig {
         role: AgentRole::Lead,
         delegation: false,
         compact_at: None,
+        compact_background: true,
     }
 }
 
@@ -1144,10 +1145,10 @@ async fn only_the_summary_attempts_link_to_their_compaction_starts() {
         script,
         LeadConfig {
             compact_at: Some(AT),
+            compact_background: false,
             ..cfg()
         },
     );
-    s.set_compact_background(false);
     let outcome = s.run("go".into(), CancellationToken::new()).await;
     assert_eq!(outcome, completed("done"));
     assert_eq!(b.fake.requests().len(), 5);
@@ -2052,6 +2053,7 @@ fn a_working_directory_name_cannot_close_the_environment_block() {
 fn sidekick_cfg() -> LeadConfig {
     let mut c = cfg();
     c.role = AgentRole::Sidekick;
+    c.compact_background = false;
     c.retry.max_wait = Duration::ZERO;
     c
 }
@@ -2825,11 +2827,11 @@ mod plan_access {
             deps,
             LeadConfig {
                 compact_at: Some(100),
+                compact_background: false,
                 ..cfg()
             },
         )
         .unwrap();
-        s.set_compact_background(false);
         assert_eq!(
             s.run("go".into(), CancellationToken::new()).await,
             completed("done")
@@ -3259,25 +3261,85 @@ mod plan_access {
 
     #[tokio::test]
     async fn a_key_choice_during_a_threshold_summary_routes_the_next_request() {
+        switch_during_serial_summary(CompactionReason::Threshold, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_key_choice_during_a_serial_overflow_summary_repeats_it_on_the_key() {
+        for background in [false, true] {
+            switch_during_serial_summary(CompactionReason::Overflow, background).await;
+        }
+    }
+
+    async fn switch_during_serial_summary(reason: CompactionReason, background: bool) {
+        use fusor_protocol::CompactionDisposition;
+
         let e = env();
         let (mut deps, _, _) = chat_on_plan(&e, vec![], vec![]);
-        let held = HeldRefusal::at(
-            FakeProvider::new(vec![glob_turn("g"), end("summary")]).on_plan(),
-            2,
-        );
-        deps.provider = held.clone();
-        let key = Arc::new(FakeProvider::new(vec![end("done")]));
+        let mut script = vec![glob_turn("g")];
         let mut config = cfg();
-        config.compact_at = Some(100);
+        config.compact_background = background;
+        if reason == CompactionReason::Threshold {
+            config.compact_at = Some(100);
+        } else {
+            script.push(err(ErrorClass::ContextOverflow, None));
+        }
+        script.push(end("plan summary"));
+        let count = script.len();
+        let held = HeldRefusal::at(FakeProvider::new(script).on_plan(), count);
+        deps.provider = held.clone();
+        let key = Arc::new(FakeProvider::new(vec![end("key summary"), end("done")]));
         let mut s = Session::new(deps, config).unwrap();
-        s.set_compact_background(false);
         held.answer_during(&mut s, key.clone()).await;
-        assert_eq!(held.inner.requests().len(), 2);
-        assert_eq!(key.requests().len(), 1);
-        let log = attempts(&e, &s);
-        assert_plan_turn(&log[1], usage(10));
-        assert_eq!(keys(&log[2]), TURN_KEYS);
-        assert_eq!(s.spend_usd(), turn_cost(&price(), &usage(10)));
+
+        let plan = held.inner.requests();
+        assert_eq!(plan.len(), count);
+        let sent = key.requests();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], plan[count - 1]);
+        assert_eq!(
+            sent[0].messages.last().unwrap().content,
+            [text(fusor_agent::COMPACT_INSTRUCTION)]
+        );
+        let cut = sent[0].messages.len() - 1;
+        let mut expected = plan[1].clone();
+        let replacement = Message {
+            role: Role::User,
+            content: vec![
+                text("<fusor_summary>\nkey summary\n</fusor_summary>"),
+                text("Continue from here."),
+            ],
+        };
+        if reason == CompactionReason::Threshold {
+            assert_eq!(cut, 3);
+            expected.messages.pop();
+            expected.origins.pop();
+        } else {
+            assert_eq!(cut, 1);
+        }
+        expected.messages.splice(..cut, [replacement]);
+        expected.origins.splice(..cut, [None]);
+        assert_eq!(sent[1], expected);
+
+        let log = events(&e.store, s.id());
+        let starts = summaries(&log, reason);
+        assert_eq!(starts.len(), 2);
+        assert!(matches!(starts[0], [
+            LogEvent::ModelTurn { billing: Some(Billing::Plan), compaction: Some(first), .. },
+            LogEvent::CompactionClosed { id, disposition: CompactionDisposition::Discarded, .. },
+            LogEvent::CompactionStarted { access: Some(Access::Metered), background: Some(false), .. },
+            LogEvent::ModelTurn { billing: None, compaction: Some(second), .. },
+            LogEvent::HistoryReplaced { id: Some(installed), .. },
+            LogEvent::ModelTurn { compaction: None, billing: None, .. },
+            ..
+        ] if *id == first.id && *installed == second.id && id != installed));
+        let records = attempts(&e, &s);
+        assert_plan_turn(&records[count - 1], usage(10));
+        assert_eq!(keys(&records[count + 1]), TURN_KEYS);
+        assert_eq!(
+            s.spend_usd(),
+            turn_cost(&price(), &usage(10)) * Decimal::TWO
+        );
     }
 
     #[tokio::test]

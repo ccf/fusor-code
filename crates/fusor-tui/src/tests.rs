@@ -133,6 +133,7 @@ pub(crate) fn launch(
         role: AgentRole::Lead,
         delegation: false,
         compact_at: None,
+        compact_background: true,
     };
     TuiLaunch {
         deps,
@@ -151,7 +152,6 @@ pub(crate) fn launch(
         cache_intent: Arc::new(|_| CacheIntent::Long),
         compact_at: Arc::new(|_| None),
         auto_compact: false,
-        compact_background: true,
         resume: None,
         update_notice: None,
         version: "test",
@@ -581,7 +581,7 @@ async fn compaction_shows_a_line_when_it_starts_and_ends() {
         end("two"),
     ]));
     let mut l = launch(&e, fake.clone(), None);
-    l.compact_background = false;
+    l.cfg.compact_background = false;
     l.cfg.compact_at = Some(50);
     let mut c = chat(l);
     c.send("hello");
@@ -603,7 +603,7 @@ async fn background_compaction_tracks_the_live_turn_and_replacement() {
     for ready in [false, true] {
         for replace in [false, true] {
             let e = env();
-            let (mut c, held) = background_chat(&e).await;
+            let (mut c, held) = background_chat(&e, 850_000).await;
             c.send("second");
             c.pump_until(|c| c.live_region().contains("in flight"))
                 .await;
@@ -674,7 +674,40 @@ async fn background_compaction_tracks_the_live_turn_and_replacement() {
     }
 }
 
-async fn background_chat(e: &Env) -> (Chat<TestBackend>, Arc<HeldProvider>) {
+#[tokio::test]
+async fn esc_interrupts_only_the_wait_for_background_compaction() {
+    let e = env();
+    let (mut c, held) = background_chat(&e, 800_000).await;
+    c.send("second");
+    c.pump_until(|c| has(&c.committed(), "Compacting the conversation"))
+        .await;
+    c.on_event(key(KeyCode::Esc));
+    c.idle().await;
+    let lines = c.committed().join("\n");
+    assert!(lines.contains("interrupted"), "{lines}");
+    assert!(!lines.contains("did not finish"), "{lines}");
+    assert!(!lines.contains("Conversation compacted"), "{lines}");
+    finish_in_background(&mut c, &held).await;
+    c.send("continue");
+    let req = held.wait_for(2).await;
+    assert!(
+        json!(req.messages[0])
+            .to_string()
+            .contains("private summary")
+    );
+    held.release_at(2);
+    c.idle().await;
+    let lines = c.committed().join("\n");
+    assert_eq!(
+        lines.matches("Conversation compacted").count(),
+        1,
+        "{lines}"
+    );
+    assert!(!lines.contains("did not finish"), "{lines}");
+    c.quit().await;
+}
+
+async fn background_chat(e: &Env, threshold: u64) -> (Chat<TestBackend>, Arc<HeldProvider>) {
     let mut first = end("first").unwrap();
     first.usage.input = 800_000;
     let mut summary = end("private summary").unwrap();
@@ -689,8 +722,8 @@ async fn background_chat(e: &Env) -> (Chat<TestBackend>, Arc<HeldProvider>) {
         vec![Ok(summary)],
     ));
     let mut l = launch(e, held.clone(), None);
-    l.cfg.compact_at = Some(850_000);
-    l.compact_at = Arc::new(|_| Some(850_000));
+    l.cfg.compact_at = Some(threshold);
+    l.compact_at = Arc::new(move |_| Some(threshold));
     l.auto_compact = true;
     let mut c = chat_sized(l, 160, 30);
     c.send("hello");
@@ -726,7 +759,7 @@ async fn background_compaction_ends_with_the_chat() {
     for ready in [false, true] {
         for command in ["/quit", "/clear", "/resume"] {
             let e = env();
-            let (mut c, held) = background_chat(&e).await;
+            let (mut c, held) = background_chat(&e, 850_000).await;
             if ready {
                 finish_in_background(&mut c, &held).await;
             }
@@ -801,7 +834,7 @@ async fn context_tracks_the_installed_history() {
             end("ordinary reply"),
         ]));
         let mut l = launch(&e, held.clone(), None);
-        l.compact_background = false;
+        l.cfg.compact_background = false;
         l.deps.prices.models.get_mut(MODEL).unwrap().context_window = Some(100_000);
         l.cfg.compact_at = Some(60_000);
         l.compact_at = Arc::new(|_| Some(60_000));
@@ -2224,7 +2257,7 @@ async fn esc_during_a_summary_ends_the_compaction_and_the_chat_goes_on() {
         end("two"),
     ]));
     let mut l = launch(&e, held.clone(), None);
-    l.compact_background = false;
+    l.cfg.compact_background = false;
     l.cfg.compact_at = Some(50);
     let mut c = chat(l);
     held.release();

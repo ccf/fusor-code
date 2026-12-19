@@ -5,9 +5,7 @@ use crate::CompactionWait;
 use tokio::task::JoinHandle;
 
 pub(super) struct Background {
-    enabled: bool,
     pub(super) attempted: bool,
-    generation: u64,
     pub(super) destination: u64,
     pub(super) last_input: Option<Source>,
     job: Option<Job>,
@@ -15,11 +13,13 @@ pub(super) struct Background {
 }
 
 impl Background {
+    pub(super) fn has_job(&self) -> bool {
+        self.job.is_some()
+    }
+
     pub(super) fn new(attempted: bool) -> Self {
         Self {
-            enabled: true,
             attempted,
-            generation: 0,
             destination: 0,
             last_input: None,
             job: None,
@@ -31,7 +31,6 @@ impl Background {
 /// Captured at send time, including the sequence of shared plan stops.
 /// Even a round trip to the same model or access invalidates the old input.
 pub(super) struct Source {
-    generation: u64,
     destination: u64,
     model: ModelRef,
     provider: Arc<dyn Provider>,
@@ -80,6 +79,8 @@ enum Job {
 pub(super) struct Prepared {
     ticket: Ticket,
     summary: String,
+    /// A new model choice still has to decide this joined result's fate.
+    pending_notice: bool,
 }
 
 pub(super) enum Preparation {
@@ -213,15 +214,9 @@ impl Attempt {
 }
 
 impl Session {
-    /// Disable speculative work while keeping the ordinary threshold.
-    pub fn set_compact_background(&mut self, enabled: bool) {
-        self.background.enabled = enabled;
-    }
-
     pub(super) fn source(&self) -> Source {
         let access = self.provider.access();
         Source {
-            generation: self.background.generation,
             destination: self.background.destination,
             model: self.cfg.model.clone(),
             provider: self.provider.clone(),
@@ -240,8 +235,7 @@ impl Session {
     }
 
     fn current(&self, source: &Source) -> bool {
-        source.generation == self.background.generation
-            && source.destination == self.background.destination
+        source.destination == self.background.destination
             && source.model == self.cfg.model
             && Arc::ptr_eq(&source.provider, &self.provider)
             && source.access == self.provider.access()
@@ -339,7 +333,13 @@ impl Session {
             _ if !self.current(&ticket.source) => {
                 (CompactionDisposition::Discarded, Compacted::Discarded)
             }
-            Reply::Summary(summary) => return Ok(Preparation::Ready(Prepared { ticket, summary })),
+            Reply::Summary(summary) => {
+                return Ok(Preparation::Ready(Prepared {
+                    ticket,
+                    summary,
+                    pending_notice: false,
+                }));
+            }
             Reply::Invalid => (CompactionDisposition::Rejected, Compacted::Rejected),
             Reply::Failed(class) => {
                 let result = match class {
@@ -443,12 +443,10 @@ impl Session {
             self.close_compaction(&prepared.ticket, CompactionDisposition::Discarded)?;
             return Ok(Compacted::Discarded);
         }
-        if self.turn.is_cancelled() {
-            if prepared.ticket.start.is_some() {
-                self.background.job = Some(Job::Ready(prepared));
-            } else {
-                self.close_compaction(&prepared.ticket, CompactionDisposition::Discarded)?;
-            }
+        // A serial attempt that already returned a paid answer completes
+        // its splice. Only background work can wait for a later boundary.
+        if prepared.ticket.start.is_some() && self.turn.is_cancelled() {
+            self.background.job = Some(Job::Ready(prepared));
             return Ok(Compacted::Interrupted);
         }
         if too_large {
@@ -465,7 +463,9 @@ impl Session {
             n,
             message,
         );
-        self.background.generation += 1;
+        // Installing consumes the sole job. No work can span this
+        // replacement, and the next generation needs a new accepted input.
+        debug_assert!(!self.background.has_job());
         self.background.attempted = false;
         self.background.last_input = None;
         self.prompt_tokens = 0;
@@ -493,7 +493,7 @@ impl Session {
         let start = threshold - threshold / 10;
         self.apply_pending_key();
         if self.cfg.role != AgentRole::Lead
-            || !self.background.enabled
+            || !self.cfg.compact_background
             || self.background.attempted
             || self.background.job.is_some()
             || self.compact_failed
@@ -584,7 +584,11 @@ impl Session {
             && !self.current(&p.ticket.source)
         {
             self.close_compaction(&p.ticket, CompactionDisposition::Discarded)?;
+            let pending_notice = p.pending_notice;
             self.background.job = None;
+            if pending_notice {
+                self.finish_compaction(None, Compacted::Discarded);
+            }
         }
         Ok(())
     }
@@ -641,7 +645,7 @@ impl Session {
             return Ok(Compacted::Interrupted);
         }
 
-        let mut joined = false;
+        let mut announced = false;
         if let Some(Job::Running(_, task)) = &self.background.job {
             let join = if task.is_finished() {
                 None
@@ -650,69 +654,76 @@ impl Session {
                     return Ok(Compacted::Discarded);
                 };
                 self.show(LiveEvent::CompactionStarted { reason });
-                joined = true;
+                announced = true;
                 Some(reason)
             };
             let ended = self.collect(join).await?;
-            if joined
-                && ended == Some(Compacted::Discarded)
-                && matches!(boundary, Boundary::Threshold)
-                && self.switch.pending().is_some()
-            {
+            if announced && let Some(result) = ended {
+                if result != Compacted::Discarded {
+                    return Ok(self.finish_compaction(required, result));
+                }
                 // The old job was only blocking the slot. Check the new
                 // destination's limit before paying for a serial summary.
-                return Ok(Compacted::Reconsider);
-            }
-            if joined
-                && let Some(result) = ended
-                && result != Compacted::Discarded
-            {
-                return Ok(self.finish_compaction(required, result));
+                if matches!(boundary, Boundary::Threshold) && self.switch.pending().is_some() {
+                    return Ok(self.finish_compaction(required, Compacted::Reconsider));
+                }
             }
         }
 
-        // Another choice (even for the same model) gets its own consent
-        // and fit checks. Leave the result available on the original model.
-        if self.turn.is_cancelled() {
-            return Ok(Compacted::Interrupted);
-        }
-        if boundary.withdrawn(&self.switch) {
-            return Ok(Compacted::Reconsider);
-        }
-        if let Some(Job::Ready(prepared)) = self.background.job.take() {
-            let limit = match boundary {
-                Boundary::Requested(_, limit) => limit,
-                _ => None,
+        // Recheck the choice, cancellation and budget before each fallback.
+        // A join and any following serial calls share one waiting notice.
+        let mut retried_stale = false;
+        let result = loop {
+            if self.turn.is_cancelled() {
+                break Compacted::Interrupted;
+            }
+            if boundary.withdrawn(&self.switch) {
+                break Compacted::Reconsider;
+            }
+            if let Some(Job::Ready(mut prepared)) = self.background.job.take() {
+                announced |= std::mem::take(&mut prepared.pending_notice);
+                let limit = match boundary {
+                    Boundary::Requested(_, limit) => limit,
+                    _ => None,
+                };
+                match self.install(prepared, limit)? {
+                    // CompactionInstalled already published the new size and line.
+                    Compacted::Accepted => return Ok(Compacted::Accepted),
+                    // Only an unusable candidate can warrant a serial fallback.
+                    // At the threshold a join was already this pass's attempt.
+                    Compacted::Discarded
+                        if matches!(boundary, Boundary::Requested(..) | Boundary::Overflow)
+                            || (!announced && matches!(boundary, Boundary::Threshold)) =>
+                    {
+                        continue;
+                    }
+                    outcome => break outcome,
+                }
+            }
+
+            let Some(reason) = required else {
+                return Ok(Compacted::Discarded);
             };
-            let outcome = self.install(prepared, limit)?;
-            match outcome {
-                Compacted::Accepted => return Ok(outcome),
-                Compacted::Interrupted if !joined => return Ok(outcome),
-                // A requested change has one fit fallback, even after a join.
-                Compacted::Discarded if matches!(boundary, Boundary::Requested(..)) => {}
-                _ if joined => return Ok(self.finish_compaction(required, outcome)),
-                _ if required.is_none() => return Ok(outcome),
-                _ => {}
+            if self.meter.exhausted() || !self.can_compact(n) {
+                break Compacted::Rejected;
             }
-        }
-
-        let Some(reason) = required else {
-            return Ok(Compacted::Discarded);
+            let outcome = match self.prepare(reason, n, !announced).await? {
+                Preparation::Ready(p) => self.install(p, None)?,
+                Preparation::Ended(result) => result,
+            };
+            announced = true;
+            // A serial attempt can be discarded only if its source went
+            // stale. Repeat once with the same cut and a fresh identity.
+            if outcome != Compacted::Discarded || retried_stale {
+                break outcome;
+            }
+            retried_stale = true;
         };
-        if self.turn.is_cancelled() {
-            return Ok(Compacted::Interrupted);
-        }
-        if boundary.withdrawn(&self.switch) {
-            return Ok(Compacted::Reconsider);
-        }
-        if self.meter.exhausted() || !self.can_compact(n) {
-            return Ok(Compacted::Rejected);
-        }
-        let result = match self.prepare(reason, n, !joined).await? {
-            Preparation::Ready(p) => self.install(p, None)?,
-            Preparation::Ended(result) => result,
-        };
-        Ok(self.finish_compaction(required, result))
+        Ok(if announced {
+            self.finish_compaction(required, result)
+        } else {
+            result
+        })
     }
 
     fn finish_compaction(
@@ -720,15 +731,27 @@ impl Session {
         reason: Option<CompactionReason>,
         result: Compacted,
     ) -> Compacted {
+        // Withdrawing a choice can still leave this summary eligible on
+        // the same boundary. Its install or discard ends the original wait.
+        if result == Compacted::Reconsider
+            && let Some(Job::Ready(p)) = &mut self.background.job
+        {
+            p.pending_notice = true;
+            return result;
+        }
         if result == Compacted::Rejected && reason != Some(CompactionReason::Requested) {
             self.compact_failed = true;
         }
         if result != Compacted::Accepted {
             self.estimate_context();
         }
-        self.show(LiveEvent::CompactionDone {
-            accepted: result == Compacted::Accepted,
-        });
+        // The interruption itself ends the wait. A retained job has
+        // no compaction outcome to announce yet.
+        if result != Compacted::Interrupted || !self.background.has_job() {
+            self.show(LiveEvent::CompactionDone {
+                accepted: result == Compacted::Accepted,
+            });
+        }
         result
     }
 }

@@ -131,6 +131,7 @@ fn cfg(compact_at: Option<u64>) -> LeadConfig {
         role: AgentRole::Lead,
         delegation: false,
         compact_at,
+        compact_background: true,
     }
 }
 
@@ -226,10 +227,9 @@ fn session_on(e: &Env, provider: Arc<dyn Provider>, mut o: Opts) -> Session {
         o.inbox = Some(point.clone());
     }
     let after_first = o.after_first.take();
-    let config = cfg(o.compact_at);
-    let background = o.background;
-    let mut s = Session::new(session_deps(e, provider, o), config).unwrap();
-    s.set_compact_background(background);
+    let mut config = cfg(o.compact_at);
+    config.compact_background = o.background;
+    let s = Session::new(session_deps(e, provider, o), config).unwrap();
     if let Some(request) = after_first {
         let switch = s.model_switch();
         let store = e.store.clone();
@@ -2312,6 +2312,51 @@ async fn a_rejected_requested_compaction_drops_the_change() {
     )));
 }
 
+#[tokio::test]
+async fn a_failed_serial_request_still_checks_the_threshold_before_sending() {
+    let e = env();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (mut s, fake) = session(
+        &e,
+        vec![
+            read("r1", "f.txt", 300_000),
+            read("bad-summary", "f.txt", 300_000),
+            summary("AUTOMATIC", 300_000, 10),
+            end("done"),
+        ],
+        Opts {
+            background: false,
+            ..compact_first(50_000, tx)
+        },
+    );
+    let outcome = s.run("go".into(), CancellationToken::new()).await;
+    let log = events(&e.store, s.id());
+    assert_eq!(
+        started(&log),
+        [
+            (CompactionReason::Requested, 3),
+            (CompactionReason::Threshold, 3)
+        ]
+    );
+    assert_eq!(closed(&log), [CompactionDisposition::Rejected]);
+    assert!(switches(&log).is_empty());
+    assert_eq!(outcome, completed("done"));
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs.iter().all(|r| r.model == MODEL));
+    assert_eq!(reqs[1].messages.last(), Some(&instruction()));
+    assert_eq!(reqs[2], reqs[1]);
+    assert_eq!(reqs[3].messages.len(), 1);
+    assert_eq!(
+        texts(&reqs[3].messages[0]),
+        [
+            "<fusor_summary>\nAUTOMATIC\n</fusor_summary>",
+            "Continue from here."
+        ]
+    );
+    assert_eq!(replaced(&log), [(3, reqs[3].messages[0].clone())]);
+}
+
 async fn wait_for_summary(rx: &mut mpsc::UnboundedReceiver<LiveEvent>) {
     while let Some(event) = rx.recv().await {
         match event {
@@ -3938,12 +3983,12 @@ async fn blocking_summary_round_trips() {
 }
 
 #[tokio::test]
-async fn late_interrupt_discards_the_threshold_summary() {
+async fn late_interrupt_installs_the_threshold_summary() {
     late_summary_interrupt(CompactionReason::Threshold, 3).await;
 }
 
 #[tokio::test]
-async fn late_interrupt_discards_the_overflow_summary() {
+async fn late_interrupt_installs_the_overflow_summary() {
     late_summary_interrupt(CompactionReason::Overflow, 1).await;
 }
 
@@ -3982,12 +4027,7 @@ async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
     if overflow {
         script.push(err(ErrorClass::ContextOverflow));
     }
-    script.push(summary("SUMMARY", 3 * AT, 20));
-    if !overflow {
-        // The next pass is still over the threshold. It gets a fresh serial attempt.
-        script.push(summary("FRESH", 4 * AT, 10));
-    }
-    script.push(end("done"));
+    script.extend([summary("SUMMARY", 3 * AT, 20), end("done")]);
     let fake = Arc::new(FakeProvider::new(script));
     let interrupt = Arc::new(TurnInterrupt::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -4005,12 +4045,11 @@ async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
     );
     let outcome = s.run("go".into(), CancellationToken::new()).await;
     let log = events(&e.store, s.id());
-    assert_eq!(started(&log)[0], (reason, cut));
-    assert_eq!(closed(&log), [CompactionDisposition::Discarded]);
+    assert_eq!(started(&log), [(reason, cut)]);
     assert!(log.windows(4).any(|w| matches!(w, [
         LogEvent::CompactionStarted { .. },
         LogEvent::ModelTurn { usage: billed, .. },
-        LogEvent::CompactionClosed { .. },
+        LogEvent::HistoryReplaced { .. },
         LogEvent::HistoryMessage { message, .. },
     ] if *billed == usage(3 * AT, 20) && texts(message) == ["go on"])));
     let notices: Vec<_> = live_events(&mut rx)
@@ -4023,32 +4062,27 @@ async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
         })
         .collect();
     assert_eq!(
-        notices[..2],
+        notices,
         [
-            LiveEvent::CompactionDone { accepted: false },
+            LiveEvent::CompactionDone { accepted: true },
             LiveEvent::Paused(Pause::Interrupted),
         ]
     );
     assert_eq!(outcome, completed("done"));
     let mut sent = fake.requests();
-    let price = &prices().models[MODEL];
-    let mut spend = turn_cost(price, &usage(2 * AT, 10))
-        + turn_cost(price, &usage(3 * AT, 20))
-        + turn_cost(price, &usage(100, 10));
     if overflow {
         let refused = sent.remove(1);
-        assert_eq!(sent[2].messages[..3], refused.messages);
-        assert!(replaced(&log).is_empty());
-    } else {
-        assert_eq!(sent[2].messages[..3], sent[1].messages[..3]);
-        assert_eq!(sent[2].messages.last(), Some(&instruction()));
-        assert_eq!(replaced(&log), [(4, sent[3].messages[0].clone())]);
-        assert!(texts(&sent[3].messages[0])[0].contains("FRESH"));
-        spend += turn_cost(price, &usage(4 * AT, 10));
+        assert_eq!(sent[2].messages[1..3], refused.messages[1..]);
     }
+    assert_eq!(sent.len(), 3);
     assert_eq!(sent[1].messages.last(), Some(&instruction()));
-    assert_eq!(texts(&sent[2].messages[3]), ["go on"]);
+    assert_eq!(replaced(&log), [(cut, sent[2].messages[0].clone())]);
+    assert_eq!(texts(sent[2].messages.last().unwrap()), ["go on"]);
     assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
+    let price = &prices().models[MODEL];
+    let spend = turn_cost(price, &usage(2 * AT, 10))
+        + turn_cost(price, &usage(3 * AT, 20))
+        + turn_cost(price, &usage(100, 10));
     assert_eq!(s.spend_usd(), spend);
     assert_eq!(resume(&e, s, fake).spend_usd(), spend);
 }
@@ -4285,7 +4319,7 @@ async fn preparation_starts_before_idle() {
             vec![summary("hi", prompt, 10)],
             vec![summary("PRIVATE", BG_AT, 20)],
         ));
-        let deps = session_deps(
+        let mut deps = session_deps(
             &e,
             held.clone(),
             Opts {
@@ -4294,11 +4328,11 @@ async fn preparation_starts_before_idle() {
                 ..Opts::default()
             },
         );
+        deps.policy.unattended = false;
         let meter = deps.meter.clone();
-        let mut session = Session::new(deps, cfg(at)).unwrap();
-        if !background {
-            session.set_compact_background(false);
-        }
+        let mut config = cfg(at);
+        config.compact_background = background;
+        let mut session = Session::new(deps, config).unwrap();
         let id = *session.id();
         let check = async {
             held.wait_for(0).await;

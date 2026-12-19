@@ -1044,7 +1044,6 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         cache_intent: _,
         compact_at: _,
         auto_compact: _,
-        compact_background,
         cache_note: _,
         resumed: _,
         reconciled: _,
@@ -1079,7 +1078,6 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
             };
         }
     };
-    session.set_compact_background(compact_background);
     let id = *session.id();
     let tail = (format == OutputFormat::StreamJson).then(|| {
         let stop = CancellationToken::new();
@@ -2096,6 +2094,7 @@ mod tests {
                 role: AgentRole::Lead,
                 delegation: false,
                 compact_at: None,
+                compact_background: true,
             };
             let meta = cfg.meta(
                 &self.repo,

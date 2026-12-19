@@ -236,12 +236,18 @@ store. Log and journal lines that only need schema 2 or 3 keep that version.
 
 In `stream-json`, a `compaction_started` record gives the model, access
 (`metered` or `plan`), reason and message count. Its `seq` identifies the
-attempt in this session. The summary's `model_turn` or `provider_error` links
-back with `compaction.id` and `compaction.messages`. Only `history_replaced`
-commits the summary. Otherwise `compaction_closed` gives the disposition
-(`failed`, `rejected`, `cancelled` or `discarded`). Both endings carry `id`.
-Serial attempts set `background` to `false` and omit `join_reason` and
-`waited_ms`. The final result object is unchanged.
+attempt in this session. When an uncapped `-p` run starts preparing a summary
+early, it emits `compaction_started` with `background: true` by default.
+The summary's `model_turn` can appear between a `tool_call` and its
+`tool_result`. Both `model_turn` and `provider_error` for a summary link back
+with `compaction.id` and `compaction.messages`.
+
+Only `history_replaced` commits the summary. Otherwise `compaction_closed`
+gives the disposition (`failed`, `rejected`, `cancelled` or `discarded`).
+The ending record identifies the attempt by `id`. Both endings can carry
+`join_reason` and `waited_ms` if the lead waited for the summary. Serial
+attempts set `background` to `false` and omit the wait fields. The final
+result object is unchanged.
 
 `--max-budget-usd` skips plan turns. A budget already used up by metered spend
 still stops the run. With the lead on the plan, stderr then says

@@ -1254,6 +1254,7 @@ mod tests {
             role: AgentRole::Lead,
             delegation: false,
             compact_at: None,
+            compact_background: true,
         };
         let reply = |usage| {
             Ok(ScriptedTurn {
