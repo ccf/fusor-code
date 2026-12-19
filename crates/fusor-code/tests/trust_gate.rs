@@ -585,6 +585,29 @@ fn count(stderr: &str, line: &str) -> usize {
 }
 
 #[test]
+fn print_keeps_luna_and_reports_the_refused_folder_model() {
+    let env = Env::new();
+    env.write_claude_settings(json!({"model":"gpt-6-luna"}));
+    let file = ".claude/settings.json";
+    set_in_folder(&env, file, "model", json!("astra"));
+    let reply = common::openai_end_turn("hello", common::openai_usage(10, 0, 5, 0));
+    env.script_openai(vec![reply.into()]);
+    let out = env
+        .fusor()
+        .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+        .args(["-p", PROMPT, "--trust", "--no-delegate"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        common::body(&env.openai_requests()[0])["model"],
+        "gpt-6-luna"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(count(&stderr, &refusal("model", file)), 1, "{stderr}");
+}
+
+#[test]
 fn a_launch_that_cannot_start_names_the_folders_refused_model() {
     for (rel, key, value, named) in [
         (

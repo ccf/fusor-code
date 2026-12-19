@@ -277,6 +277,25 @@ fn model_alias_is_resolved_before_the_agent_sees_it() {
 }
 
 #[test]
+fn eval_keeps_the_provider_when_passing_a_resolved_alias_to_the_agent() {
+    let (repo, sha) = fixture_repo();
+    for (name, expected) in [
+        ("astra", "openai:gpt-6.3-astra"),
+        ("openai:astra", "openai:gpt-6.3-astra"),
+        ("fable", "anthropic:astra"),
+    ] {
+        let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);
+        h.run(
+            &["--model", name],
+            &[("ANTHROPIC_DEFAULT_FABLE_MODEL", "astra")],
+        );
+        let args = h.recorded("args");
+        assert!(args.lines().any(|l| l == expected), "{args}");
+        assert_eq!(h.rows()[0]["model"], expected);
+    }
+}
+
+#[test]
 fn eval_alias_overrides_follow_user_settings_then_process_env() {
     let (repo, sha) = fixture_repo();
     let h = Harness::new(&[local_task("t1", repo.path(), &sha, &["true"])]);

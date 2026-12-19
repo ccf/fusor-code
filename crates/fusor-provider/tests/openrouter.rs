@@ -466,4 +466,6 @@ fn openrouter_effort_is_clamped_to_the_upstream() {
     // Any other upstream gets at most `high`.
     assert_eq!(effort("meta/llama-5", Effort::Max), "high");
     assert_eq!(effort("meta/llama-5", Effort::Medium), "medium");
+    assert_eq!(effort("other/claude-opus-5-5", Effort::Max), "high");
+    assert_eq!(effort("claude-opus-5-5", Effort::Max), "high");
 }

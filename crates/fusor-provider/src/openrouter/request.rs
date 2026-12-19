@@ -24,21 +24,23 @@ fn cache_control(tier: CacheTier) -> Option<Value> {
     }
 }
 
-/// The wire value of `e` for the upstream `model`: a Claude upstream takes what Anthropic's
-/// own API takes, every level; any other is clamped as the OpenAI provider clamps, by its
-/// id after the vendor's slug, so an OpenAI model gets at most its highest and an unknown
-/// model at most `high`.
+/// Use the exact slug for listed routes. On other routes, pass Claude effort
+/// through, use the direct limit for GPT and cap unknown models at `high`.
 fn effort(model: &str, e: Effort) -> &'static str {
-    if !claude_upstream(model) {
-        let id = model.rsplit_once('/').map_or(model, |(_, id)| id);
+    if crate::catalogue::find(ProviderId::OpenRouter, model).is_some() {
+        return effort_for(model, e);
+    }
+    let claude = claude_upstream(model);
+    let id = model.rsplit_once('/').map_or(model, |(_, id)| id);
+    if !claude && id.starts_with("gpt-") {
         return effort_for(id, e);
     }
     match e {
         Effort::Low => "low",
         Effort::Medium => "medium",
-        Effort::High => "high",
-        Effort::XHigh => "xhigh",
-        Effort::Max => "max",
+        Effort::XHigh if claude => "xhigh",
+        Effort::Max if claude => "max",
+        _ => "high",
     }
 }
 

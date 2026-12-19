@@ -4,6 +4,7 @@ use fusor_protocol::{Effort, ModelRef, ProviderId};
 use fusor_provider::catalogue::{self, MODELS, Tier};
 use fusor_provider::models::parse_model_ref;
 use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
+use fusor_provider::{ModelRequest, anthropic, cache, openai, openrouter};
 
 fn none(_: &str) -> Option<String> {
     None
@@ -14,6 +15,34 @@ fn mref(provider: ProviderId, model: &str) -> ModelRef {
         provider,
         model: model.into(),
     }
+}
+
+fn check_max_effort(model: &ModelRef, highest: Effort) {
+    let req = ModelRequest {
+        model: model.model.clone(),
+        system: vec![],
+        messages: vec![],
+        origins: vec![],
+        tools: vec![],
+        max_tokens: 1_000,
+        effort: Effort::Max,
+        cache_intent: cache::default_intent(model),
+        session_key: None,
+    };
+    let expected = serde_json::json!(highest);
+    assert_eq!(
+        openai::effort_for(&req.model, req.effort),
+        expected,
+        "{model}"
+    );
+    let (body, field) = match model.provider {
+        ProviderId::Anthropic => (anthropic::build_body(&req), "output_config"),
+        ProviderId::OpenAi => (openai::build_body(&req), "reasoning"),
+        ProviderId::OpenRouter => (openrouter::build_body(&req, false), "reasoning"),
+        ProviderId::Local => panic!("unexpected catalogue model {model}"),
+    };
+    assert_eq!(body["model"], req.model, "{model}");
+    assert_eq!(body[field]["effort"], expected, "{model}");
 }
 
 #[test]
@@ -53,6 +82,7 @@ fn the_catalogue_has_explicit_names_efforts_and_priced_routes_in_tier_order() {
             assert_eq!(listed.name, row.name);
             assert_ne!(listed.name, id);
             assert_eq!(listed.highest_effort, Effort::Max, "{model}");
+            check_max_effort(&model, row.highest_effort);
             if provider == ProviderId::OpenRouter {
                 routes.push(id);
             }

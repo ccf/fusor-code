@@ -14,26 +14,6 @@ use crate::catalogue::{Model, by_alias};
 /// The suffix that selects a model's 1M-token context window, matched in any case.
 const ONE_M_SUFFIX: &str = "[1m]";
 
-/// A resolved model.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Resolved {
-    /// The full model id, without `[1m]`: what the API and the price table see.
-    pub id: String,
-    /// The name carried a `[1m]` suffix. It does not change the price.
-    pub one_m: bool,
-}
-
-/// What a `model` setting or `--model` value chooses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Choice {
-    Model(Resolved),
-    /// `default`: no override, so the caller's default model applies.
-    Default,
-    /// `opusplan`: plan-mode model switching, not supported yet. The caller's default
-    /// model applies.
-    OpusPlan,
-}
-
 /// An override variable names something other than a model id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverrideError {
@@ -58,46 +38,27 @@ pub fn opusplan_note(default_model: &str) -> String {
     format!("opusplan (plan-mode model switching) is not supported yet; using {default_model}")
 }
 
-/// Resolves `model`. An alias resolves to its model id, or to the value of its override
-/// variable when `env` returns a non-empty one; a value that is itself an alias,
-/// `default` or `opusplan` is an error. Anything else, a full id or an unknown name, is
-/// kept, and pricing then decides whether it can run. A trailing `[1m]` is stripped and
-/// recorded.
-pub fn choose(model: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Choice, OverrideError> {
-    match model {
-        "default" => return Ok(Choice::Default),
-        "opusplan" => return Ok(Choice::OpusPlan),
-        _ => {}
-    }
-    let (name, one_m) = strip_one_m(model);
-    resolve(name, one_m, by_alias(name), env).map(Choice::Model)
-}
-
-fn resolve(
-    name: &str,
-    one_m: bool,
-    alias: Option<&Model>,
+/// A Claude override names a literal ID at Anthropic. Only Claude's own
+/// aliases and special choices are reserved in these variables.
+fn resolve_alias(
+    alias: &Model,
     env: &dyn Fn(&str) -> Option<String>,
-) -> Result<Resolved, OverrideError> {
-    if let Some(var) = alias.and_then(|m| m.override_var)
+) -> Result<(String, bool), OverrideError> {
+    if let Some(var) = alias.override_var
         && let Some(value) = env(var).filter(|v| !v.is_empty())
     {
         let (id, suffix) = strip_one_m(&value);
-        if is_name(id) {
+        if matches!(id, "default" | "opusplan")
+            || by_alias(id).is_some_and(|row| row.override_var.is_some())
+        {
             return Err(OverrideError {
                 var,
                 alias: id.to_owned(),
             });
         }
-        return Ok(Resolved {
-            id: id.to_owned(),
-            one_m: one_m || suffix,
-        });
+        return Ok((id.to_owned(), suffix));
     }
-    Ok(Resolved {
-        id: alias.map_or(name, |m| m.direct.1).to_owned(),
-        one_m,
-    })
+    Ok((alias.direct.1.to_owned(), false))
 }
 
 /// A model name that does not say which provider runs it.
@@ -198,7 +159,11 @@ pub fn choose_ref(s: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Chose
         None if name.starts_with("gpt-") => ProviderId::OpenAi,
         None => return Err(ModelRefError::Bare { name: s.to_owned() }),
     };
-    let Resolved { id: model, one_m } = resolve(name, suffix, alias, env)?;
+    let (model, override_suffix) = match alias {
+        Some(row) => resolve_alias(row, env)?,
+        None => (name.to_owned(), false),
+    };
+    let one_m = suffix || override_suffix;
     if provider != ProviderId::Anthropic && one_m {
         return Err(ModelRefError::OneMNotAnthropic { name: s.to_owned() });
     }
@@ -293,11 +258,6 @@ pub fn retired_replacement(model: &str, offered: &[String]) -> Option<String> {
         .cloned()
 }
 
-/// An alias, `default` or `opusplan`: a name, not a model id.
-fn is_name(value: &str) -> bool {
-    matches!(value, "default" | "opusplan") || by_alias(value).is_some()
-}
-
 fn strip_one_m(model: &str) -> (&str, bool) {
     let split = model.len().saturating_sub(ONE_M_SUFFIX.len());
     match model.get(split..) {
@@ -316,20 +276,27 @@ mod tests {
         None
     }
 
-    fn id(model: &str) -> String {
-        match choose(model, &none).unwrap() {
-            Choice::Model(r) => r.id,
-            other => panic!("{model}: {other:?}"),
+    fn anthropic(id: &str, one_m: bool) -> Chosen {
+        Chosen::Model {
+            model: ModelRef {
+                provider: ProviderId::Anthropic,
+                model: id.to_owned(),
+            },
+            one_m,
         }
     }
 
     #[test]
     fn aliases_resolve_to_full_ids() {
-        assert_eq!(id("opus"), "claude-opus-5-5");
-        assert_eq!(id("sonnet"), "claude-sonnet-5-5");
-        assert_eq!(id("haiku"), "claude-haiku-5-5");
-        assert_eq!(id("fable"), "claude-fable-5-2");
-        assert_eq!(id("best"), "claude-opus-5-5");
+        for (alias, id) in [
+            ("opus", "claude-opus-5-5"),
+            ("sonnet", "claude-sonnet-5-5"),
+            ("haiku", "claude-haiku-5-5"),
+            ("fable", "claude-fable-5-2"),
+            ("best", "claude-opus-5-5"),
+        ] {
+            assert_eq!(choose_ref(alias, &none).unwrap(), anthropic(id, false));
+        }
     }
 
     #[test]
@@ -340,27 +307,17 @@ mod tests {
             ("claude-opus-5-5[1m]", "claude-opus-5-5"),
         ] {
             assert_eq!(
-                choose(model, &none).unwrap(),
-                Choice::Model(Resolved {
-                    id: want.into(),
-                    one_m: true
-                }),
+                choose_ref(model, &none).unwrap(),
+                anthropic(want, true),
                 "{model}"
             );
         }
-        assert_eq!(
-            choose("opus", &none).unwrap(),
-            Choice::Model(Resolved {
-                id: "claude-opus-5-5".into(),
-                one_m: false
-            })
-        );
     }
 
     #[test]
     fn default_and_opusplan_are_not_models() {
-        assert_eq!(choose("default", &none).unwrap(), Choice::Default);
-        assert_eq!(choose("opusplan", &none).unwrap(), Choice::OpusPlan);
+        assert_eq!(choose_ref("default", &none).unwrap(), Chosen::Default);
+        assert_eq!(choose_ref("opusplan", &none).unwrap(), Chosen::OpusPlan);
     }
 
     #[test]
@@ -371,45 +328,42 @@ mod tests {
             "ANTHROPIC_DEFAULT_HAIKU_MODEL" => Some(String::new()),
             _ => None,
         };
-        let pick = |m: &str| choose(m, &env).unwrap();
-        assert_eq!(
-            pick("fable"),
-            Choice::Model(Resolved {
-                id: "claude-fable-5-1".into(),
-                one_m: false
-            })
-        );
+        let pick = |m: &str| choose_ref(m, &env).unwrap();
+        assert_eq!(pick("fable"), anthropic("claude-fable-5-1", false));
         // `best` follows the Opus variable, and an override may carry `[1m]` too.
         for m in ["opus", "best"] {
-            assert_eq!(
-                pick(m),
-                Choice::Model(Resolved {
-                    id: "my-opus".into(),
-                    one_m: true
-                }),
-                "{m}"
-            );
+            assert_eq!(pick(m), anthropic("my-opus", true), "{m}");
         }
-        // An empty variable counts as unset; an unset one keeps the built-in target.
-        assert_eq!(id_with(&env, "haiku"), "claude-haiku-5-5");
-        assert_eq!(id_with(&env, "sonnet"), "claude-sonnet-5-5");
+        // An empty variable counts as unset, and an unset one keeps the built-in target.
+        assert_eq!(pick("haiku"), anthropic("claude-haiku-5-5", false));
+        assert_eq!(pick("sonnet"), anthropic("claude-sonnet-5-5", false));
         // A full id is never redirected.
-        assert_eq!(id_with(&env, "claude-fable-5-2"), "claude-fable-5-2");
+        assert_eq!(
+            pick("claude-fable-5-2"),
+            anthropic("claude-fable-5-2", false)
+        );
     }
 
-    fn id_with(env: &dyn Fn(&str) -> Option<String>, model: &str) -> String {
-        match choose(model, env).unwrap() {
-            Choice::Model(r) => r.id,
-            other => panic!("{model}: {other:?}"),
+    #[test]
+    fn openai_short_names_are_literal_ids_in_claude_overrides() {
+        for alias in ["fable", "opus", "best", "sonnet", "haiku"] {
+            for id in ["luna", "sol", "terra", "astra"] {
+                let env = |_: &str| Some(id.to_owned());
+                assert_eq!(
+                    choose_ref(alias, &env).unwrap(),
+                    anthropic(id, false),
+                    "{alias} -> {id}"
+                );
+            }
         }
     }
 
     #[test]
     fn an_override_naming_an_alias_is_an_error() {
-        for value in ["opus", "fable[1m]", "astra", "default", "opusplan"] {
+        for value in ["opus", "fable[1m]", "best", "default", "opusplan"] {
             let env =
                 |var: &str| (var == "ANTHROPIC_DEFAULT_FABLE_MODEL").then(|| value.to_owned());
-            let err = choose("fable", &env).unwrap_err();
+            let err = choose_ref("fable", &env).unwrap_err();
             let alias = value.trim_end_matches("[1m]");
             assert_eq!(
                 err.to_string(),
@@ -422,7 +376,7 @@ mod tests {
         }
         // The variable is only read for its own alias.
         let env = |_: &str| Some("opus".to_owned());
-        assert!(choose("claude-opus-5-5", &env).is_ok());
+        assert!(choose_ref("claude-opus-5-5", &env).is_ok());
     }
 
     #[test]
@@ -436,15 +390,20 @@ mod tests {
     #[test]
     fn full_ids_are_unchanged() {
         for m in ["claude-opus-5-5", "claude-fable-5-1", "claude-haiku-5-5"] {
-            assert_eq!(id(m), m);
+            assert_eq!(choose_ref(m, &none).unwrap(), anthropic(m, false));
         }
     }
 
     #[test]
-    fn unknown_names_pass_through() {
-        assert_eq!(id("claude-unpriced-9"), "claude-unpriced-9");
-        assert_eq!(id("mystery"), "mystery");
+    fn an_unknown_name_needs_a_provider() {
+        for id in ["claude-unpriced-9", "mystery", "Opus"] {
+            let name = format!("anthropic:{id}");
+            assert_eq!(choose_ref(&name, &none).unwrap(), anthropic(id, false));
+        }
         // Aliases are matched exactly, as written in the docs.
-        assert_eq!(id("Opus"), "Opus");
+        assert!(matches!(
+            choose_ref("Opus", &none),
+            Err(ModelRefError::Bare { .. })
+        ));
     }
 }

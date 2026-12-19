@@ -76,9 +76,13 @@ const EFFORTS: [Effort; 5] = [
     Effort::Max,
 ];
 
-/// The wire value of `effort` for `model`, clamped to the highest the model accepts.
+/// The wire value of `effort` for a direct ID or a listed OpenRouter slug,
+/// clamped to the highest the model accepts.
 pub fn effort_for(model: &str, effort: Effort) -> &'static str {
-    let highest = match catalogue::find(ProviderId::OpenAi, model) {
+    let listed = catalogue::MODELS
+        .iter()
+        .find(|row| row.references().any(|(_, id)| id == model));
+    let highest = match listed {
         Some(row) => row.highest_effort,
         // Older IDs can still be priced in a personal table.
         None => match model {
