@@ -539,7 +539,7 @@ struct CachePin {
 }
 
 /// The user's `providers.openai.auth`. A missing file or omitted setting
-/// allows automatic selection. A file that could not be loaded does not.
+/// gives `Auto`. A file that could not be loaded gives `Unreadable`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OpenAiAuthChoice {
     #[default]

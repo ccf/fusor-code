@@ -191,9 +191,11 @@ A blocked plan launch exits 2. This includes jobs that rely on the plan
 after the sign-in ends. `-p` never asks, signs in or switches to a backup
 key. Plan notices go to stderr.
 
-If Fusor cannot read `~/.fusor/settings.json`, it now exits 2 at launch even
-on key-only runs. It used to warn and continue. Fix the file or pass
-`--openai-auth chatgpt` or `--openai-auth api-key`.
+If Fusor cannot read `~/.fusor/settings.json` and this machine has a ChatGPT
+sign-in record, Fusor exits 2 at launch. This also applies after you sign out
+if the record remains. Fix the file or pass `--openai-auth chatgpt` or
+`--openai-auth api-key`. Without a sign-in record, Fusor warns on stderr,
+ignores the file and continues as before.
 
 At a plan limit or when sign-in ends, Fusor writes one line to stderr after
 the cost line. It suggests `--openai-auth` only if it found an OpenAI key.
