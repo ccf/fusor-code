@@ -108,6 +108,194 @@ fn key(file: &Path, pointer: &str) -> KeyRef {
 }
 
 #[test]
+fn attribution_imports_only_personal_claude_opt_outs() {
+    let t = Tree::new();
+    let all_off = json!({"includeCoAuthoredBy":false,"attribution":{"commit":"","pr":""}});
+    for file in [t.user(), t.fusor_user(), t.project(), t.local()] {
+        write(&file, all_off.clone());
+    }
+    let imports = || read_imports(&t.paths(), &std_fs(), TrustState::Trusted);
+    assert_eq!(
+        imports(),
+        BTreeMap::from([(Scope::User, all_off.as_object().unwrap().clone())])
+    );
+    write(
+        &t.user(),
+        json!({"includeCoAuthoredBy":true,"attribution":{
+            "commit":"Co-Authored-By: Other <other@example.com>","pr":"","sessionUrl":""
+        }}),
+    );
+    assert_eq!(
+        imports()[&Scope::User],
+        *json!({"attribution":{"pr":""}}).as_object().unwrap()
+    );
+    write(
+        &t.user(),
+        json!({"includeCoAuthoredBy":"false","attribution":{"commit":false,"pr":"Other"}}),
+    );
+    assert!(imports().is_empty());
+}
+
+#[test]
+fn attribution_defaults_and_independent_opt_outs() {
+    let t = Tree::new();
+    let default = fusor_config::Attribution::default();
+    assert_eq!(
+        default.commit,
+        "Co-Authored-By: Fusor <noreply@fusorcode.ai>"
+    );
+    assert_eq!(
+        default.pr,
+        "🤖 Generated with [Fusor](https://github.com/ccf/fusor-code)"
+    );
+    for file in [t.user(), t.project(), t.local()] {
+        write(
+            &file,
+            json!({"includeCoAuthoredBy":false,"attribution":{"commit":"","pr":"Other"}}),
+        );
+    }
+    assert_eq!(load(&t, None).0.attribution(), default);
+    for (field, commit, pr) in [
+        ("commit", "", default.pr.as_str()),
+        ("pr", default.commit.as_str(), ""),
+    ] {
+        write(&t.fusor_user(), json!({"attribution":{(field):""}}));
+        let (settings, report) = load(&t, None);
+        assert!(report.is_empty(), "{report:?}");
+        assert_eq!(settings.attribution().commit, commit);
+        assert_eq!(settings.attribution().pr, pr);
+    }
+}
+
+#[test]
+fn attribution_merges_trusted_files_flag_and_policy_per_field() {
+    let t = Tree::new();
+    let custom = "Co-Authored-By: Zoë <zoe@example.com>\nReviewed-by: QA";
+    write(
+        &t.fusor_user(),
+        json!({"attribution":{"commit":"By: personal","pr":"Personal"}}),
+    );
+    write(
+        &t.fusor_project(),
+        json!({"attribution":{"commit":custom,"pr":"Shared"}}),
+    );
+    write(&t.fusor_local(), json!({"attribution":{"pr":"Local"}}));
+    let (personal, _) = load_settings(&t.paths(), &std_fs(), TrustState::Untrusted, None);
+    assert_eq!(personal.attribution().commit, "By: personal");
+    assert_eq!(personal.attribution().pr, "Personal");
+    let (folder, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(folder.attribution().commit, custom);
+    assert_eq!(folder.attribution().pr, "Local");
+    assert_eq!(
+        folder.sources["/attribution/commit"],
+        (Scope::FusorProject, t.fusor_project())
+    );
+    assert_eq!(
+        folder.sources["/attribution/pr"],
+        (Scope::FusorLocal, t.fusor_local())
+    );
+    write(&t.flag(), json!({"attribution":{"commit":"","pr":"Flag"}}));
+    write(&t.managed_file(), json!({"attribution":{"pr":"Policy"}}));
+    let (managed, report) = load(&t, Some(&t.flag()));
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(managed.attribution().commit, "");
+    assert_eq!(managed.attribution().pr, "Policy");
+    assert_eq!(
+        managed.sources["/attribution/commit"],
+        (Scope::Flag, t.flag())
+    );
+    assert_eq!(
+        managed.sources["/attribution/pr"],
+        (Scope::Managed, t.managed_file())
+    );
+}
+
+#[test]
+fn attribution_keeps_distinct_trailers_in_order_without_repeating_a_line() {
+    let t = Tree::new();
+    write(
+        &t.fusor_user(),
+        json!({"attribution":{
+            "commit":"By: One\nBy: Two\nby: One  \nBy: Two\nOther: One"
+        }}),
+    );
+    let (settings, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(
+        settings.attribution().commit,
+        "By: One\nBy: Two\nOther: One"
+    );
+}
+
+#[test]
+fn invalid_attribution_is_reported_and_defaults_only_that_field() {
+    let t = Tree::new();
+    let default = fusor_config::Attribution::default();
+    write(
+        &t.fusor_user(),
+        json!({"attribution":{"commit":"","pr":""}}),
+    );
+    write(&t.fusor_local(), json!({"attribution":false}));
+    let (settings, report) = load(&t, None);
+    assert_eq!(settings.attribution(), default);
+    assert!(
+        report.attribution_warnings[0]
+            .1
+            .starts_with("/attribution:")
+    );
+    assert!(!settings.sources.contains_key("/attribution/commit"));
+    for bad in [
+        json!(false),
+        json!(null),
+        json!("no trailer"),
+        json!("Bad Token: value"),
+        json!(": value"),
+        json!("By:no space"),
+        json!("By:  "),
+        json!("By: a\tb"),
+        json!("By: a\r\nMore: b"),
+        json!("By: a\n"),
+        json!("By: a\n\nMore: b"),
+        json!("By: a\nnot a trailer"),
+        json!("By: text\u{7f}"),
+        json!("By: text\u{2028}"),
+    ] {
+        write(
+            &t.fusor_local(),
+            json!({"attribution":{"commit":bad,"pr":"Valid"}}),
+        );
+        let (settings, report) = load(&t, None);
+        assert_eq!(settings.attribution().commit, default.commit, "{bad}");
+        assert_eq!(settings.attribution().pr, "Valid");
+        assert_eq!(report.attribution_warnings.len(), 1, "{bad}");
+        assert_eq!(report.attribution_warnings[0].0, t.fusor_local());
+        assert!(
+            report.attribution_warnings[0]
+                .1
+                .starts_with("/attribution/commit:")
+        );
+    }
+    fs::remove_file(t.fusor_local()).unwrap();
+    for bad in [
+        json!(3),
+        json!("x\ny"),
+        json!("x\r"),
+        json!("x\u{1b}"),
+        json!("x\u{2029}"),
+    ] {
+        write(
+            &t.flag(),
+            json!({"attribution":{"commit":"By: ok","pr":bad}}),
+        );
+        let (settings, report) = load(&t, Some(&t.flag()));
+        assert_eq!(settings.attribution().commit, "By: ok");
+        assert_eq!(settings.attribution().pr, default.pr, "{bad}");
+        assert!(report.attribution_warnings.iter().any(|(path, message)| path == &t.flag() && message.starts_with("/attribution/pr:")));
+    }
+}
+
+#[test]
 fn import_candidates_are_bounded_by_trust_type_and_scope() {
     let t = Tree::new();
     let env = json!({

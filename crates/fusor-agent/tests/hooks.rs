@@ -14,10 +14,10 @@ use fusor_agent::{
     Answer, Answered, ApprovalRequest, Approver, Asker, ChannelApprover, CreatedSession,
     DELEGATION_PROMPT, DenyAll, FakeProvider, HeldProvider, Inbox, LeadConfig, LeadEvent,
     LiveEvent, Pause, SafePoint, ScriptedTurn, Session, SessionDeps, SpendMeter, SwitchRequest,
-    TurnInterrupt, TurnOutcome, lead_system_prompt, rebuild_requests, sidekick_system,
-    system_prompt,
+    TurnInterrupt, TurnOutcome, lead_system_prompt, lead_system_prompt_with_attribution,
+    rebuild_requests, sidekick_system, sidekick_system_with_attribution, system_prompt,
 };
-use fusor_config::{InstructionFile, LoadReason, Scope};
+use fusor_config::{Attribution, InstructionFile, LoadReason, Scope};
 use fusor_policy::{GrantScope, PermissionMode, Policy, PolicyOverlay};
 use fusor_protocol::journal::{AnswerSource, RecordedAnswer, RecordedScope};
 use fusor_protocol::task::TaskId;
@@ -923,7 +923,8 @@ async fn a_long_intent_on_a_single_tier_model_is_logged_and_keeps_its_prefix_byt
         .unwrap();
     let blob = e.store.get_blob(s.id(), &request.prefix, None).unwrap();
     let prefix: Value = serde_json::from_slice(&blob).unwrap();
-    assert_eq!(prefix["system"][0]["cache_control"]["ttl"], "1h");
+    let breakpoint = prefix["system"].as_array().unwrap().last().unwrap();
+    assert_eq!(breakpoint["cache_control"]["ttl"], "1h");
     let rebuilt = rebuild_requests(&e.store, s.id()).unwrap();
     assert_eq!(rebuilt, fake.requests());
     assert_eq!(fusor_provider::prefix::prefix_bytes(&rebuilt[0]), blob);
@@ -1555,7 +1556,56 @@ fn instruction(text: &str) -> InstructionFile {
 }
 
 #[test]
-fn lead_system_blocks_are_m0_without_delegation() {
+fn default_attribution_is_in_the_cached_prompt_for_both_roles() {
+    for blocks in [
+        system_prompt(&[]),
+        lead_system_prompt(&[], true),
+        sidekick_system("plan", &[]),
+    ] {
+        let last = blocks.last().unwrap();
+        assert!(last.cache);
+        assert!(
+            last.text
+                .contains("Co-Authored-By: Fusor <noreply@fusorcode.ai>")
+        );
+        assert!(
+            last.text
+                .contains("🤖 Generated with [Fusor](https://github.com/ccf/fusor-code)")
+        );
+        assert_eq!(blocks.iter().filter(|b| b.cache).count(), 1);
+    }
+}
+
+#[test]
+fn each_role_gets_only_the_requested_literal_attribution() {
+    let trailers = "Co-Authored-By: Example <bot@example.org>\nReviewed-by: A & B";
+    let line = "Assisted by `Example` & friends";
+    for (commit, pr) in [(trailers, line), ("", line), (trailers, ""), ("", "")] {
+        let attribution = Attribution {
+            commit: commit.into(),
+            pr: pr.into(),
+        };
+        for blocks in [
+            lead_system_prompt_with_attribution(&[], false, &attribution),
+            lead_system_prompt_with_attribution(&[], true, &attribution),
+            sidekick_system_with_attribution("plan", &[], &attribution),
+        ] {
+            let text = blocks.iter().map(|b| b.text.as_str()).collect::<String>();
+            assert_eq!(
+                text.matches(trailers).count(),
+                usize::from(!commit.is_empty())
+            );
+            assert_eq!(text.matches(line).count(), usize::from(!pr.is_empty()));
+            assert_eq!(text.contains("commit message"), !commit.is_empty());
+            assert_eq!(text.contains("pull request body"), !pr.is_empty());
+            assert!(!text.contains("noreply@fusorcode.ai"));
+            assert!(!text.contains("Generated with"));
+        }
+    }
+}
+
+#[test]
+fn without_attribution_or_delegation_the_lead_sends_the_m0_blocks() {
     // M0's blocks (8c33004), pinned literally: lead.md, then each instruction file, with the
     // breakpoint on the last block.
     let lead = include_str!("../prompts/lead.md");
@@ -1570,14 +1620,16 @@ fn lead_system_blocks_are_m0_without_delegation() {
             cache: true,
         },
     ];
-    assert_eq!(lead_system_prompt(&instr, false), m0);
-    assert_eq!(system_prompt(&instr), m0);
+    let off = Attribution {
+        commit: String::new(),
+        pr: String::new(),
+    };
+    assert_eq!(lead_system_prompt_with_attribution(&instr, false, &off), m0);
     let alone = vec![SystemBlock {
         text: lead.to_owned(),
         cache: true,
     }];
-    assert_eq!(lead_system_prompt(&[], false), alone);
-    assert_eq!(system_prompt(&[]), alone);
+    assert_eq!(lead_system_prompt_with_attribution(&[], false, &off), alone);
 }
 
 #[test]
@@ -1600,7 +1652,7 @@ fn delegation_prompt_states_the_nonce_rule_and_holds_no_nonce() {
     let instr = vec![instruction("be brief")];
     let with = lead_system_prompt(&instr, true);
     let without = system_prompt(&instr);
-    assert_eq!(with.len(), 3);
+    assert_eq!(with.len(), 4);
     assert_eq!(
         with[0],
         SystemBlock {
@@ -1610,24 +1662,30 @@ fn delegation_prompt_states_the_nonce_rule_and_holds_no_nonce() {
     );
     assert_eq!(with[1].text, DELEGATION_PROMPT);
     assert!(!with[1].cache);
-    assert_eq!(with[2], without[1]);
-    assert!(with[2].cache);
+    assert_eq!(with[2..], without[1..]);
+    assert!(!with[2].cache);
+    assert!(with[3].cache);
 }
 
 #[test]
 fn sidekick_system_orders_prompt_plan_then_instructions() {
     let instr = vec![instruction("be brief")];
     let blocks = sidekick_system("s1: add the flag", &instr);
-    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks.len(), 4);
     assert!(blocks[0].text.contains("sidekick"));
     assert_eq!(blocks[1].text, "s1: add the flag");
-    assert!(blocks[2].text.contains("be brief"));
+    assert!(blocks[2].text.contains("Co-Authored-By: Fusor"));
+    assert!(blocks[3].text.contains("be brief"));
     assert_eq!(
         blocks.iter().map(|b| b.cache).collect::<Vec<_>>(),
-        vec![false, false, true]
+        vec![false, false, false, true]
     );
-    // With no instructions the plan carries the breakpoint.
-    let blocks = sidekick_system("plan", &[]);
+    // With neither attribution nor instructions, the plan carries the breakpoint.
+    let off = Attribution {
+        commit: String::new(),
+        pr: String::new(),
+    };
+    let blocks = sidekick_system_with_attribution("plan", &[], &off);
     assert_eq!(blocks.len(), 2);
     assert!(blocks[1].cache);
 }

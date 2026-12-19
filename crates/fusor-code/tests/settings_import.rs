@@ -35,6 +35,31 @@ fn success(env: &Env) -> String {
 }
 
 #[test]
+fn attribution_opt_outs_apply_to_the_first_request_and_are_only_imported_once() {
+    let env = home();
+    env.write_claude_settings(json!({"includeCoAuthoredBy":false,"attribution":{"pr":""}}));
+    let err = success(&env);
+    assert!(
+        err.contains("Saved attribution.commit and attribution.pr"),
+        "{err}"
+    );
+    assert_eq!(
+        read(&env, "settings.json")["attribution"],
+        json!({"commit":"","pr":""})
+    );
+    let system = || body(env.requests().last().unwrap())["system"].to_string();
+    let first = system();
+    assert!(!first.contains("noreply@fusorcode.ai"));
+    assert!(!first.contains("Generated with [Fusor]"));
+
+    env.write_fusor_settings(json!({}));
+    assert!(!success(&env).contains("Saved attribution"));
+    let next = system();
+    assert!(next.contains("Co-Authored-By: Fusor <noreply@fusorcode.ai>"));
+    assert!(next.contains("🤖 Generated with [Fusor](https://github.com/ccf/fusor-code)"));
+}
+
+#[test]
 fn invalid_personal_values_do_not_mask_valid_claude_choices() {
     for invalid in [
         json!({"model":5}),

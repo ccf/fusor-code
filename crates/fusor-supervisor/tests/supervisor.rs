@@ -794,7 +794,15 @@ async fn sidekick_loads_nested_instructions_from_base_not_work() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sidekick_prefix_is_byte_identical_for_two_briefs() {
-    let h = H::new(Opts::default()).await;
+    let trailer = "Co-Authored-By: Assistant <project@example.org>";
+    let h = H::new(Opts {
+        attribution: fusor_config::Attribution {
+            commit: trailer.into(),
+            pr: String::new(),
+        },
+        ..Opts::default()
+    })
+    .await;
     h.router.sidekick("t1", writes_done("one"));
     h.router.sidekick("t2", writes_done("two"));
     let s1 = h.add_step("first").await;
@@ -809,8 +817,14 @@ async fn sidekick_prefix_is_byte_identical_for_two_briefs() {
     }
     let r1 = &h.router.sidekick_requests("t1")[0];
     let r2 = &h.router.sidekick_requests("t2")[0];
-    assert_eq!(r1.system, r2.system);
-    assert_eq!(r1.tools, r2.tools);
+    let prefix = fusor_provider::prefix::prefix_bytes;
+    assert!(r1.system.iter().any(|b| b.text.contains(trailer)));
+    assert!(
+        r1.system
+            .iter()
+            .all(|b| !b.text.contains("pull request body"))
+    );
+    assert_eq!(prefix(r1), prefix(r2));
     assert_ne!(r1.messages, r2.messages);
 }
 

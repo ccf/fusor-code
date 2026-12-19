@@ -1067,6 +1067,7 @@ async fn delegating_with(
         ("HOME".into(), fx.home.to_string_lossy().into_owned()),
     ]);
     let mut d = SupervisorDeps {
+        attribution: Default::default(),
         store: fx.store.clone(),
         lead: lead_session.clone(),
         harness: fx.harness.clone(),

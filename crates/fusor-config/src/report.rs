@@ -31,6 +31,8 @@ pub struct ParseReport {
     pub unsupported: Vec<KeyRef>,
     /// Files that could not be read or parsed, and entries of the wrong type.
     pub file_errors: Vec<(PathBuf, String)>,
+    /// Invalid attribution fields fall back to defaults even in an explicit `--settings` file.
+    pub attribution_warnings: Vec<(PathBuf, String)>,
     /// The person's own instruction reads skipped because they resolved inside a project
     /// whose files are not loaded. A launch says each in a line of its own, so they are not
     /// in `file_errors` and [`ParseReport::is_empty`] does not count them.
@@ -72,6 +74,7 @@ impl ParseReport {
             && self.refused_repo_keys.is_empty()
             && self.unsupported.is_empty()
             && self.file_errors.is_empty()
+            && self.attribution_warnings.is_empty()
     }
 
     pub fn merge(&mut self, other: ParseReport) {
@@ -79,6 +82,7 @@ impl ParseReport {
         self.refused_repo_keys.extend(other.refused_repo_keys);
         self.unsupported.extend(other.unsupported);
         self.file_errors.extend(other.file_errors);
+        self.attribution_warnings.extend(other.attribution_warnings);
         self.folder_skips.extend(other.folder_skips);
     }
 }

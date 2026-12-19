@@ -552,6 +552,7 @@ pub mod sup {
 
     /// How a harness is set up.
     pub struct Opts {
+        pub attribution: fusor_config::Attribution,
         pub attended: bool,
         pub approve_exec_config: bool,
         pub limits: Limits,
@@ -587,6 +588,7 @@ pub mod sup {
     impl Default for Opts {
         fn default() -> Opts {
             Opts {
+                attribution: Default::default(),
                 attended: true,
                 approve_exec_config: false,
                 limits: Limits::default(),
@@ -804,6 +806,7 @@ pub mod sup {
         env.entry("HOME".into())
             .or_insert_with(|| repo.home.to_string_lossy().into_owned());
         let d = SupervisorDeps {
+            attribution: o.attribution.clone(),
             store: repo.store.clone(),
             lead: lead.clone(),
             harness: repo.harness.clone(),

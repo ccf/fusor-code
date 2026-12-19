@@ -7,6 +7,14 @@ Entries are written for people who use Fusor or script against it.
 
 ### Added
 
+- Commits and pull requests that Fusor's models make for you now name Fusor:
+  commit messages end with `Co-Authored-By: Fusor <noreply@fusorcode.ai>` and
+  pull-request bodies with `🤖 Generated with [Fusor](https://github.com/ccf/fusor-code)`.
+  Set `attribution.commit` or `attribution.pr` in any Fusor settings file to replace
+  the text, or to `""` to turn it off. `fusor config report` shows both and where
+  they came from. A Claude Code opt-out (`includeCoAuthoredBy: false` or an empty
+  attribution field) carries over once. This changes the lead's and sidekicks'
+  system prompts, so the first request after upgrading writes a new cache prefix.
 - Keep overrides for one trusted repository in `.fusor/settings.local.json`.
   It takes precedence over the shared `.fusor/settings.json`. Both files
   count in the folder trust question and checks for new allow rules.

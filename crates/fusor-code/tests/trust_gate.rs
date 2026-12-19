@@ -989,6 +989,71 @@ fn config_report_lists_unsupported_hooks_key() {
 }
 
 #[test]
+fn config_report_attributes_each_field_to_its_own_file_or_default() {
+    let env = Env::new();
+    let report = |args: &[&str]| {
+        let out = env
+            .fusor()
+            .args(["config", "report"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        out.stdout
+    };
+    env.write_fusor_settings(json!({"attribution":{"pr":""}}));
+    let trailer = "Reviewed-by: QA\nBy: Team";
+    let shared = set_in_folder(
+        &env,
+        ".fusor/settings.json",
+        "attribution",
+        json!({"commit":trailer}),
+    );
+    let untrusted = json(&report(&["--json"]));
+    assert_eq!(
+        untrusted["attribution"]["commit"],
+        json!({
+            "value": "Co-Authored-By: Fusor <noreply@fusorcode.ai>", "file":null
+        })
+    );
+    let trusted = env.fusor().arg("trust").output().unwrap();
+    assert_eq!(trusted.status.code(), Some(0), "{trusted:?}");
+    let personal = env.fusor_dir().join("settings.json");
+    assert_eq!(
+        json(&report(&["--json"]))["attribution"],
+        json!({
+            "commit": {"value":trailer,"file":shared},
+            "pr": {"value":"","file":personal}
+        })
+    );
+    let text = String::from_utf8(report(&[])).unwrap();
+    assert!(text.contains(r#"attribution.commit: "Reviewed-by: QA\nBy: Team", from .fusor/settings.json in this folder"#), "{text}");
+    assert!(
+        text.contains(&format!("attribution.pr: off, from {}", personal.display())),
+        "{text}"
+    );
+    set_in_folder(
+        &env,
+        ".fusor/settings.local.json",
+        "attribution",
+        json!({"pr":"bad\nline"}),
+    );
+    let invalid = json(&report(&["--json"]));
+    assert_eq!(invalid["attribution"]["pr"]["file"], Value::Null);
+    assert!(
+        invalid["file_errors"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("/attribution/pr")
+    );
+    let text = String::from_utf8(report(&[])).unwrap();
+    assert!(
+        text.contains("/attribution/pr") && text.contains("from built-in default"),
+        "{text}"
+    );
+}
+
+#[test]
 fn config_report_neither_uses_nor_imports_claude_defaults() {
     let env = Env::new();
     env.write_claude_settings(json!({"model":"fable", "effortLevel":"high", "maxBudgetUsd":0}));

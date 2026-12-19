@@ -93,6 +93,8 @@ fn alias_id(value: &Value) -> bool {
 pub const FUSOR_KEYS: &[&str] = &[
     "updateCheck",
     "launchBanner",
+    "attribution.commit",
+    "attribution.pr",
     "output.capChars",
     "providers.*",
     "lead.model",
@@ -442,9 +444,6 @@ const ANY_SCOPE_KEYS: &[&str] = &[
     "voiceEnabled",
     "wheelScrollAccelerationEnabled",
     // Git.
-    "attribution.commit",
-    "attribution.pr",
-    "attribution.sessionUrl",
     "includeCoAuthoredBy",
     "includeGitInstructions",
     "prUrlTemplate",
@@ -1107,6 +1106,15 @@ pub fn read_imports_reporting(
                 !env.is_empty()
             }
             _ if scope == Scope::FusorUser => false,
+            "includeCoAuthoredBy" => scope == Scope::User && v.as_bool() == Some(false),
+            "attribution" if scope == Scope::User => {
+                let Some(fields) = v.as_object_mut() else {
+                    return false;
+                };
+                fields
+                    .retain(|k, v| matches!(k.as_str(), "commit" | "pr") && v.as_str() == Some(""));
+                !fields.is_empty()
+            }
             "model" => v.is_string(),
             "effortLevel" => effort_of(v).is_some(),
             "autoCompactEnabled" => v.is_boolean(),
@@ -1455,6 +1463,11 @@ pub(crate) fn sanitise(
         }
         report.unsupported.extend(pointers.into_iter().map(key_ref));
     }
+    if (scope.is_fusor_layer() || matches!(scope, Scope::Managed | Scope::Flag))
+        && let Some(attribution) = value.get_mut("attribution")
+    {
+        crate::attribution::check(attribution, file, report);
+    }
     let known = Known::new(scope);
     check_keys(value, &mut Vec::new(), "", &known, file, report);
     if matches!(scope, Scope::User | Scope::Local | Scope::Project) {
@@ -1662,13 +1675,20 @@ struct Known {
 
 impl Known {
     fn new(scope: Scope) -> Self {
-        let fusor = FUSOR_KEYS.iter().filter(|_| scope.is_fusor_layer());
+        // Claude Code also recognises both fields. Only its opt-outs can
+        // cross over, through the one-time import.
+        let fusor = FUSOR_KEYS
+            .iter()
+            .filter(|k| scope.is_fusor_layer() || k.starts_with("attribution."));
         let mut keys: Vec<_> = KNOWN_KEY_LISTS
             .iter()
             .flat_map(|list| list.iter())
             .chain(fusor)
             .map(|k| segments(k.strip_suffix(".*").unwrap_or(k)))
             .collect();
+        if matches!(scope, Scope::User | Scope::Project | Scope::Local) {
+            keys.push(vec!["attribution", "sessionUrl"]);
+        }
         if matches!(scope, Scope::FusorUser | Scope::Flag) {
             keys.push(vec!["autoCompactBackgroundEnabled"]);
         }
@@ -2029,6 +2049,15 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
         }
         let source = (layer.scope, layer.file);
         merge_object(&mut value, layer.value, "", &source, &mut sources);
+    }
+    // Invalid attribution masked lower files. The default has no source file.
+    if let Some(Value::Object(fields)) = value.get_mut("attribution") {
+        fields.retain(|name, entry| {
+            if entry.is_null() {
+                sources.remove(&format!("/attribution/{name}"));
+            }
+            !entry.is_null()
+        });
     }
     MergedSettings {
         value: Value::Object(value),

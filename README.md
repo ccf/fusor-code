@@ -265,6 +265,12 @@ shows what it used and saves it to `~/.fusor/settings.json`. In `-p` the notice
 goes to stderr. A trusted folder's old choices stay specific to that folder.
 Make future changes in Fusor's files. Fusor leaves Claude Code's files untouched.
 
+**Attribution.** A commit Fusor's models make for you ends with
+`Co-Authored-By: Fusor <noreply@fusorcode.ai>`, and a pull request it opens ends
+with a "Generated with Fusor" line. Change or turn off either with `attribution` in
+your settings; see [Attribution](docs/setup.md#attribution). If you turned
+attribution off in Claude Code, that choice comes across once.
+
 Hooks, MCP servers and plugins are not supported yet. `fusor config report`
 lists what loading a project's configuration skipped, refused or does not support yet.
 

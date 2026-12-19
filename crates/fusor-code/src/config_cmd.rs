@@ -174,6 +174,19 @@ pub fn run(as_json: bool) -> u8 {
                 note.clone(),
             )
         });
+    let attribution = settings.attribution();
+    let attribution_fields = [
+        (
+            "commit",
+            &attribution.commit,
+            settings.sources.get("/attribution/commit"),
+        ),
+        (
+            "pr",
+            &attribution.pr,
+            settings.sources.get("/attribution/pr"),
+        ),
+    ];
 
     if as_json {
         let mut doc = report_json(&report, &policy.invalid_rules);
@@ -183,6 +196,11 @@ pub fn run(as_json: bool) -> u8 {
         doc["model"] = json!(lead.as_ref().map(|l| model_name(&l.model)));
         doc["model_1m"] = json!(lead.as_ref().is_some_and(|l| l.one_m));
         doc["model_error"] = json!(model_error);
+        for (name, value, source) in attribution_fields {
+            doc["attribution"][name] = json!({
+                "value": value, "file": source.map(|(_, file)| file)
+            });
+        }
         if let Some(check) = model_check {
             doc["model_check"] = json!(check);
         }
@@ -230,6 +248,21 @@ pub fn run(as_json: bool) -> u8 {
         }
         for (name, value, file) in &folder_cost {
             println!("{name}: {}, from {file} in this folder", safe(value));
+        }
+        for (name, value, source) in attribution_fields {
+            let origin = match source {
+                None => "built-in default".into(),
+                Some((scope, file)) => scope.folder_file().map_or_else(
+                    || safe(&file.display()),
+                    |rel| format!("{rel} in this folder"),
+                ),
+            };
+            let shown = if value.is_empty() {
+                "off".into()
+            } else {
+                safe(&json!(value))
+            };
+            println!("attribution.{name}: {shown}, from {origin}");
         }
         if let Some((file, note)) = &unsupported_model {
             println!(
@@ -287,6 +320,9 @@ pub fn report_text(report: &ParseReport, invalid_rules: &[RuleError]) -> String 
         &report.refused_repo_keys,
     );
     keys(&mut out, "Unknown keys (ignored)", &report.unknown_keys);
+    for (file, warning) in &report.attribution_warnings {
+        let _ = writeln!(out, "{}: {}", safe(&file.display()), safe(warning));
+    }
     if !report.file_errors.is_empty() {
         out.push_str("Files skipped:\n");
         for (file, e) in &report.file_errors {
@@ -315,6 +351,7 @@ pub fn report_json(report: &ParseReport, invalid_rules: &[RuleError]) -> Value {
         "file_errors": report
             .file_errors
             .iter()
+            .chain(&report.attribution_warnings)
             .map(|(file, e)| json!({"file": file, "error": e}))
             .collect::<Value>(),
         "invalid_rules": invalid_rules

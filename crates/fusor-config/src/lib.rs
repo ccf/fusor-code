@@ -1,6 +1,7 @@
 //! Configuration loading, including parsing configs already in Claude Code format.
 
 mod accepted;
+mod attribution;
 mod fs;
 mod imports;
 mod instructions;
@@ -14,6 +15,7 @@ pub use accepted::{
     Breadth, FolderRules, Rule, breadth, folder_rules, folder_settings_not_plain, new_rules,
     removed_rules,
 };
+pub use attribution::Attribution;
 #[cfg(any(test, feature = "test-util"))]
 pub use fs::RecordingFs;
 pub use fs::{NEVER_READ, NotBounded, OnceFs, ReadFs, StdFs};

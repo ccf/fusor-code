@@ -27,6 +27,7 @@ use crate::{Launch, credentials, exit};
 
 const STATE: &str = "settings-import.json";
 const STATE_VERSION: u32 = 1;
+const ATTRIBUTION: [&str; 2] = ["commit", "pr"];
 const FOLDER: [&str; 4] = [
     "model",
     "effortLevel",
@@ -167,6 +168,7 @@ impl Pending {
             .chain(["maxBudgetUsd"])
             .chain(MODEL_ALIASES.map(|(alias, _)| alias))
             .map(String::from)
+            .chain(ATTRIBUTION.map(|field| format!("attribution.{field}")))
             .collect();
         Ok((
             Self {
@@ -261,6 +263,9 @@ impl Change {
                 .is_some_and(|keys| keys.contains(&self.key))
         } else if let Some(alias) = self.target.strip_prefix("modelAliases.") {
             state.personal.contains(alias)
+        } else if self.target.starts_with("attribution.") {
+            // Both Claude spellings of the commit opt-out share one decision.
+            state.personal.contains(&self.target)
         } else {
             // Explicit answers in setup are edits, even after an import.
             self.source == Scope::FusorUser || state.personal.contains(&self.key)
@@ -441,6 +446,36 @@ impl Import<'_> {
                 original: json!(id),
                 target: format!("modelAliases.{alias}"),
                 value: json!(id),
+            });
+        }
+        for field in ATTRIBUTION {
+            let target = format!("attribution.{field}");
+            let pointer = format!("/attribution/{field}");
+            if !pending.personal.remove(&target) || own.pointer(&pointer).is_some() {
+                continue;
+            }
+            // read_imports keeps only personal opt-outs. Prefer the current
+            // spelling when both turn off commit attribution.
+            let (key, value) =
+                if let Some(v) = original(Scope::User, "attribution").and_then(|a| a.get(field)) {
+                    (target.clone(), v)
+                } else if field == "commit"
+                    && let Some(v) = original(Scope::User, "includeCoAuthoredBy")
+                {
+                    ("includeCoAuthoredBy".into(), v)
+                } else {
+                    continue;
+                };
+            if temporary(&pointer) || settings.folder_file(&pointer).is_some() {
+                pending.personal.insert(target);
+                continue;
+            }
+            proposal.changes.push(Change {
+                source: Scope::User,
+                key,
+                original: value.clone(),
+                target,
+                value: json!(""),
             });
         }
         let models = ModelChoices {
@@ -844,6 +879,10 @@ impl Proposal {
     }
 
     pub fn preview(&self) -> Vec<String> {
+        let show = |v: &Value| match v.as_str() {
+            Some("") => v.to_string(),
+            _ => text(v),
+        };
         let mut lines = Vec::new();
         let mut last = None;
         for change in &self.changes {
@@ -855,9 +894,9 @@ impl Proposal {
             lines.push(shown_safely(&format!(
                 "{}  {}  →  {}  {}",
                 change.key,
-                text(&change.original),
+                show(&change.original),
                 change.target,
-                text(&change.value)
+                show(&change.value)
             )));
         }
         lines.extend(self.notices.clone());
@@ -951,7 +990,7 @@ impl Proposal {
                         io::Error::other("the personal settings file points into this checkout"),
                     ));
                 }
-                for key in ["lead", "sidekick", "modelAliases"] {
+                for key in ["lead", "sidekick", "modelAliases", "attribution"] {
                     if doc.get(key).is_some_and(|v| !v.is_object())
                         && self.changes.iter().any(|c| {
                             !c.source.is_repo()
@@ -1080,6 +1119,7 @@ impl Proposal {
                         .map_or(value, |m| model_name(&m.model)),
                 ),
                 "effortLevel" => ("lead effort", value),
+                _ if c.target.starts_with("attribution.") => (c.target.as_str(), "off".into()),
                 _ => (c.target.as_str(), value),
             };
             let line = safe(&format!(

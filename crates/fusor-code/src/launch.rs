@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use fusor_agent::{
     Answered, ApprovalRequest, Approver, ChannelApprover, CreatedSession, DenyAll, LeadConfig,
-    ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at, lead_system_prompt,
+    ScanningProvider, SessionDeps, SpendMeter, check_input, compact_at,
+    lead_system_prompt_with_attribution,
 };
 use fusor_config::{
     LaunchBanner, MergedSettings, OnDemand, Scope, TrustState, folder_settings_not_plain,
@@ -808,6 +809,12 @@ async fn assemble(
     // What a session without the folder's files left out of the person's own instruction
     // files and of the folder's `.fusorignore`: said here and in the chat's first notes.
     let mut left_out = crate::no_files::skip_lines(&skipped);
+    for (path, warning) in report.attribution_warnings.drain(..) {
+        left_out.push(fusor_tui::shown_safely(&format!(
+            "{}: {warning}",
+            path.display()
+        )));
+    }
     if let Some(reason) = busy {
         left_out.push(format!(
             "{reason}. Continuing with the settings as read. Fusor will retry any pending import next time."
@@ -1534,6 +1541,7 @@ async fn assemble(
         LaunchMode::Interactive => Some(requests),
     };
 
+    let attribution = settings.attribution();
     let mut delegation = match (sidekick, discovered) {
         (_, None) => Delegation::off("this folder's files are not loaded", None),
         (Some(sidekick), Some(Ok(user))) => {
@@ -1549,6 +1557,7 @@ async fn assemble(
                 reload,
                 overlay: overlay.clone(),
                 meta: meta.clone(),
+                attribution: attribution.clone(),
                 sidekick: SidekickConfig {
                     cache_intent: cache_intent(&settings, &sidekick, false),
                     model: sidekick,
@@ -1746,13 +1755,15 @@ async fn assemble(
         compactor: None,
         interrupt: None,
     };
+    cfg.delegation = delegation.on.is_some();
+    let mut system =
+        lead_system_prompt_with_attribution(&deps.instructions, cfg.delegation, &attribution);
     let sup = match delegation.on {
         Some(on) => {
             deps.inbox = Some(on.inbox);
             deps.stored = Some(on.stored);
             deps.nonces = Some(on.nonces);
             deps.compactor = Some(on.sup.compactor());
-            cfg.delegation = true;
             // The prompt reaches the lead as its first message; the journal records it once.
             if let Some(prompt) = &prompt {
                 on.sup.record_human_message(prompt);
@@ -1760,7 +1771,6 @@ async fn assemble(
                 // the lead's last one, which precedes the final landing. An interactive
                 // resume of a -p session is attended, so it intentionally drops this
                 // line and changes the cached prefix once.
-                let mut system = lead_system_prompt(&deps.instructions, true);
                 system[1].text.push_str(match land {
                     LandMode::InPlace => {
                         "- Selected mode: `--land in-place`. Report that Fusor will write merged \
@@ -1773,17 +1783,15 @@ async fn assemble(
                     }
                     LandMode::Attended => unreachable!("only -p has a launch prompt"),
                 });
-                deps.system = Some(system);
             }
             Some(on.sup)
         }
         None => None,
     };
     if let Some(text) = cwd_note {
-        let mut system = lead_system_prompt(&deps.instructions, cfg.delegation);
         system.push(SystemBlock { text, cache: false });
-        deps.system = Some(system);
     }
+    deps.system = Some(system);
     let update_check = crate::update::enabled(
         kind,
         settings.update_check(),
@@ -4237,6 +4245,79 @@ pub(crate) mod tests {
         assert_eq!(fake.requests().len(), 0, "no request past the session cap");
         assert_eq!(outcome, TurnOutcome::BudgetReached);
         assert_eq!(launch.meter.spent(), rust_decimal::Decimal::ONE);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn attribution_in_chat_and_print_is_fixed_at_launch() {
+        for (kind, argv) in [
+            (LaunchMode::Interactive, &["--trust", "--no-delegate"][..]),
+            (
+                LaunchMode::Print,
+                &["--trust", "-p", "start", "--land", "hold"],
+            ),
+        ] {
+            let f = Fixture::new();
+            let file = f.repo_path().join(".fusor/settings.json");
+            put(
+                &file,
+                json!({"attribution":{"commit":"Credit: A\nCredit: B","pr":""}}),
+            );
+            let mut launch = prepare_in(f.process(), &args(argv), kind).await.unwrap();
+            let fake = fake_lead(1);
+            launch.deps.provider = fake.clone();
+            fs::write(&file, "{}").unwrap();
+            let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+            session.run("start".into(), launch.cancel).await;
+            let requests = fake.requests();
+            let system = &requests[0].system;
+            assert!(
+                system
+                    .iter()
+                    .any(|b| b.text.contains("Credit: A\nCredit: B"))
+            );
+            assert!(
+                system
+                    .iter()
+                    .all(|b| !b.text.contains("noreply@fusorcode.ai")
+                        && !b.text.contains("Generated with [Fusor]"))
+            );
+            assert!(system.last().unwrap().cache);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_flag_attribution_uses_the_default_and_keeps_the_other_field_off() {
+        let f = Fixture::new();
+        put(
+            &f.repo_path().join("flags.json"),
+            json!({"attribution":{"commit":"bad","pr":""}}),
+        );
+        let flags = args(&["--trust", "--no-delegate", "--settings", "flags.json"]);
+        let mut launch = prepare_in(f.process(), &flags, LaunchMode::Interactive)
+            .await
+            .unwrap();
+        assert!(
+            launch
+                .first_run
+                .notes
+                .iter()
+                .any(|note| note.contains("/attribution/commit"))
+        );
+        let fake = fake_lead(1);
+        launch.deps.provider = fake.clone();
+        let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+        session.run("start".into(), launch.cancel).await;
+        let requests = fake.requests();
+        let system = &requests[0].system;
+        assert!(system.iter().any(|b| {
+            b.text
+                .contains("Co-Authored-By: Fusor <noreply@fusorcode.ai>")
+        }));
+        assert!(
+            system
+                .iter()
+                .all(|b| !b.text.contains("Generated with [Fusor]"))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

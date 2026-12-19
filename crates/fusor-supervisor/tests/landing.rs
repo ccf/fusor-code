@@ -1201,6 +1201,41 @@ async fn revert_on_changed_branch_is_tree_moved() {
 // ---- the user's repo and other sessions ----
 
 #[tokio::test(flavor = "multi_thread")]
+async fn attribution_stays_out_of_private_history_and_landing_never_moves_head() {
+    let h = H::new(Opts::default()).await;
+    let head = ugit(&h, &["rev-parse", "HEAD"]);
+    fs::write(h.repo.user.join("lead.txt"), "lead edit\n").unwrap();
+    merge(&h, "t1", &[("a.txt", "a\n")]).await;
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    assert_eq!(ugit(&h, &["rev-parse", "HEAD"]), head);
+    h.sup
+        .landings()
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert_eq!(state(&h, 1), LandingState::Reverted);
+    assert_eq!(ugit(&h, &["rev-parse", "HEAD"]), head);
+
+    let messages = git(
+        &h.repo.home,
+        h.repo.harness.path(),
+        &["log", "--all", "--format=%B"],
+    );
+    for kind in [
+        "snapshot of the user's tree",
+        "lead edits (ungated)",
+        "capture of a task's work",
+        "Fusor-Patch-Id:",
+        "synced after a landing",
+        "revert L1",
+    ] {
+        assert!(messages.contains(kind), "missing {kind} in {messages}");
+    }
+    assert!(!messages.contains("Co-Authored-By:"), "{messages}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn landing_after_user_commit_on_same_branch_lands() {
     let h = H::new(Opts::default()).await;
     merge(&h, "t1", &[("a.txt", "a\n")]).await;

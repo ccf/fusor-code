@@ -15,10 +15,11 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use fusor_agent::{
     Approver, CreatedSession, Inbox, InputRefused, LeadConfig, LeadEvent, Pause, SafePoint,
-    Session, SessionDeps, SpendMeter, TurnOutcome, check_input, sidekick_system,
+    Session, SessionDeps, SpendMeter, TurnOutcome, check_input, sidekick_system_with_attribution,
 };
 use fusor_config::{
-    ConfigPaths, DEFAULT_CAP_CHARS, OnDemand, TasksDirError, TrustState, load_launch_instructions,
+    Attribution, ConfigPaths, DEFAULT_CAP_CHARS, OnDemand, TasksDirError, TrustState,
+    load_launch_instructions,
 };
 use fusor_git::fusorignore::SessionIgnore;
 use fusor_git::merge::{self, MergeOutcome};
@@ -127,6 +128,8 @@ pub struct SupervisorDeps {
     pub checkouts: Option<Arc<dyn CheckoutFactory>>,
     pub clock: Arc<dyn Clock>,
     pub limits: Limits,
+    /// The lead's attribution settings, fixed for this launch.
+    pub attribution: Attribution,
     pub sidekick: SidekickConfig,
     pub attended: bool,
     pub land: LandMode,
@@ -313,6 +316,7 @@ pub struct Supervisor {
     pub(crate) checkouts: Arc<dyn CheckoutFactory>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limits: Limits,
+    pub(crate) attribution: Attribution,
     pub(crate) sidekick: SidekickConfig,
     pub(crate) attended: bool,
     /// `--approve-exec-config` (Ruling 68), which only an unattended session has.
@@ -627,6 +631,7 @@ impl Supervisor {
             checkouts,
             clock: deps.clock,
             limits: deps.limits,
+            attribution: deps.attribution,
             sidekick: deps.sidekick,
             attended: deps.attended,
             approve_exec_config: deps.approve_exec_config,
@@ -1918,7 +1923,11 @@ impl Supervisor {
         let (instructions, _) =
             load_launch_instructions(&sk_paths, base_fs.as_ref(), &|_| TrustState::Trusted);
         let on_demand = OnDemand::for_trust(&sk_paths, &instructions, base_fs.as_ref(), true);
-        let system = sidekick_system(&self.plan().sidekick_prefix(), &instructions);
+        let system = sidekick_system_with_attribution(
+            &self.plan().sidekick_prefix(),
+            &instructions,
+            &self.attribution,
+        );
         let cfg = LeadConfig {
             model: self.sidekick.model.clone(),
             effort: self.sidekick.effort,
