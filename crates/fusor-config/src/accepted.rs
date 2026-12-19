@@ -202,7 +202,7 @@ impl FolderRules {
             })
     }
 
-    /// Unique rules by kind and bytes, from all three files.
+    /// Unique rules by kind and bytes, from all four folder files.
     pub fn counted(&self) -> BTreeSet<Rule> {
         self.rules().map(|(rule, _)| rule.clone()).collect()
     }

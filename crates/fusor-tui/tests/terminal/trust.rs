@@ -979,12 +979,13 @@ fn a_mode_from_the_folder_is_on_the_chats_first_screen() {
     rig.send("\x1b");
     rig.see(READY);
     let screen = rig.trimmed_screen();
-    for line in [
-        "permission mode acceptEdits comes from .claude/settings.json in this folder.",
-        "model claude-opus-5-5 comes from .claude/settings.json in this folder.",
-    ] {
-        assert_eq!(screen.matches(line).count(), 1, "{line}\n{screen}");
-    }
+    let line = "permission mode acceptEdits comes from .claude/settings.json in this folder.";
+    assert_eq!(screen.matches(line).count(), 1, "{screen}");
+    rig.assert_launch_row("Lead Opus 5.5 .claude/settings.json Anthropic API key");
+    assert!(
+        !screen.contains("model claude-opus-5-5 comes from"),
+        "{screen}"
+    );
     rig.assert_mode("acceptEdits");
     rig.quit();
 }
@@ -1021,6 +1022,14 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
         r#"{"model":"sonnet","effortLevel":"high"}"#,
     )
     .unwrap();
+    fs::create_dir(project.join(".fusor")).unwrap();
+    for file in ["settings.json", "settings.local.json"] {
+        fs::write(
+            project.join(".fusor").join(file),
+            r#"{"lead":{"model":"haiku"},"pairEffort":"low","profile":{"level":"max"}}"#,
+        )
+        .unwrap();
+    }
     let git = home.path().join("git");
     fs::write(&git, "#!/bin/sh\n: > \"$0-ran\"\nexit 1\n").unwrap();
     fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1041,6 +1050,8 @@ fn no_starts_with_no_folder_setting_or_instruction_and_no_sidekick() {
     rig.send("\r");
     rig.see(READY);
     assert!(rig.screen().contains(WITHOUT), "{}", rig.screen());
+    rig.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
+    rig.see("Ready · Lead: Opus 5.5 · Effort: Medium");
     assert!(rig.output.contains(WITHOUT));
     rig.send("/status\r");
     rig.see(NO_TRUST);
@@ -1329,6 +1340,44 @@ fn one_enter_remembers_an_ordinary_folder_and_the_next_launch_asks_nothing_on_a_
     again.send("/status\r");
     again.see("trust: remembered");
     again.quit();
+}
+
+#[test]
+fn both_fusor_files_ask_again_for_a_new_rule_but_not_for_a_model_change() {
+    for file in [".fusor/settings.json", ".fusor/settings.local.json"] {
+        let home = Rig::home(false, vec![]);
+        let project = home.path().join("project");
+        fs::create_dir(project.join(".fusor")).unwrap();
+        let write = |model: &str, allow: &[&str]| {
+            let settings = json!({"lead":{"model":model},"permissions":{"allow":allow}});
+            fs::write(project.join(file), settings.to_string()).unwrap();
+        };
+        write("opus", &["Bash(ls)"]);
+        let mut first = unmarked_question(home.clone(), &project);
+        first.see(&format!(
+            "allow rule        Bash(ls)                     {file}"
+        ));
+        first.send("1");
+        first.see(YES);
+        first.send("\r");
+        first.see(READY);
+        first.quit();
+
+        write("sonnet", &["Bash(ls)"]);
+        let mut again = Rig::bare(home.clone(), &project, &[], &[KEY], READY);
+        again.assert_launch_row(&format!("Lead Sonnet 5.5 {file} Anthropic API key"));
+        again.see("Ready · Lead: Sonnet 5.5");
+        again.quit();
+
+        write("sonnet", &["Bash(ls)", "Bash(touch *)"]);
+        let mut review = unmarked_question(home, &project);
+        review.see(&format!(
+            "new allow rule   Bash(touch *)                {file}"
+        ));
+        review.assert_no_chat();
+        review.send("\x03");
+        review.wait_for_exit(3);
+    }
 }
 
 #[test]

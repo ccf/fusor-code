@@ -4,6 +4,8 @@ hello
 --- stderr ---
 fusor: trusting <<REPO>> and everything below it for this run only
 fusor: sending code to openai (lead gpt-6-luna)
+fusor: Lead      GPT-6 Luna  --model        OpenAI API key
+fusor: Sidekick  None        --no-delegate
 fusor: cost $0.0000116: lead openai:gpt-6-luna $0.0000116; prices as of 2026-11-11
 
 --- openai ---

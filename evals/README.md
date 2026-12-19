@@ -215,17 +215,18 @@ tools, without the key.
 `python3`, and accepts edits. It denies `git push`, publishing and network deploy tools.
 Every arm uses the same profile.
 
-`--trust` also makes Fusor load the task repo's project settings:
-`.claude/settings.local.json`, `.fusor/settings.json` and `.claude/settings.json`, in
-that order. Each result row's `permissions_sha256` covers the profile and those three
+`--trust` also makes Fusor load `.fusor/settings.local.json`,
+`.claude/settings.local.json`, `.fusor/settings.json` and `.claude/settings.json`
+from the task repo, in that order.
+Each result row's `permissions_sha256` covers the profile and those four
 files, read from the repo after `setup` and just before the agent starts, so rows that
-share a hash ran under the same permission settings. The hash is the SHA-256 of four
+share a hash ran under the same permission settings. The hash is the SHA-256 of five
 parts in that fixed order, the profile first. Each part is its label (`profile`, or the
 file's repo-relative path) and a newline, followed by either `absent` or `unreadable`
 and a newline, or the content's length in bytes, a newline, the bytes and a newline. A
-row whose agent never started carries the hash with all three repo files absent.
-Hashes from before this format (the profile's bytes alone, as in the 2026-11-11 results)
-are not comparable with hashes in this format.
+row whose agent never started carries the hash with all four repo files absent.
+Hashes from older formats that omitted `.fusor/settings.local.json` differ even
+when that file is absent. Compare only hashes made with the same format.
 
 ## What the runner does not isolate
 

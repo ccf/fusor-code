@@ -183,7 +183,12 @@ to start Astra alone, or `fusor --model astra --sidekick-model terra` to give it
 
 Both flags take a [short name or full `provider:model` reference](docs/setup.md#model-names).
 In chat, switch the lead with `/model` or type `/model openai:gpt-6.3-astra`.
-`--level max` raises both models' effort and the delegation limits.
+
+A trusted repository can [choose models and effort](docs/setup.md#repository-settings)
+in `.fusor/settings.json`. Keep your own overrides for that repository in
+`.fusor/settings.local.json`. Both files take precedence over `~/.fusor/settings.json`.
+Set `pairEffort` for both models or `effortLevel` for the lead alone.
+`--level max` raises the default efforts and the delegation limits.
 
 ## In a chat
 
@@ -257,8 +262,10 @@ configuration skipped, refused or does not support yet.
 This build has no operating-system sandbox. Commands the agent runs start without your
 provider keys in their environment. `.fusorignore` keeps listed paths out of file tools
 and task checkouts, but a shell script can still read them.
-A project's settings cannot change where your code is sent,
-and its allow rules apply only once you trust the project. Read
+A trusted project's settings can send your code to a different provider or OpenRouter
+vendor without asking again. Check the models, their sources and who pays in the
+opening chat or on standard error in `-p`. Use `--no-trust` to skip project settings
+and instructions and run the lead alone. Read
 [Security notes](docs/security-notes.md) for what these do and do not protect against, and
 [SECURITY.md](SECURITY.md) to report a flaw.
 

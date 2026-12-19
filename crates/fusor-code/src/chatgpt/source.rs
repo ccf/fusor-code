@@ -1178,6 +1178,52 @@ mod tests {
         sent(&b.responses, &[OLD_ACCESS]).await;
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unlisted_repository_lead_keeps_the_sidekick_on_the_plan_even_with_a_key() {
+        for flags in [&["-p", "hi", "--land", "hold"][..], &[]] {
+            let b = Local::new().await;
+            let p = b.process();
+            let folder = p.paths.project_root.join(".fusor");
+            fs::create_dir_all(&folder).unwrap();
+            let shared = folder.join("settings.json");
+            let personal = p.paths.fusor_dir.join("settings.json");
+            let own = r#"{"lead":{"model":"opus"},"sidekick":{"model":"luna"}}"#;
+            let repo = r#"{"lead":{"model":"astra"}}"#;
+            fs::write(&shared, repo).unwrap();
+            fs::write(&personal, own).unwrap();
+            let (run, source) = b.run(flags, None).await.unwrap();
+            assert_eq!(run.cfg.model.model, "claude-opus-5-5");
+            assert_eq!(run.sidekick.as_ref().unwrap().model, "gpt-6-luna");
+            assert_eq!(
+                (run.providers.build)(ProviderId::OpenAi).unwrap().access(),
+                fusor_provider::Access::Plan
+            );
+            assert!(run.role_lines.contains("GPT-6.3 Astra from .fusor/settings.json is absent from your plan. Using Opus 5.5 from "));
+            assert!(
+                run.role_lines.contains("OpenAI ChatGPT plan")
+                    && run.role_lines.contains("GPT-6 Luna")
+            );
+            assert_eq!(fs::read_to_string(shared).unwrap(), repo);
+            assert_eq!(fs::read_to_string(personal).unwrap(), own);
+            run.cancel.cancel();
+            assert!(source.unwrap().drain(WAIT).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn print_checks_the_plan_for_a_repository_model_even_if_personal_roles_use_keys() {
+        let b = Local::new().await;
+        let folder = b.process().paths.project_root.join(".fusor");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("settings.local.json"), r#"{"model":"luna"}"#).unwrap();
+        let (run, source) = b.run(&["-p", "hi", "--no-delegate"], None).await.unwrap();
+        assert_eq!(run.cfg.model.model, "gpt-6-luna");
+        assert_eq!(run.deps.provider.access(), fusor_provider::Access::Plan);
+        assert!(run.role_lines.contains(".fusor/settings.local.json"));
+        sent(&b.responses, &[OLD_ACCESS]).await;
+        assert!(source.unwrap().drain(WAIT).await);
+    }
+
     #[tokio::test]
     async fn print_checks_the_solo_candidate_before_suggesting_it() {
         let b = Local::new().await;
@@ -1424,6 +1470,14 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                 assert_eq!(
                     lines.next(),
                     Some("fusor: sending code to openai (lead gpt-6-luna, ChatGPT plan)")
+                );
+                assert_eq!(
+                    lines.next(),
+                    Some("fusor: Lead      GPT-6 Luna  --model        OpenAI ChatGPT plan")
+                );
+                assert_eq!(
+                    lines.next(),
+                    Some("fusor: Sidekick  None        --no-delegate")
                 );
                 assert!(lines.next().unwrap().starts_with("fusor: cost "), "{err}");
             }

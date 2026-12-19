@@ -111,7 +111,7 @@ directory and its subfolders on future runs without checking for new rules.
   later and holds an allow rule or a looser mode, that rule is new and is not
   applied.
   Only regular files up to 1 MiB are loaded, both before and after trust. While
-  one of the three is larger or is not a regular file, a trusted launch does
+  any folder settings file is larger or is not a regular file, a trusted launch does
   not delegate. A file swapped for a pipe during a delegating session can still
   stall it.
 - **Yes, for this session only** loads the project's files. On-demand
@@ -123,7 +123,7 @@ directory and its subfolders on future runs without checking for new rules.
   stricter than the accepted one, stops a launch with exit 2: at its own
   load of the settings, at its first policy build and when delegation
   starts, including on `/clear` or `/resume`. Removing a rule, moving it
-  between the three files, or a stricter mode needs no approval. Strictness
+  between the four files, or a stricter mode needs no approval. Strictness
   is `plan`, `dontAsk`, `default`, `acceptEdits`, strictest first, and no
   mode counts as `default`. `plan` and `dontAsk` are not compared: a change
   from one to the other is new.
@@ -144,19 +144,19 @@ directory and its subfolders on future runs without checking for new rules.
 - The message says how to review the new rule: run Fusor again, or, when
   `--trust` gave the trust, run it without `--trust`. Running the same
   `--trust` command again would accept the new rule unseen.
-- The check covers all three files: `.claude/settings.local.json`,
-  `.fusor/settings.json` and `.claude/settings.json`. The local file gets no
-  exception for being untracked: git's answer at launch does not say who owns
-  the file later (a pull can add it, a link or a submodule can hold it), so
-  Fusor does not ask git at all. The cost: if you add an allow rule to your
-  own `.claude/settings.local.json` during a session, Fusor refuses it with
-  the same message until you start Fusor again and accept it. And a model
-  that writes that file, after you approve the write, gains nothing: the rule
-  is not in force in that session, and `/clear` stops with exit 2.
-- A trusted project's `model`, `effortLevel`, `profile.level`,
-  `autoCompactEnabled` and `autoCompactWindow` can raise what a session costs.
-  They apply without a question, and Fusor names each one in use at launch and
-  when the chat opens, as it does a permission mode taken from the project.
+- The check covers `.fusor/settings.local.json`, `.claude/settings.local.json`,
+  `.fusor/settings.json` and `.claude/settings.json`. Both local files count even
+  when untracked. A pull can add one, or a link or submodule can hold it.
+  If you add an allow rule to either local file during a session, Fusor refuses
+  it until you restart and accept it. This holds even when you approve a model's
+  edit to that file. The rule stays out of force and `/clear` stops with exit 2.
+- **Trust lets a project choose where code goes.** A change to `lead.model`,
+  `model` or `sidekick.model` can send code to a different provider or OpenRouter
+  vendor without another question. A model change can also raise costs, as can
+  `pairEffort`, `effortLevel`, `profile.level`, `autoCompactEnabled` and
+  `autoCompactWindow`. Fusor names the source of each project choice in use at
+  launch. The project cannot set provider endpoints, credentials, how you pay
+  for a provider or the session's dollar limit.
 - `fusor trust --list` shows what is saved, and `fusor trust --forget [DIR]`
   removes the entry for DIR and for the project that holds it. Known limits of
   the trust file:
@@ -176,8 +176,8 @@ directory and its subfolders on future runs without checking for new rules.
   - A key that appears twice in a hand-edited `trust.json` is read as its last
     value. Only two spellings of one folder path (`/a/b` and `/a/b/`) are
     refused.
-- Trust survives branch changes. Check project permission rules, instructions
-  and scripts before granting trust and after switching branches.
+- Trust survives branch changes. Check project settings, instructions and
+  scripts before granting trust and after switching branches.
 - Files and tool output can mislead a model through prompt injection. The
   planned sandbox, injection and safety scenario tests are missing, so review
   proposed commands and changes yourself.

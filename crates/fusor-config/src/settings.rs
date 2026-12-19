@@ -33,6 +33,7 @@ pub enum TrustState {
 pub enum Scope {
     Managed,
     Flag,
+    FusorLocal,
     Local,
     FusorProject,
     Project,
@@ -43,12 +44,22 @@ pub enum Scope {
 impl Scope {
     /// Files supplied by the repo, which a clone controls.
     pub fn is_repo(self) -> bool {
-        matches!(self, Self::Local | Self::FusorProject | Self::Project)
+        self.folder_file().is_some()
+    }
+
+    /// The path relative to the repository root, for a folder scope.
+    pub fn folder_file(self) -> Option<&'static str> {
+        PROJECT_SETTINGS_FILES
+            .iter()
+            .find_map(|&(scope, file)| (scope == self).then_some(file))
     }
 
     /// Fusor's own files, which also accept `FUSOR_KEYS`.
     pub fn is_fusor_layer(self) -> bool {
-        matches!(self, Self::FusorProject | Self::FusorUser)
+        matches!(
+            self,
+            Self::FusorLocal | Self::FusorProject | Self::FusorUser
+        )
     }
 }
 
@@ -61,8 +72,8 @@ pub const DEFAULT_MAX_WAIT_MINUTES: u64 = 60;
 /// The range `autoCompactWindow` is clamped to, in tokens.
 const AUTO_COMPACT_WINDOW: (u64, u64) = (100_000, 1_000_000);
 
-/// Fusor's own keys, accepted only in Fusor-layer files. A trailing `.*` accepts anything
-/// below the key.
+/// Fusor's own keys. Policy and `--settings` also accept the role settings.
+/// A trailing `.*` accepts anything below the key.
 pub const FUSOR_KEYS: &[&str] = &[
     "updateCheck",
     "launchBanner",
@@ -70,6 +81,7 @@ pub const FUSOR_KEYS: &[&str] = &[
     "providers.*",
     "lead.model",
     "sidekick.model",
+    "pairEffort",
     "sidekick.keepRemoteCredentials",
     "profile.level",
     // Fusor's sandbox, honoured only from `~/.fusor/settings.json` (Ruling S38).
@@ -113,8 +125,6 @@ const REPO_REFUSED_KEYS: &[&str] = &[
     "subagentStatusLine",
     "sandbox",
     "providers",
-    "lead.model",
-    "sidekick.model",
     "fallbackModel",
     "advisorModel",
     "modelOverrides",
@@ -577,6 +587,90 @@ impl OpenAiSettings {
     }
 }
 
+/// A launch choice with the exact file and JSON pointer that supplied it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Setting<'a, T> {
+    pub value: T,
+    pub scope: Scope,
+    pub file: &'a Path,
+    pub pointer: &'static str,
+}
+
+/// A personal model may be hidden by the same key in a repository file. Keep
+/// its value and source for fallback without reading any file a second time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersonalModel {
+    value: String,
+    scope: Scope,
+    file: PathBuf,
+    pointer: &'static str,
+}
+
+impl PersonalModel {
+    fn setting(&self) -> Setting<'_, &str> {
+        Setting {
+            value: &self.value,
+            scope: self.scope,
+            file: &self.file,
+            pointer: self.pointer,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RoleChoices {
+    lead_pointer: Option<&'static str>,
+    effort_pointer: Option<&'static str>,
+    personal_lead: Option<PersonalModel>,
+    personal_sidekick: Option<PersonalModel>,
+}
+
+impl RoleChoices {
+    /// Compare spellings before merging, when we can still tell the order of
+    /// managed drop-ins. The merged settings supply each pointer's value and source.
+    fn consider(&mut self, layer: &Layer) {
+        let value = &layer.value;
+        let lead = value
+            .get("lead")
+            .and_then(|v| v.get("model"))
+            .map(|v| ("/lead/model", v))
+            .or_else(|| value.get("model").map(|v| ("/model", v)));
+        // Claude's plain model still competes only with other plain models.
+        // If the winning Fusor spelling is plain, use the merged /model below.
+        if self.lead_pointer.is_none()
+            && (layer.scope.is_fusor_layer() || matches!(layer.scope, Scope::Managed | Scope::Flag))
+        {
+            self.lead_pointer = lead.map(|(pointer, _)| pointer);
+        }
+        if self.effort_pointer.is_none() {
+            self.effort_pointer = if value.contains_key("pairEffort") {
+                Some("/pairEffort")
+            } else {
+                value.contains_key("effortLevel").then_some("/effortLevel")
+            };
+        }
+        if matches!(layer.scope, Scope::FusorUser | Scope::User) {
+            let save = |pointer, value: &Value| {
+                Some(PersonalModel {
+                    value: value.as_str()?.to_owned(),
+                    scope: layer.scope,
+                    file: layer.file.clone(),
+                    pointer,
+                })
+            };
+            if self.personal_lead.is_none() {
+                self.personal_lead = lead.and_then(|(pointer, v)| save(pointer, v));
+            }
+            if layer.scope == Scope::FusorUser {
+                self.personal_sidekick = value
+                    .get("sidekick")
+                    .and_then(|v| v.get("model"))
+                    .and_then(|v| save("/sidekick/model", v));
+            }
+        }
+    }
+}
+
 /// The merged settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MergedSettings {
@@ -588,8 +682,7 @@ pub struct MergedSettings {
     /// The string `env` entries of the user-level files, `~/.fusor` over `~/.claude`.
     /// A repo entry of the same name shadows these in `value` but not here.
     user_env: BTreeMap<String, String>,
-    /// The first non-repo model and its source, even when a repo masks it in `value`.
-    own_model: Option<(String, PathBuf)>,
+    roles: RoleChoices,
     /// The highest-precedence mode outside the folder; failing a string, the JSON text of
     /// the first one that is present and is not one.
     own_default_mode: Option<String>,
@@ -634,22 +727,66 @@ impl MergedSettings {
         self.value.get("model")?.as_str().map(str::to_owned)
     }
 
-    /// The `model` that would apply without the folder's settings.
+    fn setting<'a, T>(
+        &'a self,
+        pointer: &'static str,
+        parse: impl FnOnce(&'a Value) -> Option<T>,
+    ) -> Option<Setting<'a, T>> {
+        let (scope, file) = self.sources.get(pointer)?;
+        Some(Setting {
+            value: parse(self.value.pointer(pointer)?)?,
+            scope: *scope,
+            file,
+            pointer,
+        })
+    }
+
+    /// The lead after comparing `lead.model` and `model` in file order.
+    pub fn lead_choice(&self) -> Option<Setting<'_, &str>> {
+        self.setting(self.roles.lead_pointer.unwrap_or("/model"), Value::as_str)
+    }
+
+    /// A value of `none` asks for a solo run.
+    pub fn sidekick_choice(&self) -> Option<Setting<'_, &str>> {
+        self.setting("/sidekick/model", Value::as_str)
+    }
+
+    /// The personal fallback when a folder's lead cannot run.
+    pub fn personal_lead_choice(&self) -> Option<Setting<'_, &str>> {
+        self.roles
+            .personal_lead
+            .as_ref()
+            .map(PersonalModel::setting)
+    }
+
+    /// The personal fallback when a folder's sidekick cannot run.
+    pub fn personal_sidekick_choice(&self) -> Option<Setting<'_, &str>> {
+        self.roles
+            .personal_sidekick
+            .as_ref()
+            .map(PersonalModel::setting)
+    }
+
+    fn own_lead(&self) -> Option<Setting<'_, &str>> {
+        self.lead_choice()
+            .filter(|s| !s.scope.is_repo())
+            .or_else(|| self.personal_lead_choice())
+    }
+
+    /// The lead that would apply without the folder's settings.
     pub fn own_model(&self) -> Option<&str> {
-        self.own_model.as_ref().map(|(name, _)| name.as_str())
+        Some(self.own_lead()?.value)
     }
 
     /// The file to credit when a folder's `model` is refused.
     pub fn own_model_source(&self) -> Option<&Path> {
-        self.own_model.as_ref().map(|(_, file)| file.as_path())
+        Some(self.own_lead()?.file)
     }
 
     /// The folder file that supplied the merged value at `pointer`, if one of them did.
     pub fn folder_file(&self, pointer: &str) -> Option<&'static str> {
         let (scope, _) = self.sources.get(pointer)?;
-        PROJECT_SETTINGS_FILES
-            .iter()
-            .find_map(|(s, file)| (s == scope).then_some(*file))
+        scope.folder_file()
     }
 
     /// The folder file that supplied the merged `model`, if any.
@@ -670,9 +807,23 @@ impl MergedSettings {
         self.folder_file("/permissions/defaultMode")
     }
 
-    /// From `effortLevel`. An unrecognised level reads as unset.
+    /// The lead's request, taking `pairEffort` before `effortLevel` within each file.
+    pub fn lead_effort(&self) -> Option<Setting<'_, Effort>> {
+        self.setting(self.roles.effort_pointer?, effort_of)
+    }
+
+    /// Only `pairEffort` applies to the sidekick.
+    pub fn sidekick_effort(&self) -> Option<Setting<'_, Effort>> {
+        self.setting("/pairEffort", effort_of)
+    }
+
+    pub fn level_choice(&self) -> Option<Setting<'_, &str>> {
+        self.setting("/profile/level", Value::as_str)
+    }
+
+    /// The lead's requested effort. An unrecognised level reads as unset.
     pub fn effort(&self) -> Option<Effort> {
-        serde_json::from_value(self.value.get("effortLevel")?.clone()).ok()
+        Some(self.lead_effort()?.value)
     }
 
     /// From `output.capChars`; a missing, zero or non-integer value gives the default.
@@ -776,7 +927,7 @@ impl MergedSettings {
         self.cache_pins.get(provider)?.named
     }
 
-    /// From `lead.model` in the user's Fusor settings, written by `fusor setup`.
+    /// From `lead.model` alone. Use [Self::lead_choice] to include `model`.
     pub fn lead_model(&self) -> Option<String> {
         self.value
             .pointer("/lead/model")?
@@ -794,7 +945,7 @@ impl MergedSettings {
             .map(str::to_owned)
     }
 
-    /// From `sidekick.model` in the user's Fusor settings.
+    /// From `sidekick.model`.
     pub fn sidekick_model(&self) -> Option<String> {
         self.value
             .pointer("/sidekick/model")?
@@ -877,7 +1028,8 @@ fn unreadable_mode(value: &Map<String, Value>) -> Option<String> {
 
 /// The settings files a trusted project root contributes, relative to it, in the order
 /// [`load_settings`] reads them (highest precedence first).
-pub const PROJECT_SETTINGS_FILES: [(Scope, &str); 3] = [
+pub const PROJECT_SETTINGS_FILES: [(Scope, &str); 4] = [
+    (Scope::FusorLocal, ".fusor/settings.local.json"),
     (Scope::Local, ".claude/settings.local.json"),
     (Scope::FusorProject, ".fusor/settings.json"),
     (Scope::Project, ".claude/settings.json"),
@@ -1234,6 +1386,10 @@ fn repo_refused_keys(scope: Scope) -> Vec<Vec<&'static str>> {
     if scope != Scope::Local {
         lists.push(USER_LOCAL_OR_MANAGED_KEYS);
     }
+    if !scope.is_fusor_layer() {
+        // Claude files still accept only the plain `model` spelling.
+        lists.push(&["lead.model", "sidekick.model"]);
+    }
     lists.into_iter().flatten().map(|k| segments(k)).collect()
 }
 
@@ -1295,6 +1451,18 @@ impl Known {
             .collect();
         if matches!(scope, Scope::FusorUser | Scope::Flag) {
             keys.push(vec!["autoCompactBackgroundEnabled"]);
+        }
+        if matches!(scope, Scope::Managed | Scope::Flag) {
+            // Accept the role settings without admitting personal provider or sandbox keys.
+            keys.extend(
+                [
+                    "lead.model",
+                    "sidekick.model",
+                    "pairEffort",
+                    "profile.level",
+                ]
+                .map(segments),
+            );
         }
         Self { keys }
     }
@@ -1445,7 +1613,7 @@ fn read_cache_pins(
 /// mask a valid value from a lower scope.
 fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut ParseReport) {
     type Check = fn(&Value) -> bool;
-    let checks: [(&[&str], &str, Check); 16] = [
+    let checks: [(&[&str], &str, Check); 17] = [
         (&["updateCheck"], "a boolean", Value::is_boolean),
         (
             &["autoCompactBackgroundEnabled"],
@@ -1457,7 +1625,10 @@ fn check_typed_leaves(value: &mut Map<String, Value>, file: &Path, report: &mut 
         }),
         (&["model"], "a string", Value::is_string),
         (&["effortLevel"], "an effort level", |v| {
-            serde_json::from_value::<Effort>(v.clone()).is_ok()
+            effort_of(v).is_some()
+        }),
+        (&["pairEffort"], "an effort level", |v| {
+            effort_of(v).is_some()
         }),
         (
             &["permissions", "defaultMode"],
@@ -1557,6 +1728,11 @@ fn check_folder_compaction(value: &mut Map<String, Value>, file: &Path, report: 
     }
 }
 
+fn effort_of(v: &Value) -> Option<Effort> {
+    v.as_str()?;
+    serde_json::from_value(v.clone()).ok()
+}
+
 fn cap_chars_of(v: &Value) -> Option<usize> {
     v.as_u64()
         .filter(|&n| n > 0)
@@ -1590,23 +1766,17 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
     let mut sources = BTreeMap::new();
     let mut permissions = PermissionSettings::default();
     let mut user_env = BTreeMap::new();
-    let mut own_model = None;
+    let mut roles = RoleChoices::default();
     let mut own_default_mode = None;
     let mut own_bad_mode = None;
     for layer in layers {
+        roles.consider(&layer);
         let origin = RuleOrigin {
             scope: layer.scope,
             base_dir: layer.base_dir.clone(),
         };
         let perms = layer.value.get("permissions");
         if !layer.scope.is_repo() {
-            if own_model.is_none() {
-                own_model = layer
-                    .value
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(|name| (name.to_owned(), layer.file.clone()));
-            }
             if own_default_mode.is_none() {
                 own_default_mode = perms
                     .and_then(|p| p.get("defaultMode"))
@@ -1654,7 +1824,7 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
         sources,
         permissions,
         user_env,
-        own_model,
+        roles,
         // A mode one of the person's files names stands over one that cannot be read.
         own_default_mode: own_default_mode.or(own_bad_mode),
         cache_pins,
@@ -1753,7 +1923,7 @@ mod tests {
             sources: BTreeMap::from([(pointer, (scope, PathBuf::from("/f")))]),
             permissions: PermissionSettings::default(),
             user_env: BTreeMap::new(),
-            own_model: None,
+            roles: RoleChoices::default(),
             own_default_mode: None,
             cache_pins: BTreeMap::new(),
             openai: OpenAiSettings::default(),
@@ -1810,7 +1980,7 @@ mod tests {
             )]),
             permissions: PermissionSettings::default(),
             user_env: BTreeMap::new(),
-            own_model: None,
+            roles: RoleChoices::default(),
             own_default_mode: None,
             cache_pins: BTreeMap::new(),
             openai: OpenAiSettings::default(),
@@ -1836,6 +2006,7 @@ mod tests {
         for scope in [
             Scope::Managed,
             Scope::Flag,
+            Scope::FusorLocal,
             Scope::FusorProject,
             Scope::User,
         ] {
@@ -1875,7 +2046,7 @@ mod tests {
                     .collect(),
                 permissions: PermissionSettings::default(),
                 user_env: BTreeMap::new(),
-                own_model: None,
+                roles: RoleChoices::default(),
                 own_default_mode: None,
                 cache_pins: BTreeMap::new(),
                 openai: OpenAiSettings::default(),
@@ -1884,6 +2055,7 @@ mod tests {
         for scope in [
             Scope::Managed,
             Scope::Flag,
+            Scope::FusorLocal,
             Scope::Local,
             Scope::FusorProject,
             Scope::Project,

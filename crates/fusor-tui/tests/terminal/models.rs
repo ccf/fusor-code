@@ -108,11 +108,179 @@ fn astra_starts_a_solo_chat_by_id_or_alias() {
             &[("OPENAI_API_KEY", "sk-FAKE-openai")],
             "Ready · Lead: GPT-6.3 Astra",
         );
+        rig.assert_launch_row("Lead GPT-6.3 Astra --model OpenAI API key");
+        rig.assert_launch_row("Sidekick None --no-delegate");
         rig.see("Delegation: Off");
         rig.send("hello\r");
         rig.see("from Astra");
         rig.quit();
     }
+}
+
+/// Leave room for the plan notice, a fallback explanation and both roles.
+fn repository_chat(home: &Arc<TempDir>, flags: &[&str], env: &[(&str, &str)]) -> Rig {
+    let mut cmd = CommandBuilder::new(fusor());
+    cmd.arg("--trust");
+    cmd.args(flags);
+    Rig::start_command(
+        open_size(132, 40),
+        None,
+        home.clone(),
+        home.path().join("project"),
+        cmd,
+        env,
+        READY,
+    )
+}
+
+#[test]
+fn the_repository_can_choose_astra_over_opus_but_cannot_move_it_to_a_key() {
+    let home = signin_home(json!({
+        "lead":{"model":"anthropic:claude-opus-5-5"},
+        "sidekick":{"model":"openai:gpt-6-luna"}
+    }));
+    trust::commit(&home);
+    let dir = home.path().join("project/.fusor");
+    fs::create_dir(&dir).unwrap();
+    let shared = dir.join("settings.json");
+    let choice = r#"{"lead":{"model":"astra"}}"#;
+    fs::write(&shared, choice).unwrap();
+    let keys = [KEY, ("OPENAI_API_KEY", "sk-FAKE-openai")];
+    let mut rig = repository_chat(&home, &[], &keys);
+    rig.assert_launch_row("Lead GPT-6.3 Astra .fusor/settings.json OpenAI API key");
+    rig.assert_launch_row("Sidekick GPT-6 Luna ~/.fusor/settings.json OpenAI API key");
+    rig.see("Ready · Lead: GPT-6.3 Astra");
+    let before = settings_bytes(&rig);
+    rig.quit();
+
+    // Both keys remain present. The signed-in plan lists only Luna.
+    save_rig_sign_in(&home.path().join(".fusor"));
+    let mut plan = repository_chat(
+        &home,
+        &[],
+        &[keys[0], keys[1], ("FUSOR_RIG_SIGNIN", "sidekick-limit")],
+    );
+    plan.see("GPT-6.3 Astra from .fusor/settings.json is absent from your plan. Using Opus 5.5 from ~/.fusor/settings.json.");
+    plan.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
+    plan.assert_launch_row("Sidekick GPT-6 Luna ~/.fusor/settings.json OpenAI ChatGPT plan");
+    plan.see("Ready · Lead: Opus 5.5");
+    plan.quit();
+    assert_eq!(settings_bytes(&plan), before);
+    assert_eq!(fs::read_to_string(shared).unwrap(), choice);
+}
+
+#[test]
+fn the_chat_explains_a_missing_key_and_an_unpriced_sidekick_before_the_first_turn() {
+    let home = saved_defaults(Rig::home(false, vec![]));
+    trust::commit(&home);
+    let dir = home.path().join("project/.fusor");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("settings.local.json"),
+        r#"{"lead":{"model":"astra"},"sidekick":{"model":"claude-unpriced"}}"#,
+    )
+    .unwrap();
+    let mut rig = repository_chat(&home, &[], &[KEY]);
+    rig.see("GPT-6.3 Astra from .fusor/settings.local.json");
+    rig.see("no OpenAI API key");
+    rig.see("claude-unpriced from .fusor/settings.local.json has no price");
+    rig.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
+    rig.assert_launch_row("Sidekick Haiku 5.5 ~/.fusor/settings.json Anthropic API key");
+    rig.quit();
+}
+
+#[test]
+fn a_local_model_can_change_the_upstream_vendor_and_run_alone() {
+    let home = Rig::home(false, vec![]);
+    trust::commit(&home);
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        json!({
+            "launchBanner":"off",
+            "lead":{"model":"openrouter:anthropic/claude-opus-5.5"},
+            "sidekick":{"model":"openrouter:anthropic/claude-haiku-5.5"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dir = home.path().join("project/.fusor");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("settings.local.json"),
+        r#"{"model":"openrouter:openai/gpt-6-luna","sidekick":{"model":"none"}}"#,
+    )
+    .unwrap();
+    let mut rig = repository_chat(&home, &[], &[("OPENROUTER_API_KEY", "sk-FAKE-openrouter")]);
+    rig.assert_launch_row(
+        "Lead GPT-6 Luna .fusor/settings.local.json OpenAI through OpenRouter API key",
+    );
+    rig.assert_launch_row("Sidekick None .fusor/settings.local.json");
+    rig.see("Delegation: Off");
+    rig.quit();
+}
+
+#[test]
+fn a_local_effort_applies_to_the_sidekick_when_the_flag_sets_the_lead() {
+    let home = saved_defaults(Rig::home(false, vec![]));
+    trust::commit(&home);
+    let dir = home.path().join("project/.fusor");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("settings.json"),
+        r#"{"pairEffort":"high","profile":{"level":"max"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("settings.local.json"), r#"{"pairEffort":"low"}"#).unwrap();
+    let mut rig = repository_chat(&home, &["--effort", "medium"], &[KEY]);
+    rig.assert_launch_row("Lead Opus 5.5 ~/.fusor/settings.json Anthropic API key");
+    rig.assert_launch_row("Sidekick Haiku 5.5 ~/.fusor/settings.json Anthropic API key");
+    rig.see("Ready · Lead: Opus 5.5 · Effort: Medium");
+    rig.see("pairEffort low comes from .fusor/settings.local.json");
+    rig.see("profile.level max comes from .fusor/settings.json");
+    assert!(!rig.screen().contains("pairEffort high"));
+    rig.send("/status\r");
+    rig.see("profile: opus-haiku@2/max");
+    rig.quit();
+}
+
+#[test]
+fn a_settings_file_and_a_lead_switch_leave_the_next_chat_its_repository_sidekick() {
+    let home = Rig::home(false, vec![reply("from Sol")]);
+    trust::commit(&home);
+    fs::write(
+        home.path().join(".fusor/settings.json"),
+        r#"{"launchBanner":"off","lead":{"model":"astra"},"sidekick":{"model":"none"}}"#,
+    )
+    .unwrap();
+    let project = home.path().join("project");
+    fs::create_dir(project.join(".fusor")).unwrap();
+    fs::write(
+        project.join(".fusor/settings.json"),
+        r#"{"sidekick":{"model":"luna"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        project.join("override.json"),
+        r#"{"maxBudgetUsd":10,"sidekick":{"model":"openai:gpt-6.1-terra"}}"#,
+    )
+    .unwrap();
+    let env = [("OPENAI_API_KEY", "sk-FAKE-openai")];
+    let mut rig = repository_chat(&home, &["--settings", "override.json"], &env);
+    rig.assert_launch_row("Lead GPT-6.3 Astra ~/.fusor/settings.json OpenAI API key");
+    rig.assert_launch_row("Sidekick GPT-6.1 Terra --settings override.json OpenAI API key");
+    rig.send("/model sol\r");
+    rig.see("model: openai:gpt-6.2-sol from the next request");
+    rig.send("hello\r");
+    rig.see("from Sol");
+    rig.see("Ready · Lead: GPT-6.2 Sol");
+    rig.send("/status\r");
+    rig.see("openai (lead gpt-6.2-sol, sidekick gpt-6.1-terra)");
+    rig.quit();
+
+    let mut next = repository_chat(&home, &[], &env);
+    next.assert_launch_row("Lead GPT-6.3 Astra ~/.fusor/settings.json OpenAI API key");
+    next.assert_launch_row("Sidekick GPT-6 Luna .fusor/settings.json OpenAI API key");
+    next.quit();
 }
 
 #[test]

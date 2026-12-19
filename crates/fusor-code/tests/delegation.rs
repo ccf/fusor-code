@@ -1523,6 +1523,10 @@ fn the_recorded_cache_tier_matches_the_requests_after_a_delegation_fallback() {
         .unwrap();
     let err = stderr(&check_lead_tier(&env, &[], "5m"));
     assert!(err.contains("the first snapshot failed"), "{err}");
+    assert!(
+        line_starting(&err, "fusor: Sidekick ").contains("None"),
+        "{err}"
+    );
     assert_eq!(
         line_starting(&err, "fusor: the sidekick is "),
         "fusor: the sidekick is claude-haiku-5-5, the same-vendor fallback"
@@ -2447,6 +2451,48 @@ mod signin {
         record
     }
 
+    #[test]
+    fn print_names_the_unlisted_role_and_keeps_the_other_role_on_the_plan() {
+        for role in ["lead", "sidekick"] {
+            let env = fix_repo();
+            env.write_fusor_settings(json!({"lead":{"model":"opus"},"sidekick":{"model":"luna"}}));
+            fake_home(&env);
+            let dir = env.repo_path().join(".fusor");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("settings.json"),
+                json!({role:{"model":"astra"}}).to_string(),
+            )
+            .unwrap();
+            env.script(vec![(LEAD, vec![end("done")])]);
+            let out = env
+                .fusor()
+                .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
+                .env("FUSOR_RIG_SIGNIN", "sidekick-limit")
+                .args(["-p", PROMPT, "--trust", "--land", "hold"])
+                .output()
+                .unwrap();
+            let err = stderr(&out);
+            assert!(out.status.success(), "{err}");
+            assert_eq!(out.stdout, b"done\n");
+            let replacement = if role == "lead" {
+                "Opus 5.5"
+            } else {
+                "GPT-6 Luna"
+            };
+            assert!(err.contains(&format!("GPT-6.3 Astra from .fusor/settings.json is absent from your plan. Using {replacement} from ~/.fusor/settings.json.")),"{err}");
+            assert_eq!(
+                line_starting(&err, "fusor: Lead "),
+                "fusor: Lead      Opus 5.5    ~/.fusor/settings.json  Anthropic API key"
+            );
+            assert_eq!(
+                line_starting(&err, "fusor: Sidekick "),
+                "fusor: Sidekick  GPT-6 Luna  ~/.fusor/settings.json  OpenAI ChatGPT plan"
+            );
+            assert!(env.openai_requests().is_empty());
+        }
+    }
+
     fn delegate_once(env: &Env, cancel: bool) {
         env.permissions(&[&format!("Bash({CHECK})")], &[]);
         env.script(vec![(
@@ -2591,5 +2637,78 @@ mod signin {
             delegated("cancelled-limit", 0, "paused (since cancelled)"),
             json!([])
         );
+    }
+}
+
+#[test]
+fn p_pair_effort_is_resolved_for_each_role_then_clamped_when_sent() {
+    for (shared, local, flags, lead, side, level) in [
+        (
+            json!({"pairEffort":"high","profile":{"level":"max"}}),
+            json!({"pairEffort":"low"}),
+            &["--effort", "medium"][..],
+            "medium",
+            "low",
+            "max",
+        ),
+        (
+            json!({"pairEffort":"low"}),
+            json!({"effortLevel":"high"}),
+            &[],
+            "high",
+            "low",
+            "standard",
+        ),
+        (
+            json!({"pairEffort":"max","effortLevel":"low","sidekick":{"model":"openai:gpt-5.5"}}),
+            json!({}),
+            &["--level", "standard"],
+            "max",
+            "xhigh",
+            "standard",
+        ),
+    ] {
+        let env = fix_repo();
+        env.permissions(&[&format!("Bash({CHECK})")], &[]);
+        let dir = env.repo_path().join(".fusor");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), shared.to_string()).unwrap();
+        fs::write(dir.join("settings.local.json"), local.to_string()).unwrap();
+        fs::write(env.fusor_dir().join("prices.json"),json!({"models":{"openai:gpt-5.5":{"base":{"input":"1","output":"1","cache_write_5m":"1","cache_write_1h":"1","cache_read":"1"}}}}).to_string()).unwrap();
+        env.script(vec![(
+            LEAD,
+            lead_delegates(&brief(&["a.txt"], &[CHECK], false)),
+        )]);
+        env.script_openai(openai_sidekick(&[("a.txt", "broken", "fixed")]));
+        let out = run_with_openai(&env, "in-place", flags);
+        assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+        let result = json_out(&out.stdout);
+        assert!(
+            result["fusor"]["profile"]
+                .as_str()
+                .unwrap()
+                .ends_with(level),
+            "{result}"
+        );
+        let requests = env.openai_requests();
+        assert!(!requests.is_empty());
+        for req in requests {
+            assert_eq!(body(&req)["reasoning"]["effort"], side);
+        }
+        for req in env.requests() {
+            assert_eq!(body(&req)["output_config"]["effort"], lead);
+        }
+        let err = stderr(&out);
+        if level == "max" {
+            assert!(
+                err.contains("pairEffort low comes from .fusor/settings.local.json")
+                    && err.contains("profile.level max comes from .fusor/settings.json"),
+                "{err}"
+            );
+            assert!(
+                err.contains("Lead      Opus 5.5") && err.contains("Sidekick  GPT-6 Luna"),
+                "{err}"
+            );
+        }
     }
 }

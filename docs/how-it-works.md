@@ -140,8 +140,10 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
 - **Permissions.** Every tool call, the lead's or a sidekick's, passes a permission check.
   Switch the mode with `/permissions` or <kbd>Shift+Tab</kbd>. In a chat, a sidekick's
   requests for approval come to you, as the lead's do.
-- **Where your code is sent.** `fusor setup` prints where code will be sent, `/status`
-  shows it, and `/model` asks before it sends the conversation somewhere new.
+- **Where your code is sent.** A trusted repository can choose a different provider
+  or OpenRouter vendor without asking. Check both models and who pays in the
+  opening chat or on stderr in `-p`. `/status` shows where code goes, and `/model`
+  asks before it sends the conversation somewhere new.
 - **Landings.** In a chat, accepted work lands in your tree as soon as it merges, unless
   something holds it. Only some flags hold a landing: a change to a protected file such as
   a CI workflow or a test, a removed test, a symlink, a mode change, a secret in a file's
@@ -203,19 +205,24 @@ The keys you have decide the default pair:
 | OpenRouter, without both direct keys | Claude Opus 5.5, through OpenRouter | GPT-6 Luna, through OpenRouter |
 | Anthropic only | Claude Opus 5.5 | Claude Haiku 5.5 |
 
-When a key the launch needs is missing, a chat started at a terminal asks for it and
-saves it to `~/.fusor/credentials.json`.
+If a [repository model](setup.md#repository-settings) needs a missing key, Fusor
+tries your personal choice for that role, or the default if you have none.
+When the launch still needs a key, chat can ask for it and save it to
+`~/.fusor/credentials.json`.
 
 To choose your own:
 
-- In a new chat with no saved pair, Fusor offers the pairs your keys can run, with their
-  list prices and where each sends code. The one you pick is saved to `lead.model` and
+- In a new chat with no saved pair, Fusor can [offer defaults](setup.md#choosing-default-models)
+  with their list prices and where each sends code. The one you pick is saved to `lead.model` and
   `sidekick.model` in `~/.fusor/settings.json`. **Not now** saves nothing, and Fusor asks
   again next time.
 - `fusor setup` tests your keys and saves the recommended pair to the same settings. It
   keeps a saved model that can still run. A role with nothing saved, or with a model that
   cannot run, gets the recommended model. Setup asks first if that would send code
   somewhere new.
+- In a trusted repository, `.fusor/settings.local.json` overrides the shared
+  `.fusor/settings.json`. Either file can override your personal choice for one or
+  both roles. Use `"sidekick": {"model": "none"}` to run the lead alone.
 - `--model` and `--sidekick-model` choose the lead and sidekick for one session by
   [short name or full ID](setup.md#model-names). With OpenAI access, for example,
   `fusor --model sol --sidekick-model luna` pairs GPT-6.2 Sol with GPT-6 Luna.
@@ -224,7 +231,7 @@ To choose your own:
 - `--no-delegate` runs the lead alone.
 
 Each pair gets a profile. Fusor has built-in profiles for the three default pairs and a
-generic profile for any other pair. A profile sets each model's reasoning effort, the
+generic profile for any other pair. A profile sets each model's default effort, the
 delegation limits and the routing rules for two levels:
 
 - **standard**, the default: both models at medium effort.
@@ -234,7 +241,9 @@ delegation limits and the routing rules for two levels:
   and five lead decisions, and its budget cap rises to $20 and 10,800 seconds.
 
 Every pair gets the same instructions today. The profiles differ only in the sidekick's
-effort at the max level.
+effort at the max level. You can [set effort](setup.md#effort-and-level) for both
+models with `pairEffort` or just the lead with `effortLevel` or `--effort` without
+changing the level.
 
 Only the Anthropic path has run against a live key so far. A ChatGPT sign-in and one plan
 request have run against the live service, but no whole session on a plan has. The OpenAI

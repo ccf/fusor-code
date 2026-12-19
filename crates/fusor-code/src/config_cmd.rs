@@ -100,44 +100,45 @@ pub fn run(as_json: bool) -> u8 {
     let keys = headless::provider_keys(&launch.env, &headless::stored_keys(&paths.fusor_dir));
     // As at launch, a folder's `model` leads only when it has a price.
     let prices = stats::prices(&paths.fusor_dir);
-    let chosen = headless::choose_models(
-        None,
-        None,
-        false,
-        &settings,
-        &launch.env,
-        &keys.available(),
-        &|m| headless::has_price(&prices, m),
-    );
-    let folder_model = chosen.as_ref().ok().and_then(|m| m.folder_model);
-    let folder_cost = folder_cost_settings(&settings, false, false, folder_model);
-    let (lead, model_error, refused_model) = match chosen {
-        Ok(models) => (Some(models.lead), None, models.refused_model),
-        Err(e) => (
-            None,
-            Some(e.to_string()),
-            // No lead to compare with.
-            headless::unused_folder_model(None, &settings),
-        ),
-    };
-    if let Some(file) = refused_model {
-        report.refused_repo_keys.push(KeyRef {
-            file: root.join(file),
-            pointer: "/model".into(),
-        });
+    let available = keys.available();
+    let mut skipped = headless::Skipped::default();
+    let chosen = headless::ModelChoices {
+        flags: (None, None),
+        settings: &settings,
+        env: &launch.env,
+        available: &available,
     }
-    // An unsupported model mode is listed with the unsupported keys, at the `model` key.
+    .choose_models(
+        false,
+        Some(&|m| crate::launch_plan::check_candidate(m, &prices, &available)),
+        &mut skipped,
+    );
+    let mut folder_cost = folder_cost_settings(&settings, false, false, true);
+    if let Some(setting) = settings.lead_choice().filter(|s| s.scope.is_repo()) {
+        if skipped.lead.is_some() {
+            report.refused_repo_keys.push(KeyRef {
+                file: setting.file.into(),
+                pointer: setting.pointer.into(),
+            });
+        } else if let Some(file) = setting.scope.folder_file() {
+            let key = if setting.pointer == "/model" {
+                "model"
+            } else {
+                "lead.model"
+            };
+            folder_cost.insert(0, (key, setting.value.into(), file));
+        }
+    }
+    let (lead, model_error, source) = match chosen {
+        Ok(models) => (Some(models.lead), None, models.lead_source),
+        Err(e) => (None, Some(e.to_string()), headless::ModelSource::Default),
+    };
     let unsupported_model = lead
         .as_ref()
         .and_then(|l| l.unsupported.as_ref())
         .map(|note| {
-            let source = if refused_model.is_some() {
-                settings.own_model_source()
-            } else {
-                settings.model_source()
-            };
             (
-                source.map(Path::to_path_buf).unwrap_or_default(),
+                source.file().map(Path::to_path_buf).unwrap_or_default(),
                 note.clone(),
             )
         });
@@ -246,8 +247,7 @@ pub fn report_text(report: &ParseReport, invalid_rules: &[RuleError]) -> String 
     keys(&mut out, "Not supported yet (ignored)", &report.unsupported);
     keys(
         &mut out,
-        "Refused in repo files (a folder cannot set endpoints, keys or commands, choose where \
-         code is sent, or loosen your permission mode)",
+        "Refused in repo files (a folder cannot set endpoints, keys or commands, or loosen your permission mode)",
         &report.refused_repo_keys,
     );
     keys(&mut out, "Unknown keys (ignored)", &report.unknown_keys);

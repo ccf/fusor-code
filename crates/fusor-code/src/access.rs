@@ -251,6 +251,13 @@ impl Selection {
         });
     }
 
+    /// Distinguish a known omission from a failed list check. Neither
+    /// allows a role on the selected plan to use a spare key.
+    pub fn plan_omits(&self, model: &ModelRef) -> bool {
+        self.uses_plan(model.provider)
+            && matches!(&self.models, Some(Ok((ids, scanner))) if safe_slug(&model.model, scanner) && !ids.contains(&model.model))
+    }
+
     pub fn check_role(&self, role: &str, model: &ModelRef) -> Result<(), String> {
         if !self.uses_plan(model.provider) {
             return Ok(());

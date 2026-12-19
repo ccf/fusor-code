@@ -5,6 +5,8 @@
 fusor: trusting <<REPO>> and everything below it for this run only
 fusor: sending code to anthropic (lead claude-opus-5-5), openai (sidekick gpt-6-luna)
 fusor: preparing a private copy of the repository for delegation; the first time can take a minute on a large repository
+fusor: Lead      Opus 5.5    --model           Anthropic API key
+fusor: Sidekick  GPT-6 Luna  --sidekick-model  OpenAI API key
 fusor: cost $0.0005716: lead anthropic:claude-opus-5-5 $0.00056, sidekick openai:gpt-6-luna $0.0000116; prices as of 2026-11-11
 
 --- anthropic ---
@@ -43,7 +45,7 @@ fusor: cost $0.0005716: lead anthropic:claude-opus-5-5 $0.00056, sidekick openai
 {"seq":6,"ts":"<<TIME>>","schema":2,"event":{"type":"session_ended","outcome":"reported"}}
 
 --- journal ---
-{"seq":0,"ts":"<<TIME>>","schema":2,"entry":{"type":"session_init","repo":"<<REPO>>","harness_repo":"<<HOME_REAL>>/.fusor/repos/<<REPO_HASH>>.git","integration_ref":"refs/fusor/integration/<<LEAD>>","base":"<<BASE>>","branch":{"branch":"refs/heads/main"},"attended":false,"land":"in_place","approve_exec_config":false,"policy_hashes":{"<<MANAGED>>/managed-settings.json":"absent","<<REPO>>/.claude/settings.json":"absent","<<REPO>>/.claude/settings.local.json":"absent","<<REPO>>/.fusor/settings.json":"absent","<<HOME>>/.claude/settings.json":"absent","<<HOME>>/.fusor/settings.json":"<<SETTINGS_HASH>>","<<HOME>>/.fusor/trust.json":"absent"}}}
+{"seq":0,"ts":"<<TIME>>","schema":2,"entry":{"type":"session_init","repo":"<<REPO>>","harness_repo":"<<HOME_REAL>>/.fusor/repos/<<REPO_HASH>>.git","integration_ref":"refs/fusor/integration/<<LEAD>>","base":"<<BASE>>","branch":{"branch":"refs/heads/main"},"attended":false,"land":"in_place","approve_exec_config":false,"policy_hashes":{"<<MANAGED>>/managed-settings.json":"absent","<<REPO>>/.claude/settings.json":"absent","<<REPO>>/.claude/settings.local.json":"absent","<<REPO>>/.fusor/settings.json":"absent","<<REPO>>/.fusor/settings.local.json":"absent","<<HOME>>/.claude/settings.json":"absent","<<HOME>>/.fusor/settings.json":"<<SETTINGS_HASH>>","<<HOME>>/.fusor/trust.json":"absent"}}}
 {"seq":1,"ts":"<<TIME>>","schema":2,"entry":{"type":"human_message","text":"Read the greeting"}}
 {"seq":2,"ts":"<<TIME>>","schema":2,"entry":{"type":"plan","entry":{"op":"add","step":"s1","text":"Read the greeting","security_sensitive":false,"lead_owned":false}}}
 {"seq":3,"ts":"<<TIME>>","schema":2,"entry":{"type":"snapshot","commit":"<<SNAPSHOT>>","synced_tree":"853694aae8816094a0d875fee7ea26278dbf5d0f","ungated_commit":null}}

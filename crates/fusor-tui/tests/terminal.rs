@@ -697,7 +697,7 @@ fn a_terminal_made_shorter_than_the_open_picker_keeps_none_of_it_after_it_closes
             rig.see(READY);
             let history = rig.screen_with_history();
             let case = format!("{rows} rows, filter {filter}");
-            for text in ["Select lead", "/son", "Anthropic", "esc close"] {
+            for text in ["Select lead", "/son", "▾ Anthropic", "esc close"] {
                 assert!(!history.contains(text), "{case}: {text}\n{history}");
             }
             for line in answer.lines().chain(["› start"]) {
@@ -805,7 +805,7 @@ fn a_key_typed_during_the_banner_is_not_lost() {
 
 #[test]
 fn a_resize_during_the_banner_leaves_one_resting_copy() {
-    for (cols, rows) in [(80, 24), (120, 24), (100, 25), (100, 17), (40, 24)] {
+    for (cols, rows) in [(80, 24), (120, 24), (100, 25), (100, 20), (40, 24)] {
         let mut rig = animating_banner();
         rig.resize(cols, rows);
         rig.see(READY);
@@ -826,8 +826,9 @@ fn a_resize_during_the_banner_leaves_one_resting_copy() {
 
 #[test]
 fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
-    // Leave seven or four banner rows above the ten-row live region.
-    for (height, tag_row) in [(17, 3), (14, 0)] {
+    // Leave seven or four banner rows above the separator, the two model
+    // rows and the ten-row live region.
+    for (height, tag_row) in [(20, 3), (17, 0)] {
         let mut rig = animating_banner();
         // Shrink after the sides meet so a second copy is detectable in scrollback.
         rig.see(LAST_LINE);
@@ -840,7 +841,7 @@ fn a_height_shrink_during_the_banner_does_not_duplicate_it() {
         }
         let screen = rig.screen();
         let rows = screen.lines().map(str::trim_end).collect::<Vec<_>>();
-        if height == 17 {
+        if height == 20 {
             assert_eq!(rows[1].trim(), LAST_LINE);
         } else {
             assert!(!screen.contains(LAST_LINE));
@@ -2022,7 +2023,7 @@ fn a_picker_closed_over_a_full_screen_leaves_at_most_4_blank_rows_in_tmux() {
 /// Nothing of the closed picker, and one copy of everything else, in the pane and its history.
 fn assert_one_copy_in_tmux(rig: &Rig, case: &str) {
     let history = rig.pane_history();
-    for text in ["Select lead", "Anthropic", "Sonnet 5.5", "esc close"] {
+    for text in ["Select lead", "▾ Anthropic", "Sonnet 5.5", "esc close"] {
         assert!(!history.contains(text), "{case}: {text}\n{history}");
     }
     for line in long_reply().lines().chain(["› start", READY]) {
@@ -2614,6 +2615,20 @@ impl Rig {
             .map(|row| row.trim_end_matches(' '))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Column widths depend on both models and their sources. Check each
+    /// choice on its own row of the opening chat, after the terminal clear.
+    fn assert_launch_row(&self, expected: &str) {
+        let screen = self.screen();
+        assert_eq!(
+            screen
+                .lines()
+                .filter(|line| line.split_whitespace().eq(expected.split_whitespace()))
+                .count(),
+            1,
+            "expected one row matching {expected:?} in\n{screen}"
+        );
     }
 
     fn working_spark(&self) -> char {

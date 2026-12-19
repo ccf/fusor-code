@@ -368,10 +368,11 @@ fn acceptance_files_appear_only_after_the_agent_exits() {
 
 /// The permissions hash as evals/README.md defines it: each part's label and newline, then
 /// `absent` and a newline, or the byte length, a newline, the bytes and a newline.
-fn permissions_hash(profile: &[u8], repo: [Option<&[u8]>; 3]) -> String {
+fn permissions_hash(profile: &[u8], repo: [Option<&[u8]>; 4]) -> String {
     let mut h = Sha256::new();
     let labels = [
         "profile",
+        ".fusor/settings.local.json",
         ".claude/settings.local.json",
         ".fusor/settings.json",
         ".claude/settings.json",
@@ -397,7 +398,7 @@ fn permission_profile_hash_is_recorded() {
     h.run(&[], &[]);
 
     let bytes = fs::read(h.path("profile.json")).unwrap();
-    let want = permissions_hash(&bytes, [None, None, None]);
+    let want = permissions_hash(&bytes, [None; 4]);
     assert_eq!(h.rows()[0]["permissions_sha256"], want);
     // The agent's user-level settings are the profile, byte for byte.
     assert_eq!(fs::read(h.record().join("settings.json")).unwrap(), bytes);
@@ -414,14 +415,16 @@ fn permissions_hash_covers_the_task_repos_project_settings() {
     let sha = git(repo.path(), &["rev-parse", "HEAD"]);
     let mut task = local_task("t1", repo.path(), &sha, &["true"]);
     // Setup may write settings too: the hash is taken after it, as the agent starts.
-    task["setup"] = json!(["mkdir -p .fusor && printf '{}' > .fusor/settings.json"]);
+    task["setup"] = json!([
+        "mkdir -p .fusor && printf '{}' > .fusor/settings.json && printf '{ }' > .fusor/settings.local.json"
+    ]);
     let h = Harness::new(&[task]);
     h.run(&[], &[]);
 
     let bytes = fs::read(h.path("profile.json")).unwrap();
-    let want = permissions_hash(&bytes, [None, Some(b"{}"), Some(project)]);
+    let want = permissions_hash(&bytes, [Some(b"{ }"), None, Some(b"{}"), Some(project)]);
     assert_eq!(h.rows()[0]["permissions_sha256"], want);
-    assert_ne!(want, permissions_hash(&bytes, [None, None, None]));
+    assert_ne!(want, permissions_hash(&bytes, [None; 4]));
 }
 
 #[test]
