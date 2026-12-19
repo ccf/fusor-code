@@ -64,7 +64,7 @@ impl LoginArgs {
             .await
     }
 
-    pub(super) async fn sign_in_with(
+    async fn sign_in_with(
         &self,
         command: &LoginContext<'_>,
         client: IssuerClient,
@@ -386,6 +386,35 @@ mod tests {
 
     use super::*;
     use crate::chatgpt::fake::{Browser, FakeIssuer, browse};
+
+    impl LoginArgs {
+        // With a loopback issuer, the real issuer and opener future is never polled.
+        pub(crate) async fn with_test_issuer(
+            &self,
+            command: &LoginContext<'_>,
+            issuer: Option<login::tests::TestIssuer<'_>>,
+            real: impl Future<Output = Result<LoginSuccess, Outcome>>,
+        ) -> Result<LoginSuccess, Outcome> {
+            let Some(issuer) = issuer else {
+                return real.await;
+            };
+            self.sign_in_with(
+                command,
+                issuer.client,
+                true,
+                |warning, url, flag| {
+                    assert!(warning.is_none() && !flag);
+                    issuer.page.send(url.to_owned()).is_ok()
+                },
+                async |lines| {
+                    login::tests::check_account(lines);
+                    *issuer.asked = true;
+                    true
+                },
+            )
+            .await
+        }
+    }
 
     const SUCCESS: &str = "Signed in with ChatGPT.";
     const NOTICE: &str = "Fusor uses your plan's allowance, and your credits if you allowed that in ChatGPT. Set a limit at https://chatgpt.com/settings/usage.";

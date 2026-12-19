@@ -530,7 +530,7 @@ fn the_start_screen_waits_for_a_visible_fresh_choice() {
     let home = signin_home(json!({}));
     let dir = home.path().join(".fusor");
     let cmd = CommandBuilder::new(fusor());
-    let env = [SIGNIN, DISPLAY, ("FUSOR_RIG_HOLD_BEFORE_START_MS", "600")];
+    let env = [SIGNIN, DISPLAY, ("FUSOR_RIG_HOLD_BEFORE_START", "1")];
     let (mut rig, restored, _tty) = held_open(home, cmd, &[], &env, TRUST_FOOTER);
     let waiting = "keys active in a moment";
     rig.wait_for("trust ready", |r| !r.screen().contains(waiting));
@@ -620,6 +620,21 @@ fn cancelling_start_leaves_only_the_trust_answer() {
     }
 }
 
+fn save_for_repair(dir: &Path, ended: bool) -> String {
+    save_rig_sign_in(dir);
+    let auth = dir.join("chatgpt-auth.json");
+    let mut record: Value = serde_json::from_slice(&fs::read(&auth).unwrap()).unwrap();
+    if ended {
+        record["state"] = json!("ended");
+        record["tokens"] = Value::Null;
+    } else {
+        record["plan_usage"] = json!(false);
+    }
+    let before = record.to_string();
+    fs::write(auth, &before).unwrap();
+    before
+}
+
 #[test]
 fn a_sign_in_needing_repair_explains_why_and_quit_keeps_it() {
     for (ended, reason) in [
@@ -631,17 +646,8 @@ fn a_sign_in_needing_repair_explains_why_and_quit_keeps_it() {
     ] {
         let home = signin_home(json!({}));
         let dir = home.path().join(".fusor");
-        save_rig_sign_in(&dir);
         let auth = dir.join("chatgpt-auth.json");
-        let mut record: Value = serde_json::from_slice(&fs::read(&auth).unwrap()).unwrap();
-        if ended {
-            record["state"] = json!("ended");
-            record["tokens"] = Value::Null;
-        } else {
-            record["plan_usage"] = json!(false);
-        }
-        let before = record.to_string();
-        fs::write(&auth, &before).unwrap();
+        let before = save_for_repair(&dir, ended);
         let project = home.path().join("project");
         let mut rig = Rig::bare_fresh(
             home,
@@ -659,6 +665,83 @@ fn a_sign_in_needing_repair_explains_why_and_quit_keeps_it() {
         assert_eq!(fs::read_to_string(auth).unwrap(), before);
         assert!(!dir.join("sessions").exists());
     }
+}
+
+// A cooked Enter can become Ctrl+J in the composer. Type a fresh draft
+// behind any queued bytes and check both the first line and the session log.
+fn check_empty_chat(rig: &mut Rig) {
+    use fusor_protocol::LogEvent;
+
+    rig.see(READY);
+    rig.send("still editing");
+    rig.see("still editing");
+    let screen = rig.trimmed_screen();
+    assert!(screen.contains("› still editing"), "{screen}");
+    rig.send("\x03");
+    let store = fusor_store::SessionStore::open(&rig.home.path().join(".fusor")).unwrap();
+    let id = store.latest_lead().unwrap().unwrap();
+    for entry in store.read_log(&id).unwrap() {
+        assert!(
+            !matches!(
+                entry.event,
+                LogEvent::HistoryMessage { typed: Some(_), .. }
+                    | LogEvent::ModelTurn { .. }
+                    | LogEvent::ProviderError { .. }
+            ),
+            "{entry:?}"
+        );
+    }
+}
+
+#[test]
+fn typing_while_a_returning_account_signs_in_never_reaches_chat() {
+    let home = signin_home(json!({"lead":{"model":"openai:gpt-6-luna"}}));
+    save_for_repair(&home.path().join(".fusor"), true);
+    let project = home.path().join("project");
+    let env = [
+        ("FUSOR_RIG_SIGNIN", "returning"),
+        ("FUSOR_RIG_HOLD_AFTER_PAGE", "1"),
+        DISPLAY,
+        NO_PAUSE,
+    ];
+    let mut rig = Rig::bare_fresh(home, &project, &[], &env, TRUST_FOOTER);
+    yes(&mut rig);
+    rig.see("Your ChatGPT sign-in ended.");
+    rig.see(START_MARK);
+    rig.send("\r");
+    rig.see("[rig after page]");
+    one_attempt(&rig);
+    rig.send("y\r");
+    check_empty_chat(&mut rig);
+    rig.quit();
+    assert!(rig.output.contains(SIGNED_IN));
+    assert!(!rig.output.contains("account?") && !rig.output.contains("plan reply"));
+}
+
+#[test]
+fn typing_while_signing_in_is_visible_before_the_account_question() {
+    let home = signin_home(json!({}));
+    let project = home.path().join("project");
+    let env = [
+        SIGNIN,
+        DISPLAY,
+        NO_PAUSE,
+        ("FUSOR_RIG_HOLD_AFTER_PAGE", "1"),
+    ];
+    let mut rig = Rig::bare_fresh(home, &project, &[], &env, TRUST_FOOTER);
+    yes(&mut rig);
+    rig.see(START_MARK);
+    rig.send("\r");
+    rig.see("[rig after page]");
+    rig.send("visible while waiting\r");
+    rig.see(ACCOUNT);
+    let screen = rig.trimmed_screen();
+    let (before, _) = screen.split_once("Is this your account?").unwrap();
+    assert!(before.contains("visible while waiting"), "{screen}");
+    assert!(!screen.contains('❯'), "{screen}");
+    rig.send("\x1b");
+    rig.wait_for_exit(1);
+    assert!(!rig.home.path().join(".fusor/chatgpt-auth.json").exists());
 }
 
 #[test]
@@ -1179,8 +1262,8 @@ fn early_typing(trust: bool) {
     let mut env = vec![
         NO_PAUSE,
         ("FUSOR_RIG_ASK_BURST_MS", "0"),
-        ("FUSOR_RIG_HOLD_BEFORE_START_MS", "600"),
-        ("FUSOR_RIG_HOLD_BEFORE_KEYS_MS", "600"),
+        ("FUSOR_RIG_HOLD_BEFORE_START", "1"),
+        ("FUSOR_RIG_HOLD_BEFORE_KEYS", "1"),
     ];
     if trust {
         env.push(SIGNIN);
@@ -1354,9 +1437,27 @@ fn missing_lead_with(
 }
 
 #[test]
+fn typing_during_the_last_key_check_never_reaches_chat() {
+    let (anthropic, openai) = (mock(false), mock(true));
+    let (mut rig, restored, tty) = missing_lead_with(&anthropic, &openai, &[]);
+    answer(&mut rig, "2", "❯ 2. Enter an OpenAI key");
+    rig.see("OpenAI API key (Enter to skip):");
+    rig.send("sk-FAKE-for-luna\r");
+    assert!(openai.request().contains("Bearer sk-FAKE-for-luna"));
+    rig.send("sk-FAKE-during-check\r");
+    assert!(fusor_tools::poll_input(&tty, Duration::from_secs(5)).unwrap());
+    openai.release.send(()).unwrap();
+    check_empty_chat(&mut rig);
+    leave_chat(&mut rig);
+    assert!(restored(&rig));
+    assert!(!rig.output.contains("sk-FAKE"), "{}", rig.output);
+    assert!(anthropic.got_nothing() && openai.got_nothing());
+}
+
+#[test]
 fn a_key_typed_before_the_key_rows_prompt_is_never_shown() {
     let (anthropic, others) = (mock(false), mock(false));
-    let env = [("FUSOR_RIG_HOLD_BEFORE_KEYS_MS", "600")];
+    let env = [("FUSOR_RIG_HOLD_BEFORE_KEYS", "1")];
     let (mut rig, restored, _tty) = missing_lead_with(&anthropic, &others, &env);
     rig.send("2");
     rig.see("❯ 2. Enter an OpenAI key");

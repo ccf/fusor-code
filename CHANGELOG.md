@@ -13,6 +13,7 @@ Entries are written for people who use Fusor or script against it.
   key, or confirms your sign-in, then continues to model choices and chat in
   the same terminal. A plan alone lets you run GPT-6 Luna solo. You can
   also add an Anthropic key there and save a pair.
+- Fusor discards typing during a key check or sign-in so it never reaches the chat.
 - Opening the session store upgrades it to schema 4, even before the first
   compaction. Versions 0.1.0 through 0.4.0 refuse a schema 4 store. Close
   older copies before upgrading. Existing logs, journals and blobs stay as written.

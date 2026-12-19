@@ -762,7 +762,7 @@ mod tests {
             &self,
             before: Option<Record>,
             after: Option<Record>,
-            scope: &str,
+            scope: Option<&str>,
         ) -> Result<launch::Launch, u8> {
             use crate::chatgpt::fake::{Browser, browse};
 
@@ -784,12 +784,12 @@ mod tests {
                 // Keep the default port free for parallel tests.
                 args.port = Some(0);
                 let (send, page) = tokio::sync::oneshot::channel();
-                let show = |warning: Option<&str>, url: &str, flag: bool| {
-                    assert!(warning.is_none() && !flag && url.starts_with(&fake.uri()));
-                    send.send(url.to_owned()).is_ok()
-                };
                 let callback = async {
-                    let page = page.await.unwrap();
+                    let page: String = page.await.unwrap();
+                    assert!(page.starts_with(&fake.uri()));
+                    let Some(scope) = scope else {
+                        return browse(&page, Browser::Deny("access_denied")).await;
+                    };
                     let query = url::Url::parse(&page).unwrap();
                     let params = query
                         .query_pairs()
@@ -812,43 +812,52 @@ mod tests {
                     .await;
                 };
                 let mut asked = false;
-                let login = args.sign_in_with(ctx, fake.client(), true, show, async |lines| {
-                    crate::login::tests::check_account(lines);
-                    asked = true;
-                    true
-                });
-                let success = tokio::join!(login, callback).0.unwrap();
-                assert_eq!(asked, first);
-                crate::login::report_start(&success.message(), success.plan_usage)?;
+                let issuer = crate::login::tests::TestIssuer {
+                    client: fake.client(),
+                    page: send,
+                    asked: &mut asked,
+                };
+                let mut input = fusor_tui::Input::default();
+                let login = crate::login::at_start(args, ctx, &mut input, Some(issuer));
+                let result = tokio::join!(login, callback).0;
+                assert_eq!(asked, first && scope.is_some());
+                let grant = result?;
                 self.r.rotated();
                 if let Some(change) = &after {
                     self.r.write(change);
                 }
-                Ok((success._sub, success._store))
+                Ok(grant)
             })
             .await
         }
     }
 
+    // The terminal rig combines the two streams. Capture them separately in
+    // the local issuer tests, using the test binary with only this test active.
+    fn first_output() -> Option<(String, String)> {
+        const CHILD: &str = "FUSOR_TEST_FIRST_SIGNIN";
+        if std::env::var_os(CHILD).is_some() {
+            return None;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{text}{err}");
+        Some((text, err))
+    }
+
     #[tokio::test]
     async fn a_first_sign_in_reselects_before_opening_the_plan() {
         use access::SignIn::{Ended, Missing, SignedIn};
-        // The terminal rig combines the two streams. Capture them separately
-        // here, across two uncapped launches and one capped repair.
-        const CHILD: &str = "FUSOR_TEST_FIRST_SIGNIN";
-        if std::env::var_os(CHILD).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    std::thread::current().name().unwrap(),
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let err = String::from_utf8(out.stderr).unwrap();
-            let text = String::from_utf8(out.stdout).unwrap();
-            assert!(out.status.success(), "{text}{err}");
+        if let Some((text, err)) = first_output() {
             assert_eq!(text.matches(&format!("{SIGNED_IN}\n{USAGE}\n")).count(), 3);
             assert!(!text.contains(BUDGET) && !text.contains("Run fusor to start."));
             assert_eq!(
@@ -877,7 +886,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            let run = b.first(before, None, PLAN_SCOPE).await.unwrap();
+            let run = b.first(before, None, Some(PLAN_SCOPE)).await.unwrap();
             assert_eq!(*b.snapshots.lock().unwrap(), [state, SignedIn]);
             let opened = b.opened.lock().unwrap().take().unwrap();
             assert!(Arc::ptr_eq(&run.deps.provider, &opened.provider));
@@ -907,8 +916,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_first_grant_without_plan_usage_stops_before_model_selection() {
+        const END: &str = "end of launch";
+        if let Some((text, err)) = first_output() {
+            let output = text.split_once(END).unwrap().0;
+            assert_eq!(
+                output.lines().last(),
+                Some("Your plan does not grant usage to this app. Run fusor login --reconsent.")
+            );
+            assert!(output.contains(SIGNED_IN) && !output.contains(USAGE));
+            for stream in [output, &err] {
+                assert!(
+                    !stream.contains("OpenAI access changed during sign-in"),
+                    "{stream}"
+                );
+            }
+            return;
+        }
         let b = Local::new().await;
-        assert_eq!(b.first(None, None, "openid").await.err(), Some(2));
+        assert_eq!(b.first(None, None, Some("openid")).await.err(), Some(2));
+        println!("{END}");
         let saved = b.r.record();
         assert!(saved.state == State::SignedIn && !saved.plan_usage && saved.tokens.is_some());
         assert!(b.opened.lock().unwrap().is_none());
@@ -917,10 +943,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_denied_first_sign_in_reports_the_failure_and_stops() {
+        if let Some((text, err)) = first_output() {
+            assert_eq!(
+                err.lines().last(),
+                Some("fusor: ChatGPT sign-in was denied (access_denied)")
+            );
+            no_notice(&text);
+            no_notice(&err);
+            return;
+        }
+        let b = Local::new().await;
+        assert_eq!(b.first(None, None, None).await.err(), Some(1));
+        assert!(!store::path(b.r.dir.path()).exists());
+        assert!(b.opened.lock().unwrap().is_none());
+        assert!(b.responses.bodies().await.is_empty());
+        assert_eq!(
+            fs::read_dir(b.r.dir.path().join("sessions"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn a_grant_cannot_change_accounts_on_the_way_to_chat() {
         for change in [signed_out(), other_account(), without_plan()] {
             let b = Local::new().await;
-            assert_eq!(b.first(None, Some(change), PLAN_SCOPE).await.err(), Some(2));
+            assert_eq!(
+                b.first(None, Some(change), Some(PLAN_SCOPE)).await.err(),
+                Some(2)
+            );
             assert_eq!(b.snapshots.lock().unwrap().len(), 2);
             assert!(b.opened.lock().unwrap().is_none());
             assert!(b.responses.bodies().await.is_empty());
@@ -946,7 +999,7 @@ mod tests {
             if unlisted {
                 b.responses.models(json!({"data":[{"id":"other"}]})).await;
             }
-            assert_eq!(b.first(None, None, PLAN_SCOPE).await.err(), Some(2));
+            assert_eq!(b.first(None, None, Some(PLAN_SCOPE)).await.err(), Some(2));
             sent(&b.responses, &[ACCESS]).await;
             let opened = b.opened.lock().unwrap().take().unwrap();
             assert!(opened.source.0.tasks().closed);
@@ -2766,7 +2819,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
 
         // Every line outside this module that names it or reads the launch
         // field. A new one must be added here deliberately.
-        const MENTIONS: [(&str, &str); 6] = [
+        const MENTIONS: [(&str, &str); 7] = [
             (
                 "access.rs",
                 "let backend: Arc<dyn Backend> = Arc::new(crate::chatgpt::bridge::Bridge);",
@@ -2777,6 +2830,10 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                 "use crate::chatgpt::source::{DRAIN_WAIT, PlanSource, drain_plan};",
             ),
             ("launch.rs", "use crate::chatgpt::source::PlanSource;"),
+            (
+                "login.rs",
+                "pub client: crate::chatgpt::issuer::IssuerClient,",
+            ),
             (
                 "tui_cmd.rs",
                 ".map(|s| crate::chatgpt::source::plan_hooks(s, launch.openai_key.clone()));",
@@ -2863,6 +2920,14 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             "keys.get(ProviderId::OpenAi).is_some(),).map_err(|e|e.message(paths))}"
         )));
         let all = files.keys().map(|file| code(file)).collect::<String>();
+        // One definition and one caller of the in-process entry point.
+        // Count unqualified calls as well as calls through the login module.
+        assert_eq!(all.matches("at_start(").count(), 2);
+        assert!(launch.contains("login::at_start(args,ctx,self.input"));
+        let login = code("login.rs");
+        let (production, tests) = login.split_once("#[cfg(test)]pub(crate)modtests{").unwrap();
+        assert!(production.contains("fnat_start("));
+        assert!(tests.contains("pubclient:crate::chatgpt::issuer::IssuerClient,"));
         // LoginArgs can start a sign-in without naming the chatgpt module.
         assert_eq!(all.matches(".sign_in(").count(), 1);
         assert!(code("login.rs").contains(concat!(
@@ -2920,6 +2985,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
             .flat_map(str::split_whitespace)
             .collect();
         assert_eq!(auth.matches(".sign_in(").count(), 1);
+        assert_eq!(auth.matches("at_start(").count(), 0);
         assert!(auth.contains(concat!(
             "self.sign_in(&command,login::can_ask(),login::present_",
             "login_page,login::confirm,)"

@@ -234,13 +234,7 @@ impl Prompts for crate::prechat::Asker<'_> {
         let settings = settings.clone();
         // The rig waits here, where the launch question has ended and no prompt is up.
         #[cfg(all(feature = "test-rig", debug_assertions))]
-        if let Some(ms) = std::env::var("FUSOR_RIG_HOLD_BEFORE_KEYS_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-        {
-            eprintln!("[rig before keys]");
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-        }
+        crate::prechat::rig_wait("FUSOR_RIG_HOLD_BEFORE_KEYS", "before keys");
         // Echo stays off from here until `cooked` returns: at each prompt, during each
         // key's check and between one prompt and the next.
         if let Err(e) = self.pre.hide_typing() {

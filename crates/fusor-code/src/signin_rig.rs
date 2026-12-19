@@ -39,14 +39,36 @@ pub(crate) async fn register(
 
     let dir = &command.paths.fusor_dir;
     let path = dir.join("chatgpt-auth.json");
-    let success = match env::var("FUSOR_RIG_SIGNIN").as_deref() {
-        Ok("start") => true,
-        Ok("start-fail") => false,
+    let (success, returning) = match env::var("FUSOR_RIG_SIGNIN").as_deref() {
+        Ok("start") => (true, false),
+        Ok("start-fail") => (false, false),
+        Ok("returning") => (true, true),
         _ => return Err(exit::USAGE),
     };
-    if !start_home(dir)
-        || !matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    {
+    let record = serde_json::json!({
+        "version":1, "issuer":"https://auth.openai.com", "state":"signed_in",
+        "account":{"sub":SUB,"email":null}, "clients":{(SUB):"fake-client"},
+        "pending_client":null, "plan_usage":true, "notice_shown":false,
+        "tokens":{"access_token":"fake-access", "refresh_token":"fake-refresh",
+            "scope":"chatgpt.tokens.use.direct", "expires_at":"2099-01-01T00:00:00Z",
+            "earliest_refresh_at":"2099-01-01T00:00:00Z", "refresh_issued_at":"2026-01-01T00:00:00Z"}
+    });
+    // A new registration still requires an absent file. The only record
+    // the returning-account test can replace is its exact ended fixture.
+    let expected_file = || match fs::symlink_metadata(&path) {
+        Err(e) => !returning && e.kind() == std::io::ErrorKind::NotFound,
+        Ok(m) if returning && m.is_file() && m.len() <= 1024 => {
+            let mut ended = record.clone();
+            ended["state"] = "ended".into();
+            ended["tokens"] = serde_json::Value::Null;
+            fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|saved| saved == ended)
+        }
+        _ => false,
+    };
+    if !start_home(dir) || !expected_file() {
         return Err(exit::USAGE);
     }
     let store = SessionStore::open(dir).map_err(|_| exit::FAILED)?;
@@ -61,30 +83,32 @@ pub(crate) async fn register(
     }) {
         return Err(exit::FAILED);
     }
-    if !login::confirm_with(
-        vec!["Signed in to ChatGPT as a@example.test.".into()],
-        input,
-    )
-    .await
+    crate::prechat::rig_wait("FUSOR_RIG_HOLD_AFTER_PAGE", "after page");
+    if !returning
+        && !login::confirm_with(
+            vec!["Signed in to ChatGPT as a@example.test.".into()],
+            input,
+        )
+        .await
     {
         eprintln!("Not signed in. Nothing was stored.\nTokens revoked.");
         return Err(exit::FAILED);
     }
-    let record = serde_json::json!({
-        "version":1, "issuer":"https://auth.openai.com", "state":"signed_in",
-        "account":{"sub":SUB,"email":null}, "clients":{(SUB):"fake-client"},
-        "pending_client":null, "plan_usage":true, "notice_shown":false,
-        "tokens":{"access_token":"fake-access", "refresh_token":"fake-refresh",
-            "scope":"chatgpt.tokens.use.direct", "expires_at":"2099-01-01T00:00:00Z",
-            "earliest_refresh_at":"2099-01-01T00:00:00Z", "refresh_issued_at":"2026-01-01T00:00:00Z"}
-    });
-    let file = fs::File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|_| exit::FAILED)?;
-    serde_json::to_writer(file, &record).map_err(|_| exit::FAILED)?;
+    if returning {
+        if !expected_file() {
+            return Err(exit::USAGE);
+        }
+        crate::credentials::write_whole(&path, record.to_string().as_bytes(), 0o600)
+            .map_err(|_| exit::FAILED)?;
+    } else {
+        let file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| exit::FAILED)?;
+        serde_json::to_writer(file, &record).map_err(|_| exit::FAILED)?;
+    }
     login::report_start(
         &format!("{}\n{}", login::SIGNED_IN, crate::launch::PLAN_NOTICE),
         true,
@@ -113,7 +137,7 @@ pub(crate) fn install(inner: Arc<dyn Backend>) -> Arc<dyn Backend> {
     let scenario = match name.to_str() {
         Some("lead-limit") if home => Scenario::Lead,
         Some("sidekick-limit" | "cancelled-limit") if home => Scenario::Sidekick,
-        Some("start" | "start-fail") if home => Scenario::Start,
+        Some("start" | "start-fail" | "returning") if home => Scenario::Start,
         _ => {
             eprintln!("fusor: invalid FUSOR_RIG_SIGNIN or missing test home");
             std::process::exit(crate::exit::USAGE.into());

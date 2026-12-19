@@ -593,7 +593,18 @@ impl LaunchPrompts for Asker<'_> {
         args: login::LoginArgs,
         ctx: &login::LoginContext<'_>,
     ) -> Result<(String, SessionStore), u8> {
-        login::at_start(args, ctx, self.input).await
+        let result = login::at_start(
+            args,
+            ctx,
+            self.input,
+            #[cfg(test)]
+            None,
+        )
+        .await;
+        // A returning account can skip confirmation and go straight to
+        // chat. Discard anything typed while the browser was open.
+        self.pre.clear_input();
+        result
     }
 }
 
@@ -865,14 +876,7 @@ async fn assemble(
         use crate::launch_plan::{Start, start};
 
         #[cfg(all(feature = "test-rig", debug_assertions))]
-        if let Some(ms) = launch
-            .env
-            .get("FUSOR_RIG_HOLD_BEFORE_START_MS")
-            .and_then(|s| s.parse().ok())
-        {
-            eprintln!("[rig before start]");
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-        }
+        crate::prechat::rig_wait("FUSOR_RIG_HOLD_BEFORE_START", "before start");
         let (expected, saved) = match start(io, &launch, &settings, &selection).await? {
             Start::ChatGpt { reconsent } => {
                 let command = login::LoginContext {

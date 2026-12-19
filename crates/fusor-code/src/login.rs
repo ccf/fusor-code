@@ -55,20 +55,21 @@ pub(crate) async fn at_start(
     args: LoginArgs,
     command: &LoginContext<'_>,
     input: &mut Input,
+    #[cfg(test)] issuer: Option<tests::TestIssuer<'_>>,
 ) -> Result<(String, fusor_store::SessionStore), u8> {
     #[cfg(all(feature = "test-rig", debug_assertions))]
     if crate::signin_rig::scripted() {
         return crate::signin_rig::register(command, input).await;
     }
-    let success = args
-        .sign_in(command, can_ask(), present_login_page, async |lines| {
-            confirm_with(lines, input).await
-        })
-        .await
-        .map_err(|(code, text)| {
-            eprintln!("{text}");
-            code
-        })?;
+    let attempt = args.sign_in(command, can_ask(), present_login_page, async |lines| {
+        confirm_with(lines, input).await
+    });
+    #[cfg(test)]
+    let attempt = args.with_test_issuer(command, issuer, attempt);
+    let success = attempt.await.map_err(|(code, text)| {
+        eprintln!("{text}");
+        code
+    })?;
     report_start(&success.message(), success.plan_usage)?;
     Ok((success._sub, success._store))
 }
@@ -265,6 +266,12 @@ pub(crate) mod tests {
     use std::cell::Cell;
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStrExt;
+
+    pub(crate) struct TestIssuer<'a> {
+        pub client: crate::chatgpt::issuer::IssuerClient,
+        pub page: tokio::sync::oneshot::Sender<String>,
+        pub asked: &'a mut bool,
+    }
 
     const URL: &str = "https://example.test/?state=a&redirect_uri=http%3A%2F%2F127.0.0.1%3A8081%2Fauth%2Fcallback";
     const OPEN: &str = "Opening your browser. If it does not open, use this page:";
