@@ -388,6 +388,7 @@ async fn chat(
         cache_intent: launch.cache_intent,
         compact_at: launch.compact_at,
         auto_compact: launch.auto_compact,
+        compact_background: launch.compact_background,
         cache_note: launch.cache_note,
         delegation_off: launch.delegation.strip_prefix("off: ").map(str::to_owned),
         fresh_screen: pre.first_chat,

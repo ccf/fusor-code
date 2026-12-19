@@ -8,7 +8,24 @@ stats are read. If a price changed in between, their cost reflects the new
 price. A delegated run's cost, turn count (`num_turns`) and token usage include
 its sidekick sessions as well as the lead's.
 
-Summary requests count toward usage even if their summaries go unused.
+## Background compaction
+
+By default, the lead can send one extra request to summarise earlier messages
+while it works or waits for you. It uses the same model and access as the
+lead. The provider may read the earlier messages from cache. Using the summary
+changes the start of the next request, which can mean a new cache write.
+Concurrent requests can also hit a rate limit.
+
+You can be charged for a summary even if you switch models or quit before
+using it. On a ChatGPT plan the request uses allowance and may spend credits.
+Fusor reports plan tokens separately and cannot price them. Resuming a session
+keeps recorded charges and summaries already in use. A summary still in
+progress or waiting to be used is discarded.
+
+With a dollar limit, the lead waits until the threshold to start automatic
+compaction, even on a plan. To do the same in an uncapped session, set
+[`autoCompactBackgroundEnabled` to `false`](setup.md#automatic-compaction).
+
 `fusor stats` includes metered summary charges in the total and shows their
 share as `compaction_usd` in JSON. `compactions` counts installations.
 For linked attempts, `compactions_failed` counts failures and rejections.

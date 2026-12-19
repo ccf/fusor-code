@@ -1147,6 +1147,7 @@ async fn only_the_summary_attempts_link_to_their_compaction_starts() {
             ..cfg()
         },
     );
+    s.set_compact_background(false);
     let outcome = s.run("go".into(), CancellationToken::new()).await;
     assert_eq!(outcome, completed("done"));
     assert_eq!(b.fake.requests().len(), 5);
@@ -2828,6 +2829,7 @@ mod plan_access {
             },
         )
         .unwrap();
+        s.set_compact_background(false);
         assert_eq!(
             s.run("go".into(), CancellationToken::new()).await,
             completed("done")
@@ -3268,6 +3270,7 @@ mod plan_access {
         let mut config = cfg();
         config.compact_at = Some(100);
         let mut s = Session::new(deps, config).unwrap();
+        s.set_compact_background(false);
         held.answer_during(&mut s, key.clone()).await;
         assert_eq!(held.inner.requests().len(), 2);
         assert_eq!(key.requests().len(), 1);

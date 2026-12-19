@@ -9,7 +9,8 @@ use fusor_protocol::{ContentBlock, ErrorClass, Message, ProviderId, Role, StopRe
 use fusor_provider::Access;
 use fusor_provider::{ModelRequest, Provider, ProviderError, StreamEvent};
 use futures::stream::{self, BoxStream, StreamExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 /// One scripted response.
 #[derive(Debug, Clone, PartialEq)]
@@ -112,8 +113,15 @@ impl FakeProvider {
     }
     /// Records `req` and returns the next scripted response's stream events.
     fn events(&self, req: &ModelRequest) -> Result<Vec<Event>, ProviderError> {
-        lock(&self.requests).push(req.clone());
-        let next = lock(&self.script).pop_front().unwrap_or_else(|| {
+        let mut requests = lock(&self.requests);
+        requests.push(req.clone());
+        Self::next(&mut lock(&self.script))
+    }
+
+    fn next(
+        script: &mut VecDeque<Result<ScriptedTurn, ProviderError>>,
+    ) -> Result<Vec<Event>, ProviderError> {
+        let next = script.pop_front().unwrap_or_else(|| {
             Err(ProviderError {
                 class: ErrorClass::Invalid,
                 status: None,
@@ -145,11 +153,26 @@ type Event = Result<StreamEvent, ProviderError>;
 
 /// A [`FakeProvider`] whose every response stream stops after its first text delta (or, with
 /// no text, before its first event) until [`HeldProvider::release`] lets it go on: one release
-/// per request. For tests that look at a session while its answer is still streaming.
+/// per request. For overlapping requests, use [`HeldProvider::indexed`] and
+/// [`HeldProvider::release_at`] to control the streams independently.
 #[derive(Debug)]
 pub struct HeldProvider {
     inner: FakeProvider,
     gate: Arc<Semaphore>,
+    indexed: Option<Mutex<Indexed>>,
+    arrived: Notify,
+}
+
+#[derive(Debug)]
+struct Indexed {
+    summaries: VecDeque<Result<ScriptedTurn, ProviderError>>,
+    gates: Vec<Gate>,
+}
+
+#[derive(Debug)]
+struct Gate {
+    release: Arc<Semaphore>,
+    dropped: CancellationToken,
 }
 
 impl HeldProvider {
@@ -157,7 +180,64 @@ impl HeldProvider {
         Self {
             inner: FakeProvider::new(script),
             gate: Arc::new(Semaphore::new(0)),
+            indexed: None,
+            arrived: Notify::new(),
         }
+    }
+
+    /// Each request, including an error, waits for its own zero-based index.
+    /// Summary and ordinary replies are independent of their arrival order.
+    pub fn indexed(
+        ordinary: Vec<Result<ScriptedTurn, ProviderError>>,
+        summaries: Vec<Result<ScriptedTurn, ProviderError>>,
+    ) -> Self {
+        Self {
+            indexed: Some(Mutex::new(Indexed {
+                summaries: summaries.into(),
+                gates: vec![],
+            })),
+            ..Self::new(ordinary)
+        }
+    }
+
+    pub fn with_id(mut self, id: ProviderId) -> Self {
+        self.inner = self.inner.with_id(id);
+        self
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn on_plan(mut self) -> Self {
+        self.inner = self.inner.on_plan();
+        self
+    }
+
+    /// Wait for a particular request to reach the provider.
+    pub async fn wait_for(&self, index: usize) -> ModelRequest {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let next = self.arrived.notified();
+                if let Some(req) = lock(&self.inner.requests).get(index) {
+                    return req.clone();
+                }
+                next.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("request {index} never arrived"))
+    }
+
+    pub fn release_at(&self, index: usize) {
+        lock(self.indexed.as_ref().expect("indexed provider")).gates[index]
+            .release
+            .add_permits(1);
+    }
+
+    /// Observe the stream being dropped, even if it was never released.
+    pub async fn wait_dropped(&self, index: usize) {
+        let dropped = lock(self.indexed.as_ref().expect("indexed provider")).gates[index]
+            .dropped
+            .clone();
+        dropped.cancelled().await;
     }
 
     /// Lets one held stream, the oldest, go on to its end.
@@ -174,20 +254,49 @@ impl HeldProvider {
 #[async_trait]
 impl Provider for HeldProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::Anthropic
+        self.inner.id()
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn access(&self) -> Access {
+        self.inner.access()
     }
 
     async fn stream(
         &self,
         req: &ModelRequest,
     ) -> Result<BoxStream<'static, Result<StreamEvent, ProviderError>>, ProviderError> {
-        let mut rest = self.inner.events(req)?;
+        let (response, gate, dropped) = if let Some(indexed) = &self.indexed {
+            // Keep the gate, request index and script entry in the same order.
+            let mut state = lock(indexed);
+            let gate = Arc::new(Semaphore::new(0));
+            let dropped = CancellationToken::new();
+            state.gates.push(Gate {
+                release: gate.clone(),
+                dropped: dropped.clone(),
+            });
+            let response = if req.messages.last() == Some(&crate::compact::instruction()) {
+                lock(&self.inner.requests).push(req.clone());
+                FakeProvider::next(&mut state.summaries)
+            } else {
+                self.inner.events(req)
+            };
+            // In this mode even an error with usage must wait behind its gate.
+            (
+                Ok(response.unwrap_or_else(|e| vec![Err(e)])),
+                gate,
+                Some(dropped.drop_guard()),
+            )
+        } else {
+            (self.inner.events(req), self.gate.clone(), None)
+        };
+        self.arrived.notify_waiters();
+        let mut rest = response?;
         let split = rest
             .iter()
             .position(|e| matches!(e, Ok(StreamEvent::TextDelta(_))))
             .map_or(0, |i| i + 1);
         let first: Vec<Event> = rest.drain(..split).collect();
-        let gate = self.gate.clone();
         let hold = stream::once(async move {
             if let Ok(p) = gate.acquire().await {
                 p.forget();
@@ -197,6 +306,11 @@ impl Provider for HeldProvider {
         Ok(stream::iter(first)
             .chain(hold)
             .chain(stream::iter(rest))
+            // Keep the guard until the consumer drops the whole stream,
+            // including when cancellation wins before the gate is polled.
+            .inspect(move |_| {
+                let _ = &dropped;
+            })
             .boxed())
     }
 }

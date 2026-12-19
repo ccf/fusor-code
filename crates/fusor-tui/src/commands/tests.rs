@@ -711,6 +711,7 @@ async fn the_model_command_passes_the_new_models_threshold() {
         end("three"),
     ]));
     let mut l = launch_with_other(&e, fake.clone());
+    l.compact_background = false;
     l.compact_at = Arc::new(|m| (m.model == OTHER).then_some(5_000));
     let mut c = chat(l);
     c.send("first");

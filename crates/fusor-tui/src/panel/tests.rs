@@ -1176,6 +1176,7 @@ async fn delegating_with(
         cache_intent: Arc::new(|_| fusor_protocol::CacheIntent::Long),
         compact_at: Arc::new(|_| None),
         auto_compact: false,
+        compact_background: true,
         resume: resume.map(|_| crate::Resumed::default()),
         update_notice: None,
         version: "test",

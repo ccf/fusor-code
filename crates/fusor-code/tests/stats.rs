@@ -1873,10 +1873,27 @@ fn resume_interleaved(
     store: Arc<SessionStore>,
     id: &fusor_store::SessionId,
 ) -> (fusor_agent::Session, Arc<fusor_agent::FakeProvider>) {
-    use fusor_agent::{
-        CreatedSession, DenyAll, FakeProvider, LeadConfig, ScriptedTurn, Session, SessionDeps,
-        SpendMeter,
-    };
+    use fusor_agent::{FakeProvider, ScriptedTurn, Session};
+
+    let fake = Arc::new(FakeProvider::new(vec![Ok(ScriptedTurn {
+        message: Message {
+            role: Role::Assistant,
+            content: vec![],
+        },
+        stop: StopReason::EndTurn,
+        usage: Usage::default(),
+    })]));
+    let (deps, cfg) = resume_inputs(env, store, id, fake.clone());
+    (Session::resume(deps, cfg).unwrap(), fake)
+}
+
+fn resume_inputs(
+    env: &Env,
+    store: Arc<SessionStore>,
+    id: &fusor_store::SessionId,
+    provider: Arc<dyn fusor_provider::Provider>,
+) -> (fusor_agent::SessionDeps, fusor_agent::LeadConfig) {
+    use fusor_agent::{CreatedSession, DenyAll, LeadConfig, SessionDeps, SpendMeter};
     use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
     use fusor_provider::pricing::{BUILTIN_PRICES, load_price_table};
     use fusor_provider::retry::FakeClock;
@@ -1897,16 +1914,8 @@ fn resume_interleaved(
         delegation: false,
         compact_at: None,
     };
-    let fake = Arc::new(FakeProvider::new(vec![Ok(ScriptedTurn {
-        message: Message {
-            role: Role::Assistant,
-            content: vec![],
-        },
-        stop: StopReason::EndTurn,
-        usage: Usage::default(),
-    })]));
     let deps = SessionDeps {
-        provider: fake.clone(),
+        provider,
         tools: ToolRegistry::m0_default(),
         policy: Policy::new(
             PermissionMode::Default,
@@ -1941,7 +1950,7 @@ fn resume_interleaved(
         compactor: None,
         interrupt: None,
     };
-    (Session::resume(deps, cfg).unwrap(), fake)
+    (deps, cfg)
 }
 
 #[test]
@@ -2061,9 +2070,100 @@ fn interleaved_summary_rebuilds_by_id() {
 }
 
 #[test]
+fn stats_reads_a_live_threshold_join() {
+    use fusor_agent::{HeldProvider, LiveEvent, ScriptedTurn, Session, TurnOutcome};
+    use fusor_provider::retry::{Clock, FakeClock};
+    use tokio_util::sync::CancellationToken;
+
+    let env = Env::new();
+    let id = write_log(&env, |_| vec![]);
+    let store = Arc::new(SessionStore::open(&env.fusor_dir()).unwrap());
+    let response = |stop, input, block| {
+        Ok(ScriptedTurn {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![serde_json::from_value(block).unwrap()],
+            },
+            stop,
+            usage: Usage {
+                input,
+                output: 10,
+                ..Usage::default()
+            },
+        })
+    };
+    let call = json!({"type":"tool_use","id":"g","name":"Glob","input":{"pattern":"*"}});
+    let text = |s| json!({"type":"text","text":s});
+    let held = Arc::new(HeldProvider::indexed(
+        vec![
+            response(StopReason::ToolUse, 900_000, call),
+            response(StopReason::EndTurn, 1_000, text("done")),
+        ],
+        vec![response(StopReason::EndTurn, 800_000, text("brief"))],
+    ));
+    let (mut deps, mut cfg) = resume_inputs(&env, store, &id.parse().unwrap(), held.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let clock = Arc::new(FakeClock::new());
+    deps.clock = clock.clone();
+    deps.live = Some(tx);
+    cfg.compact_at = Some(850_000);
+    let mut session = Session::resume(deps, cfg).unwrap();
+    env.rt.block_on(async {
+        let observe = async {
+            held.wait_for(0).await;
+            held.release_at(0);
+            held.wait_for(1).await;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while !matches!(
+                    rx.recv().await.unwrap(),
+                    LiveEvent::CompactionStarted { .. }
+                ) {}
+            })
+            .await
+            .expect("the lead joined the held summary");
+            assert!(stats_of(&env, &id).get("compaction_waits").is_none());
+            clock.sleep(std::time::Duration::from_millis(47)).await;
+            held.release_at(1);
+            // Read the same session again with the next ordinary answer still held.
+            held.wait_for(2).await;
+            let v = stats_of(&env, &id);
+            assert_eq!(
+                v["compaction_waits"],
+                json!({
+                    "completed": 1, "installed_without_wait": 0,
+                    "threshold": {"joined": 1, "waited_ms": 47},
+                    "overflow": {"joined": 0, "waited_ms": 0},
+                    "requested": {"joined": 0, "waited_ms": 0}
+                })
+            );
+            assert_eq!(v["turns"], 2);
+            assert_eq!(v["compactions"], 1);
+            assert_eq!(decimal(&v["compaction_usd"]), Decimal::new(32002, 4));
+            let text = env.fusor().args(["stats", &id]).output().unwrap();
+            let text = String::from_utf8_lossy(&text.stdout);
+            assert!(text.contains("threshold: 1 joined, 47 ms"), "{text}");
+            held.release_at(2);
+        };
+        let (outcome, ()) =
+            tokio::join!(session.run("go".into(), CancellationToken::new()), observe);
+        assert_eq!(
+            outcome,
+            TurnOutcome::Completed {
+                text: "done".into()
+            }
+        );
+    });
+    let v = stats_of(&env, &id);
+    assert_eq!(v["turns"], 3);
+    assert_eq!(decimal(&v["total"]["cost_usd"]), session.spend_usd());
+}
+
+#[test]
 fn a_run_past_the_threshold_compacts_and_stats_show_it() {
     // Opus 5.5's window is 1M tokens, so the lead compacts at 850,000.
     let env = Env::new();
+    // The serial path never produces a background wait breakdown.
+    env.write_fusor_settings(json!({"autoCompactBackgroundEnabled": false}));
     env.script(vec![(
         "claude-opus-5-5",
         vec![

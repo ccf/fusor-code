@@ -1260,6 +1260,7 @@ async fn interrupted_compaction_restores_context() {
             end("second"),
         ]));
         let mut l = launch(&e, held.clone(), None);
+        l.compact_background = false;
         if stop > 1 {
             let id = stopped_after_result(&e).await;
             l.deps.session = Some(CreatedSession::reopen(&e.store, &id).unwrap());

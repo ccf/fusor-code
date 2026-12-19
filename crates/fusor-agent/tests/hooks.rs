@@ -3005,6 +3005,7 @@ async fn interrupt_during_a_summary_ends_the_compaction_and_the_session_goes_on(
     let mut c = cfg();
     c.compact_at = Some(100);
     let mut s = Session::new(d, c).unwrap();
+    s.set_compact_background(false);
     let id = *s.id();
     let run = tokio::spawn(async move { s.run("go".into(), go()).await });
     held.release();

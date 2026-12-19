@@ -1,13 +1,9 @@
 # Fusor roadmap
 
-The first priorities are to keep long chats moving, make it easier to sign in and
-choose models, and measure when a sidekick helps. The order below is approximate.
+The first priorities are to make it easier to sign in and choose models, and
+to measure when a sidekick helps. The order below is approximate.
 
 ## Now
-
-- **[Background compaction](specs/2026-12-18-background-compaction.md).** Summarise
-  earlier messages while the lead keeps working so long sessions needn't pause
-  to make room.
 
 ### Signing in with ChatGPT
 
@@ -134,7 +130,8 @@ Several ideas here draw on Perplexity's
   to a whole unattended run. Let the lead write event handlers in advance to
   wake it if a check fails or an expected report never arrives.
 - **[Sidekick compaction][costs] (no design yet).** Let sidekicks summarise long
-  tasks before they run out of room. Today only the lead compacts.
+  tasks before they run out of room. Today only the lead compacts, with
+  [background preparation](setup.md#automatic-compaction) on by default.
 - **[Sidekick history][thread] (no design yet).** Carry a conversation across
   tasks only when the next task has permission to see it.
 - **Model control of context (no design yet).** Let each model choose which details

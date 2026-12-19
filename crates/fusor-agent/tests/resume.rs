@@ -1015,6 +1015,7 @@ async fn compaction_after_resume_keeps_loaded_instructions() {
     let (mut d, first) = deps(&e, vec![read("t1"), end("summary one"), end("done")], None);
     d.on_demand = Some(loader(&e));
     let mut s = Session::new(d, c.clone()).unwrap();
+    s.set_compact_background(false);
     let id = *s.id();
     s.run("read the file".into(), CancellationToken::new())
         .await;
@@ -1054,6 +1055,7 @@ async fn compaction_after_resume_keeps_loaded_instructions() {
     );
     d.on_demand = Some(loader(&e));
     let mut s = Session::resume(d, c).unwrap();
+    s.set_compact_background(false);
     fs::write(e.root.join("sub/deep/CLAUDE.md"), "Changed inner").unwrap();
     let out = s.run("read again".into(), CancellationToken::new()).await;
     assert!(matches!(out, TurnOutcome::Completed { .. }), "{out:?}");
@@ -1150,6 +1152,7 @@ async fn resume_after_a_compaction_sends_the_compacted_history() {
     let mut c = cfg();
     c.compact_at = Some(50);
     let mut s = Session::new(d, c.clone()).unwrap();
+    s.set_compact_background(false);
     let id = *s.id();
     s.run("read a.txt".into(), CancellationToken::new()).await;
     drop(s);

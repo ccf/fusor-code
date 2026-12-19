@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use fusor_agent::{
@@ -22,7 +23,7 @@ use fusor_protocol::{
 };
 use fusor_provider::prefix::prefix_bytes;
 use fusor_provider::pricing::{ModelPrice, PriceTable, Rates, turn_cost};
-use fusor_provider::retry::{FakeClock, RetryPolicy};
+use fusor_provider::retry::{Clock, FakeClock, RetryPolicy};
 use fusor_provider::{Destination, ModelRequest, Provider, ProviderError, StreamEvent, openrouter};
 use fusor_store::{SessionId, SessionStore};
 use fusor_tools::{ProcessGroups, ToolRegistry};
@@ -32,6 +33,9 @@ use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+#[path = "compact/matrix.rs"]
+mod matrix;
 
 const MODEL: &str = "claude-opus-5-5";
 const OTHER: &str = "claude-sonnet-5-5";
@@ -149,6 +153,7 @@ impl Compactor for Unreadable {
 }
 
 struct Opts {
+    background: bool,
     after_first: Option<SwitchRequest>,
     compact_at: Option<u64>,
     compactor: Option<Arc<dyn Compactor>>,
@@ -161,6 +166,7 @@ struct Opts {
 impl Default for Opts {
     fn default() -> Self {
         Self {
+            background: true,
             after_first: None,
             compact_at: Some(AT),
             compactor: None,
@@ -221,7 +227,9 @@ fn session_on(e: &Env, provider: Arc<dyn Provider>, mut o: Opts) -> Session {
     }
     let after_first = o.after_first.take();
     let config = cfg(o.compact_at);
-    let s = Session::new(session_deps(e, provider, o), config).unwrap();
+    let background = o.background;
+    let mut s = Session::new(session_deps(e, provider, o), config).unwrap();
+    s.set_compact_background(background);
     if let Some(request) = after_first {
         let switch = s.model_switch();
         let store = e.store.clone();
@@ -1876,11 +1884,17 @@ async fn a_change_of_destination_made_before_the_first_request_applies_to_it() {
 
 #[tokio::test]
 async fn a_switch_recomputes_compact_at() {
-    for (old, new, compacts) in [(Some(AT), Some(100 * AT), false), (None, Some(AT), true)] {
+    for (old, new, compacts) in [
+        (Some(BG_AT), Some(2 * BG_AT), false),
+        (None, Some(BG_AT), true),
+    ] {
         let e = env();
-        let mut script = vec![read("r1", "f.txt", 100), read("r2", "f.txt", 2 * AT)];
+        // The old input can already exceed the new start. It was accepted
+        // on a different model and must not supply the new model's snapshot.
+        let prompt = if old.is_none() { BG_START } else { 100 };
+        let mut script = vec![read("r1", "f.txt", prompt), read("r2", "f.txt", BG_AT)];
         if compacts {
-            script.push(summary("SUMMARY", 2 * AT, 10));
+            script.push(summary("SUMMARY", BG_AT, 10));
         }
         script.push(end("done"));
         let (mut s, fake) = session(
@@ -1897,13 +1911,29 @@ async fn a_switch_recomputes_compact_at() {
             completed("done")
         );
         let reqs = fake.requests();
-        assert_eq!(reqs[1].model, OTHER);
-        assert_eq!(reqs[2].model, OTHER);
-        assert_eq!(reqs[2].messages.last() == Some(&instruction()), compacts);
-        assert_eq!(
-            started(&events(&e.store, s.id())).len(),
-            usize::from(compacts)
-        );
+        assert!(reqs[1..].iter().all(|r| r.model == OTHER));
+        assert_eq!(reqs[1].messages.len(), 3);
+        let log = events(&e.store, s.id());
+        if compacts {
+            assert_eq!(started(&log), [(CompactionReason::Threshold, 3)]);
+            assert!(log.iter().any(|event| matches!(
+                event,
+                LogEvent::CompactionStarted { background: Some(true), model: Some(m), .. }
+                    if m == &model(OTHER)
+            )));
+            assert_eq!(reqs[2].messages[..3], reqs[1].messages);
+            assert_eq!(reqs[2].messages.last(), Some(&instruction()));
+            assert_eq!(reqs[3].messages.len(), 3);
+            assert_eq!(
+                reqs[3].messages[1],
+                read("r2", "f.txt", BG_AT).unwrap().message
+            );
+            assert!(has_result(&reqs[3].messages[2]));
+            assert_eq!(replaced(&log), [(3, reqs[3].messages[0].clone())]);
+        } else {
+            assert!(started(&log).is_empty());
+            assert_eq!(reqs[2].messages.len(), 5);
+        }
     }
 }
 
@@ -2245,7 +2275,14 @@ async fn a_rejected_requested_compaction_drops_the_change() {
         summary("AUTOMATIC", 400 * AT, 10),
         end("done"),
     ];
-    let (mut s, fake) = session(&e, script, compact_first(50 * AT, tx));
+    let (mut s, fake) = session(
+        &e,
+        script,
+        Opts {
+            background: false,
+            ..compact_first(50 * AT, tx)
+        },
+    );
     assert_eq!(
         s.run("go".into(), CancellationToken::new()).await,
         completed("done")
@@ -2519,6 +2556,7 @@ async fn a_first_request_refused_for_size_goes_back_to_the_old_model() {
         &e,
         script,
         Opts {
+            background: false,
             after_first: Some(SwitchRequest {
                 profile: Some("work".into()),
                 confirmed: true,
@@ -2742,42 +2780,47 @@ async fn text_added_since_the_last_request_counts_toward_the_size() {
 async fn after_a_compaction_the_whole_request_is_estimated() {
     let e = env();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let held = Arc::new(HeldProvider::new(vec![
-        read("r1", "f.txt", 2 * AT),
-        summary("SUMMARY", 2 * AT, 10),
-        end("done"),
-    ]));
+    let held = Arc::new(HeldProvider::indexed(
+        vec![read("r1", "f.txt", BG_AT), end("done")],
+        vec![summary("SUMMARY", BG_AT, 10)],
+    ));
     let mut s = session_on(
         &e,
         held.clone(),
         Opts {
+            compact_at: Some(BG_AT),
             live: Some(tx),
             ..Opts::default()
         },
     );
     let switch = s.model_switch();
-    held.release();
-    held.release();
     let watch = async {
-        while let Some(event) = rx.recv().await {
-            if let LiveEvent::CompactionDone { accepted } = event {
-                assert!(accepted);
-                let actual = switch.size();
-                held.release();
-                return actual;
+        let first = held.wait_for(0).await;
+        held.release_at(0);
+        let snapshot = held.wait_for(1).await;
+        assert_eq!(
+            snapshot.messages,
+            [first.messages[0].clone(), instruction()]
+        );
+        held.release_at(1);
+        let req = held.wait_for(2).await;
+        assert_eq!(req.messages.len(), 3);
+        assert_eq!(req.messages[1], read("r1", "f.txt", BG_AT).unwrap().message);
+        assert!(has_result(&req.messages[2]));
+        let tokens = size::tokens(prefix_bytes(&req).len() + size::message_bytes(&req.messages));
+        assert_eq!(switch.size(), tokens);
+        let live = live_events(&mut rx);
+        assert!(live.contains(&LiveEvent::CompactionInstalled(
+            fusor_agent::ContextReading {
+                tokens,
+                estimated: true
             }
-        }
-        panic!("missing CompactionDone");
+        )));
+        held.release_at(2);
     };
-    let (outcome, actual) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
+    let (outcome, ()) = tokio::join!(s.run("go".into(), CancellationToken::new()), watch);
     assert_eq!(outcome, completed("done"));
-    let req = &held.requests()[2];
-    assert_ne!(actual, 0);
-    assert_ne!(actual, 2 * AT);
-    assert_eq!(
-        actual,
-        size::tokens(prefix_bytes(req).len() + size::message_bytes(&req.messages))
-    );
+    assert_eq!(replaced(&events(&e.store, s.id()))[0].0, 1);
 }
 
 #[tokio::test]
@@ -2853,6 +2896,7 @@ async fn threshold_counts_a_large_result() {
             e,
             script,
             Opts {
+                background: false,
                 compact_at: limit,
                 ..Opts::default()
             },
@@ -2899,6 +2943,7 @@ async fn compaction_replaces_history_and_requests_rebuild() {
         &e,
         script,
         Opts {
+            background: false,
             compactor: Some(Arc::new(Fixed("PLAN STATE"))),
             live: Some(tx),
             ..Opts::default()
@@ -3000,7 +3045,14 @@ async fn failed_summary_keeps_history() {
             read("r2", "f.txt", 3 * AT),
             end("done"),
         ];
-        let (mut s, fake) = session(&e, script, Opts::default());
+        let (mut s, fake) = session(
+            &e,
+            script,
+            Opts {
+                background: false,
+                ..Opts::default()
+            },
+        );
         assert_eq!(
             s.run("go".into(), CancellationToken::new()).await,
             completed("done")
@@ -3094,7 +3146,14 @@ async fn retryable_summary_failure_tries_again_at_the_next_safe_point() {
             summary("SUMMARY", 3 * AT, 10),
             end("done"),
         ];
-        let (mut s, fake) = session(&e, script, Opts::default());
+        let (mut s, fake) = session(
+            &e,
+            script,
+            Opts {
+                background: false,
+                ..Opts::default()
+            },
+        );
         assert_eq!(
             s.run("go".into(), CancellationToken::new()).await,
             completed("done"),
@@ -3132,7 +3191,14 @@ async fn non_shrinking_summary_keeps_history() {
         summary("A LONG SUMMARY", 2 * AT, AT),
         end("done"),
     ];
-    let (mut s, fake) = session(&e, script, Opts::default());
+    let (mut s, fake) = session(
+        &e,
+        script,
+        Opts {
+            background: false,
+            ..Opts::default()
+        },
+    );
     assert_eq!(
         s.run("go".into(), CancellationToken::new()).await,
         completed("done")
@@ -3348,6 +3414,7 @@ async fn compactor_error_keeps_the_history_and_fails_the_compaction() {
         &e,
         script,
         Opts {
+            background: false,
             compactor: Some(Arc::new(Unreadable)),
             ..Opts::default()
         },
@@ -3374,19 +3441,34 @@ async fn compactor_error_keeps_the_history_and_fails_the_compaction() {
 #[tokio::test]
 async fn rejected_summary_then_ordinary_turn_rebuilds() {
     let e = env();
-    let script = vec![
-        read("r1", "f.txt", 2 * AT),
-        summary("NOT SMALLER", 2 * AT, 2 * AT),
-        read("r2", "f.txt", 100),
-        end("done"),
-    ];
-    let (mut s, fake) = session(&e, script, Opts::default());
-    assert_eq!(
-        s.run("go".into(), CancellationToken::new()).await,
-        completed("done")
+    let (mut s, mut d) = Driver::new(
+        &e,
+        vec![summary("one", BG_START, 10), end("two"), end("done")],
+        vec![summary("NOT SMALLER", BG_START, BG_START)],
+        false,
     );
-    let reqs = fake.requests();
+    let outcome = d
+        .run(&mut s, async |d| {
+            d.idle().await;
+            d.chat.send("again");
+            d.release(2).await;
+            d.chat.wait(Pause::EndTurn).await;
+            d.held.release_at(1);
+            let log = wait_log(&e, &d.id, |event| {
+                matches!(event, LogEvent::CompactionClosed { .. })
+            })
+            .await;
+            assert_eq!(closed(&log), [CompactionDisposition::Rejected]);
+            d.chat.send("last");
+            assert_eq!(d.release(3).await.messages.len(), 5);
+            d.chat.wait(Pause::EndTurn).await;
+            d.chat.quit();
+        })
+        .await;
+    assert_eq!(outcome, completed("done"));
+    let mut reqs = d.held.requests();
     assert_eq!(reqs.len(), 4);
+    reqs.swap(1, 2);
     assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), reqs);
 }
 
@@ -3406,6 +3488,7 @@ async fn loaded_instructions_survive_compaction() {
         &e,
         script,
         Opts {
+            background: false,
             on_demand: Some(od),
             ..Opts::default()
         },
@@ -3558,6 +3641,7 @@ async fn interrupted_compaction_tells_the_ui_it_ended() {
         &e,
         held.clone(),
         Opts {
+            background: false,
             live: Some(tx),
             ..Opts::default()
         },
@@ -3795,6 +3879,7 @@ async fn blocking_summary_round_trips() {
             &e,
             script,
             Opts {
+                background: false,
                 compact_at: (reason == Threshold).then_some(AT),
                 after_first: (reason == Requested).then(|| SwitchRequest {
                     compact_always: true,
@@ -3853,12 +3938,12 @@ async fn blocking_summary_round_trips() {
 }
 
 #[tokio::test]
-async fn late_interrupt_installs_the_threshold_summary() {
+async fn late_interrupt_discards_the_threshold_summary() {
     late_summary_interrupt(CompactionReason::Threshold, 3).await;
 }
 
 #[tokio::test]
-async fn late_interrupt_installs_the_overflow_summary() {
+async fn late_interrupt_discards_the_overflow_summary() {
     late_summary_interrupt(CompactionReason::Overflow, 1).await;
 }
 
@@ -3897,7 +3982,12 @@ async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
     if overflow {
         script.push(err(ErrorClass::ContextOverflow));
     }
-    script.extend([summary("SUMMARY", 3 * AT, 20), end("done")]);
+    script.push(summary("SUMMARY", 3 * AT, 20));
+    if !overflow {
+        // The next pass is still over the threshold. It gets a fresh serial attempt.
+        script.push(summary("FRESH", 4 * AT, 10));
+    }
+    script.push(end("done"));
     let fake = Arc::new(FakeProvider::new(script));
     let interrupt = Arc::new(TurnInterrupt::new());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -3905,6 +3995,7 @@ async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
         &e,
         Arc::new(InterruptOnDone(fake.clone(), interrupt.clone())),
         Opts {
+            background: false,
             compact_at: (!overflow).then_some(AT),
             interrupt: Some(interrupt),
             live: Some(tx),
@@ -3914,11 +4005,12 @@ async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
     );
     let outcome = s.run("go".into(), CancellationToken::new()).await;
     let log = events(&e.store, s.id());
-    assert_eq!(started(&log), [(reason, cut)]);
+    assert_eq!(started(&log)[0], (reason, cut));
+    assert_eq!(closed(&log), [CompactionDisposition::Discarded]);
     assert!(log.windows(4).any(|w| matches!(w, [
         LogEvent::CompactionStarted { .. },
         LogEvent::ModelTurn { usage: billed, .. },
-        LogEvent::HistoryReplaced { .. },
+        LogEvent::CompactionClosed { .. },
         LogEvent::HistoryMessage { message, .. },
     ] if *billed == usage(3 * AT, 20) && texts(message) == ["go on"])));
     let notices: Vec<_> = live_events(&mut rx)
@@ -3931,27 +4023,1013 @@ async fn late_summary_interrupt(reason: CompactionReason, cut: u32) {
         })
         .collect();
     assert_eq!(
-        notices,
+        notices[..2],
         [
-            LiveEvent::CompactionDone { accepted: true },
+            LiveEvent::CompactionDone { accepted: false },
             LiveEvent::Paused(Pause::Interrupted),
         ]
     );
     assert_eq!(outcome, completed("done"));
     let mut sent = fake.requests();
-    if overflow {
-        let refused = sent.remove(1);
-        assert_eq!(sent[2].messages[1..3], refused.messages[1..]);
-    }
-    assert_eq!(sent.len(), 3);
-    assert_eq!(sent[1].messages.last(), Some(&instruction()));
-    assert_eq!(replaced(&log), [(cut, sent[2].messages[0].clone())]);
-    assert_eq!(texts(sent[2].messages.last().unwrap()), ["go on"]);
-    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
     let price = &prices().models[MODEL];
-    let spend = turn_cost(price, &usage(2 * AT, 10))
+    let mut spend = turn_cost(price, &usage(2 * AT, 10))
         + turn_cost(price, &usage(3 * AT, 20))
         + turn_cost(price, &usage(100, 10));
+    if overflow {
+        let refused = sent.remove(1);
+        assert_eq!(sent[2].messages[..3], refused.messages);
+        assert!(replaced(&log).is_empty());
+    } else {
+        assert_eq!(sent[2].messages[..3], sent[1].messages[..3]);
+        assert_eq!(sent[2].messages.last(), Some(&instruction()));
+        assert_eq!(replaced(&log), [(4, sent[3].messages[0].clone())]);
+        assert!(texts(&sent[3].messages[0])[0].contains("FRESH"));
+        spend += turn_cost(price, &usage(4 * AT, 10));
+    }
+    assert_eq!(sent[1].messages.last(), Some(&instruction()));
+    assert_eq!(texts(&sent[2].messages[3]), ["go on"]);
+    assert_eq!(rebuild_requests(&e.store, s.id()).unwrap(), sent);
     assert_eq!(s.spend_usd(), spend);
     assert_eq!(resume(&e, s, fake).spend_usd(), spend);
+}
+
+// Leave space for the tools and deliberately choose a threshold that isn't a multiple of ten.
+const BG_AT: u64 = 100_001;
+const BG_START: u64 = 90_001;
+
+struct Chat {
+    pauses: mpsc::UnboundedReceiver<Pause>,
+    messages: mpsc::UnboundedSender<Option<Vec<LeadEvent>>>,
+}
+
+impl Chat {
+    async fn wait(&mut self, why: Pause) {
+        assert_eq!(self.pauses.recv().await, Some(why));
+    }
+
+    fn send(&self, message: &str) {
+        self.messages
+            .send(Some(vec![LeadEvent::human(message)]))
+            .unwrap();
+    }
+
+    fn quit(&self) {
+        self.messages.send(None).unwrap();
+    }
+}
+
+fn chat() -> (Arc<dyn Inbox>, Chat) {
+    struct ChatInbox {
+        pauses: mpsc::UnboundedSender<Pause>,
+        messages: tokio::sync::Mutex<mpsc::UnboundedReceiver<Option<Vec<LeadEvent>>>>,
+    }
+
+    #[async_trait]
+    impl Inbox for ChatInbox {
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint::default()
+        }
+
+        async fn wait(&self, why: Pause, cancel: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            self.pauses.send(why).unwrap();
+            let mut messages = self.messages.lock().await;
+            tokio::select! {
+                _ = cancel.cancelled() => None,
+                reply = messages.recv() => reply.flatten(),
+            }
+        }
+    }
+
+    let (pauses, rx) = mpsc::unbounded_channel();
+    let (tx, messages) = mpsc::unbounded_channel();
+    (
+        Arc::new(ChatInbox {
+            pauses,
+            messages: tokio::sync::Mutex::new(messages),
+        }),
+        Chat {
+            pauses: rx,
+            messages: tx,
+        },
+    )
+}
+
+async fn wait_log(e: &Env, id: &SessionId, ready: impl Fn(&LogEvent) -> bool) -> Vec<LogEvent> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let log = events(&e.store, id);
+            if log.iter().any(&ready) {
+                return log;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected a log record")
+}
+
+fn summary_logged(event: &LogEvent) -> bool {
+    matches!(
+        event,
+        LogEvent::ModelTurn {
+            compaction: Some(_),
+            ..
+        }
+    )
+}
+
+type Reply = Result<ScriptedTurn, ProviderError>;
+
+/// Hold foreground retries until the test has observed the wait notice.
+#[derive(Default)]
+struct RetryClock {
+    time: FakeClock,
+    retry: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl Clock for RetryClock {
+    fn now(&self) -> std::time::Instant {
+        self.time.now()
+    }
+
+    fn utc_now(&self) -> fusor_protocol::Timestamp {
+        self.time.utc_now()
+    }
+
+    async fn sleep(&self, d: Duration) {
+        self.retry.notified().await;
+        self.time.sleep(d).await;
+    }
+}
+
+/// Drive both streams independently. The first answer pauses at the inbox so
+/// the test can observe the snapshot before allowing any further sends.
+struct Driver<'a> {
+    e: &'a Env,
+    id: SessionId,
+    chat: Chat,
+    held: Arc<HeldProvider>,
+    live: mpsc::UnboundedReceiver<LiveEvent>,
+    meter: Arc<SpendMeter>,
+    interrupt: Arc<TurnInterrupt>,
+    cancel: CancellationToken,
+    clock: Arc<RetryClock>,
+}
+
+impl<'a> Driver<'a> {
+    fn new(e: &'a Env, ordinary: Vec<Reply>, summaries: Vec<Reply>, plan: bool) -> (Session, Self) {
+        let mut config = cfg(Some(BG_AT));
+        let mut held = HeldProvider::indexed(ordinary, summaries);
+        if plan {
+            config.model = openai();
+            held = held.with_id(ProviderId::OpenAi).on_plan();
+        }
+        let held = Arc::new(held);
+        let (inbox, chat) = chat();
+        let (tx, live) = mpsc::unbounded_channel();
+        let interrupt = Arc::new(TurnInterrupt::new());
+        let mut deps = session_deps(
+            e,
+            held.clone(),
+            Opts {
+                live: Some(tx),
+                inbox: Some(inbox),
+                interrupt: Some(interrupt.clone()),
+                ..Opts::default()
+            },
+        );
+        deps.policy.unattended = false;
+        let clock = Arc::new(RetryClock::default());
+        deps.clock = clock.clone();
+        let meter = deps.meter.clone();
+        let s = Session::new(deps, config).unwrap();
+        let id = *s.id();
+        (
+            s,
+            Self {
+                e,
+                id,
+                held,
+                chat,
+                live,
+                meter,
+                interrupt,
+                clock,
+                cancel: CancellationToken::new(),
+            },
+        )
+    }
+
+    async fn run(&mut self, s: &mut Session, script: impl AsyncFnOnce(&mut Self)) -> TurnOutcome {
+        let cancel = self.cancel.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(s.run("go".into(), cancel), script(self)).0
+        })
+        .await
+        .expect("the lead and the worker should both make progress")
+    }
+
+    fn log(&self) -> Vec<LogEvent> {
+        events(&self.e.store, &self.id)
+    }
+
+    async fn release(&self, index: usize) -> ModelRequest {
+        let req = self.held.wait_for(index).await;
+        self.held.release_at(index);
+        req
+    }
+
+    async fn idle(&mut self) {
+        let req = self.release(0).await;
+        self.chat.wait(Pause::EndTurn).await;
+        assert_eq!(
+            self.held.wait_for(1).await.messages,
+            [req.messages[0].clone(), instruction()]
+        );
+        assert_eq!(started(&self.log()), [(CompactionReason::Threshold, 1)]);
+    }
+
+    async fn ready(&self) {
+        self.held.release_at(1);
+        wait_log(self.e, &self.id, summary_logged).await;
+    }
+
+    async fn joining(&mut self, want: CompactionReason) {
+        while let Some(event) = self.live.recv().await {
+            if let LiveEvent::CompactionStarted { reason } = event {
+                assert_eq!(reason, want);
+                return;
+            }
+        }
+        panic!("missing wait notice for {want:?}");
+    }
+}
+
+#[tokio::test]
+async fn preparation_starts_before_idle() {
+    let growth = size::tokens(size::message_bytes(&[end("hi").unwrap().message]));
+    for (at, background, trigger, starts) in [
+        (Some(BG_AT), true, BG_START - 1, false),
+        (Some(BG_AT), true, BG_START, true),
+        (Some(BG_AT), true, BG_START + 1, true),
+        (Some(BG_AT), true, BG_AT + 1, true),
+        (Some(BG_AT), false, BG_AT + 1, false),
+        (None, true, BG_AT + 1, false),
+    ] {
+        let e = env();
+        let (inbox, mut chat) = chat();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let prompt = trigger - growth;
+        let held = Arc::new(HeldProvider::indexed(
+            vec![summary("hi", prompt, 10)],
+            vec![summary("PRIVATE", BG_AT, 20)],
+        ));
+        let deps = session_deps(
+            &e,
+            held.clone(),
+            Opts {
+                inbox: Some(inbox),
+                live: Some(tx),
+                ..Opts::default()
+            },
+        );
+        let meter = deps.meter.clone();
+        let mut session = Session::new(deps, cfg(at)).unwrap();
+        if !background {
+            session.set_compact_background(false);
+        }
+        let id = *session.id();
+        let check = async {
+            held.wait_for(0).await;
+            held.release_at(0);
+            chat.wait(Pause::EndTurn).await;
+            let log = events(&e.store, &id);
+            assert_eq!(started(&log).len(), usize::from(starts));
+            if starts {
+                assert!(matches!(
+                    log.last(),
+                    Some(LogEvent::CompactionStarted {
+                        reason: CompactionReason::Threshold,
+                        messages: 1,
+                        background: Some(true),
+                        ..
+                    })
+                ));
+                assert_eq!(held.wait_for(1).await.messages.last(), Some(&instruction()));
+                held.release_at(1);
+                let log = wait_log(&e, &id, summary_logged).await;
+                assert!(replaced(&log).is_empty());
+                assert!(closed(&log).is_empty());
+                assert_eq!(meter.totals().2, Some(usage(prompt + BG_AT, 30)));
+            }
+            let live = live_events(&mut rx);
+            assert_eq!(live.contains(&LiveEvent::SpendChanged), starts);
+            assert!(!live.iter().any(|event| matches!(
+                event,
+                LiveEvent::CompactionStarted { .. }
+                    | LiveEvent::CompactionDone { .. }
+                    | LiveEvent::CompactionInstalled(_)
+                    | LiveEvent::Resumed
+            )));
+            assert_eq!(
+                live.iter()
+                    .filter(|event| matches!(event, LiveEvent::TurnDone { .. }))
+                    .count(),
+                1
+            );
+            chat.quit();
+        };
+        let (outcome, ()) = tokio::join!(session.run("go".into(), CancellationToken::new()), check);
+        assert_eq!(outcome, completed("hi"));
+        assert_eq!(session.spend_usd(), meter.spent());
+        assert_eq!(held.requests().len(), 1 + usize::from(starts));
+        assert_eq!(
+            closed(&events(&e.store, &id)),
+            vec![CompactionDisposition::Discarded; usize::from(starts)]
+        );
+    }
+
+    // Only the next flush takes the combined count into the band. Either
+    // request can reach the provider first, but the snapshot is already fixed.
+    let e = env();
+    let (mut s, mut d) = Driver::new(
+        &e,
+        vec![summary("hi", BG_START - 500, 10), end("done")],
+        vec![summary("PRIVATE", BG_AT, 20)],
+        false,
+    );
+    let out = d
+        .run(&mut s, async |d| {
+            let first = d.release(0).await;
+            d.chat.wait(Pause::EndTurn).await;
+            assert!(started(&d.log()).is_empty());
+            d.chat.send(&"x".repeat(3000));
+            d.held.wait_for(2).await;
+            let reqs = d.held.requests();
+            let index = if reqs[1].messages.last() == Some(&instruction()) {
+                1
+            } else {
+                2
+            };
+            assert_eq!(
+                reqs[index].messages,
+                [first.messages[0].clone(), instruction()]
+            );
+            assert_eq!(reqs[3 - index].messages.len(), 3);
+            assert_eq!(started(&d.log()), [(CompactionReason::Threshold, 1)]);
+            d.held.release_at(index);
+            wait_log(d.e, &d.id, summary_logged).await;
+            d.held.release_at(3 - index);
+            d.chat.wait(Pause::EndTurn).await;
+            d.chat.quit();
+        })
+        .await;
+    assert_eq!(out, completed("done"));
+    assert_eq!(closed(&d.log()), [CompactionDisposition::Discarded]);
+}
+
+#[tokio::test]
+async fn two_turns_pass_a_held_summary() {
+    for rate_limit in [false, true] {
+        let e = env();
+        let mut ordinary = vec![
+            summary("start", BG_START, 10),
+            read("r", "f.txt", BG_START + 500),
+            summary("read", BG_START + 800, 10),
+            summary("two", BG_START + 1_000, 10),
+        ];
+        if rate_limit {
+            ordinary.push(err(ErrorClass::RateLimited {
+                retry_after: Some(Duration::from_secs(5)),
+            }));
+            ordinary.push(end("retry"));
+        }
+        ordinary.push(end("done"));
+        let (mut session, mut d) =
+            Driver::new(&e, ordinary, vec![summary("PRIVATE", BG_AT, 50)], false);
+        let out = d
+            .run(&mut session, async |d| {
+                d.idle().await;
+                let mut snapshot = d.held.requests()[0].clone();
+                snapshot.messages.push(instruction());
+                snapshot.origins.push(None);
+                assert_eq!(d.held.requests()[1], snapshot);
+
+                d.chat.send("read the file");
+                d.release(2).await;
+                let tools = d.release(3).await;
+                assert_eq!(tools.messages[3], read("r", "f.txt", 100).unwrap().message);
+                assert!(has_result(&tools.messages[4]));
+                d.chat.wait(Pause::EndTurn).await;
+                d.chat.send("again");
+                let mut last = d.release(4).await;
+                assert_eq!(last.messages[..5], tools.messages);
+                d.chat.wait(Pause::EndTurn).await;
+                assert!(!d.log().iter().any(summary_logged));
+                assert!(replaced(&d.log()).is_empty());
+                if rate_limit {
+                    d.chat.send("try");
+                    let refused = d.release(5).await;
+                    wait_log(d.e, &d.id, |e| matches!(e, LogEvent::ProviderError { .. })).await;
+                    assert_eq!(d.held.requests().len(), 6);
+                    d.ready().await;
+                    d.clock.retry.notify_one();
+                    last = d.release(6).await;
+                    assert_eq!(last, refused);
+                    d.chat.wait(Pause::EndTurn).await;
+                } else {
+                    d.ready().await;
+                }
+                assert!(replaced(&d.log()).is_empty());
+                d.chat.send("continue");
+                let index = if rate_limit { 7 } else { 5 };
+                let next = d.held.wait_for(index).await;
+                let mut tail = last.messages[1..].to_vec();
+                let mut origins = last.origins[1..].to_vec();
+                tail.push(
+                    end(if rate_limit { "retry" } else { "two" })
+                        .unwrap()
+                        .message,
+                );
+                tail.push(Message {
+                    role: Role::User,
+                    content: vec![text("continue")],
+                });
+                origins.extend([Some(Destination::of(&model(MODEL))), None]);
+                assert_eq!(
+                    texts(&next.messages[0]),
+                    [
+                        "<fusor_summary>\nPRIVATE\n</fusor_summary>",
+                        "Continue from here."
+                    ]
+                );
+                assert_eq!(next.messages[1..], tail);
+                assert_eq!(next.origins[0], None);
+                assert_eq!(next.origins[1..], origins);
+                let log = d.log();
+                assert_eq!(replaced(&log), [(1, next.messages[0].clone())]);
+                assert!(log.iter().any(|event| matches!(
+                    event,
+                    LogEvent::HistoryReplaced {
+                        join_reason: None,
+                        waited_ms: None,
+                        ..
+                    }
+                )));
+                let live = live_events(&mut d.live);
+                assert!(
+                    !live
+                        .iter()
+                        .any(|ev| matches!(ev, LiveEvent::CompactionStarted { .. }))
+                );
+                assert_eq!(
+                    live.iter()
+                        .filter(|ev| matches!(ev, LiveEvent::CompactionInstalled(_)))
+                        .count(),
+                    1
+                );
+                assert!(
+                    !live
+                        .iter()
+                        .any(|ev| matches!(ev, LiveEvent::TextDelta(t) if t.contains("PRIVATE")))
+                );
+                let readings: Vec<_> =
+                    live.iter()
+                        .filter_map(|ev| match ev {
+                            LiveEvent::Context(reading)
+                            | LiveEvent::CompactionInstalled(reading) => Some(*reading),
+                            _ => None,
+                        })
+                        .collect();
+                assert!(!readings.iter().any(|r| !r.estimated && r.tokens == BG_AT));
+                assert_eq!(
+                    readings.last(),
+                    Some(&fusor_agent::ContextReading {
+                        estimated: true,
+                        tokens: size::tokens(
+                            prefix_bytes(&next).len() + size::message_bytes(&next.messages)
+                        )
+                    })
+                );
+                if rate_limit {
+                    assert!(live.contains(&LiveEvent::RateLimitWait {
+                        provider: ProviderId::Anthropic,
+                        until: d.clock.utc_now()
+                    }));
+                }
+                d.held.release_at(index);
+                d.chat.wait(Pause::EndTurn).await;
+                d.chat.quit();
+            })
+            .await;
+        assert_eq!(out, completed("done"));
+        let mut sent = d.held.requests();
+        if rate_limit {
+            sent.remove(5); // The unsuccessful request does not rebuild.
+        }
+        let snapshot = sent.remove(1);
+        sent.insert(4, snapshot); // Delivery, not dispatch, orders the log.
+        assert_eq!(rebuild_requests(&e.store, &d.id).unwrap(), sent);
+        let expected = usage(
+            4 * BG_START + 2_300 + BG_AT + if rate_limit { 200 } else { 100 },
+            if rate_limit { 110 } else { 100 },
+        );
+        let spend = turn_cost(&prices().models[MODEL], &expected);
+        assert_eq!(session.spend_usd(), spend);
+        assert_eq!(d.meter.totals(), (spend, false, Some(expected)));
+        drop(session);
+        reopen_each_prefix(&e, &d.id, &sent).await;
+    }
+
+    // The usual foreground wait remains interruptible. Two ten-minute waits
+    // would exceed the default fifteen-minute budget, so the second must pause.
+    for interrupt in [false, true] {
+        let e = env();
+        let class = ErrorClass::RateLimited {
+            retry_after: Some(Duration::from_secs(600)),
+        };
+        let retry = if interrupt {
+            end("done")
+        } else {
+            err(class.clone())
+        };
+        let (mut s, mut d) = Driver::new(
+            &e,
+            vec![summary("start", BG_START, 10), err(class.clone()), retry],
+            vec![summary("private", BG_AT, 10)],
+            false,
+        );
+        let outcome = d
+            .run(&mut s, async |d| {
+                d.idle().await;
+                d.chat.send("more");
+                let request = d.release(2).await;
+                while !matches!(
+                    d.live.recv().await.unwrap(),
+                    LiveEvent::RateLimitWait { .. }
+                ) {}
+                if interrupt {
+                    d.interrupt.fire();
+                    d.chat.wait(Pause::Interrupted).await;
+                    d.ready().await;
+                    d.chat.send("instead");
+                    assert_eq!(texts(&d.release(3).await.messages[3]), ["instead"]);
+                    d.chat.wait(Pause::EndTurn).await;
+                    d.chat.quit();
+                } else {
+                    d.clock.retry.notify_one();
+                    assert_eq!(d.release(3).await, request);
+                }
+            })
+            .await;
+        if interrupt {
+            assert_eq!(outcome, completed("done"));
+            assert_eq!(replaced(&d.log()).len(), 1);
+        } else {
+            assert_eq!(outcome, TurnOutcome::Paused { class });
+            assert_eq!(closed(&d.log()), [CompactionDisposition::Cancelled]);
+        }
+    }
+}
+
+/// Simulate stopping after each committed line. The next ordinary request must
+/// retain the live prefix up to that point, including a repaired tool round.
+async fn reopen_each_prefix(e: &Env, id: &SessionId, requests: &[ModelRequest]) {
+    let path = e.store.log_path(id);
+    let bytes = fs::read_to_string(&path).unwrap();
+    let log = events(&e.store, id);
+    let mut history = Vec::new();
+    let mut origins = Vec::new();
+    let mut spend = Decimal::ZERO;
+    let mut turns = 0;
+    let mut len = 0;
+    let mut pending = None;
+    for (line, event) in bytes.split_inclusive('\n').zip(&log) {
+        len += line.len();
+        match event {
+            LogEvent::HistoryMessage { message, .. } => {
+                history.push(message.clone());
+                origins.push(None);
+                pending = None;
+            }
+            LogEvent::ModelTurn {
+                message,
+                cost_usd,
+                compaction,
+                ..
+            } => {
+                turns += 1;
+                spend += cost_usd;
+                if compaction.is_none() {
+                    history.push(message.clone());
+                    origins.push(Some(Destination::of(&model(MODEL))));
+                    if matches!(message.content.first(), Some(ContentBlock::ToolUse { .. })) {
+                        pending = Some(true);
+                    }
+                }
+            }
+            LogEvent::ToolResult { is_error, .. } => pending = Some(*is_error),
+            LogEvent::HistoryReplaced { message, .. } => history[0] = message.clone(),
+            _ => {}
+        }
+        fs::write(&path, &bytes[..len]).unwrap();
+        let fake = Arc::new(FakeProvider::new(vec![end("ok")]));
+        let mut deps = session_deps(e, fake.clone(), Opts::default());
+        deps.store = Arc::new(SessionStore::open(&e.base.join("fusor")).unwrap());
+        deps.session = Some(fusor_agent::CreatedSession::reopen(&deps.store, id).unwrap());
+        let mut resumed = Session::resume(deps, cfg(Some(BG_AT))).unwrap();
+        assert_eq!(resumed.spend_usd(), spend);
+        assert_eq!(rebuild_requests(&e.store, id).unwrap(), requests[..turns]);
+        assert_eq!(
+            resumed.run("verify".into(), CancellationToken::new()).await,
+            completed("ok")
+        );
+        let req = &fake.requests()[0];
+        assert_eq!(req.messages[..history.len()], history);
+        assert_eq!(req.origins[..history.len()], origins);
+        assert_eq!(
+            req.messages.len(),
+            history.len() + 1 + usize::from(pending.is_some())
+        );
+        if let Some(error) = pending {
+            assert!(
+                matches!(&req.messages[history.len()].content[..], [ContentBlock::ToolResult {tool_use_id, is_error, ..}] if tool_use_id == "r" && *is_error == error)
+            );
+        }
+        assert_eq!(texts(req.messages.last().unwrap()).last(), Some(&"verify"));
+    }
+}
+
+#[tokio::test]
+async fn ready_during_tools_or_resend_waits() {
+    // Hold the second call of the pair after its sibling has reported.
+    struct BetweenCalls {
+        calls: std::sync::atomic::AtomicUsize,
+        allow: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl Inbox for BetweenCalls {
+        async fn before_call(&self) {
+            if self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                == 2
+            {
+                self.allow.notified().await;
+            }
+        }
+
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint::default()
+        }
+
+        async fn wait(&self, _: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            None
+        }
+    }
+
+    let e = env();
+    for path in ["before", "after"] {
+        let dir = e.root.join(path);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("CLAUDE.md"), format!("Rule {path}")).unwrap();
+        fs::write(dir.join("file"), "data").unwrap();
+    }
+    let pair = turn(
+        vec![
+            tool_use("one", "Read", json!({"file_path": "f.txt"})),
+            tool_use("two", "Read", json!({"file_path": "after/file"})),
+        ],
+        StopReason::ToolUse,
+        usage(BG_START, 10),
+    );
+    let held = Arc::new(HeldProvider::indexed(
+        vec![read("setup", "before/file", 100), pair, end("done")],
+        vec![summary("PRIVATE", BG_AT, 20)],
+    ));
+    let gate = Arc::new(BetweenCalls {
+        calls: Default::default(),
+        allow: Default::default(),
+    });
+    let mut session = session_on(
+        &e,
+        held.clone(),
+        Opts {
+            compact_at: Some(BG_AT),
+            on_demand: Some(on_demand(&e)),
+            inbox: Some(gate.clone()),
+            ..Opts::default()
+        },
+    );
+    let id = *session.id();
+    let watch = async {
+        held.wait_for(0).await;
+        held.release_at(0);
+        let input = held.wait_for(1).await;
+        held.release_at(1);
+        let snapshot = held.wait_for(2).await;
+        assert_eq!(snapshot.messages[..4], input.messages);
+        wait_log(
+            &e,
+            &id,
+            |event| matches!(event, LogEvent::ToolResult { id, .. } if id == "one"),
+        )
+        .await;
+        held.release_at(2);
+        let log = wait_log(&e, &id, summary_logged).await;
+        assert!(replaced(&log).is_empty());
+        assert!(
+            !log.iter()
+                .any(|event| matches!(event, LogEvent::ToolResult { id, .. } if id == "two"))
+        );
+        gate.allow.notify_one();
+        let next = held.wait_for(3).await;
+        assert_eq!(next.messages.len(), 4);
+        assert_eq!(texts(&next.messages[0])[1], texts(&input.messages[3])[0]);
+        assert!(texts(&next.messages[0])[1].contains("Rule before"));
+        assert!(matches!(&next.messages[2].content[..], [
+            ContentBlock::ToolResult { tool_use_id: a, .. },
+            ContentBlock::ToolResult { tool_use_id: b, .. },
+        ] if a == "one" && b == "two"));
+        assert_eq!(next.messages[3].role, Role::System);
+        assert!(texts(&next.messages[3])[0].contains("Rule after"));
+        assert_eq!(texts(&next.messages[0]).len(), 3);
+        held.release_at(3);
+    };
+    let (out, ()) = tokio::join!(session.run("go".into(), CancellationToken::new()), watch);
+    assert_eq!(out, completed("done"));
+    assert_eq!(rebuild_requests(&e.store, &id).unwrap(), held.requests());
+
+    let e = env();
+    let (mut s, mut d) = Driver::new(
+        &e,
+        vec![
+            summary("one", BG_START, 10),
+            turn(vec![text("pause")], StopReason::PauseTurn, usage(BG_AT, 10)),
+            read("r", "f.txt", BG_AT),
+            end("done"),
+        ],
+        vec![summary("PRIVATE", BG_AT, 20)],
+        false,
+    );
+    let out = d
+        .run(&mut s, async |d| {
+            d.idle().await;
+            d.chat.send("next");
+            let before = d.release(2).await;
+            let resend = d.held.wait_for(3).await;
+            assert_eq!(resend.messages[..3], before.messages);
+            assert_eq!(texts(&resend.messages[3]), ["pause"]);
+            d.ready().await;
+            assert!(replaced(&d.log()).is_empty());
+            d.held.release_at(3);
+            let installed = d.release(4).await;
+            assert_eq!(installed.messages[1..4], resend.messages[1..]);
+            assert_eq!(
+                installed.messages[4],
+                read("r", "f.txt", BG_AT).unwrap().message
+            );
+            assert!(has_result(&installed.messages[5]));
+            assert_eq!(replaced(&d.log()), [(1, installed.messages[0].clone())]);
+            d.chat.wait(Pause::EndTurn).await;
+            d.chat.quit();
+        })
+        .await;
+    assert_eq!(out, completed("done"));
+}
+
+#[tokio::test]
+async fn hard_threshold_joins_one_job() {
+    use CompactionReason::Threshold;
+
+    for running in [false, true] {
+        let e = env();
+        fs::write(
+            e.root.join("big.txt"),
+            format!("{}\n", "é".repeat(100)).repeat(260),
+        )
+        .unwrap();
+        let read = read("r", "big.txt", BG_START - 1000);
+        let ordinary = if running {
+            vec![summary("one", BG_START, 10), read, end("done")]
+        } else {
+            vec![read, end("done")]
+        };
+        let (mut s, mut d) = Driver::new(&e, ordinary, vec![summary("small", BG_AT, 10)], false);
+        let out = d
+            .run(&mut s, async |d| {
+                if running {
+                    d.idle().await;
+                    d.chat.send("read");
+                    d.release(2).await;
+                    d.joining(Threshold).await;
+                    d.clock.time.sleep(Duration::from_micros(1700)).await;
+                    d.interrupt.fire();
+                    d.chat.wait(Pause::Interrupted).await;
+                    assert!(closed(&d.log()).is_empty());
+                    assert!(replaced(&d.log()).is_empty());
+                    d.clock.time.sleep(Duration::from_secs(60)).await;
+                    d.chat.send("after Esc");
+                    d.joining(Threshold).await;
+                    d.clock.time.sleep(Duration::from_micros(2600)).await;
+                    d.held.release_at(1);
+                    let next = d.release(3).await;
+                    assert_eq!(texts(&next.messages[5]), ["after Esc"]);
+                    assert!(has_result(&next.messages[4]));
+                    let log = d.log();
+                    assert_eq!(started(&log), [(Threshold, 1)]);
+                    assert!(log.iter().any(|e| matches!(
+                        e,
+                        LogEvent::HistoryReplaced {
+                            join_reason: Some(Threshold),
+                            waited_ms: Some(4),
+                            ..
+                        }
+                    )));
+                } else {
+                    d.release(0).await;
+                    let snapshot = d.release(1).await;
+                    assert!(has_result(&snapshot.messages[2]));
+                    assert_eq!(snapshot.messages.last(), Some(&instruction()));
+                    assert_eq!(d.release(2).await.messages.len(), 1);
+                    let log = d.log();
+                    assert_eq!(started(&log), [(Threshold, 3)]);
+                    assert!(log.iter().any(|e| matches!(
+                        e,
+                        LogEvent::CompactionStarted {
+                            background: Some(false),
+                            ..
+                        }
+                    )));
+                }
+                d.chat.wait(Pause::EndTurn).await;
+                d.chat.quit();
+            })
+            .await;
+        assert_eq!(out, completed("done"));
+    }
+
+    for (ready, fits) in [(false, true), (false, false), (true, false)] {
+        check_tail_limit(ready, fits).await;
+    }
+    speculative_attempt_allowance().await;
+}
+
+async fn check_tail_limit(ready: bool, fits: bool) {
+    let e = env();
+    let mut ordinary = vec![summary("one", BG_START, 10)];
+    if !fits && !ready {
+        ordinary.push(summary("kept", BG_AT, 10));
+    }
+    ordinary.push(end("done"));
+    let (mut s, mut d) = Driver::new(
+        &e,
+        ordinary,
+        vec![summary("short", BG_AT, 10), summary("serial", BG_AT, 10)],
+        false,
+    );
+    let out = d
+        .run(&mut s, async |d| {
+            d.idle().await;
+            if ready {
+                d.ready().await;
+            }
+            // Include the complete framing of the replacement and both tail messages.
+            let candidate = [
+                Message {
+                    role: Role::User,
+                    content: vec![
+                        text("<fusor_summary>\nshort\n</fusor_summary>"),
+                        text("Continue from here."),
+                    ],
+                },
+                end("one").unwrap().message,
+                Message {
+                    role: Role::User,
+                    content: vec![text("")],
+                },
+            ];
+            let framing =
+                prefix_bytes(&d.held.requests()[0]).len() + size::message_bytes(&candidate);
+            let tokens = BG_START - u64::from(fits);
+            let tail = "x".repeat(3 * tokens as usize - framing);
+            d.chat.send(&tail);
+            if !ready {
+                d.joining(CompactionReason::Threshold).await;
+                d.held.release_at(1);
+            }
+            let next = d.release(2).await;
+            if fits {
+                assert_eq!(texts(&next.messages[0]), texts(&candidate[0]));
+                assert_eq!(
+                    size::tokens(prefix_bytes(&next).len() + size::message_bytes(&next.messages)),
+                    tokens
+                );
+                assert!(closed(&d.log()).is_empty());
+            } else {
+                assert_eq!(closed(&d.log()), [CompactionDisposition::Discarded]);
+                assert_eq!(texts(&next.messages[2]), [tail.as_str()]);
+                assert_eq!(next.messages[0], d.held.requests()[0].messages[0]);
+                let serial = if ready {
+                    next
+                } else {
+                    assert_eq!(next.messages.len(), 3);
+                    d.chat.wait(Pause::EndTurn).await;
+                    assert_eq!(started(&d.log()).len(), 1);
+                    d.chat.send("again");
+                    d.release(3).await
+                };
+                assert_eq!(serial.messages.last(), Some(&instruction()));
+                assert_eq!(serial.messages.len(), if ready { 4 } else { 6 });
+                let after = d.release(if ready { 3 } else { 4 }).await;
+                assert_eq!(after.messages.len(), 1);
+                assert!(texts(&after.messages[0])[0].contains("serial"));
+            }
+            d.chat.wait(Pause::EndTurn).await;
+            d.chat.quit();
+        })
+        .await;
+    assert_eq!(out, completed("done"));
+    assert_eq!(replaced(&d.log()).len(), 1);
+}
+
+async fn speculative_attempt_allowance() {
+    let e = env();
+    let billed = Err(ProviderError {
+        usage: Some(usage(800, 5)),
+        ..err(ErrorClass::Dropped).unwrap_err()
+    });
+    let (mut s, mut d) = Driver::new(
+        &e,
+        vec![
+            summary("one", BG_START, 10),
+            summary("two", BG_START, 10),
+            summary("three", BG_START, 10),
+        ],
+        vec![billed],
+        false,
+    );
+    let switch = s.model_switch();
+    let out = d
+        .run(&mut s, async |d| {
+            d.idle().await;
+            d.held.release_at(1);
+            let log = wait_log(d.e, &d.id, |ev| {
+                matches!(ev, LogEvent::CompactionClosed { .. })
+            })
+            .await;
+            assert_eq!(closed(&log), [CompactionDisposition::Failed]);
+            assert_eq!(d.meter.totals().2, Some(usage(BG_START + 800, 15)));
+            d.chat.send("again");
+            d.release(2).await;
+            d.chat.wait(Pause::EndTurn).await;
+            switch.request(change(OTHER, Some(BG_AT))).unwrap();
+            d.chat.send("switch");
+            assert_eq!(d.release(3).await.model, OTHER);
+            d.chat.wait(Pause::EndTurn).await;
+            assert_eq!(started(&d.log()).len(), 1);
+            d.chat.quit();
+        })
+        .await;
+    assert_eq!(out, completed("three"));
+    let spend = s.spend_usd();
+    assert_eq!(spend, d.meter.spent());
+    drop(s);
+    // Reopening restores the allowance. A whole-history serial replacement
+    // replenishes it and the first large successful input can start a new job.
+    let fake = Arc::new(FakeProvider::new(vec![
+        read("r1", "f.txt", BG_START),
+        read("r2", "f.txt", BG_AT),
+        summary("SERIAL", BG_AT, 10),
+        read("r3", "f.txt", BG_AT),
+        summary("NEXT", BG_AT, 10),
+        end("done"),
+    ]));
+    let mut deps = session_deps(&e, fake.clone(), Opts::default());
+    deps.session = Some(fusor_agent::CreatedSession::reopen(&e.store, &d.id).unwrap());
+    let mut config = cfg(Some(BG_AT));
+    config.model = model(OTHER);
+    let mut resumed = Session::resume(deps, config).unwrap();
+    assert_eq!(resumed.spend_usd(), spend);
+    assert_eq!(
+        resumed.run("resume".into(), CancellationToken::new()).await,
+        completed("done")
+    );
+    let log = d.log();
+    let modes: Vec<_> = log
+        .iter()
+        .filter_map(|ev| match ev {
+            LogEvent::CompactionStarted {
+                background,
+                messages,
+                ..
+            } => Some((background.unwrap(), *messages)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(modes, [(true, 1), (false, 11), (true, 1)]);
+    assert_eq!(replaced(&log).len(), 2);
+    assert_eq!(fake.requests().len(), 6);
 }
