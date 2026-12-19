@@ -40,7 +40,12 @@ impl LoginArgs {
                 return command.status();
             }
             let result = self
-                .sign_in(&command, login::can_ask(), login::present, login::confirm)
+                .sign_in(
+                    &command,
+                    login::can_ask(),
+                    login::present_login_page,
+                    login::confirm,
+                )
                 .await;
             login_outcome(result)
         })
@@ -450,7 +455,7 @@ mod tests {
                 // A returning account may reach presentation without a terminal.
                 sign_in(&launch, &fake).await;
                 let show = |warning: Option<&str>, url: &str, flag| {
-                    let shown = login::tests::piped(warning, url, flag);
+                    let shown = login::tests::without_opener(warning, url, flag);
                     assert!(!shown);
                     shown
                 };
@@ -683,11 +688,13 @@ mod tests {
         ] {
             let (home, launch, fake) = fixture().await;
             let program = home.path().join("stand-in");
+            let executable =
+                |body: &str| script(&program, &format!(r#"echo started > "$0.started"; {body}"#));
             match failure {
                 "permission" => fs::write(&program, "#!/bin/sh\nexit 0\n").unwrap(),
-                "exit" => script(&program, "echo raw-error >&2; exit 17"),
-                "signal" => script(&program, "kill -TERM $$"),
-                "timeout" => script(&program, "exec /bin/sleep 12"),
+                "exit" => executable("echo raw-error >&2; exit 17"),
+                "signal" => executable("kill -TERM $$"),
+                "timeout" => executable("exec /bin/sleep 12"),
                 _ => {}
             }
             let no_browser = failure == "no-browser";
@@ -701,9 +708,15 @@ mod tests {
                 let page = login::tests::local_page(warning, url, flag, |arg| {
                     assert_eq!(arg, url);
                     tried = true;
-                    stand_in(&program, arg)
+                    // The loopback issuer uses HTTP. Only the stand-in gets an HTTPS URL.
+                    stand_in(&program, &arg.replacen("http://", "https://", 1))
                 });
                 assert_eq!(tried, !flag);
+                assert_eq!(
+                    program.with_extension("started").exists(),
+                    matches!(failure, "exit" | "signal" | "timeout"),
+                    "{failure}"
+                );
                 let expected = if flag {
                     format!("Open this page in a browser to sign in:\n{url}\n")
                 } else {

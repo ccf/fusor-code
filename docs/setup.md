@@ -10,10 +10,12 @@ Opening your browser. If it does not open, use this page:
 <url>
 ```
 
-If the browser doesn't open, leave the command running and open the
-printed URL yourself. On a shared machine, use `fusor login --no-browser`
-to print the URL only. Otherwise, other local users may see the sign-in
-state and challenge in the arguments to the browser opener.
+On some Linux desktops the page may fail to open, so keep the command
+running and use the printed URL if that happens.
+
+On a shared machine, use `fusor login --no-browser` to print the URL only.
+Otherwise, other local users may see the sign-in state and challenge in
+the arguments to the browser opener.
 
 Back in the terminal, check the account if asked. To keep it, press
 1 and then Enter. When the plan is ready, the command ends with these lines.

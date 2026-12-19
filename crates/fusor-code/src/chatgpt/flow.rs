@@ -3901,7 +3901,8 @@ mod tests {
         let mut options = options(false);
         options.port = None;
         options.no_browser = true;
-        let show = |url: &str, flag| login::present(Some(&probe_warning()), url, flag);
+        let show =
+            |url: &str, flag| login::tests::without_opener(Some(&probe_warning()), url, flag);
         let grant = authenticate(&check.ctx(), &options, true, show, login::confirm)
             .await
             .map_err(sign_in_stage)?;

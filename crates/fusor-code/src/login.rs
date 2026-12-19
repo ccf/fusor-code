@@ -53,7 +53,7 @@ pub(crate) fn can_ask() -> bool {
         && ask::can_ask(std::env::var("TERM").ok().as_deref())
 }
 
-pub(crate) fn present(warning: Option<&str>, url: &str, no_browser: bool) -> bool {
+pub(crate) fn present_login_page(warning: Option<&str>, url: &str, no_browser: bool) -> bool {
     present_with(warning, url, no_browser, crate::opener::open)
 }
 
@@ -243,10 +243,8 @@ pub(crate) mod tests {
         String::from_utf8(out).unwrap()
     }
 
-    pub(crate) fn piped(warning: Option<&str>, url: &str, flag: bool) -> bool {
-        present_with(warning, url, flag, |_| {
-            panic!("tried to open a redirected page")
-        })
+    pub(crate) fn without_opener(warning: Option<&str>, url: &str, flag: bool) -> bool {
+        present_with(warning, url, flag, |_| panic!("unexpected browser attempt"))
     }
 
     pub(crate) fn check_account(lines: Vec<String>) {
@@ -426,7 +424,9 @@ pub(crate) mod tests {
         if let Some(program) = env::var_os(CHILD) {
             let program = PathBuf::from(program);
             let flag = env::var_os("PRINT_ONLY").is_some();
-            assert!(can_ask());
+            let stdin = env::var_os("REDIRECT_STDIN").is_none();
+            assert_eq!(io::stdin().is_terminal(), stdin);
+            assert_eq!(can_ask(), stdin && env::var("TERM").unwrap() != "dumb");
             println!("begin page");
             let start = Instant::now();
             assert!(present_with(None, &url, flag, |arg| {
@@ -456,7 +456,8 @@ pub(crate) mod tests {
         );
         let run = |extra: &[(&str, &str)], display: bool| {
             let mut child = Command::new("script");
-            let cmd = r#"exec "$EXE" --exact "$NAME" --nocapture"#;
+            let cmd = r#"if [ "$REDIRECT_STDIN" ]; then exec </dev/null; fi
+                exec "$EXE" --exact "$NAME" --nocapture"#;
             #[cfg(target_os = "macos")]
             child.args(["-q", "/dev/null", "sh", "-c", cmd]);
             #[cfg(target_os = "linux")]
@@ -469,13 +470,25 @@ pub(crate) mod tests {
                 .env("HOME", home.path())
                 .env("TERM", "xterm")
                 .env("SHELL", "/bin/sh")
-                .env("PATH", "/bin:/usr/bin")
+                .env("PATH", "/bin:/usr/bin:/unsafe")
                 .env("BROWSER", "ignore-me")
+                .env("XDG_DATA_DIRS", "/unsafe/data")
+                .env("XDG_DATA_HOME", "/unsafe/home")
+                .env("XDG_CONFIG_HOME", "/unsafe/config")
+                .env("XDG_CONFIG_DIRS", "/unsafe/dirs")
                 .env("OPENAI_API_KEY", "fake-key")
                 .env("HTTPS_PROXY", "fake-proxy")
                 .env("XAUTHORITY", "auth")
                 .env("XDG_RUNTIME_DIR", "runtime")
                 .env("DBUS_SESSION_BUS_ADDRESS", "bus")
+                .env("XDG_CURRENT_DESKTOP", "KDE")
+                .env("XDG_SESSION_TYPE", "x11")
+                .env("DESKTOP_SESSION", "plasma")
+                .env("KDE_FULL_SESSION", "true")
+                .env("KDE_SESSION_VERSION", "6")
+                .env("LANG", "C")
+                .env("LC_ALL", "C")
+                .env("LC_CTYPE", "C")
                 .envs(extra.iter().copied());
             if display {
                 child.env("DISPLAY", ":0").env("WAYLAND_DISPLAY", "wayland");
@@ -502,13 +515,15 @@ pub(crate) mod tests {
             assert_eq!(run(&[(key, "")], true), remote);
         }
         assert_eq!(run(&[("FUSOR_TASK", "")], true), manual);
+        assert_eq!(run(&[("REDIRECT_STDIN", "1")], true), manual);
+        assert_eq!(run(&[("TERM", "dumb")], true), manual);
         assert_eq!(run(&[("PRINT_ONLY", "1"), ("SSH_TTY", "")], true), manual);
         if cfg!(target_os = "linux") {
             assert_eq!(run(&[], false), remote);
         }
         assert!(!record.exists());
         let opened = format!("{OPEN}\n{url}\nstarting child\n");
-        assert_eq!(run(&[], true), opened);
+        assert_eq!(run(&[("SSH_CLIENT", "127.0.0.1 1234 22")], true), opened);
         assert_eq!(fs::read_to_string(&record).unwrap(), format!("1\n{url}\n"));
         let vars = fs::read_to_string(program.with_extension("env")).unwrap();
         // The stand-in's /bin/sh adds its own bookkeeping before running env.
@@ -526,6 +541,14 @@ pub(crate) mod tests {
                 "WAYLAND_DISPLAY=wayland",
                 "XAUTHORITY=auth",
                 "XDG_RUNTIME_DIR=runtime",
+                "XDG_CURRENT_DESKTOP=KDE",
+                "XDG_SESSION_TYPE=x11",
+                "DESKTOP_SESSION=plasma",
+                "KDE_FULL_SESSION=true",
+                "KDE_SESSION_VERSION=6",
+                "LANG=C",
+                "LC_ALL=C",
+                "LC_CTYPE=C",
             ]);
         }
         expected.sort();

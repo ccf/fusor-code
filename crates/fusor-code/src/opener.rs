@@ -14,6 +14,7 @@ const PROGRAM: &str = "/usr/bin/xdg-open";
 
 #[cfg(target_os = "macos")]
 const KEEP: &[&str] = &["HOME"];
+// Preserve desktop and locale hints, excluding program names, search paths and loader settings.
 #[cfg(target_os = "linux")]
 const KEEP: &[&str] = &[
     "HOME",
@@ -22,6 +23,14 @@ const KEEP: &[&str] = &[
     "XAUTHORITY",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "DESKTOP_SESSION",
+    "KDE_FULL_SESSION",
+    "KDE_SESSION_VERSION",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
 ];
 
 pub(crate) fn open(url: &str) -> bool {
@@ -29,6 +38,9 @@ pub(crate) fn open(url: &str) -> bool {
 }
 
 fn run(program: &Path, url: &str) -> bool {
+    if !url.starts_with("https://") {
+        return false;
+    }
     let mut command = Command::new(program);
     command
         .arg(url)
@@ -100,12 +112,32 @@ pub(crate) mod tests {
         super::run(path, url)
     }
 
+    #[test]
+    fn only_https_urls_reach_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("stand-in");
+        let marker = program.with_extension("started");
+        script(&program, r#"echo started > "$0.started""#);
+        for url in ["-a Calculator --args x", "http://example.test/"] {
+            let accepted = stand_in(&program, url);
+            assert!(!marker.exists(), "started the child for {url}");
+            assert!(!accepted);
+        }
+        assert!(stand_in(&program, "https://example.test/"));
+        assert!(marker.exists());
+    }
+
     pub(crate) fn reaped(path: &Path, start: Instant) {
         use rustix::process::{Pid, test_kill_process};
-        assert!((Duration::from_secs(2)..Duration::from_secs(5)).contains(&start.elapsed()));
+        let limit = Duration::from_millis(3500);
+        let elapsed = start.elapsed();
+        assert!(
+            (Duration::from_secs(2)..limit).contains(&elapsed),
+            "{elapsed:?}"
+        );
         let pid = fs::read_to_string(path).unwrap();
         let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
-        while test_kill_process(pid).is_ok() && start.elapsed() < Duration::from_secs(5) {
+        while test_kill_process(pid).is_ok() && start.elapsed() < limit {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
@@ -113,6 +145,9 @@ pub(crate) mod tests {
 
     #[test]
     fn only_the_terminal_presenter_can_call_the_opener() {
+        // Split the names so these guard literals don't count as uses in test code.
+        const PRESENTER: &str = concat!("present_", "login_page");
+        const OPEN: &str = concat!("opener::", "open");
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut dirs = vec![src.clone()];
         let mut calls = Vec::new();
@@ -127,19 +162,25 @@ pub(crate) mod tests {
                     continue;
                 }
                 let text = fs::read_to_string(&path).unwrap();
-                let code: String = text
+                let full: String = text
                     .lines()
                     .map(str::trim)
                     .filter(|l| !l.starts_with("//"))
                     .flat_map(str::split_whitespace)
                     .collect();
                 // Test-only items can also appear between production functions.
-                let code = code.split("#[cfg(test)]modtests{").next().unwrap();
+                let code = full.split("#[cfg(test)]modtests{").next().unwrap();
                 let code = code
                     .split("#[cfg(test)]pub(crate)modtests{")
                     .next()
                     .unwrap();
                 let file = path.strip_prefix(&src).unwrap().to_str().unwrap();
+                for name in [PRESENTER, OPEN] {
+                    assert!(
+                        !full[code.len()..].contains(name),
+                        "test code in {file} names {name}"
+                    );
+                }
                 if file == "opener.rs" {
                     for (os, program) in
                         [("macos", "/usr/bin/open"), ("linux", "/usr/bin/xdg-open")]
@@ -149,6 +190,25 @@ pub(crate) mod tests {
                             r#"#[cfg(target_os="{os}")]constPROGRAM:&str="{program}";"#
                         )));
                     }
+                    for (os, keep) in [
+                        ("macos", r#""HOME""#),
+                        (
+                            "linux",
+                            concat!(
+                                r#""HOME","DISPLAY","WAYLAND_DISPLAY","XAUTHORITY","XDG_RUNTIME_DIR","#,
+                                r#""DBUS_SESSION_BUS_ADDRESS","XDG_CURRENT_DESKTOP","XDG_SESSION_TYPE","#,
+                                r#""DESKTOP_SESSION","KDE_FULL_SESSION","KDE_SESSION_VERSION","#,
+                                r#""LANG","LC_ALL","LC_CTYPE","#,
+                            ),
+                        ),
+                    ] {
+                        assert!(
+                            code.contains(&format!(
+                                r#"#[cfg(target_os="{os}")]constKEEP:&[&str]=&[{keep}];"#
+                            )),
+                            "{os} KEEP"
+                        );
+                    }
                     assert!(
                         code.contains(
                             "pub(crate)fnopen(url:&str)->bool{run(Path::new(PROGRAM),url)}"
@@ -157,9 +217,13 @@ pub(crate) mod tests {
                     assert_eq!(code.matches("run(").count(), 2);
                     assert_eq!(code.matches("pub(").count(), 1);
                     assert_eq!(code.matches("Command::new(").count(), 1);
-                    assert!(code.contains(
-                        "Command::new(program);command.arg(url).current_dir(\"/\").env_clear()"
-                    ));
+                    assert_eq!(code.matches("var_os(").count(), 1);
+                    assert!(code.contains(concat!(
+                        "fnrun(program:&Path,url:&str)->bool{",
+                        r#"if!url.starts_with("https://"){returnfalse;}"#,
+                        "letmutcommand=Command::new(program);",
+                        r#"command.arg(url).current_dir("/").env_clear()"#,
+                    )));
                     assert_eq!(code.matches(".arg").count(), 1);
                     assert_eq!(code.matches(".spawn()").count(), 1);
                     for forbidden in [
@@ -178,15 +242,16 @@ pub(crate) mod tests {
                         assert!(!code.contains(name), "{file} contains {name}");
                     }
                 }
-                for name in ["opener", "login::present"] {
+                for name in ["opener", PRESENTER] {
                     for _ in code.matches(name) {
                         calls.push((file.to_owned(), name));
                     }
                 }
                 if file == "login.rs" {
-                    assert!(
-                        code.contains("present_with(warning,url,no_browser,crate::opener::open)")
-                    );
+                    assert_eq!(code.matches("present_with(").count(), 2);
+                    assert!(code.contains(&format!(
+                        "present_with(warning,url,no_browser,crate::{OPEN})"
+                    )));
                 }
             }
         }
@@ -194,8 +259,9 @@ pub(crate) mod tests {
         assert_eq!(
             calls,
             [
-                ("chatgpt/command.rs".into(), "login::present"),
+                ("chatgpt/command.rs".into(), PRESENTER),
                 ("login.rs".into(), "opener"),
+                ("login.rs".into(), PRESENTER),
                 ("main.rs".into(), "opener")
             ]
         );
