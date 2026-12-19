@@ -7,6 +7,12 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- In sessions without a dollar limit, the lead can keep working while it
+  summarises earlier messages. Chat shows `Conversation compacted` when the
+  summary takes effect. Even an unused summary can cost money or use ChatGPT
+  plan allowance. Set `"autoCompactBackgroundEnabled": false` in
+  `~/.fusor/settings.json` or a `--settings` file to wait until the threshold
+  before starting automatic compaction.
 - Run `fusor` without arguments and answer the folder trust question if it
   appears. If you have no key or usable sign-in, press Enter to **Continue
   with ChatGPT** or choose one provider's key. Fusor checks and saves that
@@ -26,7 +32,7 @@ Entries are written for people who use Fusor or script against it.
 - `fusor stats --json` includes `compaction_waits` only for sessions with
   completed background compactions. It gives `completed` and
   `installed_without_wait`, plus `joined` and `waited_ms` under `threshold`,
-  `overflow` and `requested`. Compaction still runs serially.
+  `overflow` and `requested`.
 - For compactions logged by this version or later, `fusor stats` no longer
   counts an interrupted summary in `compactions_failed`. The `Compactions:`
   line also shows the cost when both the installation and failure counts
@@ -67,7 +73,7 @@ Entries are written for people who use Fusor or script against it.
 
 - The status row and `/status` show the conversation's context use after compaction
   and on resume. A `~` marks estimates until the next answer. Automatic compaction
-  starts when new messages, including tool results, bring context use to the threshold.
+  counts new messages, including tool results, before the next request.
 
 ## [0.4.0] - 2026-12-18
 

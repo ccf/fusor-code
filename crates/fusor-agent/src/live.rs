@@ -63,6 +63,8 @@ pub enum LiveEvent {
     },
     /// The conversation's context figure changed.
     Context(ContextReading),
+    /// Redraw the shared meter without ending a foreground response.
+    SpendChanged,
     /// An ordinary model turn finished and was charged.
     TurnDone { usage: Usage, cost_usd: Decimal },
     /// The session waits on its inbox for this.
@@ -80,7 +82,9 @@ pub enum LiveEvent {
     },
     /// The session started summarizing its history.
     CompactionStarted { reason: CompactionReason },
-    /// The summary replaced the history (`accepted`), or the history was kept.
+    /// Show the background installation and the whole new estimate together.
+    CompactionInstalled(ContextReading),
+    /// A serial attempt finished or a wait ended without installing.
     CompactionDone { accepted: bool },
     /// The lead changed models, or went back after a refused first request.
     ModelSwitched {

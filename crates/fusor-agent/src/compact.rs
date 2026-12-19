@@ -28,6 +28,12 @@ pub trait Compactor: Send + Sync {
     /// Blocks to place after the summary in the replaced history, built fresh each time.
     /// An error rejects the compaction: the history stays whole.
     fn reinject(&self) -> Result<Vec<ContentBlock>, String>;
+
+    /// Sequence of stops on shared plan access. A closed plan is ineligible
+    /// even if the lead itself has not received a refusal yet.
+    fn plan_epoch(&self) -> Option<u64> {
+        Some(0)
+    }
 }
 
 /// The prompt size at which the lead compacts: 85% of the smaller of the model's `window`

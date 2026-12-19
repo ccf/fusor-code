@@ -242,6 +242,27 @@ Keys you type are saved to
 and Fusor refuses to read the file if group or others can. If setup cannot
 save a key you typed, it says why and exits with code 1.
 
+## Automatic compaction
+
+The lead normally compacts at 85% of its context window, or of
+`autoCompactWindow` if you set a smaller window. In sessions without a dollar
+limit, it can start preparing a summary in the background at 90% of that
+threshold. For a million-token window, preparation can start at 765,000
+tokens. At 850,000 the lead waits if the summary is still running.
+
+As soon as it can safely use the summary for the next request, the lead
+replaces the earlier messages and keeps everything added since. Chat shows
+`Conversation compacted`. Even a summary you never use can
+[cost money or use plan allowance](costs.md#background-compaction).
+
+To keep automatic compaction but start only at the threshold, set
+`"autoCompactBackgroundEnabled": false` in `~/.fusor/settings.json` or in a
+file you pass with `--settings FILE`. The explicit file takes precedence.
+Folder settings cannot change this switch, even in a trusted project.
+`"autoCompactEnabled": false` turns off both forms of automatic compaction.
+You can still compact when changing models, and the lead can still recover
+if a provider refuses an oversized request.
+
 ## Update check
 
 Interactive chat checks the crates.io index for a newer `fusor-code` at most once a day.

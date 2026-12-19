@@ -822,3 +822,89 @@ async fn a_restored_plan_step_keeps_its_mark() {
     assert_eq!(rows[0]["on_plan"], true);
     assert_eq!(rows[0]["step_spend_usd"], "0.25");
 }
+
+#[tokio::test]
+async fn reopening_shared_plan_access_does_not_revive_a_summary() {
+    use fusor_agent::{HeldProvider, LiveEvent, Session};
+    use fusor_protocol::{CompactionDisposition, LogEvent};
+    use tokio_util::sync::CancellationToken;
+
+    for ready in [false, true] {
+        let router = Router::on_plan();
+        router.sidekick("t1", vec![pause(ErrorClass::PlanLimit)]);
+        let h = H::new(options(&router)).await;
+        let mut first = call("a", "Read", json!({"file_path":"README.md"})).unwrap();
+        first.usage.input = 92_000;
+        let held = Arc::new(
+            HeldProvider::indexed(
+                vec![Ok(first), end("waiting"), end("done")],
+                vec![end("obsolete")],
+            )
+            .with_id(ProviderId::OpenAi)
+            .on_plan(),
+        );
+        let mut deps = h.lead_deps(None);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        deps.live = Some(tx);
+        deps.provider = held.clone();
+        deps.compactor = Some(h.sup.compactor());
+        let mut cfg = lead_cfg();
+        cfg.model = ModelRef {
+            provider: ProviderId::OpenAi,
+            model: LUNA.into(),
+        };
+        cfg.compact_at = Some(100_000);
+        let mut lead = Session::new(deps, cfg).unwrap();
+        let control = async {
+            held.wait_for(0).await;
+            held.release_at(0);
+            let first = held.wait_for(1).await;
+            held.wait_for(2).await;
+            let summary = if request_text(&first).contains(fusor_agent::COMPACT_INSTRUCTION) {
+                1
+            } else {
+                2
+            };
+            if ready {
+                held.release_at(summary);
+                while rx.recv().await.unwrap() != LiveEvent::SpendChanged {}
+            }
+            start(&h).await;
+            assert!(
+                h.next_events().await.unwrap()[0]
+                    .text
+                    .contains("plan_limit")
+            );
+            assert_eq!(h.sup.compactor().plan_epoch(), None);
+            h.sup.reopen_plan_delegation(PlanLimit, TryAgain).unwrap();
+            assert_eq!(h.sup.compactor().plan_epoch(), Some(1));
+            if !ready {
+                held.release_at(summary);
+                while rx.recv().await.unwrap() != LiveEvent::SpendChanged {}
+            }
+            held.release_at(3 - summary);
+            let next = held.wait_for(3).await;
+            assert_eq!(next.messages[0], first.messages[0]);
+            held.release_at(3);
+        };
+        let (out, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(lead.run("go".into(), CancellationToken::new()), control)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(out, TurnOutcome::Completed { .. }));
+        let log = h.repo.store.read_log(lead.id()).unwrap();
+        assert!(log.iter().any(|r| matches!(
+            r.event,
+            LogEvent::CompactionClosed {
+                disposition: CompactionDisposition::Discarded,
+                ..
+            }
+        )));
+        assert!(
+            !log.iter()
+                .any(|r| matches!(r.event, LogEvent::HistoryReplaced { .. }))
+        );
+        h.sup.end_run(RunEnd::Quit).await;
+    }
+}

@@ -798,6 +798,7 @@ impl App {
                 self.transcript
                     .tool_result(&mut self.tools, &id, is_error, content, None);
             }
+            LiveEvent::SpendChanged => {}
             LiveEvent::Context(reading) => self.status.context = Some(reading),
             // This accounts for a model response before its tools execute. Only
             // the end of the person's turn closes a run of tool-only responses.
@@ -982,6 +983,10 @@ impl App {
                     "Compacting the conversation before the model change…"
                 }
             }),
+            LiveEvent::CompactionInstalled(reading) => {
+                self.status.context = Some(reading);
+                self.transcript.note("Conversation compacted");
+            }
             LiveEvent::CompactionDone { accepted: true } => {
                 self.transcript.note("Conversation compacted")
             }

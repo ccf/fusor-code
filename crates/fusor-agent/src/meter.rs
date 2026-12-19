@@ -92,6 +92,11 @@ impl SpendMeter {
         self.lock().limit
     }
 
+    /// Concurrent requests cannot reserve a share of a finite ceiling.
+    pub(crate) fn capped(&self) -> bool {
+        self.limit().is_some() || self.parent().is_some_and(|p| p.capped())
+    }
+
     /// Whether this meter or any meter above it is at its limit.
     pub fn exhausted(&self) -> bool {
         let own = {
