@@ -5,8 +5,6 @@ Entries are written for people who use Fusor or script against it.
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-19
-
 ### Added
 
 - Commits and pull requests that Fusor's models make for you now name Fusor:
@@ -17,6 +15,11 @@ Entries are written for people who use Fusor or script against it.
   they came from. A Claude Code opt-out (`includeCoAuthoredBy: false` or an empty
   attribution field) carries over once. This changes the lead's and sidekicks'
   system prompts, so the first request after upgrading writes a new cache prefix.
+
+## [0.5.0] - 2026-12-19
+
+### Added
+
 - Keep overrides for one trusted repository in `.fusor/settings.local.json`.
   It takes precedence over the shared `.fusor/settings.json`. Both files
   count in the folder trust question and checks for new allow rules.
