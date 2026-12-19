@@ -248,6 +248,7 @@ The current release is 0.3.0. It supports interactive chat, unattended runs, del
 and landings on macOS on Apple silicon and on Linux. On a first run, Fusor asks for a
 key if it finds none and offers default models when a pair can run. You can choose
 to have it remember a trusted folder. Lines marked <sup>soon</sup> are not in a release yet.
+See the [roadmap](docs/roadmap.md) for what's planned and in what order.
 
 Only the Anthropic path has been run against a live key so far; the OpenAI and OpenRouter
 paths are covered only by tests against a mock server. Expect breaking changes between 0.x
@@ -262,6 +263,7 @@ releases; [CHANGELOG.md](CHANGELOG.md) lists what each release changes and its k
 - [Costs and cache tiers](docs/costs.md)
 - [Security notes](docs/security-notes.md)
 - [Planned sandbox: platform notes](docs/platform-support.md)
+- [Roadmap](docs/roadmap.md)
 - [Contributing](CONTRIBUTING.md), which covers the checks CI runs
 - [Releasing](docs/releasing.md)
 
