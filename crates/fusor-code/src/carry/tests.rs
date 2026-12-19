@@ -98,8 +98,7 @@ fn attribution_preview_shows_the_legacy_key_and_both_empty_values_once() {
     let p = fixture.process();
     fs::create_dir_all(&p.paths.claude_dir).unwrap();
     let file = p.paths.claude_dir.join("settings.json");
-    let original =
-        r#"{"includeCoAuthoredBy":false,"attribution":{"commit":"Other: tool","pr":""}}"#;
+    let original = r#"{"includeCoAuthoredBy":false,"attribution":{"pr":""}}"#;
     fs::write(&file, original).unwrap();
     let (settings, _) = load_settings(&p.paths, &p.fs, TrustState::Untrusted, None);
     let suggest = || {
@@ -149,6 +148,17 @@ fn attribution_upgrade_imports_only_personal_opt_outs_and_names_their_source() {
             Value::Null,
             "",
         ),
+        // Claude Code's text outranks its deprecated switch: this person kept attribution on.
+        (
+            json!({"includeCoAuthoredBy":false,"attribution":{"commit":"Co-Authored-By: Claude <noreply@anthropic.com>"}}),
+            Value::Null,
+            "",
+        ),
+        (
+            json!({"includeCoAuthoredBy":false,"attribution":{"commit":"Co-Authored-By: Claude <noreply@anthropic.com>","pr":""}}),
+            json!({"pr":""}),
+            "attribution.pr",
+        ),
     ] {
         let fixture = Fixture::new();
         let p = fixture.process();
@@ -184,6 +194,54 @@ fn attribution_upgrade_imports_only_personal_opt_outs_and_names_their_source() {
         fs::write(file, r#"{"attribution":{"commit":"","pr":""}}"#).unwrap();
         assert!(snapshot(&p, &[]).is_empty());
     }
+}
+
+#[test]
+fn an_import_record_written_before_attribution_still_carries_the_opt_out_once() {
+    let fixture = Fixture::new();
+    let p = fixture.process();
+    for dir in [&p.paths.claude_dir, &p.paths.fusor_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    // The record exactly as the release before attribution wrote it.
+    let state = p.paths.fusor_dir.join(STATE);
+    fs::write(
+        &state,
+        r#"{"version":1,"dynamic_lead":false,"personal":[],"folders":{},"imported_lead":null,"defaults_chosen":true}"#,
+    )
+    .unwrap();
+    fs::write(
+        p.paths.claude_dir.join("settings.json"),
+        r#"{"includeCoAuthoredBy":false}"#,
+    )
+    .unwrap();
+    let own = p.paths.fusor_dir.join("settings.json");
+    let (lines, saved) = snapshot(&p, &[]).upgrade(&Scanner::empty());
+    assert!(saved, "{lines:?}");
+    assert_eq!(
+        lines,
+        [
+            "Your attribution.commit was off from ~/.claude/settings.json (includeCoAuthoredBy).",
+            "Saved attribution.commit in ~/.fusor/settings.json.",
+        ]
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&own).unwrap()).unwrap(),
+        json!({"attribution":{"commit":""}})
+    );
+    let record: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    assert_eq!(record["version"], 1);
+    // The next launch imports nothing, and nor does one after the person deletes the value.
+    let next = snapshot(&p, &[]);
+    assert!(next.is_empty());
+    save(next);
+    fs::write(&own, "{}").unwrap();
+    for _ in 0..2 {
+        let later = snapshot(&p, &[]);
+        assert!(later.is_empty());
+        save(later);
+    }
+    assert_eq!(fs::read_to_string(&own).unwrap(), "{}");
 }
 
 #[test]

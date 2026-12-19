@@ -129,12 +129,7 @@ pub fn tag_escaped(text: &str) -> String {
             '"' => escaped.push_str("&quot;"),
             '<' => escaped.push_str("&lt;"),
             '>' => escaped.push_str("&gt;"),
-            '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}' => escaped.push('?'),
-            c if c.is_control() => escaped.push('?'),
+            c if c.is_control() || fusor_config::direction_mark(c) => escaped.push('?'),
             c => escaped.push(c),
         }
     }

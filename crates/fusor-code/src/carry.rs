@@ -35,6 +35,12 @@ const FOLDER: [&str; 4] = [
     "autoCompactWindow",
 ];
 
+fn attribution_keys() -> impl Iterator<Item = String> {
+    ATTRIBUTION
+        .into_iter()
+        .map(|field| format!("attribution.{field}"))
+}
+
 /// Store outstanding keys, not a global "done" bit. Keep the identity of an
 /// imported personal lead so it does not mask a second folder's old lead.
 /// An explicitly chosen personal lead outranked every Claude model.
@@ -57,6 +63,10 @@ struct Pending {
     folders: BTreeMap<PathBuf, BTreeSet<String>>,
     imported_lead: Option<String>,
     defaults_chosen: bool,
+    // A record from before attribution lacks its keys. Seed them once, without a new
+    // version, so an older binary can still read the record.
+    #[serde(default)]
+    attribution_seeded: bool,
 }
 
 #[derive(PartialEq)]
@@ -118,7 +128,12 @@ impl Pending {
         {
             return Err(recover(&format!("has unsupported version {v}")));
         }
-        serde_json::from_value(doc).map(Some).map_err(invalid)
+        let mut state: Self = serde_json::from_value(doc).map_err(invalid)?;
+        if !state.attribution_seeded {
+            state.attribution_seeded = true;
+            state.personal.extend(attribution_keys());
+        }
+        Ok(Some(state))
     }
 
     fn read(
@@ -168,7 +183,7 @@ impl Pending {
             .chain(["maxBudgetUsd"])
             .chain(MODEL_ALIASES.map(|(alias, _)| alias))
             .map(String::from)
-            .chain(ATTRIBUTION.map(|field| format!("attribution.{field}")))
+            .chain(attribution_keys())
             .collect();
         Ok((
             Self {
@@ -180,6 +195,7 @@ impl Pending {
                 folders,
                 imported_lead: None,
                 defaults_chosen: false,
+                attribution_seeded: true,
             },
             history,
         ))

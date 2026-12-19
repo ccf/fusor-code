@@ -1,6 +1,6 @@
 //! Settings loading: precedence, merge, the repo-trust boundary and the credential guard.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -134,6 +134,22 @@ fn attribution_imports_only_personal_claude_opt_outs() {
         json!({"includeCoAuthoredBy":"false","attribution":{"commit":false,"pr":"Other"}}),
     );
     assert!(imports().is_empty());
+    // Claude Code's `attribution` outranks the deprecated switch: a custom text is no opt-out.
+    write(
+        &t.user(),
+        json!({"includeCoAuthoredBy":false,"attribution":{"commit":"Co-Authored-By: Claude <noreply@anthropic.com>"}}),
+    );
+    assert!(imports().is_empty());
+    for kept in [
+        json!({"includeCoAuthoredBy":false}),
+        json!({"includeCoAuthoredBy":false,"attribution":{"pr":"Other"}}),
+    ] {
+        write(&t.user(), kept);
+        assert_eq!(
+            imports()[&Scope::User],
+            *json!({"includeCoAuthoredBy":false}).as_object().unwrap()
+        );
+    }
 }
 
 #[test]
@@ -196,19 +212,190 @@ fn attribution_merges_trusted_files_flag_and_policy_per_field() {
         (Scope::FusorLocal, t.fusor_local())
     );
     write(&t.flag(), json!({"attribution":{"commit":"","pr":"Flag"}}));
+    // Managed policy is Claude Code's file: its text names another tool.
     write(&t.managed_file(), json!({"attribution":{"pr":"Policy"}}));
     let (managed, report) = load(&t, Some(&t.flag()));
     assert!(report.is_empty(), "{report:?}");
     assert_eq!(managed.attribution().commit, "");
-    assert_eq!(managed.attribution().pr, "Policy");
+    assert_eq!(managed.attribution().pr, "Flag");
     assert_eq!(
         managed.sources["/attribution/commit"],
         (Scope::Flag, t.flag())
     );
+    assert_eq!(managed.sources["/attribution/pr"], (Scope::Flag, t.flag()));
+    write(&t.managed_file(), json!({"attribution":{"pr":""}}));
+    let (managed, report) = load(&t, Some(&t.flag()));
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(managed.attribution().pr, "");
     assert_eq!(
         managed.sources["/attribution/pr"],
         (Scope::Managed, t.managed_file())
     );
+}
+
+#[test]
+fn managed_policy_honours_only_claude_opt_outs_and_they_outrank_every_file() {
+    let t = Tree::new();
+    let default = fusor_config::Attribution::default();
+    write(
+        &t.fusor_user(),
+        json!({"attribution":{"commit":"By: personal","pr":"Personal"}}),
+    );
+    write(
+        &t.fusor_local(),
+        json!({"attribution":{"commit":"By: local","pr":"Local"}}),
+    );
+    write(
+        &t.flag(),
+        json!({"attribution":{"commit":"By: flag","pr":"Flag"}}),
+    );
+    let cases = [
+        // The deprecated switch alone, or with an empty text, turns commits off.
+        (json!({"includeCoAuthoredBy":false}), "", "Flag"),
+        (
+            json!({"includeCoAuthoredBy":false,"attribution":{"commit":""}}),
+            "",
+            "Flag",
+        ),
+        (json!({"attribution":{"commit":"","pr":""}}), "", ""),
+        (
+            json!({"attribution":{"pr":"","sessionUrl":""}}),
+            "By: flag",
+            "",
+        ),
+        // A text, even beside the deprecated switch, is Claude's and not an opt-out.
+        (
+            json!({"includeCoAuthoredBy":false,"attribution":{"commit":"Co-Authored-By: Claude <noreply@anthropic.com>"}}),
+            "By: flag",
+            "Flag",
+        ),
+        (
+            json!({"attribution":{"commit":"bad text","pr":"bad\nline"}}),
+            "By: flag",
+            "Flag",
+        ),
+        (
+            json!({"includeCoAuthoredBy":true,"attribution":"x"}),
+            "By: flag",
+            "Flag",
+        ),
+    ];
+    for (managed, commit, pr) in cases {
+        write(&t.managed_file(), managed.clone());
+        let (settings, report) = load(&t, Some(&t.flag()));
+        assert!(report.is_empty(), "{managed}: {report:?}");
+        assert_eq!(settings.attribution().commit, commit, "{managed}");
+        assert_eq!(settings.attribution().pr, pr, "{managed}");
+        for (field, value) in [("commit", commit), ("pr", pr)] {
+            let pointer = format!("/attribution/{field}");
+            let expected = if value.is_empty() {
+                t.managed_file()
+            } else {
+                t.flag()
+            };
+            assert_eq!(settings.sources[&pointer].1, expected, "{managed} {field}");
+        }
+    }
+    // Without other files, a managed text still leaves Fusor's default.
+    fs::remove_file(t.flag()).unwrap();
+    fs::remove_file(t.fusor_user()).unwrap();
+    fs::remove_file(t.fusor_local()).unwrap();
+    write(
+        &t.managed_file(),
+        json!({"attribution":{"commit":"Co-Authored-By: Claude <noreply@anthropic.com>","pr":"Claude"}}),
+    );
+    let (settings, report) = load(&t, None);
+    assert!(report.is_empty(), "{report:?}");
+    assert_eq!(settings.attribution(), default);
+}
+
+#[test]
+fn an_invalid_higher_value_never_turns_attribution_back_on() {
+    let t = Tree::new();
+    write(
+        &t.fusor_user(),
+        json!({"attribution":{"commit":"","pr":""}}),
+    );
+    for bad in [
+        json!({"attribution":"off"}),
+        json!({"attribution":{"commit":"not a trailer","pr":"two\nlines"}}),
+        json!({"attribution":{"commit":false,"pr":3}}),
+    ] {
+        write(&t.fusor_project(), bad.clone());
+        let (settings, report) = load(&t, None);
+        assert_eq!(settings.attribution().commit, "", "{bad}");
+        assert_eq!(settings.attribution().pr, "", "{bad}");
+        assert_eq!(
+            settings.sources["/attribution/commit"],
+            (Scope::FusorUser, t.fusor_user())
+        );
+        assert!(!report.attribution_warnings.is_empty(), "{bad}");
+        assert!(
+            report
+                .attribution_warnings
+                .iter()
+                .all(|(file, _)| file == &t.fusor_project())
+        );
+        let distinct: BTreeSet<_> = report.attribution_warnings.iter().collect();
+        assert_eq!(distinct.len(), report.attribution_warnings.len());
+    }
+    // A valid middle file still wins over the personal one below an invalid top.
+    write(&t.fusor_project(), json!({"attribution":{"pr":"Shared"}}));
+    write(&t.fusor_local(), json!({"attribution":{"pr":"x\u{1b}"}}));
+    let (settings, report) = load(&t, None);
+    assert_eq!(settings.attribution().pr, "Shared");
+    assert_eq!(report.attribution_warnings.len(), 1);
+    assert_eq!(report.attribution_warnings[0].0, t.fusor_local());
+}
+
+#[test]
+fn attribution_text_is_bounded_and_free_of_hidden_characters() {
+    let t = Tree::new();
+    let default = fusor_config::Attribution::default();
+    let line = |n: usize| format!("By: {}", "x".repeat(n - 4));
+    let eight = (1..=8).map(|i| format!("By-{i}: x")).collect::<Vec<_>>();
+    let nine = (1..=9).map(|i| format!("By-{i}: x")).collect::<Vec<_>>();
+    let pr = |n: usize| "é".repeat(n);
+    for (commit, pr, valid) in [
+        (eight.join("\n"), pr(200), true),
+        (line(200), "Made with Fusor".into(), true),
+        (nine.join("\n"), pr(200), false),
+        (line(201), "Made with Fusor".into(), false),
+        (format!("{}\n{}", line(10), line(201)), "ok".into(), false),
+    ] {
+        write(
+            &t.fusor_user(),
+            json!({"attribution":{"commit":commit,"pr":pr}}),
+        );
+        let (settings, report) = load(&t, None);
+        assert_eq!(report.attribution_warnings.is_empty(), valid, "{commit}");
+        let expected = if valid {
+            commit.as_str()
+        } else {
+            default.commit.as_str()
+        };
+        assert_eq!(settings.attribution().commit, expected);
+        assert_eq!(settings.attribution().pr, pr);
+    }
+    write(&t.fusor_user(), json!({"attribution":{"pr":pr(201)}}));
+    let (settings, report) = load(&t, None);
+    assert_eq!(settings.attribution().pr, default.pr);
+    assert_eq!(report.attribution_warnings.len(), 1);
+    for hidden in [
+        '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}', '\u{200b}', '\u{200c}', '\u{200d}',
+        '\u{2060}', '\u{feff}',
+    ] {
+        write(
+            &t.fusor_user(),
+            json!({"attribution":{
+                "commit": format!("By: a{hidden}b"),
+                "pr": format!("Made{hidden} with Fusor")
+            }}),
+        );
+        let (settings, report) = load(&t, None);
+        assert_eq!(settings.attribution(), default, "{:?}", hidden);
+        assert_eq!(report.attribution_warnings.len(), 2, "{:?}", hidden);
+    }
 }
 
 #[test]
@@ -238,13 +425,20 @@ fn invalid_attribution_is_reported_and_defaults_only_that_field() {
     );
     write(&t.fusor_local(), json!({"attribution":false}));
     let (settings, report) = load(&t, None);
-    assert_eq!(settings.attribution(), default);
+    // The personal opt-outs below the invalid file still apply.
+    assert_eq!(settings.attribution().commit, "");
+    assert_eq!(settings.attribution().pr, "");
     assert!(
         report.attribution_warnings[0]
             .1
             .starts_with("/attribution:")
     );
-    assert!(!settings.sources.contains_key("/attribution/commit"));
+    assert_eq!(
+        settings.sources["/attribution/commit"],
+        (Scope::FusorUser, t.fusor_user())
+    );
+    // With no valid value in any file, the default applies.
+    fs::remove_file(t.fusor_user()).unwrap();
     for bad in [
         json!(false),
         json!(null),

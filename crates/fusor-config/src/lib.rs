@@ -15,7 +15,7 @@ pub use accepted::{
     Breadth, FolderRules, Rule, breadth, folder_rules, folder_settings_not_plain, new_rules,
     removed_rules,
 };
-pub use attribution::Attribution;
+pub use attribution::{Attribution, MAX_LINE_CHARS, MAX_TRAILERS, direction_mark};
 #[cfg(any(test, feature = "test-util"))]
 pub use fs::RecordingFs;
 pub use fs::{NEVER_READ, NotBounded, OnceFs, ReadFs, StdFs};

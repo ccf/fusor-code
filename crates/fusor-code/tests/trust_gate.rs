@@ -1039,7 +1039,11 @@ fn config_report_attributes_each_field_to_its_own_file_or_default() {
         json!({"pr":"bad\nline"}),
     );
     let invalid = json(&report(&["--json"]));
-    assert_eq!(invalid["attribution"]["pr"]["file"], Value::Null);
+    // The invalid local value is ignored, so the personal opt-out below it still applies.
+    assert_eq!(
+        invalid["attribution"]["pr"],
+        json!({"value":"","file":personal})
+    );
     assert!(
         invalid["file_errors"][0]["error"]
             .as_str()
@@ -1048,7 +1052,8 @@ fn config_report_attributes_each_field_to_its_own_file_or_default() {
     );
     let text = String::from_utf8(report(&[])).unwrap();
     assert!(
-        text.contains("/attribution/pr") && text.contains("from built-in default"),
+        text.contains("/attribution/pr")
+            && text.contains(&format!("attribution.pr: off, from {}", personal.display())),
         "{text}"
     );
 }

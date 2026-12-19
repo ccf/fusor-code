@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::{MergedSettings, ParseReport};
 
@@ -38,14 +38,37 @@ impl MergedSettings {
     }
 }
 
+/// The most trailer lines `commit` may hold.
+pub const MAX_TRAILERS: usize = 8;
+/// The most characters in one line of either field.
+pub const MAX_LINE_CHARS: usize = 200;
+
+/// A character that reorders or separates text without being seen: the direction marks and
+/// isolates, and the line and paragraph separators. Prompt escaping uses the same set.
+pub fn direction_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Zero-width characters, which hide a difference between two lines that look alike.
+fn zero_width(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
+}
+
 fn single_line(line: &str) -> bool {
-    !line.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    line.chars().count() <= MAX_LINE_CHARS
+        && !line.contains(|c: char| c.is_control() || direction_mark(c) || zero_width(c))
 }
 
 /// Preserve the spelling and order of the first occurrence of each trailer.
 fn trailers(text: &str) -> Option<String> {
     let mut seen = BTreeSet::new();
     let mut lines = Vec::new();
+    if text.split('\n').count() > MAX_TRAILERS {
+        return None;
+    }
     for line in text.split('\n') {
         let (token, value) = line.split_once(": ")?;
         if token.is_empty()
@@ -53,7 +76,7 @@ fn trailers(text: &str) -> Option<String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
             || value.trim().is_empty()
-            || !single_line(value)
+            || !single_line(line)
         {
             return None;
         }
@@ -64,20 +87,22 @@ fn trailers(text: &str) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// Keep invalid fields as null until the merge so they select the built-in
-/// default even if a lower file names a different author.
-pub(crate) fn check(value: &mut Value, file: &Path, report: &mut ParseReport) {
+/// Drop an invalid field, or the whole key when it is not an object, so the next file down
+/// decides that field. Report each once, with its file.
+pub(crate) fn check(value: &mut Value, file: &Path, report: &mut ParseReport) -> bool {
     let Value::Object(fields) = value else {
         report.attribution_warnings.push((
             file.to_owned(),
-            "/attribution: expected an object; using the defaults".into(),
+            "/attribution: expected an object; ignoring it".into(),
         ));
-        *value = json!({"commit":null,"pr":null});
-        return;
+        return false;
     };
     for (field, expected) in [
-        ("commit", "Token: value trailer lines"),
-        ("pr", "a single line"),
+        (
+            "commit",
+            "at most 8 `Token: value` trailer lines of at most 200 characters",
+        ),
+        ("pr", "a single line of at most 200 characters"),
     ] {
         let Some(entry) = fields.get_mut(field) else {
             continue;
@@ -96,9 +121,38 @@ pub(crate) fn check(value: &mut Value, file: &Path, report: &mut ParseReport) {
         report.attribution_warnings.push((
             file.to_owned(),
             format!(
-                "/attribution/{field}: expected {expected} or an empty string; using the default"
+                "/attribution/{field}: expected {expected} without hidden characters, \
+                 or an empty string; ignoring it"
             ),
         ));
-        *entry = Value::Null;
+        fields.remove(field);
+    }
+    true
+}
+
+/// Whether Claude Code settings turn its commit attribution off. Its `attribution.commit`
+/// takes precedence over the deprecated `includeCoAuthoredBy`, so a text, which names
+/// another tool, is no opt-out even beside `includeCoAuthoredBy: false`.
+pub(crate) fn claude_commit_off(settings: &Map<String, Value>) -> bool {
+    match settings.get("attribution").and_then(|a| a.get("commit")) {
+        Some(Value::String(text)) => text.is_empty(),
+        _ => settings.get("includeCoAuthoredBy") == Some(&Value::Bool(false)),
+    }
+}
+
+/// Managed policy is Claude Code's own file. Keep only its opt-outs, in Fusor's spelling:
+/// a managed text names another tool and is neither applied nor reported.
+pub(crate) fn managed_opt_outs(settings: &mut Map<String, Value>) {
+    let mut off = Map::new();
+    if claude_commit_off(settings) {
+        off.insert("commit".into(), json!(""));
+    }
+    if settings.get("attribution").and_then(|a| a.get("pr")) == Some(&json!("")) {
+        off.insert("pr".into(), json!(""));
+    }
+    if off.is_empty() {
+        settings.remove("attribution");
+    } else {
+        settings.insert("attribution".into(), Value::Object(off));
     }
 }

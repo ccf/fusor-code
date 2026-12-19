@@ -1086,6 +1086,7 @@ pub fn read_imports_reporting(
         let Some(mut value) = read_object(fs, &file, scope, &mut ParseReport::default()) else {
             return;
         };
+        let commit_off = crate::attribution::claude_commit_off(&value);
         value.retain(|key, v| match key.as_str() {
             "env" if !scope.is_repo() => {
                 let Some(env) = v.as_object_mut() else {
@@ -1106,7 +1107,7 @@ pub fn read_imports_reporting(
                 !env.is_empty()
             }
             _ if scope == Scope::FusorUser => false,
-            "includeCoAuthoredBy" => scope == Scope::User && v.as_bool() == Some(false),
+            "includeCoAuthoredBy" => scope == Scope::User && commit_off,
             "attribution" if scope == Scope::User => {
                 let Some(fields) = v.as_object_mut() else {
                     return false;
@@ -1463,10 +1464,13 @@ pub(crate) fn sanitise(
         }
         report.unsupported.extend(pointers.into_iter().map(key_ref));
     }
-    if (scope.is_fusor_layer() || matches!(scope, Scope::Managed | Scope::Flag))
+    if scope == Scope::Managed {
+        crate::attribution::managed_opt_outs(value);
+    } else if (scope.is_fusor_layer() || scope == Scope::Flag)
         && let Some(attribution) = value.get_mut("attribution")
+        && !crate::attribution::check(attribution, file, report)
     {
-        crate::attribution::check(attribution, file, report);
+        value.remove("attribution");
     }
     let known = Known::new(scope);
     check_keys(value, &mut Vec::new(), "", &known, file, report);
@@ -1686,7 +1690,10 @@ impl Known {
             .chain(fusor)
             .map(|k| segments(k.strip_suffix(".*").unwrap_or(k)))
             .collect();
-        if matches!(scope, Scope::User | Scope::Project | Scope::Local) {
+        if matches!(
+            scope,
+            Scope::User | Scope::Project | Scope::Local | Scope::Managed
+        ) {
             keys.push(vec!["attribution", "sessionUrl"]);
         }
         if matches!(scope, Scope::FusorUser | Scope::Flag) {
@@ -2049,15 +2056,6 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
         }
         let source = (layer.scope, layer.file);
         merge_object(&mut value, layer.value, "", &source, &mut sources);
-    }
-    // Invalid attribution masked lower files. The default has no source file.
-    if let Some(Value::Object(fields)) = value.get_mut("attribution") {
-        fields.retain(|name, entry| {
-            if entry.is_null() {
-                sources.remove(&format!("/attribution/{name}"));
-            }
-            !entry.is_null()
-        });
     }
     MergedSettings {
         value: Value::Object(value),

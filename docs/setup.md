@@ -504,11 +504,15 @@ string turns that field off, and any other string replaces it:
 { "attribution": { "commit": "", "pr": "Made with Fusor" } }
 ```
 
-`commit` must be one or more `Token: value` trailer lines and `pr` a single line. Fusor reports
-an invalid value at launch and uses the default for that field. `fusor config report` shows
-both fields and the file each came from. If `includeCoAuthoredBy` is `false` or an attribution
-field is `""` in `~/.claude/settings.json`, Fusor carries that opt-out across once. Custom
-Claude Code text is not copied. The model adds these lines by following its instructions, so a
+`commit` must be one to eight `Token: value` trailer lines and `pr` a single line, each line
+at most 200 characters, with no control, direction-mark or zero-width characters. Fusor
+reports an invalid value at launch and ignores it, so the next file down decides; the default
+applies only when no file has a valid value. `fusor config report` shows both fields and the
+file each came from. Managed policy is Claude Code's file, so only its opt-outs count
+(`includeCoAuthoredBy: false`, or an empty `attribution.commit` or `attribution.pr`), and they
+override every other file. If `~/.claude/settings.json` turns attribution off the same way,
+Fusor carries that opt-out across once. Custom Claude Code text is not copied, and it outranks
+an `includeCoAuthoredBy: false` beside it. The model adds these lines by following its instructions, so a
 commit it writes some other way may lack them.
 
 ## Update check
