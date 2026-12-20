@@ -50,10 +50,14 @@ const SCOUT_GIT_GUARD: &[(&str, &str)] = &[
     ("gpg.ssh.program", "false"),
     ("gpg.x509.program", "false"),
     ("core.splitIndex", "false"),
+    ("notes.rewrite", "false"),
+    ("notes.rewrite.amend", "false"),
+    ("notes.rewrite.rebase", "false"),
 ];
 
-/// Append trusted, literal Git settings in both forms. Git reads inherited
-/// GIT_CONFIG_PARAMETERS last, after all of the numbered entries.
+/// Git reads inherited GIT_CONFIG_PARAMETERS last, after all of the
+/// numbered entries. Quote literal apostrophes in driver names for Git's
+/// single-quoted parameter format. Values are all fixed guard settings.
 fn append_git_config(env: &mut BTreeMap<String, String>, mut n: usize, settings: &[(&str, &str)]) {
     for &(key, value) in settings {
         env.insert(format!("GIT_CONFIG_KEY_{n}"), key.into());
@@ -64,6 +68,7 @@ fn append_git_config(env: &mut BTreeMap<String, String>, mut n: usize, settings:
             } else {
                 params.push(' ');
             }
+            let key = key.replace('\'', r"'\''");
             params.push_str(&format!("'{key}'='{value}'"));
         }
         n += 1;
@@ -72,13 +77,39 @@ fn append_git_config(env: &mut BTreeMap<String, String>, mut n: usize, settings:
 }
 
 pub(crate) fn guard_scout_git(env: &mut BTreeMap<String, String>) {
-    let n = env["GIT_CONFIG_COUNT"]
-        .parse()
-        .expect("count set by child_env");
-    append_git_config(env, n, SCOUT_GIT_GUARD);
+    append_scout_config(env, SCOUT_GIT_GUARD);
     env.insert("GIT_NO_LAZY_FETCH".into(), "1".into());
     // Also close every transport, including on Git without lazy fetch control.
     env.insert("GIT_ALLOW_PROTOCOL".into(), String::new());
+}
+
+fn append_scout_config(env: &mut BTreeMap<String, String>, settings: &[(&str, &str)]) {
+    let n = env["GIT_CONFIG_COUNT"]
+        .parse()
+        .expect("count set by child_env");
+    append_git_config(env, n, settings);
+}
+
+/// A driver's text conversion can be read-only while Git's own cache
+/// writes blobs, notes and reflogs. Preserve each case-sensitive subsection.
+pub(crate) fn disable_textconv_cache(
+    env: &mut BTreeMap<String, String>,
+    names: &[u8],
+) -> std::io::Result<()> {
+    let invalid = || std::io::Error::other("cannot read Git textconv cache settings safely");
+    let keys = std::str::from_utf8(names)
+        .map_err(|_| invalid())?
+        .strip_suffix('\0')
+        .ok_or_else(invalid)?;
+    let mut settings = Vec::new();
+    for key in keys.split('\0') {
+        if !key.starts_with("diff.") || !key.ends_with(".cachetextconv") {
+            return Err(invalid());
+        }
+        settings.push((key, "false"));
+    }
+    append_scout_config(env, &settings);
+    Ok(())
 }
 
 /// The environment for a child process, from the parent's.

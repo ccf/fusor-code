@@ -232,10 +232,13 @@ sidekick's provider for read-only scouting. Use `--no-delegate` or set
 available and the sidekick cannot run, chat opens with the lead and tells
 you why.
 
-A scout runs Git with a private copy of the worktree’s index. Fusor
-removes the copy after each command and turns off lazy fetching and the
-file-system monitor, so a read won’t download missing objects or start
-a monitor in your repository.
+Scouts need Git 2.40 or newer to run Git commands. Each command uses a
+private copy of the worktree's index, with lazy fetching, the file-system
+monitor and textconv caching turned off. Fusor drops relative and
+project-local entries from `PATH` and filters environment variables that
+could run programs or load configuration or libraries from the project.
+With a split index, Git can still update the modification time of
+`.git/sharedindex.<sha>` without changing its contents.
 
 If your personal lead needs a missing key, has no price, or uses a provider
 this build doesn't support, Fusor normally asks what to run. Each option

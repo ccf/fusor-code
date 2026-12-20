@@ -1019,12 +1019,13 @@ fn partial_clone() -> Repo {
     repo
 }
 
-const OBJECT_READS: [&str; 5] = [
+const OBJECT_READS: [&str; 6] = [
     "git log -p",
-    "git show HEAD~1:README.md",
-    "git blame HEAD~1 -- README.md",
-    "git diff HEAD~1 HEAD",
-    "git grep hello HEAD~1",
+    "git show 'HEAD~1:README.md'",
+    "git blame 'HEAD~1' -- README.md",
+    "git diff 'HEAD~1' HEAD",
+    "git grep hello 'HEAD~1'",
+    "git rev-parse 'HEAD~1:README.md'",
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1147,11 +1148,13 @@ async fn scout_denies_branch_on_git_below_the_delegation_minimum() {
     let opts = with_old_git(&repo, "2.17.0");
     let h = H::try_new(repo, opts).await.unwrap();
 
-    let (text, failed) = scout_commands(&h, &["git branch -l proposed"])
-        .await
-        .pop()
-        .unwrap();
-    assert!(failed && text.contains("permission denied"), "{text}");
+    for (text, failed) in scout_commands(&h, &["git branch -l proposed", "git status"]).await {
+        assert!(failed && text.contains("permission denied"), "{text}");
+        assert!(
+            text.contains("Scouts need git 2.40 or newer; this machine has 2.17.0."),
+            "{text}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1361,7 +1364,7 @@ async fn scout_index_is_unset_in_a_worktree_without_an_index() {
     )
     .await
     .unwrap();
-    let output = scout_command(&h, "env").await;
+    let output = scout_command(&h, "git rev-parse HEAD && env").await;
     assert!(
         !output.contains("GIT_INDEX_FILE=") && !output.contains("GIT_OPTIONAL_LOCKS="),
         "{output}"
@@ -1414,4 +1417,280 @@ async fn scout_index_failure_blocks_git_but_leaves_ordinary_reads_available() {
         results[1].1 && results[1].0.contains("Git index"),
         "{results:?}"
     );
+}
+
+#[tokio::test]
+async fn scout_environment_ignores_git_programs_and_overrides_pagers() {
+    let repo = Repo::new();
+    fs::write(repo.user.join("README.md"), "live edit\n").unwrap();
+    let mut opts = Opts::default();
+    for name in ["GIT_EXTERNAL_DIFF", "GIT_SSH_COMMAND", "GIT_PAGER", "PAGER"] {
+        opts.parent_env
+            .insert(name.into(), "echo inherited-program".into());
+    }
+    opts.parent_env
+        .insert("GIT_EXEC_PATH".into(), repo.home.display().to_string());
+    let out = scout_environment_output(repo, opts, "git diff && env").await;
+    assert!(
+        out.contains("+live edit") && !out.contains("inherited-program"),
+        "{out}"
+    );
+    for name in ["GIT_EXTERNAL_DIFF", "GIT_EXEC_PATH", "GIT_SSH_COMMAND"] {
+        assert!(!out.contains(&format!("{name}=")), "{out}");
+    }
+    for name in ["GIT_PAGER", "PAGER"] {
+        assert!(out.lines().any(|l| l == format!("{name}=cat")), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn scout_environment_rejects_project_git_config_and_loader_paths() {
+    use std::os::unix::fs::symlink;
+    let repo = Repo::new();
+    let alias = repo.root.join("alias");
+    symlink(&repo.user, &alias).unwrap();
+    fs::write(
+        repo.user.join("settings"),
+        "[diff]\n\texternal = echo from-config\n",
+    )
+    .unwrap();
+    fs::write(repo.user.join("README.md"), "live edit\n").unwrap();
+    let mut opts = Opts::default();
+    let paths = format!("{}:{}:/tmp", repo.home.display(), alias.display());
+    for (name, value) in [
+        (
+            "GIT_CONFIG_GLOBAL",
+            repo.user.join("settings").display().to_string(),
+        ),
+        (
+            "GIT_CONFIG_SYSTEM",
+            alias.join("settings").display().to_string(),
+        ),
+        ("LD_LIBRARY_PATH", paths.clone()),
+        (
+            "LD_PRELOAD",
+            format!("/dev/null {}/settings", alias.display()),
+        ),
+        ("DYLD_FALLBACK_LIBRARY_PATH", paths),
+        ("DYLD_CUSTOM", repo.user.display().to_string()),
+    ] {
+        opts.parent_env.insert(name.into(), value);
+    }
+    // macOS can strip DYLD_* on exec. Also inspect the map before that point.
+    let env = fusor_tools::task_env::scout_env(&opts.parent_env, &repo.user, false);
+    let names: Vec<_> = opts.parent_env.keys().cloned().collect();
+    let out = scout_environment_output(repo, opts, "git diff && env").await;
+    assert!(
+        out.contains("+live edit") && !out.contains("from-config"),
+        "{out}"
+    );
+    for name in names {
+        assert!(!env.contains_key(&name), "{name}");
+        assert!(!out.contains(&format!("{name}=")), "{out}");
+    }
+}
+
+#[test]
+fn scout_environment_keeps_external_paths_and_checks_each_loader_separator() {
+    use fusor_tools::task_env::scout_env;
+    let repo = Repo::new();
+    let home = repo.home.display();
+    let user = repo.user.display();
+    for (name, separator) in [
+        ("GIT_CONFIG_GLOBAL", ""),
+        ("GIT_CONFIG_SYSTEM", ""),
+        ("LD_LIBRARY_PATH", ";"),
+        ("LD_LIBRARY_PATH", ":"),
+        ("LD_PRELOAD", " "),
+        ("LD_PRELOAD", ":"),
+        ("DYLD_INSERT_LIBRARIES", ":"),
+        ("DYLD_LIBRARY_PATH", ":"),
+    ] {
+        let mut parent = std::collections::BTreeMap::from([(name.to_owned(), home.to_string())]);
+        assert_eq!(
+            scout_env(&parent, &repo.user, false).get(name),
+            parent.get(name),
+            "{name}"
+        );
+        let path = if separator.is_empty() {
+            user.to_string()
+        } else {
+            format!("{home}{separator}{user}")
+        };
+        parent.insert(name.into(), path);
+        assert!(
+            !scout_env(&parent, &repo.user, false).contains_key(name),
+            "{name}"
+        );
+    }
+}
+
+fn textconv_repo(driver: &str) -> Repo {
+    let repo = Repo::new();
+    fs::write(
+        repo.user.join(".gitattributes"),
+        format!("README.md diff={driver}\n"),
+    )
+    .unwrap();
+    fs::write(repo.user.join("README.md"), "changed\n").unwrap();
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["config", &format!("diff.{driver}.textconv"), "tr a-z A-Z <"],
+    );
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["config", &format!("diff.{driver}.cachetextconv"), "true"],
+    );
+    repo
+}
+
+fn refs_and_objects(repo: &Repo) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = ["refs", "objects", "logs"]
+        .into_iter()
+        .flat_map(|dir| all_files(&repo.user.join(".git").join(dir)))
+        .collect();
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn scout_textconv_still_converts_without_an_object_or_notes_cache() {
+    // Use a fresh cache for each command, so every command must convert the blob.
+    let mut wrote = Vec::new();
+    for (cmd, expected) in [
+        ("git log -p", "+HELLO"),
+        ("git show HEAD", "+HELLO"),
+        ("git diff", "+CHANGED"),
+        ("git blame README.md", "CHANGED"),
+    ] {
+        let h = H::try_new(
+            textconv_repo("up"),
+            Opts {
+                lazy_copy: true,
+                ..Opts::default()
+            },
+        )
+        .await
+        .unwrap();
+        let before = refs_and_objects(&h.repo);
+        let out = scout_command(&h, cmd).await;
+        assert!(out.contains(expected), "{cmd}: {out}");
+        if refs_and_objects(&h.repo) != before {
+            wrote.push(cmd);
+        }
+    }
+    assert!(
+        wrote.is_empty(),
+        "commands changed refs, logs or objects: {wrote:?}"
+    );
+}
+
+#[tokio::test]
+async fn scout_textconv_guard_preserves_subsection_spelling_and_overrides_inherited_settings() {
+    let repo = textconv_repo("Mixed.Up'per");
+    let mut opts = Opts {
+        lazy_copy: true,
+        ..Opts::default()
+    };
+    // A config-only override must not redirect the lookup away from the
+    // configuration used by Git itself. Parameters are read after numbered keys.
+    opts.parent_env
+        .insert("GIT_CONFIG".into(), "/dev/null".into());
+    opts.parent_env.insert(
+        "GIT_CONFIG_PARAMETERS".into(),
+        r#"'diff.Mixed.Up'\''per.cachetextconv'='true'"#.into(),
+    );
+    let h = H::try_new(repo, opts).await.unwrap();
+    let before = refs_and_objects(&h.repo);
+    let output = scout_command(&h, "git diff && env").await;
+    assert!(output.contains("+CHANGED"), "{output}");
+    assert!(
+        output.contains("=diff.Mixed.Up'per.cachetextconv"),
+        "{output}"
+    );
+    assert!(output.contains("=notes.rewrite\n"), "{output}");
+    assert!(before == refs_and_objects(&h.repo));
+}
+
+#[tokio::test]
+async fn scout_textconv_lookup_failure_refuses_the_git_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = textconv_repo("up");
+    let bin = repo.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+case "$*" in
+    config*--name-only*) exit 3 ;;
+    diff*) touch "$HOME/diff-ran" ;;
+esac
+PATH="$ORIGINAL_PATH" exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let h = H::try_new(
+        repo,
+        Opts {
+            lazy_copy: true,
+            parent_env: [
+                ("PATH".into(), format!("{}:{path}", bin.display())),
+                ("ORIGINAL_PATH".into(), path),
+            ]
+            .into(),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let results = scout_commands(&h, &["git diff", "cat README.md"]).await;
+    assert!(
+        results[0].1 && results[0].0.contains("textconv"),
+        "{results:?}"
+    );
+    assert!(!h.repo.home.join("diff-ran").exists());
+    assert!(
+        !results[1].1 && results[1].0.contains("changed"),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn scout_index_preparation_only_runs_for_a_literal_git_command() {
+    let repo = Repo::new();
+    let trace = repo.root.join("commands.trace");
+    let mut opts = Opts {
+        lazy_copy: true,
+        ..Opts::default()
+    };
+    opts.parent_env
+        .insert("GIT_TRACE2_EVENT".into(), trace.display().to_string());
+    let h = H::try_new(repo, opts).await.unwrap();
+    let results = scout_commands(
+        &h,
+        &[
+            "echo git && cat README.md && env",
+            "ls && env",
+            "echo reading && git status --short && env",
+        ],
+    )
+    .await;
+    for (out, failed) in &results[..2] {
+        assert!(
+            !failed && !out.contains("GIT_INDEX_FILE=") && !out.contains("GIT_OPTIONAL_LOCKS="),
+            "{out}"
+        );
+    }
+    assert!(
+        !results[2].1 && results[2].0.contains("GIT_INDEX_FILE="),
+        "{results:?}"
+    );
+    let log = fs::read_to_string(trace).unwrap();
+    assert_eq!(log.matches(r#""name":"rev-parse""#).count(), 1);
+    assert_eq!(log.matches(r#""--name-only""#).count(), 1);
 }

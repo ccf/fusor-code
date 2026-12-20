@@ -9,7 +9,7 @@ use std::time::Duration;
 use fusor_protocol::{SessionMeta, Timestamp, timestamp};
 use time::SignedDuration;
 
-use crate::{Flock, SessionId, SessionStore, StoreError, read_meta};
+use crate::{Flock, SCOUT_INDEX_PREFIX, SessionId, SessionStore, StoreError, read_meta};
 
 /// What a gc pass did.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -19,6 +19,7 @@ pub struct GcReport {
     /// Sessions old enough to remove but kept because they are live: their own lock is held,
     /// or, for a child session, its parent's, or, for a parent, a child's.
     pub kept_live: Vec<SessionId>,
+    /// Includes abandoned scout indexes removed from retained sessions.
     pub bytes_freed: u64,
     /// Sessions skipped because of an error, as (directory name, error message).
     pub errors: Vec<(String, String)>,
@@ -28,6 +29,7 @@ impl SessionStore {
     /// Removes sessions whose last activity is more than `max_age` before `now`, except live
     /// ones. A session is live while its lock is held; a child session is also live while its
     /// parent's lock is held, and a parent is kept while any child is live.
+    /// Also discard abandoned scout indexes from idle sessions of any age.
     ///
     /// A child is created only under its parent's lock, so once gc holds a session's lock no
     /// new child of it can appear; gc then looks for children created since its scan before
@@ -147,7 +149,7 @@ impl SessionStore {
                 hold_back,
             };
             match self.collect(&candidate, &scanned, age, &mut before_remove) {
-                Ok(Collected::Kept) => {}
+                Ok(Collected::Kept(bytes)) => report.bytes_freed += bytes,
                 Ok(Collected::Live) => report.kept_live.push(id),
                 Ok(Collected::Removed(bytes)) => {
                     report.removed.push(id);
@@ -178,11 +180,20 @@ impl SessionStore {
             related,
             hold_back,
         } = *candidate;
-        if !fs::symlink_metadata(dir)?.is_dir() || age.now - last_activity(dir)? <= age.max {
-            return Ok(Collected::Kept);
+        if !fs::symlink_metadata(dir)?.is_dir() {
+            return Ok(Collected::Kept(0));
         }
+        let old = age.now - last_activity(dir)? > age.max;
+        if !old && (!scanned.contains(&id) || scout_indexes(dir)?.is_empty()) {
+            return Ok(Collected::Kept(0));
+        }
+        let live = if old {
+            Collected::Live
+        } else {
+            Collected::Kept(0)
+        };
         if hold_back {
-            return Ok(Collected::Live);
+            return Ok(live);
         }
         // Holding the locks while removing keeps the session from being reopened mid-way, and
         // its parent or a child from starting meanwhile.
@@ -193,9 +204,17 @@ impl SessionStore {
                 .map(|r| self.session_dir(r).join("live.lock")),
         ) {
             match try_lock(&lock)? {
+                // No session lock: only the existing whole-session cleanup
+                // for expired, incomplete creations is safe.
+                Probe::Free(None) if !old && held.is_empty() => return Ok(Collected::Kept(0)),
                 Probe::Free(f) => held.extend(f),
-                Probe::Held => return Ok(Collected::Live),
+                Probe::Held => return Ok(live),
             }
+        }
+        if !old {
+            // Recheck the spill directory under the locks. This removes only
+            // the session's own temporary indexes, never the session itself.
+            return Ok(Collected::Kept(discard_scout_indexes(dir)?));
         }
         // A child created since the scan was created under this session's lock, which is now
         // ours, so the children are final: look for any the scan missed. This reads the
@@ -290,9 +309,48 @@ pub(crate) fn try_lock(path: &Path) -> io::Result<Probe> {
 }
 
 enum Collected {
-    Kept,
+    Kept(u64),
     Live,
     Removed(u64),
+}
+
+/// Only real directories directly under a session's real spill directory
+/// belong to this cleanup. A missing spill directory is valid in older stores.
+pub(crate) fn scout_indexes(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let spill = dir.join("spill");
+    let lock = dir.join("live.lock");
+    for (path, is_dir) in [(dir, true), (&spill, true), (&lock, false)] {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if (is_dir && meta.is_dir()) || (!is_dir && meta.is_file()) => {}
+            Ok(_) => return Ok(Vec::new()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        }
+    }
+    let mut indexes = Vec::new();
+    for entry in fs::read_dir(spill)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(SCOUT_INDEX_PREFIX.as_bytes())
+            && entry.file_type()?.is_dir()
+        {
+            indexes.push(entry.path());
+        }
+    }
+    Ok(indexes)
+}
+
+/// The caller holds the session's live lock. Directory entries and
+/// remove_dir_all do not follow links within the abandoned directory.
+pub(crate) fn discard_scout_indexes(dir: &Path) -> io::Result<u64> {
+    let mut bytes = 0;
+    for path in scout_indexes(dir)? {
+        bytes += dir_size(&path)?;
+        fs::remove_dir_all(path)?;
+    }
+    Ok(bytes)
 }
 
 fn last_activity(dir: &Path) -> io::Result<Timestamp> {

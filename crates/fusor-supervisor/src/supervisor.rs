@@ -2156,7 +2156,7 @@ impl Supervisor {
                     None,
                     None,
                     self.parent_env.clone(),
-                    ToolRegistry::scout_with_git_reads(book, scout_git.object_reads(&policy)?),
+                    ToolRegistry::scout_with_git_reads(book, t.scout_git.object_reads(&policy)?),
                 )
             };
         let system = sidekick_system_with_attribution(

@@ -446,6 +446,91 @@ fn get_blob_range_returns_slice() {
 }
 
 #[test]
+fn reopening_removes_only_abandoned_scout_index_directories() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let (_, output) = store.spill_file(&lock).unwrap();
+    let spill = output.parent().unwrap();
+    let abandoned = spill.join("scout-index-abcd");
+    fs::create_dir(&abandoned).unwrap();
+    fs::write(abandoned.join("index"), b"index").unwrap();
+    fs::write(abandoned.join("index.lock"), b"partial").unwrap();
+    let other = spill.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("index"), b"unrelated").unwrap();
+    fs::write(spill.join("scout-index-file"), b"not a directory").unwrap();
+    symlink(&other, spill.join("scout-index-link")).unwrap();
+    symlink(&other, abandoned.join("link")).unwrap();
+
+    assert!(store.lock_session(&id).unwrap().is_none());
+    assert!(abandoned.exists());
+    drop(lock);
+    let reopened = store.lock_session(&id).unwrap().unwrap();
+    assert!(!abandoned.exists());
+    assert!(output.exists());
+    assert!(spill.join("scout-index-file").is_file());
+    assert!(spill.join("scout-index-link").is_symlink());
+    assert_eq!(fs::read(other.join("index")).unwrap(), b"unrelated");
+    drop(reopened);
+
+    // Neither reopening nor gc may descend through a replaced spill root.
+    let outside = tmp.path().join("outside");
+    fs::rename(spill, &outside).unwrap();
+    symlink(&outside, spill).unwrap();
+    let unrelated = outside.join("scout-index-outside");
+    fs::create_dir(&unrelated).unwrap();
+    drop(store.lock_session(&id).unwrap().unwrap());
+    store.gc(Duration::MAX, Timestamp::now()).unwrap();
+    assert!(unrelated.is_dir());
+}
+
+#[test]
+fn gc_removes_abandoned_scout_indexes_in_retained_sessions_only_when_idle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let now = Timestamp::now();
+    let (lead, lead_lock) = store.create_session(&meta(now)).unwrap();
+    let child = SessionMeta {
+        parent: Some(fusor_protocol::ParentRef {
+            session: lead.to_string(),
+            task: fusor_protocol::task::TaskId(1),
+            attempt: 1,
+        }),
+        role: fusor_protocol::AgentRole::Sidekick,
+        ..meta(now)
+    };
+    let (id, lock) = store.create_child_session(&lead_lock, &child).unwrap();
+    let (_, output) = store.spill_file(&lock).unwrap();
+    let index = output.with_file_name("scout-index-abcd");
+    fs::create_dir(&index).unwrap();
+    fs::write(index.join("index"), b"index").unwrap();
+    fs::write(index.join("index.lock"), b"partial").unwrap();
+    let gc = || store.gc(Duration::MAX, now).unwrap();
+    assert_eq!(gc(), Default::default());
+    assert!(index.exists());
+    drop(lock);
+    assert_eq!(gc(), Default::default());
+    assert!(index.exists());
+    drop(lead_lock);
+    let report = gc();
+    assert!(!index.exists());
+    assert_eq!(report.bytes_freed, 12);
+    assert!(report.errors.is_empty() && report.removed.is_empty());
+    assert!(output.exists());
+    assert_eq!(store.meta(&id).unwrap(), child);
+    assert_eq!(gc(), Default::default());
+
+    // A retained child with no lock file cannot safely be cleaned.
+    fs::create_dir(&index).unwrap();
+    fs::remove_file(store.log_path(&id).with_file_name("live.lock")).unwrap();
+    gc();
+    assert!(index.exists());
+}
+
+#[test]
 fn gc_never_removes_a_live_session() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();

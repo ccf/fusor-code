@@ -76,49 +76,56 @@ pub fn scout_env(
     keep_remote: bool,
 ) -> BTreeMap<String, String> {
     let mut env = stripped_env(parent, keep_remote);
-    env.retain(|name, _| {
-        !name.starts_with("BASH_FUNC_")
-            && !matches!(
-                name.as_str(),
-                "RIPGREP_CONFIG_PATH"
-                    // Git must use the same repository as the scout's index lookup.
-                    | "GIT_DIR"
-                    | "GIT_INDEX_FILE"
-                    | "GIT_COMMON_DIR"
-                    | "GIT_WORK_TREE"
-                    | "GIT_OBJECT_DIRECTORY"
-                    | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
-                    | "GIT_CEILING_DIRECTORIES"
-                    | "GIT_DISCOVERY_ACROSS_FILESYSTEM"
-            )
+    let root = project_root.canonicalize().ok();
+    let safe = |entry: &str| {
+        let path = Path::new(entry);
+        // Check both spellings: a project link to an external path is
+        // project-controlled, as is a path that links into the project.
+        path.is_absolute()
+            && !path.starts_with(project_root)
+            && root.as_ref().is_some_and(|root| {
+                !path.starts_with(root)
+                    && path
+                        .canonicalize()
+                        .is_ok_and(|real| !real.starts_with(root))
+            })
+    };
+    env.retain(|name, value| match name.as_str() {
+        n if n.starts_with("BASH_FUNC_") => false,
+        "RIPGREP_CONFIG_PATH" | "GIT_EXTERNAL_DIFF" | "GIT_EXEC_PATH" | "GIT_SSH_COMMAND" => false,
+        // Git must use the same repository as the scout's index lookup.
+        "GIT_DIR"
+        | "GIT_INDEX_FILE"
+        | "GIT_COMMON_DIR"
+        | "GIT_WORK_TREE"
+        | "GIT_OBJECT_DIRECTORY"
+        | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+        | "GIT_CEILING_DIRECTORIES"
+        | "GIT_DISCOVERY_ACROSS_FILESYSTEM" => false,
+        // Drop the entire override if any entry can select project code.
+        "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" => safe(value),
+        "LD_PRELOAD" => value.split([':', ' ']).all(safe),
+        "LD_LIBRARY_PATH" => value.split([':', ';']).all(safe),
+        n if n.starts_with("DYLD_") => value.split(':').all(safe),
+        _ => true,
     });
     let path = scout_path(
         env.get("PATH").map(String::as_str).unwrap_or_default(),
-        project_root,
+        safe,
     );
     env.insert("PATH".into(), path);
+    env.insert("GIT_PAGER".into(), "cat".into());
+    env.insert("PAGER".into(), "cat".into());
     crate::env::guard_scout_git(&mut env);
     env
 }
 
-fn scout_path(path: &str, project_root: &Path) -> String {
-    let root = project_root.canonicalize().ok();
-    let safe = |entry: &&str| {
-        let dir = Path::new(entry);
-        // Check both spellings: even a link out of the project is under
-        // project control. A link into it is unsafe too.
-        dir.is_absolute()
-            && !dir.starts_with(project_root)
-            && root.as_ref().is_some_and(|root| {
-                !dir.starts_with(root)
-                    && dir.canonicalize().is_ok_and(|real| !real.starts_with(root))
-            })
-    };
-    let mut dirs: Vec<_> = path.split(':').filter(safe).collect();
+fn scout_path(path: &str, safe: impl Fn(&str) -> bool) -> String {
+    let mut dirs: Vec<_> = path.split(':').filter(|entry| safe(entry)).collect();
     // An empty PATH (even just a missing component) searches the current
     // directory. Fall back to system commands, or a non-directory.
     if dirs.is_empty() {
-        dirs.extend(["/usr/bin", "/bin"].into_iter().filter(safe));
+        dirs.extend(["/usr/bin", "/bin"].into_iter().filter(|entry| safe(entry)));
     }
     if dirs.is_empty() {
         "/dev/null".into()

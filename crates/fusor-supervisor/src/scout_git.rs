@@ -9,10 +9,11 @@ use fusor_tools::task_env::scout_env;
 
 use crate::supervisor::{Supervisor, blocking};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) enum ScoutGit {
     #[default]
     Unavailable,
+    TooOld(String),
     SupportsNoLazyFetch,
     Legacy {
         partial: bool,
@@ -52,8 +53,11 @@ impl Supervisor {
                 // A live scout can run without private repository discovery.
                 // Apply the same Git floor here: by 2.40, 'git branch -l'
                 // lists branches and no longer creates one.
-                if version(git()).is_none_or(|v| v < MIN_GIT_VERSION) {
+                let Some((release, name)) = version(git()) else {
                     return ScoutGit::Unavailable;
+                };
+                if release < MIN_GIT_VERSION {
+                    return ScoutGit::TooOld(name);
                 }
             }
             ScoutGit::Legacy {
@@ -65,12 +69,20 @@ impl Supervisor {
     }
 }
 
-fn version(mut git: Command) -> Option<(u32, u32)> {
+fn version(mut git: Command) -> Option<((u32, u32), String)> {
     let output = git.arg("--version").stdout(Stdio::piped()).output().ok()?;
     output.status.success().then_some(())?;
     let text = std::str::from_utf8(&output.stdout).ok()?;
-    let mut parts = text.trim().strip_prefix("git version ")?.split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    // Only carry the numeric release into the policy's refusal, never a
+    // vendor string or other arbitrary command output.
+    let name = text
+        .trim()
+        .strip_prefix("git version ")?
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    let mut parts = name.split('.');
+    let release = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    Some((release, name.to_owned()))
 }
 
 /// Modern clones can have only remote.<name>.promisor. An unreadable
@@ -108,11 +120,13 @@ fn partial_clone(mut git: Command) -> bool {
 }
 
 impl ScoutGit {
-    pub(crate) fn object_reads(self, policy: &Policy) -> Result<Vec<fusor_policy::Rule>, String> {
+    pub(crate) fn object_reads(&self, policy: &Policy) -> Result<Vec<fusor_policy::Rule>, String> {
         let mut reads = Vec::new();
-        if matches!(self, Self::Legacy { .. }) {
+        if matches!(self, Self::Unavailable | Self::TooOld(_)) {
+            reads.push(rule(policy, "Bash(git *)")?);
+        } else if matches!(self, Self::Legacy { .. }) {
             // Cover global options like --no-pager, with or without arguments.
-            for sub in ["log", "show", "blame", "diff", "grep"] {
+            for sub in ["log", "show", "blame", "diff", "grep", "rev-parse"] {
                 for pattern in [
                     format!("git {sub} *"),
                     format!("git * {sub}"),
@@ -125,9 +139,21 @@ impl ScoutGit {
         Ok(reads)
     }
 
-    pub(crate) fn restrict(self, policy: &mut Policy) -> Result<(), String> {
+    pub(crate) fn restrict(&self, policy: &mut Policy) -> Result<(), String> {
         match self {
-            Self::Unavailable => policy.deny.push(rule(policy, "Bash(git *)")?),
+            Self::Unavailable | Self::TooOld(_) => {
+                let (major, minor) = MIN_GIT_VERSION;
+                let reason = if let Self::TooOld(version) = self {
+                    format!("this machine has {version}")
+                } else {
+                    "the installed version could not be determined".into()
+                };
+                policy.deny.push(rule(
+                    policy,
+                    &format!("GitObjectRead(Scouts need git {major}.{minor} or newer; {reason}.)"),
+                )?);
+                policy.deny.extend(self.object_reads(policy)?);
+            }
             Self::Legacy { partial: true } => {
                 // The policy quotes the rule in its refusal. Name the reason
                 // on the additional permission and deny the Bash forms too.

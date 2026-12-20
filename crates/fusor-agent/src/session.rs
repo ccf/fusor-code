@@ -221,6 +221,9 @@ impl CreatedSession {
         let lock = store
             .lock_session(id)?
             .ok_or(StoreError::OpenElsewhere(*id))?;
+        if meta.parent.is_none() {
+            store.discard_child_scout_indexes(&lock)?;
+        }
         Ok(Self {
             id: *id,
             lock: Arc::new(lock),

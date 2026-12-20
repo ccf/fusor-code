@@ -568,10 +568,11 @@ impl Tool for Bash {
 
 /// Resolve the per-worktree Git directory as in UserRepo discovery, without
 /// requiring a commit or reading any objects. The same guarded environment
-/// (including the filtered PATH and disabled hooks) applies to both commands.
-async fn scout_index(
+/// (including the filtered PATH and disabled hooks) applies to discovery,
+/// config lookup and the scout's command.
+async fn prepare_scout_git(
     cwd: &Path,
-    env: &std::collections::BTreeMap<String, String>,
+    env: &mut std::collections::BTreeMap<String, String>,
     spill: &Path,
 ) -> io::Result<Option<tempfile::TempDir>> {
     use std::os::unix::ffi::OsStrExt;
@@ -580,13 +581,17 @@ async fn scout_index(
     }) {
         return Ok(None);
     }
-    let out = Command::new("git")
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
+    let git = || {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(cwd)
+            .env_clear()
+            .envs(&*env)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        cmd
+    };
+    let out = git()
         .args(["rev-parse", "--absolute-git-dir"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
         .output()
         .await?;
     let dir = Path::new(std::ffi::OsStr::from_bytes(
@@ -596,6 +601,24 @@ async fn scout_index(
         return Err(io::Error::other(
             "cannot safely locate the worktree's Git index",
         ));
+    }
+    // GIT_CONFIG redirects just 'git config', not the reader it guards.
+    let keys = git()
+        .env_remove("GIT_CONFIG")
+        .args([
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^diff\..+\.cachetextconv$",
+        ])
+        .output()
+        .await
+        .map_err(|e| io::Error::other(format!("cannot read Git textconv cache settings: {e}")))?;
+    match keys.status.code() {
+        Some(0) => crate::env::disable_textconv_cache(env, &keys.stdout)?,
+        Some(1) if keys.stdout.is_empty() && keys.stderr.is_empty() => {} // no matches
+        _ => return Err(io::Error::other("cannot read Git textconv cache settings")),
     }
     let index = dir.join("index");
     let spill = spill.to_owned();
@@ -620,7 +643,7 @@ fn copy_index(index: &Path, spill: &Path) -> io::Result<Option<tempfile::TempDir
         return Err(io::Error::other("the Git index is not a regular file"));
     }
     let dir = tempfile::Builder::new()
-        .prefix("scout-index-")
+        .prefix(fusor_store::SCOUT_INDEX_PREFIX)
         .tempdir_in(spill)?;
     let mut private = OpenOptions::new()
         .create_new(true)
@@ -668,23 +691,23 @@ async fn run(
     // A lead's command that may run in the tasks root during a takeover (Ruling S34).
     let enveloped = ctx.command_taken_over(command, &cwd);
 
-    let env = command_env(ctx, command, &cwd);
+    let mut env = command_env(ctx, command, &cwd);
+    // The plan grammar allows Git only as a literal command name. Check
+    // each pipeline and list member, leaving ordinary reads free of Git I/O.
+    let uses_git = ctx.is_scout()
+        && fusor_policy::split_commands(command)
+            .map_err(|_| io::Error::other("cannot identify scout commands safely"))?
+            .iter()
+            .any(|c| c.argv.first().is_some_and(|name| name == "git"));
     // Keep the private directory alive until the command group is gone. On
     // cancellation its Drop also removes a lock left by a killed Git.
-    let index = if ctx.is_scout() {
+    let index = if uses_git {
         let spill = cwd_file.0.parent().expect("session spill file");
         tokio::select! {
             biased;
             _ = ctx.cancel.cancelled() => return Ok(ToolOutput::error("command cancelled")),
-            _ = tokio::time::sleep_until(deadline) => return Ok(ToolOutput::error("command timed out preparing scout index")),
-            index = scout_index(&cwd, &env, spill) => match index {
-                // An unusable repository must not disable unrelated reads.
-                Err(_) if fusor_policy::split_commands(command).is_ok_and(|calls| {
-                    calls.iter().all(|c| fusor_policy::is_read_only(c)
-                        && !c.argv.first().is_some_and(|name| name == "git"))
-                }) => None,
-                other => other?,
-            },
+            _ = tokio::time::sleep_until(deadline) => return Ok(ToolOutput::error("command timed out preparing Git for the scout")),
+            index = prepare_scout_git(&cwd, &mut env, spill) => index?,
         }
     } else {
         None
