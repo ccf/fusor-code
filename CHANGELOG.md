@@ -7,6 +7,14 @@ Entries are written for people who use Fusor or script against it.
 
 ### Added
 
+- Run `fusor init` in a trusted repository to review and save the current
+  models, explicit shared effort and level in `.fusor/settings.json`. It adds
+  the local settings file to the root `.gitignore`. Use `fusor init --yes`
+  to save without a prompt.
+- `fusor config` and `fusor config report` show each setting and permission
+  rule with its source, explain skipped repository models and list unused
+  Claude Code keys by file. The JSON report keeps its existing fields and
+  adds `effective`, `skipped_models` and `unused_claude_keys`.
 - Commits and pull requests that Fusor's models make for you now name Fusor:
   commit messages end with `Co-Authored-By: Fusor <noreply@fusorcode.ai>` and
   pull-request bodies with `🤖 Generated with [Fusor](https://github.com/ccf/fusor-code)`.

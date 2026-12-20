@@ -1127,6 +1127,125 @@ fn both_fusor_files_keep_the_models_and_drop_unsafe_siblings() {
 }
 
 #[test]
+fn permission_sources_follow_rule_anchors_and_managed_drop_ins() {
+    let t = Tree::new();
+    let drop_in = t.managed.join("managed-settings.d/20-b.json");
+    write(&drop_in, json!({"permissions":{"allow":["Read(/x)"]}}));
+    write(
+        &t.managed_file(),
+        json!({"permissions":{"allow":["Read(/x)", "Edit"]}}),
+    );
+    write(&t.flag(), json!({"permissions":{"ask":["Bash"]}}));
+    write(
+        &t.fusor_local(),
+        json!({"permissions":{"allow":["Read(/x)"]}}),
+    );
+    write(
+        &t.project(),
+        json!({"permissions":{"allow":["Read(/x)"],"deny":["Write"]}}),
+    );
+    write(&t.user(), json!({"permissions":{"allow":["Read(/x)"]}}));
+    let (merged, report) = load(&t, Some(&t.flag()));
+    assert!(report.is_empty(), "{report:?}");
+    let rules = |name: &str| {
+        merged
+            .permission_rules(name)
+            .map(|r| (r.value.to_owned(), r.scope, r.file.to_path_buf()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rules("allow"),
+        [
+            ("Read(/x)".into(), Scope::Managed, drop_in),
+            ("Edit".into(), Scope::Managed, t.managed_file()),
+            ("Read(/x)".into(), Scope::FusorLocal, t.fusor_local()),
+            ("Read(/x)".into(), Scope::User, t.user()),
+        ]
+    );
+    assert_eq!(rules("ask"), [("Bash".into(), Scope::Flag, t.flag())]);
+    assert_eq!(
+        rules("deny"),
+        [("Write".into(), Scope::Project, t.project())]
+    );
+}
+
+#[test]
+fn own_mode_keeps_its_source_when_the_folder_names_a_looser_mode() {
+    let t = Tree::new();
+    write(
+        &t.fusor_project(),
+        json!({"permissions":{"defaultMode":"acceptEdits"}}),
+    );
+    write(
+        &t.fusor_user(),
+        json!({"permissions":{"defaultMode":false}}),
+    );
+    let settings = load(&t, None).0;
+    assert_eq!(settings.own_default_mode(), Some("false"));
+    assert_eq!(
+        settings.own_default_mode_source(),
+        Some(&(Scope::FusorUser, t.fusor_user()))
+    );
+    write(&t.user(), json!({"permissions":{"defaultMode":"plan"}}));
+    let settings = load(&t, None).0;
+    assert_eq!(settings.own_default_mode(), Some("plan"));
+    assert_eq!(
+        settings.own_default_mode_source(),
+        Some(&(Scope::User, t.user()))
+    );
+    assert_eq!(
+        settings.sources["/permissions/defaultMode"],
+        (Scope::FusorProject, t.fusor_project())
+    );
+}
+
+#[test]
+fn unused_claude_names_come_only_from_loaded_files_before_filtering() {
+    let t = Tree::new();
+    write(
+        &t.user(),
+        json!({
+            "model":"claude-test", "env":{"ANTHROPIC_API_KEY":"sk-ant-test-key"},
+            "permissions":{"defaultMode":"plan","additionalDirectories":["/secret"]},
+        }),
+    );
+    write(
+        &t.project(),
+        json!({"hooks":{}, "unknown":"value", "permissions":{"deny":["Write"]}}),
+    );
+    write(
+        &t.local(),
+        json!({"permissions":{"allow":["Read"],"ask":["Bash"]}}),
+    );
+    write(&t.fusor_user(), json!({"hooks":{}}));
+    let (settings, report) = load(&t, None);
+    assert_eq!(
+        settings.unused_claude_keys,
+        BTreeMap::from([
+            (
+                t.user(),
+                vec![
+                    "model".to_owned(),
+                    "env".into(),
+                    "permissions.additionalDirectories".into()
+                ]
+            ),
+            (t.project(), vec!["hooks".to_owned(), "unknown".into()]),
+        ])
+    );
+    assert_eq!(settings.model(), None);
+    assert!(settings.env().is_empty());
+    assert_eq!(settings.permissions().deny[0].0, "Write");
+    assert!(report.unsupported.contains(&key(&t.project(), "/hooks")));
+    assert!(report.unknown_keys.contains(&key(&t.project(), "/unknown")));
+    let untrusted = load_settings(&t.paths(), &std_fs(), TrustState::Untrusted, None).0;
+    assert_eq!(
+        untrusted.unused_claude_keys.keys().collect::<Vec<_>>(),
+        [&t.user()]
+    );
+}
+
+#[test]
 fn permission_lists_concatenate_and_dedupe() {
     let t = Tree::new();
     write(

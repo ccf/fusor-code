@@ -34,7 +34,7 @@ reqwest.workspace = true
 ring.workspace = true
 rust_decimal.workspace = true
 rpassword.workspace = true
-rustix = { workspace = true, features = ["termios"] }
+rustix = { workspace = true, features = ["fs", "termios"] }
 secrecy.workspace = true
 semver = "1.0.28"
 serde.workspace = true

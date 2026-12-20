@@ -237,7 +237,7 @@ fn config_report_lists_a_refused_folder_model() {
             .any(|k| k["pointer"] == "/model" && k["file"] == json!(own)),
         "{plan:#}"
     );
-    let report = report_for("fable");
+    let mut report = report_for("fable");
     assert_eq!(report["model"], "claude-fable-5-2", "{report:#}");
     assert!(
         report["refused_repo_keys"]
@@ -246,6 +246,10 @@ fn config_report_lists_a_refused_folder_model() {
             .contains(&refused),
         "{report:#}"
     );
+    // Only the new skipped-model diagnostic may name the rejected choice.
+    let skipped = report["skipped_models"].take();
+    assert_eq!(skipped[0]["value"], "openai:gpt-6-luna-CANARY");
+    assert_eq!(skipped[0]["using"], report["effective"]["lead.model"]);
     assert!(!report.to_string().contains("CANARY"));
 }
 
@@ -3159,10 +3163,14 @@ fn model_report_leaves_the_repository_choice_unchecked_on_a_plan_even_with_a_spa
             text.contains("openai:gpt-6.3-astra") && text.contains(PLAN_UNCHECKED),
             "{text}"
         );
+        // The alias table always explains what "opus" would resolve to.
         assert!(
-            !text.contains("claude-opus") && !text.contains("Refused in repo"),
+            text.lines()
+                .filter(|line| line.contains("claude-opus"))
+                .all(|line| line.contains("modelAliases.opus")),
             "{text}"
         );
+        assert!(!text.contains("Refused in repo"), "{text}");
         assert_eq!(fs::read(&record).unwrap(), before);
     }
     assert!(env.sessions().is_empty());
@@ -3262,5 +3270,17 @@ fn model_report_can_reject_a_bad_plan_model_name_offline_even_when_priced() {
     let (report, text) = model_report(&env, true);
     assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
     assert_eq!(report["refused_repo_keys"][0]["pointer"], "/lead/model");
-    assert!(!text.contains(PLAN_UNCHECKED));
+    assert!(report.get("model_check").is_none());
+    assert!(report["effective"]["lead.model"].get("check").is_none());
+    // The configured sidekick can still use the plan.
+    assert_eq!(
+        report["effective"]["sidekick.model"]["check"],
+        PLAN_UNCHECKED
+    );
+    assert!(
+        text.lines()
+            .filter(|line| line.contains(PLAN_UNCHECKED))
+            .all(|line| line.contains("sidekick.model")),
+        "{text}"
+    );
 }

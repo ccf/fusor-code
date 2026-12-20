@@ -1,0 +1,311 @@
+//! Sharing the current models with a trusted checkout needs no provider requests.
+mod common;
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::process::Output;
+
+use common::{Env, TEST_KEY};
+use serde_json::{Value, json};
+
+const SHARED: &str = ".fusor/settings.json";
+const LOCAL: &str = ".fusor/settings.local.json";
+const IGNORE: &str = "/.fusor/settings.local.json";
+
+fn trusted(files: &[(&str, &str)]) -> Env {
+    let env = Env::git(files);
+    env.fusor().arg("trust").assert().success();
+    env
+}
+
+fn message(output: Output, code: i32) -> String {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains(TEST_KEY));
+    stderr
+}
+
+fn init(env: &Env, code: i32) -> String {
+    message(env.fusor().args(["init", "--yes"]).output().unwrap(), code)
+}
+
+#[test]
+fn init_shares_only_full_model_ids_explicit_pair_effort_and_level_at_the_root() {
+    let env = trusted(&[]);
+    env.write_fusor_settings(json!({
+        "lead": {"model":"opus[1m]"},
+        "modelAliases": {"opus":"claude-sonnet-5-5"},
+        "sidekick": {"model":"haiku","keepRemoteCredentials":true},
+        "pairEffort":"xhigh",
+        "profile":{"level":"max"},
+        "maxBudgetUsd":8, "launchBanner":"static", "updateCheck":false,
+        "autoCompactEnabled":false, "permissions":{"deny":["Read"]}
+    }));
+    let personal = env.fusor_dir().join("settings.json");
+    let before = fs::read(&personal).unwrap();
+    let root = env.repo_path();
+    let subdir = root.join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    let output = env
+        .fusor()
+        .current_dir(&subdir)
+        .args(["init", "--yes"])
+        .output()
+        .unwrap();
+    let text = message(output, 0);
+    for word in [
+        SHARED,
+        "anthropic:claude-sonnet-5-5[1m]",
+        "anthropic:claude-haiku-5-5",
+        "xhigh",
+        "max",
+    ] {
+        assert!(text.contains(word), "{text}");
+    }
+    let shared = root.join(SHARED);
+    let ignore = root.join(".gitignore");
+    let bytes = fs::read(&shared).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap(),
+        json!({
+            "lead": {"model":"anthropic:claude-sonnet-5-5[1m]"},
+            "sidekick": {"model":"anthropic:claude-haiku-5-5"},
+            "pairEffort":"xhigh", "profile":{"level":"max"}
+        })
+    );
+    let ignored = fs::read_to_string(&ignore).unwrap();
+    assert_eq!(ignored.lines().collect::<Vec<_>>(), [IGNORE]);
+    init(&env, 0);
+    assert_eq!(fs::read(shared).unwrap(), bytes);
+    assert_eq!(fs::read_to_string(ignore).unwrap(), ignored);
+    assert_eq!(fs::read(personal).unwrap(), before);
+    assert!(!root.join(LOCAL).exists());
+    assert!(!subdir.join(".fusor").exists());
+    assert!(!subdir.join(".gitignore").exists());
+    assert!(env.requests().is_empty());
+    assert!(env.sessions().is_empty());
+}
+
+#[test]
+fn update_preserves_order_siblings_and_modes_and_warns_about_tracked_local_choices() {
+    let local = r#"{"lead":{"model":"haiku"},"sidekick":{"model":"none"}}"#;
+    let env = trusted(&[
+        (
+            SHARED,
+            r#"{"z":0,"lead":{"note":"keep","model":"opus"},"a":1,"profile":{"future":true}}"#,
+        ),
+        (LOCAL, local),
+        (".gitignore", "*.log"),
+    ]);
+    env.write_fusor_settings(json!({"effortLevel":"high"}));
+    let root = env.repo_path();
+    let shared = root.join(SHARED);
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o640)).unwrap();
+    let text = init(&env, 0);
+    for word in [
+        "already tracked",
+        "cannot untrack",
+        "settings.local.json",
+        "takes precedence",
+    ] {
+        assert!(text.contains(word), "{text}");
+    }
+    let bytes = fs::read(&shared).unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        value,
+        json!({
+            "z":0, "lead":{"note":"keep","model":"anthropic:claude-haiku-5-5"},
+            "a":1, "profile":{"future":true, "level":"standard"}, "sidekick":{"model":"none"}
+        })
+    );
+    let keys: Vec<_> = value
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(&keys[..4], ["z", "lead", "a", "profile"]);
+    assert_eq!(
+        fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    init(&env, 0);
+    assert_eq!(fs::read_to_string(root.join(LOCAL)).unwrap(), local);
+    assert_eq!(fs::read(&shared).unwrap(), bytes);
+    assert_eq!(
+        fs::read_to_string(root.join(".gitignore")).unwrap(),
+        format!("*.log\n{IGNORE}\n")
+    );
+    assert_eq!(env.git_cmd(&["ls-files", LOCAL]), LOCAL);
+
+    // Even a subsequent, different shared choice cannot override the local file.
+    fs::write(shared, r#"{"lead":{"model":"sonnet"}}"#).unwrap();
+    let report = env
+        .fusor()
+        .args(["config", "report", "--json"])
+        .output()
+        .unwrap();
+    assert!(report.status.success(), "{report:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&report.stdout).unwrap()["model"],
+        "claude-haiku-5-5"
+    );
+}
+
+#[test]
+fn yes_cannot_grant_trust_and_piped_input_cannot_confirm() {
+    let env = Env::git(&[]);
+    let text = init(&env, 3);
+    assert!(text.contains("fusor trust"), "{text}");
+    let root = env.repo_path();
+    assert!(!root.join(".fusor").exists());
+    assert!(!root.join(".gitignore").exists());
+
+    env.fusor().arg("trust").assert().success();
+    let text = message(
+        env.fusor()
+            .arg("init")
+            .write_stdin("yes\n")
+            .output()
+            .unwrap(),
+        2,
+    );
+    assert!(text.contains("--yes"), "{text}");
+    assert!(!root.join(".fusor").exists());
+    assert!(!root.join(".gitignore").exists());
+}
+
+#[test]
+fn a_remembered_checkout_keeps_the_sidekick_before_the_first_commit_and_rechecks_new_rules() {
+    let env = Env::new();
+    env.git_cmd(&["init", "-q", "-b", "main"]);
+    let root = env.repo_path();
+    fusor_config::TrustStore::load(&env.fusor_dir(), env.home.path())
+        .unwrap()
+        .remember(&root, &Default::default())
+        .unwrap();
+    init(&env, 0);
+    let shared = root.join(SHARED);
+    let saved = fs::read(&shared).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).unwrap()["sidekick"]["model"],
+        "anthropic:claude-haiku-5-5"
+    );
+    fs::write(
+        root.join(LOCAL),
+        r#"{"lead":{"model":"sonnet"},"permissions":{"allow":["Write"]}}"#,
+    )
+    .unwrap();
+    let text = init(&env, 3);
+    assert!(text.contains("fusor trust"), "{text}");
+    assert_eq!(fs::read(shared).unwrap(), saved);
+}
+
+#[test]
+fn a_credential_in_a_model_id_is_neither_shown_nor_shared() {
+    let env = trusted(&[]);
+    env.write_fusor_settings(json!({"lead":{"model":format!("anthropic:claude-{TEST_KEY}")}}));
+    let output = env.fusor().args(["init", "--yes"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8(output.stderr).unwrap().contains(TEST_KEY));
+    assert!(!env.repo_path().join(SHARED).exists());
+    assert!(!env.repo_path().join(".gitignore").exists());
+}
+
+#[test]
+fn malformed_settings_are_named_and_left_alone() {
+    let before = r#"{"lead": "#;
+    let env = trusted(&[(SHARED, before)]);
+    let text = init(&env, 1);
+    assert!(text.contains(SHARED) && text.contains("JSON"), "{text}");
+    assert_eq!(
+        fs::read_to_string(env.repo_path().join(SHARED)).unwrap(),
+        before
+    );
+    assert!(!env.repo_path().join(".gitignore").exists());
+}
+
+#[test]
+fn links_to_claude_settings_and_outside_directories_are_refused() {
+    let env = trusted(&[(".claude/settings.json", "{}")]);
+    let root = env.repo_path();
+    let dir = root.join(".fusor");
+    let shared = root.join(SHARED);
+    let claude = root.join(".claude/settings.json");
+    fs::create_dir(&dir).unwrap();
+    symlink(&claude, &shared).unwrap();
+    let text = init(&env, 1);
+    assert!(text.contains("symlink"), "{text}");
+    assert_eq!(fs::read_link(&shared).unwrap(), claude);
+    assert_eq!(fs::read_to_string(claude).unwrap(), "{}");
+    fs::remove_file(shared).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    symlink(env.markers.path(), &dir).unwrap();
+    let text = init(&env, 1);
+    assert!(text.contains("symlink"), "{text}");
+    assert!(env.markers().is_empty());
+    assert!(!root.join(".gitignore").exists());
+}
+
+#[test]
+fn failed_ignore_update_reports_the_successful_settings_write() {
+    let env = trusted(&[]);
+    let root = env.repo_path();
+    fs::create_dir(root.join(".gitignore")).unwrap();
+    let text = init(&env, 1);
+    let saved = text
+        .lines()
+        .any(|line| line.contains(SHARED) && (line.contains("Saved") || line.contains("Wrote")));
+    assert!(saved, "{text}");
+    assert!(text.contains(".gitignore"), "{text}");
+    assert!(root.join(".gitignore").is_dir());
+    let before = fs::read(root.join(SHARED)).unwrap();
+    fs::remove_dir(root.join(".gitignore")).unwrap();
+    init(&env, 0);
+    assert_eq!(fs::read(root.join(SHARED)).unwrap(), before);
+    assert_eq!(
+        fs::read_to_string(root.join(".gitignore")).unwrap().trim(),
+        IGNORE
+    );
+}
+
+#[test]
+fn an_old_choice_in_the_preview_is_redacted_before_escaping() {
+    let env = trusted(&[(SHARED, "{}"), (LOCAL, r#"{"lead":{"model":"opus"}}"#)]);
+    let token = "old-token-\\with-\"punctuation";
+    let old = json!({"model":token,"lead":{"model":token}});
+    fs::write(env.repo_path().join(SHARED), old.to_string()).unwrap();
+    let text = message(
+        env.fusor()
+            .args(["init", "--yes"])
+            .env("MY_TOKEN", token)
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(
+        text.contains("redacted") && !text.contains("punctuation"),
+        "{text}"
+    );
+}
+
+#[test]
+fn malformed_shared_json_is_diagnosed_even_if_no_pair_is_available() {
+    let env = trusted(&[(SHARED, "{")]);
+    let output = env
+        .fusor()
+        .env_remove("ANTHROPIC_API_KEY")
+        .args(["init", "--yes"])
+        .output()
+        .unwrap();
+    let text = message(output, 1);
+    assert!(text.contains(SHARED) && text.contains("JSON"), "{text}");
+    assert_eq!(
+        fs::read_to_string(env.repo_path().join(SHARED)).unwrap(),
+        "{"
+    );
+    assert!(!env.repo_path().join(".gitignore").exists());
+}

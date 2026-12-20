@@ -348,6 +348,83 @@ fn trust_project(home: &TempDir) {
 }
 
 #[test]
+fn init_previews_the_target_and_enter_leaves_the_checkout_alone() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    trust::commit(&home);
+    trust_project(&home);
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["init"],
+        &[KEY],
+        "Write these settings? [y/N]",
+    );
+    let shared = project.canonicalize().unwrap().join(".fusor/settings.json");
+    for field in [
+        shared.to_str().unwrap(),
+        "anthropic:claude-opus-5-5",
+        "anthropic:claude-haiku-5-5",
+        "standard",
+    ] {
+        assert!(rig.output.contains(field), "{}", rig.output);
+    }
+    rig.send("\r");
+    rig.wait_for_exit(0);
+    assert!(!project.join(".fusor").exists());
+    assert!(!project.join(".gitignore").exists());
+}
+
+#[test]
+fn init_shows_old_and_new_choices_and_merges_edits_made_while_confirming() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    trust::commit(&home);
+    trust_project(&home);
+    let dir = project.join(".fusor");
+    fs::create_dir(&dir).unwrap();
+    let shared = dir.join("settings.json");
+    let before = r#"{"lead":{"model":"sonnet"}}"#;
+    fs::write(&shared, before).unwrap();
+    fs::write(
+        dir.join("settings.local.json"),
+        r#"{"lead":{"model":"opus"},"pairEffort":"low"}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["init"],
+        &[KEY],
+        "Write these settings? [y/N]",
+    );
+    for word in [
+        "lead.model",
+        "sonnet",
+        "anthropic:claude-opus-5-5",
+        "pairEffort",
+        "low",
+    ] {
+        assert!(rig.output.contains(word), "{}", rig.output);
+    }
+    assert_eq!(fs::read_to_string(&shared).unwrap(), before);
+    assert!(!project.join(".gitignore").exists());
+    fs::write(
+        &shared,
+        r#"{"lead":{"model":"sonnet","note":"keep"},"autoCompactEnabled":false}"#,
+    )
+    .unwrap();
+    rig.send("y\r");
+    rig.wait_for_exit(0);
+    let saved: Value = serde_json::from_slice(&fs::read(shared).unwrap()).unwrap();
+    assert_eq!(saved["lead"]["note"], "keep");
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-opus-5-5");
+    assert_eq!(saved["pairEffort"], "low");
+    assert_eq!(saved["autoCompactEnabled"], false);
+    assert!(project.join(".gitignore").is_file());
+}
+
+#[test]
 fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project");

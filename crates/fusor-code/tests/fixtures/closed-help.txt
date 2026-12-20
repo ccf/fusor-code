@@ -7,9 +7,10 @@ Commands:
   trust   Trust a project (its root, found from DIR or the working directory) and everything below it, so Fusor may load its config and run in it
   stats   Token usage, cost and cache behaviour of a session
   setup   Find or ask for provider keys, test each, pick the lead and sidekick pairing, and show where code will be sent
+  init    Share the current models, pair effort and level in a trusted repository
   login   Sign in with ChatGPT for OpenAI requests.
   logout  Revoke and remove the ChatGPT sign-in.
-  config  Configuration commands
+  config  Show effective settings, their sources and skipped configuration
   land    This repo's landings across its sessions, addressed as `<session-tag>/L<n>`
   help    Print this message or the help of the given subcommand(s)
 

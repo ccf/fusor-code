@@ -9,6 +9,7 @@ mod credentials;
 mod defaults;
 mod first_run;
 mod headless;
+mod init_cmd;
 mod land_cmd;
 mod launch;
 mod launch_plan;
@@ -17,6 +18,7 @@ mod no_files;
 mod opener;
 mod output;
 mod prechat;
+mod repo_settings;
 mod setup;
 #[cfg(all(feature = "test-rig", debug_assertions))]
 mod signin_rig;
@@ -91,12 +93,20 @@ enum Command {
         #[arg(long)]
         non_interactive: bool,
     },
+    /// Share the current models, pair effort and level in a trusted repository.
+    Init {
+        /// Write the proposed settings without prompting.
+        #[arg(long)]
+        yes: bool,
+    },
     Login(login::LoginArgs),
     Logout(login::LogoutArgs),
-    /// Configuration commands.
+    /// Show effective settings, their sources and skipped configuration.
     Config {
         #[command(subcommand)]
-        command: ConfigCommand,
+        command: Option<ConfigCommand>,
+        #[command(flatten)]
+        options: config_cmd::Options,
     },
     /// This repo's landings across its sessions, addressed as `<session-tag>/L<n>`.
     Land {
@@ -132,11 +142,8 @@ enum LandCommand {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
-    /// What loading this directory's config skipped, refused or does not support yet.
-    Report {
-        #[arg(long)]
-        json: bool,
-    },
+    /// Show the same report as `fusor config`.
+    Report,
 }
 
 fn main() -> ExitCode {
@@ -155,11 +162,10 @@ fn main() -> ExitCode {
         Some(Command::Trust { dir, .. }) => trust_cmd::run(dir),
         Some(Command::Stats { session, json }) => stats::run(&session, json),
         Some(Command::Setup { non_interactive }) => setup::run(non_interactive),
+        Some(Command::Init { yes }) => init_cmd::run(yes),
         Some(Command::Login(args)) => args.run(),
         Some(Command::Logout(args)) => args.run(),
-        Some(Command::Config {
-            command: ConfigCommand::Report { json },
-        }) => config_cmd::run(json),
+        Some(Command::Config { options, .. }) => config_cmd::run(options),
         Some(Command::Land { command }) => match command {
             LandCommand::List { json } => land_cmd::list(json),
             LandCommand::Reconcile => land_cmd::reconcile(),
