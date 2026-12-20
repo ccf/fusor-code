@@ -312,7 +312,7 @@ pub(crate) fn cap_observed(
         let text = String::from_utf8_lossy(&bytes);
         if text.chars().count() <= cap_chars {
             if let Some(s) = sample {
-                s.text = text.to_string();
+                s.push_decoded(&bytes, &text, 0);
             }
             return result(text.into_owned(), None);
         }
@@ -324,12 +324,12 @@ pub(crate) fn cap_observed(
     } else {
         (SUCCESS_HEAD_CHARS.min(cap_chars), 0)
     };
-    let head = match captured.head(head_chars * MAX_CHAR_BYTES) {
+    let raw_head = match captured.head(head_chars * MAX_CHAR_BYTES) {
         Ok(b) => b,
         Err(e) => return fail(e),
     };
-    let head_bytes = head.len() as u64;
-    let head = String::from_utf8_lossy(&head);
+    let head_bytes = raw_head.len() as u64;
+    let head = String::from_utf8_lossy(&raw_head);
     // When the store limit is below the head, the head already shows every stored byte, so
     // the tail must come from the dropped bytes alone or it would repeat them.
     let head_has_all_stored =
@@ -342,22 +342,22 @@ pub(crate) fn cap_observed(
     } else {
         captured.tail(tail_bytes)
     };
-    let tail = match tail {
+    let raw_tail = match tail {
         Ok(b) => b,
         Err(e) => return fail(e),
     };
-    let tail = String::from_utf8_lossy(&tail);
-    let tail = last_chars(&tail, tail_chars);
+    let decoded_tail = String::from_utf8_lossy(&raw_tail);
+    let tail = last_chars(&decoded_tail, tail_chars);
 
     if let Some(s) = sample {
-        s.text.push_str(head);
+        s.push_decoded(&raw_head, head, 0);
         if !head.is_empty() && !tail.is_empty() {
             s.cut_after.push(head.lines().count() as u32);
             if !head.ends_with('\n') {
                 s.text.push('\n');
             }
         }
-        s.text.push_str(tail);
+        s.push_decoded(&raw_tail, tail, decoded_tail.len() - tail.len());
         s.omissions
             .push(format!("command output cut from {len} bytes"));
     }

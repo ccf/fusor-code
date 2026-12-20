@@ -1,6 +1,6 @@
 //! Glob: file paths matching a pattern, newest first.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use async_trait::async_trait;
@@ -68,7 +68,7 @@ impl Tool for Glob {
             Err(e) => return ToolOutput::error(format!("Glob: {e}")),
         };
         let absolute = Path::new(&input.pattern).is_absolute();
-        let mut hits: Vec<(SystemTime, String)> = walk::files(
+        let mut hits: Vec<(SystemTime, PathBuf)> = walk::files(
             &root,
             Ignores::None,
             &ctx.home,
@@ -89,10 +89,13 @@ impl Tool for Glob {
             let mtime = std::fs::symlink_metadata(&p)
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            (mtime, p.to_string_lossy().into_owned())
+            (mtime, p)
         })
         .collect();
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        hits.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_string_lossy().cmp(&b.1.to_string_lossy()))
+        });
         // A takeover listing of the tasks root (Ruling S34).
         if ctx.searches_taken_over(&root) {
             return enveloped(ctx, &hits);
@@ -101,11 +104,7 @@ impl Tool for Glob {
             return ToolOutput::ok("No files found");
         }
         let total = hits.len();
-        let mut out: String = hits
-            .iter()
-            .take(MAX_RESULTS)
-            .map(|(_, p)| format!("{p}\n"))
-            .collect();
+        let paths = listing(&hits);
         let note = if total > MAX_RESULTS {
             format!(
                 "(results truncated: {MAX_RESULTS} of {total} shown; narrow the pattern or path)\n"
@@ -115,24 +114,35 @@ impl Tool for Glob {
         };
         if let Some(book) = &ctx.evidence {
             let source = format!("Glob {} in {}", input.pattern, root.display());
-            return book.search(ctx, source, out, note);
+            return book.search(ctx, source, &paths, note);
         }
+        let mut out = String::from_utf8_lossy(&paths).into_owned();
         out.push_str(&note);
         ToolOutput::ok(out)
     }
 }
 
+fn listing(hits: &[(SystemTime, PathBuf)]) -> Vec<u8> {
+    let mut paths = Vec::new();
+    for (_, path) in hits.iter().take(MAX_RESULTS) {
+        paths.extend_from_slice(path.as_os_str().as_encoded_bytes());
+        paths.push(b'\n');
+    }
+    paths
+}
+
 /// The paths, newest first, inside an envelope sized to a page, at most 100 of them, and the
 /// notes about them after it (Ruling S34).
-fn enveloped(ctx: &ToolCtx, hits: &[(SystemTime, String)]) -> ToolOutput {
+fn enveloped(ctx: &ToolCtx, hits: &[(SystemTime, PathBuf)]) -> ToolOutput {
     let budget = page_cap(ctx.cap_chars()) - PAGE_RESERVE;
     let (mut body, mut chars, mut shown) = (String::new(), 0, 0);
     for (_, p) in hits.iter().take(MAX_RESULTS) {
+        let p = p.to_string_lossy();
         let n = p.chars().count() + 1;
         if chars + n > budget {
             break;
         }
-        body.push_str(p);
+        body.push_str(&p);
         body.push('\n');
         chars += n;
         shown += 1;
@@ -147,4 +157,24 @@ fn enveloped(ctx: &ToolCtx, hits: &[(SystemTime, String)]) -> ToolOutput {
         ));
     }
     takeover::wrap(ctx, takeover::FILE, &body, &notes, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn listing_preserves_invalid_path_bytes_for_evidence() {
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"bad\xff"));
+        let good = PathBuf::from("honest\u{fffd}");
+        let bytes = listing(&[
+            (SystemTime::UNIX_EPOCH, bad),
+            (SystemTime::UNIX_EPOCH, good),
+        ]);
+        let mut sample = crate::evidence::Sample::new("Glob".into());
+        sample.push_decoded(&bytes, &String::from_utf8_lossy(&bytes), 0);
+        assert_eq!(sample.text, "bad\u{fffd}\nhonest\u{fffd}\n");
+        assert_eq!(sample.lossy_lines, [1]);
+    }
 }

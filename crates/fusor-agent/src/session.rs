@@ -2053,7 +2053,7 @@ impl Session {
             None => decide(name, input),
         };
         self.log_call(id, name, input, decision.clone())?;
-        match decision {
+        match &decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {
                 return Ok(Some(ToolOutput::error(format!(
@@ -2064,10 +2064,10 @@ impl Session {
                 let req = ApprovalRequest {
                     tool: name.to_owned(),
                     input: input.clone(),
-                    cwd,
-                    reason,
+                    cwd: cwd.clone(),
+                    reason: reason.clone(),
                     asker: self.asker(),
-                    class,
+                    class: *class,
                 };
                 let approver = self.approver.clone();
                 let answered = tokio::select! {
@@ -2112,8 +2112,16 @@ impl Session {
             .set_keep_remote(self.overlay.keep_remote_credentials());
         // During a takeover, the lead's reads from the tasks root arrive enveloped (Ruling
         // S34). Checked before the call, from the working directory it runs in.
-        if let Some(plan) = plan {
+        if let Some(mut plan) = plan {
             if matches!(name, "Grep" | "Glob") {
+                if matches!(decision, Decision::Ask { .. }) {
+                    let root = ToolCall {
+                        tool: name,
+                        input,
+                        cwd: &cwd,
+                    };
+                    apply_search_approval(&mut plan, &root, &decision);
+                }
                 self.ctx.set_scout_search_policy(plan);
             }
         } else {
@@ -2414,6 +2422,24 @@ fn takeover_roots(policy: &Policy) -> Vec<PathBuf> {
         })
         .cloned()
         .collect()
+}
+
+/// A directory approval covers the ask that prompted it for this walk only.
+/// Probe each ask on the original root with the policy's own path and tool
+/// matching. Child-only rules must still get a chance to match, even when
+/// the approved rule came first. Leave non-rule asks (e.g. unresolved links)
+/// alone.
+fn apply_search_approval(plan: &mut Policy, root: &ToolCall<'_>, approved: &Decision) {
+    let mut probe = plan.clone();
+    probe.ask.clear();
+    if evaluate(&probe, root) != Decision::Allow {
+        return;
+    }
+    plan.ask.retain(|rule| {
+        probe.ask.clear();
+        probe.ask.push(rule.clone());
+        evaluate(&probe, root) != *approved
+    });
 }
 
 /// What the model gets for a `No` from `source`. "Do not retry" is said once.

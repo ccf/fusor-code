@@ -396,10 +396,6 @@ pub(crate) fn numbered_page(
             // A literal U+FFFD is valid text. An invalid sequence beyond
             // this line's display cut does not affect the visible prefix.
             if std::str::from_utf8(&line).is_err_and(|e| e.valid_up_to() < cut.len()) {
-                if s.lossy_lines.is_empty() {
-                    s.omissions
-                        .push("invalid UTF-8 replaced, affected lines cannot be quoted".into());
-                }
                 s.lossy_lines
                     .push(u32::try_from(n).map_err(|_| "line number is too large")?);
             }

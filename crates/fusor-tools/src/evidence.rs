@@ -144,8 +144,13 @@ impl EvidenceBook {
         if let Some(c) = &mut sample.command {
             c.directory = scanner.redact(&c.directory).text;
         }
-        sample.text = scanner.redact(&sample.text).text;
+        sample.redact(&scanner);
         out.content = scanner.redact(&out.content).text;
+        if !sample.lossy_lines.is_empty() {
+            sample
+                .omissions
+                .push("invalid UTF-8 replaced, affected lines cannot be quoted".into());
+        }
         if sample.text.contains("[redacted: ") {
             sample
                 .omissions
@@ -218,14 +223,19 @@ impl EvidenceBook {
         &self,
         ctx: &ToolCtx,
         source: String,
-        mut matches: String,
+        matches: &[u8],
         mut notes: String,
     ) -> ToolOutput {
         let scanner = ctx
             .scanner()
             .cloned()
             .unwrap_or_else(fusor_secrets::Scanner::empty);
-        matches = scanner.redact(&matches).text;
+        // Redact the whole listing as bytes first. A multi-line secret
+        // can change which displayed line holds an invalid sequence.
+        let mut redactor = scanner.stream_without_hits();
+        let mut bytes = redactor.push(matches);
+        bytes.extend(redactor.finish().0);
+        let matches = String::from_utf8_lossy(&bytes);
         let shown = truncate_chars(&matches, body_cap(ctx.cap_chars));
         let mut sample = Sample::new(source);
         sample.omissions.push(
@@ -243,7 +253,7 @@ impl EvidenceBook {
         if matches.is_empty() && notes.is_empty() {
             notes.push_str("No files found");
         }
-        sample.text = shown.to_owned();
+        sample.push_decoded(&bytes, shown, 0);
         // A search lists separate hits. They need not even be in the same file.
         sample.cut_after = (1..shown.lines().count() as u32).collect();
         // Keep notices outside the evidence and keep them from pushing the
@@ -280,6 +290,58 @@ impl Sample {
             file: None,
             command: None,
         }
+    }
+
+    /// Decoding or joining excerpts can expose a match that was absent
+    /// in the byte stream. A final redaction that joins lines must move
+    /// the loss and cut markers with them, including on an offset page.
+    fn redact(&mut self, scanner: &fusor_secrets::Scanner) {
+        let redacted = scanner.redact(&self.text);
+        if !redacted.hits.is_empty() {
+            let mut hits = redacted.hits.iter().peekable();
+            let mut removed = Vec::new();
+            for (i, (at, _)) in self.text.match_indices('\n').enumerate() {
+                while hits.peek().is_some_and(|hit| hit.end <= at) {
+                    hits.next();
+                }
+                if hits.peek().is_some_and(|hit| hit.start <= at) {
+                    removed.push(i as u32);
+                }
+            }
+            for lines in [&mut self.lossy_lines, &mut self.cut_after] {
+                for line in lines.iter_mut() {
+                    *line -= removed.partition_point(|&i| i < *line - self.start_line) as u32;
+                }
+                lines.dedup();
+            }
+        }
+        self.text = redacted.text;
+    }
+
+    /// Append the visible part of a lossy decode. `skipped` counts bytes
+    /// in the decoded string before `shown` (for a retained command tail).
+    /// Track only replacements from invalid input, never a literal U+FFFD.
+    pub(crate) fn push_decoded(&mut self, bytes: &[u8], shown: &str, skipped: usize) {
+        if shown.contains(char::REPLACEMENT_CHARACTER) {
+            let mut line = self.start_line + self.text.matches('\n').count() as u32;
+            let mut decoded = 0;
+            let mut counted = 0;
+            for chunk in bytes.utf8_chunks() {
+                decoded += chunk.valid().len();
+                if chunk.invalid().is_empty() || decoded >= skipped + shown.len() {
+                    break;
+                }
+                if let Some(at) = decoded.checked_sub(skipped) {
+                    line += shown[counted..at].matches('\n').count() as u32;
+                    if self.lossy_lines.last() != Some(&line) {
+                        self.lossy_lines.push(line);
+                    }
+                    counted = at;
+                }
+                decoded += char::REPLACEMENT_CHARACTER.len_utf8();
+            }
+        }
+        self.text.push_str(shown);
     }
 
     pub fn command(command: &str, cwd: &Path, exit: Option<i32>, dropped_bytes: u64) -> Self {

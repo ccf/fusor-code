@@ -226,3 +226,187 @@ async fn invalid_utf8_records_a_decoding_omission_without_confusing_a_literal_re
             .all(|o| !o.summary().contains("UTF-8"))
     );
 }
+
+#[tokio::test]
+async fn grep_marks_only_hits_with_visible_decoding_losses() {
+    let (f, book) = scout(1 << 20, 10);
+    fs::write(f.root.join("a"), "word before\n").unwrap();
+    fs::write(
+        f.root.join("b"),
+        b"skip \xff\nword honest \xef\xbf\xbd\nword invalid \xff\nword after\n",
+    )
+    .unwrap();
+    f.call("Grep", json!({"pattern":"word","output_mode":"content"}))
+        .await;
+    let text = book.text("t1a2e1").unwrap();
+    assert!(
+        text.contains("b:2:word honest \u{fffd}") && text.contains("b:3:word invalid \u{fffd}"),
+        "{text}"
+    );
+    let entry = &book.observations()[0];
+    assert_eq!(entry.lossy_lines, [3]);
+    assert!(entry.summary().contains("UTF-8"));
+
+    f.call(
+        "Grep",
+        json!({"pattern":"(?-u:honest.*after)","output_mode":"content","multiline":true}),
+    )
+    .await;
+    let text = book.text("t1a2e2").unwrap();
+    assert_eq!(text.lines().count(), 3, "{text}");
+    assert_eq!(book.observations()[1].lossy_lines, [2]);
+
+    for mode in ["count", "files_with_matches"] {
+        f.call("Grep", json!({"pattern":"word","output_mode":mode}))
+            .await;
+        assert!(book.observations().last().unwrap().lossy_lines.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn grep_does_not_mark_a_loss_hidden_beyond_a_cut() {
+    let (mut f, book) = scout(1 << 20, 4);
+    for (length, cap) in [(2200, 4000), (500, 400)] {
+        let mut line = format!("word {}", "x".repeat(length)).into_bytes();
+        line.extend_from_slice(b"\xff\n");
+        fs::write(f.root.join("a"), line).unwrap();
+        f.ctx = f.ctx.with_cap_chars(cap);
+        f.call("Grep", json!({"pattern":"word","output_mode":"content"}))
+            .await;
+        let entry = book.observations().pop().unwrap();
+        let text = book.text(&entry.id).unwrap();
+        assert!(
+            text.contains("word") && !text.contains('\u{fffd}'),
+            "{text}"
+        );
+        assert!(entry.lossy_lines.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn search_marks_only_invalid_path_bytes_and_keeps_literal_replacement_characters() {
+    use std::os::unix::ffi::OsStrExt;
+    let (f, book) = scout(1 << 20, 4);
+    let invalid = f.root.join(std::ffi::OsStr::from_bytes(b"bad\xff"));
+    fs::write(f.root.join("honest\u{fffd}"), "word\n").unwrap();
+    let created = fs::write(invalid, "word\n");
+    // APFS does not accept invalid UTF-8 in a path. Still exercise a
+    // genuine replacement character there; the byte renderer has its own test.
+    let has_invalid = !cfg!(target_os = "macos") || created.is_ok();
+    if has_invalid {
+        created.unwrap();
+    }
+    for (tool, input) in [
+        ("Glob", json!({"pattern":"*"})),
+        ("Grep", json!({"pattern":"word"})),
+        ("Grep", json!({"pattern":"word","output_mode":"content"})),
+        ("Grep", json!({"pattern":"word","output_mode":"count"})),
+    ] {
+        f.call(tool, input).await;
+        let entry = book.observations().pop().unwrap();
+        let text = book.text(&entry.id).unwrap();
+        assert!(text.contains("honest\u{fffd}"), "{text}");
+        if has_invalid {
+            let n = text
+                .lines()
+                .position(|line| line.contains("bad\u{fffd}"))
+                .unwrap();
+            assert_eq!(entry.lossy_lines, [n as u32 + 1], "{tool}: {text}");
+            assert!(entry.summary().contains("UTF-8"));
+        } else {
+            assert!(entry.lossy_lines.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_utf8_in_command_head_and_tail_only_marks_the_visible_lines() {
+    let (mut f, book) = scout(1 << 20, 8);
+    f.ctx = f.ctx.with_cap_chars(600).with_store_limit(900);
+    let mut bytes = b"known-value-0123\nhead \xff\xfe\nreal \xef\xbf\xbd\n".to_vec();
+    bytes.extend(vec![b'x'; 300]);
+    bytes.extend_from_slice(b"\xffunseen\xfe");
+    bytes.extend(vec![b'y'; 1050]);
+    bytes.extend_from_slice(b"\nreal \xef\xbf\xbd\ntail \xe2\x82\nvalid\n");
+    fs::write(f.root.join("records"), bytes).unwrap();
+    let result = f
+        .call("Bash", json!({"command":"cat records && false"}))
+        .await;
+    assert!(result.is_error && result.pointer.is_some());
+    let sample = &book.observations()[0];
+    let text = book.text(&sample.id).unwrap();
+    assert!(
+        text.contains("[redacted: MY_TOKEN]")
+            && text.contains("head ��")
+            && text.contains("tail �"),
+        "{text}"
+    );
+    assert!(!text.contains("unseen"));
+    assert_eq!(sample.cut_after, [4]);
+    assert_eq!(sample.lossy_lines, [2, 7], "{text}");
+    assert!(sample.omissions.iter().any(|o| o.contains("UTF-8")));
+    let log = f.store.read_log(&f.id).unwrap();
+    assert!(
+        matches!(&log[0].event,LogEvent::ScoutObservation{observation} if observation.as_ref()==sample)
+    );
+}
+
+#[tokio::test]
+async fn invalid_utf8_in_omitted_output_only_affects_the_stored_page_that_shows_it() {
+    let (mut f, book) = scout(1 << 20, 8);
+    f.ctx = f.ctx.with_cap_chars(600);
+    let mut bytes = "�".repeat(280).into_bytes();
+    bytes.extend_from_slice(b"\xff\nword \xff\n");
+    bytes.extend("�".repeat(340).as_bytes());
+    fs::write(f.root.join("records"), bytes).unwrap();
+    let result = f
+        .call("Bash", json!({"command":"cat records && false"}))
+        .await;
+    let pointer = result.pointer.unwrap().to_string();
+    for offset in [2, 3] {
+        let out = f
+            .call(
+                "ReadStored",
+                json!({"pointer":pointer,"offset":offset,"limit":1}),
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+    }
+    let samples = book.observations();
+    assert!(samples[0].lossy_lines.is_empty());
+    assert!(!samples[0].summary().contains("UTF-8"));
+    assert_eq!(samples[1].lossy_lines, [2]);
+    assert!(samples[1].summary().contains("UTF-8"));
+    assert!(samples[2].lossy_lines.is_empty());
+}
+
+#[tokio::test]
+async fn grep_does_not_silently_repair_malformed_utf16_into_exact_utf8() {
+    let (f, book) = scout(1 << 20, 4);
+    fs::write(f.root.join("utf16"), b"\xff\xfew\0o\0r\0d\0 \0\0\xd8\n\0").unwrap();
+    f.call("Grep", json!({"pattern":"word","output_mode":"content"}))
+        .await;
+    let text = book.text("t1a2e1").unwrap();
+    assert!(!text.contains("word \u{fffd}"), "{text}");
+}
+
+#[tokio::test]
+async fn final_multiline_redaction_keeps_decoding_losses_on_their_saved_lines() {
+    let (mut f, book) = scout(1 << 20, 8);
+    // This secret can only match after decoding. Its replacement removes
+    // one line before another invalid sequence and a real replacement char.
+    let scanner = Scanner::empty();
+    scanner.learn("MULTILINE", "part one �\npart two");
+    f.ctx = f.ctx.with_scanner(Arc::new(scanner));
+    fs::write(
+        f.root.join("records"),
+        b"part one \xff\npart two\nword \xff\nword \xef\xbf\xbd\n",
+    )
+    .unwrap();
+    f.call("Bash", json!({"command":"cat records"})).await;
+    let observed = &book.observations()[0];
+    let saved = book.text(&observed.id).unwrap();
+    assert_eq!(saved, "[redacted: MULTILINE]\nword �\nword �\n");
+    assert!(observed.lossy_lines.contains(&2), "{observed:?}");
+    assert!(!observed.lossy_lines.contains(&3), "{observed:?}");
+}

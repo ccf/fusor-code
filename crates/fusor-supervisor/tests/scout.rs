@@ -699,8 +699,6 @@ async fn scout_command(h: &H, command: &str) -> String {
     output
 }
 
-/// Return the actual command results from the final request, excluding
-/// the prompt, generated calls and earlier copies of the same results.
 async fn scout_commands(h: &H, commands: &[&str]) -> Vec<(String, bool)> {
     let mut script: Vec<_> = commands
         .iter()
@@ -714,8 +712,14 @@ async fn scout_commands(h: &H, commands: &[&str]) -> Vec<(String, bool)> {
     assert!(!out.is_error, "{}", out.content);
     h.until_state_within(1, TaskState::Delivered, 30).await;
     assert!(h.approver.asked().is_empty());
+    scout_results(h, commands.len())
+}
+
+/// Return the actual tool results from the final request, excluding
+/// the prompt, generated calls and earlier copies of the same results.
+fn scout_results(h: &H, count: usize) -> Vec<(String, bool)> {
     let mut requests = h.router.sidekick_requests("t1");
-    assert_eq!(requests.len(), commands.len() + 1);
+    assert_eq!(requests.len(), count + 1);
     let results: Vec<_> = requests
         .pop()
         .unwrap()
@@ -729,7 +733,7 @@ async fn scout_commands(h: &H, commands: &[&str]) -> Vec<(String, bool)> {
             _ => None,
         })
         .collect();
-    assert_eq!(results.len(), commands.len());
+    assert_eq!(results.len(), count);
     results
 }
 
@@ -1693,4 +1697,190 @@ async fn scout_index_preparation_only_runs_for_a_literal_git_command() {
     let log = fs::read_to_string(trace).unwrap();
     assert_eq!(log.matches(r#""name":"rev-parse""#).count(), 1);
     assert_eq!(log.matches(r#""--name-only""#).count(), 1);
+}
+
+/// A search approval must cover the directory request but leave unrelated
+/// rules and the next request alone.
+async fn scout_directory_searches(ask: &str, attended: bool) -> (H, Vec<(String, bool)>) {
+    use fusor_config::{RuleOrigin, Scope};
+    use std::sync::Arc;
+
+    let repo = Repo::new();
+    fs::create_dir_all(repo.user.join("notes/sub")).unwrap();
+    for file in ["sub/visible", "denied", "ask-first", ".env", "excluded"] {
+        fs::write(
+            repo.user.join("notes").join(file),
+            format!("meeting {file}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(repo.user.join(".fusorignore"), "notes/excluded\n").unwrap();
+    let rule = |s| {
+        fusor_policy::parse_rule(
+            s,
+            RuleOrigin {
+                scope: Scope::User,
+                base_dir: repo.user.clone(),
+            },
+        )
+        .unwrap()
+    };
+    let mut policy = repo.policy(attended, &[]);
+    policy.ask.push(rule(ask));
+    policy.ask.push(rule("Read(./notes/ask-first)"));
+    policy.deny.push(rule("Read(./notes/denied)"));
+    let h = H::try_new(
+        repo,
+        Opts {
+            attended,
+            lazy_copy: true,
+            reload_policy: Some(Arc::new(move || Ok(policy.clone()))),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let grep = json!({"path":"notes","pattern":"meeting","output_mode":"content"});
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("lines", "Grep", grep.clone()),
+            call("names", "Glob", json!({"path":"notes","pattern":"**/*"})),
+            call("again", "Grep", grep),
+            call("done", "Report", common::sup::report("done")),
+        ],
+    );
+    let step = h.add_step("Search the meeting notes").await;
+    let out = h.start(&step, &question()).await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(1, TaskState::Delivered, 30).await;
+    let results = scout_results(&h, 3);
+    (h, results)
+}
+
+#[tokio::test]
+async fn approving_a_scout_directory_search_keeps_child_restrictions_and_reprompts() {
+    for ask in ["Read", "Grep", "Glob", "G*", "Read(./not*)"] {
+        let (h, results) = scout_directory_searches(ask, true).await;
+        let asks = h.approver.asked();
+        let expected = match ask {
+            "Grep" => vec!["Grep", "Grep"],
+            "Glob" => vec!["Glob"],
+            _ => vec!["Grep", "Glob", "Grep"],
+        };
+        assert_eq!(
+            asks.iter().map(|r| r.tool.as_str()).collect::<Vec<_>>(),
+            expected,
+            "{ask}"
+        );
+        for (i, (out, failed)) in results.iter().enumerate() {
+            assert!(
+                !failed && out.contains("sub/visible"),
+                "{ask} call {i}: {out}"
+            );
+            if i != 1 {
+                assert!(out.contains("meeting sub/visible"), "{ask}: {out}");
+            }
+            for hidden in ["/denied", "/ask-first", "/.env", "/excluded"] {
+                assert!(!out.contains(hidden), "{ask}: {out}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unattended_scout_directory_searches_are_still_refused_when_approval_is_required() {
+    for ask in ["Read", "Grep", "Glob", "G*", "Read(./not*)"] {
+        let (h, results) = scout_directory_searches(ask, false).await;
+        assert!(h.approver.asked().is_empty());
+        for (i, (out, failed)) in results.iter().enumerate() {
+            if (ask == "Grep" && i == 1) || (ask == "Glob" && i != 1) {
+                assert!(!failed && out.contains("sub/visible"), "{ask}: {out}");
+            } else {
+                assert!(
+                    *failed && out.contains(fusor_policy::UNATTENDED_PREFIX),
+                    "{ask}: {out}"
+                );
+                assert!(
+                    !out.contains("visible") && !out.contains("evidence"),
+                    "{ask}: {out}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_utf8_quotes_from_commands_searches_and_stored_pages_are_dropped() {
+    let mut opts = Opts::default();
+    opts.limits.scout_cap_chars = 600;
+    let h = H::new(opts).await;
+    // Both lines look identical after decoding. Only the second is exact.
+    let records = b"word \xff\nword \xef\xbf\xbd\n";
+    let path = h.repo.user.join("records");
+    fs::write(&path, records).unwrap();
+    let mut long = vec![b'x'; 1800];
+    long.push(b'\n');
+    long.extend_from_slice(records);
+    // Predict the pointer the scout will get in its own session.
+    let pointer = h
+        .repo
+        .store
+        .put_blob(h.lead.lock(), &long)
+        .unwrap()
+        .to_string();
+    fs::write(h.repo.user.join("long"), long).unwrap();
+    let word = "word \u{fffd}";
+    let mut r = report();
+    r["findings"] = json!([
+        {"path":"t1a1e1","start_line":1,"end_line":1,"quote":word},
+        {"path":"t1a1e1","start_line":1,"end_line":2,"quote":format!("{word}\n{word}")},
+        {"path":"t1a1e1","start_line":2,"end_line":2,"quote":word},
+        {"path":"t1a1e2","start_line":1,"end_line":1,"quote":format!("{}:1:{word}",path.display())},
+        {"path":"t1a1e2","start_line":2,"end_line":2,"quote":format!("{}:2:{word}",path.display())},
+        {"path":"t1a1e4","start_line":2,"end_line":2,"quote":word},
+        {"path":"t1a1e4","start_line":3,"end_line":3,"quote":word},
+    ]);
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("cat", "Bash", json!({"command":"cat records"})),
+            call(
+                "grep",
+                "Grep",
+                json!({"pattern":"word","path":"records","output_mode":"content"}),
+            ),
+            call("long", "Bash", json!({"command":"cat long"})),
+            call(
+                "stored",
+                "ReadStored",
+                json!({"pointer":pointer,"offset":2,"limit":2}),
+            ),
+            call("r", "Report", r),
+        ],
+    );
+    let step = h.add_step("Check the records").await;
+    assert!(!h.start(&step, &question()).await.is_error);
+    let text = &h.next_events().await.unwrap()[0].text;
+    let journal = h.journal();
+    let findings = journal
+        .iter()
+        .find_map(|e| match e {
+            J::TaskResult { result, .. } => Some(&result.report.findings),
+            _ => None,
+        })
+        .unwrap();
+    let kept: Vec<_> = findings
+        .iter()
+        .map(|f| (f.path.to_str().unwrap(), f.start_line, f.end_line))
+        .collect();
+    assert_eq!(
+        kept,
+        [("t1a1e1", 2, 2), ("t1a1e2", 2, 2), ("t1a1e4", 3, 3)],
+        "{text}"
+    );
+    assert!(
+        text.contains("3 checked live, 4 dropped") && text.contains("UTF-8"),
+        "{text}"
+    );
 }
