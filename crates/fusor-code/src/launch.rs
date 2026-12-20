@@ -1067,13 +1067,21 @@ async fn assemble(
             return Err(stop(reason));
         }
     }
-    let ctx = crate::launch_plan::Interactive {
+    // A trusted folder that used to run only a lead can now try a scout.
+    // Keep the existing pair-selection rules for a supported checkout.
+    let wants_sidekick =
+        may_delegate && with_flag(settings.sidekick_choice(), sidekick_flag) != Some("none");
+    let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
+    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+    let scout_only = wants_sidekick && user_repo.is_none();
+    let mut ctx = crate::launch_plan::Interactive {
         launch: &launch,
         selection: &selection,
         settings: &settings,
         flags: (lead_flag, sidekick_flag),
         prices: &prices,
         may_delegate,
+        scout_only,
         recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
         draws,
     };
@@ -1085,7 +1093,17 @@ async fn assemble(
             })
             .map_err(fail)?;
     }
-    proposal.check_aliases(ctx, &available).map_err(fail)?;
+    // A refused alias must never silently turn into the built-in model. A
+    // sidekick-only refusal leaves the lead's own alias checks in force.
+    let mut alias_failure = None;
+    if let Err(reason) = proposal.check_aliases(ctx, &available) {
+        if !scout_only {
+            return Err(fail(reason));
+        }
+        ctx.may_delegate = false;
+        proposal.check_aliases(ctx, &available).map_err(fail)?;
+        alias_failure = Some(reason);
+    }
     proposal.report_skips(&access.1);
     let carried = proposal.skip_defaults();
     let reviewed = proposal.asks();
@@ -1197,6 +1215,9 @@ async fn assemble(
             Plan::Cannot(c) => return Err(usage(&c.remedy(&selection, print && args.no_delegate))),
         }
     };
+    if let Some(reason) = alias_failure {
+        models.without_scout(reason);
+    }
     let (keys, scanner) = access;
     if !reviewed && can_save {
         let (notices, committed) = proposal.upgrade(&scanner);
@@ -1215,7 +1236,11 @@ async fn assemble(
             "--no-delegate"
         });
     }
-    if may_delegate && models.sidekick.is_none() && solo_note.is_none() {
+    if may_delegate
+        && models.sidekick.is_none()
+        && models.scout_failure.is_none()
+        && solo_note.is_none()
+    {
         solo_note = Some(match models.sidekick_source {
             ModelSource::Flag("--sidekick-model") => (
                 "--sidekick-model none",
@@ -1355,53 +1380,52 @@ async fn assemble(
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
-    // A run that cannot delegate never uses the sidekick model, so it is not resolved or
-    // priced; a run that may delegate checks it here, before any fallback is known.
-    let sidekick = models.sidekick.clone();
-    if let Some(m) = &sidekick {
-        if let Err(e) = built(m) {
-            eprintln!("fusor: {e}");
-            return Err(exit::USAGE);
-        }
-        if let Err(e) = prices.require_ref(m) {
-            eprintln!("fusor: the sidekick model: {e}");
-            return Err(exit::USAGE);
-        }
-    }
-    let used = checked_providers(&selection, &model, sidekick.as_ref()).map_err(stop)?;
     let opened = preparing.opened.as_ref();
     let (keys, openai_key, source) = split_keys(&selection, opened, keys, &settings, &scanner);
     #[cfg(all(feature = "test-rig", debug_assertions))]
-    let mut used = used;
-    let mut providers = Providers::new();
-    if let Some(opened) = opened {
-        providers = providers.with(opened.provider.clone());
-    }
-    #[cfg(all(feature = "test-rig", debug_assertions))]
-    let scripted = if (!print || args.no_delegate)
-        && !selection.uses_plan(ProviderId::OpenAi)
-        && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER")
-    {
-        // Scripted runs never construct a network client.
-        used.clear();
-        providers = providers.with(scripted_provider(path, model.provider, &scanner));
-        true
-    } else {
-        false
-    };
-    for p in &used {
+    let scripted = launch
+        .env
+        .get("FUSOR_FAKE_PROVIDER")
+        .filter(|_| (!print || args.no_delegate) && !selection.uses_plan(ProviderId::OpenAi));
+    // Recheck final choices after a key prompt, defaults pick or restored
+    // answer. A failed pair can fall back only if the lead passes on its own.
+    let clients = |sidekick: Option<&ModelRef>| -> Result<Providers, String> {
+        if let Some(m) = sidekick {
+            built(m).map_err(|e| e.to_string())?;
+            prices
+                .require_ref(m)
+                .map_err(|e| format!("the sidekick model: {e}"))?;
+        }
+        let used = checked_providers(&selection, &model, sidekick)?;
+        let mut providers = Providers::new();
+        if let Some(opened) = opened {
+            providers = providers.with(opened.provider.clone());
+        }
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        if let Some(path) = scripted {
+            // Scripted runs never construct a network client.
+            return Ok(providers.with(scripted_provider(path, model.provider, &scanner)));
+        }
         // Never send a plan role to a key builder, even on a cache miss.
-        if selection.uses_plan(*p) {
-            if providers.get(*p).is_err() {
-                return Err(stop(UNAVAILABLE.into()));
-            }
-            continue;
+        if used
+            .iter()
+            .any(|p| selection.uses_plan(*p) && providers.get(*p).is_err())
+        {
+            return Err(UNAVAILABLE.into());
         }
-        if let Err(e) = provider_key(*p, &keys) {
-            eprintln!("fusor: {e}");
-            return Err(exit::USAGE);
+        prepare_clients(providers, used, &keys, &settings, &scanner)
+    };
+    let providers = match clients(models.sidekick.as_ref()) {
+        Err(reason) if scout_only && models.sidekick.is_some() => {
+            let solo = clients(None).map_err(stop)?;
+            models.without_scout(reason);
+            solo
         }
-    }
+        other => other.map_err(stop)?,
+    };
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    let (mut providers, scripted) = (providers, scripted.is_some());
+    let sidekick = models.sidekick.clone();
 
     let prompt = match prompt {
         Some(p) => Some(print_prompt(p)?),
@@ -1418,9 +1442,6 @@ async fn assemble(
     // `.fusorignore` is read before anything else runs, delegation or not (Ruling S12): one
     // that exists and cannot be read safely stops the run, since a lead without the matcher
     // would read the paths it lists.
-    let discovered =
-        (loaded && (sidekick.is_some() || resume.is_some())).then(|| private_repo(paths));
-    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
     let user_root = user_repo.as_ref().map_or(root.as_path(), |u| u.root());
     // Without the folder's files, the folder's own `.fusorignore` may hide more and may
     // never un-hide what the person's `~/.fusor/fusorignore` hides.
@@ -1466,8 +1487,6 @@ async fn assemble(
     if let Some(asker) = asker {
         asker.hand_over();
     }
-    // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
-    providers = prepare_clients(providers, used, &keys, &settings, &scanner).map_err(stop)?;
     // Only the first chat clears these lines. Later chats show the note directly.
     let plan_notice = if opened.is_some() && budget.is_some() {
         Some(format!("{PLAN_NOTICE}\n{PLAN_BUDGET}"))
@@ -1484,17 +1503,8 @@ async fn assemble(
         }
     }
     let lead_note = cache_note(&settings, &model);
-    if print {
-        if let Some(note) = &lead_note {
-            eprintln!("fusor: {note}");
-        }
-        eprintln!(
-            "fusor: sending code to {}",
-            destinations(&model, sidekick.as_ref(), selection.label())
-        );
-        if let (Some(label), Some(m)) = (models.label, &sidekick) {
-            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
-        }
+    if print && let Some(note) = &lead_note {
+        eprintln!("fusor: {note}");
     }
     let provider = providers.get(model.provider).map_err(|e| {
         eprintln!("fusor: {e}");
@@ -1596,6 +1606,9 @@ async fn assemble(
             start_delegation(&input, user_repo.clone(), limits).await?
         }
         _ if let Some((reason, _)) = &settings_off => Delegation::off(reason, None),
+        _ if let Some(reason) = &models.scout_failure => {
+            Delegation::off(safe_line(reason, &scanner), None)
+        }
         _ if let Some((reason, _)) = solo_note => Delegation::off(reason, None),
         _ => Delegation::off("--no-delegate", None),
     };
@@ -1622,8 +1635,25 @@ async fn assemble(
         if print && args.land.is_none() && copy_note.is_none() {
             role_lines.push_str("\nDelegated edits will be held for you. Use --land in-place to apply them automatically.");
         }
+    } else if loaded && !args.no_delegate && settings_off.is_none() && solo_note.is_none() {
+        // The chat clears pre-launch stderr. Put a failed scout's reason
+        // alongside the roles in both chat and print mode.
+        let reason = delegation.status.trim_start_matches("off: ");
+        let reason = safe_line(&reason.replace(['\n', '\t'], " "), &scanner);
+        delegation.status = format!("off: {reason}");
+        role_lines.push_str(&format!(
+            "\nThe sidekick is unavailable ({}), so the lead works alone.",
+            reason.trim_end_matches('.')
+        ));
     }
     if print {
+        eprintln!(
+            "fusor: sending code to {}",
+            destinations(&cfg.model, models.sidekick.as_ref(), selection.label())
+        );
+        if let (Some(label), Some(m)) = (models.label, &models.sidekick) {
+            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
+        }
         for line in role_lines.lines() {
             eprintln!("fusor: {line}");
         }
@@ -1655,23 +1685,10 @@ async fn assemble(
             cfg.model
         );
     }
-    if loaded && !args.no_delegate && delegation.on.is_none() {
-        let off_note =
-            settings_off.or(solo_note.map(|(reason, note)| (reason.to_owned(), note.to_owned())));
-        let shown = if let Some((reason, note)) = off_note {
-            eprintln!("fusor: {note}");
-            format!("off: {reason}")
-        } else {
-            // Git's diagnostic can contain a path chosen by the folder, and can run over
-            // several lines. Each line break or tab reads as one space, so it is one sentence.
-            let safe = fusor_tui::ask::shown_safely(&delegation.status.replace(['\n', '\t'], " "));
-            eprintln!("fusor: delegation {safe}");
-            safe
-        };
-        // The chat needs the display text. Scripts keep the full reason in the JSON.
-        if !print {
-            delegation.status = shown;
-        }
+    if let Some((_, note)) = settings_off {
+        eprintln!("fusor: {note}");
+    } else if let Some((_, note)) = solo_note {
+        eprintln!("fusor: {note}");
     }
     let mut reconciled = delegation.reconciled.take();
     let lead_session = match (delegation.lead.take(), resume) {
@@ -2401,7 +2418,7 @@ pub(crate) mod tests {
             step: KeyStep,
         ) -> Result<KeyOutcome, u8> {
             self.reads += 1;
-            let KeyStep::Start(_) = step else {
+            let (KeyStep::Start(_) | KeyStep::One(_)) = step else {
                 return Err(exit::USAGE);
             };
             Ok(crate::setup::key_step(
@@ -4363,6 +4380,223 @@ pub(crate) mod tests {
             }
         }
         f
+    }
+
+    async fn assert_solo_launch(mut run: Launch, why: &str) {
+        assert!(run.sup.is_none() && run.sidekick.is_none());
+        assert!(
+            run.delegation.starts_with("off: ") && run.delegation.contains(why),
+            "{}",
+            run.delegation
+        );
+        assert!(!run.cfg.delegation);
+        assert!(!run.role_lines.contains("Your sidekick"));
+        let notices: Vec<_> = run
+            .role_lines
+            .lines()
+            .filter(|s| s.contains("the lead works alone"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{}", run.role_lines);
+        assert!(notices[0].contains(why), "{notices:?}");
+        let fake = fake_lead_at(run.cfg.model.provider, 1);
+        run.deps.provider = fake.clone();
+        let mut session = Session::new(run.deps, run.cfg).unwrap();
+        session.run("hello".into(), run.cancel.clone()).await;
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].tools.iter().any(|t| t.name == "Delegate"));
+        assert!(
+            run.store
+                .read_journal(session.id())
+                .unwrap()
+                .iter()
+                .all(|r| !matches!(
+                    r.entry,
+                    JournalEntry::ScoutInit { .. } | JournalEntry::SessionInit { .. }
+                ))
+        );
+        run.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn scout_only_chat_and_print_keep_a_runnable_lead() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            for (model, why) in [
+                ("openai:gpt-6-luna", "OPENAI_API_KEY"),
+                ("claude-unpriced-9", "no price"),
+                ("local:llama-3", "provider local"),
+                ("bogus", "bogus"),
+            ] {
+                let f = history_fixture("none");
+                let flags = args(&["--trust", "-p", "hello", "--sidekick-model", model]);
+                let run = prepare_in(f.process(), &flags, kind).await.unwrap();
+                assert_solo_launch(run, why).await;
+            }
+            let f = history_fixture("unborn");
+            let mut p = f.process();
+            p.env.remove("ANTHROPIC_API_KEY");
+            p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let flags = args(&["--trust", "-p", "hello", "--model", "luna"]);
+            let run = prepare_in(p, &flags, kind).await.unwrap();
+            assert_eq!(run.cfg.model.provider, ProviderId::OpenAi);
+            assert_solo_launch(run, "sidekick").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_refused_alias_disables_only_the_role_that_depends_on_it() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            let f = history_fixture("none");
+            let dir = f.process().paths.claude_dir;
+            fs::create_dir_all(&dir).unwrap();
+            let key = "ANTHROPIC_DEFAULT_FABLE_MODEL";
+            fs::write(
+                dir.join("settings.json"),
+                json!({"env":{key:"my fable"}}).to_string(),
+            )
+            .unwrap();
+            let flags = args(&[
+                "--trust",
+                "-p",
+                "hello",
+                "--model",
+                "sonnet",
+                "--sidekick-model",
+                "fable",
+            ]);
+            let run = prepare_in(f.process(), &flags, kind).await.unwrap();
+            assert_solo_launch(run, key).await;
+            let flags = args(&[
+                "--trust",
+                "-p",
+                "hello",
+                "--model",
+                "fable",
+                "--sidekick-model",
+                "fable",
+            ]);
+            assert_eq!(
+                prepare_in(f.process(), &flags, kind).await.err(),
+                Some(exit::USAGE)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_fallback_does_not_hide_a_broken_lead() {
+        for kind in [LaunchMode::Print, LaunchMode::Interactive] {
+            for lead in ["openai:gpt-6-luna", "claude-unpriced-9", "local:llama-3"] {
+                let f = history_fixture("none");
+                let flags = args(&[
+                    "--trust",
+                    "-p",
+                    "hello",
+                    "--model",
+                    lead,
+                    "--sidekick-model",
+                    "bogus",
+                ]);
+                assert_eq!(
+                    prepare_in(f.process(), &flags, kind).await.err(),
+                    Some(exit::USAGE)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_plan_omission_or_unavailable_client_never_spends_a_spare_key() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            for (listed, why) in [
+                ("other", "does not list"),
+                ("gpt-6-luna", "plan access is unavailable"),
+            ] {
+                let f = history_fixture("none");
+                let mut p = f.process();
+                p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+                let flags = args(&["--trust", "-p", "hello", "--model", "opus"]);
+                let run = prepare_with(p, &flags, kind, None, None, |_, _, _, _| {
+                    Ok(scripted(signed_in(), true, &[listed]))
+                })
+                .await
+                .unwrap();
+                assert!(!run.providers.keyed.contains(&ProviderId::OpenAi));
+                assert_eq!(run.cfg.model.provider, ProviderId::Anthropic);
+                assert_solo_launch(run, why).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_chat_does_not_prompt_for_an_unavailable_sidekick() {
+        for (model, why) in [
+            ("openai:gpt-6-luna", "OPENAI_API_KEY"),
+            ("claude-unpriced-9", "no price"),
+        ] {
+            let f = history_fixture("unborn");
+            let mut p = f.process();
+            p.env.insert("TERM".into(), "xterm".into());
+            fs::create_dir_all(&p.paths.fusor_dir).unwrap();
+            fs::write(
+                p.paths.fusor_dir.join("settings.json"),
+                json!({"sidekick":{"model":model}}).to_string(),
+            )
+            .unwrap();
+            let mut io = Screen::new(unexpected_login);
+            io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+            let run = prepare_access(
+                p,
+                &args(&[]),
+                LaunchMode::Interactive,
+                None,
+                Some(&mut io),
+                |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(io.questions.is_empty() && io.reads == 0);
+            assert_solo_launch(run, why).await;
+        }
+    }
+
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    #[tokio::test]
+    async fn scout_only_chat_opens_after_key_entry_with_a_missing_scout_client() {
+        let f = history_fixture("unborn");
+        let mut p = f.process();
+        p.env.insert("TERM".into(), "xterm".into());
+        fs::create_dir_all(&p.paths.fusor_dir).unwrap();
+        fs::write(
+            p.paths.fusor_dir.join("settings.json"),
+            json!({
+                "lead": {"model": "openai:gpt-6-luna"},
+                "sidekick": {"model": "anthropic:claude-haiku-5-5"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = f.home.path().join("lead.json");
+        fs::write(&script, "[false,[]]").unwrap();
+        p.env
+            .insert("FUSOR_FAKE_PROVIDER".into(), script.display().to_string());
+        let mut io = Screen::new(unexpected_login);
+        io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+        io.answer = Some(1);
+        let run = prepare_access(
+            p,
+            &args(&[]),
+            LaunchMode::Interactive,
+            None,
+            Some(&mut io),
+            |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((io.questions.len(), io.reads), (1, 1));
+        assert_eq!(run.cfg.model.provider, ProviderId::OpenAi);
+        assert_solo_launch(run, "anthropic").await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

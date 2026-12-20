@@ -65,7 +65,10 @@ missing key or is absent from your plan, Fusor names the model, file and
 reason. It tries the next source for that role, checking the shared file
 after the local file, then your personal choice, then the default if you
 have no personal choice. It never switches from plan to key to run a model.
-An unavailable personal, flag, `--settings` or policy choice stops the run.
+An unavailable lead chosen in your settings, by flag or by policy stops the
+run. In a folder where the sidekick can only scout, an unavailable sidekick
+leaves the lead working alone. Fusor explains why on stderr and records the
+reason in `fusor.delegation`.
 
 Fusor checks access before choosing models. With no key, no sign-in and no
 lead named, `-p` exits 2 and writes this line to stderr.
@@ -83,9 +86,10 @@ provider gets the line above.
 fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`
 ```
 
-If the lead can run but the keys give no default sidekick, a run that needs
-one also exits 2. With only an OpenAI key and `--model openai:gpt-6-luna`,
-you get this message.
+In a supported Git checkout with history, a run with delegation enabled
+still exits 2 if the selected sidekick cannot run or the keys give no default
+sidekick. With only an OpenAI key and `--model openai:gpt-6-luna`, you get
+this message.
 
 ```text
 fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.

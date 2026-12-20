@@ -222,8 +222,14 @@ terminal cannot be opened to ask, Fusor says so and exits with code 2.
 If your named lead can run but your keys give no default sidekick, the lead
 works alone. Use `/status` to see why delegation is off.
 
+In a trusted folder without Git history, Fusor can send files to the
+sidekick's provider for read-only scouting. Use `--no-delegate` or set
+`sidekick.model` to `"none"` to keep the lead alone. When only scouting is
+available and the sidekick cannot run, chat opens with the lead and tells
+you why.
+
 If a personal model needs a missing key, has no price, or uses a provider this
-build doesn't support, Fusor asks what to run. Each option shows where your code
+build doesn't support, Fusor normally asks what to run. Each option shows where your code
 goes and the input and output rates per million tokens. With only an OpenAI
 key and no named lead, you can choose GPT-6 Luna alone or enter an Anthropic
 key. No row starts marked. Use ↑ or ↓ or a number to mark a row, then

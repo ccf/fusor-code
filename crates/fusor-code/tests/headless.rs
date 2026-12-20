@@ -2227,19 +2227,105 @@ fn the_1m_flag_survives_a_provider_prefix() {
     assert_eq!(report["model_1m"], true, "{report:#}");
 }
 
-#[test]
-fn p_outside_a_repo_still_checks_the_sidekick_key() {
+fn scout_only_folder(unborn: bool) -> Env {
     let env = Env::new();
-    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
-    let out = env
-        .fusor()
-        .args(RUN)
-        .args(["--trust", "--sidekick-model", "openai:gpt-6-luna"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert!(stderr_of(&out).contains("OPENAI_API_KEY"));
-    assert!(env.requests().is_empty() && env.sessions().is_empty());
+    fs::remove_dir(env.repo_path().join(".git")).unwrap();
+    if unborn {
+        env.git_cmd(&["init", "-q"]);
+    }
+    env
+}
+
+fn assert_solo_fallback(out: &std::process::Output, request: &Value, destination: &str, why: &str) {
+    let err = stderr_of(out);
+    let result = json_out(&out.stdout);
+    assert_eq!(result["result"], "hello");
+    assert!(
+        result["fusor"]["delegation"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("off: ")),
+        "{result}"
+    );
+    let explanations: Vec<_> = err
+        .lines()
+        .filter(|line| line.contains("the lead works alone"))
+        .collect();
+    assert_eq!(explanations.len(), 1, "{err}");
+    assert!(explanations[0].contains(why), "{err}");
+    assert_eq!(
+        line_starting(&err, "fusor: sending code to "),
+        format!("fusor: sending code to {destination}")
+    );
+    assert!(!err.contains("Your sidekick can scout"), "{err}");
+    assert!(!err.contains("the sidekick is "), "{err}");
+    for tool in request["tools"].as_array().unwrap() {
+        assert!(!matches!(
+            tool["name"].as_str(),
+            Some("Plan" | "Delegate" | "TaskReview" | "ReadDiff" | "Landing")
+        ));
+    }
+}
+
+#[test]
+fn p_scout_only_keeps_a_working_lead_when_the_sidekick_cannot_run() {
+    for unborn in [false, true] {
+        for (model, why) in [
+            ("openai:gpt-6-luna", "OPENAI_API_KEY"),
+            ("claude-unpriced-9", "no price"),
+            ("local:llama-3", "provider local"),
+            ("bogus", "bogus"),
+        ] {
+            let env = scout_only_folder(unborn);
+            env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+            let out = env
+                .fusor()
+                .args(["-p", "hi", "--trust", "--output-format", "json"])
+                .args(["--sidekick-model", model])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{model}, unborn={unborn}: {out:?}");
+            let requests = env.requests();
+            assert_eq!(requests.len(), 1);
+            assert!(env.openai_requests().is_empty());
+            assert_eq!(env.sessions().len(), 1);
+            assert_solo_fallback(
+                &out,
+                &body(&requests[0]),
+                "anthropic (lead claude-opus-5-5)",
+                why,
+            );
+        }
+    }
+}
+
+#[test]
+fn p_scout_only_keeps_a_named_lead_when_there_is_no_default_pair() {
+    for unborn in [false, true] {
+        let env = scout_only_folder(unborn);
+        env.write_fusor_settings(json!({"lead":{"model":"openai:gpt-6-luna"}}));
+        env.script_openai(vec![
+            openai_end_turn("hello", openai_usage(10, 0, 5, 0)).into(),
+        ]);
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+            .args(RUN)
+            .args(["--trust", "--output-format", "json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "unborn={unborn}: {out:?}");
+        let requests = env.openai_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(env.requests().is_empty());
+        assert_eq!(env.sessions().len(), 1);
+        assert_solo_fallback(
+            &out,
+            &body(&requests[0]),
+            "openai (lead gpt-6-luna)",
+            "sidekick",
+        );
+    }
 }
 
 #[test]

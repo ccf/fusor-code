@@ -74,6 +74,17 @@ pub(crate) struct Models {
     pub(crate) label: Option<&'static str>,
     pub(crate) lead_source: ModelSource,
     pub(crate) sidekick_source: ModelSource,
+    /// The reason an optional live scout could not join this launch.
+    pub(crate) scout_failure: Option<String>,
+}
+
+impl Models {
+    pub(crate) fn without_scout(&mut self, reason: String) {
+        self.sidekick = None;
+        self.label = None;
+        self.sidekick_source = ModelSource::Unavailable;
+        self.scout_failure = Some(reason);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -341,6 +352,7 @@ impl ModelChoices<'_> {
             sidekick: None,
             label: None,
             sidekick_source: ModelSource::Default,
+            scout_failure: None,
         };
         if delegate {
             self.add_sidekick(&mut models, check, skipped)?;
@@ -1068,10 +1080,12 @@ pub(crate) async fn start_delegation(
                 Some(lead),
             )
         }),
-        Err(e) => {
-            eprintln!("fusor: delegation could not start: {e}");
-            Err(exit::FAILED)
-        }
+        // The lead already owns its session lock. Keep that session, even if
+        // the supervisor could not start. Never retry on a different account.
+        Err(e) => Ok(Delegation {
+            reconciled,
+            ..Delegation::off(d.scanner.redact(&e.to_string()).text, Some(lead))
+        }),
     }
 }
 
@@ -2710,6 +2724,32 @@ mod tests {
                 && line.contains(&error)),
             "{notes:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn scout_only_start_failure_keeps_the_created_lead_in_chat_and_print() {
+        for attended in [true, false] {
+            let fx = Fixture::new();
+            let mut input = fx.input();
+            input.attended = attended;
+            // The lead has its own client, but the supervisor cannot find the other one.
+            input.sidekick.model = ModelRef {
+                provider: ProviderId::OpenAi,
+                model: fusor_provider::pairing::SIDEKICK.into(),
+            };
+            let d = start_delegation(&input, None, Limits::default())
+                .await
+                .unwrap();
+            assert!(d.on.is_none() && d.tools().get("Delegate").is_none());
+            assert!(
+                d.status.starts_with("off: ") && d.status.contains("openai"),
+                "{}",
+                d.status
+            );
+            let lead = d.lead.unwrap();
+            assert_eq!(input.store.sessions().unwrap().sessions.len(), 1);
+            assert!(input.store.read_journal(lead.id()).unwrap().is_empty());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

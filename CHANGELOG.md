@@ -7,8 +7,7 @@ Entries are written for people who use Fusor or script against it.
 
 ### Added
 
-- A sidekick can now scout in any trusted folder, even without Git or a first
-  commit. Chat and `-p` stderr show the question, sources, checked quotes and
+- Chat and `-p` stderr show the scout's question, sources, checked quotes and
   omissions. Resume shows dated results without repeating commands. Use
   `fusor config` to check whether scouting and delegated edits are available.
 - Run `fusor init` in a trusted repository to review and save the current
@@ -31,11 +30,20 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
-- `fusor -p` now accepts questions without `--land`. If the sidekick makes
-  changes, omitting `--land` holds the merged work for you and exits 7.
-  Use `--land in-place` to apply it. The lead still edits your files directly.
+- In a trusted folder without Git history, including one with no repository,
+  Fusor now uses your configured or default sidekick for read-only scouting.
+  Files previously sent only to the lead's provider can now also be sent to
+  the sidekick's provider. To keep the lead alone, pass `--no-delegate` or
+  set `sidekick.model` to `"none"`. If the sidekick cannot start, Fusor
+  explains why and runs the lead alone.
+- An unattended run with delegation enabled used to stop with an error if
+  you omitted `--land`. Now `fusor -p` holds merged sidekick edits for you
+  and exits 7 if there is a held landing. Questions need no landing choice.
+  Use `--land in-place` to apply merged edits. The lead still edits your
+  files directly.
 - Opening the session store upgrades it to schema 5 for scout observations.
-  Fusor can read earlier sessions. Older versions will refuse the upgraded store.
+  This version reads earlier sessions. Older Fusor versions refuse to open a
+  store once this version has opened it.
 
 ## [0.5.0] - 2026-12-19
 

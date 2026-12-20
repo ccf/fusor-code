@@ -782,7 +782,7 @@ fn a_hostile_folder_name_reaches_the_terminal_only_as_question_marks() {
     rig.quit();
 }
 
-/// One commit in the rig's project, so that a launch could delegate.
+/// Give the rig's project enough history for delegated edits and private queries.
 pub(super) fn commit(home: &TempDir) {
     let made = Command::new("git")
         .env_clear()
@@ -1003,7 +1003,7 @@ fn a_resume_with_an_unknown_provider_exits_2_before_the_trust_question() {
     assert_eq!(rig.output.lines().count(), 1, "{}", rig.output);
 }
 
-const WITHOUT: &str =
+pub(super) const WITHOUT: &str =
     "The lead works alone because this session started without the folder's files.";
 const NO_TRUST: &str = "trust: none (this folder's files are not loaded)";
 
