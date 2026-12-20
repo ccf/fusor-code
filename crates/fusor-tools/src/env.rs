@@ -40,9 +40,46 @@ fn overrides_dir_builtin(name: &str) -> bool {
 /// working tree, whose config could run commands.
 const GIT_GUARD: [(&str, &str); 1] = [("safe.bareRepository", "explicit")];
 
-/// `GIT_GUARD` in git's own quoting for `GIT_CONFIG_PARAMETERS`, which git reads after the
-/// `GIT_CONFIG_COUNT` entries, so an inherited value there would otherwise win.
-const GIT_GUARD_PARAMETERS: &str = "'safe.bareRepository'='explicit'";
+/// The scout uses Git in the live repository. Disable hooks and background
+/// helpers even when enabled in the repository or the user's configuration.
+const SCOUT_GIT_GUARD: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("log.showSignature", "false"),
+    ("gpg.program", "false"),
+    ("gpg.ssh.program", "false"),
+    ("gpg.x509.program", "false"),
+    ("core.splitIndex", "false"),
+];
+
+/// Append trusted, literal Git settings in both forms. Git reads inherited
+/// GIT_CONFIG_PARAMETERS last, after all of the numbered entries.
+fn append_git_config(env: &mut BTreeMap<String, String>, mut n: usize, settings: &[(&str, &str)]) {
+    for &(key, value) in settings {
+        env.insert(format!("GIT_CONFIG_KEY_{n}"), key.into());
+        env.insert(format!("GIT_CONFIG_VALUE_{n}"), value.into());
+        if let Some(params) = env.get_mut("GIT_CONFIG_PARAMETERS") {
+            if params.trim().is_empty() {
+                params.clear();
+            } else {
+                params.push(' ');
+            }
+            params.push_str(&format!("'{key}'='{value}'"));
+        }
+        n += 1;
+    }
+    env.insert("GIT_CONFIG_COUNT".into(), n.to_string());
+}
+
+pub(crate) fn guard_scout_git(env: &mut BTreeMap<String, String>) {
+    let n = env["GIT_CONFIG_COUNT"]
+        .parse()
+        .expect("count set by child_env");
+    append_git_config(env, n, SCOUT_GIT_GUARD);
+    env.insert("GIT_NO_LAZY_FETCH".into(), "1".into());
+    // Also close every transport, including on Git without lazy fetch control.
+    env.insert("GIT_ALLOW_PROTOCOL".into(), String::new());
+}
 
 /// The environment for a child process, from the parent's.
 ///
@@ -71,13 +108,7 @@ pub fn child_env(parent: &BTreeMap<String, String>) -> BTreeMap<String, String> 
         .collect();
     env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
     if let Some(p) = parent.get("GIT_CONFIG_PARAMETERS") {
-        // git rejects a value that starts with a space, so a blank one is replaced.
-        let guarded = if p.trim().is_empty() {
-            GIT_GUARD_PARAMETERS.to_string()
-        } else {
-            format!("{p} {GIT_GUARD_PARAMETERS}")
-        };
-        env.insert("GIT_CONFIG_PARAMETERS".into(), guarded);
+        env.insert("GIT_CONFIG_PARAMETERS".into(), p.clone());
     }
 
     // The indices actually present below the count, so a huge count costs nothing.
@@ -99,13 +130,12 @@ pub fn child_env(parent: &BTreeMap<String, String>) -> BTreeMap<String, String> 
         })
         .collect();
     user.sort_unstable_by_key(|(n, ..)| *n);
-    let mut n = 0;
-    for (key, value) in user.into_iter().map(|(_, k, v)| (k, v)).chain(GIT_GUARD) {
+    let count = user.len();
+    for (n, (_, key, value)) in user.into_iter().enumerate() {
         env.insert(format!("GIT_CONFIG_KEY_{n}"), key.into());
         env.insert(format!("GIT_CONFIG_VALUE_{n}"), value.into());
-        n += 1;
     }
-    env.insert("GIT_CONFIG_COUNT".into(), n.to_string());
+    append_git_config(&mut env, count, &GIT_GUARD);
     env
 }
 

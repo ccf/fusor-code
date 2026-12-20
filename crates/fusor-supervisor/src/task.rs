@@ -104,6 +104,7 @@ pub(crate) struct Task {
     pub checked: Option<(Vec<Finding>, usize, usize)>,
     /// Only the current scout attempt can supply findings.
     pub evidence: Option<Arc<fusor_tools::EvidenceBook>>,
+    pub scout_git: crate::scout_git::ScoutGit,
     pub observations: Vec<fusor_protocol::evidence::Observation>,
     pub finding_count: usize,
     /// The sidekick's approvals now pending: while any is, the step clock stops (Ruling 44).
@@ -237,7 +238,7 @@ impl Inbox for TaskInbox {
     async fn before_call(&self) {
         if let Some(sup) = self.sup.upgrade() {
             sup.check_policy().await;
-            sup.refresh_scout(self.id);
+            sup.refresh_scout(self.id).await;
         }
     }
 

@@ -280,7 +280,20 @@ impl Supervisor {
 
     /// Refresh even if the files are unchanged. Mode, roots and grants can all
     /// change during a turn. A failed rebuild must never default to the lead alone.
-    pub(crate) fn refresh_scout(&self, id: TaskId) {
+    pub(crate) async fn refresh_scout(&self, id: TaskId) {
+        // The working directory can become a partial clone between calls.
+        // Check legacy Git outside the state lock, then install the restrictions
+        // alongside any policy changes.
+        let legacy = lock(&self.state)
+            .tasks
+            .get(&id)
+            .is_some_and(|t| matches!(t.scout_git, crate::scout_git::ScoutGit::Legacy { .. }));
+        if legacy {
+            let git = self.scout_git(true).await;
+            if let Some(task) = lock(&self.state).tasks.get_mut(&id) {
+                task.scout_git = git;
+            }
+        }
         let st = lock(&self.state);
         if let Some(t) = st.tasks.get(&id).filter(|t| t.scout())
             && let Some(o) = &t.overlay

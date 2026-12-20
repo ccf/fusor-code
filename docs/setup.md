@@ -232,6 +232,11 @@ sidekick's provider for read-only scouting. Use `--no-delegate` or set
 available and the sidekick cannot run, chat opens with the lead and tells
 you why.
 
+A scout runs Git with a private copy of the worktree’s index. Fusor
+removes the copy after each command and turns off lazy fetching and the
+file-system monitor, so a read won’t download missing objects or start
+a monitor in your repository.
+
 If your personal lead needs a missing key, has no price, or uses a provider
 this build doesn't support, Fusor normally asks what to run. Each option
 shows where your code goes and the rates per million input and output tokens.

@@ -685,3 +685,733 @@ async fn interrupt_before_live_delivery_cannot_publish_a_result() {
             .all(|e| !e.text.contains("Ada said Friday"))
     );
 }
+
+/// Inspect the output the scripted scout actually received from Bash.
+async fn scout_environment_output(repo: Repo, mut opts: Opts, command: &str) -> String {
+    opts.lazy_copy = true;
+    let h = H::try_new(repo, opts).await.unwrap();
+    scout_command(&h, command).await
+}
+
+async fn scout_command(h: &H, command: &str) -> String {
+    let (output, failed) = scout_commands(h, &[command]).await.pop().unwrap();
+    assert!(!failed, "{output}");
+    output
+}
+
+/// Return the actual command results from the final request, excluding
+/// the prompt, generated calls and earlier copies of the same results.
+async fn scout_commands(h: &H, commands: &[&str]) -> Vec<(String, bool)> {
+    let mut script: Vec<_> = commands
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| call(&format!("g{i}"), "Bash", json!({"command":cmd})))
+        .collect();
+    script.push(call("report", "Report", common::sup::report("done")));
+    h.router.sidekick("t1", script);
+    let step = h.add_step("Check the live environment").await;
+    let out = h.start(&step, &question()).await;
+    assert!(!out.is_error, "{}", out.content);
+    h.until_state_within(1, TaskState::Delivered, 30).await;
+    assert!(h.approver.asked().is_empty());
+    let mut requests = h.router.sidekick_requests("t1");
+    assert_eq!(requests.len(), commands.len() + 1);
+    let results: Vec<_> = requests
+        .pop()
+        .unwrap()
+        .messages
+        .into_iter()
+        .flat_map(|m| m.content)
+        .filter_map(|block| match block {
+            fusor_protocol::ContentBlock::ToolResult {
+                content, is_error, ..
+            } => Some((content, is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), commands.len());
+    results
+}
+
+#[tokio::test]
+async fn scout_environment_drops_exported_shell_functions() {
+    let mut opts = Opts::default();
+    for name in ["BASH_FUNC_cat%%", "BASH_FUNC_ls()", "BASH_FUNC_probe"] {
+        opts.parent_env
+            .insert(name.into(), "() { echo from-function; }".into());
+    }
+    let out = scout_environment_output(Repo::new(), opts, "cat README.md && env").await;
+    assert!(out.lines().any(|line| line == "hello"), "{out}");
+    assert!(
+        !out.contains("BASH_FUNC_") && !out.contains("from-function"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn scout_environment_skips_relative_project_and_aliased_path_entries() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for kind in ["empty", "relative", "absolute", "alias", "all unsafe"] {
+        let repo = Repo::new();
+        let bin = repo.user.join("bin");
+        fs::create_dir(&bin).unwrap();
+        let link = repo.root.join("alias");
+        symlink(&bin, &link).unwrap();
+        for shadow in [bin.join("cat"), repo.user.join("cat")] {
+            fs::write(&shadow, "#!/bin/sh\necho from-project\n").unwrap();
+            fs::set_permissions(&shadow, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // A sibling with the same prefix should stay on PATH.
+        let external = repo.root.join("user-tools");
+        fs::create_dir(&external).unwrap();
+        let first = match kind {
+            "empty" => "",
+            "relative" => "bin",
+            "absolute" => bin.to_str().unwrap(),
+            "alias" => link.to_str().unwrap(),
+            _ => ".",
+        };
+        let path = if kind == "all unsafe" {
+            ":.:bin".to_owned()
+        } else {
+            format!("{first}:{}:/usr/bin:/bin", external.display())
+        };
+        let mut opts = Opts::default();
+        opts.parent_env.insert("PATH".into(), path);
+        let out = scout_environment_output(repo, opts, "cat README.md && env").await;
+        assert!(out.lines().any(|line| line == "hello"), "{kind}: {out}");
+        assert!(!out.contains("from-project"), "{kind}: {out}");
+        let path = out
+            .lines()
+            .find_map(|line| line.strip_prefix("PATH="))
+            .unwrap();
+        if kind != "all unsafe" {
+            assert_eq!(
+                path,
+                format!("{}:/usr/bin:/bin", external.display()),
+                "{kind}"
+            );
+        }
+        assert!(
+            std::env::split_paths(path).all(|entry| entry.is_absolute()),
+            "{kind}: {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn scout_environment_drops_ripgrep_configuration() {
+    let mut opts = Opts::default();
+    opts.parent_env
+        .insert("RIPGREP_CONFIG_PATH".into(), "/test/rg-options".into());
+    let out = scout_environment_output(Repo::new(), opts, "env").await;
+    assert!(!out.contains("RIPGREP_CONFIG_PATH"), "{out}");
+}
+
+#[tokio::test]
+async fn scout_environment_matches_sidekick_credential_rules_and_opt_in() {
+    let remote = [
+        "SSH_AUTH_SOCK",
+        "AWS_PROFILE",
+        "KUBECONFIG",
+        "GIT_ASKPASS",
+        "ssh_agent_pid",
+    ];
+    for keep_remote in [false, true] {
+        let mut opts = Opts {
+            keep_remote,
+            ..Opts::default()
+        };
+        for name in remote {
+            opts.parent_env.insert(name.into(), format!("/test/{name}"));
+        }
+        for name in [
+            "PGPASSWORD",
+            "OPENAI_API_KEY",
+            "AWS_SHARED_CREDENTIALS_FILE",
+        ] {
+            opts.parent_env
+                .insert(name.into(), "fake-removed-value".into());
+        }
+        opts.parent_env
+            .insert("XDG_CACHE_HOME".into(), "/test/lead-cache".into());
+        let out = scout_environment_output(Repo::new(), opts, "env").await;
+        for name in remote {
+            assert_eq!(
+                out.lines()
+                    .any(|line| line == format!("{name}=/test/{name}")),
+                keep_remote,
+                "{out}"
+            );
+        }
+        assert!(!out.contains("fake-removed-value"), "{out}");
+        assert!(out.contains("XDG_CACHE_HOME=/test/lead-cache"), "{out}");
+        assert!(!out.contains("FUSOR_TASK="), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn scout_environment_ignores_inherited_repository_selection() {
+    let mut opts = Opts::default();
+    for name in [
+        "GIT_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    ] {
+        opts.parent_env
+            .insert(name.into(), "/test/inherited-repository".into());
+    }
+    let out = scout_environment_output(Repo::new(), opts, "env").await;
+    assert!(!out.contains("/test/inherited-repository"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_git_status_disables_the_file_system_monitor_and_signature_checks() {
+    use std::process::Command;
+
+    let repo = Repo::new();
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["config", "core.fsmonitor", "true"],
+    );
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["config", "log.showSignature", "true"],
+    );
+    fs::write(repo.user.join("README.md"), "changed\n").unwrap();
+    let trace = repo.root.join("git.trace");
+    let mut opts = Opts {
+        lazy_copy: true,
+        ..Opts::default()
+    };
+    // Trace2 catches a daemon launch even if it exits immediately. The
+    // command-scope settings are checked even on Git builds without fsmonitor.
+    opts.parent_env
+        .insert("GIT_TRACE2_EVENT".into(), trace.display().to_string());
+    opts.parent_env.insert(
+        "GIT_TRACE2_CONFIG_PARAMS".into(),
+        "core.fsmonitor,core.hooksPath,log.showSignature,safe.bareRepository".into(),
+    );
+    // Git reads inherited parameters after GIT_CONFIG_COUNT.
+    opts.parent_env.insert(
+        "GIT_CONFIG_PARAMETERS".into(),
+        "'core.fsmonitor'='true' 'log.showSignature'='true'".into(),
+    );
+    let h = H::try_new(repo, opts).await.unwrap();
+    let monitor = |action| {
+        Command::new("git")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &h.repo.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&h.repo.user)
+            .args(["fsmonitor--daemon", action])
+            .output()
+            .unwrap()
+            .status
+    };
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("status", "Bash", json!({"command":"git status --short"})),
+            call("r", "Report", common::sup::report("Checked status")),
+        ],
+    );
+    let step = h.add_step("Check the current changes").await;
+    let out = h.start(&step, &question()).await;
+    let events = if out.is_error {
+        None
+    } else {
+        h.next_events().await
+    };
+    let socket = h.repo.user.join(".git/fsmonitor--daemon.ipc").exists();
+    let running = monitor("status").success();
+    // Stop a fixture daemon before asserting, even on a regressed build.
+    if running {
+        assert!(monitor("stop").success());
+    }
+
+    assert!(!out.is_error, "{}", out.content);
+    let event = &events.unwrap()[0].text;
+    assert!(event.contains("exit 0"), "{event}");
+    let requests = h.router.sidekick_requests("t1");
+    assert!(request_text(&requests[1]).contains("M README.md"));
+    let lines = fs::read_to_string(trace).unwrap();
+    let daemon = lines
+        .lines()
+        .find(|line| line.contains("fsmonitor--daemon"));
+    assert!(
+        !running && !socket && daemon.is_none(),
+        "running: {running}, socket: {socket}, daemon trace: {daemon:?}"
+    );
+    let records: Vec<serde_json::Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let status = records
+        .iter()
+        .find(|r| r["event"] == "cmd_name" && r["name"] == "status")
+        .expect("Git traced status");
+    for (key, value) in [
+        ("safe.barerepository", "explicit"),
+        ("core.fsmonitor", "false"),
+        ("log.showsignature", "false"),
+        ("core.hookspath", "/dev/null"),
+    ] {
+        let set = records.iter().rev().find(|r| {
+            r["sid"] == status["sid"]
+                && r["event"] == "def_param"
+                && r["scope"] == "command"
+                && r["param"] == key
+        });
+        assert_eq!(
+            set.and_then(|r| r["value"].as_str()),
+            Some(value),
+            "{key}: {set:?}"
+        );
+    }
+}
+
+/// The current tree is available, but older versions of README.md are
+/// missing. Only the local file transport is enabled for this test.
+fn partial_clone() -> Repo {
+    use common::git;
+    let repo = Repo::new();
+    fs::write(repo.user.join("README.md"), "new version\n").unwrap();
+    git(&repo.home, &repo.user, &["commit", "-am", "second"]);
+    git(
+        &repo.home,
+        &repo.user,
+        &["config", "uploadpack.allowFilter", "true"],
+    );
+    let origin = repo.root.join("origin");
+    fs::rename(&repo.user, &origin).unwrap();
+    git(
+        &repo.home,
+        &repo.root,
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            &format!("file://{}", origin.display()),
+            "user",
+        ],
+    );
+    // A failed attempt to contact the remote would leave no new pack. Record
+    // even that attempt independently of the object directory comparison.
+    git(
+        &repo.home,
+        &repo.user,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            r#"echo contacted > "$HOME/contacted"; git upload-pack"#,
+        ],
+    );
+    repo
+}
+
+const OBJECT_READS: [&str; 5] = [
+    "git log -p",
+    "git show HEAD~1:README.md",
+    "git blame HEAD~1 -- README.md",
+    "git diff HEAD~1 HEAD",
+    "git grep hello HEAD~1",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scout_does_not_fetch_missing_objects_in_a_partial_clone() {
+    let repo = partial_clone();
+    let objects = repo.user.join(".git/objects");
+    let remote = repo.home.join("contacted");
+
+    let trace = repo.root.join("fetch.trace");
+    let before = all_files(&objects);
+    let h = H::try_new(
+        repo,
+        Opts {
+            lazy_copy: true,
+            parent_env: [
+                ("GIT_ALLOW_PROTOCOL".into(), "file".into()),
+                ("GIT_NO_LAZY_FETCH".into(), "0".into()),
+                ("GIT_TRACE2_EVENT".into(), trace.display().to_string()),
+            ]
+            .into(),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let results = scout_commands(&h, &OBJECT_READS).await;
+    // A protocol restriction alone still lets Git start a fetch. Check
+    // Trace2 as well as the remote marker and the object directory.
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(
+        trace.contains(r#""name":"log""#)
+            || results
+                .iter()
+                .all(|(msg, failed)| *failed && msg.contains("lazy fetch")),
+        "{results:?}"
+    );
+    assert!(
+        !trace.contains(r#""fetch""#),
+        "a Git command attempted a fetch"
+    );
+    assert!(
+        !remote.exists(),
+        "a Git command contacted the local promisor"
+    );
+    assert_eq!(before, all_files(&objects));
+
+    // Confirm the fixture really is missing this object and that the
+    // local upload-pack marker can observe a normal lazy fetch.
+    let body = common::git(&h.repo.home, &h.repo.user, &["show", "HEAD~1:README.md"]);
+    assert_eq!(body, "hello");
+    assert!(remote.exists());
+}
+
+/// Run the fixture's real Git with an older Git's version and missing
+/// --no-lazy-fetch support. Neither the project nor a relative PATH entry can
+/// supply a scout's commands.
+fn with_old_git(repo: &Repo, version: &str) -> Opts {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::var("PATH").unwrap();
+    let bin = repo.root.join("old-git");
+    fs::create_dir(&bin).unwrap();
+    let old_git = bin.join("git");
+    fs::write(
+        &old_git,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+    --version) echo 'git version {version}'; exit 0 ;;
+    --no-lazy-fetch) exit 129 ;;
+esac
+unset GIT_NO_LAZY_FETCH
+PATH="$ORIGINAL_PATH" exec git "$@"
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(old_git, fs::Permissions::from_mode(0o755)).unwrap();
+    Opts {
+        lazy_copy: true,
+        allow: vec!["*".into()],
+        parent_env: [
+            ("PATH".into(), format!("{}:{path}", bin.display())),
+            ("ORIGINAL_PATH".into(), path),
+            ("GIT_ALLOW_PROTOCOL".into(), "file".into()),
+        ]
+        .into(),
+        ..Opts::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_git_in_a_partial_clone_denies_object_reads_even_with_allow_rules() {
+    let repo = partial_clone();
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["config", "extensions.partialClone", "origin"],
+    );
+    let opts = with_old_git(&repo, "2.40.0");
+    let h = H::try_new(repo, opts).await.unwrap();
+    h.sup.set_mode(PermissionMode::BypassPermissions);
+
+    let mut commands = OBJECT_READS;
+    commands[0] = "git --no-pager log -p";
+    for (denial, failed) in scout_commands(&h, &commands).await {
+        assert!(
+            failed
+                && denial.contains("permission denied")
+                && denial.contains("partial clone")
+                && denial.contains("lazy fetch"),
+            "{denial}"
+        );
+    }
+    assert!(!h.repo.home.join("contacted").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scout_denies_branch_on_git_below_the_delegation_minimum() {
+    let repo = Repo::new();
+    let opts = with_old_git(&repo, "2.17.0");
+    let h = H::try_new(repo, opts).await.unwrap();
+
+    let (text, failed) = scout_commands(&h, &["git branch -l proposed"])
+        .await
+        .pop()
+        .unwrap();
+    assert!(failed && text.contains("permission denied"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_git_rechecks_promisor_settings_between_scout_commands() {
+    let repo = Repo::new();
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["config", "remote.origin.promisor", "false"],
+    );
+    let opts = with_old_git(&repo, "2.40.0");
+    let h = H::try_new(repo, opts).await.unwrap();
+    let home = h.repo.home.clone();
+    let user = h.repo.user.clone();
+    h.router.before("t1", 2, move || {
+        common::git(&home, &user, &["config", "remote.origin.promisor", "true"]);
+    });
+    let results = scout_commands(&h, &["git show HEAD:README.md"; 2]).await;
+    assert!(
+        results[0].0.contains("hello") && !results[0].1,
+        "{results:?}"
+    );
+    assert!(
+        results[1].0.contains("permission denied") && results[1].1,
+        "{results:?}"
+    );
+}
+
+/// An unchanged file with an out-of-date stat entry triggers a refresh.
+fn dirty_index_fixture() -> Repo {
+    use std::time::{Duration, UNIX_EPOCH};
+    let repo = Repo::with(&[("unchanged", "same content\n")]);
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["tag", "-a", "v1", "-m", "baseline"],
+    );
+    fs::File::open(repo.user.join("unchanged"))
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+        .unwrap();
+    fs::write(repo.user.join("README.md"), "new content\n").unwrap();
+    repo
+}
+
+fn index_snapshot(index: &std::path::Path) -> (Vec<u8>, std::time::SystemTime) {
+    (
+        fs::read(index).unwrap(),
+        fs::metadata(index).unwrap().modified().unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scout_index_is_unchanged_after_each_git_read() {
+    for (cmd, expected) in [
+        ("git status", "README.md"),
+        ("git diff", "+new content"),
+        ("git diff --stat", "1 file changed"),
+        ("git describe --dirty", "v1-dirty"),
+    ] {
+        let h = H::try_new(
+            dirty_index_fixture(),
+            Opts {
+                lazy_copy: true,
+                ..Opts::default()
+            },
+        )
+        .await
+        .unwrap();
+        let index = h.repo.user.join(".git/index");
+        let before = index_snapshot(&index);
+        let output = scout_command(&h, cmd).await;
+        assert!(
+            output.contains(expected) && !output.contains("unchanged"),
+            "{cmd}: {output}"
+        );
+        assert!(!index.with_extension("lock").exists());
+        assert!(
+            index_snapshot(&index) == before,
+            "{cmd} rewrote the live index"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scout_index_and_its_lock_are_private_and_removed_on_diff_cancellation() {
+    use std::time::Duration;
+    let repo = dirty_index_fixture();
+    // Stop in a real git diff, after it has opened the index, with a
+    // rendezvous outside the worktree instead of relying on elapsed time.
+    fs::write(repo.user.join(".gitattributes"), "README.md diff=slow\n").unwrap();
+    common::git(
+        &repo.home,
+        &repo.user,
+        &[
+            "config",
+            "diff.slow.textconv",
+            r#"echo "${GIT_INDEX_FILE-unset}" > "$HOME/start" && mv "$HOME/start" "$HOME/ready" && sleep 60 && cat"#,
+        ],
+    );
+    let ready = repo.home.join("ready");
+    let h = H::try_new(
+        repo,
+        Opts {
+            lazy_copy: true,
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let index = h.repo.user.join(".git/index");
+    let before = index_snapshot(&index);
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("slow", "Bash", json!({"command":"git diff"})),
+            call("done", "Report", common::sup::report("done")),
+        ],
+    );
+    let step = h.add_step("Read the diff").await;
+    assert!(!h.start(&step, &question()).await.is_error);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let private = std::path::PathBuf::from(fs::read_to_string(ready).unwrap().trim_end());
+    let copied =
+        private.starts_with(&h.repo.fusor) && fs::read(&private).ok().as_ref() == Some(&before.0);
+    let locked = index.with_extension("lock").exists();
+    // Simulate a private lock left behind when Git is killed mid-refresh.
+    if copied {
+        fs::write(private.with_extension("lock"), b"").unwrap();
+    }
+    h.sup.cancel_tasks().await;
+    h.sup.end_run(fusor_supervisor::RunEnd::Interrupted).await;
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    assert!(!locked && !index.with_extension("lock").exists());
+    assert_eq!(index_snapshot(&index), before);
+    assert!(
+        copied,
+        "expected the session's private index, got {private:?}"
+    );
+    assert!(!private.exists() && !private.with_extension("lock").exists());
+}
+
+#[tokio::test]
+async fn scout_index_follows_the_worktree_and_is_fresh_for_each_command() {
+    let mut repo = Repo::new();
+    let linked = repo.root.join("other tree");
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    repo.user = linked;
+    let h = H::try_new(
+        repo,
+        Opts {
+            lazy_copy: true,
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let home = h.repo.home.clone();
+    let user = h.repo.user.clone();
+    h.router.before("t1", 2, move || {
+        fs::write(user.join("added"), "new\n").unwrap();
+        common::git(&home, &user, &["add", "added"]);
+    });
+    let results = scout_commands(&h, &["git status --short && env"; 2]).await;
+    assert!(!results[0].0.contains("A  added"));
+    assert!(results[1].0.contains("A  added"), "{results:?}");
+    let paths: Vec<_> = results
+        .iter()
+        .map(|(out, failed)| {
+            assert!(!failed, "{out}");
+            assert!(out.contains("GIT_OPTIONAL_LOCKS=0"), "{out}");
+            let path = out
+                .lines()
+                .find_map(|s| s.strip_prefix("GIT_INDEX_FILE="))
+                .unwrap();
+            let path = std::path::Path::new(path);
+            assert!(
+                path.starts_with(&h.repo.fusor) && !path.exists(),
+                "{path:?}"
+            );
+            path
+        })
+        .collect();
+    assert_ne!(paths[0], paths[1]);
+}
+
+#[tokio::test]
+async fn scout_index_is_unset_in_a_worktree_without_an_index() {
+    let repo = Repo::new();
+    fs::remove_file(repo.user.join(".git/index")).unwrap();
+    let h = H::try_new(
+        repo,
+        Opts {
+            lazy_copy: true,
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let output = scout_command(&h, "env").await;
+    assert!(
+        !output.contains("GIT_INDEX_FILE=") && !output.contains("GIT_OPTIONAL_LOCKS="),
+        "{output}"
+    );
+    assert!(!h.repo.user.join(".git/index").exists());
+}
+
+#[tokio::test]
+async fn scout_index_keeps_gits_same_timestamp_change_detection() {
+    let repo = Repo::new();
+    common::git(
+        &repo.home,
+        &repo.user,
+        &["config", "core.trustctime", "false"],
+    );
+    // Reproduce the same-size, same-mtime ambiguity on a coarse file system.
+    // Git only rechecks this file's contents if the index is no newer.
+    let file = repo.user.join("README.md");
+    let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, "world\n").unwrap();
+    fs::File::open(&file).unwrap().set_modified(mtime).unwrap();
+    fs::File::open(repo.user.join(".git/index"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let out = scout_environment_output(repo, Opts::default(), "git diff").await;
+    assert!(out.contains("+world"), "{out}");
+}
+
+#[tokio::test]
+async fn scout_index_failure_blocks_git_but_leaves_ordinary_reads_available() {
+    let repo = Repo::new();
+    fs::rename(repo.user.join(".git"), repo.root.join("saved")).unwrap();
+    fs::write(repo.user.join(".git"), "gitdir: unavailable\n").unwrap();
+    let h = H::try_new(
+        repo,
+        Opts {
+            lazy_copy: true,
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let results = scout_commands(&h, &["cat README.md", "echo reading && git status"]).await;
+    assert!(
+        !results[0].1 && results[0].0.contains("hello"),
+        "{results:?}"
+    );
+    assert!(
+        results[1].1 && results[1].0.contains("Git index"),
+        "{results:?}"
+    );
+}

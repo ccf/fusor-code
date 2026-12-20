@@ -32,7 +32,7 @@ impl ToolRegistry {
                 Box::new(Edit),
                 Box::new(Glob),
                 Box::new(Grep),
-                Box::new(Bash),
+                Box::new(Bash::default()),
                 Box::new(ReadStored),
             ],
         }
@@ -40,13 +40,22 @@ impl ToolRegistry {
 
     /// A live scout. Only these tools and the supervisor's Report are exposed.
     pub fn scout(book: Arc<EvidenceBook>) -> Self {
+        Self::scout_with_git_reads(book, Vec::new())
+    }
+
+    /// Matching commands also require the internal GitObjectRead permission.
+    /// This adds no tool to the scout's schema.
+    pub fn scout_with_git_reads(
+        book: Arc<EvidenceBook>,
+        git_object_reads: Vec<fusor_policy::Rule>,
+    ) -> Self {
         Self {
             evidence: Some(book),
             tools: vec![
                 Box::new(Read),
                 Box::new(Glob),
                 Box::new(Grep),
-                Box::new(Bash),
+                Box::new(Bash { git_object_reads }),
                 Box::new(ReadStored),
             ],
         }
@@ -77,7 +86,7 @@ impl ToolRegistry {
                 Box::new(ApplyPatch),
                 Box::new(Glob),
                 Box::new(Grep),
-                Box::new(Bash),
+                Box::new(Bash::default()),
                 Box::new(ReadStored),
             ],
         }

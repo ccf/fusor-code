@@ -36,6 +36,7 @@ pub mod reconcile;
 mod redact;
 mod review;
 pub mod router;
+mod scout_git;
 mod supervisor;
 mod takeover;
 mod task;

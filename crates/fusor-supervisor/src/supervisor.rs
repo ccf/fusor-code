@@ -1047,7 +1047,9 @@ impl Supervisor {
             return Err("test: the policy cannot be built".into());
         }
         if t.scout() {
-            return self.scout_policy(base, &t.brief);
+            let mut policy = self.scout_policy(base, &t.brief)?;
+            t.scout_git.restrict(&mut policy)?;
+            return Ok(policy);
         }
         let mut policy = self
             .private_policy(base, &t.dir, &t.brief.capabilities)
@@ -1616,6 +1618,7 @@ impl Supervisor {
                 delivered: false,
                 checked: None,
                 evidence: None,
+                scout_git: Default::default(),
                 observations: Vec::new(),
                 finding_count: 0,
                 asks_pending: 0,
@@ -2078,6 +2081,11 @@ impl Supervisor {
             )
         };
         let scout = envelope.base_sha.is_none();
+        let scout_git = if scout {
+            self.scout_git(false).await
+        } else {
+            Default::default()
+        };
         let work = if scout {
             self.paths.cwd.clone()
         } else {
@@ -2095,6 +2103,7 @@ impl Supervisor {
         overlay.set_keep_remote_credentials(self.lead_overlay.keep_remote_credentials());
         let policy = {
             let mut st = lock(&self.state);
+            st.tasks.get_mut(&id).ok_or("the task is gone")?.scout_git = scout_git;
             let p = self.worker_policy_on(&st, &lock(&self.base_policy), id)?;
             if let Some(t) = st.tasks.get_mut(&id) {
                 t.overlay = Some(overlay.clone());
@@ -2147,7 +2156,7 @@ impl Supervisor {
                     None,
                     None,
                     self.parent_env.clone(),
-                    ToolRegistry::scout(book),
+                    ToolRegistry::scout_with_git_reads(book, scout_git.object_reads(&policy)?),
                 )
             };
         let system = sidekick_system_with_attribution(
