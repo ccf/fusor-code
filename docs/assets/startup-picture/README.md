@@ -16,7 +16,7 @@ non-listening loopback port. The temporary files and tmux server are removed
 after capture.
 
 `render.py` replaces the temporary path with `/Users/you/src/app`, rewraps the
-trust message and trims blank rows to keep the input fixed in the 76×25 picture.
+trust message and trims blank rows to keep the input fixed in the 76×26 picture.
 It preserves the 11.3-second loop and shows the final frame for reduced motion.
 
 Review [the SVG](../fusor-startup.svg) and the final rows printed by the command.
