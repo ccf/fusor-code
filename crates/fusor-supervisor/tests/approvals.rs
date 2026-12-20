@@ -893,7 +893,7 @@ async fn a_changed_policy_lets_the_lead_restart() {
         .unwrap();
     assert_eq!(claimed.1.goal, b.goal);
     assert_eq!(claimed.1.acceptance, b.acceptance);
-    assert_eq!(claimed.0.base_sha, tip);
+    assert_eq!(claimed.0.base_sha, Some(tip));
     assert_eq!(h.repo.store.children(h.lead.id()).unwrap().ids.len(), 2);
     // The new deny rule held for t2's sidekick.
     assert!(request(&h, "t2", 1).contains("permission denied"));

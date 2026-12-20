@@ -5,6 +5,7 @@
 
 mod cache;
 mod event;
+pub mod evidence;
 pub mod journal;
 mod message;
 mod model_input;

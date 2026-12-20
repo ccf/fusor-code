@@ -231,12 +231,7 @@ mod resume {
                 task,
                 envelope: TaskEnvelope {
                     task_id: task,
-                    base_sha: h
-                        .repo
-                        .harness
-                        .resolve(h.sup.integration_ref())
-                        .unwrap()
-                        .unwrap(),
+                    base_sha: h.repo.harness.resolve(h.sup.integration_ref()).unwrap(),
                     plan_ref: PlanRef {
                         step: StepId(step),
                         version: 1,
@@ -1013,6 +1008,251 @@ mod resume {
     }
 
     #[tokio::test]
+    async fn incomplete_live_delivery_is_withdrawn_once_on_resume() {
+        // A crash in older builds could leave the journal ending immediately
+        // after CitationsChecked, or after its metadata but before TaskResult.
+        for with_sources in [false, true] {
+            let h = H::new(Opts {
+                lazy_copy: true,
+                ..Opts::default()
+            })
+            .await;
+            h.add_step("check the file").await;
+            let mut brief = crate::common::brief(&[], &[], false);
+            brief.kind = fusor_protocol::task::TaskKind::Query;
+            let task = TaskId(1);
+            append(
+                &h,
+                J::TaskClaimed {
+                    task,
+                    brief,
+                    envelope: TaskEnvelope {
+                        task_id: task,
+                        base_sha: None,
+                        plan_ref: PlanRef {
+                            step: StepId(1),
+                            version: 1,
+                        },
+                    },
+                },
+            );
+            moved(&h, 1, S::Queued, S::Running, "SlotFree");
+            moved(&h, 1, S::Running, S::CitationCheck, "ReportDone");
+            moved(&h, 1, S::CitationCheck, S::Delivered, "CitationsChecked");
+            if with_sources {
+                append(
+                    &h,
+                    J::ScoutChecked {
+                        task,
+                        sources: vec![],
+                        dropped: 1,
+                        withdrawn: false,
+                    },
+                );
+            }
+            let mut h = h;
+            for _ in 0..2 {
+                h = resume_with(h, false, |_| {}).await;
+                assert_eq!(h.sup.task_state(task), Some(S::Cancelled));
+                assert!(h.router.sidekick_requests("t1").is_empty());
+                let journal = h.journal();
+                assert_eq!(
+                    journal
+                        .iter()
+                        .filter(|e| matches!(
+                            e,
+                            J::ScoutChecked {
+                                withdrawn: true,
+                                ..
+                            }
+                        ))
+                        .count(),
+                    1,
+                    "{journal:?}"
+                );
+                assert!(!journal.iter().any(|e| matches!(e, J::TaskResult { .. })));
+                assert!(!h.sup.run_report().needs_you());
+            }
+        }
+    }
+
+    async fn delivered_scout() -> H {
+        let h = H::new(Opts {
+            lazy_copy: true,
+            ..Opts::default()
+        })
+        .await;
+        let step = h.add_step("read the file").await;
+        let mut brief = crate::common::brief(&[], &[], false);
+        brief.kind = fusor_protocol::task::TaskKind::Query;
+        h.router
+            .sidekick("t1", vec![call("r", "Report", report("unfinished report"))]);
+        assert!(!h.start(&step, &brief).await.is_error);
+        assert!(
+            h.next_events().await.unwrap()[0]
+                .text
+                .contains("unfinished report")
+        );
+
+        h
+    }
+
+    #[tokio::test]
+    async fn interrupted_scout_retraction_does_not_replay_its_findings() {
+        let h = delivered_scout().await;
+        append(
+            &h,
+            J::Plan {
+                entry: fusor_protocol::plan::PlanEntry::Retract {
+                    step: StepId(1),
+                    reason: "withdrawn".into(),
+                },
+            },
+        );
+        let h = resume_with(h, false, |_| {}).await;
+        assert!(h.journal().iter().any(|e| matches!(
+            e,
+            J::ScoutChecked {
+                withdrawn: true,
+                ..
+            }
+        )));
+        assert_eq!(h.router.sidekick_requests("t1").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn interrupted_scout_cannot_publish_its_uncommitted_notes_during_compaction() {
+        let h = delivered_scout().await;
+        let mut result = h
+            .journal()
+            .into_iter()
+            .find_map(|e| match e {
+                J::TaskResult { result, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        let mut q = crate::common::brief(&[], &[], false);
+        q.kind = fusor_protocol::task::TaskKind::Query;
+        let step = h.add_step("read again").await;
+        let release = Arc::new(Notify::new());
+        let go = release.clone();
+        h.sup
+            .set_before_delivery(Box::new(move |_| Box::pin(go.clone().notified_owned())));
+        h.router
+            .sidekick("t2", vec![call("r", "Report", report("pending"))]);
+        assert!(!h.start(&step, &q).await.is_error);
+        h.until_state_within(2, S::CitationCheck, 30).await;
+        // A concurrent journal reader sees a report but the state snapshot
+        // has not seen its final move.
+        result.task_id = TaskId(2);
+        result.plan_ref = PlanRef {
+            step: StepId(2),
+            version: 2,
+        };
+        result.report.notes = "pending scout notes".into();
+        append(
+            &h,
+            J::TaskResult {
+                task: TaskId(2),
+                result,
+            },
+        );
+        let summary = serde_json::to_string(&h.sup.compactor().reinject().unwrap()).unwrap();
+        h.sup.cancel_tasks().await;
+        release.notify_one();
+        assert!(summary.contains("unfinished report"));
+        assert!(!summary.contains("pending scout notes"));
+    }
+
+    #[tokio::test]
+    async fn a_live_report_cut_before_its_delivery_marker_is_never_replayed() {
+        let h = delivered_scout().await;
+        // Simulate a crash after TaskResult was durable but the final move was not.
+        let journal = h
+            .repo
+            .store
+            .log_path(h.lead.id())
+            .with_file_name("journal.jsonl");
+        let records = h.journal();
+        let result = records
+            .iter()
+            .position(|e| matches!(e, J::TaskResult { .. }))
+            .unwrap();
+        assert!(matches!(
+            records[result + 1],
+            J::TaskMoved {
+                from: S::CitationCheck,
+                to: S::Delivered,
+                ..
+            }
+        ));
+        let bytes = fs::read(&journal).unwrap();
+        let cut = bytes
+            .split_inclusive(|&b| b == b'\n')
+            .take(result + 1)
+            .map(<[u8]>::len)
+            .sum::<usize>();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(journal)
+            .unwrap()
+            .set_len(cut as u64)
+            .unwrap();
+        let h = resume_with(h, false, |_| {}).await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Cancelled));
+        let pending = h.inbox.at_safe_point().await.events;
+        assert!(pending.iter().any(|e| e.text.contains("withdrawn")));
+        assert!(!pending.iter().any(|e| e.text.contains("unfinished report")));
+        let summary = serde_json::to_string(&h.sup.compactor().reinject().unwrap()).unwrap();
+        assert!(!summary.contains("unfinished report"));
+        assert_eq!(h.router.sidekick_requests("t1").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resumed_scout_result_is_dated_and_a_live_command_is_not_replayed() {
+        let h = H::new(Opts {
+            lazy_copy: true,
+            ..Opts::default()
+        })
+        .await;
+        let step = h.add_step("check the live file").await;
+        let mut q = crate::common::brief(&[], &[], false);
+        q.kind = fusor_protocol::task::TaskKind::Query;
+        let mut r = report("current line");
+        r["findings"] = json!([{"path":"t1a1e1","start_line":1,"end_line":1,"quote":"hello"}]);
+        h.router.sidekick(
+            "t1",
+            vec![
+                call("b", "Bash", json!({"command":"cat README.md"})),
+                call("r", "Report", r),
+            ],
+        );
+        assert!(!h.start(&step, &q).await.is_error);
+        let event = &h.next_events().await.unwrap()[0].text;
+        let first = h
+            .journal()
+            .into_iter()
+            .find_map(|e| match e {
+                J::ScoutChecked { sources, .. } => Some(sources),
+                _ => None,
+            })
+            .unwrap();
+        assert!(event.contains(&first[0].time.rfc3339_seconds()));
+        assert!(event.contains("1 checked live"));
+        fs::write(h.repo.user.join("README.md"), "changed").unwrap();
+        let h = resume_with(h, false, |_| {}).await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Delivered));
+        assert_eq!(h.router.sidekick_requests("t1").len(), 2);
+        assert_eq!(h.repo.store.sessions().unwrap().sessions.len(), 2);
+        assert!(!h.repo.tasks.exists());
+        assert!(
+            h.journal()
+                .iter()
+                .any(|e| matches!(e,J::ScoutChecked{sources,..} if sources==&first))
+        );
+    }
+
+    #[tokio::test]
     async fn a_park_during_citation_check_keeps_the_submitted_findings() {
         let h = H::new(Opts::default()).await;
         let resume_check = Arc::new(Notify::new());
@@ -1026,7 +1266,7 @@ mod resume {
             json!([{"path":"README.md","start_line":1,"end_line":1,"quote":"hello"}]);
         h.router.sidekick("t1", vec![call("r", "Report", done)]);
         let s = h.add_step("check the readme").await;
-        assert!(!h.start(&s, &b).await.is_error);
+        assert!(!h.private_query(&s, &b).await.is_error);
         h.until_state_within(1, S::CitationCheck, 60).await;
         h.sup.end_run(RunEnd::Quit).await;
         resume_check.notify_one();

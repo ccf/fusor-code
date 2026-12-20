@@ -578,7 +578,7 @@ async fn delegate_start_returns_immediately_and_result_arrives_as_event() {
     let base = j
         .iter()
         .find_map(|e| match e {
-            JournalEntry::TaskClaimed { envelope, .. } => Some(envelope.base_sha.clone()),
+            JournalEntry::TaskClaimed { envelope, .. } => envelope.base_sha.clone(),
             _ => None,
         })
         .unwrap();
@@ -1487,7 +1487,7 @@ async fn lead_edits_reach_tip_as_ungated_commit_before_delegation() {
     let base = j
         .iter()
         .find_map(|e| match e {
-            JournalEntry::TaskClaimed { envelope, .. } => Some(envelope.base_sha.clone()),
+            JournalEntry::TaskClaimed { envelope, .. } => envelope.base_sha.clone(),
             _ => None,
         })
         .unwrap();
@@ -1750,7 +1750,7 @@ async fn a_baseline_that_cannot_run_is_retried_without_a_compare_run() {
     let base = j
         .iter()
         .find_map(|e| match e {
-            JournalEntry::TaskClaimed { envelope, .. } => Some(envelope.base_sha.clone()),
+            JournalEntry::TaskClaimed { envelope, .. } => envelope.base_sha.clone(),
             _ => None,
         })
         .unwrap();
@@ -2748,7 +2748,11 @@ async fn fusorignored_tracked_file_is_absent_from_the_checkout_and_kept_by_the_m
     // The capture keeps every dropped path at its base entry: its diff deletes nothing.
     let r = task_result(&h, 1);
     let head = r.head_sha.clone().unwrap();
-    let changes = h.repo.harness.diff_tree(&r.base_sha, &head).unwrap();
+    let changes = h
+        .repo
+        .harness
+        .diff_tree(r.base_sha.as_ref().unwrap(), &head)
+        .unwrap();
     assert_eq!(
         changes
             .iter()

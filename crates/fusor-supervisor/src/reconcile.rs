@@ -32,7 +32,8 @@ use std::sync::Arc;
 use fusor_config::ConfigPaths;
 use fusor_git::{HarnessRepo, TasksRoot, UserRepo, task_fs};
 use fusor_protocol::journal::{JournalEntry, LandingId};
-use fusor_protocol::task::{TaskId, TaskKind, TaskState};
+use fusor_protocol::plan::PlanEntry;
+use fusor_protocol::task::{Status, StepId, TaskId, TaskKind, TaskState};
 use fusor_secrets::Scanner;
 use fusor_store::{JournalRecord, LiveLock, SessionId, SessionStore};
 use fusor_tools::cgroup::TaskCgroup;
@@ -41,6 +42,76 @@ use fusor_tools::reap::{self, TaskMark};
 use crate::landing::{Landings, SettledIntent};
 use crate::machine::{self, Counters, Cx, Event};
 use crate::queue::{MergeQueue, QueueDeps};
+
+/// A mode change during reopen must not extend an interrupted scout's clock
+/// across the time the session spent closed.
+pub fn has_running_scout(journal: &[JournalRecord]) -> bool {
+    fold_tasks(journal.iter().map(|r| &r.entry))
+        .values()
+        .any(|t| t.scout.is_some() && t.state == TaskState::Running)
+}
+
+/// A live query has no checkout or processes for repository recovery. Close it
+/// under the reopened lead lock, including when the lead resumes alone. A crash
+/// between the two recovery records leaves only the withdrawal to write next time.
+pub fn close_interrupted_scouts(
+    store: &SessionStore,
+    lock: &LiveLock,
+    journal: &[JournalRecord],
+) -> Result<(), fusor_store::StoreError> {
+    for repair in scout_repairs(journal) {
+        store.journal_append(lock, &repair)?;
+    }
+    Ok(())
+}
+
+/// A completed scout has both a checked final report and a Delivered move.
+/// Older writers moved first. A blocked report from an earlier turn is not a
+/// final result. Ignore private queries, whose pinned bases survive a restart.
+pub(crate) fn scout_repairs(journal: &[JournalRecord]) -> Vec<JournalEntry> {
+    // A retract is durable before the withdrawal it triggers. Finish that
+    // withdrawal even when the scout had already delivered successfully.
+    let retracted: std::collections::BTreeSet<_> = journal
+        .iter()
+        .filter_map(|r| match r.entry {
+            JournalEntry::Plan {
+                entry: PlanEntry::Retract { step, .. },
+            } => Some(step),
+            _ => None,
+        })
+        .collect();
+    let mut repairs = Vec::new();
+    for (task, t) in fold_tasks(journal.iter().map(|r| &r.entry)) {
+        let Some(scout) = t.scout else {
+            continue;
+        };
+        if t.state == TaskState::Delivered && scout.done {
+            if !retracted.contains(&scout.step) {
+                continue;
+            }
+        } else if !t.state.is_terminal() || t.state == TaskState::Delivered {
+            // A synthetic recovery move can also correct a premature terminal
+            // record. Reconcile(...) stops the old clock at its last live entry.
+            repairs.push(JournalEntry::TaskMoved {
+                task,
+                from: t.state,
+                to: TaskState::Cancelled,
+                event: "Reconcile(interrupted_scout)".into(),
+                attempt: t.attempt,
+                elapsed: None,
+            });
+        }
+        if !scout.withdrawn {
+            repairs.push(JournalEntry::ScoutChecked {
+                task,
+                sources: vec![],
+                dropped: scout.findings,
+                withdrawn: true,
+            });
+        }
+    }
+    repairs
+}
 
 /// A lead can journal folder trust, modes and plan access without delegating. Any other record
 /// requires the supervisor's history, even if its SessionInit is missing.
@@ -365,6 +436,14 @@ struct Folded {
     state: TaskState,
     attempt: u8,
     kind: TaskKind,
+    scout: Option<Scout>,
+}
+
+struct Scout {
+    step: StepId,
+    done: bool,
+    withdrawn: bool,
+    findings: usize,
 }
 
 impl Session<'_> {
@@ -934,17 +1013,30 @@ impl Session<'_> {
 }
 
 /// Each claimed task's state, attempt and kind, as the journal leaves them.
-fn fold_tasks(entries: &[JournalEntry]) -> std::collections::BTreeMap<TaskId, Folded> {
+fn fold_tasks<'a>(
+    entries: impl IntoIterator<Item = &'a JournalEntry>,
+) -> std::collections::BTreeMap<TaskId, Folded> {
     let mut out = std::collections::BTreeMap::new();
     for e in entries {
         match e {
-            JournalEntry::TaskClaimed { task, brief, .. } => {
+            JournalEntry::TaskClaimed {
+                task,
+                brief,
+                envelope,
+            } => {
                 out.insert(
                     *task,
                     Folded {
                         state: TaskState::Queued,
                         attempt: 0,
                         kind: brief.kind,
+                        scout: (brief.kind == TaskKind::Query && envelope.base_sha.is_none())
+                            .then_some(Scout {
+                                step: envelope.plan_ref.step,
+                                done: false,
+                                withdrawn: false,
+                                findings: 0,
+                            }),
                     },
                 );
             }
@@ -954,6 +1046,26 @@ fn fold_tasks(entries: &[JournalEntry]) -> std::collections::BTreeMap<TaskId, Fo
                 if let Some(t) = out.get_mut(task) {
                     t.state = *to;
                     t.attempt = *attempt;
+                    if *to == TaskState::Running
+                        && let Some(s) = &mut t.scout
+                    {
+                        s.done = false;
+                    }
+                }
+            }
+            JournalEntry::TaskResult { task, result } => {
+                if let Some(s) = out.get_mut(task).and_then(|t| t.scout.as_mut()) {
+                    s.done = result.base_sha.is_none() && result.status == Status::Done;
+                    s.findings = result.report.findings.len();
+                }
+            }
+            JournalEntry::ScoutChecked {
+                task,
+                withdrawn: true,
+                ..
+            } => {
+                if let Some(s) = out.get_mut(task).and_then(|t| t.scout.as_mut()) {
+                    s.withdrawn = true;
                 }
             }
             _ => {}

@@ -552,6 +552,7 @@ pub mod sup {
 
     /// How a harness is set up.
     pub struct Opts {
+        pub lazy_copy: bool,
         pub attribution: fusor_config::Attribution,
         pub attended: bool,
         pub approve_exec_config: bool,
@@ -588,6 +589,7 @@ pub mod sup {
     impl Default for Opts {
         fn default() -> Opts {
             Opts {
+                lazy_copy: false,
                 attribution: Default::default(),
                 attended: true,
                 approve_exec_config: false,
@@ -809,8 +811,8 @@ pub mod sup {
             attribution: o.attribution.clone(),
             store: repo.store.clone(),
             lead: lead.clone(),
-            harness: repo.harness.clone(),
-            user: repo.repo.clone(),
+            harness: (!o.lazy_copy).then(|| repo.harness.clone()),
+            user: Some(repo.repo.clone()),
             paths: repo.paths(o.tasks_dir.clone()),
             providers: o
                 .providers
@@ -996,6 +998,15 @@ pub mod sup {
             self.tool(
                 "Delegate",
                 json!({"action": "start", "step": step, "brief": serde_json::to_value(brief).unwrap()}),
+            )
+            .await
+        }
+
+        /// Ask about the proposed change pinned to the integration tip.
+        pub async fn private_query(&self, step: &str, brief: &TaskBrief) -> ToolOutput {
+            self.tool(
+                "Delegate",
+                json!({"action":"start","private":true,"step":step,"brief":brief}),
             )
             .await
         }

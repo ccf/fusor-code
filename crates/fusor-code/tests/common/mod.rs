@@ -40,7 +40,7 @@ pub struct Env {
     /// Where the repo's commands would write their marker files.
     pub markers: TempDir,
     /// The tasks root (`FUSOR_TASKS_DIR`), outside the repo, for a fixture with a real git
-    /// repo; `None` for M0's fixture, whose empty `.git` turns delegation off.
+    /// repo; `None` for the fixture with an empty `.git` and live scouting only.
     pub tasks: Option<TempDir>,
 }
 

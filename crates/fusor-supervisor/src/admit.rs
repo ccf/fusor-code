@@ -44,6 +44,16 @@ impl Supervisor {
     /// policy builds (a capability rule that does not parse refuses the brief); and
     /// acceptance admission (Ruling 14), which may ask the approver.
     pub async fn admit_brief(&self, step: StepId, brief: &TaskBrief) -> Result<(), Refusal> {
+        self.admit_for(step, brief, brief.kind == TaskKind::Edit)
+            .await
+    }
+
+    pub(crate) async fn admit_for(
+        &self,
+        step: StepId,
+        brief: &TaskBrief,
+        private: bool,
+    ) -> Result<(), Refusal> {
         let text = serde_json::to_string(brief).unwrap_or_default();
         self.check_lead_text(&text)?;
         // A brief is admitted under the policy files as they are now (Ruling 87).
@@ -89,14 +99,20 @@ impl Supervisor {
             TaskKind::Query if !brief.acceptance.is_empty() => {
                 return Err(Refusal(
                     "a query brief takes no acceptance commands; its findings are checked \
-                     against the base instead"
+                     against the evidence instead"
                         .into(),
                 ));
             }
             _ => {}
         }
+        if !private {
+            self.scout_policy(&crate::supervisor::lock(&self.base_policy), brief)
+                .map_err(|e| Refusal(format!("the brief's capabilities: {e}")))?;
+            return Ok(());
+        }
         match self.free_bytes() {
             Ok(free) if free < self.limits.min_free_bytes => {
+                self.copy_unavailable("There is too little space for a private copy.");
                 return Err(Refusal(format!(
                     "the tasks root's filesystem has {free} bytes free, below the {} a task \
                      needs",
@@ -105,8 +121,10 @@ impl Supervisor {
             }
             Ok(_) => {}
             Err(e) => {
-                return Err(Refusal(format!(
-                    "the free space on the tasks root cannot be read: {e}"
+                self.copy_unavailable("A private copy is unavailable here.");
+                return Err(Refusal(self.wrapped_error(
+                    "Ask a live question or make the edits yourself",
+                    &e,
                 )));
             }
         }
@@ -132,7 +150,7 @@ impl Supervisor {
         let unattended = policy.unattended;
         // Judged as if attended, so an Ask stays an Ask and only a real Deny refuses.
         policy.unattended = false;
-        let cwd = self.user.root().to_path_buf();
+        let cwd = self.paths.project_root.clone();
         let mut asked: Vec<&str> = Vec::new();
         for a in &brief.acceptance {
             let c = a.command.as_str();

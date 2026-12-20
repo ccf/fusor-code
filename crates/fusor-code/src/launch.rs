@@ -1,7 +1,7 @@
 //! The launch `fusor -p` and the interactive session share: the trust, the settings, the
 //! sandbox refusal, the models and their prices, the scanner, `.fusorignore`, the store, the
 //! signals and delegation, checked and built once, in that order. `-p` runs unattended and
-//! needs `--land` for delegated work. The interactive session lands as the person decides and
+//! holds delegated edits by default. The interactive session lands as the person decides and
 //! answers approvals through the receiver it keeps.
 
 use std::io::{IsTerminal, Read};
@@ -147,6 +147,38 @@ fn role_lines(
         lines.push(line.trim_end().to_owned());
     }
     lines.join("\n")
+}
+
+const NO_HISTORY: &str =
+    "This folder has no Git history. Your sidekick can scout and the lead can make edits.";
+const NO_GIT: &str = "Git is unavailable. Your sidekick can scout and the lead can make edits.";
+const PRIVATE_EDITS: &str = "Your sidekick scouts in this folder. Edits use a private copy.";
+
+/// Read-only checks shared by launch and config. Keep diagnostics independent of
+/// paths and Git's stderr, which the folder controls.
+pub(crate) fn private_repo(paths: &fusor_config::ConfigPaths) -> Result<UserRepo, &'static str> {
+    use fusor_git::GitError;
+    let repo = UserRepo::discover(&paths.project_root).map_err(|error| match error {
+        GitError::NoCommits(_) | GitError::NotAWorkTree(_) => NO_HISTORY,
+        GitError::Refused(reason) if reason.starts_with("delegation does not support core.autocrlf=true") =>
+            "Git is unavailable. Your sidekick can scout and the lead can make edits. Private copies do not support core.autocrlf=true.",
+        _ => NO_GIT,
+    })?;
+    paths.preview_tasks_dir(repo.root()).map_err(|_| {
+        "FUSOR_TASKS_DIR overlaps the project or settings. Your sidekick can scout and the lead can make edits."
+    })?;
+    if paths.tasks_dir.exists() && !paths.tasks_dir.is_dir() {
+        return Err(
+            "FUSOR_TASKS_DIR is not a directory. Your sidekick can scout and the lead can make edits.",
+        );
+    }
+    let repos = paths.fusor_dir.join("repos");
+    if repos.exists() && !repos.is_dir() {
+        return Err(
+            "Private copy storage is unavailable. Your sidekick can scout and the lead can make edits.",
+        );
+    }
+    Ok(repo)
 }
 
 /// The mode named by settings and the folder file refused for loosening it, if any.
@@ -320,16 +352,29 @@ impl ModeOrigin {
             (_, Ok(saved)) => (saved, "restored the last recorded permission mode", false),
             (_, Err(why)) => (launch, why, false),
         };
+        // Without private recovery there may be no end boundary yet. Keep
+        // the first record on reopen from extending the old step clock.
+        let save = |mode| {
+            if journal.is_some_and(reconcile::has_running_scout) {
+                store
+                    .journal_append(lead.lock(), &JournalEntry::ReconcileStarted)
+                    .map_err(|e| {
+                        eprintln!("fusor: cannot record the end of the earlier run: {e}");
+                        exit::FAILED
+                    })?;
+            }
+            record_mode(store, lead, mode)
+        };
         // Persist only the final choice, even when both the setting and
         // the current chat are stricter than the recorded mode.
         if let Some(current) = floor
             && mode_is_stricter(current, mode)
         {
-            record_mode(store, lead, current)?;
+            save(current)?;
             return Ok((current, "kept the current mode because it is stricter"));
         }
         if record {
-            record_mode(store, lead, mode)?;
+            save(mode)?;
         }
         Ok((mode, why))
     }
@@ -720,11 +765,7 @@ async fn assemble(
             LandMode::Hold
         }
         (LaunchMode::Print, Some(Land::InPlace)) => LandMode::InPlace,
-        (LaunchMode::Print, Some(Land::Hold)) => LandMode::Hold,
-        (LaunchMode::Print, None) => {
-            eprintln!("fusor: -p needs --land in-place or --land hold, or --no-delegate");
-            return Err(exit::USAGE);
-        }
+        (LaunchMode::Print, Some(Land::Hold) | None) => LandMode::Hold,
     };
     let flag_mode = flag_mode(args)?;
 
@@ -867,11 +908,8 @@ async fn assemble(
         None
     };
     let recorded = resumed.as_ref().map(|(_, _, meta)| meta.model.to_string());
-    // Delegation needs a git repository, so outside one no sidekick is chosen, priced, keyed
-    // or named as a destination.
-    let discovered = loaded.then(|| UserRepo::discover(root));
-    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
-    let candidate = !args.no_delegate && user_repo.is_some();
+    // Folder trust gates every sidekick. Git only gates work in a copy.
+    let candidate = loaded && !args.no_delegate;
     // The supervisor hashes the folder's settings files with a plain read, which a pipe or
     // a device would hold for ever. While one of them is not a regular file within the cap,
     // no supervisor starts, so that read is never asked for.
@@ -890,20 +928,6 @@ async fn assemble(
             )
         });
     let may_delegate = candidate && settings_off.is_none();
-    // Keep the reason before delegation turns the discovery error into a string.
-    let repo_note = match &discovered {
-        Some(Err(fusor_git::GitError::NotAWorkTree(_))) => Some((
-            "not a git repository",
-            "not a git repository, so the lead works alone (no sidekick). \
-             git init and a first commit turn delegation on.",
-        )),
-        Some(Err(fusor_git::GitError::NoCommits(_))) => Some((
-            "no commits yet",
-            "this repository has no commits yet, so the lead works alone (no sidekick). \
-             Make a first commit to turn delegation on.",
-        )),
-        _ => None,
-    };
     let lead_flag = args.model.as_deref().or(recorded.as_deref());
     let sidekick_flag = args.sidekick_model.as_deref();
     // Use one price table throughout planning and launch.
@@ -1056,6 +1080,13 @@ async fn assemble(
             return Err(stop(reason));
         }
     }
+    // A scout can run without a private copy. A flag or managed policy can
+    // require a particular sidekick in a supported checkout.
+    let wants_sidekick =
+        may_delegate && with_flag(settings.sidekick_choice(), sidekick_flag) != Some("none");
+    let discovered = (wants_sidekick || (loaded && resume.is_some())).then(|| private_repo(paths));
+    let user_repo = discovered.as_ref().and_then(|r| r.as_ref().ok()).cloned();
+    let scout_only = wants_sidekick && user_repo.is_none();
     let ctx = crate::launch_plan::Interactive {
         launch: &launch,
         selection: &selection,
@@ -1063,6 +1094,8 @@ async fn assemble(
         flags: (lead_flag, sidekick_flag),
         prices: &prices,
         may_delegate,
+        sidekick_refusal: None,
+        scout_only,
         recorded: resumed.as_ref().map(|(_, _, meta)| &meta.model),
         draws,
     };
@@ -1074,8 +1107,16 @@ async fn assemble(
             })
             .map_err(fail)?;
     }
-    proposal.check_aliases(ctx, &available).map_err(fail)?;
-    proposal.report_skips(&access.1);
+    // A refused alias must never silently turn into the built-in model. A
+    // sidekick-only refusal leaves the lead's own alias checks in force.
+    let mut alias_failure = None;
+    if let Err(refusal) = proposal.check_aliases(ctx, &available) {
+        if refusal.role == AgentRole::Lead || (!ctx.optional_sidekick() && !draws) {
+            return Err(fail(refusal.message));
+        }
+        alias_failure = Some(refusal.message);
+    }
+    proposal.report_skips(&access.1, alias_failure.as_deref());
     let carried = proposal.skip_defaults();
     let reviewed = proposal.asks();
     let mut saved = false;
@@ -1093,8 +1134,10 @@ async fn assemble(
     let budget = session_budget(&settings)?;
     let ctx = crate::launch_plan::Interactive {
         settings: &settings,
+        sidekick_refusal: alias_failure.as_deref(),
         ..ctx
     };
+    let optional_sidekick = ctx.optional_sidekick();
     let mut skipped = Skipped::default();
     let mut reported = std::collections::HashSet::new();
     let launch_scanner = access.1.clone();
@@ -1126,8 +1169,7 @@ async fn assemble(
         });
         // A stop or another question must not hide a skipped choice.
         // On success, wait for the save before crediting the fallback.
-        let ready = matches!(&result, Ok(crate::launch_plan::Plan::Run(_)))
-            || (!print && matches!(&result, Ok(crate::launch_plan::Plan::LeadAlone(_))));
+        let ready = matches!(&result, Ok(crate::launch_plan::Plan::Run(_)));
         if !ready {
             report_skipped(&skipped, None);
         }
@@ -1140,13 +1182,12 @@ async fn assemble(
             ctx,
             &mut access,
             plan_for,
-            first_chat && !carried && can_save,
+            first_chat && !carried && can_save && alias_failure.is_none(),
         )
         .await?;
         solo_note = note;
         models
     } else {
-        use crate::headless::ModelError;
         use crate::launch_plan::Plan;
         let planned = plan_for(&access.0)?;
         let usage = |e: &str| stop(safe_line(e, &access.1));
@@ -1165,23 +1206,6 @@ async fn assemble(
                      output is not a terminal. Set ANTHROPIC_API_KEY or OPENROUTER_API_KEY, \
                      or run fusor setup.",
                 ));
-            }
-            // The chat needs no answer to start a lead alone.
-            Plan::LeadAlone(models) if !print => {
-                solo_note = Some(crate::launch_plan::alone(&selection));
-                models
-            }
-            Plan::LeadAlone(models) => {
-                if selection.uses_plan(models.lead.model.provider) {
-                    return Err(usage(&format!(
-                        "{} leads, but no default sidekick is available. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.",
-                        models.lead.model
-                    )));
-                }
-                let error = ModelError::NoSidekick {
-                    lead: models.lead.model,
-                };
-                return Err(usage(&error.to_string()));
             }
             Plan::Cannot(c) => return Err(usage(&c.remedy(&selection, print && args.no_delegate))),
         }
@@ -1204,7 +1228,11 @@ async fn assemble(
             "--no-delegate"
         });
     }
-    if may_delegate && models.sidekick.is_none() && solo_note.is_none() {
+    if may_delegate
+        && models.sidekick.is_none()
+        && models.scout_failure.is_none()
+        && solo_note.is_none()
+    {
         solo_note = Some(match models.sidekick_source {
             ModelSource::Flag("--sidekick-model") => (
                 "--sidekick-model none",
@@ -1344,53 +1372,52 @@ async fn assemble(
         eprintln!("fusor: {e}");
         return Err(exit::USAGE);
     }
-    // A run that cannot delegate never uses the sidekick model, so it is not resolved or
-    // priced; a run that may delegate checks it here, before any fallback is known.
-    let sidekick = models.sidekick.clone();
-    if let Some(m) = &sidekick {
-        if let Err(e) = built(m) {
-            eprintln!("fusor: {e}");
-            return Err(exit::USAGE);
-        }
-        if let Err(e) = prices.require_ref(m) {
-            eprintln!("fusor: the sidekick model: {e}");
-            return Err(exit::USAGE);
-        }
-    }
-    let used = checked_providers(&selection, &model, sidekick.as_ref()).map_err(stop)?;
     let opened = preparing.opened.as_ref();
     let (keys, openai_key, source) = split_keys(&selection, opened, keys, &settings, &scanner);
     #[cfg(all(feature = "test-rig", debug_assertions))]
-    let mut used = used;
-    let mut providers = Providers::new();
-    if let Some(opened) = opened {
-        providers = providers.with(opened.provider.clone());
-    }
-    #[cfg(all(feature = "test-rig", debug_assertions))]
-    let scripted = if (!print || args.no_delegate)
-        && !selection.uses_plan(ProviderId::OpenAi)
-        && let Some(path) = launch.env.get("FUSOR_FAKE_PROVIDER")
-    {
-        // Scripted runs never construct a network client.
-        used.clear();
-        providers = providers.with(scripted_provider(path, model.provider, &scanner));
-        true
-    } else {
-        false
-    };
-    for p in &used {
+    let scripted = launch
+        .env
+        .get("FUSOR_FAKE_PROVIDER")
+        .filter(|_| (!print || args.no_delegate) && !selection.uses_plan(ProviderId::OpenAi));
+    // Recheck final choices after a key prompt, defaults pick or restored
+    // answer. A failed pair can fall back only if the lead passes on its own.
+    let clients = |sidekick: Option<&ModelRef>| -> Result<Providers, String> {
+        if let Some(m) = sidekick {
+            built(m).map_err(|e| e.to_string())?;
+            prices
+                .require_ref(m)
+                .map_err(|e| format!("the sidekick model: {e}"))?;
+        }
+        let used = checked_providers(&selection, &model, sidekick)?;
+        let mut providers = Providers::new();
+        if let Some(opened) = opened {
+            providers = providers.with(opened.provider.clone());
+        }
+        #[cfg(all(feature = "test-rig", debug_assertions))]
+        if let Some(path) = scripted {
+            // Scripted runs never construct a network client.
+            return Ok(providers.with(scripted_provider(path, model.provider, &scanner)));
+        }
         // Never send a plan role to a key builder, even on a cache miss.
-        if selection.uses_plan(*p) {
-            if providers.get(*p).is_err() {
-                return Err(stop(UNAVAILABLE.into()));
-            }
-            continue;
+        if used
+            .iter()
+            .any(|p| selection.uses_plan(*p) && providers.get(*p).is_err())
+        {
+            return Err(UNAVAILABLE.into());
         }
-        if let Err(e) = provider_key(*p, &keys) {
-            eprintln!("fusor: {e}");
-            return Err(exit::USAGE);
+        prepare_clients(providers, used, &keys, &settings, &scanner)
+    };
+    let providers = match clients(models.sidekick.as_ref()) {
+        Err(reason) if optional_sidekick && models.sidekick.is_some() => {
+            let solo = clients(None).map_err(stop)?;
+            models.without_scout(reason);
+            solo
         }
-    }
+        other => other.map_err(stop)?,
+    };
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    let (mut providers, scripted) = (providers, scripted.is_some());
+    let sidekick = models.sidekick.clone();
 
     let prompt = match prompt {
         Some(p) => Some(print_prompt(p)?),
@@ -1452,8 +1479,6 @@ async fn assemble(
     if let Some(asker) = asker {
         asker.hand_over();
     }
-    // Every request, the lead's and each sidekick's, passes the backstop (Ruling S10).
-    providers = prepare_clients(providers, used, &keys, &settings, &scanner).map_err(stop)?;
     // Only the first chat clears these lines. Later chats show the note directly.
     let plan_notice = if opened.is_some() && budget.is_some() {
         Some(format!("{PLAN_NOTICE}\n{PLAN_BUDGET}"))
@@ -1470,17 +1495,8 @@ async fn assemble(
         }
     }
     let lead_note = cache_note(&settings, &model);
-    if print {
-        if let Some(note) = &lead_note {
-            eprintln!("fusor: {note}");
-        }
-        eprintln!(
-            "fusor: sending code to {}",
-            destinations(&model, sidekick.as_ref(), selection.label())
-        );
-        if let (Some(label), Some(m)) = (models.label, &sidekick) {
-            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
-        }
+    if print && let Some(note) = &lead_note {
+        eprintln!("fusor: {note}");
     }
     let provider = providers.get(model.provider).map_err(|e| {
         eprintln!("fusor: {e}");
@@ -1542,9 +1558,9 @@ async fn assemble(
     };
 
     let attribution = settings.attribution();
-    let mut delegation = match (sidekick, discovered) {
-        (_, None) => Delegation::off("this folder's files are not loaded", None),
-        (Some(sidekick), Some(Ok(user))) => {
+    let mut delegation = match sidekick {
+        _ if !loaded => Delegation::off("this folder's files are not loaded", None),
+        Some(sidekick) => {
             let input = DelegationIn {
                 store: store.clone(),
                 paths: paths.clone(),
@@ -1577,14 +1593,18 @@ async fn assemble(
                 resume,
                 accepted: accepted.clone(),
             };
-            start_delegation(&input, Ok(user), level.apply(run_limits(&launch.env))).await?
+            let mut limits = level.apply(run_limits(&launch.env));
+            limits.scout_cap_chars = cfg.cap_chars;
+            start_delegation(&input, user_repo.clone(), limits).await?
         }
-        (_, Some(Err(e))) if !args.no_delegate => Delegation::off(e, None),
-        (_, Some(Ok(_))) if let Some((reason, _)) = &settings_off => Delegation::off(reason, None),
+        _ if let Some((reason, _)) = &settings_off => Delegation::off(reason, None),
+        _ if let Some(reason) = &models.scout_failure => {
+            Delegation::off(safe_line(reason, &scanner), None)
+        }
         _ if let Some((reason, _)) = solo_note => Delegation::off(reason, None),
         _ => Delegation::off("--no-delegate", None),
     };
-    // Delegation can still fall back after discovering a usable repo.
+    // A lead-only launch uses the short print tier, including on fallback.
     if print && may_delegate && delegation.on.is_none() {
         cfg.cache_intent = cache_intent(&settings, &cfg.model, true);
         meta.cache_intent = cfg.cache_intent;
@@ -1594,8 +1614,38 @@ async fn assemble(
     if delegation.on.is_none() && models.sidekick.take().is_some() {
         models.sidekick_source = ModelSource::Unavailable;
     }
-    let role_lines = role_lines(&models, paths, &selection, &scanner);
+    let mut role_lines = role_lines(&models, paths, &selection, &scanner);
+    let mut copy_note = discovered.and_then(Result::err);
+    if let Some(on) = &delegation.on {
+        if on.sup.private_unavailable() && copy_note.is_none() {
+            copy_note = Some(
+                "This session's private copy could not be reopened. Your sidekick can scout and the lead can make edits.",
+            );
+        }
+        role_lines.push('\n');
+        role_lines.push_str(copy_note.unwrap_or(PRIVATE_EDITS));
+        if print && args.land.is_none() && copy_note.is_none() {
+            role_lines.push_str("\nDelegated edits will be held for you. Use --land in-place to apply them automatically.");
+        }
+    } else if loaded && !args.no_delegate && settings_off.is_none() && solo_note.is_none() {
+        // The chat clears pre-launch stderr. Put a failed scout's reason
+        // alongside the roles in both chat and print mode.
+        let reason = delegation.status.trim_start_matches("off: ");
+        let reason = safe_line(&reason.replace(['\n', '\t'], " "), &scanner);
+        delegation.status = format!("off: {reason}");
+        role_lines.push_str(&format!(
+            "\nThe sidekick is unavailable ({}), so the lead works alone.",
+            reason.trim_end_matches('.')
+        ));
+    }
     if print {
+        eprintln!(
+            "fusor: sending code to {}",
+            destinations(&cfg.model, models.sidekick.as_ref(), selection.label())
+        );
+        if let (Some(label), Some(m)) = (models.label, &models.sidekick) {
+            eprintln!("fusor: the sidekick is {}, the {label}", m.model);
+        }
         for line in role_lines.lines() {
             eprintln!("fusor: {line}");
         }
@@ -1627,25 +1677,10 @@ async fn assemble(
             cfg.model
         );
     }
-    if loaded && !args.no_delegate && delegation.on.is_none() {
-        let off_note = repo_note
-            .map(|(reason, note)| (reason.to_owned(), note.to_owned()))
-            .or(settings_off)
-            .or(solo_note.map(|(reason, note)| (reason.to_owned(), note.to_owned())));
-        let shown = if let Some((reason, note)) = off_note {
-            eprintln!("fusor: {note}");
-            format!("off: {reason}")
-        } else {
-            // Git's diagnostic can contain a path chosen by the folder, and can run over
-            // several lines. Each line break or tab reads as one space, so it is one sentence.
-            let safe = fusor_tui::ask::shown_safely(&delegation.status.replace(['\n', '\t'], " "));
-            eprintln!("fusor: delegation {safe}");
-            safe
-        };
-        // The chat needs the display text. Scripts keep the full reason in the JSON.
-        if !print {
-            delegation.status = shown;
-        }
+    if let Some((_, note)) = settings_off {
+        eprintln!("fusor: {note}");
+    } else if let Some((_, note)) = solo_note {
+        eprintln!("fusor: {note}");
     }
     let mut reconciled = delegation.reconciled.take();
     let lead_session = match (delegation.lead.take(), resume) {
@@ -1659,6 +1694,7 @@ async fn assemble(
         (None, Some(id)) => {
             if reconciled.is_none()
                 && let Some(user) = &user_repo
+                && crate::headless::has_private_storage(paths, user)
                 && store
                     .read_journal(&id)
                     .is_ok_and(|j| reconcile::has_supervisor_records(&j))
@@ -1668,6 +1704,20 @@ async fn assemble(
             reopen(&store, &id, &prices, &meter)?
         }
     };
+    // A solo launch has no supervisor to close live queries. The reopened
+    // session holds the lead lock even on a late fallback. Never repair a
+    // journal we could not read (the existing solo recovery path).
+    if let Some(id) = resume
+        && delegation.on.is_none()
+        && let Ok(journal) = store.read_journal(&id)
+    {
+        reconcile::close_interrupted_scouts(&store, lead_session.lock(), &journal).map_err(
+            |e| {
+                eprintln!("fusor: cannot close interrupted scouts: {e}");
+                exit::FAILED
+            },
+        )?;
+    }
     if !loaded && resume.is_none() {
         store
             .journal_append(
@@ -1767,6 +1817,12 @@ async fn assemble(
             // The prompt reaches the lead as its first message; the journal records it once.
             if let Some(prompt) = &prompt {
                 on.sup.record_human_message(prompt);
+            }
+            if copy_note.is_some() {
+                system[1].text.push_str(
+                    "- No private copy is available in this session. Use live queries and make any edits yourself.\n",
+                );
+            } else if print {
                 // Pin the selected mode in the delegation block for every turn, including
                 // the lead's last one, which precedes the final landing. An interactive
                 // resume of a -p session is attended, so it intentionally drops this
@@ -1897,7 +1953,9 @@ async fn assemble(
         reconciled,
         first_run: {
             if !loaded && print {
-                eprintln!("fusor: running without this folder's files; the lead works alone");
+                for line in &first_run.notes {
+                    eprintln!("fusor: {line}");
+                }
             }
             if !loaded && !print {
                 // Said only by a launch that got this far: one refused above never started.
@@ -2366,7 +2424,7 @@ pub(crate) mod tests {
             step: KeyStep,
         ) -> Result<KeyOutcome, u8> {
             self.reads += 1;
-            let KeyStep::Start(_) = step else {
+            let (KeyStep::Start(_) | KeyStep::One(_)) = step else {
                 return Err(exit::USAGE);
             };
             Ok(crate::setup::key_step(
@@ -2552,7 +2610,7 @@ pub(crate) mod tests {
         fs::write(dir.join("settings.json"), r#"{"lead":{"model":"anthropic:claude-opus-5-5"},"sidekick":{"model":"openai:gpt-6-luna"}}"#).unwrap();
         let mut io = Screen::new(unexpected_login);
         io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
-        let _ = prepare_access(
+        let run = prepare_access(
             p,
             &args(&[]),
             LaunchMode::Interactive,
@@ -2561,10 +2619,12 @@ pub(crate) mod tests {
             |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
             None,
         )
-        .await;
+        .await
+        .unwrap();
+        assert_solo_launch(run, "OPENAI_API_KEY").await;
         assert_eq!(
             (io.questions.len(), io.starts().len(), io.logins),
-            (1, 0, 0)
+            (0, 0, 0)
         );
     }
 
@@ -2826,28 +2886,14 @@ pub(crate) mod tests {
         assert!(io.starts().is_empty() && io.reads == 1);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_plan_stop_precedes_resumed_work() {
+    fn scout_claim() -> JournalEntry {
         use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope, TaskId};
-        let f = Fixture::new();
-        let id = delegated_session(&f, &[]).await;
-        let store = SessionStore::open(&f.process().paths.fusor_dir).unwrap();
-        let base_sha = store
-            .read_journal(&id)
-            .unwrap()
-            .into_iter()
-            .find_map(|r| match r.entry {
-                JournalEntry::SessionInit { base, .. } => Some(base),
-                _ => None,
-            })
-            .unwrap();
-        // Reconciliation would park this orphaned claim and restart the task.
         let task = TaskId(1);
-        let entry = JournalEntry::TaskClaimed {
+        JournalEntry::TaskClaimed {
             task,
             envelope: TaskEnvelope {
                 task_id: task,
-                base_sha,
+                base_sha: None,
                 plan_ref: PlanRef {
                     step: StepId(1),
                     version: 1,
@@ -2859,7 +2905,156 @@ pub(crate) mod tests {
                 "budget":{"usd_cents":100,"wall_clock_s":60}
             }))
             .unwrap(),
+        }
+    }
+
+    async fn interrupted_scout() -> (Fixture, SessionId) {
+        use fusor_protocol::task::{TaskId, TaskState};
+        let f = history_fixture("none");
+        let id = delegated_session(&f, &[]).await;
+        let p = f.process();
+        let store = SessionStore::open(&p.paths.fusor_dir).unwrap();
+        {
+            let lock = store.lock_session(&id).unwrap().unwrap();
+            store.journal_append(&lock, &scout_claim()).unwrap();
+            store
+                .journal_append(
+                    &lock,
+                    &JournalEntry::TaskMoved {
+                        task: TaskId(1),
+                        from: TaskState::Queued,
+                        to: TaskState::Running,
+                        event: "SlotFree".into(),
+                        attempt: 0,
+                        elapsed: None,
+                    },
+                )
+                .unwrap();
+        }
+        (f, id)
+    }
+
+    #[tokio::test]
+    async fn interrupted_scout_clock_stops_before_a_resumed_mode_change() {
+        use fusor_protocol::task::TaskState;
+        let (f, id) = interrupted_scout().await;
+        let flags = args(&["--trust", "--permission-mode", "plan"]);
+        let run = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+            .await
+            .unwrap();
+        let journal = run.store.read_journal(&id).unwrap();
+        let boundary = journal
+            .iter()
+            .position(|r| {
+                matches!(
+                    r.entry,
+                    JournalEntry::ReconcileStarted
+                        | JournalEntry::TaskMoved {
+                            to: TaskState::Cancelled,
+                            ..
+                        }
+                )
+            })
+            .unwrap();
+        let mode = journal
+            .iter()
+            .position(|r| matches!(r.entry, JournalEntry::ModeChanged { .. }))
+            .unwrap();
+        assert!(
+            boundary < mode,
+            "the next replay would charge time while the session was closed"
+        );
+        run.cancel.cancel();
+    }
+
+    async fn check_solo_resume(fallback: bool) {
+        use fusor_protocol::task::{TaskId, TaskState};
+        let (f, id) = interrupted_scout().await;
+        let p = f.process();
+        let store = SessionStore::open(&p.paths.fusor_dir).unwrap();
+        let flags = if fallback {
+            fs::write(
+                p.paths.fusor_dir.join("settings.json"),
+                r#"{"sidekick":{"model":"openai:gpt-6-luna"}}"#,
+            )
+            .unwrap();
+            args(&["--trust"])
+        } else {
+            args(&["--trust", "--no-delegate"])
         };
+        // A second reopen must not record the same withdrawal twice.
+        for _ in 0..2 {
+            let run = prepare_resuming(f.process(), &flags, LaunchMode::Interactive, Some(id))
+                .await
+                .unwrap();
+            assert!(run.sup.is_none() && run.sidekick.is_none());
+            assert!(
+                run.delegation.contains(if fallback {
+                    "OPENAI_API_KEY"
+                } else {
+                    "--no-delegate"
+                }),
+                "{}",
+                run.delegation
+            );
+            assert!(store.lock_session(&id).unwrap().is_none());
+            let entries: Vec<_> = store
+                .read_journal(&id)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.entry)
+                .collect();
+            assert!(
+                !fusor_supervisor::RunReport::from_journal(&entries, &[]).needs_you(),
+                "{entries:?}"
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|e| matches!(
+                        e,
+                        JournalEntry::ScoutChecked {
+                            task: TaskId(1),
+                            withdrawn: true,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1
+            );
+            assert!(entries.iter().any(|e| matches!(
+                e,
+                JournalEntry::TaskMoved {
+                    from: TaskState::Running,
+                    to: TaskState::Cancelled,
+                    ..
+                }
+            )));
+            assert_eq!(store.sessions().unwrap().sessions.len(), 1);
+            assert!(!p.paths.fusor_dir.join("repos").exists());
+            run.cancel.cancel();
+            drop(run);
+            wait_for_lead_lock(&store, &id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn solo_resume_closes_an_interrupted_scout() {
+        check_solo_resume(false).await;
+    }
+
+    #[tokio::test]
+    async fn solo_fallback_resume_closes_an_interrupted_scout() {
+        check_solo_resume(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plan_stop_precedes_resumed_work() {
+        let f = Fixture::new();
+        let id = delegated_session(&f, &[]).await;
+        let store = SessionStore::open(&f.process().paths.fusor_dir).unwrap();
+        // No claim should be recovered or restarted under a plan that cannot run.
+        let entry = scout_claim();
         store
             .journal_append(&store.lock_session(&id).unwrap().unwrap(), &entry)
             .unwrap();
@@ -2877,6 +3072,7 @@ pub(crate) mod tests {
                 .insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
             let mut flags = args(&["--trust"]);
             flags.no_delegate = solo;
+            flags.sidekick_model = (!solo).then(|| "luna".into());
             let result = prepare_with(
                 process,
                 &flags,
@@ -2950,7 +3146,15 @@ pub(crate) mod tests {
             r#"{"providers":{"openai":{"auth":"chatgpt"}}}"#,
         )
         .unwrap();
-        let flags = args(&["--trust", "-p", "hi", "--land", "hold"]);
+        let flags = args(&[
+            "--trust",
+            "-p",
+            "hi",
+            "--land",
+            "hold",
+            "--sidekick-model",
+            "luna",
+        ]);
         let missing = |_: &Process, s: &MergedSettings, _: &ProviderKeys, _: &Scanner| {
             Ok(access::select(None, s.openai_settings(), Ok(Snapshot::missing()), false).unwrap())
         };
@@ -2963,7 +3167,14 @@ pub(crate) mod tests {
         let f = Fixture::new();
         for options in [
             &["--land", "hold"][..],
-            &["--land", "hold", "--model", "openai:gpt-6-luna"],
+            &[
+                "--land",
+                "hold",
+                "--model",
+                "openai:gpt-6-luna",
+                "--sidekick-model",
+                "default",
+            ],
             &["--no-delegate"],
         ] {
             let mut process = f.process();
@@ -3116,7 +3327,7 @@ pub(crate) mod tests {
 
         use crate::Command::{Login, Logout};
         assert!(access::installed().is_some());
-        assert_eq!(fusor_store::SCHEMA_VERSION, 4);
+        assert_eq!(fusor_store::SCHEMA_VERSION, 5);
         let parse = |argv: &[&str]| {
             crate::Cli::try_parse_from(std::iter::once("fusor").chain(argv.iter().copied()))
         };
@@ -4320,6 +4531,588 @@ pub(crate) mod tests {
         );
     }
 
+    fn history_fixture(history: &str) -> Fixture {
+        let f = Fixture::new();
+        if history != "commit" {
+            fs::remove_dir_all(f.repo_path().join(".git")).unwrap();
+            if history == "unborn" {
+                assert!(
+                    Command::new("git")
+                        .args(["init", "-q", "-b", "main"])
+                        .current_dir(f.repo_path())
+                        .env("HOME", f.home.path())
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+        }
+        f
+    }
+
+    async fn assert_solo_launch(mut run: Launch, why: &str) {
+        assert!(run.sup.is_none() && run.sidekick.is_none());
+        assert!(
+            run.delegation.starts_with("off: ") && run.delegation.contains(why),
+            "{}",
+            run.delegation
+        );
+        assert!(!run.cfg.delegation);
+        assert!(!run.role_lines.contains("Your sidekick"));
+        let notices: Vec<_> = run
+            .role_lines
+            .lines()
+            .filter(|s| s.contains("the lead works alone"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{}", run.role_lines);
+        assert!(notices[0].contains(why), "{notices:?}");
+        let fake = fake_lead_at(run.cfg.model.provider, 1);
+        run.deps.provider = fake.clone();
+        let mut session = Session::new(run.deps, run.cfg).unwrap();
+        session.run("hello".into(), run.cancel.clone()).await;
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].tools.iter().any(|t| t.name == "Delegate"));
+        assert!(
+            run.store
+                .read_journal(session.id())
+                .unwrap()
+                .iter()
+                .all(|r| !matches!(
+                    r.entry,
+                    JournalEntry::ScoutInit { .. } | JournalEntry::SessionInit { .. }
+                ))
+        );
+        run.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn committed_repository_optional_sidekick_does_not_stop_chat_or_print() {
+        for kind in [LaunchMode::Print, LaunchMode::Interactive] {
+            for (saved, why, plan) in [
+                (Some("luna"), "OPENAI_API_KEY", false),
+                (Some("claude-unpriced-9"), "no price", false),
+                (Some("luna"), "does not list", true),
+                (None, "does not list", true),
+            ] {
+                let f = Fixture::new();
+                let mut p = f.process();
+                p.env.insert("TERM".into(), "xterm".into());
+                if let Some(model) = saved {
+                    fs::create_dir_all(&p.paths.fusor_dir).unwrap();
+                    fs::write(
+                        p.paths.fusor_dir.join("settings.json"),
+                        json!({"sidekick":{"model":model}}).to_string(),
+                    )
+                    .unwrap();
+                }
+                let mut io = Screen::new(unexpected_login);
+                let flags = args(&["--trust", "-p", "hello"]);
+                io.folder = first_run::unattended(&p, &flags).unwrap();
+                let run = prepare_access(
+                    p,
+                    &flags,
+                    kind,
+                    None,
+                    (kind == LaunchMode::Interactive).then_some(&mut io),
+                    |_, _, _, _| {
+                        Ok(scripted(
+                            if plan {
+                                signed_in()
+                            } else {
+                                Snapshot::missing()
+                            },
+                            false,
+                            &["other"],
+                        ))
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(io.questions.is_empty() && io.reads == 0);
+                assert_solo_launch(run, why).await;
+            }
+            let f = Fixture::new();
+            let mut p = f.process();
+            p.env.remove("ANTHROPIC_API_KEY");
+            p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let run = prepare_in(p, &args(&["--trust", "-p", "hi", "--model", "luna"]), kind)
+                .await
+                .unwrap();
+            assert_eq!(run.cfg.model.provider, ProviderId::OpenAi);
+            assert_solo_launch(run, "sidekick").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_repository_sidekick_flag_or_policy_needs_a_decision() {
+        for managed in [true, false] {
+            for (model, reason, plan) in [
+                ("luna", "no OpenAI key", false),
+                ("claude-unpriced-9", "no price row", false),
+                ("luna", "does not list", true),
+            ] {
+                let selection = || {
+                    scripted(
+                        if plan {
+                            signed_in()
+                        } else {
+                            Snapshot::missing()
+                        },
+                        false,
+                        &["other"],
+                    )
+                };
+                let f = Fixture::new();
+                let process = || {
+                    let mut p = f.process();
+                    p.env.insert("TERM".into(), "xterm".into());
+                    if managed {
+                        let dir = p.paths.home.join("managed");
+                        fs::create_dir_all(&dir).unwrap();
+                        fs::write(
+                            dir.join("managed-settings.json"),
+                            json!({"sidekick":{"model":model}}).to_string(),
+                        )
+                        .unwrap();
+                        p.paths.managed_dir = Some(dir);
+                    }
+                    p
+                };
+                let mut flags = args(&["--trust", "-p", "hi", "--model", "opus"]);
+                if !managed {
+                    flags.sidekick_model = Some(model.into());
+                }
+                assert_eq!(
+                    prepare_with(
+                        process(),
+                        &flags,
+                        LaunchMode::Print,
+                        None,
+                        None,
+                        |_, _, _, _| Ok(selection())
+                    )
+                    .await
+                    .err(),
+                    Some(exit::USAGE)
+                );
+                let mut io = Screen::new(unexpected_login);
+                io.answer = Some(0);
+                let p = process();
+                io.folder = first_run::unattended(&p, &flags).unwrap();
+                let run = prepare_access(
+                    p,
+                    &flags,
+                    LaunchMode::Interactive,
+                    None,
+                    Some(&mut io),
+                    |_, _, _, _| Ok(selection()),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(io.questions.len(), 1);
+                assert!(io.questions[0].text[0].contains(reason));
+                assert_eq!(run.sidekick.unwrap().model, "claude-haiku-5-5");
+                run.cancel.cancel();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_repository_explicit_default_without_a_pair_requires_a_choice() {
+        let f = Fixture::new();
+        let mut p = f.process();
+        p.env.remove("ANTHROPIC_API_KEY");
+        p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+        p.env.insert("TERM".into(), "xterm".into());
+        let flags = args(&["--trust", "--model", "luna", "--sidekick-model", "default"]);
+        let mut io = Screen::new(unexpected_login);
+        io.answer = Some(0);
+        io.folder = first_run::unattended(&p, &flags).unwrap();
+        let run = prepare_access(
+            p,
+            &flags,
+            LaunchMode::Interactive,
+            None,
+            Some(&mut io),
+            |_, _, _, _| Ok(scripted(Snapshot::missing(), true, &[])),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(io.questions.len(), 1);
+        assert!(io.questions[0].text[0].contains("no default sidekick"));
+        assert!(io.questions[0].rows[0].label.contains("Luna alone"));
+        assert_eq!(run.cfg.model.provider, ProviderId::OpenAi);
+        assert!(run.sidekick.is_none());
+        run.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn committed_repository_an_explicit_unusable_sidekick_asks_before_replacement() {
+        for (name, why) in [
+            ("fable", "cannot use alias"),
+            ("unknown:provider", "unknown provider"),
+            ("luna", "does not list"),
+        ] {
+            let f = Fixture::new();
+            let mut p = f.process();
+            p.env.insert("TERM".into(), "xterm".into());
+            if name == "fable" {
+                fs::create_dir_all(&p.paths.claude_dir).unwrap();
+                fs::write(
+                    p.paths.claude_dir.join("settings.json"),
+                    r#"{"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"my fable"}}"#,
+                )
+                .unwrap();
+            }
+            let mut io = Screen::new(unexpected_login);
+            io.answer = Some(0);
+            let flags = args(&["--trust", "--model", "opus", "--sidekick-model", name]);
+            io.folder = first_run::unattended(&p, &flags).unwrap();
+            let run = prepare_access(
+                p,
+                &flags,
+                LaunchMode::Interactive,
+                None,
+                Some(&mut io),
+                |_, _, _, _| Ok(scripted(signed_in(), false, &["other"])),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(io.questions.len(), 1);
+            assert!(
+                io.questions[0].text[0].contains(why),
+                "{:?}",
+                io.questions[0].text
+            );
+            assert_eq!(run.sidekick.unwrap().model, "claude-haiku-5-5");
+            run.cancel.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_chat_and_print_keep_a_runnable_lead() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            for (model, why) in [
+                ("openai:gpt-6-luna", "OPENAI_API_KEY"),
+                ("claude-unpriced-9", "no price"),
+                ("local:llama-3", "provider local"),
+                ("bogus", "bogus"),
+            ] {
+                let f = history_fixture("none");
+                let flags = args(&["--trust", "-p", "hello", "--sidekick-model", model]);
+                let run = prepare_in(f.process(), &flags, kind).await.unwrap();
+                assert_solo_launch(run, why).await;
+            }
+            let f = history_fixture("unborn");
+            let mut p = f.process();
+            p.env.remove("ANTHROPIC_API_KEY");
+            p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+            let flags = args(&["--trust", "-p", "hello", "--model", "luna"]);
+            let run = prepare_in(p, &flags, kind).await.unwrap();
+            assert_eq!(run.cfg.model.provider, ProviderId::OpenAi);
+            assert_solo_launch(run, "sidekick").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_refused_alias_disables_only_the_role_that_depends_on_it() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            let f = history_fixture("none");
+            let dir = f.process().paths.claude_dir;
+            fs::create_dir_all(&dir).unwrap();
+            let key = "ANTHROPIC_DEFAULT_FABLE_MODEL";
+            fs::write(
+                dir.join("settings.json"),
+                json!({"env":{key:"my fable"}}).to_string(),
+            )
+            .unwrap();
+            let flags = args(&[
+                "--trust",
+                "-p",
+                "hello",
+                "--model",
+                "sonnet",
+                "--sidekick-model",
+                "fable",
+            ]);
+            let run = prepare_in(f.process(), &flags, kind).await.unwrap();
+            assert_solo_launch(run, key).await;
+            let flags = args(&[
+                "--trust",
+                "-p",
+                "hello",
+                "--model",
+                "fable",
+                "--sidekick-model",
+                "fable",
+            ]);
+            assert_eq!(
+                prepare_in(f.process(), &flags, kind).await.err(),
+                Some(exit::USAGE)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_fallback_does_not_hide_a_broken_lead() {
+        for kind in [LaunchMode::Print, LaunchMode::Interactive] {
+            for lead in ["openai:gpt-6-luna", "claude-unpriced-9", "local:llama-3"] {
+                let f = history_fixture("none");
+                let flags = args(&[
+                    "--trust",
+                    "-p",
+                    "hello",
+                    "--model",
+                    lead,
+                    "--sidekick-model",
+                    "bogus",
+                ]);
+                assert_eq!(
+                    prepare_in(f.process(), &flags, kind).await.err(),
+                    Some(exit::USAGE)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_plan_omission_or_unavailable_client_never_spends_a_spare_key() {
+        for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+            for (listed, why) in [
+                ("other", "does not list"),
+                ("gpt-6-luna", "plan access is unavailable"),
+            ] {
+                let f = history_fixture("none");
+                let mut p = f.process();
+                p.env.insert("OPENAI_API_KEY".into(), SWITCH_KEY.into());
+                let flags = args(&["--trust", "-p", "hello", "--model", "opus"]);
+                let run = prepare_with(p, &flags, kind, None, None, |_, _, _, _| {
+                    Ok(scripted(signed_in(), true, &[listed]))
+                })
+                .await
+                .unwrap();
+                assert!(!run.providers.keyed.contains(&ProviderId::OpenAi));
+                assert_eq!(run.cfg.model.provider, ProviderId::Anthropic);
+                assert_solo_launch(run, why).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_only_chat_does_not_prompt_for_an_unavailable_sidekick() {
+        for (model, why) in [
+            ("openai:gpt-6-luna", "OPENAI_API_KEY"),
+            ("claude-unpriced-9", "no price"),
+        ] {
+            let f = history_fixture("unborn");
+            let mut p = f.process();
+            p.env.insert("TERM".into(), "xterm".into());
+            fs::create_dir_all(&p.paths.fusor_dir).unwrap();
+            fs::write(
+                p.paths.fusor_dir.join("settings.json"),
+                json!({"sidekick":{"model":model}}).to_string(),
+            )
+            .unwrap();
+            let mut io = Screen::new(unexpected_login);
+            io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+            let run = prepare_access(
+                p,
+                &args(&[]),
+                LaunchMode::Interactive,
+                None,
+                Some(&mut io),
+                |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(io.questions.is_empty() && io.reads == 0);
+            assert_solo_launch(run, why).await;
+        }
+    }
+
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    #[tokio::test]
+    async fn scout_only_chat_opens_after_key_entry_with_a_missing_scout_client() {
+        let f = history_fixture("unborn");
+        let mut p = f.process();
+        p.env.insert("TERM".into(), "xterm".into());
+        fs::create_dir_all(&p.paths.fusor_dir).unwrap();
+        fs::write(
+            p.paths.fusor_dir.join("settings.json"),
+            json!({
+                "lead": {"model": "openai:gpt-6-luna"},
+                "sidekick": {"model": "anthropic:claude-haiku-5-5"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = f.home.path().join("lead.json");
+        fs::write(&script, "[false,[]]").unwrap();
+        p.env
+            .insert("FUSOR_FAKE_PROVIDER".into(), script.display().to_string());
+        let mut io = Screen::new(unexpected_login);
+        io.folder = first_run::unattended(&p, &args(&["--trust"])).unwrap();
+        io.answer = Some(1);
+        let run = prepare_access(
+            p,
+            &args(&[]),
+            LaunchMode::Interactive,
+            None,
+            Some(&mut io),
+            |_, _, _, _| Ok(scripted(Snapshot::missing(), false, &[])),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((io.questions.len(), io.reads), (1, 1));
+        assert_eq!(run.cfg.model.provider, ProviderId::OpenAi);
+        assert_solo_launch(run, "anthropic").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_and_print_select_the_pair_on_trust_independently_of_git() {
+        for history in ["none", "unborn", "commit"] {
+            let f = history_fixture(history);
+            for kind in [LaunchMode::Interactive, LaunchMode::Print] {
+                for (flags, paired) in [
+                    (&["--trust"][..], true),
+                    (&["--trust", "--no-delegate"], false),
+                    (&["--trust", "--sidekick-model", "none"], false),
+                    (&["--no-trust"], false),
+                ] {
+                    let mut argv = flags.to_vec();
+                    if kind == LaunchMode::Print {
+                        argv.extend(["-p", "hello"]);
+                    }
+                    let mut p = f.process();
+                    let tasks = p.paths.tasks_dir.join("unused");
+                    p.paths.tasks_dir = tasks.clone();
+                    let copy_root = p.paths.fusor_dir.join("repos");
+                    let mut launch = prepare_in(p, &args(&argv), kind).await.unwrap();
+                    assert_eq!(launch.sup.is_some(), paired, "{history} {kind:?} {argv:?}");
+                    assert_eq!(launch.sidekick.is_some(), paired);
+                    assert_eq!(launch.deps.tools.get("Delegate").is_some(), paired);
+                    if paired {
+                        assert!(launch.role_lines.contains(if history == "commit" {
+                            "Your sidekick scouts in this folder. Edits use a private copy."
+                        } else {
+                            "This folder has no Git history. Your sidekick can scout and the lead can make edits."
+                        }));
+                    } else if flags == ["--no-trust"] {
+                        assert!(launch.first_run.notes.iter().any(|line| line == "The lead works alone because this session started without the folder's files."));
+                    }
+                    let fake = fake_lead(1);
+                    launch.deps.provider = fake.clone();
+                    let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+                    session.run("hello".into(), launch.cancel.clone()).await;
+                    let request = &fake.requests()[0];
+                    assert_eq!(request.tools.iter().any(|t| t.name == "Delegate"), paired);
+                    assert!(!tasks.exists() && !copy_root.exists());
+                    launch.cancel.cancel();
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "test-rig", debug_assertions))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scripted_chat_scout_reads_live_and_resumes_without_another_call() {
+        use fusor_protocol::StopReason;
+        let turn = |block: ContentBlock| {
+            Ok(ScriptedTurn {
+                stop: if matches!(block, ContentBlock::ToolUse { .. }) {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::EndTurn
+                },
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![block],
+                },
+                usage: Default::default(),
+            })
+        };
+        let text = |s: &str| ContentBlock::Text {
+            text: s.into(),
+            extra: Default::default(),
+        };
+        let tool = |name: &str, input| ContentBlock::ToolUse {
+            name: name.into(),
+            id: name.into(),
+            input,
+            extra: Default::default(),
+        };
+        for history in ["none", "unborn", "commit"] {
+            let f = history_fixture(history);
+            let script = f.home.path().join("script.json");
+            let blocks = vec![
+                tool("Read", json!({"file_path":"README.md"})),
+                tool(
+                    "Report",
+                    json!({
+                        "claimed_status":"done","open_questions":[],"notes":"read it",
+                        "findings":[{"path":"t1a1e1","start_line":1,"end_line":1,"quote":"hello"}]
+                    }),
+                ),
+            ];
+            fs::write(&script, serde_json::to_vec(&(false, blocks)).unwrap()).unwrap();
+            let process = || {
+                let mut p = f.process();
+                p.env
+                    .insert("FUSOR_FAKE_PROVIDER".into(), script.display().to_string());
+                p
+            };
+            let flags = args(&["--trust"]);
+            let kind = LaunchMode::Interactive;
+            let (id, store) = {
+                let mut launch = prepare_in(process(), &flags, kind).await.unwrap();
+                let fake = Arc::new(FakeProvider::new(vec![
+                    turn(tool(
+                        "Plan",
+                        json!({"action":"add", "text":"Read greetings"}),
+                    )),
+                    turn(tool(
+                        "Delegate",
+                        json!({"action":"start","step":"s1","brief":{
+                            "kind":"query","goal":"What is the greeting?","files":["README.md"],
+                            "constraints":[],"acceptance":[],"may_edit_tests":false,"capabilities":{},
+                            "budget":{"usd_cents":100,"wall_clock_s":60}
+                        }}),
+                    )),
+                    turn(text("waiting")),
+                    turn(text("done")),
+                ]));
+                launch.deps.provider = fake.clone();
+                let mut session = Session::new(launch.deps, launch.cfg).unwrap();
+                session.run("read".into(), launch.cancel.clone()).await;
+                let reqs = fake.requests();
+                assert!(reqs.len() >= 3, "{reqs:?}");
+                assert!(reqs.iter().all(|r| r.system == reqs[0].system));
+                let id = *session.id();
+                let journal = launch.store.read_journal(&id).unwrap();
+                assert!(journal.iter().any(|r| matches!(&r.entry, JournalEntry::TaskResult { result, .. } if result.base_sha.is_none())), "{journal:?}");
+                launch.cancel.cancel();
+                (id, launch.store)
+            };
+            wait_for_lead_lock(&store, &id).await;
+            fs::write(&script, "[false, []]").unwrap();
+            let launch = prepare_resuming(process(), &flags, kind, Some(id))
+                .await
+                .unwrap();
+            assert!(launch.sup.is_some());
+            assert_eq!(store.sessions().unwrap().sessions.len(), 2);
+            assert!(!process().paths.fusor_dir.join("repos").exists());
+            assert!(f.tasks.path().read_dir().unwrap().next().is_none());
+            launch.cancel.cancel();
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn interactive_launch_is_attended_and_needs_no_land() {
         let f = Fixture::new();
@@ -4336,28 +5129,28 @@ pub(crate) mod tests {
         assert_eq!(launch.delegation, "on");
         assert!(launch.sup.is_some());
         let journal = launch.store.read_journal(lead.id()).unwrap();
-        let init = journal
-            .iter()
-            .find_map(|r| match &r.entry {
-                JournalEntry::SessionInit { attended, land, .. } => Some((*attended, *land)),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(init, (true, LandMode::Attended));
+        assert!(journal.iter().any(
+            |r| matches!(&r.entry, JournalEntry::ScoutInit {root, ..} if root == &f.repo_path())
+        ));
+        assert!(
+            !journal
+                .iter()
+                .any(|r| matches!(r.entry, JournalEntry::SessionInit { .. }))
+        );
 
         let fake = fake_lead(1);
         launch.deps.provider = fake.clone();
         let mut session = Session::new(launch.deps, launch.cfg).unwrap();
         session.run("start".into(), launch.cancel).await;
         let delegation = &fake.requests()[0].system[1].text;
-        // Pin the exact bytes of delegation.md at 34ad35f without requiring git history.
+        // Pin the stable delegation block without requiring git history.
         let blob = launch
             .store
             .put_blob(session.lock(), delegation.as_bytes())
             .unwrap();
         assert_eq!(
             blob.sha256,
-            "ff24b6f8d160a9d530b4dedda26f9a1bb2361b1730e36db9a704de22798d8d88"
+            "ad5b5c9da4e8b393af05ded162c5478caae6a648e25150c2181eab606b3772a8"
         );
     }
 
@@ -5093,7 +5886,8 @@ pub(crate) mod tests {
         let own = paths.claude_dir.join("CLAUDE.md");
         fs::write(&own, format!("mine @{}", imported.display())).unwrap();
         fs::write(repo.join(".fusorignore"), "!*.pem\n").unwrap();
-        let started = "Started without this folder's files. The lead works alone here.";
+        let started =
+            "The lead works alone because this session started without the folder's files.";
         assert_eq!(
             first_notes(&f, &["--no-trust"], None).await,
             [
@@ -6047,12 +6841,18 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn print_launch_is_unchanged() {
+    async fn print_launch_holds_by_default_and_runs_unattended() {
         let f = Fixture::new();
-        // A delegating `-p` still needs `--land`, and checks it before anything else.
         let no_land = args(&["-p", "hi", "--trust"]);
-        let refused = prepare_in(f.process(), &no_land, LaunchMode::Print).await;
-        assert_eq!(refused.err(), Some(exit::USAGE));
+        let launch = prepare_in(f.process(), &no_land, LaunchMode::Print)
+            .await
+            .unwrap();
+        assert!(launch.sup.is_some());
+        assert!(
+            launch.deps.system.as_ref().unwrap()[1]
+                .text
+                .contains("--land hold")
+        );
         let argv = ["-p", "hi", "--land", "hold", "--no-delegate", "--trust"];
         let Ok(launch) = prepare_in(f.process(), &args(&argv), LaunchMode::Print).await else {
             panic!("the -p launch failed");

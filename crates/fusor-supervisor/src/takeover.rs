@@ -353,7 +353,7 @@ impl Supervisor {
             t.takeover_captures += 1;
             (
                 t.dir.clone(),
-                t.envelope.base_sha.clone(),
+                t.envelope.base_sha.clone().expect("edit takeover base"),
                 t.brief.clone(),
                 t.takeover_captures,
             )
@@ -363,8 +363,8 @@ impl Supervisor {
         let mut this_finish = Vec::new();
         let to_ref = format!("refs/fusor/capture/{}/{id}/takeover-{k}", self.session);
         let (h, user, work, b, caps) = (
-            self.harness.clone(),
-            self.user.clone(),
+            self.private().harness.clone(),
+            self.private().user.clone(),
             dir.join("work"),
             base.clone(),
             self.limits.capture,

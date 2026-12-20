@@ -647,11 +647,14 @@ fn attempt_of(records: &[LogRecord]) -> Option<(TaskId, u8)> {
     })
 }
 
-/// A lead may have recorded permission modes before its first `SessionInit`.
+/// A lead may have recorded permission modes before starting delegation.
 fn delegated(journal: &[JournalRecord]) -> bool {
-    journal
-        .iter()
-        .any(|r| matches!(r.entry, JournalEntry::SessionInit { .. }))
+    journal.iter().any(|r| {
+        matches!(
+            r.entry,
+            JournalEntry::SessionInit { .. } | JournalEntry::ScoutInit { .. }
+        )
+    })
 }
 
 /// Delegated plan steps over plan steps; `None` for a session that never delegated or has

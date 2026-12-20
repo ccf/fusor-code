@@ -54,6 +54,192 @@ fn colours() -> Palette {
     Palette::new(true, true, false, Color::Reset)
 }
 
+fn query_record(seq: u64, entry: JournalEntry) -> JournalRecord {
+    JournalRecord {
+        seq,
+        ts: Timestamp::now(),
+        schema: fusor_store::SCHEMA_VERSION,
+        entry,
+    }
+}
+
+fn query_claim(
+    seq: u64,
+    task: TaskId,
+    base_sha: Option<fusor_protocol::task::GitSha>,
+) -> JournalRecord {
+    use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope};
+    query_record(
+        seq,
+        JournalEntry::TaskClaimed {
+            task,
+            brief: brief(TaskKind::Query, "When?\x1b[2J\nspoof", &[]),
+            envelope: TaskEnvelope {
+                task_id: task,
+                base_sha,
+                plan_ref: PlanRef {
+                    step: StepId(1),
+                    version: 1,
+                },
+            },
+        },
+    )
+}
+
+fn query_move(seq: u64, from: TaskState, to: TaskState, event: &str) -> JournalRecord {
+    query_record(
+        seq,
+        JournalEntry::TaskMoved {
+            task: TaskId(1),
+            from,
+            to,
+            event: event.into(),
+            attempt: 0,
+            elapsed: None,
+        },
+    )
+}
+
+#[test]
+fn private_parked_and_interrupted_queries_are_not_running_scouts() {
+    use fusor_protocol::task::GitSha;
+    let base = GitSha::parse(&"a".repeat(40)).unwrap();
+    let first = [
+        query_claim(1, TaskId(1), Some(base.clone())),
+        query_claim(2, TaskId(2), None),
+    ];
+    let mut progress = crate::QueryProgress::default();
+    let notes = progress.print_lines(&first);
+    assert!(notes[0].contains("Private query") && notes[0].contains(base.as_str()));
+    assert!(notes.iter().all(|line| !line.contains(char::is_control)));
+    assert_eq!(progress.active(), 1);
+    let parked = query_record(
+        3,
+        JournalEntry::TaskMoved {
+            task: TaskId(2),
+            from: TaskState::Running,
+            to: TaskState::Parked,
+            event: "Park".into(),
+            attempt: 0,
+            elapsed: None,
+        },
+    );
+    assert_eq!(progress.print_lines(&[parked]), ["Scouts: 0"]);
+    assert_eq!(progress.active(), 0);
+    let unavailable = query_record(
+        4,
+        JournalEntry::CopyUnavailable {
+            reason: "Insufficient space.\nThe sidekick can still scout.".into(),
+        },
+    );
+    assert_eq!(
+        progress.print_lines(&[unavailable]),
+        ["Insufficient space.?The sidekick can still scout."]
+    );
+    // A resume of a journal truncated before the stop must not recreate a live scout.
+    let mut replay = crate::QueryProgress::default();
+    replay.restore(&first);
+    assert_eq!(replay.active(), 0);
+}
+
+#[test]
+fn provider_paused_scout_is_inactive_until_it_runs_again() {
+    use TaskState::{Parked, Queued, Running};
+    let claim = query_claim(1, TaskId(1), None);
+    let mut progress = crate::QueryProgress::default();
+    progress.print_lines(&[claim, query_move(2, Queued, Running, "SlotFree")]);
+    assert_eq!(progress.active(), 1);
+    assert_eq!(
+        progress.print_lines(&[query_move(3, Running, Running, "ProviderPause")]),
+        ["Scouts: 0"]
+    );
+    assert_eq!(progress.active(), 0);
+    assert!(
+        progress
+            .print_lines(&[query_move(4, Running, Parked, "RunLimit")])
+            .is_empty()
+    );
+    assert_eq!(
+        progress.print_lines(&[query_move(5, Parked, Running, "Restart")]),
+        ["Scouts: 1"]
+    );
+    assert_eq!(progress.active(), 1);
+}
+
+#[test]
+fn polling_a_scout_mid_delivery_waits_for_the_terminal_marker() {
+    use TaskState::{Cancelled, CitationCheck, Delivered, Running};
+    let task = TaskId(1);
+    let start = [
+        query_claim(1, task, None),
+        query_move(2, Running, CitationCheck, "ReportDone"),
+    ];
+    let report = |status: &str| {
+        let result = serde_json::from_value(json!({
+            "task_id": task, "base_sha": null, "plan_ref": {"step":"s1","version":1},
+            "status": status, "checks": {}, "flags": [],
+            "review": {"diffstat":[],"hunks":[],"omitted":[],"full":true,"sampled":false,"logs":{}},
+            "report": {"claimed_status":status,"open_questions":[],"notes":"","findings":[
+                {"path":"t1a1e1","start_line":1,"end_line":1,"quote":"verified quote"}
+            ]}
+        }))
+        .unwrap();
+        query_record(4, JournalEntry::TaskResult { task, result })
+    };
+    let checked = |withdrawn| {
+        query_record(
+            3,
+            JournalEntry::ScoutChecked {
+                task,
+                sources: vec![],
+                dropped: 1,
+                withdrawn,
+            },
+        )
+    };
+    let delivered = query_move(5, CitationCheck, Delivered, "CitationsChecked");
+    let mut progress = crate::QueryProgress::default();
+    progress.print_lines(&start);
+    let pending = [checked(false), report("done")];
+    assert!(progress.print_lines(&pending).is_empty());
+    let lines = progress
+        .print_lines(std::slice::from_ref(&delivered))
+        .join("\n");
+    assert!(
+        lines.contains("verified quote") && lines.contains("1 dropped"),
+        "{lines}"
+    );
+    for end in [
+        checked(true),
+        query_move(5, CitationCheck, Cancelled, "Cancel"),
+    ] {
+        let mut progress = crate::QueryProgress::default();
+        progress.print_lines(&start);
+        progress.print_lines(&pending);
+        let mut lines = progress.print_lines(&[end]);
+        lines.extend(progress.print_lines(std::slice::from_ref(&delivered)));
+        assert!(!lines.join("\n").contains("verified quote"), "{lines:?}");
+    }
+
+    // Older journals entered Delivered first. A blocked report can arrive at any time.
+    let mut old = crate::QueryProgress::default();
+    old.print_lines(&start);
+    old.print_lines(&[delivered]);
+    assert!(
+        old.print_lines(&pending)
+            .join("\n")
+            .contains("verified quote")
+    );
+    let mut blocked = crate::QueryProgress::default();
+    blocked.print_lines(&start[..1]);
+    assert!(
+        blocked
+            .print_lines(&[report("blocked")])
+            .join("\n")
+            .contains("verified quote")
+    );
+}
+
 pub(crate) fn row(id: u32, state: TaskState) -> TaskRow {
     TaskRow {
         id: TaskId(id),
@@ -1003,7 +1189,7 @@ pub(crate) async fn delegating_at(
     delegating_with(fx, lead, sidekick, sup_scanner, resume, |_| {}).await
 }
 
-async fn delegating_with(
+pub(crate) async fn delegating_with(
     fx: &Fx,
     lead: Arc<dyn Provider>,
     sidekick: Arc<dyn Provider>,
@@ -1070,8 +1256,8 @@ async fn delegating_with(
         attribution: Default::default(),
         store: fx.store.clone(),
         lead: lead_session.clone(),
-        harness: fx.harness.clone(),
-        user: fx.repo.clone(),
+        harness: Some(fx.harness.clone()),
+        user: Some(fx.repo.clone()),
         paths: ConfigPaths {
             home: fx.home.clone(),
             claude_dir: fx.home.join(".claude"),
@@ -1363,7 +1549,8 @@ fn summary_is_never_an_inbox_wait() {
             .map(|(event, seq)| LogRecord {
                 seq,
                 ts: (SystemTime::UNIX_EPOCH + Duration::from_secs(seq)).into(),
-                schema: fusor_store::SCHEMA_VERSION,
+                // Linked compaction records use schema 4, regardless of the store version.
+                schema: 4,
                 event,
             })
             .collect();
@@ -1607,6 +1794,8 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     c.pump_until(|c| panel_row(c, "t1").is_some_and(|r| r.contains("Running")))
         .await;
     let r = panel_row(&mut c, "t1").unwrap();
+    assert!(c.app.status_rows(80)[1].contains("Scouts: 1"));
+    assert!(has(&c.committed(), "Scout · t1"));
     for part in ["find the readme", "Sidekick: Haiku 5.5", "$"] {
         assert!(r.contains(part), "{part} in {r}");
     }
@@ -1621,10 +1810,102 @@ async fn delegated_task_gets_a_panel_row_that_follows_its_state() {
     })
     .await;
     // Ended, it stays until the next prompt, and goes then.
+    assert!(!c.app.status_line().contains("Scouts: 1"));
     c.send("thanks");
     c.idle().await;
     assert!(panel_row(&mut c, "t1").is_none(), "{}", c.screen());
     c.quit().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scout_shows_the_source_and_checked_quotes_again_on_resume() {
+    let fx = fixture();
+    fs::write(fx.user.join("live.log"), "ready at noon\nmore\n").unwrap();
+    let mut script = delegate(&brief(TaskKind::Query, "When is it ready?", &[]));
+    script.extend([end("looking"), end("answered")]);
+    let mut result = report("done");
+    result["findings"] = json!([
+        {"path":"t1a1e1","start_line":1,"end_line":1,"quote":"ready at noon"},
+        {"path":"t1a1e1","start_line":1,"end_line":1,"quote":"invented time"}
+    ]);
+    let side = Arc::new(HeldProvider::new(vec![
+        call("read", "Read", json!({"file_path":"live.log","limit":1})),
+        call("report", "Report", result),
+    ]));
+    let (launch, _) = delegating_with(
+        &fx,
+        Arc::new(FakeProvider::new(script)),
+        side.clone(),
+        None,
+        None,
+        |deps| {
+            deps.harness = None;
+            deps.user = None;
+        },
+    )
+    .await;
+    let mut c = chat(launch);
+    c.send("check the status");
+    c.pump_until(|c| !c.app.busy && has(&c.committed(), "looking"))
+        .await;
+    side.release();
+    side.wait_for(1).await;
+    fs::write(fx.user.join("live.log"), "ready later\n").unwrap();
+    side.release();
+    c.pump_until(|c| !c.app.busy && has(&c.committed(), "answered"))
+        .await;
+    let check = |lines: Vec<String>| {
+        // The absolute source path can wrap the flags across terminal rows.
+        let text = lines
+            .iter()
+            .map(|line| line.trim_start())
+            .collect::<String>();
+        for expected in [
+            "Scout · t1",
+            "When is it ready?",
+            "live.log",
+            "stale",
+            "incomplete",
+            "Checked",
+            "1 dropped",
+            "t1a1e1",
+            "ready at noon",
+        ] {
+            assert!(text.contains(expected), "{expected} missing in {text}");
+        }
+        assert_eq!(text.matches("ready at noon").count(), 1);
+        assert!(!text.contains("invented time"), "{text}");
+    };
+    check(c.committed());
+    let mut journal = fx.store.read_journal(&c.id).unwrap();
+    let date = journal
+        .iter()
+        .find_map(|r| {
+            matches!(r.entry, JournalEntry::TaskResult { .. }).then(|| r.ts.rfc3339_seconds())
+        })
+        .unwrap();
+    let mut withdrawal = journal.last().unwrap().clone();
+    withdrawal.entry = JournalEntry::ScoutChecked {
+        task: TaskId(1),
+        sources: vec![],
+        dropped: 1,
+        withdrawn: true,
+    };
+    journal.push(withdrawal);
+    let replay = crate::QueryProgress::default()
+        .print_lines(&journal)
+        .join("\n");
+    assert!(replay.contains("result withdrawn") && replay.contains("1 dropped"));
+    assert!(!replay.contains("ready at noon"));
+    assert!(replay.contains("Scouts: 1") && replay.contains("Scouts: 0"));
+    fs::remove_file(fx.user.join("live.log")).unwrap();
+    let mut resumed = reopen_chat(&fx, c).await;
+    resumed.poll_tasks();
+    resumed.draw().unwrap();
+    check(resumed.committed());
+    assert!(has(&resumed.committed(), &date));
+    resumed.quit().await;
+    assert!(!fx.tasks.exists());
 }
 
 #[cfg(debug_assertions)]
@@ -1671,6 +1952,11 @@ async fn stopped_sidekick(
 async fn a_task_stopped_on_the_plan_raises_the_row_through_the_poll() {
     let fx = fixture();
     let (mut c, _sup, lead) = stopped_sidekick(&fx, false).await;
+    assert!(
+        !c.app.status_line().contains("Scouts: 1"),
+        "{}",
+        c.app.status_line()
+    );
     lead.release();
     lead.release();
     c.pump_until(|c| has(&c.committed(), "I can carry on."))

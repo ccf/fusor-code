@@ -806,6 +806,46 @@ async fn resumed_chat_offers_and_applies_a_held_landing() {
     assert!(!pending.needs_you(), "the earlier hold was resolved");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scout_only_resume_lists_an_earlier_held_edit_without_offering_resolution() {
+    let mut fx = fixture();
+    // Eager setup in this fixture writes SessionInit and the real edit, merge
+    // and held landing records, without a ScoutInit, as pre-scout Fusor did.
+    let id = quit_with_held_landing(&fx).await;
+    let journal = fx.store.read_journal(&id).unwrap();
+    assert!(matches!(journal[0].entry, JournalEntry::SessionInit { .. }));
+    assert!(journal.iter().all(|r| r.schema <= 4));
+    fs::write(fx.fusor.join("store.json"), br#"{"schema":4}"#).unwrap();
+    fx.store = Arc::new(fusor_store::SessionStore::open(&fx.fusor).unwrap());
+    assert_eq!(fx.store.read_journal(&id).unwrap(), journal);
+    let fake = Arc::new(FakeProvider::default());
+    let (l, sup) =
+        crate::panel::tests::delegating_with(&fx, fake.clone(), fake, None, Some(id), |d| {
+            d.paths.tasks_dir = fx.tasks.with_file_name("elsewhere");
+            d.user = None;
+            d.harness = None;
+        })
+        .await;
+    assert!(sup.private_unavailable());
+    let mut c = chat(l);
+    c.draw().unwrap();
+    assert!(c.app.delegating);
+    c.poll_tasks();
+    let before = c.committed().len();
+    c.send("/land");
+    let lines = c.committed()[before..].join(" ");
+    assert!(lines.contains("landings (1)"), "{lines}");
+    assert!(lines.contains("L1 (t1) held: flagged"), "{lines}");
+    assert!(lines.contains("private copy"), "{lines}");
+    assert!(
+        !lines.contains("Tab") && !lines.contains("[a]pply"),
+        "{lines}"
+    );
+    assert!(c.app.landings.row().is_none());
+    assert_eq!(c.quit().await.code, 7);
+    assert_eq!(user_file(&fx, "done.txt"), None);
+}
+
 async fn resumed_without_supervisor(fx: &Fx) -> (Chat<TestBackend>, fusor_store::SessionId) {
     let id = quit_with_held_landing(fx).await;
     let lead = Arc::new(FakeProvider::new(vec![]));

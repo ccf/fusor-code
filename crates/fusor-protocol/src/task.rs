@@ -287,7 +287,9 @@ fn strip_titles(schema: &mut Value) {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEnvelope {
     pub task_id: TaskId,
-    pub base_sha: GitSha,
+    /// Present for edits and private queries. Live scouts cite observations instead.
+    #[serde(default)]
+    pub base_sha: Option<GitSha>,
     pub plan_ref: PlanRef,
 }
 
@@ -303,6 +305,7 @@ pub enum ClaimedStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct Finding {
+    /// An observation id for a live scout, a base-relative file path for a private query.
     pub path: PathBuf,
     pub start_line: u32,
     pub end_line: u32,
@@ -348,7 +351,9 @@ pub enum CheckOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskResult {
     pub task_id: TaskId,
-    pub base_sha: GitSha,
+    /// Present for edits and private queries. Live scouts cite observations instead.
+    #[serde(default)]
+    pub base_sha: Option<GitSha>,
     /// Edit only.
     pub head_sha: Option<GitSha>,
     pub plan_ref: PlanRef,

@@ -110,7 +110,7 @@ impl Supervisor {
 
 /// The original base and branch also govern landings after a restart.
 pub(super) fn original(
-    deps: &SupervisorDeps,
+    harness: &fusor_git::HarnessRepo,
     journal: &[JournalRecord],
 ) -> Result<(String, BranchState, GitSha, GitSha), SupervisorError> {
     let (integration_ref, branch, base) = journal
@@ -125,8 +125,7 @@ pub(super) fn original(
             _ => None,
         })
         .ok_or_else(|| SupervisorError::Resume("the journal has no session start".into()))?;
-    if deps
-        .harness
+    if harness
         .resolve(&integration_ref)
         .map_err(SupervisorError::Git)?
         .is_none()
@@ -135,8 +134,7 @@ pub(super) fn original(
             "the integration branch is missing".into(),
         ));
     }
-    let tree = deps
-        .harness
+    let tree = harness
         .resolve(&format!("{base}^{{tree}}"))
         .map_err(SupervisorError::Git)?
         .ok_or_else(|| SupervisorError::Resume(format!("missing session base {base}")))?;
@@ -150,21 +148,48 @@ impl Supervisor {
         self: &Arc<Self>,
         journal: &[JournalRecord],
     ) -> Result<(), SupervisorError> {
-        self.landings
-            .restore(journal)
-            .map_err(|e| SupervisorError::Resume(e.to_string()))?;
         let mut st = lock(&self.state);
-        // A snapshot may have been taken for a landing without a Snapshot record.
-        st.next_snapshot = self
-            .harness
-            .for_each_ref(&format!("refs/fusor/snapshot/{}/", self.session))
-            .map_err(SupervisorError::Git)?
+        if journal
             .iter()
-            .filter_map(|(name, _)| name.rsplit('/').next()?.parse::<u32>().ok())
-            .max()
-            .unwrap_or(1)
-            + 1;
+            .any(|r| matches!(r.entry, J::SessionInit { .. }))
+        {
+            self.landings
+                .restore(journal)
+                .map_err(|e| SupervisorError::Resume(e.to_string()))?;
+        }
+        if let Some(copy) = self.private.get() {
+            // A snapshot may have been taken for a landing without a Snapshot record.
+            st.next_snapshot = copy
+                .harness
+                .for_each_ref(&format!("refs/fusor/snapshot/{}/", self.session))
+                .map_err(SupervisorError::Git)?
+                .iter()
+                .filter_map(|(name, _)| name.rsplit('/').next()?.parse::<u32>().ok())
+                .max()
+                .unwrap_or(1)
+                + 1;
+        }
         let active = self.fold(&mut st, journal)?;
+        // Make the same repairs as a solo reopen. Fold each durable correction
+        // into the task panel and tell the lead before starting any drivers.
+        for entry in crate::reconcile::scout_repairs(journal) {
+            self.append(&mut st, &entry)
+                .map_err(|e| SupervisorError::Resume(e.message()))?;
+            match entry {
+                J::TaskMoved {
+                    task,
+                    from,
+                    to,
+                    event,
+                    attempt,
+                    ..
+                } => {
+                    moved(&mut st, task, from, to, &event, attempt);
+                }
+                J::ScoutChecked { task, .. } => self.notify_withdrawal(&mut st, task),
+                _ => unreachable!("only scout moves and withdrawals are repaired"),
+            }
+        }
         let mut drivers = Vec::new();
         let mut decisions = Vec::new();
         for id in active {
@@ -288,13 +313,20 @@ impl Supervisor {
                     commit,
                     synced_tree,
                     ..
-                } => st.synced = (commit.clone(), synced_tree.clone()),
+                } => st.synced = Some((commit.clone(), synced_tree.clone())),
                 J::GateRun { n, .. } => st.next_gate = st.next_gate.max(n + 1),
                 J::TaskClaimed {
                     task,
                     envelope,
                     brief,
                 } => {
+                    if envelope.base_sha.is_none()
+                        && brief.kind != fusor_protocol::task::TaskKind::Query
+                    {
+                        return Err(SupervisorError::Resume(format!(
+                            "missing private base for {task}"
+                        )));
+                    }
                     // Split writes the children's shares into their briefs and
                     // claims them all before the next move on the step.
                     let share = splitting
@@ -359,14 +391,12 @@ impl Supervisor {
                 J::TaskResult { task, result } => {
                     if let Some(t) = st.tasks.get_mut(task) {
                         t.delivered = true;
+                        t.finding_count = result.report.findings.len();
                         t.head.clone_from(&result.head_sha);
                         t.head_flags.clone_from(&result.flags);
                         t.flags.clone_from(&result.flags);
                         t.checks.clone_from(&result.checks);
-                        t.reviewed = result
-                            .head_sha
-                            .clone()
-                            .map(|head| (result.base_sha.clone(), head));
+                        t.reviewed = result.base_sha.clone().zip(result.head_sha.clone());
                     }
                 }
                 J::GateOverride { task, checks, .. } => {
@@ -492,7 +522,13 @@ impl Supervisor {
         for (&id, task) in &mut st.tasks {
             // Only reconcile can settle an intent or confirm that an orphan's
             // processes are gone. Leave all other live states as it found them.
-            if task.state.is_terminal() {
+            // Live commands are never replayed, even from a parked scout.
+            if task.state.is_terminal() || task.scout() {
+                continue;
+            }
+            if self.private.get().is_none() {
+                // Missing history must never start a private driver on a new base.
+                task.unreconciled = true;
                 continue;
             }
             let entering_queue = match task.state {
@@ -517,7 +553,7 @@ impl Supervisor {
             }
             let name = format!("{}/{id}", self.session);
             if let Some(&(identity, born)) = marks.get(name.as_str()) {
-                let mark = TaskMark::open(&self.root, &task.dir, &name, identity, born)
+                let mark = TaskMark::open(&self.private().root, &task.dir, &name, identity, born)
                     .map_err(SupervisorError::Io)?;
                 task.mark = mark.map(Arc::new);
             }
@@ -555,8 +591,11 @@ impl Supervisor {
             S::Queued | S::Setup => {
                 let dir = self.task_dir(id);
                 if !dir.is_dir()
-                    && let Err(e) =
-                        create_private_dir(&self.root, &self.session_dir, &id.to_string())
+                    && let Err(e) = create_private_dir(
+                        &self.private().root,
+                        &self.private().session_dir,
+                        &id.to_string(),
+                    )
                 {
                     if let Ok(state) = self.move_task(id, Event::Cancel) {
                         self.failure_event(id, state, "could not be set up", &e.to_string());

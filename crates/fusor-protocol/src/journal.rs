@@ -267,6 +267,22 @@ pub enum PlanAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JournalEntry {
+    /// A trusted session before it needs a private copy. SessionInit can follow later.
+    ScoutInit {
+        root: PathBuf,
+        policy_hashes: BTreeMap<PathBuf, String>,
+    },
+    /// Public details of a check. The redacted evidence itself belongs to the child session.
+    ScoutChecked {
+        task: TaskId,
+        sources: Vec<crate::evidence::Observation>,
+        dropped: usize,
+        withdrawn: bool,
+    },
+    /// A private operation failed its deferred checks. Scouting is unaffected.
+    CopyUnavailable {
+        reason: String,
+    },
     SessionInit {
         repo: PathBuf,
         harness_repo: PathBuf,

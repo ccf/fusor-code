@@ -1575,6 +1575,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                     lead.lock().clone(),
                     run.cancel.clone(),
                 );
+                // A paused private query resumes. Live observations must never be replayed.
                 let brief = json!({"kind":"query","goal":"Read README.md","files":["README.md"],
                     "constraints":[],"acceptance":[],"may_edit_tests":false,"capabilities":{},
                     "budget":{"usd_cents":100,"wall_clock_s":60}});
@@ -1582,7 +1583,7 @@ if [ "$1" = after ]; then echo fixed > README.md; fi
                     ("Plan", json!({"action":"add","text":"Read README.md"})),
                     (
                         "Delegate",
-                        json!({"action":"start","step":"s1","brief":brief}),
+                        json!({"action":"start","step":"s1","brief":brief,"private":true}),
                     ),
                 ] {
                     let out = run.deps.tools.get(name).unwrap().call(input, &ctx).await;

@@ -66,6 +66,20 @@ fn cmd(c: &str) -> ApprovalRequest {
     req("Bash", json!({"command": c}), Asker::Lead)
 }
 
+#[test]
+fn a_lead_ask_does_not_swallow_a_scouts_reason_for_the_same_command() {
+    let mut queue = ApprovalQueue::default();
+    let (first, _lead) = oneshot::channel();
+    let (second, _scout) = oneshot::channel();
+    queue.push(cmd("tail live.log"), first);
+    let mut scout = sidekick("tail live.log", 3);
+    scout.reason = "Live scout t3 in /repo. Ask before reading logs.".into();
+    queue.push(scout.clone(), second);
+    assert_eq!(queue.position(), Some((1, 2)));
+    queue.answer(Answer::Yes);
+    assert_eq!(queue.current().unwrap().reason, scout.reason);
+}
+
 #[tokio::test]
 async fn bash_ask_answered_yes_runs() {
     let e = env();

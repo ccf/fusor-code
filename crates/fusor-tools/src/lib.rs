@@ -20,6 +20,7 @@ pub mod cgroup;
 mod edit;
 mod env;
 pub mod envelope;
+mod evidence;
 mod glob;
 mod grep;
 pub mod guard;
@@ -42,6 +43,7 @@ pub(crate) use replace::replace_file;
 pub use cap::{Captured, cap_output};
 pub use edit::edit_strings;
 pub use env::{child_env, is_secret_name};
+pub use evidence::EvidenceBook;
 pub use preview::{MAX_FILE_BYTES, file_before};
 pub use process::{
     Exec, ExecOutcome, ExecSpec, LocalExec, ProcessGroups, log_cut_note, poll_input,
@@ -57,6 +59,9 @@ pub(crate) const CAP_CHARS: usize = 30_000;
 
 /// What every tool call can see and change.
 pub struct ToolCtx {
+    /// Set only for a live scout. Its registry and session use the same book.
+    evidence: Option<Arc<EvidenceBook>>,
+    scout_search: Option<Arc<fusor_policy::Policy>>,
     /// The working directory relative paths resolve against.
     pub cwd: Arc<Mutex<PathBuf>>,
     pub project_root: PathBuf,
@@ -132,6 +137,8 @@ impl ToolCtx {
         let canonical = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
         let (home, fusor_dir) = (canonical(home), canonical(fusor_dir));
         Self {
+            evidence: None,
+            scout_search: None,
             cwd: Arc::new(Mutex::new(project_root.clone())),
             project_root,
             store,
@@ -156,6 +163,16 @@ impl ToolCtx {
             takeover_roots: Arc::new(Mutex::new(Vec::new())),
             ignored: None,
         }
+    }
+
+    /// Attach the live scout's observation sink, if this registry has one.
+    pub fn with_registry(mut self, tools: &ToolRegistry) -> Self {
+        self.evidence = tools.evidence.clone();
+        self
+    }
+
+    pub fn is_scout(&self) -> bool {
+        self.evidence.is_some()
     }
 
     /// Glob and Grep skip every path `matcher` lists, and refuse a listed search root
@@ -351,9 +368,11 @@ impl ToolCtx {
         self.ignored.as_ref().is_some_and(|m| m.is_ignored(p))
     }
 
-    /// The session's `.fusorignore` matcher, if any.
-    pub(crate) fn ignored(&self) -> Option<&Arc<dyn fusor_policy::IgnoredPaths>> {
-        self.ignored.as_ref()
+    /// Refresh the recursive search check from this call's effective policy.
+    pub fn set_scout_search_policy(&mut self, policy: fusor_policy::Policy) {
+        self.ignored = policy.ignored.clone();
+        self.scout_search =
+            (!policy.deny.is_empty() || !policy.ask.is_empty()).then(|| Arc::new(policy));
     }
 
     /// The canonical search root for an optional `path`, or an error message.

@@ -26,7 +26,7 @@ use crate::env::child_env;
 use crate::process::{Running, alive};
 use crate::{Tool, ToolCtx, ToolOutput, lock, parse};
 
-/// The environment for `command` run from `cwd`: [`child_env`] of the parent, stripped as a
+/// Scouts always get the restricted environment. Other commands get [`child_env`], stripped as a
 /// sidekick's is (remote credentials kept only with `keepRemoteCredentials`, as for gate
 /// children) when the command may run in the tasks root (review D2), with `PWD` set to
 /// `cwd`.
@@ -37,6 +37,9 @@ fn command_env(
 ) -> std::collections::BTreeMap<String, String> {
     let parent = ctx.parent_env();
     let mut env = match ctx.tasks_dir() {
+        _ if ctx.is_scout() => {
+            crate::task_env::scout_env(&parent, &ctx.project_root, ctx.keep_remote())
+        }
         Some(tasks) if in_tasks_dir(command, cwd, &tasks, &parent) => {
             crate::task_env::stripped_env(&parent, ctx.keep_remote())
         }
@@ -438,7 +441,10 @@ const DRAIN: Duration = Duration::from_secs(1);
 /// Bytes read from the pipe at a time.
 const READ_BYTES: usize = 64 * 1024;
 
-pub(crate) struct Bash;
+#[derive(Default)]
+pub(crate) struct Bash {
+    pub(crate) git_object_reads: Vec<fusor_policy::Rule>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -453,6 +459,24 @@ struct Input {
 
 #[async_trait]
 impl Tool for Bash {
+    /// On legacy Git, an object read needs a separate permission for the
+    /// possible fetch. Keep the original Bash call in every decision. Its
+    /// deny rules still apply independently of this more specific diagnosis.
+    fn canonical(&self, input: &Value) -> Option<Vec<(&'static str, Value)>> {
+        if self.git_object_reads.is_empty() {
+            return None;
+        }
+        let commands = fusor_policy::split_commands(input.get("command")?.as_str()?).ok()?;
+        commands
+            .iter()
+            .any(|c| {
+                self.git_object_reads
+                    .iter()
+                    .any(|r| r.matches_command(c, fusor_policy::RuleKind::Deny))
+            })
+            .then(|| vec![("GitObjectRead", json!({})), ("Bash", input.clone())])
+    }
+
     fn name(&self) -> &'static str {
         "Bash"
     }
@@ -528,13 +552,109 @@ impl Tool for Bash {
                     if !out.content.is_empty() && !out.content.ends_with('\n') {
                         out.content.push('\n');
                     }
-                    out.content.push_str(&note);
+                    if ctx.is_scout() && out.pointer.is_none() {
+                        let room = ctx.cap_chars.saturating_sub(out.content.chars().count());
+                        out.content.push_str(crate::truncate_chars(&note, room));
+                    } else {
+                        out.content.push_str(&note);
+                    }
                 }
                 out
             }
             Err(e) => ToolOutput::error(format!("Bash: {e}")),
         }
     }
+}
+
+/// Resolve the per-worktree Git directory as in UserRepo discovery, without
+/// requiring a commit or reading any objects. The same guarded environment
+/// (including the filtered PATH and disabled hooks) applies to discovery,
+/// config lookup and the scout's command.
+async fn prepare_scout_git(
+    cwd: &Path,
+    env: &mut std::collections::BTreeMap<String, String>,
+    spill: &Path,
+) -> io::Result<Option<tempfile::TempDir>> {
+    use std::os::unix::ffi::OsStrExt;
+    if cwd.ancestors().all(|p| {
+        matches!(p.join(".git").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }) {
+        return Ok(None);
+    }
+    let git = || {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(cwd)
+            .env_clear()
+            .envs(&*env)
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        cmd
+    };
+    let out = git()
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .await?;
+    let dir = Path::new(std::ffi::OsStr::from_bytes(
+        out.stdout.strip_suffix(b"\n").unwrap_or_default(),
+    ));
+    if !out.status.success() || !dir.is_absolute() {
+        return Err(io::Error::other(
+            "cannot safely locate the worktree's Git index",
+        ));
+    }
+    // GIT_CONFIG redirects just 'git config', not the reader it guards.
+    let keys = git()
+        .env_remove("GIT_CONFIG")
+        .args([
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^diff\..+\.cachetextconv$",
+        ])
+        .output()
+        .await
+        .map_err(|e| io::Error::other(format!("cannot read Git textconv cache settings: {e}")))?;
+    match keys.status.code() {
+        Some(0) => crate::env::disable_textconv_cache(env, &keys.stdout)?,
+        Some(1) if keys.stdout.is_empty() && keys.stderr.is_empty() => {} // no matches
+        _ => return Err(io::Error::other("cannot read Git textconv cache settings")),
+    }
+    let index = dir.join("index");
+    let spill = spill.to_owned();
+    tokio::task::spawn_blocking(move || copy_index(&index, &spill)).await?
+}
+
+/// A Git refresh can write even with optional locks disabled. Only a missing
+/// index is harmless. Never fall back to the original on a failed copy.
+fn copy_index(index: &Path, spill: &Path) -> io::Result<Option<tempfile::TempDir>> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut source = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(index)
+    {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("the Git index is not a regular file"));
+    }
+    let dir = tempfile::Builder::new()
+        .prefix(fusor_store::SCOUT_INDEX_PREFIX)
+        .tempdir_in(spill)?;
+    let mut private = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.path().join("index"))?;
+    io::copy(&mut source, &mut private)?;
+    // Git rechecks same-size files whose timestamps are at least as new as
+    // the index ("racy clean"). A new timestamp here can hide a live edit.
+    private.set_modified(meta.modified()?)?;
+    Ok(Some(dir))
 }
 
 /// How the wait for a command ended.
@@ -571,17 +691,42 @@ async fn run(
     // A lead's command that may run in the tasks root during a takeover (Ruling S34).
     let enveloped = ctx.command_taken_over(command, &cwd);
 
+    let mut env = command_env(ctx, command, &cwd);
+    // The plan grammar allows Git only as a literal command name. Check
+    // each pipeline and list member, leaving ordinary reads free of Git I/O.
+    let uses_git = ctx.is_scout()
+        && fusor_policy::split_commands(command)
+            .map_err(|_| io::Error::other("cannot identify scout commands safely"))?
+            .iter()
+            .any(|c| c.argv.first().is_some_and(|name| name == "git"));
+    // Keep the private directory alive until the command group is gone. On
+    // cancellation its Drop also removes a lock left by a killed Git.
+    let index = if uses_git {
+        let spill = cwd_file.0.parent().expect("session spill file");
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return Ok(ToolOutput::error("command cancelled")),
+            _ = tokio::time::sleep_until(deadline) => return Ok(ToolOutput::error("command timed out preparing Git for the scout")),
+            index = prepare_scout_git(&cwd, &mut env, spill) => index?,
+        }
+    } else {
+        None
+    };
     let (reader, writer) = io::pipe()?;
     let mut cmd = Command::new("/bin/bash");
     cmd.arg("-c")
         .arg(script(command, &cwd_file.0))
         .current_dir(&cwd)
         .env_clear()
-        .envs(command_env(ctx, command, &cwd))
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(writer.try_clone()?)
         .stderr(writer)
         .kill_on_drop(true);
+    if let Some(dir) = &index {
+        cmd.env("GIT_INDEX_FILE", dir.path().join("index"))
+            .env("GIT_OPTIONAL_LOCKS", "0");
+    }
     // A new session: its process group id is the shell's pid, as with `process_group(0)`, and
     // it has no controlling terminal, so a read from /dev/tty fails at once instead of
     // stopping the command.
@@ -702,7 +847,29 @@ async fn run(
         }
     }
 
-    let mut out = if enveloped {
+    let mut out = if let Some(book) = &ctx.evidence {
+        captured.end_redaction()?;
+        let mut sample = crate::evidence::Sample::command(
+            command,
+            &cwd,
+            status.and_then(|s| s.code()),
+            captured.dropped(),
+        );
+        if end != End::Finished || left_running {
+            sample
+                .omissions
+                .push("command interrupted or processes stopped".into());
+        }
+        let out = crate::cap::cap_observed(
+            captured,
+            is_error,
+            crate::evidence::body_cap(ctx.cap_chars),
+            &ctx.store,
+            &ctx.lock,
+            Some(&mut sample),
+        );
+        book.record(ctx, sample, out)
+    } else if enveloped {
         crate::takeover::command_output(ctx, captured, is_error)
     } else {
         cap_output(captured, is_error, ctx.cap_chars, &ctx.store, &ctx.lock)

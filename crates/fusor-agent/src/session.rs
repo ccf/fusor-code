@@ -221,6 +221,9 @@ impl CreatedSession {
         let lock = store
             .lock_session(id)?
             .ok_or(StoreError::OpenElsewhere(*id))?;
+        if meta.parent.is_none() {
+            store.discard_child_scout_indexes(&lock)?;
+        }
         Ok(Self {
             id: *id,
             lock: Arc::new(lock),
@@ -684,6 +687,7 @@ impl Session {
             lock.clone(),
             CancellationToken::new(),
         )
+        .with_registry(&deps.tools)
         .with_groups(deps.groups.clone())
         .with_cap_chars(cfg.cap_chars)
         .with_stored(stored.clone());
@@ -2025,29 +2029,31 @@ impl Session {
         // The overlay is read at every call, so a grant or write root added since the last
         // call applies to this one.
         let policy = self.overlay.apply(&self.policy, self.task);
+        // Scouts retain the lead's veto (including dontAsk). Plan mode independently
+        // checks every command with both parsers, even when an allow rule matches.
+        let plan = self.ctx.is_scout().then(|| {
+            let mut plan = policy.clone();
+            plan.mode = fusor_policy::PermissionMode::Plan;
+            plan
+        });
+        let decide = |tool: &str, input: &Value| {
+            let call = ToolCall {
+                tool,
+                input,
+                cwd: &cwd,
+            };
+            strictest(plan.iter().chain([&policy]).map(|p| evaluate(p, &call)))
+        };
         let decision = match self.tools.get(name).and_then(|t| t.canonical(input)) {
             // Judged as the calls it stands for; the log keeps the call as made (Ruling P7).
-            Some(calls) => strictest(calls.iter().map(|(tool, input)| {
-                evaluate(
-                    &policy,
-                    &ToolCall {
-                        tool,
-                        input,
-                        cwd: &cwd,
-                    },
-                )
-            })),
-            None => evaluate(
-                &policy,
-                &ToolCall {
-                    tool: name,
-                    input,
-                    cwd: &cwd,
-                },
-            ),
+            Some(calls) => strictest(calls.iter().map(|(tool, input)| decide(tool, input))),
+            None if plan.is_some() && self.tools.get(name).is_none() => Decision::Deny {
+                reason: format!("{name} is unavailable to a live scout"),
+            },
+            None => decide(name, input),
         };
         self.log_call(id, name, input, decision.clone())?;
-        match decision {
+        match &decision {
             Decision::Allow => {}
             Decision::Deny { reason } => {
                 return Ok(Some(ToolOutput::error(format!(
@@ -2058,10 +2064,10 @@ impl Session {
                 let req = ApprovalRequest {
                     tool: name.to_owned(),
                     input: input.clone(),
-                    cwd,
-                    reason,
+                    cwd: cwd.clone(),
+                    reason: reason.clone(),
                     asker: self.asker(),
-                    class,
+                    class: *class,
                 };
                 let approver = self.approver.clone();
                 let answered = tokio::select! {
@@ -2106,7 +2112,21 @@ impl Session {
             .set_keep_remote(self.overlay.keep_remote_credentials());
         // During a takeover, the lead's reads from the tasks root arrive enveloped (Ruling
         // S34). Checked before the call, from the working directory it runs in.
-        self.ctx.set_takeover_roots(takeover_roots(&policy));
+        if let Some(mut plan) = plan {
+            if matches!(name, "Grep" | "Glob") {
+                if matches!(decision, Decision::Ask { .. }) {
+                    let root = ToolCall {
+                        tool: name,
+                        input,
+                        cwd: &cwd,
+                    };
+                    apply_search_approval(&mut plan, &root, &decision);
+                }
+                self.ctx.set_scout_search_policy(plan);
+            }
+        } else {
+            self.ctx.set_takeover_roots(takeover_roots(&policy));
+        }
         let envelopes = cfg!(debug_assertions) && self.envelopes(name, input);
         let out = tokio::select! {
             biased;
@@ -2338,6 +2358,12 @@ impl Session {
     }
 
     fn log(&self, ev: &LogEvent) -> Result<u64, StoreError> {
+        if self.ctx.is_scout()
+            && matches!(ev, LogEvent::ModelTurn { .. } | LogEvent::ToolCall { .. })
+        {
+            let logged = crate::scanning::redact_scout_log(&self.scanner, ev);
+            return self.store.append(&self.lock, &logged);
+        }
         self.store.append(&self.lock, ev)
     }
 
@@ -2396,6 +2422,24 @@ fn takeover_roots(policy: &Policy) -> Vec<PathBuf> {
         })
         .cloned()
         .collect()
+}
+
+/// A directory approval covers the ask that prompted it for this walk only.
+/// Probe each ask on the original root with the policy's own path and tool
+/// matching. Child-only rules must still get a chance to match, even when
+/// the approved rule came first. Leave non-rule asks (e.g. unresolved links)
+/// alone.
+fn apply_search_approval(plan: &mut Policy, root: &ToolCall<'_>, approved: &Decision) {
+    let mut probe = plan.clone();
+    probe.ask.clear();
+    if evaluate(&probe, root) != Decision::Allow {
+        return;
+    }
+    plan.ask.retain(|rule| {
+        probe.ask.clear();
+        probe.ask.push(rule.clone());
+        evaluate(&probe, root) != *approved
+    });
 }
 
 /// What the model gets for a `No` from `source`. "Do not retry" is said once.

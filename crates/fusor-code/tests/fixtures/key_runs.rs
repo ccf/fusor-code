@@ -1,4 +1,4 @@
-//! Byte captures of three API-key launches on fed16167. Expand the fixture for
+//! Byte captures of three API-key launches. Expand the fixture for
 //! this run's generated values. Never parse and re-encode a captured body.
 use crate::common::{Env, OPENAI_TEST_KEY};
 use sha2::{Digest, Sha256};
@@ -75,7 +75,7 @@ fn sha256(bytes: &[u8]) -> String {
 
 fn delegated(env: &Env) -> String {
     let fixture = include_str!("key-json.txt");
-    // All four requests carry the same 23 KB prefix. Pin every copy to the first.
+    // All four requests carry the same prefix. Pin every copy to the first.
     let (_, first) = fixture.split_once("--- anthropic ---\n").unwrap();
     let (prefix, _) = first.split_once(r#""messages":"#).unwrap();
     let managed = if cfg!(target_os = "macos") {
@@ -149,12 +149,8 @@ fn check_bytes(mut actual: &str, mut expected: &str) {
                 fusor_protocol::timestamp::parse_date(date).unwrap();
                 date
             }
-            "BASE" | "SNAPSHOT" | "NOTES" | "FINDINGS" => {
-                let n = if matches!(field, "BASE" | "SNAPSHOT") {
-                    40
-                } else {
-                    32
-                };
+            "BASE" | "NOTES" | "FINDINGS" => {
+                let n = if field == "BASE" { 40 } else { 32 };
                 let hex = &actual[..n];
                 assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
                 hex

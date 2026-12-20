@@ -66,6 +66,74 @@ pub fn stripped_env(
     env
 }
 
+/// The scout shares the person's working directory and caches, but has the
+/// same credential restrictions as a sidekick in a private checkout. Commands
+/// classified by name must not be replaced by a shell function, a project
+/// executable, or a preprocessor supplied by ripgrep configuration.
+pub fn scout_env(
+    parent: &BTreeMap<String, String>,
+    project_root: &Path,
+    keep_remote: bool,
+) -> BTreeMap<String, String> {
+    let mut env = stripped_env(parent, keep_remote);
+    let root = project_root.canonicalize().ok();
+    let safe = |entry: &str| {
+        let path = Path::new(entry);
+        // Check both spellings: a project link to an external path is
+        // project-controlled, as is a path that links into the project.
+        path.is_absolute()
+            && !path.starts_with(project_root)
+            && root.as_ref().is_some_and(|root| {
+                !path.starts_with(root)
+                    && path
+                        .canonicalize()
+                        .is_ok_and(|real| !real.starts_with(root))
+            })
+    };
+    env.retain(|name, value| match name.as_str() {
+        n if n.starts_with("BASH_FUNC_") => false,
+        "RIPGREP_CONFIG_PATH" | "GIT_EXTERNAL_DIFF" | "GIT_EXEC_PATH" | "GIT_SSH_COMMAND" => false,
+        // Git must use the same repository as the scout's index lookup.
+        "GIT_DIR"
+        | "GIT_INDEX_FILE"
+        | "GIT_COMMON_DIR"
+        | "GIT_WORK_TREE"
+        | "GIT_OBJECT_DIRECTORY"
+        | "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+        | "GIT_CEILING_DIRECTORIES"
+        | "GIT_DISCOVERY_ACROSS_FILESYSTEM" => false,
+        // Drop the entire override if any entry can select project code.
+        "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" => safe(value),
+        "LD_PRELOAD" => value.split([':', ' ']).all(safe),
+        "LD_LIBRARY_PATH" => value.split([':', ';']).all(safe),
+        n if n.starts_with("DYLD_") => value.split(':').all(safe),
+        _ => true,
+    });
+    let path = scout_path(
+        env.get("PATH").map(String::as_str).unwrap_or_default(),
+        safe,
+    );
+    env.insert("PATH".into(), path);
+    env.insert("GIT_PAGER".into(), "cat".into());
+    env.insert("PAGER".into(), "cat".into());
+    crate::env::guard_scout_git(&mut env);
+    env
+}
+
+fn scout_path(path: &str, safe: impl Fn(&str) -> bool) -> String {
+    let mut dirs: Vec<_> = path.split(':').filter(|entry| safe(entry)).collect();
+    // An empty PATH (even just a missing component) searches the current
+    // directory. Fall back to system commands, or a non-directory.
+    if dirs.is_empty() {
+        dirs.extend(["/usr/bin", "/bin"].into_iter().filter(|entry| safe(entry)));
+    }
+    if dirs.is_empty() {
+        "/dev/null".into()
+    } else {
+        dirs.join(":")
+    }
+}
+
 /// Package-manager cache variables, each pointed at `<run dir>/cache/<tool>`. npm reads its
 /// `npm_config_*` variables case-insensitively, so every other spelling is removed.
 const TOOL_CACHES: [(&str, &str); 3] = [

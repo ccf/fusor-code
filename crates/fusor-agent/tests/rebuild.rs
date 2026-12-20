@@ -337,7 +337,7 @@ fn legacy_and_linked_compactions_share_a_log() {
     fs::write(&path, &old).unwrap();
 
     let store = SessionStore::open(tmp.path()).unwrap();
-    assert_eq!(fs::read(marker).unwrap(), br#"{"schema":4}"#);
+    assert_eq!(fs::read(marker).unwrap(), br#"{"schema":5}"#);
     assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
     assert_eq!(fs::read(blob).unwrap(), prefix);
     let legacy = rebuild_requests(&store, &id).unwrap();

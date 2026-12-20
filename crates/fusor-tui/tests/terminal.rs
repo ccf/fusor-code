@@ -268,7 +268,7 @@ fn a_sidekick_runs_below_the_status_rows_and_leaves_on_the_next_prompt() {
     let lead = vec![
         json!({"type":"tool_use", "id":"p1", "name":"Plan", "input":{"action":"add","text":"check"}}),
         json!({"type":"tool_use", "id":"d1", "name":"Delegate", "input":{
-            "action":"start", "step":"s1", "brief":{
+            "action":"start", "step":"s1", "private":true, "brief":{
                 "kind":"query", "goal":"check make", "files":[], "constraints":[],
                 "acceptance":[], "may_edit_tests":false, "capabilities":{},
                 "budget":{"usd_cents":100, "wall_clock_s":600}
@@ -326,6 +326,92 @@ fn a_sidekick_runs_below_the_status_rows_and_leaves_on_the_next_prompt() {
     assert!(screen.trim_end().ends_with(mode), "{screen}");
     assert!(!screen.contains("Sidekick: Haiku 5.5"), "{screen}");
     rig.quit();
+}
+
+#[test]
+fn a_live_scout_asks_in_place_and_shows_its_checked_evidence_with_or_without_git() {
+    for repo in ["folder", "unborn", "commit"] {
+        let home = Rig::home(
+            false,
+            vec![
+                json!({"type":"tool_use","id":"file","name":"Read","input":{"file_path":"live.log"}}),
+                json!({"type":"tool_use","id":"report","name":"Report","input":{
+                    "claimed_status":"done","open_questions":[],"notes":"done","findings":[
+                        {"path":"t1a1e1","start_line":1,"end_line":1,"quote":"release at noon"},
+                        {"path":"t1a1e1","start_line":1,"end_line":1,"quote":"fabricated"}
+                    ]
+                }}),
+            ],
+        );
+        let project = home.path().join("project");
+        match repo {
+            "folder" => fs::remove_dir_all(project.join(".git")).unwrap(),
+            "commit" => trust::commit(&home),
+            _ => {}
+        }
+        fs::write(project.join("live.log"), "release at noon\n").unwrap();
+        fs::write(
+            home.path().join(".fusor/settings.json"),
+            r#"{"launchBanner":"off","permissions":{"ask":["Read"]}}"#,
+        )
+        .unwrap();
+        let lead = vec![
+            json!({"type":"tool_use","id":"plan","name":"Plan","input":{"action":"add","text":"check"}}),
+            json!({"type":"tool_use","id":"ask","name":"Delegate","input":{
+                "action":"start","step":"s1","brief":{
+                    "kind":"query","goal":"When is the release?","files":[],"constraints":[],
+                    "acceptance":[],"may_edit_tests":false,"capabilities":{},
+                    "budget":{"usd_cents":100,"wall_clock_s":600}
+                }
+            }}),
+            reply("checking now"),
+            reply("check complete"),
+        ];
+        let script = home.path().join("lead.json");
+        fs::write(&script, serde_json::to_vec(&(false, lead)).unwrap()).unwrap();
+        let mut rig = Rig::bare(
+            home.clone(),
+            &project,
+            &["--trust"],
+            &[
+                ("ANTHROPIC_API_KEY", "sk-ant-test-key"),
+                ("FUSOR_FAKE_PROVIDER_OPENAI", script.to_str().unwrap()),
+            ],
+            READY,
+        );
+        rig.see(if repo == "commit" {
+            "Your sidekick scouts in this folder."
+        } else {
+            "Your sidekick can scout"
+        });
+        rig.send("/model openai:gpt-6-luna\r");
+        rig.see("enter change");
+        rig.send("\r");
+        rig.see(ASKED);
+        rig.send("check the release\r");
+        for part in [
+            "Scouts: 1",
+            "Waiting for your answer",
+            "When is the release?",
+            "Allow Read?",
+            "live.log",
+            "Live scout",
+            "checking now",
+        ] {
+            rig.see(part);
+        }
+        rig.send("y");
+        rig.see("check complete");
+        rig.see("Checked");
+        rig.see("release at noon");
+        rig.see("1 dropped");
+        rig.see(READY);
+        assert!(!rig.screen().contains("Scouts: 1"));
+        assert!(!rig.output.contains("fabricated"));
+        rig.quit();
+        assert!(!home.path().join(".local/state/fusor/tasks").exists());
+        assert!(!home.path().join(".fusor/repos").exists());
+    }
 }
 
 #[test]

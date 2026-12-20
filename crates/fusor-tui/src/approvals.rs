@@ -27,7 +27,7 @@ pub struct Withdrawn {
 }
 
 /// The pending approval requests, oldest first. A request equal to a pending one (same tool,
-/// input and working directory) joins it, and one answer goes to every asker that waits on
+/// input, working directory and reason) joins it, and one answer goes to every asker that waits on
 /// it. A request nobody waits on any more is withdrawn.
 #[derive(Default)]
 pub struct ApprovalQueue {
@@ -162,7 +162,9 @@ pub fn quiet_long_enough(last_key: Option<Instant>, now: Instant) -> bool {
 
 /// Whether two requests ask the same thing, so one answer serves both.
 fn same(a: &ApprovalRequest, b: &ApprovalRequest) -> bool {
-    a.tool == b.tool && a.input == b.input && a.cwd == b.cwd
+    // A live scout can be asking about exactly the same path or command as
+    // the lead. Keep the scout's reason and identity visible in its own ask.
+    a.tool == b.tool && a.input == b.input && a.cwd == b.cwd && a.reason == b.reason
 }
 
 /// The scope "Yes, don't ask again" grants for `req`, or `None` where it is not offered: it is

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
 use globset::{GlobBuilder, GlobMatcher};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::sinks::Lossy;
+use grep_searcher::sinks::Bytes;
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -106,19 +106,39 @@ impl Tool for Grep {
         } else {
             CAP_CHARS
         };
+        let source = ctx.evidence.as_ref().map(|book| {
+            (
+                book,
+                format!("Grep {} in {}", input.pattern, root.display()),
+            )
+        });
         let job = Job {
+            scanner: source.as_ref().map(|_| {
+                ctx.scanner()
+                    .cloned()
+                    .unwrap_or_else(fusor_secrets::Scanner::empty)
+            }),
             input,
+            ignored: ctx.search_exclusions("Grep", &root),
             root,
             home: ctx.home.clone(),
             fusor_dir: ctx.fusor_dir.clone(),
-            ignored: ctx.ignored().cloned(),
             cancel: ctx.cancel.clone(),
             cap,
         };
         // The walk and search block, so they run off the async workers.
         match tokio::task::spawn_blocking(move || grep(&job, HEAP_LIMIT)).await {
             Ok(Ok(found)) if enveloped => found.enveloped(ctx, cap),
-            Ok(Ok(found)) => ToolOutput::ok(found.plain()),
+            Ok(Ok(found)) => {
+                if let Some((book, source)) = source {
+                    let mut notes = error_note(&found.errors, found.note_room);
+                    if found.cut {
+                        notes.push_str("[search output cut]");
+                    }
+                    return book.search(ctx, source, &found.matches, notes);
+                }
+                ToolOutput::ok(found.plain())
+            }
             Ok(Err(e)) => ToolOutput::error(format!("Grep: {e}")),
             Err(e) => ToolOutput::error(format!("Grep: the search failed: {e}")),
         }
@@ -127,6 +147,7 @@ impl Tool for Grep {
 
 /// One search, owning what it needs to run on a blocking thread.
 struct Job {
+    scanner: Option<fusor_secrets::Scanner>,
     input: Input,
     /// The canonical file or directory searched.
     root: PathBuf,
@@ -142,7 +163,7 @@ struct Job {
 /// What a search found: the matching entries, whether they were cut at the cap, and the
 /// files that could not be read.
 struct Found {
-    matches: String,
+    matches: Vec<u8>,
     cut: bool,
     errors: Vec<String>,
     /// The characters the error lines may take.
@@ -152,7 +173,7 @@ struct Found {
 impl Found {
     /// The output as one text: the entries, then the notes (M0's form).
     fn plain(self) -> String {
-        let mut out = self.matches;
+        let mut out = String::from_utf8_lossy(&self.matches).into_owned();
         if out.is_empty() && !self.cut {
             out.push_str("No files found\n");
         }
@@ -190,7 +211,9 @@ impl Found {
                 }
             ));
         }
-        takeover::wrap(ctx, takeover::FILE, &(self.matches + &lines), &notes, false)
+        let mut text = String::from_utf8_lossy(&self.matches).into_owned();
+        text.push_str(&lines);
+        takeover::wrap(ctx, takeover::FILE, &text, &notes, false)
     }
 }
 
@@ -216,6 +239,9 @@ fn grep(job: &Job, heap_limit: usize) -> Result<Found, String> {
         None => None,
     };
     let mut searcher = SearcherBuilder::new()
+        // A scout must see the original bytes. Automatic BOM decoding
+        // can replace malformed UTF-16 before even a byte sink sees it.
+        .bom_sniffing(job.scanner.is_none())
         .line_number(true)
         .multi_line(input.multiline)
         .binary_detection(BinaryDetection::quit(0))
@@ -239,7 +265,7 @@ fn grep(job: &Job, heap_limit: usize) -> Result<Found, String> {
     );
     files.sort();
     let note_room = NOTE_ROOM.min(job.cap / 4);
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut chars = 0;
     let mut errors = Vec::new();
     let mut cut = false;
@@ -253,8 +279,14 @@ fn grep(job: &Job, heap_limit: usize) -> Result<Found, String> {
             continue;
         }
         let budget = job.cap - note_room - chars;
-        let (entry, full) = match search(&mut searcher, &matcher, &file, input.output_mode, budget)
-        {
+        let (entry, full) = match search(
+            &mut searcher,
+            &matcher,
+            &file,
+            input.output_mode,
+            budget,
+            job.scanner.as_ref(),
+        ) {
             Ok(Some(e)) => e,
             Ok(None) => continue,
             Err(e) => {
@@ -262,8 +294,8 @@ fn grep(job: &Job, heap_limit: usize) -> Result<Found, String> {
                 continue;
             }
         };
-        chars += entry.chars().count();
-        out.push_str(&entry);
+        chars += String::from_utf8_lossy(&entry).chars().count();
+        out.extend_from_slice(&entry);
         if !full {
             cut = true;
             break;
@@ -332,49 +364,84 @@ fn search(
     file: &Path,
     mode: Mode,
     budget: usize,
-) -> std::io::Result<Option<(String, bool)>> {
-    let name = file.to_string_lossy();
-    let mut lines = String::new();
+    scanner: Option<&fusor_secrets::Scanner>,
+) -> std::io::Result<Option<(Vec<u8>, bool)>> {
+    let name = file.as_os_str().as_encoded_bytes();
+    let name_chars = file.to_string_lossy().chars().count();
+    let mut lines = Vec::new();
     let mut used = 0;
     let mut full = true;
     let mut count = 0u64;
-    searcher.search_path(
-        matcher,
-        file,
-        Lossy(|n, text| {
-            count += 1;
-            match mode {
-                Mode::FilesWithMatches => return Ok(false),
-                Mode::Count => {}
-                Mode::Content => {
-                    for (i, line) in text.lines().enumerate() {
-                        let line = truncate_chars(line, MAX_LINE_CHARS);
-                        let entry = format!("{name}:{}:{line}\n", n + i as u64);
-                        let len = entry.chars().count();
-                        if used + len > budget {
-                            full = false;
-                            return Ok(false);
-                        }
-                        used += len;
-                        lines.push_str(&entry);
+    let sink = Bytes(|n, text: &[u8]| {
+        count += 1;
+        match mode {
+            Mode::FilesWithMatches => return Ok(false),
+            Mode::Count => {}
+            Mode::Content => {
+                for (i, line) in text.split_inclusive(|&b| b == b'\n').enumerate() {
+                    let line = line
+                        .strip_suffix(b"\r\n")
+                        .or_else(|| line.strip_suffix(b"\n"))
+                        .unwrap_or(line);
+                    let (line, chars) = line_prefix(line);
+                    let number = format!(":{}:", n + i as u64);
+                    let len = name_chars + number.len() + chars + 1;
+                    if used + len > budget {
+                        full = false;
+                        return Ok(false);
                     }
+                    used += len;
+                    lines.extend_from_slice(name);
+                    lines.extend_from_slice(number.as_bytes());
+                    lines.extend_from_slice(line);
+                    lines.push(b'\n');
                 }
             }
-            Ok(true)
-        }),
-    )?;
+        }
+        Ok(true)
+    });
+    if let Some(scanner) = scanner {
+        // Scan from the beginning so a selected line in a multi-line secret
+        // cannot slip through with its header outside the search output.
+        let input = crate::read_stored::Redacting::new(std::fs::File::open(file)?, scanner);
+        searcher.search_reader(matcher, input, sink)?;
+    } else {
+        searcher.search_path(matcher, file, sink)?;
+    }
     if count == 0 {
         return Ok(None);
     }
-    let entry = match mode {
-        Mode::FilesWithMatches => format!("{name}\n"),
-        Mode::Count => format!("{name}:{count}\n"),
+    let suffix = match mode {
+        Mode::FilesWithMatches => "\n".to_owned(),
+        Mode::Count => format!(":{count}\n"),
         Mode::Content => return Ok(Some((lines, full))),
     };
-    if entry.chars().count() > budget {
-        return Ok(Some((String::new(), false)));
+    if name_chars + suffix.len() > budget {
+        return Ok(Some((Vec::new(), false)));
     }
-    Ok(Some((entry, true)))
+    lines.extend_from_slice(name);
+    lines.extend_from_slice(suffix.as_bytes());
+    Ok(Some((lines, true)))
+}
+
+/// The original bytes of the first MAX_LINE_CHARS displayed characters.
+/// Each invalid sequence will become one replacement character, but the
+/// evidence recorder needs the bytes to distinguish it from a literal one.
+fn line_prefix(line: &[u8]) -> (&[u8], usize) {
+    let (mut bytes, mut chars) = (0, 0);
+    for chunk in line.utf8_chunks() {
+        let valid = truncate_chars(chunk.valid(), MAX_LINE_CHARS - chars);
+        bytes += valid.len();
+        chars += valid.chars().count();
+        if chars == MAX_LINE_CHARS {
+            break;
+        }
+        if !chunk.invalid().is_empty() {
+            bytes += chunk.invalid().len();
+            chars += 1;
+        }
+    }
+    (&line[..bytes], chars)
 }
 
 #[cfg(test)]
@@ -383,6 +450,7 @@ mod tests {
 
     fn job(root: PathBuf, input: Value) -> Job {
         Job {
+            scanner: None,
             input: serde_json::from_value(input).unwrap(),
             home: root.join("home"),
             fusor_dir: root.join("fusor"),

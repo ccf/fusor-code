@@ -168,7 +168,6 @@ fn an_unpriced_folder_model_names_the_model_and_the_personal_fallback() {
 
 #[test]
 fn a_fallback_hides_secrets_and_never_resolves_an_inactive_sidekick() {
-    // The fixture has no commits, so only the lead can run.
     let env = Env::malicious();
     let file = env.repo_path().join(".fusor/settings.json");
     let mut settings = json(&fs::read(&file).unwrap());
@@ -178,7 +177,7 @@ fn a_fallback_hides_secrets_and_never_resolves_an_inactive_sidekick() {
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
     let out = env
         .fusor()
-        .args(["-p", PROMPT, "--land", "hold", "--trust"])
+        .args(["-p", PROMPT, "--no-delegate", "--trust"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -663,7 +662,7 @@ fn a_folder_sidekick_can_supply_the_missing_role_or_explain_why_it_cannot() {
     let folder = r#"{"sidekick":{"model":"openai:gpt-6-luna"}}"#;
     let env = Env::git(&[(".fusor/settings.json", folder)]);
     let reply = common::openai_end_turn("hello", common::openai_usage(10, 0, 5, 0));
-    env.script_openai(vec![reply.into()]);
+    env.script_openai(vec![reply.clone().into(), reply.into()]);
     let run = || {
         env.fusor()
             .env_remove("ANTHROPIC_API_KEY")
@@ -691,15 +690,15 @@ fn a_folder_sidekick_can_supply_the_missing_role_or_explain_why_it_cannot() {
         json!({"model":"openai:gpt-unpriced"}),
     );
     let out = run();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     let refused = "gpt-unpriced from .fusor/settings.json has no price";
     assert_eq!(stderr.matches(refused).count(), 1, "{stderr}");
     let error = stderr
-        .find("the keys present give no default sidekick. Name one with --sidekick-model")
-        .expect("the error");
+        .find("no default sidekick is available")
+        .expect("the lead works alone");
     assert!(stderr.find(refused).unwrap() < error, "{stderr}");
-    assert_eq!(env.openai_requests().len(), 1);
+    assert_eq!(env.openai_requests().len(), 2);
 }
 
 #[test]
@@ -1247,7 +1246,8 @@ fn folder_with_rule() -> Env {
     env
 }
 
-const WITHOUT: &str = "fusor: running without this folder's files; the lead works alone";
+const WITHOUT: &str =
+    "fusor: The lead works alone because this session started without the folder's files.";
 
 #[test]
 fn no_trust_runs_with_no_folder_setting_or_instruction_and_no_sidekick() {
@@ -1953,7 +1953,7 @@ fn a_fusor_home_others_can_write_is_said_at_every_launch_and_stops_none() {
         for (args, code) in [
             (&trusted[..], 0),
             (&trusted[..3], 3),
-            (&trusted[..2], 2),
+            (&trusted[..2], 3),
             (&["-p", PROMPT, "--continue"], 2),
         ] {
             let (got, err) = run(args);

@@ -74,7 +74,7 @@ async fn run_query(h: &H, b: &TaskBrief, script: Vec<Value>) -> String {
         .collect();
     h.router.sidekick("t1", turns);
     let s = h.add_step("look something up").await;
-    let out = h.start(&s, b).await;
+    let out = h.private_query(&s, b).await;
     assert!(!out.is_error, "{}", out.content);
     let ev = h.next_events().await.expect("a result event");
     assert_eq!(ev.len(), 1, "{ev:?}");
@@ -299,7 +299,7 @@ async fn a_query_brief_is_admitted_and_one_with_acceptance_is_refused() {
         "t1",
         vec![call("r1", "Report", report_with("done", vec![]))],
     );
-    let out = h.start(&s, &query_brief()).await;
+    let out = h.private_query(&s, &query_brief()).await;
     assert!(!out.is_error, "{}", out.content);
     let ev = h.next_events().await.unwrap();
     assert!(ev[0].text.contains("state=\"delivered\""), "{ev:?}");
@@ -420,7 +420,7 @@ async fn a_query_whose_clock_ends_captures_nothing() {
             .expect("the fake clock does not wait");
     });
     let s = h.add_step("look").await;
-    assert!(!h.start(&s, &query_brief()).await.is_error);
+    assert!(!h.private_query(&s, &query_brief()).await.is_error);
     let ev = h.next_events().await.unwrap();
     assert!(
         header(&ev[0].text).contains("status=\"over_budget\""),
@@ -466,7 +466,7 @@ async fn a_retract_during_the_citation_check_delivers_nothing() {
         )],
     );
     let s = h.add_step("look").await;
-    assert!(!h.start(&s, &query_brief()).await.is_error);
+    assert!(!h.private_query(&s, &query_brief()).await.is_error);
     recv(in_rx).await;
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::CitationCheck));
     let out = h
@@ -518,7 +518,7 @@ async fn a_supersede_during_the_citation_check_still_delivers() {
         )],
     );
     let s = h.add_step("look").await;
-    assert!(!h.start(&s, &query_brief()).await.is_error);
+    assert!(!h.private_query(&s, &query_brief()).await.is_error);
     recv(in_rx).await;
     let out = h
         .tool(
@@ -571,7 +571,7 @@ async fn a_retract_after_the_move_to_delivered_delivers_nothing() {
         )],
     );
     let s = h.add_step("look").await;
-    assert!(!h.start(&s, &query_brief()).await.is_error);
+    assert!(!h.private_query(&s, &query_brief()).await.is_error);
     recv(in_rx).await;
     // The task is Delivered, so the retract cannot cancel it.
     assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Delivered));

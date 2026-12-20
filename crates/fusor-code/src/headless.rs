@@ -1,6 +1,5 @@
-//! `fusor -p`: one unattended lead session. When the repo allows it, the lead delegates to
-//! sidekicks through the supervisor, and the run ends with the end-of-run landing (Rulings
-//! 34, 43 and 77); otherwise, or with `--no-delegate`, it is M0's lead.
+//! `fusor -p`: one unattended lead session. A trusted folder can have a live scout.
+//! Only delegated edits need an end-of-run landing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -17,9 +16,9 @@ use fusor_agent::{
 };
 use fusor_config::{ConfigPaths, MergedSettings, Scope, Setting, StdFs, TrustState};
 use fusor_git::fusorignore::SessionIgnore;
-use fusor_git::{BorrowerFactory, CheckoutFactory, GitError, HarnessRepo, TasksRoot, UserRepo};
+use fusor_git::{BorrowerFactory, CheckoutFactory, HarnessRepo, TasksRoot, UserRepo};
 use fusor_policy::{PermissionMode, Policy, PolicyOverlay};
-use fusor_protocol::journal::{HoldReason, LandMode, PlanCause};
+use fusor_protocol::journal::{HoldReason, JournalEntry, LandMode, PlanCause};
 use fusor_protocol::{
     AgentRole, CacheIntent, Effort, ModelRef, ProviderId, SessionMeta, Timestamp,
 };
@@ -36,8 +35,8 @@ use fusor_supervisor::profile::{self, LevelName, Profile};
 use fusor_supervisor::queue::QueueDeps;
 use fusor_supervisor::reconcile::{self, ReconcileReport};
 use fusor_supervisor::{
-    Limits, PREPARING_COPY, ReloadPolicy, RunEnd, RunReport, SidekickConfig, Supervisor,
-    SupervisorDeps, SupervisorError,
+    Limits, ReloadPolicy, RunEnd, RunReport, SidekickConfig, Supervisor, SupervisorDeps,
+    SupervisorError,
 };
 use fusor_tools::envelope::Nonces;
 use fusor_tools::{LocalExec, StoredBlobs, ToolRegistry};
@@ -75,6 +74,17 @@ pub(crate) struct Models {
     pub(crate) label: Option<&'static str>,
     pub(crate) lead_source: ModelSource,
     pub(crate) sidekick_source: ModelSource,
+    /// The reason an optional live scout could not join this launch.
+    pub(crate) scout_failure: Option<String>,
+}
+
+impl Models {
+    pub(crate) fn without_scout(&mut self, reason: String) {
+        self.sidekick = None;
+        self.label = None;
+        self.sidekick_source = ModelSource::Unavailable;
+        self.scout_failure = Some(reason);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -342,6 +352,7 @@ impl ModelChoices<'_> {
             sidekick: None,
             label: None,
             sidekick_source: ModelSource::Default,
+            scout_failure: None,
         };
         if delegate {
             self.add_sidekick(&mut models, check, skipped)?;
@@ -510,8 +521,8 @@ pub struct RunArgs {
     /// it is not given and stdin is not a terminal.
     #[arg(short = 'p', long = "print", value_name = "PROMPT", num_args = 0..=1)]
     pub print: Option<Option<String>>,
-    /// Where delegated work lands in `-p` mode. After final gates, `in-place` writes it
-    /// into the working tree and `hold` keeps it for `fusor land apply`.
+    /// Where delegated edits land in `-p` mode. After final checks, `in-place` writes them
+    /// into the working tree and `hold` (the default) keeps them for `fusor land apply`.
     #[arg(long, value_enum)]
     pub(crate) land: Option<Land>,
     /// Run the lead alone. It edits the working tree directly and needs no `--land`.
@@ -850,55 +861,45 @@ impl Delegation {
     }
 }
 
-/// Starts delegation for the repo `user` (as [`UserRepo::discover`] found it), or falls back
-/// from it (Ruling 77): a repo that cannot be found or is refused, a harness repo that
-/// cannot be made (Ruling 91) and a first snapshot that fails (Ruling 85) each turn
-/// delegation off. A misplaced tasks root is not a fallback: it exits 2 naming the setting
-/// (Ruling 76). Before the lead session is created, reconcile settles the sessions a crash
-/// left and finishes their merge queues (Task 19).
-pub(crate) async fn start_delegation(
-    d: &DelegationIn,
-    user: Result<UserRepo, GitError>,
-    limits: Limits,
-) -> Result<Delegation, u8> {
-    let user = match user {
-        Ok(u) => u,
-        Err(e) => return Ok(Delegation::off(e, None)),
-    };
-    let tasks = d.paths.check_tasks_dir(user.root()).map_err(|e| {
-        eprintln!("fusor: {e}");
-        exit::USAGE
-    })?;
-    let copy = d
-        .paths
+/// Recovery may use existing task storage but must not initialise it for a
+/// session that only scouts or a person resuming with the lead alone.
+pub(crate) fn has_private_storage(paths: &ConfigPaths, user: &UserRepo) -> bool {
+    paths
         .fusor_dir
         .join("repos")
-        .join(format!("{}.git", user.repo_hash()));
-    if !copy.exists() {
-        eprintln!("{PREPARING_COPY}");
+        .join(format!("{}.git", user.repo_hash()))
+        .is_dir()
+        && paths.tasks_dir.is_dir()
+}
+
+/// Open only an existing copy for recovery. A fresh plan or live query never
+/// needs to make a repository or tasks directory.
+async fn recovery_queue(
+    d: &DelegationIn,
+    user: &UserRepo,
+    limits: &Limits,
+) -> Result<Option<QueueDeps>, String> {
+    if !has_private_storage(&d.paths, user) {
+        return Ok(None);
     }
-    let (fusor_dir, u) = (d.paths.fusor_dir.clone(), user.clone());
-    let made =
-        tokio::task::spawn_blocking(move || HarnessRepo::open_or_create(&fusor_dir, &u)).await;
-    let harness = match made {
-        Ok(Ok(h)) => Arc::new(h),
-        Ok(Err(e)) => {
-            return Ok(Delegation::off(
-                format_args!("the harness repo cannot be made: {e}"),
-                None,
-            ));
-        }
-        Err(e) => {
-            return Ok(Delegation::off(
-                format_args!("the harness repo cannot be made: {e}"),
-                None,
-            ));
-        }
-    };
-    let root = TasksRoot::open(&tasks).map_err(|e| {
-        eprintln!("fusor: the tasks root {}: {e}", tasks.display());
-        exit::FAILED
-    })?;
+    let tasks = d
+        .paths
+        .preview_tasks_dir(user.root())
+        .map_err(|e| e.to_string())?;
+    let root = TasksRoot::open(&tasks).map_err(|e| e.to_string())?;
+    // A different, valid tasks root may exist without this session's private
+    // directory. Do not create a substitute or restart tasks against it.
+    if let Some(id) = d.resume
+        && fusor_git::task_fs::read_dir_names(&root, &root.path().join(id.to_string())).is_err()
+    {
+        return Ok(None);
+    }
+    let (dir, repo) = (d.paths.fusor_dir.clone(), user.clone());
+    let harness = tokio::task::spawn_blocking(move || HarnessRepo::open_or_create(&dir, &repo))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(Arc::new)
+        .map_err(|e| e.to_string())?;
     let queue = QueueDeps {
         store: d.store.clone(),
         harness: harness.clone(),
@@ -914,7 +915,32 @@ pub(crate) async fn start_delegation(
         scanner: d.scanner.clone(),
         gate_reap_for_tests: None,
     };
-    let mut reconciled = reconcile::run(&d.store, &d.paths, &user, Some(&queue)).await;
+    Ok(Some(queue))
+}
+
+/// A session starts with the plan, spending limits and journal. Only private
+/// work needs the optional repository. Recovery runs before taking the lead lock.
+pub(crate) async fn start_delegation(
+    d: &DelegationIn,
+    mut user: Option<UserRepo>,
+    limits: Limits,
+) -> Result<Delegation, u8> {
+    let mut reconciled = ReconcileReport::default();
+    let mut harness = None;
+    if let Some(repo) = &user {
+        match recovery_queue(d, repo, &limits).await {
+            Ok(Some(queue)) => {
+                reconciled = reconcile::run(&d.store, &d.paths, repo, Some(&queue)).await;
+                harness = Some(queue.harness);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let why = d.scanner.redact(&e).text;
+                let safe = fusor_tui::shown_safely(&why.replace(['\n', '\t'], " "));
+                eprintln!("fusor: could not recover earlier private tasks. {safe}");
+            }
+        }
+    }
     let mut base_policy = d.policy.clone();
     let (lead, reconciled, journal) = match d.resume {
         // Read the settled journal under the lead's lock. Reconcile may just have
@@ -969,6 +995,17 @@ pub(crate) async fn start_delegation(
             (lead, None, Vec::new())
         }
     };
+    // An interrupted edit cannot restart without its original integration history
+    // and a recovery pass. Never pass a previous session's copy to a fresh plan.
+    if !journal
+        .iter()
+        .any(|r| matches!(r.entry, JournalEntry::SessionInit { .. }))
+    {
+        harness = None;
+    } else if harness.is_none() {
+        // Preserve the plan and dated observations, with private work disabled.
+        user = None;
+    }
     let approver = d.approver.clone();
     let nonces = Arc::new(Nonces::default());
     let stored = Arc::new(StoredBlobs::default());
@@ -1008,7 +1045,7 @@ pub(crate) async fn start_delegation(
         scanner: d.scanner.clone(),
         fusorignore: d.fusorignore.clone(),
     };
-    // A lead may already have mode changes but still need its first snapshot.
+    // A lead may already have mode changes but no supervisor.
     let delegated = reconcile::has_supervisor_records(&journal);
     let started = if delegated {
         Supervisor::resume(deps, &journal).await
@@ -1035,14 +1072,6 @@ pub(crate) async fn start_delegation(
             }),
             reconciled,
         }),
-        Err(SupervisorError::Snapshot(e)) => Ok(Delegation {
-            reconciled,
-            ..Delegation::off(format_args!("the first snapshot failed: {e}"), Some(lead))
-        }),
-        Err(SupervisorError::TasksDir(e)) => {
-            eprintln!("fusor: {e}");
-            Err(exit::USAGE)
-        }
         // A rule that landed after the launch's first build stops the launch as one that
         // landed before it does: nothing is delegated, resumed or run under it.
         Err(SupervisorError::Policy(reason)) if reason == first_run::GAINED_RULE => {
@@ -1058,10 +1087,12 @@ pub(crate) async fn start_delegation(
                 Some(lead),
             )
         }),
-        Err(e) => {
-            eprintln!("fusor: delegation could not start: {e}");
-            Err(exit::FAILED)
-        }
+        // The lead already owns its session lock. Keep that session, even if
+        // the supervisor could not start. Never retry on a different account.
+        Err(e) => Ok(Delegation {
+            reconciled,
+            ..Delegation::off(d.scanner.redact(&e.to_string()).text, Some(lead))
+        }),
     }
 }
 
@@ -1197,9 +1228,16 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
         }
     };
     let id = *session.id();
-    let tail = (format == OutputFormat::StreamJson).then(|| {
+    let stream = format == OutputFormat::StreamJson;
+    let tail = (stream || sup.is_some()).then(|| {
         let stop = CancellationToken::new();
-        let task = tokio::spawn(tail_log(store.log_path(&id), stop.clone()));
+        let task = tokio::spawn(tail_log(
+            store.clone(),
+            id,
+            stream,
+            sup.is_some(),
+            stop.clone(),
+        ));
         (task, stop)
     });
 
@@ -1506,17 +1544,37 @@ async fn on_signals(
     }
 }
 
-/// Prints each log record as one JSON line as it is written, until `stop`, then prints
-/// whatever is left. It follows the file by byte offset and prints only complete lines,
-/// each a committed record, exactly as written. The file IO runs off the async workers.
-async fn tail_log(path: PathBuf, stop: CancellationToken) {
+/// Follow complete records until `stop`, then drain both files. Only stream-json writes
+/// the lead log to stdout. Scout progress always goes to stderr.
+async fn tail_log(
+    store: Arc<SessionStore>,
+    id: SessionId,
+    stream: bool,
+    scouts: bool,
+    stop: CancellationToken,
+) {
     let mut offset = 0;
+    let mut journal = 0;
+    let mut progress = fusor_tui::QueryProgress::default();
     loop {
         let last = stop.is_cancelled();
-        let p = path.clone();
-        if let Ok(Ok(next)) = tokio::task::spawn_blocking(move || print_new_lines(&p, offset)).await
+        let store = store.clone();
+        if let Ok((log, records)) = tokio::task::spawn_blocking(move || {
+            let log = stream.then(|| print_new_lines(&store.log_path(&id), offset));
+            let records = scouts.then(|| store.read_journal_from(&id, journal));
+            (log, records)
+        })
+        .await
         {
-            offset = next;
+            if let Some(Ok(next)) = log {
+                offset = next;
+            }
+            if let Some(Ok((records, next))) = records {
+                journal = next;
+                for line in progress.print_lines(&records) {
+                    eprintln!("fusor: {line}");
+                }
+            }
         }
         if last {
             return;
@@ -2519,7 +2577,7 @@ mod tests {
         let (id, lock) = input.store.create_session(&input.meta).unwrap();
         drop(lock);
         input.resume = Some(id);
-        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).ok();
         let d = start_delegation(&input, user, Limits::default())
             .await
             .unwrap();
@@ -2546,12 +2604,41 @@ mod tests {
             .unwrap();
         drop(lock);
         input.resume = Some(id);
-        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).ok();
         let d = start_delegation(&input, user, Limits::default())
             .await
             .unwrap();
         assert!(d.on.is_none(), "{}", d.status);
         assert!(d.status.contains("no session start"), "{}", d.status);
+    }
+
+    /// A pre-scout session has only the private SessionInit and integration tip.
+    fn legacy_session(d: &DelegationIn, user: &UserRepo) -> SessionId {
+        let lead = CreatedSession::lead(&d.store, d.meta.clone()).unwrap();
+        let id = *lead.id();
+        let root = d.paths.check_tasks_dir(user.root()).unwrap();
+        std::fs::create_dir(root.join(id.to_string())).unwrap();
+        let h = HarnessRepo::open_or_create(&d.paths.fusor_dir, user).unwrap();
+        let integration_ref = format!("refs/fusor/integration/{id}");
+        let base = user.head().unwrap();
+        h.update_ref(&integration_ref, &base, None).unwrap();
+        d.store
+            .journal_append(
+                lead.lock(),
+                &fusor_protocol::journal::JournalEntry::SessionInit {
+                    repo: user.root().into(),
+                    harness_repo: h.path().into(),
+                    integration_ref,
+                    base,
+                    branch: user.branch().unwrap(),
+                    attended: d.attended,
+                    land: d.land,
+                    approve_exec_config: false,
+                    policy_hashes: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        id
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2561,15 +2648,10 @@ mod tests {
         let fx = Fixture::new();
         let mut input = fx.input();
         // A session that delegated, then quit without ending its run.
-        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
-        let first = start_delegation(&input, user, Limits::default())
-            .await
-            .unwrap();
-        let id = *first.lead.as_ref().unwrap().id();
-        let tools = first.tools().specs().len();
-        drop(first);
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).ok();
+        let id = legacy_session(&input, &user.unwrap());
         input.resume = Some(id);
-        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).ok();
         let d = start_delegation(&input, user, Limits::default())
             .await
             .unwrap();
@@ -2580,7 +2662,7 @@ mod tests {
             reconciled.session(&id.to_string()).is_some(),
             "{reconciled:?}"
         );
-        assert_eq!(d.tools().specs().len(), tools);
+        assert!(d.tools().get("Delegate").is_some());
         let journal = input.store.read_journal(&id).unwrap();
         assert_eq!(
             journal
@@ -2592,16 +2674,97 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_changed_tasks_directory_keeps_legacy_landings_visible_but_read_only() {
+        use fusor_protocol::journal::{LandingId, LandingKind};
+        use fusor_protocol::task::TaskId;
+        use fusor_supervisor::landing::{LandingError, LandingState, Resolution, Resolver};
+
+        for existing in [true, false] {
+            let fx = Fixture::new();
+            let mut input = fx.input();
+            let repo = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).unwrap();
+            input.land = LandMode::Hold;
+            let id = legacy_session(&input, &repo);
+            let landing = LandingId(1);
+            let lock = input.store.lock_session(&id).unwrap().unwrap();
+            for entry in [
+                JournalEntry::LandingQueued {
+                    landing,
+                    kind: LandingKind::Final {
+                        tip: repo.head().unwrap(),
+                        tasks: vec![TaskId(1)],
+                    },
+                },
+                JournalEntry::LandingHeld {
+                    landing,
+                    reason: HoldReason::Requested,
+                    stage_kept: None,
+                },
+            ] {
+                input.store.journal_append(&lock, &entry).unwrap();
+            }
+            drop(lock);
+            input.resume = Some(id);
+            input.attended = true;
+            input.land = LandMode::Attended;
+            input.paths.tasks_dir = fx.paths.tasks_dir.with_file_name("different-tasks");
+            if existing {
+                std::fs::create_dir(&input.paths.tasks_dir).unwrap();
+            }
+            let run = start_delegation(&input, Some(repo), Limits::default())
+                .await
+                .unwrap();
+            let sup = run.on.unwrap().sup;
+            assert!(sup.private_unavailable());
+            assert_eq!(sup.run_report().held, [landing]);
+            assert!(sup.run_report().needs_you());
+            assert_eq!(
+                sup.landings().list()[0].state,
+                LandingState::Held(HoldReason::Requested)
+            );
+            let before = input.store.read_journal(&id).unwrap();
+            for (action, by) in [
+                (Resolution::Apply, Resolver::User),
+                (Resolution::Revert, Resolver::User),
+                (Resolution::Apply, Resolver::Lead),
+            ] {
+                let result = sup.landings().resolve(landing, action, by).await;
+                assert!(
+                    matches!(result, Err(LandingError::Refused(ref why)) if why.contains("private copy")),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(input.store.read_journal(&id).unwrap(), before);
+            assert_eq!(input.paths.tasks_dir.exists(), existing);
+            assert!(!input.paths.tasks_dir.join(id.to_string()).exists());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_private_copy_keeps_live_questions_on_resume_without_recreating_it() {
+        let fx = Fixture::new();
+        let mut input = fx.input();
+        let repo = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).unwrap();
+        let id = legacy_session(&input, &repo);
+        let copies = input.paths.fusor_dir.join("repos");
+        std::fs::remove_dir_all(&copies).unwrap();
+        std::fs::remove_dir_all(&input.paths.tasks_dir).unwrap();
+        input.resume = Some(id);
+        let d = start_delegation(&input, Some(repo), Limits::default())
+            .await
+            .unwrap();
+        assert!(d.tools().get("Delegate").is_some(), "{}", d.status);
+        assert!(d.on.as_ref().unwrap().sup.private_unavailable());
+        assert!(!copies.exists() && !input.paths.tasks_dir.exists());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reconcile_error_resumes_without_delegation() {
         let fx = Fixture::new();
         let mut input = fx.input();
-        let user = || UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
-        let first = start_delegation(&input, user(), Limits::default())
-            .await
-            .unwrap();
-        let id = *first.lead.as_ref().unwrap().id();
-        drop(first);
+        let user = || UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).ok();
+        let id = legacy_session(&input, &user().unwrap());
 
         // A file in place of the gate logs directory blocks reconcile's cleanup.
         let gates = fx.paths.tasks_dir.join(id.to_string()).join(".gates");
@@ -2637,8 +2800,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn scout_only_start_failure_keeps_the_created_lead_in_chat_and_print() {
+        for attended in [true, false] {
+            let fx = Fixture::new();
+            let mut input = fx.input();
+            input.attended = attended;
+            // The lead has its own client, but the supervisor cannot find the other one.
+            input.sidekick.model = ModelRef {
+                provider: ProviderId::OpenAi,
+                model: fusor_provider::pairing::SIDEKICK.into(),
+            };
+            let d = start_delegation(&input, None, Limits::default())
+                .await
+                .unwrap();
+            assert!(d.on.is_none() && d.tools().get("Delegate").is_none());
+            assert!(
+                d.status.starts_with("off: ") && d.status.contains("openai"),
+                "{}",
+                d.status
+            );
+            let lead = d.lead.unwrap();
+            assert_eq!(input.store.sessions().unwrap().sessions.len(), 1);
+            assert!(input.store.read_journal(lead.id()).unwrap().is_empty());
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn falls_back_without_delegation_when_the_first_snapshot_fails() {
+    async fn scouting_starts_even_when_the_first_snapshot_would_fail() {
         let fx = Fixture::new();
         // Untracked bytes past the capture cap: the first snapshot is refused (Ruling 85).
         std::fs::write(fx.repo.join("big.bin"), vec![b'x'; 8192]).unwrap();
@@ -2647,20 +2836,13 @@ mod tests {
             ..Limits::default()
         };
         limits.capture.total_streamed = 1024;
-        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+        let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).ok();
         let d = start_delegation(&fx.input(), user, limits).await.unwrap();
-        assert!(d.on.is_none());
-        assert!(d.status.starts_with("off: "), "{}", d.status);
-        assert!(d.status.contains("1024-byte total cap"), "{}", d.status);
-        let names: Vec<String> = d.tools().specs().into_iter().map(|s| s.name).collect();
-        let m0: Vec<String> = ToolRegistry::m0_default()
-            .specs()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        assert_eq!(names, m0);
-        // The lead session was made before the snapshot, and the M0 path runs in it.
-        assert!(d.lead.is_some());
+        assert!(d.on.is_some());
+        assert_eq!(d.status, "on");
+        assert!(d.tools().get("Delegate").is_some());
+        assert!(!fx.paths.fusor_dir.join("repos").exists());
+        assert!(!fx.paths.tasks_dir.exists());
     }
 
     #[test]
@@ -2992,7 +3174,7 @@ mod tests {
             input.reload = reload;
             input.accepted = Some(accepted.clone());
             fs::write(fx.repo.join(PROJECT), ALLOW).unwrap();
-            let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+            let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).ok();
             let stopped = start_delegation(&input, user, Limits::default()).await;
             assert_eq!(stopped.err(), Some(exit::USAGE));
             // The launch says its one line. The line a session is told is not said: no
@@ -3016,7 +3198,7 @@ mod tests {
             input.policy = reload().unwrap();
             input.reload = reload.clone();
             input.accepted = Some(accepted);
-            let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home));
+            let user = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).ok();
             let d = start_delegation(&input, user, Limits::default())
                 .await
                 .unwrap();
@@ -3140,7 +3322,7 @@ mod tests {
         };
         assert_eq!(
             output::parked_line(&r).as_deref(),
-            Some("parked for you: t2; their task directories are kept")
+            Some("parked for you: t2 · any private copies are kept")
         );
         let only_paused = RunReport {
             parked: vec![TaskId(3)],

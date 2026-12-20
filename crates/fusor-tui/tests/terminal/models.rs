@@ -499,7 +499,7 @@ fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal(
             .split_once(saved)
             .unwrap()
             .1
-            .contains("no commits yet")
+            .contains("This folder has no Git history")
     );
     rig.quit();
     let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -716,8 +716,8 @@ fn missing_lead() -> Rig {
     assert!(screen.contains(
         "Your default lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found."
     ));
-    // This repository has no commit.
-    assert!(screen.contains("1. Use Opus 5.5 alone for this session"));
+    // The sidekick can scout before the first commit.
+    assert!(screen.contains("1. Use Opus 5.5 ✦ Haiku 5.5 for this session"));
     assert!(!screen.contains('❯'));
     rig
 }
@@ -1827,7 +1827,7 @@ fn without_the_folders_files_a_missing_key_is_still_asked_for() {
         rig.send("\r");
         rig.see("No key entered, so Fusor did not start.");
         rig.wait_for_exit(2);
-        assert!(!rig.output.contains("Started without this folder's files"));
+        assert!(!rig.output.contains(trust::WITHOUT));
         assert!(anthropic.got_nothing() && others.got_nothing());
     }
 }
@@ -1871,6 +1871,9 @@ fn typing_during_the_last_key_check_never_reaches_chat() {
     rig.send("sk-FAKE-during-check\r");
     assert!(fusor_tools::poll_input(&tty, Duration::from_secs(5)).unwrap());
     openai.release.send(()).unwrap();
+    // The rig serves only the lead's provider. The saved Haiku sidekick cannot start.
+    rig.see("Ready · Lead: GPT-6 Luna");
+    rig.see("Delegation: Off");
     check_empty_chat(&mut rig);
     leave_chat(&mut rig);
     assert!(restored(&rig));
@@ -2851,7 +2854,8 @@ fn a_pick_that_cannot_be_saved_says_why_and_the_chat_opens_with_it() {
     assert_eq!(rig.output.matches(line).count(), 1, "{}", rig.output);
     assert!(!rig.output.contains("Saved to"), "{}", rig.output);
     rig.send("/status\r");
-    rig.see("code goes to: anthropic (lead claude-opus-5-5)");
+    rig.see("delegation: on");
+    rig.see("code goes to: anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5)");
     leave_chat(&mut rig);
     assert!(restored(&rig), "{}", stty(&rig));
     assert_eq!(settings_bytes(&rig), before);

@@ -1290,7 +1290,7 @@ async fn delegating_after_a_user_commit_builds_on_the_new_head() {
                 task: TaskId(1),
                 envelope,
                 ..
-            } => Some(envelope.base_sha.clone()),
+            } => envelope.base_sha.clone(),
             _ => None,
         })
         .unwrap();

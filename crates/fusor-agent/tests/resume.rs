@@ -509,6 +509,41 @@ async fn resume_of_an_open_session_is_refused() {
 }
 
 #[tokio::test]
+async fn resuming_the_lead_discards_abandoned_scout_indexes_under_each_child_lock() {
+    let e = env();
+    let (d, _) = deps(&e, vec![], None);
+    let lead = Session::new(d, cfg()).unwrap();
+    let id = *lead.id();
+    let child = |n| {
+        let mut meta = e.store.meta(&id).unwrap();
+        meta.parent = Some(fusor_protocol::ParentRef {
+            session: id.to_string(),
+            task: fusor_protocol::task::TaskId(n),
+            attempt: 1,
+        });
+        meta.role = AgentRole::Sidekick;
+        let child = CreatedSession::child(&e.store, lead.lock(), meta).unwrap();
+        let (_, spill) = e.store.spill_file(child.lock()).unwrap();
+        let dir = spill.with_file_name("scout-index-abcd");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("index"), b"private").unwrap();
+        (child, dir)
+    };
+    let (abandoned, stale) = child(1);
+    let (live, running) = child(2);
+    drop(abandoned);
+    assert!(CreatedSession::reopen(&e.store, &id).is_err());
+    assert!(stale.exists() && running.exists());
+    drop(lead);
+    let reopened = CreatedSession::reopen(&e.store, &id).unwrap();
+    assert!(!stale.exists());
+    assert!(running.exists());
+    drop((reopened, live));
+    let _reopened = CreatedSession::reopen(&e.store, &id).unwrap();
+    assert!(!running.exists());
+}
+
+#[tokio::test]
 async fn crash_mid_tool_resumes_with_every_call_answered() {
     let e = env();
     // A log as a crash leaves it: a turn with two calls, the first answered and logged, the

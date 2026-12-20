@@ -9,6 +9,7 @@ use fusor_agent::Compactor;
 use fusor_protocol::ContentBlock;
 use fusor_protocol::journal::JournalEntry;
 use fusor_protocol::plan::{Plan, StepStatus};
+use fusor_protocol::task::{Status, TaskState};
 use fusor_tools::envelope::{untrusted, withheld_notice};
 use serde_json::Map;
 
@@ -91,14 +92,31 @@ impl Compactor for PlanCompactor {
             .read_journal(sup.lead.id())
             .map_err(|e| format!("reading the journal for task notes: {e}"))?;
         for r in journal {
-            if let JournalEntry::TaskResult { task, result } = r.entry {
-                notes.insert(task, result.report.notes);
+            match r.entry {
+                JournalEntry::TaskResult { task, result } => {
+                    // A journal read can race the move that commits a live
+                    // result. Only publish it with a Delivered state snapshot.
+                    let needs_delivery = result.base_sha.is_none() && result.status == Status::Done;
+                    notes.insert(task, (result.report.notes, needs_delivery));
+                }
+                // The step can remain active after its scout was withdrawn.
+                JournalEntry::ScoutChecked {
+                    task,
+                    withdrawn: true,
+                    ..
+                } => {
+                    notes.remove(&task);
+                }
+                _ => {}
             }
         }
-        for (id, ..) in &tasks {
-            let Some(body) = notes.get(id).filter(|n| !n.is_empty()) else {
+        for (id, _, state, ..) in &tasks {
+            let Some((body, needs_delivery)) = notes.get(id) else {
                 continue;
             };
+            if body.is_empty() || (*needs_delivery && *state != TaskState::Delivered) {
+                continue;
+            }
             let task = id.to_string();
             let wrapped = match untrusted(
                 &sup.nonces,

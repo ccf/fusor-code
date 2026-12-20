@@ -65,12 +65,12 @@ fn open_creates_private_dirs_and_files() {
     }
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 4 }));
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(store_json, serde_json::json!({ "schema": 5 }));
+    assert_eq!(SCHEMA_VERSION, 5);
 }
 
 #[test]
-fn a_schema_2_store_migrates_to_4_and_its_log_reads_unchanged() {
+fn a_schema_2_store_migrates_to_5_and_its_log_reads_unchanged() {
     use fusor_protocol::ErrorClass::{Dropped, PlanLimit, SignInEnded};
     use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
     use fusor_protocol::plan::PlanEntry;
@@ -91,7 +91,7 @@ fn a_schema_2_store_migrates_to_4_and_its_log_reads_unchanged() {
     drop((store, lock));
     for _ in 0..2 {
         let store = SessionStore::open(tmp.path()).unwrap();
-        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":4}"#);
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":5}"#);
         assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
         assert_eq!(
             store.read_log(&id).unwrap()[0].event,
@@ -371,10 +371,10 @@ fn corrupt_middle_line_is_an_error() {
 #[test]
 fn newer_schema_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("store.json"), br#"{"schema":5}"#).unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":6}"#).unwrap();
     match SessionStore::open(tmp.path()) {
         Err(StoreError::NewerSchema { found, supported }) => {
-            assert_eq!((found, supported), (5, 4));
+            assert_eq!((found, supported), (6, 5));
         }
         other => panic!("expected NewerSchema, got {other:?}"),
     }
@@ -446,6 +446,91 @@ fn get_blob_range_returns_slice() {
 }
 
 #[test]
+fn reopening_removes_only_abandoned_scout_index_directories() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let (_, output) = store.spill_file(&lock).unwrap();
+    let spill = output.parent().unwrap();
+    let abandoned = spill.join("scout-index-abcd");
+    fs::create_dir(&abandoned).unwrap();
+    fs::write(abandoned.join("index"), b"index").unwrap();
+    fs::write(abandoned.join("index.lock"), b"partial").unwrap();
+    let other = spill.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("index"), b"unrelated").unwrap();
+    fs::write(spill.join("scout-index-file"), b"not a directory").unwrap();
+    symlink(&other, spill.join("scout-index-link")).unwrap();
+    symlink(&other, abandoned.join("link")).unwrap();
+
+    assert!(store.lock_session(&id).unwrap().is_none());
+    assert!(abandoned.exists());
+    drop(lock);
+    let reopened = store.lock_session(&id).unwrap().unwrap();
+    assert!(!abandoned.exists());
+    assert!(output.exists());
+    assert!(spill.join("scout-index-file").is_file());
+    assert!(spill.join("scout-index-link").is_symlink());
+    assert_eq!(fs::read(other.join("index")).unwrap(), b"unrelated");
+    drop(reopened);
+
+    // Neither reopening nor gc may descend through a replaced spill root.
+    let outside = tmp.path().join("outside");
+    fs::rename(spill, &outside).unwrap();
+    symlink(&outside, spill).unwrap();
+    let unrelated = outside.join("scout-index-outside");
+    fs::create_dir(&unrelated).unwrap();
+    drop(store.lock_session(&id).unwrap().unwrap());
+    store.gc(Duration::MAX, Timestamp::now()).unwrap();
+    assert!(unrelated.is_dir());
+}
+
+#[test]
+fn gc_removes_abandoned_scout_indexes_in_retained_sessions_only_when_idle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(tmp.path()).unwrap();
+    let now = Timestamp::now();
+    let (lead, lead_lock) = store.create_session(&meta(now)).unwrap();
+    let child = SessionMeta {
+        parent: Some(fusor_protocol::ParentRef {
+            session: lead.to_string(),
+            task: fusor_protocol::task::TaskId(1),
+            attempt: 1,
+        }),
+        role: fusor_protocol::AgentRole::Sidekick,
+        ..meta(now)
+    };
+    let (id, lock) = store.create_child_session(&lead_lock, &child).unwrap();
+    let (_, output) = store.spill_file(&lock).unwrap();
+    let index = output.with_file_name("scout-index-abcd");
+    fs::create_dir(&index).unwrap();
+    fs::write(index.join("index"), b"index").unwrap();
+    fs::write(index.join("index.lock"), b"partial").unwrap();
+    let gc = || store.gc(Duration::MAX, now).unwrap();
+    assert_eq!(gc(), Default::default());
+    assert!(index.exists());
+    drop(lock);
+    assert_eq!(gc(), Default::default());
+    assert!(index.exists());
+    drop(lead_lock);
+    let report = gc();
+    assert!(!index.exists());
+    assert_eq!(report.bytes_freed, 12);
+    assert!(report.errors.is_empty() && report.removed.is_empty());
+    assert!(output.exists());
+    assert_eq!(store.meta(&id).unwrap(), child);
+    assert_eq!(gc(), Default::default());
+
+    // A retained child with no lock file cannot safely be cleaned.
+    fs::create_dir(&index).unwrap();
+    fs::remove_file(store.log_path(&id).with_file_name("live.lock")).unwrap();
+    gc();
+    assert!(index.exists());
+}
+
+#[test]
 fn gc_never_removes_a_live_session() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionStore::open(tmp.path()).unwrap();
@@ -512,21 +597,21 @@ fn log_bytes(root: &Path, id: &fusor_store::SessionId) -> Vec<u8> {
 #[test]
 fn committed_newer_schema_line_is_refused_not_dropped() {
     let (tmp, id, lock, before) = session_with_committed_line(
-        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":5,"event":{"type":"future_thing","x":1}}"#,
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":6,"event":{"type":"future_thing","x":1}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(
         store.read_log(&id),
         Err(StoreError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert!(matches!(
         store.append(&lock, &ended(SessionOutcome::Completed)),
         Err(StoreError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert_eq!(log_bytes(tmp.path(), &id), before);
@@ -535,14 +620,14 @@ fn committed_newer_schema_line_is_refused_not_dropped() {
 #[test]
 fn a_decodable_future_line_is_also_refused_without_truncation() {
     let (tmp, id, lock, before) = session_with_committed_line(
-        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":5,"event":{"type":"session_ended","outcome":"completed"}}"#,
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":6,"event":{"type":"session_ended","outcome":"completed"}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(
         store.read_log(&id),
         Err(StoreError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert!(matches!(
@@ -569,7 +654,7 @@ fn committed_unparseable_record_is_corrupt_not_dropped() {
 #[test]
 fn refused_store_is_left_unmodified() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("store.json"), br#"{"schema":5}"#).unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":6}"#).unwrap();
     let before = fs::metadata(tmp.path()).unwrap().permissions().mode();
     assert!(matches!(
         SessionStore::open(tmp.path()),
@@ -582,7 +667,7 @@ fn refused_store_is_left_unmodified() {
     assert_eq!(names, vec!["store.json"]);
     assert_eq!(
         fs::read(tmp.path().join("store.json")).unwrap(),
-        br#"{"schema":5}"#
+        br#"{"schema":6}"#
     );
     assert_eq!(
         fs::metadata(tmp.path()).unwrap().permissions().mode(),

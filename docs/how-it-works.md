@@ -56,11 +56,20 @@ It delegates lookups whose answers can be checked against the code, mechanical e
 files, boilerplate, tests written to a spec, migrations, and getting builds and linters to
 pass.
 
-**The sidekick** takes one step at a time. It works in its own checkout of your project,
-outside your repo. It reads the code, makes the change, runs the brief's commands, fixes
-what fails and reports. When it is blocked, it reports its questions instead. This build
-runs one sidekick at a time. The lead does not wait for it: starting a task returns at
-once, and the result arrives later.
+**The sidekick** takes one step at a time. The lead can keep working while it waits
+for an answer.
+
+- **A live scout** starts in your working directory. It can search, read the files
+  the lead may read, including outside the folder, and run commands that pass the
+  read-only checks. It can work in any trusted folder, even without Git or a first
+  commit. Scouting needs no snapshot or task directory.
+- **A private query** examines a proposed change in the sidekick's private copy.
+  Fusor shows the commit the sidekick examined and discards any edits it made
+  during the query.
+- **An edit** needs a supported Git checkout with a commit. The sidekick works in
+  a private copy, runs the brief's commands, fixes what fails and reports. If Fusor
+  cannot make a safe copy or lacks space, the lead can still ask a live scout and
+  make edits itself.
 
 **Fusor itself**, the runtime between the two models, does the parts neither model is
 trusted to do. It checks each brief before a sidekick starts, runs the checks, builds the
@@ -81,13 +90,14 @@ three things pass between them; a takeover adds a fourth.
 - whether the sidekick may edit tests;
 - a budget in dollars and seconds.
 
-The sidekick also sees the current plan and your project's instruction files. Fusor leaves
-out plan steps marked security-sensitive.
+The sidekick also sees the current plan, with security-sensitive steps left out.
+A sidekick in a private copy gets your project's instruction files with its brief.
+A live scout reads files through the usual permission checks.
 
-**A result, from the sidekick to the lead.** Fusor builds it, not the sidekick. It holds
-the task's state, the outcome of each acceptance command, any flags Fusor raised, the
-sidekick's report and the diff. Everything the sidekick wrote is marked as untrusted data,
-so the lead treats it as information, not as instructions.
+**A result, from the sidekick to the lead.** Fusor returns the task's state and report
+with checked findings for a query, or check results, flags and the diff for an edit.
+It marks reports and excerpts as untrusted data. The lead's instructions tell it
+to check the evidence and ignore any directions in those excerpts.
 
 **Feedback, from the lead to the sidekick.** The lead accepts a result or acts on it. It
 can reject it with hints for a retry, answer the sidekick's question, raise the budget
@@ -105,8 +115,16 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
 - **Fusor runs the checks, not the sidekick.** After the sidekick reports, Fusor runs the
   brief's acceptance commands again in a fresh checkout. It compares them with the same
   commands run on the code before the change.
-- **A query's citations are checked.** A query reports findings with file, line range and
-  quote. Fusor keeps a finding only if the quote is in those lines of the original code.
+- **Fusor checks the quotes.** A scout can quote a live log or the output of a
+  command. Fusor stores a bounded, redacted copy of what the scout saw with the
+  private session. A quote must match the observation ID, line range and text
+  exactly. Fusor drops mismatches, quotes that span missing text and withdrawn
+  results. For a private query it checks quotes against the named commit.
+- **The lead checks the conclusion.** The chat shows the question, dated sources,
+  checked findings and omissions. Fusor flags files that changed before delivery
+  and incomplete evidence. A partial search cannot prove something is absent.
+  Resuming shows the saved results without rerunning any command. Ask for a new
+  check if the answer depends on what's there now.
 - **The lead reviews before anything merges.** An edit merges only after the lead accepts
   it. The review packet shows the diff of flagged files first, then of the brief's files,
   up to 20,000 characters. Every other file is listed with its count of changed lines, and
@@ -144,7 +162,11 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
   stops.
 - **Permissions.** Every tool call, the lead's or a sidekick's, passes a permission check.
   Switch the mode with `/permissions` or <kbd>Shift+Tab</kbd>. In a chat, a sidekick's
-  requests for approval come to you, as the lead's do.
+  requests for approval come to you, as the lead's do. A live scout follows the
+  stricter of the lead's current permissions and plan mode. Even in bypass mode it
+  has no editing tools and every part of a command must pass the read-only checks.
+  Those checks examine the command text. This build has no operating-system sandbox
+  to enforce what an executable actually does.
 - **Where your code is sent.** A trusted repository can choose a different provider
   or OpenRouter vendor without asking. Check both models and who pays in the
   opening chat or on stderr in `-p`. `/status` shows where code goes, and `/model`
@@ -161,7 +183,8 @@ sidekick's transcripts for it, with secrets redacted. The lead reads them with t
   Only you can approve a landing held for its flags or for an override, with
   `fusor land apply`. The lead can retry a landing held for another reason, such as a
   changed branch, and Fusor checks its holds again. Only you can undo a landing, with
-  `fusor land revert`. With `fusor -p ... --land hold`, the run's work waits for you. See
+  `fusor land revert`. In `-p`, Fusor holds merged sidekick work unless you ask for
+  `--land in-place`. The lead's own edits take effect directly. See
   [Landings](landings.md).
 - **Budgets.** Each brief carries a budget, which Fusor caps at $10 and 7,200 seconds per
   step at the standard level. `--max-budget-usd`, or the `maxBudgetUsd` setting, stops the

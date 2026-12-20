@@ -367,7 +367,7 @@ impl Rec {
 /// [`Landings::open`] rebuilds one from an ended session's journal for `fusor land`.
 pub struct Landings<'a> {
     host: Box<dyn Host + 'a>,
-    ctx: Ctx,
+    ctx: std::sync::OnceLock<Ctx>,
     recs: Mutex<Vec<Rec>>,
     /// Commits on the integration branch a `Final` range may hold besides its merges: lead
     /// syncs and revert commits.
@@ -1120,23 +1120,40 @@ impl Landings<'static> {
     /// landings the live set already knows about.
     pub(crate) fn restore(&self, journal: &[JournalRecord]) -> Result<(), LandingError> {
         let mut fold = Fold::read_with(journal.iter().map(|r| &r.entry), true)?;
-        *lock_recs(&self.recs) = fold.records(&self.ctx);
+        *lock_recs(&self.recs) = if let Some(ctx) = self.ctx.get() {
+            fold.records(ctx)
+        } else {
+            // The journal alone can describe earlier work. Preserve the
+            // recorded flags, but never schedule even a queued landing.
+            for rec in &mut fold.recs {
+                rec.ready = false;
+            }
+            fold.recs
+        };
         *lock(&self.known) = fold.known;
         *lock(&self.refused) = fold.refused;
         Ok(())
     }
 
     /// The live supervisor's landings.
-    pub(crate) fn live(sup: Weak<Supervisor>, ctx: Ctx) -> Landings<'static> {
-        Landings::new(Box::new(LiveHost(sup)), ctx)
+    pub(crate) fn live(sup: Weak<Supervisor>) -> Landings<'static> {
+        Landings::new(Box::new(LiveHost(sup)))
+    }
+
+    /// Set once, before a private task can be claimed.
+    pub(crate) fn attach(&self, ctx: Ctx) {
+        assert!(self.ctx.set(ctx).is_ok());
     }
 }
 
 impl<'a> Landings<'a> {
-    fn new(host: Box<dyn Host + 'a>, ctx: Ctx) -> Landings<'a> {
+    fn ctx(&self) -> &Ctx {
+        self.ctx.get().expect("every landing has a private copy")
+    }
+    fn new(host: Box<dyn Host + 'a>) -> Landings<'a> {
         Landings {
             host,
-            ctx,
+            ctx: std::sync::OnceLock::new(),
             recs: Mutex::new(Vec::new()),
             known: Mutex::new(BTreeSet::new()),
             refused: Mutex::new(Vec::new()),
@@ -1386,7 +1403,8 @@ impl<'a> Landings<'a> {
                 at(&m.task),
             )
         });
-        let mut l = Landings::new(Box::new(host), ctx);
+        let mut l = Landings::new(Box::new(host));
+        assert!(l.ctx.set(ctx).is_ok());
         l.uncovered = uncovered;
         l.not_landed = fold.not_landed;
         l.task_steps = std::mem::take(&mut fold.steps);
@@ -1556,7 +1574,7 @@ impl<'a> Landings<'a> {
                 LandingKind::Final { tip, .. } => Some(tip.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| self.ctx.base.clone());
+            .unwrap_or_else(|| self.ctx().base.clone());
         let mut allowed: BTreeSet<GitSha> = lock(&self.known).clone();
         allowed.extend(merged.iter().map(|(m, _)| m.commit.clone()));
         self.check_range(&base, &tip, &allowed)?;
@@ -1608,7 +1626,7 @@ impl<'a> Landings<'a> {
         tip: &GitSha,
         allowed: &BTreeSet<GitSha>,
     ) -> Result<(), String> {
-        let h = &self.ctx.h;
+        let h = &self.ctx().h;
         let mut c = tip.clone();
         for _ in 0..MAX_RANGE {
             if &c == base {
@@ -1655,10 +1673,10 @@ impl<'a> Landings<'a> {
             id,
             kind: LandingKind::Merge {
                 task: TaskId(id.0),
-                commit: self.ctx.base.clone(),
+                commit: self.ctx().base.clone(),
             },
-            base: self.ctx.base.clone(),
-            theirs: self.ctx.base.clone(),
+            base: self.ctx().base.clone(),
+            theirs: self.ctx().base.clone(),
             flags: flags.clone(),
             steps: Vec::new(),
             state: LandingState::Held(HoldReason::Flagged(flags)),
@@ -1690,10 +1708,10 @@ impl<'a> Landings<'a> {
                 id,
                 kind: LandingKind::Merge {
                     task: TaskId(id.0),
-                    commit: self.ctx.base.clone(),
+                    commit: self.ctx().base.clone(),
                 },
-                base: self.ctx.base.clone(),
-                theirs: self.ctx.base.clone(),
+                base: self.ctx().base.clone(),
+                theirs: self.ctx().base.clone(),
                 flags: flags.clone(),
                 steps: Vec::new(),
                 state: LandingState::Held(HoldReason::Flagged(flags)),
@@ -1775,6 +1793,9 @@ impl<'a> Landings<'a> {
     /// cannot be read or folded is an error, and nothing runs on the state it cannot confirm
     /// (re-review N4).
     fn refresh(&self) -> Result<(), String> {
+        if self.ctx.get().is_none() {
+            return Ok(());
+        }
         #[cfg(feature = "test-util")]
         if self.journal_fault.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(unreadable("test fault"));
@@ -1835,6 +1856,11 @@ impl<'a> Landings<'a> {
         r: Resolution,
         by: Resolver,
     ) -> Result<LandingOutcome, LandingError> {
+        if self.ctx.get().is_none() {
+            return Err(LandingError::Refused(format!(
+                "reopen this session with its private copy before resolving {id}"
+            )));
+        }
         let _run = self.run.lock().await;
         if let Err(e) = self.refresh() {
             self.unreadable_event(&e);
@@ -1957,7 +1983,7 @@ impl<'a> Landings<'a> {
     async fn acquire(&self) -> Result<LandingLock, String> {
         #[cfg(feature = "test-util")]
         let n = lock(&self.lock_wait).clone();
-        LandingLock::acquire(&self.ctx.fusor_dir, &self.ctx.user, move || {
+        LandingLock::acquire(&self.ctx().fusor_dir, &self.ctx().user, move || {
             #[cfg(feature = "test-util")]
             if let Some(n) = n {
                 n.notify_one();
@@ -2002,7 +2028,7 @@ impl<'a> Landings<'a> {
             limit: events::FIELD_CHARS,
         }];
         let sink: &dyn BlobSink = &*self.host;
-        let text = events::build_with(header, &[], items, &self.ctx.nonces, self.ctx.cap, sink);
+        let text = events::build_with(header, &[], items, &self.ctx().nonces, self.ctx().cap, sink);
         self.host.event(text);
     }
 
@@ -2023,14 +2049,14 @@ impl<'a> Landings<'a> {
         // Step 1: the hold check, first (Ruling 72), before anything that can fail and hold
         // the landing for another reason: it reads only the harness repo.
         if check_holds {
-            let h = self.ctx.h.clone();
+            let h = self.ctx().h.clone();
             let (b, t) = (rec.base.clone(), rec.theirs.clone());
             let changes = blk(move || diff::changes(&h, &b, &t))
                 .await?
                 .map_err(|e| LandingError::Failed(format!("reading the merged change: {e}")))?;
             let flags = landing_flags(&rec.flags, &changes);
             let holds: Vec<Flag> = match rec.kind {
-                LandingKind::Final { .. } => final_holds(&flags, self.ctx.approve_exec_config),
+                LandingKind::Final { .. } => final_holds(&flags, self.ctx().approve_exec_config),
                 _ => crate::queue::holds(&flags),
             }
             .into_iter()
@@ -2042,7 +2068,7 @@ impl<'a> Landings<'a> {
                 return self.hold(id, HoldReason::Flagged(holds), None);
             }
             if matches!(rec.kind, LandingKind::Final { .. })
-                && self.ctx.land == LandMode::Hold
+                && self.ctx().land == LandMode::Hold
                 && !rec.approved_request
             {
                 return self.hold(id, HoldReason::Requested, None);
@@ -2063,20 +2089,20 @@ impl<'a> Landings<'a> {
             }
         };
         // Step 2: the branch (Ruling 85).
-        let user = self.ctx.user.clone();
+        let user = self.ctx().user.clone();
         let now = blk(move || user.branch())
             .await?
             .map_err(|e| LandingError::Failed(format!("reading the user's branch: {e}")))?;
-        if now != self.ctx.branch {
+        if now != self.ctx().branch {
             return self.hold(id, HoldReason::BranchChanged { landed_paths: prev }, None);
         }
         // Step 3: the snapshot.
         let (h, user, caps, to_ref, ignore) = (
-            self.ctx.h.clone(),
-            self.ctx.user.clone(),
-            self.ctx.caps,
+            self.ctx().h.clone(),
+            self.ctx().user.clone(),
+            self.ctx().caps,
             self.host.snapshot_ref(),
-            self.ctx.fusorignore.clone(),
+            self.ctx().fusorignore.clone(),
         );
         let (snap, lk) = blk(move || {
             let s = snapshot::take(&h, &user, &lk, &to_ref, caps, &ignore);
@@ -2097,8 +2123,8 @@ impl<'a> Landings<'a> {
         };
         // Step 4: the plan.
         let (h, user, s2, b, t) = (
-            self.ctx.h.clone(),
-            self.ctx.user.clone(),
+            self.ctx().h.clone(),
+            self.ctx().user.clone(),
             snap.clone(),
             rec.base.clone(),
             rec.theirs.clone(),
@@ -2148,7 +2174,7 @@ impl<'a> Landings<'a> {
         }
         // Step 5: the intent, the write and one terminal record.
         let stage = land::Stage {
-            path: land::stage_dir(self.ctx.user.root(), &self.ctx.tag, id),
+            path: land::stage_dir(self.ctx().user.root(), &self.ctx().tag, id),
             nonce: stage_nonce()?,
         };
         let kind = rec.kind.clone();
@@ -2163,7 +2189,7 @@ impl<'a> Landings<'a> {
                 files: files.clone(),
                 stage: stage.path.clone(),
                 stage_nonce: stage.nonce.clone(),
-                branch: self.ctx.branch.clone(),
+                branch: self.ctx().branch.clone(),
             })
             .map_err(LandingError::Failed)?;
         // From here every exit journals a terminal record, or the landing is Interrupted.
@@ -2177,11 +2203,11 @@ impl<'a> Landings<'a> {
             f();
         }
         let (h, user, f2, st2, br) = (
-            self.ctx.h.clone(),
-            self.ctx.user.clone(),
+            self.ctx().h.clone(),
+            self.ctx().user.clone(),
             files.clone(),
             stage.clone(),
-            self.ctx.branch.clone(),
+            self.ctx().branch.clone(),
         );
         #[cfg(feature = "test-util")]
         let fault = self.fault();
@@ -2200,8 +2226,8 @@ impl<'a> Landings<'a> {
         })
         .await?;
         let (h, root, f3, st3) = (
-            self.ctx.h.clone(),
-            self.ctx.user.root().to_path_buf(),
+            self.ctx().h.clone(),
+            self.ctx().user.root().to_path_buf(),
             files.clone(),
             stage.clone(),
         );
@@ -2448,8 +2474,8 @@ impl<'a> Landings<'a> {
             header,
             &[("landing", &landing)],
             items,
-            &self.ctx.nonces,
-            self.ctx.cap,
+            &self.ctx().nonces,
+            self.ctx().cap,
             sink,
         );
         match self.rec(id).map(|r| r.kind) {
@@ -2618,13 +2644,13 @@ impl<'a> Landings<'a> {
             }
         }
         let lk = self.acquire().await.map_err(LandingError::Failed)?;
-        let user = self.ctx.user.clone();
+        let user = self.ctx().user.clone();
         let now = blk(move || user.branch())
             .await?
             .map_err(|e| LandingError::Failed(format!("reading the user's branch: {e}")))?;
         let (h, root, files, stage) = (
-            self.ctx.h.clone(),
-            self.ctx.user.root().to_path_buf(),
+            self.ctx().h.clone(),
+            self.ctx().user.root().to_path_buf(),
             it.files.clone(),
             it.stage.clone(),
         );
@@ -2730,8 +2756,8 @@ impl<'a> Landings<'a> {
             armed: true,
         };
         let (h, user, f2, st2, br) = (
-            self.ctx.h.clone(),
-            self.ctx.user.clone(),
+            self.ctx().h.clone(),
+            self.ctx().user.clone(),
             rest.clone(),
             stage.clone(),
             it.branch.clone(),
@@ -2753,8 +2779,8 @@ impl<'a> Landings<'a> {
         })
         .await?;
         let (h, root, f3, st3, prev) = (
-            self.ctx.h.clone(),
-            self.ctx.user.root().to_path_buf(),
+            self.ctx().h.clone(),
+            self.ctx().user.root().to_path_buf(),
             rest.clone(),
             stage.clone(),
             landed_paths.clone(),
@@ -2807,10 +2833,10 @@ impl<'a> Landings<'a> {
             )));
         };
         let rec = self.rec(id)?;
-        let pin = format!("refs/fusor/revert/{}/{id}", self.ctx.session);
-        let h = self.ctx.h.clone();
+        let pin = format!("refs/fusor/revert/{}/{id}", self.ctx().session);
+        let h = self.ctx().h.clone();
         let tip = h
-            .resolve(&self.ctx.integration_ref)
+            .resolve(&self.ctx().integration_ref)
             .ok()
             .flatten()
             .ok_or_else(|| LandingError::Failed("the integration branch cannot be read".into()))?;
@@ -2858,13 +2884,13 @@ impl<'a> Landings<'a> {
             }
         } else {
             let lk = self.acquire().await.map_err(LandingError::Failed)?;
-            let user = self.ctx.user.clone();
+            let user = self.ctx().user.clone();
             let now = blk(move || user.branch())
                 .await?
                 .map_err(|e| LandingError::Failed(format!("reading the user's branch: {e}")))?;
             let (h2, root, files, stage) = (
                 h.clone(),
-                self.ctx.user.root().to_path_buf(),
+                self.ctx().user.root().to_path_buf(),
                 it.files.clone(),
                 it.stage.clone(),
             );
@@ -2935,7 +2961,7 @@ impl<'a> Landings<'a> {
                         .map_err(LandingError::Failed)?;
                     let (h3, user, f2, st2, br) = (
                         h.clone(),
-                        self.ctx.user.clone(),
+                        self.ctx().user.clone(),
                         rest.clone(),
                         stage.clone(),
                         it.branch.clone(),
@@ -2958,7 +2984,7 @@ impl<'a> Landings<'a> {
                     .await?;
                     let (h4, root, f3, st3) = (
                         h.clone(),
-                        self.ctx.user.root().to_path_buf(),
+                        self.ctx().user.root().to_path_buf(),
                         rest.clone(),
                         stage.clone(),
                     );
@@ -3050,7 +3076,7 @@ impl<'a> Landings<'a> {
             Err(NoLock::Unreadable(e) | NoLock::Lock(e)) => return Err(LandingError::Failed(e)),
         };
         let rec = self.rec(id)?;
-        let pin = format!("refs/fusor/revert/{}/{id}", self.ctx.session);
+        let pin = format!("refs/fusor/revert/{}/{id}", self.ctx().session);
         let restores: Vec<FileChange> = rec
             .landed
             .iter()
@@ -3061,7 +3087,7 @@ impl<'a> Landings<'a> {
             })
             .collect();
         let stage = land::Stage {
-            path: revert_stage_dir(self.ctx.user.root(), &self.ctx.tag, id),
+            path: revert_stage_dir(self.ctx().user.root(), &self.ctx().tag, id),
             nonce: stage_nonce()?,
         };
         let mut guard = IntentGuard {
@@ -3075,8 +3101,8 @@ impl<'a> Landings<'a> {
         let mut last: Option<GitSha> = None;
         let advanced: Result<GitSha, Result<RevertOutcome, LandingError>> = 'tries: {
             for _ in 0..REVERT_TRIES {
-                let h = self.ctx.h.clone();
-                let Some(tip) = h.resolve(&self.ctx.integration_ref).ok().flatten() else {
+                let h = self.ctx().h.clone();
+                let Some(tip) = h.resolve(&self.ctx().integration_ref).ok().flatten() else {
                     break 'tries Err(Err(LandingError::Failed(
                         "the integration branch cannot be read".into(),
                     )));
@@ -3134,7 +3160,7 @@ impl<'a> Landings<'a> {
                     files: restores.clone(),
                     stage: stage.path.clone(),
                     stage_nonce: stage.nonce.clone(),
-                    branch: self.ctx.branch.clone(),
+                    branch: self.ctx().branch.clone(),
                 }) {
                     break 'tries Err(Err(LandingError::Failed(e)));
                 }
@@ -3144,7 +3170,7 @@ impl<'a> Landings<'a> {
                 if let Some(f) = lock(&self.before_revert_advance).as_ref() {
                     f();
                 }
-                if merge::advance(&h, &self.ctx.integration_ref, &s, &tip).is_ok() {
+                if merge::advance(&h, &self.ctx().integration_ref, &s, &tip).is_ok() {
                     #[cfg(feature = "test-util")]
                     if let Some(f) = lock(&self.after_revert_advance).as_ref() {
                         f();
@@ -3161,11 +3187,16 @@ impl<'a> Landings<'a> {
             Err(exit) => {
                 // The ref read again: at the revert's own commit, the advance happened after
                 // all (an error that hid it), so the landing stays Interrupted for reconcile.
-                let now = self.ctx.h.resolve(&self.ctx.integration_ref).ok().flatten();
+                let now = self
+                    .ctx()
+                    .h
+                    .resolve(&self.ctx().integration_ref)
+                    .ok()
+                    .flatten();
                 if last.is_some() && now == last {
                     return exit;
                 }
-                let _ = self.ctx.h.unpin(&pin);
+                let _ = self.ctx().h.unpin(&pin);
                 if guard.armed {
                     let reason = match &exit {
                         Ok(_) => "the revert conflicts with later landings".to_owned(),
@@ -3204,11 +3235,11 @@ impl<'a> Landings<'a> {
             }
         } else {
             let (h, user, f2, st2, br) = (
-                self.ctx.h.clone(),
-                self.ctx.user.clone(),
+                self.ctx().h.clone(),
+                self.ctx().user.clone(),
                 restores.clone(),
                 stage.clone(),
-                self.ctx.branch.clone(),
+                self.ctx().branch.clone(),
             );
             #[cfg(feature = "test-util")]
             let fault = self.fault();
@@ -3227,8 +3258,8 @@ impl<'a> Landings<'a> {
             })
             .await?;
             let (h, root, f3, st3) = (
-                self.ctx.h.clone(),
-                self.ctx.user.root().to_path_buf(),
+                self.ctx().h.clone(),
+                self.ctx().user.root().to_path_buf(),
                 restores.clone(),
                 stage.clone(),
             );
@@ -3256,7 +3287,7 @@ impl<'a> Landings<'a> {
             })
             .map_err(LandingError::Failed)?;
         guard.armed = false;
-        let _ = self.ctx.h.unpin(&pin);
+        let _ = self.ctx().h.unpin(&pin);
         let unrestored = res.unrestored.clone();
         let sup2 = superseding.clone();
         self.update(id, |r| {
@@ -3299,7 +3330,7 @@ impl<'a> Landings<'a> {
             })
             .collect();
         let stage = land::Stage {
-            path: revert_stage_dir(self.ctx.user.root(), &self.ctx.tag, id),
+            path: revert_stage_dir(self.ctx().user.root(), &self.ctx().tag, id),
             nonce: stage_nonce()?,
         };
         self.host
@@ -3313,7 +3344,7 @@ impl<'a> Landings<'a> {
                 files: restores.clone(),
                 stage: stage.path.clone(),
                 stage_nonce: stage.nonce.clone(),
-                branch: self.ctx.branch.clone(),
+                branch: self.ctx().branch.clone(),
             })
             .map_err(LandingError::Failed)?;
         let mut guard = IntentGuard {
@@ -3322,11 +3353,11 @@ impl<'a> Landings<'a> {
             armed: true,
         };
         let (h, user, f2, st2, br) = (
-            self.ctx.h.clone(),
-            self.ctx.user.clone(),
+            self.ctx().h.clone(),
+            self.ctx().user.clone(),
             restores.clone(),
             stage.clone(),
-            self.ctx.branch.clone(),
+            self.ctx().branch.clone(),
         );
         #[cfg(feature = "test-util")]
         let fault = self.fault();
@@ -3345,8 +3376,8 @@ impl<'a> Landings<'a> {
         })
         .await?;
         let (h, root, f3, st3) = (
-            self.ctx.h.clone(),
-            self.ctx.user.root().to_path_buf(),
+            self.ctx().h.clone(),
+            self.ctx().user.root().to_path_buf(),
             restores.clone(),
             stage.clone(),
         );
@@ -3392,7 +3423,7 @@ impl<'a> Landings<'a> {
             .collect();
         let mut out = Vec::new();
         for r in later {
-            let changes = diff::changes(&self.ctx.h, &r.base, &r.theirs)
+            let changes = diff::changes(&self.ctx().h, &r.base, &r.theirs)
                 .map_err(|e| LandingError::Failed(e.to_string()))?;
             if changes.iter().any(|c| paths.contains(&c.path)) {
                 out.push(r.id);
@@ -3666,7 +3697,7 @@ impl Supervisor {
         theirs: &GitSha,
         not_landed: &[PathBuf],
     ) {
-        let h = &self.harness;
+        let h = &self.private().harness;
         let Ok(entries) = h.ls_tree(theirs) else {
             return;
         };
@@ -3684,7 +3715,9 @@ impl Supervisor {
         if edits.is_empty() {
             return;
         }
-        let base = lock(&self.state).synced.0.clone();
+        let Some((base, _)) = lock(&self.state).synced.clone() else {
+            return;
+        };
         let to_ref = self.next_snapshot_ref();
         let Ok(c) =
             merge::commit_edits(h, &base, &edits, &to_ref, "fusor: synced after a landing\n")
@@ -3695,8 +3728,12 @@ impl Supervisor {
             return;
         };
         let mut st = lock(&self.state);
-        if st.synced.0 == base {
-            st.synced = (c, tree);
+        if st
+            .synced
+            .as_ref()
+            .is_some_and(|(commit, _)| commit == &base)
+        {
+            st.synced = Some((c, tree));
         }
     }
 }
@@ -3745,12 +3782,53 @@ pub fn reconcile_settles(l: &LandingInfo) -> bool {
     }
 }
 
+/// A missing SessionInit is valid only before the first private task. Never
+/// hide pending changes by treating an incomplete journal as a scout session.
+pub(crate) fn needs_private_copy(entry: &JournalEntry) -> bool {
+    use fusor_protocol::journal::JournalEntry as J;
+    use fusor_protocol::task::{TaskKind, TaskState};
+
+    match entry {
+        J::TaskClaimed {
+            envelope, brief, ..
+        } => envelope.base_sha.is_some() || brief.kind == TaskKind::Edit,
+        J::TaskResult { result, .. } => result.base_sha.is_some() || result.head_sha.is_some(),
+        J::TaskMoved {
+            to: TaskState::Merged | TaskState::MergeQueue,
+            ..
+        }
+        | J::SessionInit { .. }
+        | J::Snapshot { .. }
+        | J::GateOverride { .. }
+        | J::GateRun { .. }
+        | J::MergeIntent { .. }
+        | J::Merged { .. }
+        | J::FinalGates { .. }
+        | J::FinalRefused { .. }
+        | J::LandingQueued { .. }
+        | J::LandingIntent { .. }
+        | J::Landed { .. }
+        | J::LandingHeld { .. }
+        | J::LandingReverted { .. }
+        | J::RevertAbandoned { .. }
+        | J::LandingApproved { .. } => true,
+        _ => false,
+    }
+}
+
 /// Folds a session's journal into its landings, for `fusor land list` (Task 22): it takes no
 /// lock and reads no repo, so it runs no reconcile and writes nothing, and a live session
 /// lists too. Each landing's flags are the journal's (its tasks' result flags, gate
 /// overrides and a hold's own), not recomputed over the merged diffs as [`Landings::open`]
 /// recomputes them.
 pub fn journal_landings(entries: &[JournalEntry]) -> Result<JournalLandings, LandingError> {
+    if entries
+        .iter()
+        .any(|e| matches!(e, JournalEntry::ScoutInit { .. }))
+        && !entries.iter().any(needs_private_copy)
+    {
+        return Ok(JournalLandings::default());
+    }
     let fold = Fold::read(entries)?;
     let covered: BTreeSet<TaskId> = fold.recs.iter().flat_map(Rec::tasks).collect();
     // The same merges [`Landings::open`] hands to reconcile's repair.
@@ -4331,6 +4409,23 @@ mod tests {
             crate::queue::holds(&fold.recs[0].flags),
             vec![Flag::GateOverride]
         );
+    }
+
+    #[test]
+    fn a_scout_journal_has_no_landings_and_cannot_hide_missing_copy_history() {
+        let mut entries = vec![JournalEntry::ScoutInit {
+            root: "/work".into(),
+            policy_hashes: Default::default(),
+        }];
+        assert_eq!(
+            journal_landings(&entries).unwrap(),
+            JournalLandings::default()
+        );
+        entries.push(JournalEntry::Merged {
+            task: TaskId(1),
+            commit: GitSha::parse(&"a".repeat(40)).unwrap(),
+        });
+        assert!(journal_landings(&entries).is_err());
     }
 
     #[test]

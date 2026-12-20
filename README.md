@@ -60,8 +60,10 @@ Prebuilt binaries cover macOS on Apple silicon and Linux on x86_64 and arm64, wi
   the legwork.
 - **Checks, not claims.** Fusor re-runs each edit's commands itself, in a fresh checkout,
   then the lead reviews the diff.
-- **Changes you can hold and undo.** The sidekick works outside your repo; you can hold or
-  revert what lands.
+- **A read-only scout.** In any trusted folder, the sidekick can search live files and
+  quote what it finds, even without Git.
+- **Changes you can hold and undo.** The sidekick makes edits in a private copy. You can
+  hold or revert what lands.
 - **One command to start.** `fusor` offers the pairs you can run and shows their prices.
 - **Your Claude Code setup carries over.** Fusor keeps reading your instructions
   and permissions in place. You can [bring your defaults across once](#coming-from-claude-code).
@@ -99,14 +101,16 @@ the same terminal.
 - **The lead** is the model you talk to. It owns the plan, the judgement calls and the
   review. Its instructions have it keep design choices, unclear requirements,
   security-sensitive code and short steps for itself.
-- **The sidekick** gets one task at a time as a written brief: the goal, the files to start
-  from, the constraints, and for an edit the commands that must pass. It works in a private
-  checkout, reads, edits, runs the commands and reports back.
-- **Briefs, results and feedback cross between them.** The sidekick sees its brief, the
-  plan and your project's instruction files, never your conversation. During normal review
-  the lead sees the sidekick's report, check results and diff, not its working transcript.
-  The exception is a takeover: then the lead can read the sidekick's transcripts, with
-  secrets redacted, through the `ReadStored` tool. Each keeps its own context.
+- **The sidekick** takes one task at a time. For a question it usually scouts in your
+  working directory. Fusor checks its quotes against the files or command output it saw
+  and flags stale or incomplete evidence. The lead can also ask about a proposed change
+  in a private copy. Sidekick edits need a supported Git checkout with a commit and
+  room for that copy. Otherwise the lead makes edits itself.
+- **Briefs, results and feedback cross between them.** The sidekick sees its brief and
+  the plan. In a private copy it also gets your project's instruction files. Each model
+  keeps its own conversation. The lead sees the report, checked findings or edit
+  results. On a takeover it can also read the sidekick's transcripts, with secrets
+  redacted, through the `ReadStored` tool.
 - **Fusor runs the checks itself.** It runs the brief's commands again in a fresh checkout
   rather than trusting the sidekick's account, and the lead must accept the result before it
   merges. The lead can override a failed check, but the work then waits for you before it
@@ -232,14 +236,17 @@ received a prompt, and `fusor --resume` lets you pick one.
 `-p` runs one prompt, prints the result and exits, for scripts and CI.
 
 ```sh
+fusor -p "when did the tests last pass in these logs?"
 fusor -p "fix the failing test" --land in-place   # write the merged work into your tree
 fusor -p "fix the failing test" --land hold       # run the same checks, then hold it for you
 fusor -p "explain this module" --no-delegate      # the lead alone
 fusor -p "..." --land hold --output-format json --max-budget-usd 2
 ```
 
-The exit code says how it ended: 0 done, 7 when the run left something for you, such as a
-held landing. Every exit code, the flags and the JSON result are in
+Questions need no landing choice. Without `--land`, Fusor holds merged sidekick edits
+for you. The lead's own edits go straight into your folder. Exit code 0 means done
+and 7 means the run left something for you, such as a held landing.
+Every exit code, the flags and the JSON result are in
 [Unattended runs](docs/headless.md).
 
 ## Landings

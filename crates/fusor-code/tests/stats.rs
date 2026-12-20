@@ -40,7 +40,7 @@ fn stats_totals_match_the_session_log() {
     );
     let run = env
         .fusor()
-        .args(["-p", "list files", "--land", "in-place", "--trust"])
+        .args(["-p", "list files", "--no-delegate", "--trust"])
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(0), "{run:?}");

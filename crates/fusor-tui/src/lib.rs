@@ -23,6 +23,7 @@ mod plan_prompt;
 mod quit;
 mod render;
 pub mod resume;
+mod scout;
 mod status;
 mod tool_rows;
 mod transcript;
@@ -66,6 +67,7 @@ pub use crate::quit::PendingWork;
 use crate::render::render;
 use crate::render::{LIVE_HEIGHT, draw_lines, prompt_fits, row_lines};
 pub use crate::resume::Resumed;
+pub use crate::scout::QueryProgress;
 use crate::status::Status;
 
 /// The approval requests the session sends, each with its answer's sender.
@@ -798,12 +800,19 @@ impl<B: Backend + Clone> Chat<B> {
                 for line in rows.iter().filter_map(|row| resume::task_note(sup, row)) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
-                app.panel.restore(rows, &mut w.cursor, &log);
-                app.landings.update(sup.landings().list(), None);
+                for line in app.panel.restore(rows, &mut w.cursor, &log) {
+                    app.transcript.note(&scanner.redact(&line).text);
+                }
+                app.landings.restore(sup);
                 if let Some(note) = app.landings.resume_note() {
                     app.transcript.note(&note);
                 }
             } else {
+                if let Ok(records) = store.read_journal(&id) {
+                    for line in QueryProgress::default().restore(&records) {
+                        app.transcript.note(&scanner.redact(&line).text);
+                    }
+                }
                 for line in landings::held_notes(&deps.store, &id) {
                     app.transcript.note(&scanner.redact(&line).text);
                 }
@@ -932,6 +941,7 @@ impl<B: Backend + Clone> Chat<B> {
         }
         if let Some(w) = &mut self.watcher {
             let (rows, notes, accepting) = w.poll();
+            self.app.panel.scouts = w.cursor.queries.active();
             self.app.status.delegating = accepting;
             self.app.on_tasks(rows, notes);
         }

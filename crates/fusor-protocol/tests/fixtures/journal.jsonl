@@ -61,3 +61,7 @@
 {"type":"blob_labelled","blob":{"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","len":123},"source":"transcript"}
 {"type":"plan_access_stopped","cause":"plan_limit","tasks":["t3"]}
 {"type":"plan_access_answer","cause":"sign_in_ended","answer":"try_again"}
+{"type":"scout_init","root":"/work","policy_hashes":{}}
+{"type":"scout_checked","task":"t2","sources":[],"dropped":3,"withdrawn":true}
+{"type":"task_claimed","task":"t2","envelope":{"task_id":"t2","base_sha":null,"plan_ref":{"step":"s2","version":3}},"brief":{"kind":"query","goal":"Check the log","files":[],"constraints":[],"acceptance":[],"may_edit_tests":false,"capabilities":{"deny":[]},"budget":{"usd_cents":10,"wall_clock_s":60},"hints":[]}}
+{"type":"copy_unavailable","reason":"Insufficient free space"}

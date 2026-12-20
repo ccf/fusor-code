@@ -32,7 +32,7 @@ fn spend_cap_body() -> Value {
 }
 
 #[test]
-fn p_without_land_flag_exits_2() {
+fn p_without_land_flag_answers_a_question() {
     let env = Env::new();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
     let out = env
@@ -40,12 +40,9 @@ fn p_without_land_flag_exits_2() {
         .args(["-p", "say hello", "--trust"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim(),
-        "fusor: -p needs --land in-place or --land hold, or --no-delegate"
-    );
-    assert!(env.requests().is_empty());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"hello\n");
+    assert_eq!(env.requests().len(), 1);
 }
 
 #[test]
@@ -1497,13 +1494,11 @@ fn no_delegate_lead_is_denied_fusorignored_reads() {
 }
 
 #[test]
-fn fallback_lead_is_denied_fusorignored_reads() {
-    // M0's fixture: an empty `.git`, so no repo is found and delegation falls back
-    // (Ruling 77); the project root's `.fusorignore` is read all the same.
+fn a_lead_with_scouting_only_is_denied_fusorignored_reads() {
     let env = Env::new();
     write_listed(&env.repo_path());
     let stderr = lead_reads_are_denied(&env, &["--trust"]);
-    assert!(stderr.contains("delegation off"), "{stderr}");
+    assert!(stderr.contains("Your sidekick can scout"), "{stderr}");
 }
 
 #[test]
@@ -1535,8 +1530,7 @@ fn default_and_opusplan_still_fall_back() {
 
 #[test]
 fn p_model_with_unbuilt_provider_exits_2() {
-    // Anthropic, OpenAI and OpenRouter are built; a local model is not. A sidekick is chosen
-    // only in a git repository, where the run may delegate.
+    // Anthropic, OpenAI and OpenRouter are built; a local model is not.
     let model = "local:llama-3";
     for flag in ["--model", "--sidekick-model"] {
         let env = Env::git(&[]);
@@ -2034,14 +2028,20 @@ fn no_key_is_reported_before_a_price_table_that_cannot_be_read() {
 }
 
 #[test]
-fn print_mode_keeps_exit_2_for_a_named_lead_with_no_sidekick() {
+fn print_mode_keeps_exit_2_for_an_explicit_unavailable_default_pair() {
     let env = Env::git(&[]);
     let out = env
         .fusor()
         .env_remove("ANTHROPIC_API_KEY")
         .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
         .args(RUN)
-        .args(["--trust", "--model", "openai:gpt-6-luna"])
+        .args([
+            "--trust",
+            "--model",
+            "openai:gpt-6-luna",
+            "--sidekick-model",
+            "default",
+        ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
@@ -2099,22 +2099,35 @@ fn p_with_no_key_names_the_keys_that_work() {
 }
 
 #[test]
-fn p_named_lead_without_a_sidekick_asks_for_sidekick_model() {
+fn p_named_lead_with_no_default_pair_works_alone() {
     // The lead is named and its key is present; only the pairing's sidekick is missing.
     let env = Env::git(&[]);
+    env.script_openai(vec![
+        openai_end_turn("hello", openai_usage(10, 0, 5, 0)).into(),
+    ]);
     let out = env
         .fusor()
         .env_remove("ANTHROPIC_API_KEY")
         .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
         .args(RUN)
-        .args(["--trust", "--model", "openai:gpt-6-luna"])
+        .args([
+            "--trust",
+            "--model",
+            "openai:gpt-6-luna",
+            "--output-format",
+            "json",
+        ])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    let err = stderr_of(&out);
-    assert!(!err.contains("cannot run the lead"), "{err}");
-    assert!(err.contains("--sidekick-model"), "{err}");
-    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(env.openai_requests().len(), 1);
+    assert!(env.requests().is_empty());
+    assert_solo_fallback(
+        &out,
+        &body(&env.openai_requests()[0]),
+        "openai (lead gpt-6-luna)",
+        "no default sidekick",
+    );
 }
 
 #[test]
@@ -2233,23 +2246,105 @@ fn the_1m_flag_survives_a_provider_prefix() {
     assert_eq!(report["model_1m"], true, "{report:#}");
 }
 
-#[test]
-fn p_outside_a_repo_needs_no_sidekick_key() {
-    // M0's fixture is no git repo, so the run cannot delegate: the sidekick's provider is
-    // neither named nor needs its key.
+fn scout_only_folder(unborn: bool) -> Env {
     let env = Env::new();
-    env.respond(end_turn("hello", usage(10, 0, 0, 5)));
-    let out = env
-        .fusor()
-        .args(RUN)
-        .args(["--trust", "--sidekick-model", "openai:gpt-6-luna"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(
-        line_starting(&stderr_of(&out), "fusor: sending code to "),
-        "fusor: sending code to anthropic (lead claude-opus-5-5)"
+    fs::remove_dir(env.repo_path().join(".git")).unwrap();
+    if unborn {
+        env.git_cmd(&["init", "-q"]);
+    }
+    env
+}
+
+fn assert_solo_fallback(out: &std::process::Output, request: &Value, destination: &str, why: &str) {
+    let err = stderr_of(out);
+    let result = json_out(&out.stdout);
+    assert_eq!(result["result"], "hello");
+    assert!(
+        result["fusor"]["delegation"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("off: ")),
+        "{result}"
     );
+    let explanations: Vec<_> = err
+        .lines()
+        .filter(|line| line.contains("the lead works alone"))
+        .collect();
+    assert_eq!(explanations.len(), 1, "{err}");
+    assert!(explanations[0].contains(why), "{err}");
+    assert_eq!(
+        line_starting(&err, "fusor: sending code to "),
+        format!("fusor: sending code to {destination}")
+    );
+    assert!(!err.contains("Your sidekick can scout"), "{err}");
+    assert!(!err.contains("the sidekick is "), "{err}");
+    for tool in request["tools"].as_array().unwrap() {
+        assert!(!matches!(
+            tool["name"].as_str(),
+            Some("Plan" | "Delegate" | "TaskReview" | "ReadDiff" | "Landing")
+        ));
+    }
+}
+
+#[test]
+fn p_scout_only_keeps_a_working_lead_when_the_sidekick_cannot_run() {
+    for unborn in [false, true] {
+        for (model, why) in [
+            ("openai:gpt-6-luna", "OPENAI_API_KEY"),
+            ("claude-unpriced-9", "no price"),
+            ("local:llama-3", "provider local"),
+            ("bogus", "bogus"),
+        ] {
+            let env = scout_only_folder(unborn);
+            env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+            let out = env
+                .fusor()
+                .args(["-p", "hi", "--trust", "--output-format", "json"])
+                .args(["--sidekick-model", model])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{model}, unborn={unborn}: {out:?}");
+            let requests = env.requests();
+            assert_eq!(requests.len(), 1);
+            assert!(env.openai_requests().is_empty());
+            assert_eq!(env.sessions().len(), 1);
+            assert_solo_fallback(
+                &out,
+                &body(&requests[0]),
+                "anthropic (lead claude-opus-5-5)",
+                why,
+            );
+        }
+    }
+}
+
+#[test]
+fn p_scout_only_keeps_a_named_lead_when_there_is_no_default_pair() {
+    for unborn in [false, true] {
+        let env = scout_only_folder(unborn);
+        env.write_fusor_settings(json!({"lead":{"model":"openai:gpt-6-luna"}}));
+        env.script_openai(vec![
+            openai_end_turn("hello", openai_usage(10, 0, 5, 0)).into(),
+        ]);
+        let out = env
+            .fusor()
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("OPENAI_API_KEY", OPENAI_TEST_KEY)
+            .args(RUN)
+            .args(["--trust", "--output-format", "json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "unborn={unborn}: {out:?}");
+        let requests = env.openai_requests();
+        assert_eq!(requests.len(), 1);
+        assert!(env.requests().is_empty());
+        assert_eq!(env.sessions().len(), 1);
+        assert_solo_fallback(
+            &out,
+            &body(&requests[0]),
+            "openai (lead gpt-6-luna)",
+            "sidekick",
+        );
+    }
 }
 
 #[test]
@@ -2522,5 +2617,37 @@ fn print_an_invalid_claude_cap_stops_before_a_request_and_zero_is_saved_alone() 
         }
         assert!(env.requests().is_empty());
         assert_eq!(fs::read(source).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn saved_or_settings_file_sidekick_failures_leave_only_the_lead_in_a_repository() {
+    for (model, why) in [
+        ("luna", "OPENAI_API_KEY"),
+        ("claude-unpriced-9", "no price"),
+    ] {
+        for extra in [true, false] {
+            let env = Env::git(&[]);
+            let settings = json!({"sidekick":{"model":model}});
+            let mut cmd = env.fusor();
+            if extra {
+                fs::write(env.repo_path().join("extra.json"), settings.to_string()).unwrap();
+                cmd.args(["--settings", "extra.json"]);
+            } else {
+                env.write_fusor_settings(settings);
+            }
+            env.respond(end_turn("hello", usage(10, 0, 0, 5)));
+            let out = cmd
+                .args(["--trust", "-p", "hello", "--output-format", "json"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_solo_fallback(
+                &out,
+                &body(&env.requests()[0]),
+                "anthropic (lead claude-opus-5-5)",
+                why,
+            );
+        }
     }
 }

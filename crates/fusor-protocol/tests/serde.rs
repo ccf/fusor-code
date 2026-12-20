@@ -1015,6 +1015,9 @@ fn journal_fixture_round_trips_every_variant() {
     // Exhaustive, so a new variant fails to compile until the fixture covers it.
     fn name(e: &JournalEntry) -> &'static str {
         match e {
+            JournalEntry::CopyUnavailable { .. } => "copy_unavailable",
+            JournalEntry::ScoutInit { .. } => "scout_init",
+            JournalEntry::ScoutChecked { .. } => "scout_checked",
             JournalEntry::SessionInit { .. } => "session_init",
             JournalEntry::HumanMessage { .. } => "human_message",
             JournalEntry::Plan { .. } => "plan",
@@ -1058,7 +1061,10 @@ fn journal_fixture_round_trips_every_variant() {
             JournalEntry::PlanAccessAnswer { .. } => "plan_access_answer",
         }
     }
-    const ALL: [&str; 40] = [
+    const ALL: [&str; 43] = [
+        "copy_unavailable",
+        "scout_init",
+        "scout_checked",
         "session_init",
         "human_message",
         "plan",
@@ -1305,4 +1311,19 @@ fn the_folder_files_entry_round_trips() {
             entry
         );
     }
+}
+
+#[test]
+fn live_command_observation_round_trips_with_exit_and_cuts() {
+    let written = json!({
+        "type":"scout_observation",
+        "observation":{
+            "id":"t3a2e1","source":"tail events","time":"2026-12-19T04:00:00Z",
+            "start_line":1,"end_line":6,"cut_after":[2],"omissions":["output cut"],
+            "stale":false,"body":{"sha256":"a".repeat(64),"len":100},
+            "command":{"directory":"/work","exit":1,"dropped_bytes":38}
+        }
+    });
+    let read: LogEvent = serde_json::from_value(written.clone()).unwrap();
+    assert_eq!(serde_json::to_value(read).unwrap(), written);
 }

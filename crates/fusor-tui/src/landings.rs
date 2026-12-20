@@ -34,6 +34,9 @@ pub type Resolved = (LandingId, Resolution, Result<LandingOutcome, LandingError>
 pub struct LandingView {
     /// Every landing, as last polled.
     list: Vec<LandingInfo>,
+    /// A scout-only resume can display a previous run's journal but cannot
+    /// act on it without reopening the original private copy.
+    read_only: bool,
     /// Held landings the person put off with `l`; `/land` brings them back.
     later: BTreeSet<LandingId>,
     /// A revert waiting for the person's yes.
@@ -52,6 +55,11 @@ pub struct LandingView {
 }
 
 impl LandingView {
+    pub(crate) fn restore(&mut self, sup: &Supervisor) {
+        self.read_only = sup.private_unavailable();
+        self.update(sup.landings().list(), None);
+    }
+
     /// Takes the landings as they are now. Returns whether a held landing's row has just
     /// appeared, for the bell.
     pub fn update(&mut self, list: Vec<LandingInfo>, last_key: Option<Instant>) -> bool {
@@ -92,11 +100,20 @@ impl LandingView {
 
     /// The held landing the row shows: the oldest not put off.
     pub fn current(&self) -> Option<&LandingInfo> {
+        if self.read_only {
+            return None;
+        }
         self.held().find(|l| !self.later.contains(&l.id))
     }
 
-    /// On resume the oldest held landing has its normal prompt row again.
+    /// On resume the oldest actionable hold has its normal prompt row again.
     pub fn resume_note(&self) -> Option<String> {
+        if self.read_only {
+            let id = self.held().next()?.id;
+            return Some(format!(
+                "{id} is still held. Use /land to list it. Reopen this session with its private copy to apply or revert."
+            ));
+        }
         let id = self.current()?.id;
         Some(format!(
             "{id} is still held. Press Tab to review it or use /land to list all landings."
@@ -259,10 +276,25 @@ impl LandingView {
         self.later.clear();
         self.shown = None;
         let mut out = self.listing();
-        if self.held().next().is_some() {
+        if self.read_only && !self.list.is_empty() {
+            out.push(
+                "Reopen this session with its private copy to apply or revert a landing.".into(),
+            );
+        } else if self.held().next().is_some() {
             out.push("a held landing's row takes Tab: [v]iew [a]pply [r]evert [l]ater".into());
         }
         out
+    }
+
+    pub(crate) fn held_on_exit(&self, id: LandingId) -> String {
+        if self.read_only {
+            format!("{id} stays held. Reopen this session with its private copy to resolve it.")
+        } else {
+            format!(
+                "{id} stays held: once this session ends, `fusor land list` shows it and `fusor \
+                 land apply` lands it"
+            )
+        }
     }
 
     /// The landing details shared by the live and journal listings.

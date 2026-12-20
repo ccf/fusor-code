@@ -176,12 +176,15 @@ impl Supervisor {
 
     /// One ask of task `id`'s sidekick: pending (the step clock stops) until answered, by
     /// the reviewer unless the task's asks have gone to the user, and counted.
-    pub(crate) async fn sidekick_ask(&self, id: TaskId, req: ApprovalRequest) -> Answered {
+    pub(crate) async fn sidekick_ask(&self, id: TaskId, mut req: ApprovalRequest) -> Answered {
         let to_user = {
             let mut st = lock(&self.state);
             let Some(t) = st.tasks.get_mut(&id) else {
                 return nobody_can_answer();
             };
+            if t.scout() {
+                req.reason = format!("Live scout {id} in {}. {}", req.cwd.display(), req.reason);
+            }
             t.asks_pending += 1;
             let (step, to_user) = (t.step, t.user_channel);
             Self::sync_clock(&st, step);
@@ -275,9 +278,38 @@ impl Supervisor {
         self.queue(&mut st, LeadEvent::runtime(text));
     }
 
+    /// Refresh even if the files are unchanged. Mode, roots and grants can all
+    /// change during a turn. A failed rebuild must never default to the lead alone.
+    pub(crate) async fn refresh_scout(&self, id: TaskId) {
+        // The working directory can become a partial clone between calls.
+        // Check legacy Git outside the state lock, then install the restrictions
+        // alongside any policy changes.
+        let legacy = lock(&self.state)
+            .tasks
+            .get(&id)
+            .is_some_and(|t| matches!(t.scout_git, crate::scout_git::ScoutGit::Legacy { .. }));
+        if legacy {
+            let git = self.scout_git(true).await;
+            if let Some(task) = lock(&self.state).tasks.get_mut(&id) {
+                task.scout_git = git;
+            }
+        }
+        let st = lock(&self.state);
+        if let Some(t) = st.tasks.get(&id).filter(|t| t.scout())
+            && let Some(o) = &t.overlay
+        {
+            let base = lock(&self.base_policy);
+            let p = self
+                .worker_policy_on(&st, &base, id)
+                .unwrap_or_else(|_| deny_all(&base));
+            o.set_ignored(self.lead_overlay.ignored());
+            o.set_base(Some(p));
+        }
+    }
+
     /// The policy files' hashes now, as `SessionInit` records them.
     async fn policy_hashes_now(&self) -> Result<PolicyHashes, String> {
-        let (paths, root) = (self.paths.clone(), self.user.root().to_path_buf());
+        let (paths, root) = (self.paths.clone(), self.paths.project_root.clone());
         let flag = self.settings_flag.clone();
         blocking(move || hash_policy_files(&paths, &root, flag.as_deref()))
             .await
@@ -499,8 +531,8 @@ impl Supervisor {
                     .collect();
                 text.push_str(&format!(
                     "To redo a task from scratch under the new rules, restart it with \
-                     TaskReview rebrief and no brief: it runs its own brief again from the \
-                     integration branch, in a new checkout, and its work so far is discarded. \
+                     TaskReview rebrief and no brief. A scout checks live sources again. \
+                     A private task starts in a new checkout from the integration branch. \
                      Tasks started under the old policy: {}.\n",
                     if old.is_empty() {
                         "none".to_owned()

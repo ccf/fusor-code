@@ -831,6 +831,13 @@ impl ImportDiagnostics {
     }
 }
 
+/// Only the active role depending on this alias needs to be refused.
+pub(crate) struct AliasRefusal {
+    pub role: AgentRole,
+    pub alias: &'static str,
+    pub message: String,
+}
+
 pub(crate) struct Proposal {
     paths: ConfigPaths,
     pending: Pending,
@@ -923,7 +930,7 @@ impl Proposal {
             resuming: false,
         }
         .propose(settings, available, !non_interactive, |_| Ok(()))?;
-        proposal.report_skips(&scanner);
+        proposal.report_skips(&scanner, None);
         Ok(proposal)
     }
 
@@ -934,7 +941,7 @@ impl Proposal {
         &self,
         ctx: Interactive<'_>,
         available: &BTreeSet<ProviderId>,
-    ) -> Result<(), String> {
+    ) -> Result<(), AliasRefusal> {
         self.check_role_aliases(
             ctx.launch,
             ctx.flags,
@@ -955,7 +962,7 @@ impl Proposal {
         may_delegate: bool,
         available: &BTreeSet<ProviderId>,
         check: impl Fn(&ModelRef) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), AliasRefusal> {
         if self.blocked.is_empty() {
             return Ok(());
         }
@@ -990,15 +997,24 @@ impl Proposal {
                     .map(|s| s.value),
                 _ => None,
             };
-            if let Some(failure) = name.and_then(model_alias).and_then(|a| self.blocked.get(a)) {
-                return Err(failure.clone());
+            if let Some(alias) = name.and_then(model_alias)
+                && let Some(message) = self.blocked.get(alias)
+            {
+                return Err(AliasRefusal {
+                    role,
+                    alias,
+                    message: message.clone(),
+                });
             }
         }
         Ok(())
     }
 
-    pub fn report_skips(&self, scanner: &Scanner) {
+    pub fn report_skips(&self, scanner: &Scanner, reported: Option<&str>) {
         for line in &self.diagnostics.warnings {
+            if reported.is_some_and(|reason| reason.contains(line)) {
+                continue;
+            }
             eprintln!("fusor: {}", shown_safely(&scanner.redact(line).text));
         }
     }

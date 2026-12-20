@@ -72,6 +72,10 @@ tool definitions on demand.
 
 ### Delegation
 
+- **[A live scout](specs/2026-12-19-sidekick-everywhere.md#the-sidekick-as-a-scout).**
+  The sidekick can now answer questions in any trusted folder. Fusor checks its
+  quotes and flags stale or incomplete evidence. Next, give editing sidekicks
+  private history outside the folder when there's no Git history.
 - **[Clearer handoffs][g4].** The lead would spell out each task's limits, take
   over repeated failures and wait for review and merge before calling an edit
   done. You'd hear which changes still need your approval.
@@ -190,8 +194,7 @@ These are in priority order. Several ideas here draw on Perplexity's
   screenshots, customise keys and themes, run `/compact` and see changes with `/diff`.
 - **[Review and rewind][workflow].** Review a branch or pull request, follow up on
   failed checks and rewind the conversation and files to an earlier prompt.
-- **[Held changes][terminal].** Inspect held work in a read-only checkout. A
-  [proposal for scripts][startup] would hold delegated work if `-p` omits `--land`.
+- **[Held changes][terminal].** Inspect held work in a read-only checkout.
 - **[Diagnostics][workflow].** Check setup with `fusor doctor` and inspect
   a single task. [`fusor config`](setup.md#reading-fusor-config) already shows
   which file or flag supplied a setting.

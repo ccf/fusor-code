@@ -270,11 +270,24 @@ fn read_at(path: &Path, start: u64, n: usize) -> io::Result<Vec<u8>> {
 /// Output past the store limit is not stored; the marker then gives the stored and dropped
 /// byte counts, and the tail still comes from the stream's real end.
 pub fn cap_output(
+    captured: Captured,
+    is_error: bool,
+    cap_chars: usize,
+    store: &SessionStore,
+    lock: &LiveLock,
+) -> ToolOutput {
+    cap_observed(captured, is_error, cap_chars, store, lock, None)
+}
+
+/// Take the scout's excerpt where the actual head, tail and omission are known.
+/// Output may itself contain text that looks like a truncation marker.
+pub(crate) fn cap_observed(
     mut captured: Captured,
     is_error: bool,
     cap_chars: usize,
     store: &SessionStore,
     lock: &LiveLock,
+    sample: Option<&mut crate::evidence::Sample>,
 ) -> ToolOutput {
     let result = |content: String, pointer: Option<BlobRef>| ToolOutput {
         content,
@@ -298,6 +311,9 @@ pub fn cap_output(
         };
         let text = String::from_utf8_lossy(&bytes);
         if text.chars().count() <= cap_chars {
+            if let Some(s) = sample {
+                s.push_decoded(&bytes, &text, 0);
+            }
             return result(text.into_owned(), None);
         }
     }
@@ -308,12 +324,12 @@ pub fn cap_output(
     } else {
         (SUCCESS_HEAD_CHARS.min(cap_chars), 0)
     };
-    let head = match captured.head(head_chars * MAX_CHAR_BYTES) {
+    let raw_head = match captured.head(head_chars * MAX_CHAR_BYTES) {
         Ok(b) => b,
         Err(e) => return fail(e),
     };
-    let head_bytes = head.len() as u64;
-    let head = String::from_utf8_lossy(&head);
+    let head_bytes = raw_head.len() as u64;
+    let head = String::from_utf8_lossy(&raw_head);
     // When the store limit is below the head, the head already shows every stored byte, so
     // the tail must come from the dropped bytes alone or it would repeat them.
     let head_has_all_stored =
@@ -326,13 +342,25 @@ pub fn cap_output(
     } else {
         captured.tail(tail_bytes)
     };
-    let tail = match tail {
+    let raw_tail = match tail {
         Ok(b) => b,
         Err(e) => return fail(e),
     };
-    let tail = String::from_utf8_lossy(&tail);
-    let tail = last_chars(&tail, tail_chars);
+    let decoded_tail = String::from_utf8_lossy(&raw_tail);
+    let tail = last_chars(&decoded_tail, tail_chars);
 
+    if let Some(s) = sample {
+        s.push_decoded(&raw_head, head, 0);
+        if !head.is_empty() && !tail.is_empty() {
+            s.cut_after.push(head.lines().count() as u32);
+            if !head.ends_with('\n') {
+                s.text.push('\n');
+            }
+        }
+        s.push_decoded(&raw_tail, tail, decoded_tail.len() - tail.len());
+        s.omissions
+            .push(format!("command output cut from {len} bytes"));
+    }
     let (marker, pointer) = match captured.store(store, lock) {
         Ok(r) if dropped == 0 => (
             format!("[output truncated: {len} bytes; full output at {r}; use ReadStored]"),

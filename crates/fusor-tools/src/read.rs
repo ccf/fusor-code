@@ -2,7 +2,13 @@
 
 use std::fs::{File, Metadata};
 use std::io::{self, BufRead, BufReader, Read as _, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+
+use fusor_protocol::evidence::FileIdentity;
+use sha2::{Digest, Sha256};
+
+use crate::evidence::Sample;
 
 use async_trait::async_trait;
 use fusor_protocol::ToolSpec;
@@ -92,6 +98,13 @@ impl Tool for Read {
                 "Read: {}: `column` applies only to an enveloped read",
                 path.display()
             ));
+        }
+        if let Some(book) = &ctx.evidence {
+            let mut sample = Sample::new(path.to_string_lossy().into_owned());
+            return match observe(ctx, &canonical, &input, &mut sample, book.max_bytes) {
+                Ok(text) => book.record(ctx, sample, ToolOutput::ok(text)),
+                Err(msg) => ToolOutput::error(format!("Read: {}: {msg}", path.display())),
+            };
         }
         match read(&canonical, input.offset, input.limit) {
             Ok((text, meta)) => {
@@ -218,6 +231,58 @@ impl<R: BufRead> BufRead for Lossy<R> {
     }
 }
 
+/// The file digest covers exactly the descriptor used for the excerpt. Large
+/// files can still be paged through the streaming redactor without buffering
+/// them or claiming a full-file freshness check.
+fn observe(
+    ctx: &ToolCtx,
+    path: &Path,
+    input: &Input,
+    sample: &mut Sample,
+    max_bytes: u64,
+) -> Result<String, String> {
+    if input.limit == Some(0) {
+        return Err("`limit` must be at least 1".into());
+    }
+    let (file, meta) = open_text(path)?;
+    check_whole_read(WholeRead::File, meta.len(), input.offset, input.limit)?;
+    let hashed_bytes = meta.len().min(max_bytes);
+    let mut prefix = Vec::new();
+    (&file)
+        .take(hashed_bytes)
+        .read_to_end(&mut prefix)
+        .map_err(|e| e.to_string())?;
+    if prefix.len() as u64 != hashed_bytes {
+        return Err("file changed during the read, try again".into());
+    }
+    if meta.len() > hashed_bytes {
+        sample
+            .omissions
+            .push(format!("digest covers only the first {hashed_bytes} bytes"));
+    }
+    sample.file = Some(FileIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        sha256: Sha256::digest(&prefix).into(),
+        hashed_bytes,
+    });
+    // Continue through the same file after the prefix, redacting across
+    // the boundary before selecting any lines or truncating their display.
+    let input_bytes = prefix.as_slice().chain(BufReader::new(file));
+    // The redactor accepts bytes. Decode each displayed line afterwards so
+    // read-ahead and multiline redactions cannot misplace a decoding loss.
+    let mut reader = read_stored::redacted(ctx, input_bytes);
+    numbered_page(
+        &mut reader,
+        input.offset,
+        input.limit,
+        ctx.cap_chars,
+        Some(sample),
+    )
+}
+
 /// The numbered lines, and the metadata of the file they were read from.
 fn read(
     path: &Path,
@@ -264,7 +329,30 @@ pub(crate) fn numbered_lines(
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> Result<String, String> {
+    numbered_page(reader, offset, limit, CAP_CHARS, None)
+}
+
+pub(crate) fn numbered_page(
+    reader: &mut impl BufRead,
+    offset: Option<u64>,
+    limit: Option<u64>,
+    cap: usize,
+    mut sample: Option<&mut Sample>,
+) -> Result<String, String> {
     let start = offset.unwrap_or(1).max(1);
+    if let Some(s) = sample.as_mut() {
+        s.start_line = u32::try_from(start).map_err(|_| "`offset` is too large")?;
+        if start > 1 {
+            s.omissions
+                .push(format!("earlier lines before {start} omitted"));
+        }
+    }
+    let cap = cap.min(CAP_CHARS);
+    let page = if sample.is_some() {
+        crate::evidence::body_cap(cap)
+    } else {
+        cap - NOTE_ROOM
+    };
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     let end = start.saturating_add(limit);
 
@@ -282,21 +370,50 @@ pub(crate) fn numbered_lines(
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.strip_suffix('\r').unwrap_or(&text);
-        let cut = truncate_chars(text, MAX_LINE_CHARS);
-        let mut entry = format!("{n:>6}\t{cut}");
-        if cut.len() < text.len() {
+        let mut entry = format!("{n:>6}\t");
+        let width = MAX_LINE_CHARS.min(page.saturating_sub(entry.len() + 1));
+        let cut = truncate_chars(text, width);
+        entry.push_str(cut);
+        if cut.len() < text.len() && width == MAX_LINE_CHARS && page >= MAX_LINE_CHARS + 48 {
             entry.push_str(" [line cut at 2000 characters]");
         }
         entry.push('\n');
         let len = entry.chars().count();
-        if chars + len > CAP_CHARS - NOTE_ROOM {
-            out.push_str(&format!(
-                "[output cut at {CAP_CHARS} characters; continue with offset {n}]\n"
-            ));
+        if chars + len > page {
+            let note = format!("[output cut at {cap} characters; continue with offset {n}]\n");
+            if let Some(s) = sample.as_mut() {
+                s.omissions.push(format!("cut before line {n}"));
+                if note.len() > page.saturating_sub(chars) {
+                    return Ok(out);
+                }
+            }
+            out.push_str(&note);
             return Ok(out);
+        }
+        if let Some(s) = sample.as_mut() {
+            s.text.push_str(cut);
+            s.text.push('\n');
+            // A literal U+FFFD is valid text. An invalid sequence beyond
+            // this line's display cut does not affect the visible prefix.
+            if std::str::from_utf8(&line).is_err_and(|e| e.valid_up_to() < cut.len()) {
+                s.lossy_lines
+                    .push(u32::try_from(n).map_err(|_| "line number is too large")?);
+            }
+            if cut.len() < text.len() {
+                if s.cut_after.is_empty() {
+                    s.omissions.push("long lines cut".into());
+                }
+                s.cut_after
+                    .push(u32::try_from(n).map_err(|_| "line number is too large")?);
+            }
         }
         chars += len;
         out.push_str(&entry);
+    }
+    if let Some(s) = sample
+        && !reader.fill_buf().map_err(|e| e.to_string())?.is_empty()
+    {
+        s.omissions.push(format!("later lines after {n} omitted"));
     }
     if out.is_empty() {
         if n == 0 && start == 1 {

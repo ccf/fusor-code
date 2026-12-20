@@ -82,7 +82,10 @@ fn only_an_active_sidekick_depends_on_its_alias() {
     let env = fixture(FABLE, "my fable");
     env.write_fusor_settings(json!({"sidekick":{"model":"fable"}}));
     succeeds(&env, SOLO, "claude-sonnet-5-5");
-    refuses_each_time(&env, &["--land", "hold"], FABLE, "my fable");
+    env.respond(end_turn("ok", usage(10, 0, 0, 5)));
+    let warning = succeeds(&env, &["--land", "hold"], "claude-sonnet-5-5");
+    assert!(warning.contains("the lead works alone") && warning.contains("cannot use alias fable"));
+    assert_eq!(warning.matches(FABLE).count(), 1);
     env.write_fusor_settings(json!({"lead":{"model":"sonnet"}}));
     refuses_each_time(
         &env,

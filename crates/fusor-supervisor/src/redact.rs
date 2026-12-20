@@ -32,7 +32,8 @@ pub(crate) fn journal_entry(scanner: &Scanner, e: &JournalEntry) -> JournalEntry
         }
         JournalEntry::Approval { command, .. } => r(command),
         JournalEntry::ProcessLeftover { cmd, .. } => r(cmd),
-        JournalEntry::GateOverride { reason, .. }
+        JournalEntry::CopyUnavailable { reason }
+        | JournalEntry::GateOverride { reason, .. }
         | JournalEntry::RevertAbandoned { reason, .. }
         | JournalEntry::Parked { reason, .. }
         | JournalEntry::SupervisorStopped { reason }
@@ -280,7 +281,7 @@ mod tests {
     fn task_result() -> TaskResult {
         TaskResult {
             task_id: TaskId(1),
-            base_sha: GitSha::parse(&"a".repeat(40)).unwrap(),
+            base_sha: Some(GitSha::parse(&"a".repeat(40)).unwrap()),
             head_sha: None,
             plan_ref: PlanRef {
                 step: StepId(1),

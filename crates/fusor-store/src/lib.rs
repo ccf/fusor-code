@@ -10,6 +10,7 @@
 //! sessions/<id>/journal.jsonl      one JournalRecord per line
 //! sessions/<id>/blobs/<sha256>     content-addressed blobs
 //! sessions/<id>/spill/<uuid>       spill files for captured tool output
+//! sessions/<id>/spill/scout-index-* temporary Git indexes for live scouts
 //! ```
 //!
 //! Directories are created with mode 0700 and files with mode 0600.
@@ -37,6 +38,9 @@ pub use gc::GcReport;
 pub use journal::JournalRecord;
 pub use log::LogRecord;
 pub use schema::{Migration, SCHEMA_VERSION, migrate};
+
+/// Directory names reserved for the private index of one scout command.
+pub const SCOUT_INDEX_PREFIX: &str = "scout-index-";
 
 /// A session's id: a v7 UUID, so ids sort by creation time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -317,7 +321,7 @@ impl SessionStore {
     }
 
     /// Takes the live lock of an existing session, to write to it again. `None` when another
-    /// holder has it.
+    /// holder has it. Once locked, discard index copies a crash left behind.
     ///
     /// gc removes a session while holding its lock, so once the lock is taken this checks
     /// that the lock file is still the one in the session directory; a session removed
@@ -366,7 +370,23 @@ impl SessionStore {
             }
             Err(e) => return Err(e.into()),
         }
-        Ok(Some(LiveLock { id: *id, dir, file }))
+        let lock = LiveLock { id: *id, dir, file };
+        gc::discard_scout_indexes(&lock.dir)?;
+        Ok(Some(lock))
+    }
+
+    /// Resume opens the lead, but a scout's private index belongs to its child
+    /// session. Check these only on resume, not on every lead lock acquisition.
+    pub fn discard_child_scout_indexes(&self, lead: &LiveLock) -> Result<(), StoreError> {
+        self.check_lock(lead)?;
+        for child in self.children(lead.id())?.ids {
+            if !gc::scout_indexes(&self.session_dir(&child))?.is_empty() {
+                // A live child keeps its index. The lead lock prevents gc from
+                // removing this child between the scan and taking its lock.
+                drop(self.lock_session(&child)?);
+            }
+        }
+        Ok(())
     }
 
     /// Every session with a `meta.json`, in id (creation) order, and the entries whose meta

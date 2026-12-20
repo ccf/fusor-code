@@ -34,6 +34,7 @@ impl Record for LogRecord {
 
     fn write_schema(body: &LogEvent) -> u32 {
         match body {
+            LogEvent::ScoutObservation { .. } => 5,
             LogEvent::CompactionStarted { model: Some(_), .. }
             | LogEvent::ModelTurn {
                 compaction: Some(_),

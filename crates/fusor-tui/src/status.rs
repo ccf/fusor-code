@@ -279,12 +279,17 @@ impl App {
             ("Off", c.attention)
         };
         let (label, name) = mode_fact(s.mode, width);
+        let scouts = match self.panel.scouts {
+            0 => String::new(),
+            n => n.to_string(),
+        };
         let second = fit_row(
             Line::default(),
             width,
             &c,
             [
                 (label, name.into(), mode),
+                ("Scouts: ", scouts, c.value),
                 ("Delegation: ", delegation.into(), style),
                 ("Sandbox: ", "Off".into(), c.value),
                 ("Auto reviewer: ", "Off".into(), c.value),
