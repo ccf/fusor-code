@@ -128,6 +128,12 @@ jobs:
           persist-credentials: false
       - name: Scope
         run: echo "full suite=$FULL, prose tests only=$PROSE"
+      - name: Terminal-Bench adapter
+        if: env.FULL == 'true' && runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/bench-tests"
+          "$RUNNER_TEMP/bench-tests/bin/python" -m pip install pytest==9.0.2
+          "$RUNNER_TEMP/bench-tests/bin/python" -m pytest -q evals/terminal-bench/tests
       # The hosted Linux image ships toolchains this job never uses. Removing them frees
       # tens of gibibytes; a run that ended with under 1 GiB free failed the tests whose
       # harness repo requires that much.
