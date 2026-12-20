@@ -54,6 +54,8 @@ https://swe-rebench.com
 
 ## What must be built
 
+The [Harbor adapter and run instructions](../../evals/terminal-bench/README.md) cover Terminal-Bench.
+
 1. Give the public runner an adapter that installs Fusor from a release
    archive and runs [`fusor -p`](../headless.md) with the task prompt.
    Pass `--model` and `--effort`, `--no-delegate` for a single model or

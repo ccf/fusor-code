@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(git push *)",
+      "Bash(cargo publish *)",
+      "Bash(npm publish *)",
+      "Bash(pnpm publish *)",
+      "Bash(yarn publish *)",
+      "Bash(twine upload *)",
+      "Bash(docker push *)"
+    ]
+  }
+}
