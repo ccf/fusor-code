@@ -8,14 +8,16 @@ Code references for B5, B6 and the permission reviewer are to `c3c6ca8`. The oth
 
 ## Two fusion patterns
 
-- **Lead and sidekick.** Can the pair lower the total cost per task while staying close to the pass rate of the lead working alone? Keep the lead's effort the same. Count the cost of both models, including failed attempts and work the lead redoes.
-- **Lead, sidekick and critic.** A frontier model from another provider may see mistakes the pair missed. Can the three beat the pass rate of the best single model at high effort on the same task budget? Cost comes second.
+Delegation and review are independent. The lead can work alone, with a sidekick, with a critic or with both. On a task with no code to write, the sidekick may just scout for the lead or have nothing to do. Both are normal.
 
-In G1, **resolve rate** is the share of tasks that pass. The [benchmark plan](../plans/2026-12-19-benchmarks.md) takes both questions to public task sets.
+- **Cost at near-lead quality.** Which configurations lower total cost per task while staying close to the pass rate of the lead working alone at the same effort? Count all roles, failed attempts and work the lead redoes.
+- **Quality above the best single model.** Which configurations beat the pass rate of the best single model at high effort on the same task budget? Cost comes second.
+
+In G1, **resolve rate** is the share of tasks that pass. The [benchmark plan](../plans/2026-12-19-benchmarks.md) asks both questions on each benchmark, with all four configurations.
 
 ## Rules this spec keeps
 
-- **No borrowed numbers.** Fusor states no saving, percentage or benchmark figure as its own unless Fusor measured it. Fusor has one measured run: 30 tasks, lead alone, 22 resolved, $7.35 in total (`evals/results/2026-11-11-lead-only/summary.json`). No delegated run has been measured. Nothing in this spec assumes delegation saves money.
+- **No borrowed numbers.** The earlier sample (`evals/results/2026-11-11-lead-only/summary.json`) covered the lead alone. Neither that sample nor another agent's results tell us whether delegation saves money.
 - **No gate on evidence that cannot carry it.** Each comparison names one primary metric before it runs. A figure taken from too few delegated runs is reported as "too few to measure". A small task set can show a gross effect and nothing finer.
 - **The person chooses who pays.** A trusted repository's [Fusor settings](2026-12-19-settings.md#what-runs) may name the models, including the critic in B6. Only the person can choose the account, provider endpoints and spending cap. Other new settings in this spec stay personal or take a launch flag.
 - **Nothing a repository's author or a sidekick writes steers the lead or the person.** Anything the runtime tells the lead about past work is built from typed events: counts, names from closed lists and model ids.
@@ -84,21 +86,21 @@ The `Arm` enum has one value, `LeadOnly` (`main.rs:110-113`), and the runner add
 
 `fusor-eval run --arm lead-only` keeps working as it does now. A new subcommand, `fusor-eval compare --arms arms.json --tasks … --repeats N --out DIR`, runs every arm. It refuses an arms file with no `primary_metric`.
 
-**How a delegated task is launched.** The same command line as today without `--no-delegate`, plus `--sidekick-model` and `--level`. Everything else is the same for every arm:
+**How each arm is launched.** Pass `--no-delegate` without a sidekick. With one, omit that flag and pass `--sidekick-model` and `--level`.
 
-- **Landing mode:** `--land in-place`, as now. In a `-p` run merged work stays on the integration branch until the end of the run and then lands (`delegation.md:28`). The task's diff against the starting commit is still the prediction. A run that ends with a held landing or failed final gates has `needs_you: true` (`results.rs:53-56`); its diff is what reached the tree, which may be nothing. That counts as unresolved. It is the product's real behaviour and is not corrected for.
+- **Landing mode.** Pass `--land in-place` only with a sidekick. In a `-p` run merged work stays on the integration branch until the end of the run and then lands (`delegation.md:28`). The task's diff against the starting commit is still the prediction. A run that ends with a held landing or failed final gates has `needs_you: true` (`results.rs:53-56`). Its diff is what reached the tree, which may be nothing. That counts as unresolved. It is the product's real behaviour and is not corrected for.
 - **Permission profile:** the same file for every arm (`evals/README.md:214-216`). The run is unattended and no reviewer is wired, so the profile alone answers a sidekick's ask, and the profile alone decides whether a brief's acceptance command is admitted. See "The image check" below.
-- **Lead effort.** When an arm names `level`, the eval tool passes `--level` and no `--effort`, so the profile sets both efforts. Give the pair's lead the same effort by name when it runs alone. C9 also runs the best single model alone at high effort.
-- **Critic.** With B6, pass `--critic-model` for each arm. Use `none` in every arm without a critic so a saved choice cannot add one.
+- **Lead effort.** When an arm names `level`, the eval tool passes `--level` and no `--effort`, so the profile sets both efforts. When the same lead runs without a sidekick, match its effort by name, with or without a critic. C9 also runs the best single model alone at high effort.
+- **Critic.** With B6, pass `--critic-model` for each arm. It works with `--no-delegate` for the lead and critic. Use `none` in every arm without a critic so a saved choice cannot add one.
 - **Keys:** for each arm the runner passes the provider keys of the models that arm names, and no others. Today that is one hard-coded key (`runner.rs:46`).
 - **A fixed draw for the review sample.** The supervisor draws a 10% sample of results for a full review packet from a seed that is random per process (`headless.rs:865`). The eval tool sets it with a hidden launch flag, `--review-sample-seed`, accepted only with `--print`. It is never read from a settings file or from a settings file's `env` block.
 
-**The image check: a gate before any paired run.** The delegated arm may not delegate at all inside the task images, for two reasons read from the code.
+**The image check.** This gates the sample comparisons of delegation. For C9 it only diagnoses problems. The delegated arm may never delegate inside the task images, for two reasons read from the code.
 
-- The profile allows `pytest *`, `python *`, `python3 *` and `tox *` (`evals/profiles/permissions.json`). The measured run was denied the image's own interpreter 16 times and its own `pytest` 3 times, by full path (`evals/results/2026-11-11-lead-only/tally.json`). An acceptance command written with that path is refused at admission. The lead then does the step itself, and the arm measures lead alone plus the delegation prompt.
+- The profile allows `pytest *`, `python *`, `python3 *` and `tox *` (`evals/profiles/permissions.json`). The earlier sample saw denials for the image's own interpreter and `pytest` by full path (`evals/results/2026-11-11-lead-only/tally.json`). An acceptance command written with that path is refused at admission. The lead then does the step itself, and the arm measures lead alone plus the delegation prompt.
 - Gates run in a fresh checkout. The images install each package for the image's own tree. A repository with compiled parts may not import from a fresh checkout. This is inferred and was not run.
 
-So before any paired run:
+For comparisons that depend on a working hand-off, run this check first.
 
 1. One task from each of the sample's 12 repositories runs in the delegated arm.
 2. A repository passes when its run shows an edit brief admitted, its gates run, and its result merged and landed.
@@ -134,7 +136,7 @@ The counts come from one place. `fusor stats` gains a `delegation` object with t
 
 **One task set for both arms.** Every paired figure is taken over the same tasks in both arms. The primary metric of a comparison is taken over every kept task. A run with no hand-off counts with a zero for a figure such as wasted spend. No task is dropped from one arm, or from both, because of how its run ended.
 
-**The floor.** Apply the floor to the hand-off cost, the lead-alone ratio and the counts that describe hand-offs. It does not apply to critic calls or total usage and cost by role. Compute each delegation figure over the tasks where delegation was attempted, in both arms, and never only over those where it delivered. A failed run stays in. Report the figure only when delegation was attempted on at least 10 tasks, in at least two of each one's three repeats. Below that the summary prints "too few to measure" in its place. The cost and resolve comparison of the two arms is still reported over every kept task, worded as "with delegation enabled", because that is what was compared.
+**The floor.** Apply the floor to the hand-off cost, the lead-alone ratio and the counts that describe hand-offs. It does not apply to critic calls or total usage and cost by role. Compute each delegation figure over the tasks where delegation was attempted, in both arms, and never only over those where it delivered. A failed run stays in. Report the figure only when delegation was attempted on at least 10 tasks, in at least two of each one's three repeats. Below that the summary prints "too few to measure" in its place. Still compare cost and resolve rate over every kept task. Describe arms by the roles enabled, even if a role went unused.
 
 **Pairing.** Every arm runs the same manifest in the same order: the kept tasks of `evals/sample/tasks.jsonl`, the 30 tasks drawn with seed `20261111` (`evals/README.md:156-158`). For each task the arms run one after another, in an order shuffled by a seed the run records, so a slow hour at a provider falls on both arms. Every arm uses the same host, the same permission profile and the same task budget. The lead-only arm is always run again in the same comparison. The 2026-11-11 figures are never the baseline, because the binary and the hash format have changed since (`evals/README.md:227-228`).
 
@@ -143,7 +145,7 @@ The counts come from one place. `fusor stats` gains a `delegation` object with t
 **What a comparison can and cannot show.**
 
 - One task is 3.3 points of resolve rate on 30 tasks. A difference of one or two tasks between arms is not a finding.
-- Cost per task is skewed: in the measured run the mean was $0.245 and the median $0.157. Totals are driven by a few long tasks. So the comparison reports the per-task paired difference of its primary metric, its median, and a seeded bootstrap 90% interval over tasks.
+- A few long tasks can drive total cost. The comparison reports the per-task paired difference of its primary metric, its median, and a seeded bootstrap 90% interval over tasks.
 - A comparison supports a claim only for its primary metric, and only when that interval excludes zero and the sign is the same in every repeat taken by itself. Otherwise the summary says "no difference shown". Higher is better for C2's cached share and C9's resolve rate. Lower is better for the rest. A feature becomes a default only on a difference in the better direction. One in the worse direction is reported as a loss. Every other figure is descriptive and supports no claim.
 - With several comparisons, chance alone can make a difference look real. A default is never changed on a comparison that was run once.
 - Resolve rate is reported for each repeat by itself, as four counts: resolved in both arms, in neither, in the first only, in the second only. Repeat k of one arm is paired with repeat k of the other. Each task's share of resolved repeats in each arm is listed beside them. No single table merges the repeats.
@@ -161,11 +163,11 @@ The counts come from one place. `fusor stats` gains a `delegation` object with t
 | C6 | One sidekick and two (B1) | Multi-step | Agent wall time per task | $100 |
 | C7 | Two sidekick models, each with and without the `strong` blocks (G3) | The kept sample tasks if the floor was met in C1, else multi-step | The difference between the two models' paired differences in cost per task. The `strong` model's own paired difference is the second, fixed check | $300 |
 | C8 | Same pair with B5 off and on | Multi-step | Lead model turns per eval task | Set before the run |
-| C9 | Best single model alone at high effort, lead alone, pair, pair with a critic on the same or another provider, wider review on the other provider (B6) | The kept sample tasks | Resolve rate at the same task budget | Set before the run |
+| C9 | Best single model alone at high effort, lead alone, lead and sidekick, lead and critic, all three with a critic on the same or another provider, wider review on the other provider (B6) | All sample tasks | Resolve rate at the same task budget | Set before the run |
 
-**Total eval spend.** The image check and C1 to C7 come to $1,065 at their ceilings. C8 and C9 are outside that sum. Each needs its own ceiling before it can run. The only measured cost is the lead-alone mean of $0.245 per task. What a delegated or multi-step task costs is unknown. Worst case without ceilings, at a $10 task budget, C1 alone is 270 runs and $2,700, which is why `compare` requires a ceiling. Each comparison is a separate decision for the owner.
+**Total eval spend.** The image check and C1 to C7 come to $1,065 at their ceilings. C8 and C9 are outside that sum. Each needs its own ceiling before it can run. What a delegated or multi-step task costs is unknown. Worst case without ceilings, at a $10 task budget, C1 alone is 270 runs and $2,700, which is why `compare` requires a ceiling. Each comparison is a separate decision for the owner.
 
-**The multi-step task set.** The sample's tasks are one step each. Lead-alone runs took 5 to 37 turns, and the prompt keeps short steps on the lead, so many will not delegate. G2 part 2, B1, B2, B3 and B5 need tasks of several steps.
+**The multi-step task set.** The sample's tasks are one step each. The prompt keeps short steps on the lead, so many runs will have no hand-off. G2 part 2, B1, B2, B3 and B5 need tasks of several steps.
 
 - 12 local tasks (`evals/README.md:100-119`) of 3 to 5 steps each, in one repository whose licence allows it.
 - It is committed, with its hash recorded, before any feature it judges is built. A task set written after a feature would be fitted to it.
@@ -199,7 +201,7 @@ Logs are not committed. They hold code from the task repositories.
 
 **Wording rules for any claim made from results.**
 
-1. Name the pair, the level, the Fusor commit, the date, the task set, the task count and the repeat count. When the image check left repositories out, say how many tasks were kept and that the rest could not run a hand-off at all.
+1. Name each role and its model and effort, the level if used, the Fusor commit, the date, the task set, the task count and the repeat count. When the image check left repositories out, say how many tasks were kept and why the rest were excluded.
 2. Give the figure with its interval. Never write "up to".
 3. Say "on this sample" in the same sentence. Never extend a result to other pairs, other task sets or a person's own sessions.
 4. Give cost and resolve rate together, never one without the other.
@@ -643,9 +645,9 @@ About 1,100 lines, one pull request. Depends on the multi-step set to be judged.
 - The running binary's prompt hash equals the hash the calibration recorded. The hash covers every compiled prompt file and the profile's version. A version number is not enough: a prompt may change inside one minor version.
 - The session used one pair throughout.
 
-**What it may say.** An example, with every figure made up for illustration:
+**What it may say.** Fill in the measured values in this template.
 
-> On Fusor's sample, lead alone cost 0.8 to 1.6 times what this pair cost. Basis: 14 tasks where delegation was tried, 3 repeats, this pair at standard, this build's prompts. The sample does not show that either is cheaper. This says nothing about your session.
+> On this sample, the lead alone cost {low} to {high} times what this pair cost. We tried delegation on {tasks} tasks with {repeats} repeats, this pair at {level} and this build's prompts. The sample does not show that either is cheaper. This says nothing about your session.
 
 The sentence "The sample does not show that either is cheaper" is printed whenever the interval includes 1.
 
@@ -753,7 +755,9 @@ A sidekick's passing Edit waits for acceptance (`machine.rs:373-375`). A takeove
 
 ### Design
 
-In the article cited in B5, Perplexity used a critic from another provider. Its score alone cannot tell us what the critic added. C9 compares the same pair with and without a critic and asks whether the three can beat the best single model.
+In the article cited in B5, Perplexity used a critic from another provider. Its score alone cannot tell us what the critic added. C9 tests adding a critic to the lead alone and to the lead with a sidekick.
+
+The sidekick and critic are independently optional. The lead can work alone. If both roles are enabled, the sidekick may have little to do. The critic can review the lead's own work even with `--no-delegate` or in a folder with no Git history. With no safe diff, record the skip as described below.
 
 **Who chooses.** The critic stays off until the person turns it on. When offering a critic, prefer a frontier model from a different provider than the lead if one has a price and usable access. A different model on the same provider is also a choice. Exclude the lead even under another name or route. A change of lead that would make it its own critic leaves the critic off until the person chooses again.
 
@@ -763,11 +767,11 @@ Resolve `critic.model` in [settings order](2026-12-19-settings.md#precedence). A
 
 At launch, use a choice the person has already approved by flag or in trusted settings without asking twice. An unattended run needs that choice in advance. Leave the critic off if the repository names a destination the person has yet to approve.
 
-**When to review.** At most one round per task, shared across attempts, takeover, changes of critic and resume. Choosing a critic turns B5 off. Clearing the critic leaves B5 off. The lead may set `skip_critic` in the brief or call `TaskReview skip_critic` on its own work before finishing. In a solo run with a critic, expose only that action of `TaskReview`. It applies to the current request. A marked task gets no call. Neither B5 nor B6 needs a change to `crates/fusor-policy`.
+**When to review.** At most one round per task, shared across attempts, takeover, changes of critic and resume. Choosing a critic turns B5 off. Clearing the critic leaves B5 off. The lead may set `skip_critic` in a brief or call `TaskReview skip_critic` for its own work before finishing. With a critic and no sidekick, expose only that action of `TaskReview`. It applies to the current request without a task id. A marked task gets no call. Neither B5 nor B6 needs a change to `crates/fusor-policy`.
 
 - **Sidekick.** Before handing the lead the first Edit packet in Review, ask about the diff from its base to its captured head and the brief's goal. Send the findings with the packet. Wait for the lead's decision.
 - **Takeover.** If the round is still available, use the brief's goal and the diff against the task's base at the first `finish_takeover`. Return the findings while the lead can still edit. The lead fixes the work or goes on, then calls `finish_takeover` again. Run the usual capture and gates.
-- **Solo.** Use the goal in the person's request. Compare the working tree at the start of that request with the tree at the proposed final reply. Include only the task's own changes in the diff. Hold the reply until the lead has considered the findings. This cannot undo a write.
+- **Lead's own work.** Use the person's request as the goal, even when there was no brief, the sidekick only answered a query or the lead has no sidekick. Compare the files at the start of the request with those at the proposed final reply. Include only the lead's own changes for that request. Leave out delegated edits and takeovers already covered above. Hold the reply until the lead has considered the findings. This cannot undo a write.
 
 **One request.** The first design aimed to keep the check cheap. Give the critic only the goal and the redacted diff. Put the entire diff, paths included, inside untrusted-data envelopes. Apply the same withholding rules as for a review packet (`packet.rs:72-79`) and the same check for secrets before sending (`crates/fusor-agent/src/scanning.rs:19-20`). No history, tools or permission asks. The critic cannot write, accept, reject, change the plan or merge.
 
@@ -781,7 +785,7 @@ The picker's Critic column starts at `None` unless a choice is in force. Mark a 
 
 ### On disk and compatibility
 
-Log each skip. Record each critic request in the session log before sending it. Keep the task id, model, destination, access, goal, diff and any extra context as sent, then the findings or failure, usage and cost. Use the person's request id for a solo task. Count the round on request, even if interrupted. On resume keep the skip for the task. Reuse the enveloped findings only for the same task and identical inputs. `fusor stats` counts the call once. Old logs have no critic. Older builds refuse logs with the new records (`jsonl.rs:175-192`, proposal 18).
+Log each skip. Record each critic request in the session log before sending it. Use the person's request id for the lead's own work and the task id for a delegated edit or takeover. Keep the model, destination, access, goal, diff and any extra context as sent, then the findings or failure, usage and cost. Count the round on request, even if interrupted. On resume keep the skip for the task. Reuse the enveloped findings only for the same task and identical inputs. `fusor stats` counts the call once. Old logs have no critic. Older builds refuse logs with the new records (`jsonl.rs:175-192`, proposal 18).
 
 ### Failure modes
 
@@ -791,26 +795,31 @@ Log each skip. Record each critic request in the session log before sending it. 
 
 ### Tests
 
-Script a finding and an empty list on each of the three paths. Check the order against acceptance, takeover gates and the solo reply. A skip, a retry after a round and a resume after a request make no call. Test a dirty tree, forged instructions in the diff and findings, an unknown field and a line outside the diff. Check the wider review's limit and redaction.
+Script a finding and an empty list on each of the three paths. Check the order against acceptance, takeover gates and the lead's final reply. Test the lead's own edits with no sidekick, an idle sidekick and a query only. Check that a task without a diff records a skip. A skip, a retry after a round and a resume after a request make no call. Test a dirty tree, forged instructions in the diff and findings, an unknown field and a line outside the diff. Check the wider review's limit and redaction.
 
 Try a trusted repository's choice, a local `none` and a flag. Check the preference with and without another provider available, the exclusion of the lead, refusal of a new destination and an unattended run with no prior approval. Check both destination displays, the picker, the status row, both plan stops and cost by role when two roles share a model.
 
 ### Cost and dependencies
 
-One critic request at most, plus the lead's turn to consider it where needed. Charge metered spend once to the session ceiling, separately from sidekick spend. Depends on G1. See proposals 22 to 24.
+One critic request at most per task, plus the lead's turn to consider it where needed. Charge metered spend once to the session ceiling, separately from any sidekick spend. Depends on G1. See proposals 22 to 24.
 
-**C9.** Choose the best single model from the published rankings before the run. Record the ranking and date. Run these arms on the same kept sample tasks.
+**C9.** Choose the best single model from the published rankings before the run. Record the ranking and date. Run every arm on the full sample. Record problems found by the image check and keep those tasks in every arm.
 
 1. The best single model alone at high effort.
-2. The pair's lead alone at the effort it uses in the pair.
-3. The lead with a sidekick on its own provider.
+2. The lead alone.
+3. The lead with a sidekick on the lead's provider.
 4. The same pair with a critic on the lead's provider.
 5. The same pair with a frontier critic from another provider.
 6. The same three models as in arm 5 with the wider review.
+7. The lead and critic from arm 5, without a sidekick.
 
-Fix the pair's effort and level throughout. Keep the critic to one round, include its spend in the task budget and leave B5 off in every arm.
+Fix the lead's effort across arms 2 to 7. Keep the same sidekick, effort and level wherever a sidekick is enabled. Match the critic's effort and review scope in arms 5 and 7. Allow at most one round per task, include its spend in the task budget and leave B5 off in every arm.
 
-The primary metric is **resolve rate at the same task budget** over every kept task. The main comparison is arm 5 against arm 1, the best single model. Compare arm 6 with arm 1 too, and with arm 5 for the effect of extra context. Also compare the pair with its lead, each critic arm with the pair and arms 4 and 5 with each other. Use the mean paired difference in each task's share of resolved repeats for the interval. Keep G1's resolve counts by repeat.
+The primary metric is **resolve rate at the same task budget** over every task, including runs with no hand-off or no critic call. The main comparison is arm 5 against arm 1, the best single model. Compare arms 6 and 7 with arm 1 too. Use the mean paired difference in each task's share of resolved repeats for the interval. Keep G1's resolve counts by repeat.
+
+- To measure what a critic adds, compare arm 7 with 2 and arms 4, 5 and 6 with 3.
+- To measure what a sidekick adds, compare arm 3 with 2 and arm 5 with 7.
+- Compare arms 4 and 5 for the choice of critic and arms 5 and 6 for the extra context.
 
 Report calls, skips by reason, findings, fixes, critic spend, total cost and cost per resolved task alongside. A higher resolve rate can still cost more per resolution. If the critic models differ, the comparison can rank those choices for this pair. It cannot isolate the provider's effect.
 
@@ -897,7 +906,7 @@ For open items use the stated default unless the owner chooses otherwise. Spendi
 
 1. **First pair to measure.** Default: the lead with `claude-haiku-5-5` as sidekick, because only that provider path has run against a live key. Alternative: the default pair with `gpt-6-luna` first, which means the first live run of that path happens inside an eval.
 2. **The eval permission profile.** Default: add allow rules for `cd` and for the task images' own interpreter and test runner by full path, so an acceptance command written that way is admitted, and re-run the lead-only arm under the same profile. Alternative: keep the profile as it is. Briefs with such commands are then refused, and the delegated arm mostly measures the lead alone.
-3. **The image check as a gate.** Default: one delegated task per repository before any paired run; repositories that cannot admit, gate and merge a task are left out of both arms; under 15 kept tasks, no paired run on the sample. Alternative: run all 30 and report `briefs_refused`. That costs less up front and risks a comparison that says nothing about delegation.
+3. **The image check as a gate.** For sample comparisons that depend on delegation, first try one delegated task per repository. By default, if that run cannot admit, gate and merge a task, exclude the repository from every arm. Under 15 kept tasks, skip the paired run on the sample. The alternative is to run all 30 and report `briefs_refused`. That costs less up front and risks a comparison that says nothing about delegation. C9 always uses the full sample.
 4. **Repeats and spending ceilings (open).** The proposal is 3 repeats per arm, a $10 task budget and $1,065 in ceilings for the image check and C1 to C7. C8 and C9 each need a separate ceiling. The owner also sets a ceiling for each public benchmark stage before it starts.
 5. **The floor for delegation figures.** Default: delegation attempted on at least 10 tasks, in two of three repeats, else "too few to measure"; a run whose hand-offs all failed counts and is never dropped. Alternative: 15, which is safer and more likely to leave the hand-off figure and the lead-alone line empty.
 6. **The multi-step task set.** Default: 12 local tasks of 3 to 5 steps in one repository, committed before step 5, read for gross effects only. Alternative: no such set. Then G2 part 2, B1, B2, B3 and B5 cannot be judged and stay off or unbuilt.
@@ -916,11 +925,11 @@ For open items use the stated default unless the owner chooses otherwise. Spendi
 19. **`profile.level` from a repository.** A repository's settings may set the level today, and the level sets efforts, which change cost. B2 would make it set more. Default: make `profile.level` user-only in the pull request that ships B2. Alternative: leave it, and have B2's per-type efforts apply only when the level came from a flag or the user's settings.
 20. **G2 part 1 against the picker plan.** Default: part 1 lands after the plan's part 3e, since both rewrite `run_sidekick`. Alternative: part 1 first, and the plan's parts 3c to 3e rebase over it.
 21. **May a result reach the merge queue without a lead turn to review it (B5)?** By default keep the review turn outside C8. The alternative is to let a person enable B5 for briefs that carry advance acceptance.
-22. **Name of the third role (B6).** The default is `critic`. Keep `reviewer` for permission asks.
+22. **Name of the role for finished work (B6).** The default is `critic`. Keep `reviewer` for permission asks.
 23. **Choosing a critic (decided).** Keep it off until the person turns it on. Prefer another provider when available. A trusted repository may name a critic. Ask before first use of a new destination.
 24. **Critic rounds per task (B6).** Keep one round at most and none on a skip. Test whether giving the critic more context in that round helps.
 25. **Priority (decided).** B6 moves to Now with G1. The picker's Critic column follows B6.
-26. **Two patterns, two measures (decided).** The pair aims to stay close to its lead's pass rate at lower cost per task. The three models aim to beat the best single model's resolve rate at the same task budget. Cost is secondary for the three.
+26. **Two patterns, two measures (decided).** The sidekick and critic are independently optional. On each public benchmark compare all four configurations for cost at near-lead quality and for resolve rate against the best single model at the same task budget.
 
 ## Not settled by reading the code
 
@@ -933,4 +942,4 @@ For open items use the stated default unless the owner chooses otherwise. Spendi
 - How the lead's system blocks could change at a compaction (G3). Not designed.
 - What a delegated or a multi-step task costs. Every ceiling here is a limit, not an estimate.
 - Whether B5 saves any lead turns and whether the results passed on without review are worse. C8 measures turns. Gate failures, reverts and unresolved tasks can miss regressions.
-- Whether the three models beat the best single model at the same task budget, and whether a different provider or a wider review helps (B6). C9 compares the chosen models.
+- Whether a lead and critic, with or without a sidekick, beat the best single model at the same task budget, and whether a different critic or a wider review helps (B6). C9 compares the chosen models.

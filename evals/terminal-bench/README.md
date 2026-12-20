@@ -11,11 +11,20 @@ Modal or Daytona. Task images target x86 Linux. Emulation on Apple silicon
 can change which attempts time out. Give each attempt a fresh disposable
 sandbox. Never mount personal credentials into it.
 
-**A pair runs solo in a plain directory or a repository without a commit.**
-On a trusted task, Fusor logs the reason and continues with the lead.
-Check `delegation` and `delegation_counts.child_sessions` in `fusor-run.json`.
-If most tasks lack a usable Git checkout, the pair score will mostly
-measure the lead alone. The adapter preserves the task's Git state.
+**Wait for a release that meets the [benchmark prerequisites](../../docs/plans/2026-12-19-benchmarks.md#before-any-run)
+before running even the smoke test.** Then run the same tasks in all four
+configurations at each stage.
+
+| Configuration | Status |
+|---|---|
+| Lead alone | Available |
+| Lead and sidekick | Available |
+| Lead and critic | Waiting for the critic |
+| Lead, sidekick and critic | Waiting for the critic |
+
+Today, without a commit at `HEAD`, the lead cannot delegate queries or edits.
+Fusor logs the reason and continues with the lead. Check `delegation` in
+`fusor-run.json`. An available sidekick may also have little or no work.
 
 ## Before spending anything
 
@@ -48,6 +57,8 @@ harbor run --help
 
 Choose a release and replace the cap placeholder with the agreed USD amount.
 The commands below share these settings. `-k 1` asks for one attempt per task.
+Every `-t` filter needs the full `terminal-bench/<task>` name. A short name
+gives `No tasks matched the filter(s)`.
 
 ```bash
 VERSION='<X.Y.Z>'
@@ -58,7 +69,7 @@ run_fusor_bench() {
     local task
     local -a filters=()
     for task in "${tasks[@]}"; do
-        [[ -n "$task" ]] || return 1
+        [[ "$task" == terminal-bench/?* ]] || return 1
         filters+=(-t "$task")
     done
     (( ${#filters[@]} )) || return 1
@@ -72,8 +83,8 @@ run_fusor_bench() {
 The adapter asks Harbor for curl, tar, CA certificates, coreutils, Git
 and Bash. It selects the container's x86_64 or aarch64 Linux release,
 checks the matching entry in `SHA256SUMS` and installs
-`/installed-agent/fusor`. For an unreleased build, keep the explicit version
-and add `--ak local_archive=/opt/build/fusor.tar.gz` to a command. This
+`/installed-agent/fusor`. For an install-only check of an unreleased build,
+keep the explicit version and add `--ak local_archive=/opt/build/fusor.tar.gz`. This
 trusted archive must already exist **inside** the sandbox, with a top-level
 `fusor` executable. It skips the release download and checksum lookup.
 The installer hashes and extracts the same private copy of the local archive.
@@ -87,23 +98,26 @@ keys. Missing or invalid build information stops the run before it spends.
 
 ## Smoke test
 
-Choose three CPU-only task IDs from the dataset. GPT-6 Luna has the joint
-lowest base rates in [Fusor's price table](../../crates/fusor-provider/prices.json).
-After reserving three caps against the smoke ceiling, run
+Choose three CPU-only tasks. Luna and Haiku have the joint lowest base
+rates in [Fusor's price table](../../crates/fusor-provider/prices.json).
+Reserve three caps per configuration against the smoke ceiling before running.
 
 ```bash
-tasks=('<task-1>' '<task-2>' '<task-3>')
+tasks=('terminal-bench/<task-1>' 'terminal-bench/<task-2>' 'terminal-bench/<task-3>')
 run_fusor_bench -m openai/gpt-6-luna --ak sidekick=none
+run_fusor_bench -m openai/gpt-6-luna --ak sidekick=anthropic/claude-haiku-5-5
 ```
 
-Check that installation, edits, commands and grading worked. Check the
-three costs and times against the trial logs before starting step A.
+For the other two configurations, repeat both commands with the same
+`--ak critic=provider/model`.
+Check installation, edits, commands and grading. Check costs, times and
+delegation against the trial logs before starting step A.
 
 ## Step A and configurations
 
-Fix about 20 tasks without GPU requirements in `step-a.txt`, one task ID
-per line. Record broken tasks before changing the list. Set the new ceiling
-and run this high-effort baseline once on each task.
+Fix about 20 tasks without GPU requirements in `step-a.txt`, one full
+`terminal-bench/<task>` per line. Record broken tasks before changing the
+list. Set the new ceiling and run this high-effort baseline once on each task.
 
 ```bash
 tasks=()
@@ -113,7 +127,7 @@ done < step-a.txt
 run_fusor_bench -m openai/gpt-6.3-astra --ak effort=high --ak sidekick=none
 ```
 
-Use the same task list, machine type, time limits and cap for each available
+Use the same task list, machine type, time limits and cap for each
 configuration. The baseline also serves as Astra's solo control. Run each
 command separately after checking the stage balance.
 
@@ -125,16 +139,24 @@ run_fusor_bench -m anthropic/claude-opus-5-5 --ak effort=high --ak sidekick=open
 # Astra with Terra
 run_fusor_bench -m openai/gpt-6.3-astra --ak effort=high --ak sidekick=openai/gpt-6.1-terra
 
-# Controls for the two critic runs
+# Controls for the critic runs
+run_fusor_bench -m anthropic/claude-fable-5-2 --ak effort=high --ak sidekick=none
 run_fusor_bench -m anthropic/claude-fable-5-2 --ak effort=high --ak sidekick=anthropic/claude-sonnet-5-5
 run_fusor_bench -m openai/gpt-6.3-astra --ak effort=high --ak sidekick=anthropic/claude-sonnet-5-5
 ```
 
-The following comparisons need a future build. If `fusor --help` lacks
+The following comparisons require the critic. If `fusor --help` lacks
 `--critic-model`, the adapter stops with `this Fusor version has no critic`
 before starting the task.
 
 ```bash
+# Lead and critic
+run_fusor_bench -m anthropic/claude-fable-5-2 --ak effort=high \
+    --ak sidekick=none --ak critic=openai/gpt-6.3-astra
+run_fusor_bench -m openai/gpt-6.3-astra --ak effort=high \
+    --ak sidekick=none --ak critic=anthropic/claude-fable-5-2
+
+# Lead, sidekick and critic
 run_fusor_bench -m anthropic/claude-fable-5-2 --ak effort=high \
     --ak sidekick=anthropic/claude-sonnet-5-5 --ak critic=openai/gpt-6.3-astra
 run_fusor_bench -m openai/gpt-6.3-astra --ak effort=high \
@@ -215,8 +237,8 @@ Cache writes stay separate in the result.
 
 `fusor-run.json` records the configuration, wall time around the Fusor
 command, process exit, subtype, outcome, cost and delegation. The top-level
-`git_commit` identifies the task's starting commit. Look inside
-`configuration` to identify the Fusor build.
+`git_commit` identifies the commit at Fusor launch, or is `null` without one.
+Look inside `configuration` to identify the Fusor build.
 
 | Field | Meaning |
 |---|---|
@@ -269,8 +291,9 @@ python3 -m pytest -q evals/terminal-bench/tests
 ```
 
 The tests use pytest, the standard library, local shell tools and a Harbor
-stand-in. The real runner has yet to be exercised. Check the custom agent
-import, repeated `-t` filters, retry flags and `--ak` forwarding against
+stand-in. An install-only trial with the real Harbor runner installed a
+Fusor release and recorded the agent and version without calling a model.
+Check repeated `-t` filters, retry flags and `--ak` forwarding against
 the installed CLI. The adapter assumes a suitable task working directory,
 release access during installation, separate complete stdout and stderr
 from agent exec, private environment passing, and a writable host
@@ -280,5 +303,7 @@ exec returns can leave a partial trial.
 
 The assumed job layout is isolated in [`read_trial`](collect.py). Each
 immediate trial directory holds `agent/fusor-run.json` and `result.json`.
-The latter's `verifier_result.rewards.reward` is 1 for pass and 0 for fail.
-Verify these paths and the reward on the first smoke run.
+The collector expects `verifier_result.rewards.reward` in `result.json` to
+be 1 for pass and 0 for fail. On the first graded run, verify these paths
+and values and check whether Harbor grades incomplete attempts after
+Fusor exits 4, 5 or 7.
