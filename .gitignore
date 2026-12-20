@@ -2,3 +2,8 @@ target/
 .superpowers/
 .claude/settings.local.json
 .DS_Store
+
+# Python bytecode and test caches
+__pycache__/
+*.pyc
+.pytest_cache/
