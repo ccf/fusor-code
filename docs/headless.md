@@ -51,6 +51,13 @@ without another trust question. `.fusor/settings.local.json` overrides
 with `--land hold` or `--land in-place`. You still need to pass a landing
 mode unless you use `--no-delegate` or `--no-trust`.
 
+Run [`fusor config report --json`](setup.md#reading-fusor-config) before a
+script to inspect the effective settings and their sources offline. Pass
+the same `--settings FILE` and model flags as the script. To save the
+current choices in a trusted checkout without a prompt, run
+[`fusor init --yes`](setup.md#sharing-settings-with-a-repository) separately.
+`--yes` does not grant trust.
+
 At launch, `-p` writes each role, model, source and payment method to stderr,
 along with the source of any project effort or level in use. This leaves
 stdout for the answer or JSON. If a repository model has no price, needs a

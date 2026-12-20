@@ -348,6 +348,136 @@ fn trust_project(home: &TempDir) {
 }
 
 #[test]
+fn init_previews_the_target_and_enter_leaves_the_checkout_alone() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    trust::commit(&home);
+    trust_project(&home);
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["init"],
+        &[KEY],
+        "Write these settings? [y/N]",
+    );
+    let shared = project.canonicalize().unwrap().join(".fusor/settings.json");
+    for field in [
+        shared.to_str().unwrap(),
+        "anthropic:claude-opus-5-5",
+        "anthropic:claude-haiku-5-5",
+        "standard",
+    ] {
+        assert!(rig.output.contains(field), "{}", rig.output);
+    }
+    rig.send("\r");
+    rig.wait_for_exit(0);
+    assert!(
+        rig.output.contains("Nothing was written."),
+        "{}",
+        rig.output
+    );
+    assert!(!project.join(".fusor").exists());
+    assert!(!project.join(".gitignore").exists());
+}
+
+#[test]
+fn init_preserves_a_skipped_shared_choice_on_confirmation_and_stops_if_trust_is_withdrawn() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    trust::commit(&home);
+    let dir = project.join(".fusor");
+    fs::create_dir(&dir).unwrap();
+    let shared = dir.join("settings.json");
+    let before = r#"{"lead":{"model":"openai:gpt-6.3-astra"}}"#;
+    fs::write(&shared, before).unwrap();
+    for revoke in [true, false] {
+        trust_project(&home);
+        let mut rig = Rig::bare(
+            home.clone(),
+            &project,
+            &["init"],
+            &[KEY],
+            "Write these settings? [y/N]",
+        );
+        let kept = |text: &str| {
+            text.lines().any(|line| {
+                line.contains("openai:gpt-6.3-astra")
+                    && line.contains("unchanged")
+                    && line.contains("no OpenAI API key")
+            })
+        };
+        assert!(kept(&rig.output), "{}", rig.output);
+        if revoke {
+            fs::remove_file(home.path().join(".fusor/trust.json")).unwrap();
+        }
+        let start = rig.output.len();
+        rig.send("y\r");
+        if revoke {
+            rig.wait_for_exit(3);
+            assert_eq!(fs::read_to_string(&shared).unwrap(), before);
+            assert!(!project.join(".gitignore").exists());
+        } else {
+            rig.wait_for_exit(0);
+            assert!(kept(&rig.output[start..]), "{}", rig.output);
+            let doc: Value = serde_json::from_slice(&fs::read(&shared).unwrap()).unwrap();
+            assert_eq!(doc["lead"]["model"], "openai:gpt-6.3-astra");
+            assert_eq!(doc["sidekick"]["model"], "anthropic:claude-haiku-5-5");
+        }
+    }
+}
+
+#[test]
+fn init_shows_old_and_new_choices_and_merges_edits_made_while_confirming() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    trust::commit(&home);
+    trust_project(&home);
+    let dir = project.join(".fusor");
+    fs::create_dir(&dir).unwrap();
+    let shared = dir.join("settings.json");
+    let before = r#"{"lead":{"model":"sonnet"}}"#;
+    fs::write(&shared, before).unwrap();
+    fs::write(
+        dir.join("settings.local.json"),
+        r#"{"lead":{"model":"opus"},"pairEffort":"low"}"#,
+    )
+    .unwrap();
+    let mut rig = Rig::bare(
+        home,
+        &project,
+        &["init"],
+        &[KEY],
+        "Write these settings? [y/N]",
+    );
+    for word in [
+        "lead.model",
+        "sonnet",
+        "anthropic:claude-opus-5-5",
+        "stays local",
+        "becomes the shared choice",
+        "pairEffort",
+        "low",
+    ] {
+        assert!(rig.output.contains(word), "{}", rig.output);
+    }
+    assert_eq!(fs::read_to_string(&shared).unwrap(), before);
+    assert!(!project.join(".gitignore").exists());
+    fs::write(
+        &shared,
+        r#"{"lead":{"model":"sonnet","note":"keep"},"autoCompactEnabled":false}"#,
+    )
+    .unwrap();
+    rig.send("y\r");
+    rig.wait_for_exit(0);
+    let saved: Value = serde_json::from_slice(&fs::read(shared).unwrap()).unwrap();
+    assert_eq!(saved["lead"]["note"], "keep");
+    assert_eq!(saved["lead"]["model"], "sonnet");
+    assert_eq!(saved["pairEffort"], "low");
+    assert_eq!(saved["autoCompactEnabled"], false);
+    assert!(project.join(".gitignore").is_file());
+}
+
+#[test]
 fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal() {
     let home = Rig::home(false, vec![]);
     let project = home.path().join("project");

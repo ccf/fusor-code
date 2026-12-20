@@ -13,7 +13,7 @@ use fusor_config::{
 };
 use fusor_protocol::{AgentRole, ModelRef, ProviderId};
 use fusor_secrets::Scanner;
-use fusor_store::SessionStore;
+use fusor_store::SessionHistory;
 use fusor_tui::ask::{Answer, Question, Row};
 use fusor_tui::{model_name, shown_safely};
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,12 @@ pub(crate) fn snapshot_fs(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
         Err(e) => return Err(failed(e)),
     };
+    Ok((read_snapshot(launch), busy))
+}
+
+/// Capture the settings together even when a diagnostic read cannot take the lock.
+pub(crate) fn read_snapshot(launch: &Launch) -> fusor_config::OnceFs<'_> {
+    let home = &launch.paths.fusor_dir;
     let snapshot = fusor_config::OnceFs::new(&launch.fs);
     // Even on timeout, read state first. A settings rename can then
     // leave us with a pending import and its saved value, never a new
@@ -102,7 +108,7 @@ pub(crate) fn snapshot_fs(
     // OnceFs caches errors as well. Let the normal loaders report them.
     let _ = snapshot.read(&home.join(STATE));
     let _ = snapshot.read(&home.join("settings.json"));
-    Ok((snapshot, busy))
+    snapshot
 }
 
 impl Pending {
@@ -150,7 +156,7 @@ impl Pending {
         let mut folders = BTreeMap::new();
         let mut history = History::New;
         if home.join("sessions").is_dir() {
-            let store = SessionStore::open(home).map_err(|e| e.to_string())?;
+            let store = SessionHistory::read(home).map_err(|e| e.to_string())?;
             let list = store.sessions().map_err(|e| e.to_string())?;
             for (id, _) in list.unreadable {
                 warnings.push(format!("skipped session {id} during settings import because its meta.json could not be read."));
@@ -258,17 +264,20 @@ struct Change {
     value: Value,
 }
 
+fn source_path(scope: Scope, paths: &ConfigPaths) -> PathBuf {
+    match scope.folder_file() {
+        Some(file) => paths.project_root.join(file),
+        None if scope == Scope::User => paths.claude_dir.join("settings.json"),
+        None => paths.fusor_dir.join("settings.json"),
+    }
+}
+
 impl Change {
     fn file(&self, paths: &ConfigPaths) -> String {
         if let Some(file) = self.source.folder_file() {
             return file.to_owned();
         }
-        let dir = if self.source == Scope::User {
-            &paths.claude_dir
-        } else {
-            &paths.fusor_dir
-        };
-        shown_path(&dir.join("settings.json"), &paths.home)
+        shown_path(&source_path(self.source, paths), &paths.home)
     }
 
     fn still_pending(&self, state: &Pending, paths: &ConfigPaths) -> bool {
@@ -313,6 +322,30 @@ fn full(m: &ResolvedModel) -> String {
     format!("{}{}", m.model, if m.one_m { "[1m]" } else { "" })
 }
 
+/// Flags which can mask a pending import. Setup has no launch flags.
+#[derive(Clone, Copy)]
+pub(crate) struct ImportFlags<'a> {
+    pub settings: Option<&'a std::path::Path>,
+    pub model: bool,
+    pub effort: bool,
+    pub budget: bool,
+    /// Explicit previews explain pending rejections without quoting inputs
+    /// or changing which notices a future launch will show.
+    pub preview_only: bool,
+}
+
+impl<'a> From<&'a RunArgs> for ImportFlags<'a> {
+    fn from(args: &'a RunArgs) -> Self {
+        Self {
+            settings: args.settings.as_deref(),
+            model: args.model.is_some(),
+            effort: args.effort.is_some(),
+            budget: args.max_budget_usd.is_some(),
+            preview_only: false,
+        }
+    }
+}
+
 /// Use the settings bytes that passed the launch's trust check for each
 /// trial, even when the account or the person's answer takes time.
 pub(crate) struct Import<'a> {
@@ -320,7 +353,7 @@ pub(crate) struct Import<'a> {
     pub fs: &'a dyn ReadFs,
     pub scanner: &'a Scanner,
     pub trust: TrustState,
-    pub args: Option<&'a RunArgs>,
+    pub args: Option<ImportFlags<'a>>,
     pub resuming: bool,
 }
 
@@ -330,7 +363,7 @@ impl Import<'_> {
             &self.launch.paths,
             self.fs,
             self.trust,
-            self.args.and_then(|a| a.settings.as_deref()),
+            self.args.and_then(|a| a.settings),
             doc,
         )
     }
@@ -342,20 +375,34 @@ impl Import<'_> {
         ask: bool,
         check: impl Fn(&ModelRef) -> Result<(), String>,
     ) -> Result<Proposal, String> {
+        self.propose_with_diagnostics(settings, available, ask, check)
+            .map_err(|(error, _)| error)
+    }
+
+    /// Reports also need diagnostics from the part of the proposal that
+    /// succeeded before a later setting (for example the budget) failed.
+    pub fn propose_with_diagnostics(
+        &self,
+        settings: &MergedSettings,
+        available: &BTreeSet<ProviderId>,
+        ask: bool,
+        check: impl Fn(&ModelRef) -> Result<(), String>,
+    ) -> Result<Proposal, (String, ImportDiagnostics)> {
         let paths = &self.launch.paths;
-        let mut warnings = Vec::new();
-        let (pending, history) = Pending::read(paths, self.fs, &mut warnings)?;
-        let root = &paths.project_root;
-        let folder = self.trust == TrustState::Trusted && pending.folders.contains_key(root);
+        let mut diagnostics = ImportDiagnostics::default();
+        let (pending, history) = match Pending::read(paths, self.fs, &mut diagnostics.warnings) {
+            Ok(state) => state,
+            Err(error) => return Err((error, diagnostics)),
+        };
         let review = self.args.is_none() || (ask && history == History::New);
         let mut proposal = Proposal {
             paths: paths.clone(),
             before: pending.clone(),
             initial: history != History::Saved,
             settings: settings.clone(),
-            warnings,
+            diagnostics,
+            explained: Vec::new(),
             blocked: BTreeMap::new(),
-            notices: vec![],
             changes: vec![],
             deferred: vec![],
             lead: None,
@@ -366,11 +413,30 @@ impl Import<'_> {
             pending,
             original: Value::Null,
         };
+        match self.populate(&mut proposal, settings, available, ask, check) {
+            Ok(()) => Ok(proposal),
+            Err(error) => Err((error, proposal.diagnostics)),
+        }
+    }
+
+    fn populate(
+        &self,
+        proposal: &mut Proposal,
+        settings: &MergedSettings,
+        available: &BTreeSet<ProviderId>,
+        ask: bool,
+        check: impl Fn(&ModelRef) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let paths = &self.launch.paths;
+        let root = &paths.project_root;
+        let review = proposal.review;
+        let preview_only = self.args.is_some_and(|flags| flags.preview_only);
         let pending = &mut proposal.pending;
+        let folder = self.trust == TrustState::Trusted && pending.folders.contains_key(root);
         pending.version = STATE_VERSION;
         let dynamic = self.trust == TrustState::Trusted && pending.dynamic_folders.contains(root);
         if self.args.is_some() && pending.personal.is_empty() && !folder && !dynamic {
-            return Ok(proposal);
+            return Ok(());
         }
         let doc = self
             .fs
@@ -423,19 +489,16 @@ impl Import<'_> {
             }
             let secret = !scanner.redact(id).hits.is_empty();
             if secret || malformed {
-                let dir = if source == Scope::User {
-                    &paths.claude_dir
+                let file = shown_path(&source_path(source, paths), &paths.home);
+                let reason = if secret {
+                    "it looks like a secret"
                 } else {
-                    &paths.fusor_dir
+                    "it contains whitespace or control characters"
                 };
-                let file = shown_path(&dir.join("settings.json"), &paths.home);
-                let (reason, value) = if secret {
-                    ("it looks like a secret", "[redacted]".to_owned())
+                let value = if secret || preview_only {
+                    "[redacted]".to_owned()
                 } else {
-                    (
-                        "it contains whitespace or control characters",
-                        format!("anthropic:{id}"),
-                    )
+                    format!("anthropic:{id}")
                 };
                 let warning = format!("skipped env.{var} in {file} because {reason}.");
                 pending.personal.insert(alias.into());
@@ -447,8 +510,11 @@ impl Import<'_> {
                     .insert(alias, shown_safely(&scanner.redact(&failure).text));
                 let digest = URL_SAFE_NO_PAD.encode(Sha256::digest(id.as_bytes()));
                 let notice = format!("{alias}:{digest}");
-                if pending.reported_aliases.insert(notice) {
-                    proposal.warnings.push(warning);
+                // Launch warns once. Explicit previews keep explaining a still
+                // pending override without writing the acknowledgement.
+                if pending.reported_aliases.insert(notice) || preview_only {
+                    proposal.diagnostics.warnings.push(warning);
+                    proposal.explained.push((source, "env"));
                 }
                 continue;
             }
@@ -529,7 +595,7 @@ impl Import<'_> {
             let masked = match key {
                 "model" => {
                     self.resuming
-                        || flags.is_some_and(|f| f.model.is_some())
+                        || flags.is_some_and(|f| f.model)
                         || settings
                             .lead_choice()
                             .is_some_and(|s| matches!(s.scope, Scope::Managed | Scope::Flag))
@@ -539,14 +605,12 @@ impl Import<'_> {
                                 .is_ok_and(|role| role.source.folder().is_some()))
                 }
                 "effortLevel" => {
-                    flags.is_some_and(|f| f.effort.is_some())
+                    flags.is_some_and(|f| f.effort)
                         || settings
                             .lead_effort()
                             .is_some_and(|s| s.scope != Scope::FusorUser)
                 }
-                "maxBudgetUsd" => {
-                    flags.is_some_and(|f| f.max_budget_usd.is_some()) || temporary(&pointer)
-                }
+                "maxBudgetUsd" => flags.is_some_and(|f| f.budget) || temporary(&pointer),
                 _ => temporary(&pointer) || settings.folder_file(&pointer).is_some(),
             };
             let personal = pending.personal.remove(key)
@@ -600,7 +664,8 @@ impl Import<'_> {
                         let name = original.as_str().expect("read_imports returns model names");
                         if matches!(name, "default" | "opusplan") {
                             let file = change.file(paths);
-                            proposal.notices.push(format!("{file} (model) requested {name}, which uses the default pairing. Leaving lead.model unset."));
+                            proposal.explained.push((source, "model"));
+                            proposal.diagnostics.notices.push(format!("{file} (model) requested {name}, which uses the default pairing. Leaving lead.model unset."));
                             if source.is_repo() {
                                 folder_won = true;
                                 pending.dynamic_folders.insert(root.clone());
@@ -652,6 +717,12 @@ impl Import<'_> {
                                     Some(shown_safely(&scanner.redact(&reason).text));
                                 continue;
                             }
+                            Err(_) if preview_only => {
+                                return Err(format!(
+                                    "invalid model setting in {}. Use a model alias or a full provider:model reference.",
+                                    change.file(paths)
+                                ));
+                            }
                             Err(e) => return Err(scanner.redact(&e.to_string()).text),
                         };
                         let resolved = choice.model.expect("a lead cannot be disabled");
@@ -660,6 +731,12 @@ impl Import<'_> {
                         }
                         let id = full(&resolved);
                         if !scanner.redact(&id).hits.is_empty() {
+                            if preview_only {
+                                return Err(format!(
+                                    "The model setting contains a secret in {}.",
+                                    change.file(paths)
+                                ));
+                            }
                             return Err("a model setting contains a secret".into());
                         }
                         change.value = json!(id);
@@ -687,7 +764,13 @@ impl Import<'_> {
                         }
                     }
                     "maxBudgetUsd" => {
-                        budget(original)?;
+                        if let Err(reason) = budget(original) {
+                            return Err(if preview_only {
+                                format!("{reason} ({})", change.file(paths))
+                            } else {
+                                reason
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -710,7 +793,7 @@ impl Import<'_> {
             }
             proposal.settings = self.merged(trial);
         }
-        Ok(proposal)
+        Ok(())
     }
 }
 
@@ -736,14 +819,27 @@ fn model_alias(name: &str) -> Option<&'static str> {
         .copied()
 }
 
+#[derive(Default)]
+pub(crate) struct ImportDiagnostics {
+    pub warnings: Vec<String>,
+    pub notices: Vec<String>,
+}
+
+impl ImportDiagnostics {
+    pub fn lines(&self) -> impl Iterator<Item = &String> {
+        self.warnings.iter().chain(&self.notices)
+    }
+}
+
 pub(crate) struct Proposal {
     paths: ConfigPaths,
     pending: Pending,
     before: Pending,
     initial: bool,
-    warnings: Vec<String>,
+    pub diagnostics: ImportDiagnostics,
+    // Keys already explained by a diagnostic without a trial file change.
+    explained: Vec<(Scope, &'static str)>,
     blocked: BTreeMap<&'static str, String>,
-    notices: Vec<String>,
     changes: Vec<Change>,
     deferred: Vec<Change>,
     original: Value,
@@ -756,7 +852,60 @@ pub(crate) struct Proposal {
     solo: bool,
 }
 
+/// The label and actual input path for a proposed setting. Never retain the
+/// original value in a report, particularly for an environment override.
+pub(crate) struct ImportSource {
+    pub label: String,
+    pub file: PathBuf,
+}
+
+pub(crate) type ImportSources = BTreeMap<String, ImportSource>;
+
 impl Proposal {
+    /// Consume the trial merge without making the proposal eligible for a save.
+    pub fn into_preview(mut self) -> (MergedSettings, ImportSources, ImportDiagnostics) {
+        let mut sources = ImportSources::new();
+        let paths = &self.paths;
+        let mut used = |file: &PathBuf, key: &str| {
+            if let Some(keys) = self.settings.unused_claude_keys.get_mut(file) {
+                let name = key.split('.').next().unwrap_or_default();
+                keys.retain(|k| k != name);
+            }
+        };
+        for (scope, key) in self.explained {
+            used(&source_path(scope, paths), key);
+        }
+        for change in self.changes.iter().chain(&self.deferred) {
+            let file = source_path(change.source, paths);
+            used(&file, &change.key);
+            // Folder choices are proposed first, before the personal fallback
+            // that will also be saved for use elsewhere.
+            sources
+                .entry(change.target.clone())
+                .or_insert_with(|| ImportSource {
+                    label: format!(
+                        "pending import from {} ({})",
+                        change.file(paths),
+                        change.key
+                    ),
+                    file,
+                });
+        }
+        // A flag or policy can defer a valid key until a later launch.
+        self.settings.unused_claude_keys.retain(|file, keys| {
+            let pending = if *file == self.paths.claude_dir.join("settings.json") {
+                Some(&self.pending.personal)
+            } else {
+                self.pending.folders.get(&self.paths.project_root)
+            };
+            if let Some(pending) = pending {
+                keys.retain(|key| !pending.contains(key));
+            }
+            !keys.is_empty()
+        });
+        (self.settings, sources, self.diagnostics)
+    }
+
     pub fn personal(
         launch: &Launch,
         fs: &dyn ReadFs,
@@ -786,6 +935,27 @@ impl Proposal {
         ctx: Interactive<'_>,
         available: &BTreeSet<ProviderId>,
     ) -> Result<(), String> {
+        self.check_role_aliases(
+            ctx.launch,
+            ctx.flags,
+            ctx.recorded.is_some(),
+            ctx.may_delegate,
+            available,
+            |m| ctx.check_folder(m, available),
+        )
+    }
+
+    /// Offline previews check the same alias dependencies, using only local
+    /// price and access information to decide which repository choices win.
+    pub fn check_role_aliases(
+        &self,
+        launch: &Launch,
+        flags: (Option<&str>, Option<&str>),
+        resuming: bool,
+        may_delegate: bool,
+        available: &BTreeSet<ProviderId>,
+        check: impl Fn(&ModelRef) -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.blocked.is_empty() {
             return Ok(());
         }
@@ -794,21 +964,17 @@ impl Proposal {
         let env = MODEL_ALIASES
             .into_iter()
             .filter(|(alias, _)| !self.blocked.contains_key(alias))
-            .filter_map(|(_, var)| Some((var.to_owned(), ctx.launch.env.get(var)?.clone())))
+            .filter_map(|(_, var)| Some((var.to_owned(), launch.env.get(var)?.clone())))
             .collect();
         let choices = ModelChoices {
             settings: &self.settings,
-            flags: ctx.flags,
+            flags,
             env: &env,
-            resuming: ctx.recorded.is_some(),
+            resuming,
             available,
         };
-        let check = |m: &ModelRef| ctx.check_folder(m, available);
-        for (role, flag) in [
-            (AgentRole::Lead, ctx.flags.0),
-            (AgentRole::Sidekick, ctx.flags.1),
-        ] {
-            if role == AgentRole::Sidekick && !ctx.may_delegate {
+        for (role, flag) in [(AgentRole::Lead, flags.0), (AgentRole::Sidekick, flags.1)] {
+            if role == AgentRole::Sidekick && !may_delegate {
                 continue;
             }
             let Ok(choice) = choices.choose_role(role, Some(&check), &mut Vec::new()) else {
@@ -832,7 +998,7 @@ impl Proposal {
     }
 
     pub fn report_skips(&self, scanner: &Scanner) {
-        for line in &self.warnings {
+        for line in &self.diagnostics.warnings {
             eprintln!("fusor: {}", shown_safely(&scanner.redact(line).text));
         }
     }
@@ -868,7 +1034,7 @@ impl Proposal {
             .as_str()
     }
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty() && self.unavailable.is_none() && self.notices.is_empty()
+        self.changes.is_empty() && self.unavailable.is_none() && self.diagnostics.notices.is_empty()
     }
     pub fn solo(&mut self) {
         self.solo = true;
@@ -915,7 +1081,7 @@ impl Proposal {
                 show(&change.value)
             )));
         }
-        lines.extend(self.notices.clone());
+        lines.extend(self.diagnostics.notices.clone());
         lines.extend(self.unavailable.clone());
         lines
     }
@@ -1119,7 +1285,7 @@ impl Proposal {
         let safe = |s: &str| shown_safely(&scanner.redact(s).text);
         let mut lines = Vec::new();
         let mut saved = Vec::new();
-        for notice in &self.notices {
+        for notice in &self.diagnostics.notices {
             let line = safe(notice);
             eprintln!("fusor: {line}");
             lines.push(line);

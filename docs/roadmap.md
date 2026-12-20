@@ -8,7 +8,7 @@ to measure when a sidekick helps. The order below is approximate.
 ### Signing in with ChatGPT
 
 1. **[Continue with ChatGPT in setup][login].** Offer sign-in before the
-   OpenAI key prompt in `fusor setup`.
+   OpenAI key prompt in `fusor setup`, as `fusor` already does on first launch.
 2. **[Sign in from chat][chat].** Add `/login` and `/logout` so you can renew access
    and resume the same conversation on your plan.
 
@@ -17,9 +17,11 @@ to measure when a sidekick helps. The order below is approximate.
 - **[Model picker][picker].** Choose the lead and sidekick side by side in
   `/model` and set effort for both with one scale. New attempts use your pick.
   Running attempts keep their model. Fusor asks before sending code somewhere new.
-- **[Named pairs][pairs].** Pick both models with `/model opus+luna`, or choose each
-  separately. For each pair used this session, the [picker][picker] would show
-  its blended list rate and the sidekick's share of tokens.
+- **[Named pairs][pairs].** Pick both models with `/model opus+luna` or
+  [`/model astra+terra`][models]. Today the model flags already accept Astra,
+  Sol and Terra for either role, and `/model` can switch the lead. For each
+  pair used this session, the [picker][picker] would show its blended list
+  rate and the sidekick's share of tokens.
 
 ### Delegation
 
@@ -54,19 +56,19 @@ to measure when a sidekick helps. The order below is approximate.
 - **[Personal instructions][first].** Set preferences for both models across projects
   in `~/.fusor/FUSOR.md`. List loaded files with `/instructions` and edit yours
   with `fusor config instructions`.
-- **[First-run picker][defaults].** Pick and save your models and effort on the
-  same screen in a new chat and in `fusor setup`.
-- **[Fusor settings](specs/2026-12-19-settings.md).** Add `fusor init` to write
-  shared settings and show the source of each effective setting in `fusor config`.
+- **[First-run picker][defaults].** Put the choice of models and effort on
+  one screen in a new chat and in `fusor setup`. Keep the existing review of
+  [Claude Code defaults](setup.md#claude-code-settings), including
+  [attribution opt-outs](setup.md#attribution), during the one-time import.
 - **[Project instructions][first].** In a trusted folder, fall back to `AGENTS.md`
   if the search up the directory tree finds no `CLAUDE.md` variant.
 - **[Memory across sessions][memory] (proposal).** Keep personal and project notes
   under `~/.fusor`, with a `MEMORY.md` index and topics read on demand. Offer
   opt-in, read-only access to memory under `~/.claude`.
-- **[Saved pairs][save].** Name your own pairs, save a default with `/model save`,
-  restore the last pair on resume and use `--fusion` in scripts. At a
-  [plan limit][limit], switch sidekicks for this session only.
-- **[More pairs][models].** Pick `astra+terra` or `sol+luna` by name in `/model`.
+- **[Saved pairs][save].** Name your own pairs and use `/model save` in chat
+  to set personal defaults or [share a pair](setup.md#repository-settings)
+  as `fusor init` does. Restore the last pair on resume and use `--fusion` in scripts.
+  At a [plan limit][limit], switch sidekicks for this session only.
 - **Gemini (no design yet).** Use a Google API key to choose Gemini as lead or sidekick.
 - **[Cache counts for scripts][tiers].** Retire `cache_write_5m` and `cache_write_1h`.
   Scripts can read `cache_writes` in `fusor stats --json` and `-p` JSON model usage.
@@ -130,7 +132,8 @@ Several ideas here draw on Perplexity's
   wake it if a check fails or an expected report never arrives.
 - **[Sidekick compaction][costs] (no design yet).** Let sidekicks summarise long
   tasks before they run out of room. Today only the lead compacts, with
-  [background preparation](setup.md#automatic-compaction) on by default.
+  [background preparation](setup.md#automatic-compaction) on by default
+  when automatic compaction is enabled and there is no dollar cap.
 - **[Sidekick history][thread] (no design yet).** Carry a conversation across
   tasks only when the next task has permission to see it.
 - **Model control of context (no design yet).** Let each model choose which details
@@ -143,7 +146,7 @@ Several ideas here draw on Perplexity's
 
 - **[Optional sandbox][safety] (on hold).** Restrict file and network access for
   commands. Add a separate [permission reviewer][reviewer] for `auto` mode.
-- **[Project setup][projects].** Approve checks and services with `fusor init`.
+- **[Project setup][projects].** Extend `fusor init` to approve checks and services.
   Give tasks separate services and support large files, submodules and
   [private registries][workflow].
 - **[Extensions][extensions].** Reuse skills, commands, subagents, hooks and plugins.
@@ -156,8 +159,9 @@ Several ideas here draw on Perplexity's
   failed checks and rewind the conversation and files to an earlier prompt.
 - **[Held changes][terminal].** Inspect held work in a read-only checkout. A
   [proposal for scripts][startup] would hold delegated work if `-p` omits `--land`.
-- **[Diagnostics][workflow].** Check setup with `fusor doctor`, see which file
-  set an option and inspect a single task.
+- **[Diagnostics][workflow].** Check setup with `fusor doctor` and inspect
+  a single task. [`fusor config`](setup.md#reading-fusor-config) already shows
+  which file or flag supplied a setting.
 
 ### Longer runs and integrations
 

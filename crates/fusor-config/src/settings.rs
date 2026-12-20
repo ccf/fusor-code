@@ -61,6 +61,10 @@ impl Scope {
             Self::FusorLocal | Self::FusorProject | Self::FusorUser
         )
     }
+
+    fn is_claude_layer(self) -> bool {
+        matches!(self, Self::Local | Self::Project | Self::User)
+    }
 }
 
 /// Default for `output.capChars`: characters kept per tool result.
@@ -615,22 +619,21 @@ pub struct Setting<'a, T> {
     pub pointer: &'static str,
 }
 
-/// Retain each model with its own source. A higher file can mask its
-/// JSON pointer in the merged object even when the lower choice runs.
+/// A higher file can mask a model, rule or mode in the merged object
+/// even when the lower choice applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileModel {
+struct FileChoice {
     value: String,
-    scope: Scope,
-    file: PathBuf,
+    source: (Scope, PathBuf),
     pointer: &'static str,
 }
 
-impl FileModel {
+impl FileChoice {
     fn setting(&self) -> Setting<'_, &str> {
         Setting {
             value: &self.value,
-            scope: self.scope,
-            file: &self.file,
+            scope: self.source.0,
+            file: &self.source.1,
             pointer: self.pointer,
         }
     }
@@ -638,8 +641,8 @@ impl FileModel {
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct RoleChoices {
-    lead: Vec<FileModel>,
-    sidekick: Vec<FileModel>,
+    lead: Vec<FileChoice>,
+    sidekick: Vec<FileChoice>,
     effort_pointer: Option<&'static str>,
 }
 
@@ -649,20 +652,16 @@ impl RoleChoices {
         let mut choices = Self::default();
         for layer in layers {
             let value = &layer.value;
-            let save = |pointer, value: &str| FileModel {
-                value: value.to_owned(),
-                scope: layer.scope,
-                file: layer.file.clone(),
-                pointer,
-            };
             let role = |name: &str| value.get(name)?.get("model")?.as_str();
             if let Some(model) = role("lead") {
-                choices.lead.push(save("/lead/model", model));
+                choices.lead.push(layer.choice("/lead/model", model));
             } else if let Some(model) = value.get("model").and_then(Value::as_str) {
-                choices.lead.push(save("/model", model));
+                choices.lead.push(layer.choice("/model", model));
             }
             if let Some(model) = role("sidekick") {
-                choices.sidekick.push(save("/sidekick/model", model));
+                choices
+                    .sidekick
+                    .push(layer.choice("/sidekick/model", model));
             }
             if choices.effort_pointer.is_none() {
                 choices.effort_pointer = if value.contains_key("pairEffort") {
@@ -683,24 +682,56 @@ pub struct MergedSettings {
     /// For each JSON pointer in `value`, the scope and file it came from. A list's pointer
     /// names the highest scope that contributed to it.
     pub sources: BTreeMap<String, (Scope, PathBuf)>,
-    permissions: PermissionSettings,
+    /// Claude key names before filtering, grouped by file. No values are kept.
+    pub unused_claude_keys: BTreeMap<PathBuf, Vec<String>>,
+    /// Rules with their source file and the anchor for paths in the rule.
+    rules: BTreeMap<&'static str, Vec<(FileChoice, PathBuf)>>,
     roles: RoleChoices,
     /// The highest-precedence mode outside the folder; failing a string, the JSON text of
     /// the first one that is present and is not one.
-    own_default_mode: Option<String>,
+    own_default_mode: Option<FileChoice>,
     cache_pins: BTreeMap<String, CachePin>,
     openai: OpenAiSettings,
 }
 
 impl MergedSettings {
     pub fn permissions(&self) -> PermissionSettings {
-        let mut perms = self.permissions.clone();
-        perms.default_mode = self
-            .value
-            .pointer("/permissions/defaultMode")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        perms
+        let list = |name: &str| {
+            self.rules
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|(rule, base_dir)| {
+                    (
+                        rule.value.clone(),
+                        RuleOrigin {
+                            scope: rule.source.0,
+                            base_dir: base_dir.clone(),
+                        },
+                    )
+                })
+                .collect()
+        };
+        PermissionSettings {
+            allow: list("allow"),
+            ask: list("ask"),
+            deny: list("deny"),
+            default_mode: self
+                .value
+                .pointer("/permissions/defaultMode")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        }
+    }
+
+    /// The exact files for `allow`, `ask` or `deny`, in the order used by policy.
+    /// The same rule text from two different anchors appears twice.
+    pub fn permission_rules(&self, name: &str) -> impl Iterator<Item = Setting<'_, &str>> {
+        self.rules
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|(rule, _)| rule.setting())
     }
 
     /// The `env` block. Entries whose value is not a string are skipped.
@@ -757,7 +788,7 @@ impl MergedSettings {
             AgentRole::Lead => &self.roles.lead,
             AgentRole::Sidekick => &self.roles.sidekick,
         };
-        choices.iter().map(FileModel::setting)
+        choices.iter().map(FileChoice::setting)
     }
 
     /// The lead after comparing `lead.model` and `model` in file order.
@@ -813,7 +844,12 @@ impl MergedSettings {
     /// number, an object, `null`, or under a `permissions` that is no object), this is its
     /// JSON text, which names no mode.
     pub fn own_default_mode(&self) -> Option<&str> {
-        self.own_default_mode.as_deref()
+        Some(&self.own_default_mode.as_ref()?.value)
+    }
+
+    /// The mode's source when a folder's looser mode must be ignored.
+    pub fn own_default_mode_source(&self) -> Option<&(Scope, PathBuf)> {
+        Some(&self.own_default_mode.as_ref()?.source)
     }
 
     /// The folder file that supplied the merged `permissions.defaultMode`, if any.
@@ -1027,6 +1063,16 @@ struct Layer {
     bad_mode: Option<String>,
 }
 
+impl Layer {
+    fn choice(&self, pointer: &'static str, value: &str) -> FileChoice {
+        FileChoice {
+            value: value.to_owned(),
+            source: (self.scope, self.file.clone()),
+            pointer,
+        }
+    }
+}
+
 /// The JSON text of a `permissions.defaultMode` that is present and cannot name a mode: a
 /// value that is not a string, `null` included, or a `permissions` that is not an object.
 /// The loader keeps a `null` as a value that stands over lower files, so it is present here.
@@ -1209,6 +1255,7 @@ fn load(
     ));
 
     let mut layers = Vec::new();
+    let mut unused_claude_keys = BTreeMap::new();
     let mut cache_pins = BTreeMap::new();
     let mut openai = OpenAiSettings::default();
     for (scope, file, base_dir) in files {
@@ -1228,6 +1275,12 @@ fn load(
             value = personal.take().or(value);
         }
         let Some(mut value) = value else { continue };
+        if scope.is_claude_layer() {
+            let names = unused_names(&value);
+            if !names.is_empty() {
+                unused_claude_keys.insert(file.clone(), names);
+            }
+        }
         let bad_mode = (!scope.is_repo())
             .then(|| unreadable_mode(&value))
             .flatten();
@@ -1258,6 +1311,7 @@ fn load(
         });
     }
     let mut merged = merge(layers, cache_pins);
+    merged.unused_claude_keys = unused_claude_keys;
     merged.openai = openai;
     (merged, report)
 }
@@ -1341,7 +1395,7 @@ fn managed_drop_ins(fs: &dyn ReadFs, dir: &Path, report: &mut ParseReport) -> Ve
 }
 
 /// A folder's settings file over this many bytes is not read.
-pub(crate) const FOLDER_SETTINGS_CAP: u64 = 1 << 20;
+pub const FOLDER_SETTINGS_CAP: u64 = 1 << 20;
 
 /// Reads `file` as a JSON object. Only an explicit `--settings` file is required.
 pub(crate) fn read_object(
@@ -1378,6 +1432,31 @@ pub(crate) fn read_object(
             None
         }
     }
+}
+
+fn live_permission(name: &str) -> bool {
+    matches!(name, "allow" | "ask" | "deny" | "defaultMode")
+}
+
+/// Record top-level names only, except for permissions, which mixes live and
+/// ignored keys. Never descend into env, hooks or other arbitrary objects.
+fn unused_names(value: &Map<String, Value>) -> Vec<String> {
+    let mut names = Vec::new();
+    for (name, value) in value {
+        if name == "permissions" {
+            if let Some(perms) = value.as_object() {
+                names.extend(
+                    perms
+                        .keys()
+                        .filter(|k| !live_permission(k))
+                        .map(|k| format!("permissions.{k}")),
+                );
+            }
+        } else {
+            names.push(name.clone());
+        }
+    }
+    names
 }
 
 /// Drops refused, unsupported, unknown and mistyped keys from one file, reporting each.
@@ -1474,12 +1553,12 @@ pub(crate) fn sanitise(
     }
     let known = Known::new(scope);
     check_keys(value, &mut Vec::new(), "", &known, file, report);
-    if matches!(scope, Scope::User | Scope::Local | Scope::Project) {
+    if scope.is_claude_layer() {
         // Keep existing diagnostics for unsupported and refused settings. Only these
         // four leaves can contribute to a launch or a policy reload.
         value.retain(|name, _| name == "permissions");
         if let Some(Value::Object(perms)) = value.get_mut("permissions") {
-            perms.retain(|k, _| matches!(k.as_str(), "allow" | "ask" | "deny" | "defaultMode"));
+            perms.retain(|k, _| live_permission(k));
             remove_if_emptied(value, "permissions");
         }
     }
@@ -2012,45 +2091,45 @@ fn escape(segment: &str) -> String {
 fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSettings {
     let mut value = Map::new();
     let mut sources = BTreeMap::new();
-    let mut permissions = PermissionSettings::default();
+    let mut rules: BTreeMap<_, Vec<(FileChoice, PathBuf)>> = BTreeMap::new();
     let roles = RoleChoices::from_layers(&layers);
     let mut own_default_mode = None;
     let mut own_bad_mode = None;
     for layer in layers {
-        let origin = RuleOrigin {
-            scope: layer.scope,
-            base_dir: layer.base_dir.clone(),
-        };
         let perms = layer.value.get("permissions");
         if !layer.scope.is_repo() {
             if own_default_mode.is_none() {
                 own_default_mode = perms
                     .and_then(|p| p.get("defaultMode"))
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(|mode| layer.choice("/permissions/defaultMode", mode));
             }
             if own_bad_mode.is_none() {
-                own_bad_mode = layer.bad_mode.clone();
+                own_bad_mode = layer
+                    .bad_mode
+                    .as_deref()
+                    .map(|mode| layer.choice("/permissions/defaultMode", mode));
             }
         }
-        for (name, list) in [
-            ("allow", &mut permissions.allow),
-            ("ask", &mut permissions.ask),
-            ("deny", &mut permissions.deny),
+        for (name, pointer) in [
+            ("allow", "/permissions/allow"),
+            ("ask", "/permissions/ask"),
+            ("deny", "/permissions/deny"),
         ] {
-            let rules = perms
+            let entries = perms
                 .and_then(|p| p.get(name))
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str);
-            for rule in rules {
+            for rule in entries {
+                let list = rules.entry(name).or_default();
                 // The same text at another anchor is a different rule.
                 if !list
                     .iter()
-                    .any(|(r, o)| r == rule && o.base_dir == origin.base_dir)
+                    .any(|(r, base)| r.value == rule && *base == layer.base_dir)
                 {
-                    list.push((rule.to_string(), origin.clone()));
+                    list.push((layer.choice(pointer, rule), layer.base_dir.clone()));
                 }
             }
         }
@@ -2060,7 +2139,8 @@ fn merge(layers: Vec<Layer>, cache_pins: BTreeMap<String, CachePin>) -> MergedSe
     MergedSettings {
         value: Value::Object(value),
         sources,
-        permissions,
+        rules,
+        unused_claude_keys: BTreeMap::new(),
         roles,
         // A mode one of the person's files names stands over one that cannot be read.
         own_default_mode: own_default_mode.or(own_bad_mode),
@@ -2158,7 +2238,8 @@ mod tests {
         MergedSettings {
             value: serde_json::json!({ "providers": { "anthropic": { "baseUrl": "https://x.example" } } }),
             sources: BTreeMap::from([(pointer, (scope, PathBuf::from("/f")))]),
-            permissions: PermissionSettings::default(),
+            rules: BTreeMap::new(),
+            unused_claude_keys: BTreeMap::new(),
             roles: RoleChoices::default(),
             own_default_mode: None,
             cache_pins: BTreeMap::new(),
@@ -2174,7 +2255,8 @@ mod tests {
                 "/providers/maxWaitMinutes".to_string(),
                 (scope, PathBuf::from("/f")),
             )]),
-            permissions: PermissionSettings::default(),
+            rules: BTreeMap::new(),
+            unused_claude_keys: BTreeMap::new(),
             roles: RoleChoices::default(),
             own_default_mode: None,
             cache_pins: BTreeMap::new(),
@@ -2239,7 +2321,8 @@ mod tests {
                     .iter()
                     .map(|p| (p.to_string(), (scope, PathBuf::from("/f"))))
                     .collect(),
-                permissions: PermissionSettings::default(),
+                rules: BTreeMap::new(),
+                unused_claude_keys: BTreeMap::new(),
                 roles: RoleChoices::default(),
                 own_default_mode: None,
                 cache_pins: BTreeMap::new(),

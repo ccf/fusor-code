@@ -184,9 +184,18 @@ to start Astra alone, or `fusor --model astra --sidekick-model terra` to give it
 Both flags take a [short name or full `provider:model` reference](docs/setup.md#model-names).
 In chat, switch the lead with `/model` or type `/model openai:gpt-6.3-astra`.
 
-A trusted repository can [choose models and effort](docs/setup.md#repository-settings)
-in `.fusor/settings.json`. Keep your own overrides for that repository in
-`.fusor/settings.local.json`. Both files take precedence over `~/.fusor/settings.json`.
+## Repository settings
+
+```sh
+fusor config                 # see each setting and where it came from
+fusor config report --json   # read the same report in a script
+fusor init                   # review and save the models, shared effort and level
+```
+
+In a trusted repository, `fusor init` writes [shared settings](docs/setup.md#repository-settings)
+to `.fusor/settings.json` at the root. Commit this file and the change to
+`.gitignore`. Keep your overrides in `.fusor/settings.local.json`, which takes
+precedence over the shared file. Both files take precedence over `~/.fusor/settings.json`.
 Set `pairEffort` for both models or `effortLevel` for the lead alone.
 `--level max` raises the default efforts and the delegation limits.
 
@@ -271,8 +280,8 @@ with a "Generated with Fusor" line. Change or turn off either with `attribution`
 your settings; see [Attribution](docs/setup.md#attribution). If you turned
 attribution off in Claude Code, that choice comes across once.
 
-Hooks, MCP servers and plugins are not supported yet. `fusor config report`
-lists what loading a project's configuration skipped, refused or does not support yet.
+Hooks, MCP servers and plugins are not supported yet. [`fusor config`](docs/setup.md#reading-fusor-config)
+lists skipped and refused settings and the names of unused Claude Code keys by file.
 
 ## Security
 

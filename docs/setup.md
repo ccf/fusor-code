@@ -280,21 +280,75 @@ the lead for this session.
 
 ## Repository settings
 
-To share a choice with everyone who trusts the repository, commit
-`.fusor/settings.json` at its root. For example, this file chooses Astra
-as lead and asks both models for high effort. It leaves the sidekick model
-up to each person.
+### Sharing settings with a repository
 
-```json
+Run `fusor init` anywhere inside a trusted repository. If you haven't trusted
+it yet, review the project and run `fusor trust` to trust it and everything
+below it. Check the target path and proposed changes before you answer.
+Press Enter to cancel or type `y` and press Enter to save. For a script, use
+`fusor init --yes`. Without a terminal, Fusor requires `--yes` and writes
+nothing if it's missing.
+
+Fusor writes full `provider:model` references for the current lead and
+sidekick, any explicit `pairEffort` and the current `profile.level` to
+`.fusor/settings.json` at the root. It leaves out your lead-only
+`effortLevel`, credentials, access choices, prices, dollar cap, aliases and
+personal preferences.
+
+Fusor checks each role, the shared effort and the level separately. A
+choice in `.fusor/settings.local.json` stays local if the shared file
+already sets that field. For example, if the repository names Astra as
+lead and you use Haiku locally, the shared lead stays Astra. If the
+shared file leaves a field unset, `fusor init` proposes sharing your
+local choice for it. The preview and result explain both cases.
+
+Fusor resolves both roles even before the first commit, when a chat
+cannot yet delegate. Only an explicit solo choice saves `"none"` for the
+sidekick. If you cannot run a shared model, `fusor init` leaves that role
+alone and explains why. Your personal fallback stays private. If both
+shared models are skipped and there is no explicit shared effort or level
+to save, the command writes nothing and exits with a nonzero status.
+If the settings and ignore rule are already in place, repeating a
+successful save also succeeds.
+
+Here is an example with comments. Fusor writes ordinary JSON without comments.
+The `critic` role is planned. Omit that line in this version, as `fusor init` does.
+
+```jsonc
 {
-  "lead": { "model": "openai:gpt-6.3-astra" },
-  "pairEffort": "high"
+  "lead":     { "model": "openai:gpt-6.3-astra" }, // Plans and reviews
+  "sidekick": { "model": "openai:gpt-6-luna" },    // Takes delegated tasks
+  "critic":   { "model": "none" },                 // No extra review
+  "pairEffort": "high",                            // Ask both models for high effort
+  "profile": { "level": "standard" }               // Keep the usual delegation limits
 }
 ```
 
+Commit the shared file and any change to the root `.gitignore`. Fusor adds
+`/.fusor/settings.local.json` when needed and leaves the local file alone.
+An existing rule in the checkout's `.gitignore` files counts. A rule in
+`.git/info/exclude` or a private excludes file applies only to this clone,
+so Fusor still adds the shared entry. It warns if the shared file is
+ignored or a negation leaves the local file visible. If Git already
+tracks the local file, the ignore entry cannot untrack it. To keep the
+file on disk and remove it from the index, run
+`git rm --cached -- .fusor/settings.local.json` and commit the removal.
+
+Fusor checks trust again when you confirm. It keeps unrelated settings,
+key order and file permissions. A changed settings file is rewritten with
+two-space indentation and a trailing newline. An unchanged file keeps its
+original bytes. Fusor refuses malformed JSON, duplicate keys and numbers it
+cannot write back exactly. It also refuses symlinks at
+`.fusor`, `.fusor/settings.json` and the root `.gitignore`. If another
+editor changes a choice while you're reviewing it, run the command again
+to review the new choice. If the settings save succeeds but updating
+`.gitignore` fails, fix the reported problem and run the command again.
+
+### Which settings win
+
 To override just the sidekick for yourself in this repository, put
-`{"sidekick": {"model": "luna"}}` in `.fusor/settings.local.json`. Use
-`"none"` in place of `"luna"` to run the lead alone. Leave the local file
+`{"sidekick": {"model": "haiku"}}` in `.fusor/settings.local.json`. Use
+`"none"` in place of `"haiku"` to run the lead alone. Leave the local file
 out of commits. Both files require folder trust, even if the local file is
 untracked. A change to models, effort or level alone never asks for trust again.
 
@@ -334,8 +388,8 @@ A trusted project can choose a more expensive model, a different provider
 or another upstream vendor on OpenRouter without asking again. It cannot
 set provider addresses, credentials, your choice of plan or API key, or
 your dollar limit. The opening chat names both models, the source of
-each choice and who pays. For example, with the shared file above and
-Luna in your personal settings, you might see these lines.
+each choice and who pays. If you omit the sidekick from the shared file
+above and choose Luna in your personal settings, you might see these lines.
 
 ```text
 Lead      GPT-6.3 Astra  .fusor/settings.json    OpenAI API key
@@ -370,6 +424,55 @@ For example, if the shared file sets `"profile": {"level": "max"}` and
 pass `--effort medium`, the lead gets medium and the sidekick low. The
 level stays at max. Fusor names the file behind a project's effort or
 level at launch.
+
+## Reading `fusor config`
+
+Run `fusor config` or `fusor config report` to see the models and settings
+for a new chat. You can pass the same settings file and model flags you
+plan to use at launch. If the lead would work alone, the sidekick row
+shows `none` and the reason. Use `--no-delegate` to inspect a solo run.
+
+```sh
+fusor config
+fusor config --settings team.json --effort medium
+fusor config report --json
+```
+
+Look up a setting such as `lead.model` or `profile.level` to see its value
+and source. Each permission rule has its own source, so you can find the
+file to edit even when several files contribute rules. If Fusor skips a
+repository model, the report explains why and shows the model in use.
+The check runs offline. Only a live check at launch can confirm whether
+your ChatGPT plan lists a model. The effort rows show the requests before
+each provider applies its model limits. A provider's `cacheTtl` is an
+optional override. Each role's `cacheTtl` shows the chat tier. The lead
+row notes when a solo `-p` run would use the short tier instead.
+
+Before an upgrade has carried your settings across, both `fusor config` and
+`fusor init` preview the same one-time import as the next unattended launch.
+For example, `pending import from ~/.claude/settings.json (model)` means
+the lead still comes from that file. Neither command saves personal
+settings or marks the import complete. After launch saves the choice,
+the report names the Fusor file that now supplies it. If the preview
+fails, the report explains why (`import_error` in JSON) and leaves the
+unused Claude key list empty until it can tell which keys are needed.
+
+Both previews explain skipped imports, including invalid model overrides
+for aliases you aren't using. They name the key, file and reason without
+printing the rejected value. The JSON report includes `import_warnings`
+and `import_notices` even if a later setting stops the preview.
+
+The report includes refused and unsupported keys, unreadable files and
+invalid rules. It lists unused Claude Code keys by file, showing names
+only, even for `env`. It hides credentials and omits pending imports from
+the unused list. Before you trust a folder, the report skips its settings,
+including a file inside the folder named by `--settings`.
+
+In JSON, `effective` uses dotted names as keys. For example,
+`effective["lead.model"]` has a `value`, a `source` and a `file` when a file
+supplied the value. Permission rule lists contain one such entry per rule.
+`skipped_models` explains the fallbacks and `unused_claude_keys` groups the
+unused names by file.
 
 ## Choosing default models
 
