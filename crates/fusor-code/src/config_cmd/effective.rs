@@ -38,6 +38,11 @@ fn model(role: &Result<Role, String>) -> Value {
     match role {
         Ok(role) => {
             let mut entry = row(role.full(), &role.source);
+            if let Some(reason) = role.unavailable
+                && let Value::String(source) = &mut entry["source"]
+            {
+                source.push_str(&format!(" ({reason})"));
+            }
             if let Some(check) = role.check {
                 entry["check"] = json!(check);
             }
@@ -75,6 +80,23 @@ pub(super) fn settings(
     permissions(&mut out, s, flags, invalid);
     preferences(&mut out, launch, s);
     providers(&mut out, s, flags, roles);
+    // The proposal is merged through a trial personal file. Attribute only
+    // rows actually supplied by that trial, never higher settings or flags.
+    let personal = json!(launch.paths.fusor_dir.join("settings.json"));
+    for (target, origin) in &roles.pending {
+        let mut credit = |name: &str| {
+            if let Some(entry) = out.get_mut(name)
+                && entry["file"] == personal
+            {
+                entry["file"] = json!(origin.file);
+                entry["source"] = json!(origin.label);
+            }
+        };
+        credit(target);
+        if target == "effortLevel" {
+            credit("lead.effort");
+        }
+    }
     out
 }
 
@@ -100,6 +122,16 @@ fn model_settings(out: &mut Value, s: &MergedSettings, flags: &Options, roles: &
                 tier,
                 &file(&format!("/providers/{}/cacheTtl", model.provider)),
             );
+            if key == "lead.cacheTtl" {
+                let solo = family.resolve(headless::cache_intent(s, model, true));
+                if solo != tier {
+                    out[key]["note"] = json!(format!(
+                        "Chat uses {}. A solo -p run uses the short tier ({}).",
+                        tier.as_str(),
+                        solo.as_str()
+                    ));
+                }
+            }
         }
     }
     let (profile, level) = match lead {
@@ -326,7 +358,7 @@ pub(super) fn print(doc: &Value) {
             source.push_str(&display(&entry["file"]));
         }
         let mut text = format!("{:<28}  {source}", display(&entry["value"]));
-        for key in ["error", "check"] {
+        for key in ["error", "check", "note"] {
             if let Some(note) = entry[key].as_str() {
                 text.push_str(&format!(" ({})", safe(&note)));
             }

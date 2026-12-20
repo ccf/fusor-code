@@ -2,7 +2,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use fusor_config::MergedSettings;
+use fusor_config::{MergedSettings, ReadFs, TrustState, folder_settings_not_plain};
+use fusor_git::{GitError, UserRepo};
 use fusor_policy::PermissionMode;
 use fusor_protocol::{AgentRole, ProviderId};
 use fusor_secrets::Scanner;
@@ -10,7 +11,7 @@ use fusor_supervisor::profile::LevelName;
 use rust_decimal::Decimal;
 
 use crate::headless::{self, EffortArg, ModelChoices, ModelSource, ResolvedModel, Skipped};
-use crate::{Launch, access, launch_plan, stats};
+use crate::{Launch, access, carry, launch_plan, stats};
 
 pub(super) const PLAN_UNCHECKED: &str = "not checked: depends on your plan's model list";
 
@@ -43,7 +44,8 @@ pub(crate) struct Options {
     #[arg(long, global = true, value_parser = headless::parse_budget)]
     pub max_budget_usd: Option<Decimal>,
     /// Preview a starting permission mode.
-    #[arg(long, global = true, value_parser = parse_mode)]
+    // The launch argument with the same spelling stores a String in clap.
+    #[arg(long, id = "config_permission_mode", value_name = "MODE", global = true, value_parser = parse_mode)]
     pub permission_mode: Option<PermissionMode>,
     /// Select local OpenAI access for this report.
     #[arg(long, global = true, value_enum)]
@@ -59,6 +61,7 @@ pub(crate) struct Role {
     pub source: ModelSource,
     pub check: Option<&'static str>,
     pub error: Option<String>,
+    pub unavailable: Option<&'static str>,
 }
 
 impl Role {
@@ -70,9 +73,18 @@ impl Role {
     }
 }
 
+pub(crate) enum Purpose {
+    /// Init proposes the configured pair even before the first commit.
+    Init,
+    Report(TrustState),
+}
+
 /// Preserve a valid lead even if the sidekick fails, and keep rejected choices
 /// even if a fallback cannot be resolved.
 pub(crate) struct Resolution {
+    pub settings: MergedSettings,
+    pub pending: carry::ImportSources,
+    pub import_error: Option<String>,
     pub lead: Result<Role, String>,
     pub sidekick: Result<Role, String>,
     pub skipped: Skipped,
@@ -83,11 +95,32 @@ pub(crate) struct Resolution {
 impl Resolution {
     pub fn new(
         launch: &Launch,
-        settings: &MergedSettings,
+        fs: &dyn ReadFs,
+        settings: MergedSettings,
         flags: &Options,
         keys: &headless::ProviderKeys,
         scanner: &Scanner,
+        purpose: Purpose,
     ) -> Self {
+        // Only a trusted report may run Git discovery. Init proposes the pair
+        // that a checkout will use when delegation is available.
+        let (trust, unavailable) = match purpose {
+            Purpose::Init => (TrustState::Trusted, None),
+            Purpose::Report(trust) if flags.no_delegate => (trust, None),
+            Purpose::Report(TrustState::Untrusted) => {
+                (TrustState::Untrusted, Some("folder not trusted"))
+            }
+            Purpose::Report(TrustState::Trusted) => {
+                let reason = match UserRepo::discover(&launch.paths.project_root) {
+                    Err(GitError::NotAWorkTree(_)) => Some("not a git repository"),
+                    Err(GitError::NoCommits(_)) => Some("no commits yet"),
+                    Err(_) => Some("cannot use this Git repository"),
+                    Ok(_) => folder_settings_not_plain(&launch.paths, fs)
+                        .map(|_| "a folder settings file is not a regular file of at most 1 MiB"),
+                };
+                (TrustState::Trusted, reason)
+            }
+        };
         let selection = access::with_backend(
             &launch.paths,
             keys,
@@ -101,19 +134,59 @@ impl Resolution {
             .map(|s| s.available(keys))
             .unwrap_or_default();
         let prices = stats::prices(&launch.paths.fusor_dir);
+        let check = |model: &fusor_protocol::ModelRef| {
+            launch_plan::check_candidate(model, &prices, &available)?;
+            selection
+                .as_ref()
+                .map_err(Clone::clone)?
+                .check_role_offline(model, scanner)
+        };
+        // Use the non-interactive launch proposal. The settings and import
+        // record are the exact bytes captured before the folder trust check.
+        let import = carry::Import {
+            launch,
+            fs,
+            scanner,
+            trust,
+            args: Some(carry::ImportFlags {
+                settings: flags.settings.as_deref(),
+                model: flags.model.is_some(),
+                effort: flags.effort.is_some(),
+                budget: flags.max_budget_usd.is_some(),
+            }),
+            resuming: false,
+        };
+        let model_flags = (flags.model.as_deref(), flags.sidekick_model.as_deref());
+        let proposal = import
+            .propose(&settings, &available, false, check)
+            .and_then(|proposal| {
+                proposal.check_role_aliases(
+                    launch,
+                    model_flags,
+                    false,
+                    !flags.no_delegate && unavailable.is_none(),
+                    &available,
+                    check,
+                )?;
+                Ok(proposal.into_preview())
+            });
+        let (settings, pending, import_error) = match proposal {
+            Ok((trial, pending)) => (trial, pending, None),
+            Err(e) => (settings, Default::default(), Some(e)),
+        };
         let choices = ModelChoices {
             resuming: false,
-            flags: (flags.model.as_deref(), flags.sidekick_model.as_deref()),
-            settings,
+            flags: model_flags,
+            settings: &settings,
             env: &launch.env,
             available: &available,
         };
         let resolve = |role, skipped: &mut Vec<String>| {
             let selection = selection.as_ref().map_err(Clone::clone)?;
-            let check = |model: &fusor_protocol::ModelRef| {
-                launch_plan::check_candidate(model, &prices, &available)?;
-                selection.check_role_offline(model, scanner)
-            };
+            if import_error.is_some() {
+                // Import errors can quote values from unused Claude settings.
+                return Err("Cannot preview a pending settings import. Launch will check it before the first request.".into());
+            }
             let choice = choices
                 .choose_role(role, Some(&check), skipped)
                 .map_err(|e| e.to_string())?;
@@ -139,21 +212,30 @@ impl Resolution {
                 source: choice.source,
                 check: note,
                 error,
+                unavailable: None,
             })
         };
         let mut skipped = Skipped::default();
         let lead = resolve(AgentRole::Lead, &mut skipped.lead);
-        let sidekick = if flags.no_delegate {
+        let sidekick = if flags.no_delegate || unavailable.is_some() {
             Ok(Role {
                 model: None,
-                source: ModelSource::Flag("--no-delegate"),
+                source: if flags.no_delegate {
+                    ModelSource::Flag("--no-delegate")
+                } else {
+                    ModelSource::Unavailable
+                },
                 check: None,
                 error: None,
+                unavailable,
             })
         } else {
             resolve(AgentRole::Sidekick, &mut skipped.sidekick)
         };
         Self {
+            settings,
+            pending,
+            import_error,
             lead,
             sidekick,
             skipped,
@@ -200,8 +282,17 @@ mod tests {
             env: [("ANTHROPIC_API_KEY".into(), "sk-ant-test-key".into())].into(),
         };
         let (keys, scanner) = crate::launch::keys_and_scanner(&launch);
-        let roles = Resolution::new(&launch, &settings, &flags, &keys, &scanner);
-        let report = super::super::effective::settings(&launch, &settings, &flags, &roles, &[]);
+        let roles = Resolution::new(
+            &launch,
+            &launch.fs,
+            settings,
+            &flags,
+            &keys,
+            &scanner,
+            Purpose::Init,
+        );
+        let report =
+            super::super::effective::settings(&launch, &roles.settings, &flags, &roles, &[]);
         for (key, expected, file) in [
             ("lead.model", json!("anthropic:claude-sonnet-5-5"), &base),
             ("lead.effort", json!("high"), &base),

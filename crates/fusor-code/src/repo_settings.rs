@@ -1,30 +1,40 @@
 //! Saving a pair for a trusted repository. Preview without a lock, then merge again
 //! under the lock when the user answers. Only these four fields can be shared.
 
+mod lossless;
+
 use std::fs::{File, Permissions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::process::Command;
 
-use fusor_config::{ConfigPaths, FOLDER_SETTINGS_CAP, NotBounded, lock_settings_exclusive};
-use fusor_protocol::Effort;
+use fusor_config::{
+    ConfigPaths, FOLDER_SETTINGS_CAP, MergedSettings, NotBounded, Scope, lock_settings_exclusive,
+};
+use fusor_protocol::{AgentRole, Effort};
 use fusor_secrets::Scanner;
 use fusor_supervisor::profile::LevelName;
 use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, renameat, unlinkat};
 use rustix::io::Errno;
 use serde_json::{Map, Value, json};
 
+use crate::headless::Skipped;
+
 const SETTINGS: &str = ".fusor/settings.json";
+pub(crate) const LOCAL: &str = ".fusor/settings.local.json";
 const IGNORE: &[u8] = b"/.fusor/settings.local.json";
 
 pub(crate) struct Choices {
     /// Full, resolved references, including any explicit context request.
-    pub lead: String,
+    lead: Option<String>,
     /// "none" only for deliberate solo use. Never save a forced solo run.
-    pub sidekick: String,
+    sidekick: Option<String>,
+    /// A rejected shared choice stays in the checkout. Its fallback is personal.
+    kept: Vec<String>,
     /// Leave unselected settings alone, including the level for a model-only save.
-    pub pair_effort: Option<Effort>,
-    pub level: Option<LevelName>,
+    pair_effort: Option<Effort>,
+    level: Option<LevelName>,
 }
 
 pub(crate) struct Preview {
@@ -116,25 +126,84 @@ fn names_target(path: &Path, target: &Path, remaining: usize) -> bool {
             .is_some_and(|(a, b)| names_target(a, b, remaining - 1))
 }
 
+fn read_shared(paths: &ConfigPaths) -> Result<Map<String, Value>, String> {
+    check_targets(paths)?;
+    let root = open(&paths.project_root, directory_flags(), Mode::empty()).map_err(failed)?;
+    match openat(&root, ".fusor", directory_flags(), Mode::empty()) {
+        Ok(dir) => Ok(settings(&dir.into()).map_err(failed)?.0),
+        Err(Errno::NOENT) => Ok(Map::new()),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+/// A generic reader can fail on an out-of-range number before the preview.
+/// Use the writer's diagnostic there too so the user knows which number to fix.
+pub(crate) fn check_settings(paths: &ConfigPaths) -> Result<(), String> {
+    read_shared(paths).map(drop)
+}
+
 impl Choices {
-    pub fn preview(self, paths: &ConfigPaths, scanner: &Scanner) -> Result<Preview, String> {
+    /// Only a rejection of the shared file protects a role. A rejected local
+    /// choice can still fall through to a working shared choice. Do this before
+    /// requiring a usable fallback, since it will never be published.
+    pub fn new(
+        settings: &MergedSettings,
+        skipped: &Skipped,
+        lead: Result<String, String>,
+        sidekick: Result<String, String>,
+        pair_effort: Option<Effort>,
+        level: Option<LevelName>,
+    ) -> Result<Self, String> {
+        let mut kept = Vec::new();
+        let mut select = |role, reasons: &[String], selected: Result<String, String>| {
+            if let Some((choice, reason)) = settings
+                .model_choices(role)
+                .zip(reasons)
+                .find(|(s, _)| s.scope == Scope::FusorProject)
+            {
+                let key = choice.pointer.trim_start_matches('/').replace('/', ".");
+                kept.push(format!("{key} unchanged ({}). {reason}", choice.value));
+                Ok(None)
+            } else {
+                selected.map(Some)
+            }
+        };
+        let lead = select(AgentRole::Lead, &skipped.lead, lead)?;
+        let sidekick = select(AgentRole::Sidekick, &skipped.sidekick, sidekick)?;
+        // Don't turn the built-in level into the only change after both roles fell back.
+        let level = level.filter(|&l| {
+            l != LevelName::default() || kept.len() < 2 || settings.level_choice().is_some()
+        });
+        Ok(Self {
+            lead,
+            sidekick,
+            kept,
+            pair_effort,
+            level,
+        })
+    }
+
+    pub fn preview(mut self, paths: &ConfigPaths, scanner: &Scanner) -> Result<Preview, String> {
         if [&self.lead, &self.sidekick]
-            .iter()
+            .into_iter()
+            .flatten()
             .any(|id| !scanner.scan(id).is_empty())
         {
             return Err("Refusing to share a model name containing a credential.".into());
         }
-        check_targets(paths)?;
-        let root = open(&paths.project_root, directory_flags(), Mode::empty()).map_err(failed)?;
-        let mut doc = match openat(&root, ".fusor", directory_flags(), Mode::empty()) {
-            Ok(dir) => settings(&dir.into()).map_err(failed)?.0,
-            Err(Errno::NOENT) => Map::new(),
-            Err(e) => return Err(failed(e)),
-        };
+        let mut doc = read_shared(paths)?;
         // Keep the original choices for the concurrency check. Redact for the
         // preview before escaping quotes and control characters.
         let previous = self.merge(&mut doc).map_err(failed)?;
-        let lines = previous.iter().map(|change| change.show(scanner)).collect();
+        for line in &mut self.kept {
+            *line = scanner.redact(line).text;
+        }
+        let lines = self
+            .kept
+            .iter()
+            .cloned()
+            .chain(previous.iter().map(|change| change.show(scanner)))
+            .collect();
         Ok(Preview {
             choices: self,
             previous,
@@ -158,12 +227,14 @@ impl Choices {
             changes.push(Change { key, old, new });
             Ok(())
         };
-        if let Some(model) = doc.shift_remove("model") {
+        if self.lead.is_some()
+            && let Some(model) = doc.shift_remove("model")
+        {
             record("model", Some(model), None)?;
         }
         for (key, value) in [
-            ("lead.model", Some(json!(self.lead))),
-            ("sidekick.model", Some(json!(self.sidekick))),
+            ("lead.model", self.lead.as_ref().map(|m| json!(m))),
+            ("sidekick.model", self.sidekick.as_ref().map(|m| json!(m))),
             ("pairEffort", self.pair_effort.map(|e| json!(e))),
             (
                 "profile.level",
@@ -199,18 +270,89 @@ impl Preview {
         &self.lines
     }
 
-    pub fn save(&self, paths: &ConfigPaths) -> Result<(), String> {
+    /// A fallback alone must never cause a write, including to .gitignore.
+    pub fn check_changes(&self) -> Result<(), String> {
+        if self.choices.kept.len() == 2
+            && self
+                .previous
+                .iter()
+                .all(|field| field.old.as_deref() == field.new.as_ref().and_then(Value::as_str))
+        {
+            return Err(format!(
+                "Nothing was written. {}",
+                self.choices.kept.join(" ")
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, paths: &ConfigPaths) -> Result<Vec<String>, String> {
+        self.check_changes()?;
+        self.save_files(paths).map_err(|mut error| {
+            for line in &self.choices.kept {
+                error.push(' ');
+                error.push_str(line);
+            }
+            error
+        })
+    }
+
+    fn save_files(&self, paths: &ConfigPaths) -> Result<Vec<String>, String> {
         let root = File::from(
             open(&paths.project_root, directory_flags(), Mode::empty()).map_err(failed)?,
         );
         lock_settings_exclusive(&root, &paths.project_root).map_err(failed)?;
         check_targets(paths)?;
-        self.write_settings(&root).map_err(failed)?;
-        update_ignore(&root)
-            .map_err(|e| format!("Saved {SETTINGS}. Could not update .gitignore. {e}"))
+        let saved = self.write_settings(&root).map_err(failed)?;
+        let project = &paths.project_root;
+        let status = if saved {
+            format!("Saved {SETTINGS}.")
+        } else {
+            format!("{SETTINGS} unchanged.")
+        };
+        // A matching rule includes deliberate negations. Don't add a duplicate
+        // line or override a negation. Verify what Git actually ignores below.
+        let updated = check_ignore(&root, project, LOCAL, "--verbose")
+            .and_then(|matched| {
+                if matched {
+                    Ok(false)
+                } else {
+                    update_ignore(&root)
+                }
+            })
+            .map_err(|e| format!("{status} Could not update .gitignore. {e}"))?;
+        let mut result = self.choices.kept.clone();
+        result.push(match (saved, updated) {
+            (_, true) => format!("{status} Updated .gitignore."),
+            (true, false) => status,
+            (false, false) => "Nothing needed changing.".into(),
+        });
+        for (file, expected, warning) in [
+            (
+                LOCAL,
+                true,
+                format!(
+                    "Git does not ignore {LOCAL}. Check for a negation in your ignore rules before committing."
+                ),
+            ),
+            (
+                SETTINGS,
+                false,
+                format!("Git ignores {SETTINGS}. Check your ignore rules before committing."),
+            ),
+        ] {
+            match check_ignore(&root, project, file, "--quiet") {
+                Ok(ignored) if ignored == expected => {}
+                Ok(_) => result.push(format!("fusor: warning: {warning}")),
+                Err(error) => result.push(format!(
+                    "fusor: warning: Could not verify Git ignore rules for {file}. {error}"
+                )),
+            }
+        }
+        Ok(result)
     }
 
-    fn write_settings(&self, root: &File) -> io::Result<()> {
+    fn write_settings(&self, root: &File) -> io::Result<bool> {
         match mkdirat(root, ".fusor", Mode::from_bits_truncate(0o755)) {
             Ok(()) | Err(Errno::EXIST) => (),
             Err(e) => return Err(e.into()),
@@ -220,7 +362,7 @@ impl Preview {
         let previous = doc.clone();
         let changes = self.choices.merge(&mut doc)?;
         if doc == previous {
-            return Ok(());
+            return Ok(false);
         }
         if changes != self.previous {
             return Err(io::Error::other(
@@ -234,7 +376,8 @@ impl Preview {
         }
         replace(&dir, "settings.json", mode, |staged| {
             staged.write_all(&bytes)
-        })
+        })?;
+        Ok(true)
     }
 }
 
@@ -269,36 +412,71 @@ fn settings(dir: &File) -> io::Result<(Map<String, Value>, Option<Permissions>)>
     if bytes.len() as u64 > FOLDER_SETTINGS_CAP {
         return Err(io::Error::other(NotBounded::TooLarge(FOLDER_SETTINGS_CAP)));
     }
-    let Ok(Value::Object(doc)) = serde_json::from_slice(&bytes) else {
-        return Err(io::Error::other("expected a valid JSON object"));
-    };
-    Ok((doc, Some(mode)))
+    Ok((lossless::object(&bytes)?, Some(mode)))
 }
 
-/// Scan for the exact entry without buffering a whole line or assuming UTF-8.
-fn update_ignore(root: &File) -> io::Result<()> {
+/// Read-only queries, with no inherited index redirection, optional writes,
+/// worktree refresh or hooks. Delegation's UserRepo requires a first commit.
+fn git(root: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+    git
+}
+
+pub(crate) fn tracked(root: &Path) -> Result<bool, String> {
+    if root.join(".git").exists() {
+        let out = git(root)
+            .args(["ls-files", "--cached", "-z", "--", LOCAL])
+            .output()
+            .map_err(|e| format!("Cannot check whether {LOCAL} is tracked. {e}"))?;
+        if out.status.success() {
+            return Ok(!out.stdout.is_empty());
+        }
+    }
+    Err("fusor init requires a Git repository with a readable index.".into())
+}
+
+/// --no-index also checks a tracked path, so the ignore rules and the warning
+/// that a tracked file stays tracked are independent.
+fn check_ignore(root: &File, project: &Path, path: &str, flag: &str) -> io::Result<bool> {
+    // Git opens both ignore files itself and can block forever on a FIFO.
+    // Check each path with NOFOLLOW and NONBLOCK before asking Git to read it.
+    let dir = File::from(openat(root, ".fusor", directory_flags(), Mode::empty())?);
+    existing_file(root, ".gitignore")?;
+    existing_file(&dir, ".gitignore")
+        .map_err(|e| io::Error::other(format!("Cannot read .fusor/.gitignore. {e}")))?;
+    let status = git(project)
+        .args(["check-ignore", "--no-index", flag, "--", path])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(io::Error::other(format!(
+            "git check-ignore failed for {path}."
+        ))),
+    }
+}
+
+/// Preserve the line endings of non-UTF-8 and very long ignore files too.
+fn update_ignore(root: &File) -> io::Result<bool> {
     let mut original = existing_file(root, ".gitignore")?;
     let mut previous = None;
     let mut newline: &[u8] = b"\n";
     if let Some(file) = &mut original {
-        let mut remaining = Some(IGNORE);
         for byte in BufReader::new(&mut *file).bytes() {
             let byte = byte?;
-            if byte == b'\n' {
-                if matches!(remaining, Some([])) {
-                    return Ok(());
-                }
-                if previous == Some(b'\r') {
-                    newline = b"\r\n";
-                }
-                remaining = Some(IGNORE);
-            } else if !matches!(remaining, Some([])) || !matches!(byte, b'\r' | b' ') {
-                remaining = remaining.and_then(|rest| rest.strip_prefix(&[byte]));
+            if byte == b'\n' && previous == Some(b'\r') {
+                newline = b"\r\n";
             }
             previous = Some(byte);
-        }
-        if matches!(remaining, Some([])) {
-            return Ok(());
         }
         file.rewind()?;
     }
@@ -316,7 +494,8 @@ fn update_ignore(root: &File) -> io::Result<()> {
         }
         staged.write_all(IGNORE)?;
         staged.write_all(newline)
-    })
+    })?;
+    Ok(true)
 }
 
 /// Keep all operations relative to the opened directory, even if the checkout
@@ -356,8 +535,9 @@ mod tests {
 
     fn choices() -> Choices {
         Choices {
-            lead: "anthropic:claude-opus-5-5[1m]".into(),
-            sidekick: "none".into(),
+            lead: Some("anthropic:claude-opus-5-5[1m]".into()),
+            sidekick: Some("none".into()),
+            kept: Vec::new(),
             pair_effort: Some(Effort::High),
             level: Some(LevelName::Max),
         }
@@ -366,6 +546,13 @@ mod tests {
     #[test]
     fn a_save_merges_the_latest_file_and_keeps_modes_order_and_unselected_fields() {
         let (_dir, paths, _) = project();
+        assert!(
+            git(&paths.project_root)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
         let root = &paths.project_root;
         let settings = root.join(".fusor/settings.json");
         let ignore = root.join(".gitignore");
@@ -408,6 +595,13 @@ mod tests {
     #[test]
     fn replace_the_old_model_spelling_and_show_what_changes() {
         let (_dir, paths, _) = project();
+        assert!(
+            git(&paths.project_root)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
         let settings = paths.project_root.join(".fusor/settings.json");
         fs::create_dir(settings.parent().unwrap()).unwrap();
         fs::write(
@@ -455,6 +649,91 @@ mod tests {
             assert_eq!(fs::read_to_string(&settings).unwrap(), bad);
             assert!(!root.join(".gitignore").exists());
         }
+    }
+
+    #[test]
+    fn a_duplicate_key_in_any_object_is_named_without_showing_either_value() {
+        let (_dir, paths, _) = project();
+        let root = &paths.project_root;
+        let shared = root.join(SETTINGS);
+        fs::create_dir(root.join(".fusor")).unwrap();
+        for text in [
+            r#"{"rating":"first-private","rating":"other-private"}"#,
+            r#"{"list":[{"rating":"first-private","rat\u0069ng":"other-private"}]}"#,
+        ] {
+            fs::write(&shared, text).unwrap();
+            let err = choices()
+                .preview(&paths, &Scanner::empty())
+                .err()
+                .expect("must refuse a duplicate");
+            assert!(err.contains("duplicate") && err.contains("rating"), "{err}");
+            assert!(!err.contains("private"), "{err}");
+            assert_eq!(fs::read_to_string(&shared).unwrap(), text);
+            assert!(!root.join(".gitignore").exists());
+        }
+    }
+
+    #[test]
+    fn a_lossy_number_added_during_confirmation_is_named_and_left_alone() {
+        let (_dir, paths, _) = project();
+        let root = &paths.project_root;
+        let shared = root.join(SETTINGS);
+        fs::create_dir(root.join(".fusor")).unwrap();
+        let preview = choices().preview(&paths, &Scanner::empty()).unwrap();
+        for number in [
+            "18446744073709551617",
+            "-9223372036854775809",
+            "0.123456789012345678901234567890",
+            "1.000000000000000000001e+10",
+            "1e-999",
+            "1e999",
+        ] {
+            let text = format!(r#"{{"list":[{{"rating":{number}}}]}}"#);
+            fs::write(&shared, &text).unwrap();
+            let err = preview
+                .write_settings(&File::open(root).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(number), "{err}");
+            assert_eq!(fs::read_to_string(&shared).unwrap(), text);
+            assert!(!root.join(".gitignore").exists());
+        }
+    }
+
+    #[test]
+    fn equivalent_decimals_repeated_names_in_different_objects_and_quoted_digits_are_safe() {
+        let (_dir, paths, _) = project();
+        let root = &paths.project_root;
+        let shared = root.join(SETTINGS);
+        fs::create_dir(root.join(".fusor")).unwrap();
+        let original = r#"{"a":{"x":1.000},"b":[{"x":-2e2},3.14000e-4,18446744073709551615],"text":"\"x\":18446744073709551617"}"#;
+        fs::write(&shared, original).unwrap();
+        choices()
+            .preview(&paths, &Scanner::empty())
+            .unwrap()
+            .write_settings(&File::open(root).unwrap())
+            .unwrap();
+        let current: Value = serde_json::from_slice(&fs::read(shared).unwrap()).unwrap();
+        let expected: Value = serde_json::from_str(original).unwrap();
+        for key in ["a", "b", "text"] {
+            assert_eq!(current[key], expected[key]);
+        }
+    }
+
+    #[test]
+    fn the_directory_open_itself_refuses_a_link_swapped_in_after_the_path_check() {
+        let (_dir, paths, _) = project();
+        let root = File::open(&paths.project_root).unwrap();
+        let dir = paths.project_root.join(".fusor");
+        fs::create_dir(&dir).unwrap();
+        let preview = choices().preview(&paths, &Scanner::empty()).unwrap();
+        let outside = paths.home.join("settings.json");
+        fs::write(&outside, "{}").unwrap();
+        fs::remove_dir(&dir).unwrap();
+        symlink(&paths.home, &dir).unwrap();
+        // Bypass save's check_targets so only the directory open can stop the write.
+        preview.write_settings(&root).unwrap_err();
+        assert_eq!(fs::read_to_string(outside).unwrap(), "{}");
     }
 
     #[test]
@@ -511,6 +790,13 @@ mod tests {
     #[test]
     fn an_existing_ignore_entry_is_left_alone_even_after_a_very_long_line() {
         let (_dir, paths, _) = project();
+        assert!(
+            git(&paths.project_root)
+                .args(["init", "--quiet"])
+                .status()
+                .unwrap()
+                .success()
+        );
         let ignore = paths.project_root.join(".gitignore");
         let original = format!(
             "{}\r\n/.fusor/settings.local.json\r\n# other",

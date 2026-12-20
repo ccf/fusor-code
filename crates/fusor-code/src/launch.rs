@@ -997,7 +997,7 @@ async fn assemble(
         fs: &snapshot,
         scanner: &access.1,
         trust: state,
-        args: Some(args),
+        args: Some(args.into()),
         resuming: resumed.is_some(),
     };
     let available = selection.available(&access.0);

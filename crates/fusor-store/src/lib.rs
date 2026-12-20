@@ -186,6 +186,25 @@ pub struct SessionStore {
     journals: Mutex<HashMap<SessionId, jsonl::Writer<JournalRecord>>>,
 }
 
+/// Read existing session metadata and journals without creating files, repairing
+/// permissions or migrating the store. No writable store handle escapes.
+pub struct SessionHistory(SessionStore);
+
+impl SessionHistory {
+    pub fn read(root: &Path) -> Result<Self, StoreError> {
+        schema::check(root, SCHEMA_VERSION)?;
+        Ok(Self(SessionStore::at(root)))
+    }
+
+    pub fn sessions(&self) -> Result<SessionList, StoreError> {
+        self.0.sessions()
+    }
+
+    pub fn read_journal(&self, id: &SessionId) -> Result<Vec<JournalRecord>, StoreError> {
+        self.0.read_journal(id)
+    }
+}
+
 impl SessionStore {
     /// Opens the store at `root`, creating it if needed and migrating it forward.
     ///
@@ -201,11 +220,15 @@ impl SessionStore {
         create_private_dir(&sessions)?;
         fs::set_permissions(&sessions, Permissions::from_mode(0o700))?;
         schema::init(root, found)?;
-        Ok(SessionStore {
+        Ok(Self::at(root))
+    }
+
+    fn at(root: &Path) -> Self {
+        SessionStore {
             root: root.to_path_buf(),
             logs: Mutex::new(HashMap::new()),
             journals: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     /// Creates a session directory, writes its `meta.json` and takes its live lock.

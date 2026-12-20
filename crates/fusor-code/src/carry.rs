@@ -13,7 +13,7 @@ use fusor_config::{
 };
 use fusor_protocol::{AgentRole, ModelRef, ProviderId};
 use fusor_secrets::Scanner;
-use fusor_store::SessionStore;
+use fusor_store::SessionHistory;
 use fusor_tui::ask::{Answer, Question, Row};
 use fusor_tui::{model_name, shown_safely};
 use serde::{Deserialize, Serialize};
@@ -150,7 +150,7 @@ impl Pending {
         let mut folders = BTreeMap::new();
         let mut history = History::New;
         if home.join("sessions").is_dir() {
-            let store = SessionStore::open(home).map_err(|e| e.to_string())?;
+            let store = SessionHistory::read(home).map_err(|e| e.to_string())?;
             let list = store.sessions().map_err(|e| e.to_string())?;
             for (id, _) in list.unreadable {
                 warnings.push(format!("skipped session {id} during settings import because its meta.json could not be read."));
@@ -313,6 +313,26 @@ fn full(m: &ResolvedModel) -> String {
     format!("{}{}", m.model, if m.one_m { "[1m]" } else { "" })
 }
 
+/// Flags which can mask a pending import. Setup has no launch flags.
+#[derive(Clone, Copy)]
+pub(crate) struct ImportFlags<'a> {
+    pub settings: Option<&'a std::path::Path>,
+    pub model: bool,
+    pub effort: bool,
+    pub budget: bool,
+}
+
+impl<'a> From<&'a RunArgs> for ImportFlags<'a> {
+    fn from(args: &'a RunArgs) -> Self {
+        Self {
+            settings: args.settings.as_deref(),
+            model: args.model.is_some(),
+            effort: args.effort.is_some(),
+            budget: args.max_budget_usd.is_some(),
+        }
+    }
+}
+
 /// Use the settings bytes that passed the launch's trust check for each
 /// trial, even when the account or the person's answer takes time.
 pub(crate) struct Import<'a> {
@@ -320,7 +340,7 @@ pub(crate) struct Import<'a> {
     pub fs: &'a dyn ReadFs,
     pub scanner: &'a Scanner,
     pub trust: TrustState,
-    pub args: Option<&'a RunArgs>,
+    pub args: Option<ImportFlags<'a>>,
     pub resuming: bool,
 }
 
@@ -330,7 +350,7 @@ impl Import<'_> {
             &self.launch.paths,
             self.fs,
             self.trust,
-            self.args.and_then(|a| a.settings.as_deref()),
+            self.args.and_then(|a| a.settings),
             doc,
         )
     }
@@ -529,7 +549,7 @@ impl Import<'_> {
             let masked = match key {
                 "model" => {
                     self.resuming
-                        || flags.is_some_and(|f| f.model.is_some())
+                        || flags.is_some_and(|f| f.model)
                         || settings
                             .lead_choice()
                             .is_some_and(|s| matches!(s.scope, Scope::Managed | Scope::Flag))
@@ -539,14 +559,12 @@ impl Import<'_> {
                                 .is_ok_and(|role| role.source.folder().is_some()))
                 }
                 "effortLevel" => {
-                    flags.is_some_and(|f| f.effort.is_some())
+                    flags.is_some_and(|f| f.effort)
                         || settings
                             .lead_effort()
                             .is_some_and(|s| s.scope != Scope::FusorUser)
                 }
-                "maxBudgetUsd" => {
-                    flags.is_some_and(|f| f.max_budget_usd.is_some()) || temporary(&pointer)
-                }
+                "maxBudgetUsd" => flags.is_some_and(|f| f.budget) || temporary(&pointer),
                 _ => temporary(&pointer) || settings.folder_file(&pointer).is_some(),
             };
             let personal = pending.personal.remove(key)
@@ -756,7 +774,58 @@ pub(crate) struct Proposal {
     solo: bool,
 }
 
+/// The label and actual input path for a proposed setting. Never retain the
+/// original value in a report, particularly for an environment override.
+pub(crate) struct ImportSource {
+    pub label: String,
+    pub file: PathBuf,
+}
+
+pub(crate) type ImportSources = BTreeMap<String, ImportSource>;
+
 impl Proposal {
+    /// Consume the trial merge without making the proposal eligible for a save.
+    pub fn into_preview(mut self) -> (MergedSettings, ImportSources) {
+        let mut sources = ImportSources::new();
+        for change in self.changes.iter().chain(&self.deferred) {
+            let paths = &self.paths;
+            let file = match change.source.folder_file() {
+                Some(file) => paths.project_root.join(file),
+                None if change.source == Scope::User => paths.claude_dir.join("settings.json"),
+                None => paths.fusor_dir.join("settings.json"),
+            };
+            if let Some(keys) = self.settings.unused_claude_keys.get_mut(&file) {
+                let name = change.key.split('.').next().unwrap_or_default();
+                keys.retain(|k| k != name);
+            }
+            // Folder choices are proposed first, before the personal fallback
+            // that will also be saved for use elsewhere.
+            sources
+                .entry(change.target.clone())
+                .or_insert_with(|| ImportSource {
+                    label: format!(
+                        "pending import from {} ({})",
+                        change.file(paths),
+                        change.key
+                    ),
+                    file,
+                });
+        }
+        // A flag or policy can defer a valid key until a later launch.
+        self.settings.unused_claude_keys.retain(|file, keys| {
+            let pending = if *file == self.paths.claude_dir.join("settings.json") {
+                Some(&self.pending.personal)
+            } else {
+                self.pending.folders.get(&self.paths.project_root)
+            };
+            if let Some(pending) = pending {
+                keys.retain(|key| !pending.contains(key));
+            }
+            !keys.is_empty()
+        });
+        (self.settings, sources)
+    }
+
     pub fn personal(
         launch: &Launch,
         fs: &dyn ReadFs,
@@ -786,6 +855,27 @@ impl Proposal {
         ctx: Interactive<'_>,
         available: &BTreeSet<ProviderId>,
     ) -> Result<(), String> {
+        self.check_role_aliases(
+            ctx.launch,
+            ctx.flags,
+            ctx.recorded.is_some(),
+            ctx.may_delegate,
+            available,
+            |m| ctx.check_folder(m, available),
+        )
+    }
+
+    /// Offline previews check the same alias dependencies, using only local
+    /// price and access information to decide which repository choices win.
+    pub fn check_role_aliases(
+        &self,
+        launch: &Launch,
+        flags: (Option<&str>, Option<&str>),
+        resuming: bool,
+        may_delegate: bool,
+        available: &BTreeSet<ProviderId>,
+        check: impl Fn(&ModelRef) -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.blocked.is_empty() {
             return Ok(());
         }
@@ -794,21 +884,17 @@ impl Proposal {
         let env = MODEL_ALIASES
             .into_iter()
             .filter(|(alias, _)| !self.blocked.contains_key(alias))
-            .filter_map(|(_, var)| Some((var.to_owned(), ctx.launch.env.get(var)?.clone())))
+            .filter_map(|(_, var)| Some((var.to_owned(), launch.env.get(var)?.clone())))
             .collect();
         let choices = ModelChoices {
             settings: &self.settings,
-            flags: ctx.flags,
+            flags,
             env: &env,
-            resuming: ctx.recorded.is_some(),
+            resuming,
             available,
         };
-        let check = |m: &ModelRef| ctx.check_folder(m, available);
-        for (role, flag) in [
-            (AgentRole::Lead, ctx.flags.0),
-            (AgentRole::Sidekick, ctx.flags.1),
-        ] {
-            if role == AgentRole::Sidekick && !ctx.may_delegate {
+        for (role, flag) in [(AgentRole::Lead, flags.0), (AgentRole::Sidekick, flags.1)] {
+            if role == AgentRole::Sidekick && !may_delegate {
                 continue;
             }
             let Ok(choice) = choices.choose_role(role, Some(&check), &mut Vec::new()) else {

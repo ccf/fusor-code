@@ -1,46 +1,14 @@
 //! `fusor init` shares the configured pair, even before the first commit.
 use std::io::{self, IsTerminal, Write as _};
-use std::path::Path;
-use std::process::Command;
 
-use fusor_config::{ConfigPaths, MergedSettings, Scope};
+use fusor_config::Scope;
+use fusor_protocol::AgentRole;
 use fusor_secrets::Scanner;
 use fusor_tui::shown_safely;
 
-use crate::config_cmd::{Options, Resolution, Trust, report_settings};
+use crate::config_cmd::{Options, Purpose, Resolution, Trust, report_settings};
+use crate::repo_settings::{LOCAL, tracked};
 use crate::{Launch, exit, first_run, launch, repo_settings};
-
-const LOCAL: &str = ".fusor/settings.local.json";
-
-/// An index-only query, with no worktree refresh, hooks, optional writes or
-/// inherited index redirection. Delegation's UserRepo requires a first commit.
-fn tracked(root: &Path) -> Result<bool, String> {
-    if root.join(".git").exists() {
-        let out = Command::new("git")
-            .current_dir(root)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args([
-                "--no-optional-locks",
-                "-c",
-                "core.fsmonitor=false",
-                "ls-files",
-                "--cached",
-                "-z",
-                "--",
-                LOCAL,
-            ])
-            .output()
-            .map_err(|e| format!("Cannot check whether {LOCAL} is tracked. {e}"))?;
-        if out.status.success() {
-            return Ok(!out.stdout.is_empty());
-        }
-    }
-    Err("fusor init requires a Git repository with a readable index.".into())
-}
 
 pub fn run(yes: bool) -> u8 {
     let launch = match Launch::here() {
@@ -72,7 +40,14 @@ pub fn run(yes: bool) -> u8 {
         eprintln!("fusor: {}", shown_safely(&e));
         return exit::FAILED;
     }
-    let (how, settings, report) = report_settings(paths, &launch.fs, Some(&store), None);
+    let snapshot = match crate::carry::snapshot_fs(&launch) {
+        Ok((snapshot, _)) => snapshot,
+        Err(e) => {
+            eprintln!("fusor: {}", shown_safely(&e));
+            return exit::FAILED;
+        }
+    };
+    let (how, settings, report) = report_settings(paths, &snapshot, Some(&store), &mut None);
     if !matches!(how, Trust::Listed(_) | Trust::Remembered(_)) {
         eprintln!(
             "fusor: This folder gained rules since you trusted it. Review them and run `fusor trust` before `fusor init`."
@@ -82,15 +57,23 @@ pub fn run(yes: bool) -> u8 {
     let (keys, scanner) = launch::keys_and_scanner(&launch);
     let target = paths.project_root.join(".fusor/settings.json");
     if let Some((_, problem)) = report.file_errors.iter().find(|(file, _)| *file == target) {
-        eprintln!(
-            "fusor: Left .fusor/settings.json alone. {}",
-            safe(problem, &scanner)
-        );
+        let detail = repo_settings::check_settings(paths)
+            .err()
+            .unwrap_or_else(|| format!("Left .fusor/settings.json alone. {problem}"));
+        eprintln!("fusor: {}", safe(&detail, &scanner));
         return exit::FAILED;
     }
-    let roles = Resolution::new(&launch, &settings, &Options::default(), &keys, &scanner);
-    match share(paths, &settings, roles, &scanner, yes) {
-        Ok(()) => exit::OK,
+    let roles = Resolution::new(
+        &launch,
+        &snapshot,
+        settings,
+        &Options::default(),
+        &keys,
+        &scanner,
+        Purpose::Init,
+    );
+    match share(&launch, roles, &scanner, || confirm(yes)) {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("fusor: {}", safe(&e, &scanner));
             exit::FAILED
@@ -98,22 +81,52 @@ pub fn run(yes: bool) -> u8 {
     }
 }
 
+fn confirm(yes: bool) -> Result<bool, String> {
+    if yes {
+        return Ok(true);
+    }
+    eprint!("Write these settings? [y/N] ");
+    let mut answer = String::new();
+    io::stderr()
+        .flush()
+        .and_then(|()| io::stdin().read_line(&mut answer))
+        .map_err(|e| format!("Cannot read confirmation. {e}"))?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 fn share(
-    paths: &ConfigPaths,
-    settings: &MergedSettings,
+    launch: &Launch,
     roles: Resolution,
     scanner: &Scanner,
-    yes: bool,
-) -> Result<(), String> {
-    let already_tracked = tracked(&paths.project_root)?;
-    for (_, reason) in roles.skipped.reasons() {
-        eprintln!("fusor: {}", safe(reason, scanner));
+    confirm: impl FnOnce() -> Result<bool, String>,
+) -> Result<u8, String> {
+    let paths = &launch.paths;
+    if let Some(error) = roles.import_error {
+        return Err(error);
     }
-    let (lead, sidekick) = (roles.lead?, roles.sidekick?);
-    if lead.check.is_some() || sidekick.check.is_some() {
+    let settings = &roles.settings;
+    let already_tracked = tracked(&paths.project_root)?;
+    for (role, reasons) in [
+        (AgentRole::Lead, &roles.skipped.lead),
+        (AgentRole::Sidekick, &roles.skipped.sidekick),
+    ] {
+        // Shared choices are explained by the preview and result below.
+        if let Some((_, reason)) = settings
+            .model_choices(role)
+            .zip(reasons)
+            .find(|(s, _)| s.scope == Scope::FusorLocal)
+        {
+            eprintln!("fusor: {}", safe(reason, scanner));
+        }
+    }
+    let resolved = [roles.lead.as_ref().ok(), roles.sidekick.as_ref().ok()];
+    if resolved.iter().flatten().any(|role| role.check.is_some()) {
         eprintln!("fusor: Model availability on your ChatGPT plan is checked at launch.");
     }
-    for role in [&lead, &sidekick] {
+    for role in resolved.into_iter().flatten() {
         if let Some(reason) = &role.error {
             eprintln!(
                 "fusor: {} {}.",
@@ -122,17 +135,19 @@ fn share(
             );
         }
     }
-    let choices = repo_settings::Choices {
-        lead: lead.full(),
-        sidekick: sidekick.full(),
-        pair_effort: settings.sidekick_effort().map(|s| s.value),
-        level: Some(
+    let choices = repo_settings::Choices::new(
+        settings,
+        &roles.skipped,
+        roles.lead.map(|r| r.full()),
+        roles.sidekick.map(|r| r.full()),
+        settings.sidekick_effort().map(|s| s.value),
+        Some(
             settings
                 .profile_level()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or_default(),
         ),
-    };
+    )?;
     let preview = choices.preview(paths, scanner)?;
     let target = safe(
         &paths
@@ -143,10 +158,14 @@ fn share(
         scanner,
     );
     eprintln!("Share in {target}");
+    if let Some(source) = roles.pending.get("lead.model") {
+        eprintln!("  Lead from a {}", safe(&source.label, scanner));
+    }
     for line in preview.lines() {
         eprintln!("  {}", safe(line, scanner));
     }
-    eprintln!("Ensure .gitignore contains /{LOCAL}.");
+    preview.check_changes()?;
+    eprintln!("Check Git ignore rules for {LOCAL} and add /{LOCAL} if needed.");
     if already_tracked {
         eprintln!("{LOCAL} is already tracked. An ignore entry cannot untrack it.");
     }
@@ -157,23 +176,97 @@ fn share(
     {
         eprintln!("{LOCAL} takes precedence over shared settings on the next launch.");
     }
-    if !yes {
-        eprint!("Write these settings? [y/N] ");
-        let mut answer = String::new();
-        io::stderr()
-            .flush()
-            .and_then(|()| io::stdin().read_line(&mut answer))
-            .map_err(|e| format!("Cannot read confirmation. {e}"))?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            eprintln!("Nothing written.");
-            return Ok(());
-        }
+    if !confirm()? {
+        eprintln!("Nothing was written.");
+        return Ok(exit::OK);
     }
-    preview.save(paths)?;
-    eprintln!("Saved {target}. Checked .gitignore.");
-    Ok(())
+    // The trust record or the rules it covers may have changed while the
+    // preview was on screen. Never use the original store for this decision.
+    let store = match first_run::load_store(paths) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("fusor: {}", safe(&e, scanner));
+            return Ok(exit::UNTRUSTED);
+        }
+    };
+    let lookup = store.lookup(&paths.project_root);
+    let trusted = if let Some(accepted) = lookup.rules() {
+        repo_settings::check_targets(paths)?;
+        let now = fusor_config::folder_rules(paths, &launch.fs).counted();
+        first_run::gained(&now, accepted).is_empty()
+    } else {
+        lookup.is_tree()
+    };
+    if !trusted {
+        eprintln!(
+            "fusor: Folder trust changed. Nothing was written. Review the folder and run `fusor trust`."
+        );
+        return Ok(exit::UNTRUSTED);
+    }
+    for line in preview.save(paths)? {
+        eprintln!("{}", safe(&line, scanner));
+    }
+    Ok(exit::OK)
 }
 
 fn safe(text: &str, scanner: &Scanner) -> String {
     shown_safely(&scanner.redact(text).text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn withdrawing_trust_or_adding_an_allow_rule_while_confirming_stops_the_save() {
+        for revoked in [true, false] {
+            let (_dir, paths, fs) = first_run::tests::project();
+            let root = &paths.project_root;
+            assert!(
+                Command::new("git")
+                    .args(["init", "--quiet"])
+                    .arg(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let mut store = first_run::load_store(&paths).unwrap();
+            store.remember(root, &Default::default()).unwrap();
+            let (_, settings, _) = report_settings(&paths, &fs, Some(&store), &mut None);
+            let launch = Launch {
+                paths,
+                fs,
+                env: [("ANTHROPIC_API_KEY".into(), "sk-ant-test-key".into())].into(),
+            };
+            let root = &launch.paths.project_root;
+            let (keys, scanner) = launch::keys_and_scanner(&launch);
+            let roles = Resolution::new(
+                &launch,
+                &launch.fs,
+                settings,
+                &Options::default(),
+                &keys,
+                &scanner,
+                Purpose::Init,
+            );
+            let code = share(&launch, roles, &scanner, || {
+                if revoked {
+                    fs::remove_file(launch.paths.fusor_dir.join("trust.json")).unwrap();
+                } else {
+                    fs::write(
+                        root.join(".claude/settings.json"),
+                        r#"{"permissions":{"allow":["Write"]}}"#,
+                    )
+                    .unwrap();
+                }
+                Ok(true)
+            })
+            .unwrap();
+            assert_eq!(code, exit::UNTRUSTED);
+            assert!(!root.join(".fusor").exists());
+            assert!(!root.join(".gitignore").exists());
+        }
+    }
 }

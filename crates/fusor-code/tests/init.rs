@@ -31,6 +31,164 @@ fn init(env: &Env, code: i32) -> String {
 }
 
 #[test]
+fn unavailable_shared_models_are_named_twice_and_never_replaced_with_personal_fallbacks() {
+    let before =
+        r#"{"lead":{"model":"openai:gpt-6.3-astra"},"sidekick":{"model":"openai:gpt-6-luna"}}"#;
+    let env = trusted(&[(SHARED, before)]);
+    env.write_fusor_settings(json!({"lead":{"model":"sonnet"}}));
+    let text = init(&env, 1);
+    for name in ["openai:gpt-6.3-astra", "openai:gpt-6-luna"] {
+        assert!(
+            text.lines()
+                .filter(|line| line.contains(name)
+                    && line.contains("no OpenAI API key")
+                    && line.contains("unchanged"))
+                .count()
+                >= 2,
+            "{text}"
+        );
+    }
+    assert!(!text.contains("Saved"), "{text}");
+    assert_eq!(
+        fs::read_to_string(env.repo_path().join(SHARED)).unwrap(),
+        before
+    );
+    assert!(!env.repo_path().join(".gitignore").exists());
+}
+
+#[test]
+fn skipping_a_shared_role_preserves_its_spelling_but_saves_the_other_role() {
+    for (before, kept, expected, reason) in [
+        (
+            r#"{"model":"astra"}"#,
+            "astra",
+            json!({"model":"astra","sidekick":{"model":"anthropic:claude-haiku-5-5"},"profile":{"level":"standard"}}),
+            "no OpenAI API key",
+        ),
+        (
+            r#"{"sidekick":{"model":"openai:unknown"}}"#,
+            "openai:unknown",
+            json!({"lead":{"model":"anthropic:claude-opus-5-5"},"sidekick":{"model":"openai:unknown"},"profile":{"level":"standard"}}),
+            "has no price",
+        ),
+    ] {
+        let env = trusted(&[(SHARED, before)]);
+        let text = init(&env, 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(env.repo_path().join(SHARED)).unwrap())
+                .unwrap(),
+            expected
+        );
+        assert!(
+            text.lines()
+                .filter(|line| line.contains(kept)
+                    && line.contains(reason)
+                    && line.contains("unchanged"))
+                .count()
+                >= 2,
+            "{text}"
+        );
+        assert!(text.contains("Saved"), "{text}");
+    }
+}
+
+#[test]
+fn skipping_only_a_local_choice_keeps_the_working_shared_choice_eligible() {
+    let env = trusted(&[
+        (SHARED, r#"{"lead":{"model":"sonnet"}}"#),
+        (LOCAL, r#"{"lead":{"model":"astra"}}"#),
+    ]);
+    let text = init(&env, 0);
+    let saved: Value =
+        serde_json::from_slice(&fs::read(env.repo_path().join(SHARED)).unwrap()).unwrap();
+    assert_eq!(saved["lead"]["model"], "anthropic:claude-sonnet-5-5");
+    assert!(
+        text.contains(LOCAL) && text.contains("no OpenAI API key"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_partial_write_still_reports_the_protected_role_when_both_files_were_skipped() {
+    let env = trusted(&[
+        (SHARED, r#"{"lead":{"model":"openai:gpt-6.3-astra"}}"#),
+        (LOCAL, r#"{"lead":{"model":"openai:local-unpriced"}}"#),
+    ]);
+    fs::create_dir(env.repo_path().join(".gitignore")).unwrap();
+    let text = init(&env, 1);
+    assert_eq!(text.matches("has no price").count(), 1, "{text}");
+    assert_eq!(
+        text.matches("unchanged (openai:gpt-6.3-astra)").count(),
+        2,
+        "{text}"
+    );
+    assert_eq!(text.matches("no OpenAI API key").count(), 2, "{text}");
+    assert!(
+        text.contains("Saved") && text.contains("Could not update .gitignore"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_repeat_reports_no_change_and_an_ignore_only_write_does_not_claim_it_saved_settings() {
+    let env = trusted(&[]);
+    init(&env, 0);
+    let text = init(&env, 0);
+    assert!(
+        text.contains("Nothing needed changing") && !text.contains("Saved"),
+        "{text}"
+    );
+    fs::remove_file(env.repo_path().join(".gitignore")).unwrap();
+    let text = init(&env, 0);
+    assert!(
+        text.contains("Updated .gitignore") && !text.contains("Saved"),
+        "{text}"
+    );
+}
+
+#[test]
+fn git_decides_whether_an_equivalent_rule_already_ignores_the_local_settings() {
+    for rule in [
+        ".fusor/settings.local.json\n",
+        "settings.local.*\n",
+        ".fusor/\n",
+    ] {
+        let env = trusted(&[(".gitignore", rule)]);
+        let text = init(&env, 0);
+        assert_eq!(
+            fs::read_to_string(env.repo_path().join(".gitignore")).unwrap(),
+            rule
+        );
+        assert_eq!(
+            text.lines().any(|line| line.contains("warning")
+                && line.contains(SHARED)
+                && line.contains("ignores")),
+            rule == ".fusor/\n",
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_negation_that_exposes_the_local_file_is_reported_even_after_a_repeat() {
+    let rules = "/.fusor/settings.local.json\n!/.fusor/settings.local.json\n";
+    let env = trusted(&[(".gitignore", rules)]);
+    for _ in 0..2 {
+        let text = init(&env, 0);
+        assert!(
+            text.lines().any(|line| line.contains("warning")
+                && line.contains(LOCAL)
+                && line.contains("negation")),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read_to_string(env.repo_path().join(".gitignore")).unwrap(),
+            rules
+        );
+    }
+}
+
+#[test]
 fn init_shares_only_full_model_ids_explicit_pair_effort_and_level_at_the_root() {
     let env = trusted(&[]);
     env.write_fusor_settings(json!({
@@ -229,6 +387,23 @@ fn malformed_settings_are_named_and_left_alone() {
 }
 
 #[test]
+fn unsafe_json_edits_name_the_offending_number_or_duplicate_key() {
+    for (before, detail) in [
+        (r#"{"count":1e999}"#, "1e999"),
+        (r#"{"rating":2,"rating":3}"#, "rating"),
+    ] {
+        let env = trusted(&[(SHARED, before)]);
+        let text = init(&env, 1);
+        assert!(text.contains(SHARED) && text.contains(detail), "{text}");
+        assert_eq!(
+            fs::read_to_string(env.repo_path().join(SHARED)).unwrap(),
+            before
+        );
+        assert!(!env.repo_path().join(".gitignore").exists());
+    }
+}
+
+#[test]
 fn links_to_claude_settings_and_outside_directories_are_refused() {
     let env = trusted(&[(".claude/settings.json", "{}")]);
     let root = env.repo_path();
@@ -248,6 +423,44 @@ fn links_to_claude_settings_and_outside_directories_are_refused() {
     assert!(text.contains("symlink"), "{text}");
     assert!(env.markers().is_empty());
     assert!(!root.join(".gitignore").exists());
+}
+
+#[test]
+fn git_never_waits_for_a_writer_on_an_ignore_fifo() {
+    use std::process::Command;
+    use std::time::Duration;
+
+    for name in [".gitignore", ".fusor/.gitignore"] {
+        let env = trusted(&[(SHARED, "{}")]);
+        let fifo = env.repo_path().join(name);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = env
+            .fusor()
+            .args(["init", "--yes"])
+            .timeout(Duration::from_secs(4))
+            .output()
+            .unwrap();
+        // Release any Git process left behind by a regression after the timeout.
+        drop(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo)
+                .unwrap(),
+        );
+        let text = message(output, 1);
+        assert!(text.contains("Saved") && text.contains(name), "{text}");
+        assert_ne!(
+            fs::read_to_string(env.repo_path().join(SHARED)).unwrap(),
+            "{}"
+        );
+    }
 }
 
 #[test]

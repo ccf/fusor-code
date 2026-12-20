@@ -2,7 +2,7 @@
 
 mod effective;
 mod resolve;
-pub(crate) use resolve::{Options, Resolution};
+pub(crate) use resolve::{Options, Purpose, Resolution};
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -30,7 +30,7 @@ pub(crate) fn report_settings(
     paths: &ConfigPaths,
     fs: &dyn ReadFs,
     store: Option<&TrustStore>,
-    flag_file: Option<&Path>,
+    flag_file: &mut Option<std::path::PathBuf>,
 ) -> (Trust, MergedSettings, ParseReport) {
     let root = &paths.project_root;
     let mut trust = Trust::None;
@@ -44,7 +44,7 @@ pub(crate) fn report_settings(
                 paths,
                 fs,
                 TrustState::Trusted,
-                flag_file,
+                flag_file.as_deref(),
                 accepted.as_ref(),
             ) {
                 Ok((settings, report)) => {
@@ -62,14 +62,15 @@ pub(crate) fn report_settings(
     // An explicit path (including a symlink) can also point into the checkout.
     // Do not give that file the higher --settings precedence before trust.
     let blocked = flag_file
+        .as_ref()
         .map(|p| paths.cwd.join(p))
         .filter(|p| fs.canonicalize(p).is_ok_and(|path| path.starts_with(root)));
-    let (settings, mut report) = load_settings(
-        paths,
-        fs,
-        TrustState::Untrusted,
-        flag_file.filter(|_| blocked.is_none()),
-    );
+    if blocked.is_some() {
+        // The import trial re-merges the settings. It must skip this file too.
+        *flag_file = None;
+    }
+    let (settings, mut report) =
+        load_settings(paths, fs, TrustState::Untrusted, flag_file.as_deref());
     if let Some(file) = blocked {
         report.file_errors.push((
             file,
@@ -80,7 +81,7 @@ pub(crate) fn report_settings(
     (trust, settings, report)
 }
 
-pub fn run(flags: Options) -> u8 {
+pub fn run(mut flags: Options) -> u8 {
     let launch = match Launch::here() {
         Ok(l) => l,
         Err(code) => return code,
@@ -88,12 +89,15 @@ pub fn run(flags: Options) -> u8 {
     let paths = &launch.paths;
     let root = &paths.project_root;
     let store = first_run::load_store(paths);
-    let (how, settings, mut report) = report_settings(
-        paths,
-        &launch.fs,
-        store.as_ref().ok(),
-        flags.settings.as_deref(),
-    );
+    let snapshot = match crate::carry::snapshot_fs(&launch) {
+        Ok((snapshot, _)) => snapshot,
+        Err(e) => {
+            eprintln!("fusor: {}", safe(&e));
+            return exit::FAILED;
+        }
+    };
+    let (how, settings, mut report) =
+        report_settings(paths, &snapshot, store.as_ref().ok(), &mut flags.settings);
     let trust_error = store.err();
     let (key, line, view) = match how {
         Trust::Listed(v) => ("listed", "yes", Some(v)),
@@ -112,14 +116,30 @@ pub fn run(flags: Options) -> u8 {
     report.merge(instructions);
     // A launch says each of these in a line of its own; here they are listed with the rest.
     report.file_errors.extend(report.folder_skips_as_errors());
-    let (mode, refused_mode) = settings_mode(&settings);
+    let (keys, scanner) = crate::launch::keys_and_scanner(&launch);
+    let trust = if view.is_some() {
+        TrustState::Trusted
+    } else {
+        TrustState::Untrusted
+    };
+    let choices = Resolution::new(
+        &launch,
+        &snapshot,
+        settings,
+        &flags,
+        &keys,
+        &scanner,
+        Purpose::Report(trust),
+    );
+    let settings = &choices.settings;
+    let (mode, refused_mode) = settings_mode(settings);
     if let Some(file) = refused_mode {
         report.refused_repo_keys.push(KeyRef {
             file: root.join(file),
             pointer: "/permissions/defaultMode".into(),
         });
     }
-    let folder_mode = folder_loosened_mode(&settings).filter(|_| flags.permission_mode.is_none());
+    let folder_mode = folder_loosened_mode(settings).filter(|_| flags.permission_mode.is_none());
     let mut policy = Policy::from_settings(
         &settings.permissions(),
         flags
@@ -130,17 +150,14 @@ pub fn run(flags: Options) -> u8 {
         &paths.home,
         &paths.fusor_dir,
     );
-    let (keys, scanner) = crate::launch::keys_and_scanner(&launch);
-    let choices = Resolution::new(&launch, &settings, &flags, &keys, &scanner);
     let mut folder_cost = folder_cost_settings(
-        &settings,
+        settings,
         flags.effort.is_some(),
         flags.level.is_some(),
         choices.sidekick.as_ref().is_ok_and(|r| r.model.is_some()),
     );
-    let effective =
-        effective::settings(&launch, &settings, &flags, &choices, &policy.invalid_rules);
-    let skipped_models = skipped_models(&settings, &choices, &effective, &mut report);
+    let effective = effective::settings(&launch, settings, &flags, &choices, &policy.invalid_rules);
+    let skipped_models = skipped_models(settings, &choices, &effective, &mut report);
     let lead_role = choices.lead.as_ref().ok();
     let lead = lead_role.and_then(|r| r.model.as_ref());
     let model_check = lead_role.and_then(|r| r.check);
@@ -203,9 +220,9 @@ pub fn run(flags: Options) -> u8 {
         doc["model"] = json!(lead.as_ref().map(|l| model_name(&l.model)));
         doc["model_1m"] = json!(lead.as_ref().is_some_and(|l| l.one_m));
         doc["model_error"] = json!(model_error);
-        for (name, value, source) in attribution_fields {
+        for (name, value, _) in attribution_fields {
             doc["attribution"][name] = json!({
-                "value": value, "file": source.map(|(_, file)| file)
+                "value": value, "file": doc["effective"][format!("attribution.{name}")]["file"]
             });
         }
         if let Some(check) = model_check {
@@ -261,6 +278,9 @@ pub fn run(flags: Options) -> u8 {
         }
         for (name, value, source) in attribution_fields {
             let origin = match source {
+                _ if choices.pending.contains_key(&format!("attribution.{name}")) => {
+                    safe(&choices.pending[&format!("attribution.{name}")].label)
+                }
                 None => "built-in default".into(),
                 Some((scope, file)) => scope.folder_file().map_or_else(
                     || safe(&file.display()),
@@ -285,7 +305,7 @@ pub fn run(flags: Options) -> u8 {
         let text = scanner
             .redact(&report_text(&report, &policy.invalid_rules))
             .text;
-        if text.is_empty() {
+        if text.is_empty() && choices.skipped.reasons().next().is_none() {
             println!("Nothing was skipped.");
         } else {
             print!("{text}");
@@ -309,10 +329,14 @@ fn skipped_models(
         (AgentRole::Sidekick, &choices.skipped.sidekick),
     ] {
         for (setting, reason) in settings.model_choices(role).zip(reasons) {
-            report.refused_repo_keys.push(KeyRef {
-                file: setting.file.into(),
-                pointer: setting.pointer.into(),
-            });
+            // Older reports only checked the lead. Keep that contract and
+            // explain sidekick fallbacks in skipped_models alone.
+            if role == AgentRole::Lead {
+                report.refused_repo_keys.push(KeyRef {
+                    file: setting.file.into(),
+                    pointer: setting.pointer.into(),
+                });
+            }
             let key = match role {
                 AgentRole::Lead => "lead.model",
                 AgentRole::Sidekick => "sidekick.model",
@@ -459,7 +483,7 @@ mod tests {
         )
         .unwrap();
         let reads = Reads::default();
-        let (trust, settings, _) = report_settings(&paths, &reads, Some(&store), None);
+        let (trust, settings, _) = report_settings(&paths, &reads, Some(&store), &mut None);
         assert!(matches!(trust, Trust::Remembered(_)));
         assert_eq!(settings.model().as_deref(), Some("sonnet"));
         assert_eq!(settings.permissions().deny.len(), 1);
@@ -488,7 +512,7 @@ mod tests {
             r#"{"model":"sonnet","permissions":{"allow":["Write"]}}"#,
         )
         .unwrap();
-        let (trust, settings, _) = report_settings(&paths, &fs, Some(&store), None);
+        let (trust, settings, _) = report_settings(&paths, &fs, Some(&store), &mut None);
         assert!(matches!(trust, Trust::NewRules));
         assert_eq!(settings.model().as_deref(), Some("opus"));
         assert!(settings.permissions().allow.is_empty());

@@ -1063,7 +1063,7 @@ fn config_report_attributes_each_field_to_its_own_file_or_default() {
 }
 
 #[test]
-fn config_report_neither_uses_nor_imports_claude_defaults() {
+fn config_report_previews_personal_imports_but_never_imports_a_new_folders_defaults() {
     let env = Env::new();
     env.write_claude_settings(json!({"model":"fable", "effortLevel":"high", "maxBudgetUsd":0}));
     set_in_folder(&env, ".claude/settings.json", "model", json!("sonnet"));
@@ -1084,7 +1084,9 @@ fn config_report_neither_uses_nor_imports_claude_defaults() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let report = json(&out.stdout);
-    assert_eq!(report["model"], "claude-opus-5-5", "{report:#}");
+    assert_eq!(report["model"], "claude-fable-5-2", "{report:#}");
+    assert_eq!(report["effective"]["autoCompactEnabled"]["value"], true);
+    assert_eq!(report["effective"]["maxBudgetUsd"]["value"], 0);
     assert_eq!(report["folder_cost_settings"], json!([]), "{report:#}");
     assert_eq!(fs::read(personal).unwrap(), before);
     assert!(!env.home.path().join(".fusor/settings-import.json").exists());
@@ -3083,7 +3085,8 @@ fn the_report_distinguishes_an_unavailable_local_model_from_the_shared_model_use
 const PLAN_UNCHECKED: &str = "not checked: depends on your plan's model list";
 
 fn report_with_astra() -> Env {
-    let env = Env::new();
+    // The plan checks below include an active sidekick, which needs a commit.
+    let env = Env::git(&[]);
     set_in_folder(
         &env,
         ".fusor/settings.json",

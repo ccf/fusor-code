@@ -371,8 +371,59 @@ fn init_previews_the_target_and_enter_leaves_the_checkout_alone() {
     }
     rig.send("\r");
     rig.wait_for_exit(0);
+    assert!(
+        rig.output.contains("Nothing was written."),
+        "{}",
+        rig.output
+    );
     assert!(!project.join(".fusor").exists());
     assert!(!project.join(".gitignore").exists());
+}
+
+#[test]
+fn init_preserves_a_skipped_shared_choice_on_confirmation_and_stops_if_trust_is_withdrawn() {
+    let home = Rig::home(false, vec![]);
+    let project = home.path().join("project");
+    trust::commit(&home);
+    let dir = project.join(".fusor");
+    fs::create_dir(&dir).unwrap();
+    let shared = dir.join("settings.json");
+    let before = r#"{"lead":{"model":"openai:gpt-6.3-astra"}}"#;
+    fs::write(&shared, before).unwrap();
+    for revoke in [true, false] {
+        trust_project(&home);
+        let mut rig = Rig::bare(
+            home.clone(),
+            &project,
+            &["init"],
+            &[KEY],
+            "Write these settings? [y/N]",
+        );
+        let kept = |text: &str| {
+            text.lines().any(|line| {
+                line.contains("openai:gpt-6.3-astra")
+                    && line.contains("unchanged")
+                    && line.contains("no OpenAI API key")
+            })
+        };
+        assert!(kept(&rig.output), "{}", rig.output);
+        if revoke {
+            fs::remove_file(home.path().join(".fusor/trust.json")).unwrap();
+        }
+        let start = rig.output.len();
+        rig.send("y\r");
+        if revoke {
+            rig.wait_for_exit(3);
+            assert_eq!(fs::read_to_string(&shared).unwrap(), before);
+            assert!(!project.join(".gitignore").exists());
+        } else {
+            rig.wait_for_exit(0);
+            assert!(kept(&rig.output[start..]), "{}", rig.output);
+            let doc: Value = serde_json::from_slice(&fs::read(&shared).unwrap()).unwrap();
+            assert_eq!(doc["lead"]["model"], "openai:gpt-6.3-astra");
+            assert_eq!(doc["sidekick"]["model"], "anthropic:claude-haiku-5-5");
+        }
+    }
 }
 
 #[test]

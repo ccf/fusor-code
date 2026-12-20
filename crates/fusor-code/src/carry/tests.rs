@@ -6,6 +6,7 @@ use fusor_protocol::{CacheIntent, CacheTier, Effort, SessionMeta, Timestamp};
 
 use super::*;
 use crate::launch::tests::Fixture;
+use fusor_store::SessionStore;
 
 const OPUS: &str = "anthropic:claude-opus-5-5";
 const SONNET: &str = "anthropic:claude-sonnet-5-5";
@@ -72,7 +73,7 @@ fn snapshot_with_fs(p: &Launch, fs: &dyn ReadFs, extra: &[&str]) -> Proposal {
         fs,
         scanner: &Scanner::empty(),
         trust: TrustState::Trusted,
-        args: Some(&cli.run),
+        args: Some((&cli.run).into()),
         resuming: false,
     }
     .propose(
@@ -680,4 +681,24 @@ fn a_confirmed_import_records_the_suggestion_but_an_edited_choice_belongs_to_the
         assert!(pending.personal.contains("model"));
         assert_eq!(pending.imported_lead.as_deref(), accept.then_some(OPUS));
     }
+}
+
+#[test]
+fn proposing_imports_leaves_the_existing_session_store_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let [launch, _] = folders(&f);
+    let store = &launch.paths.fusor_dir;
+    let schema = store.join("store.json");
+    let sessions = store.join("sessions");
+    fs::write(&schema, r#"{"schema":3}"#).unwrap();
+    fs::set_permissions(&sessions, fs::Permissions::from_mode(0o750)).unwrap();
+    let proposal = snapshot(&launch, &[]);
+    assert_eq!(proposal.settings().lead_choice().unwrap().value, SONNET);
+    assert_eq!(fs::read_to_string(&schema).unwrap(), r#"{"schema":3}"#);
+    assert_eq!(
+        fs::metadata(sessions).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
 }

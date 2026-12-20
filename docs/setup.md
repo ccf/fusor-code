@@ -298,8 +298,10 @@ model you chose locally can become the shared choice too.
 
 Fusor resolves both roles even before the first commit, when a chat
 cannot yet delegate. Only an explicit solo choice saves `"none"` for the
-sidekick. If a repository model is unavailable, check the proposed
-fallback before saving.
+sidekick. If you cannot run a shared model, `fusor init` leaves that role
+alone and explains why. Your personal fallback stays private. If both
+shared models are skipped and no effort or level change remains, the
+command writes nothing and exits with a nonzero status.
 
 Here is an example with comments. Fusor writes ordinary JSON without comments.
 The `critic` role is planned. Omit that line in this version, as `fusor init` does.
@@ -314,14 +316,19 @@ The `critic` role is planned. Omit that line in this version, as `fusor init` do
 }
 ```
 
-Commit the shared file and the change to the root `.gitignore`. Fusor adds
-`/.fusor/settings.local.json` once and leaves the local file alone. If Git
-already tracks that file, the ignore entry cannot untrack it. To keep the
-file on disk and remove it from the index, run
+Commit the shared file and any change to the root `.gitignore`. Fusor adds
+`/.fusor/settings.local.json` when needed and leaves the local file alone.
+It checks Git's rules and warns if the shared file is ignored or a negation
+leaves the local file visible. If Git already tracks the local file, the
+ignore entry cannot untrack it. To keep the file on disk and remove it from
+the index, run
 `git rm --cached -- .fusor/settings.local.json` and commit the removal.
 
-Running `fusor init` again keeps unrelated settings, their order and file
-permissions. Fusor leaves malformed files alone and refuses symlinks at
+Fusor checks trust again when you confirm. It keeps unrelated settings,
+key order and file permissions. A changed settings file is rewritten with
+two-space indentation and a trailing newline. An unchanged file keeps its
+original bytes. Fusor refuses malformed JSON, duplicate keys and numbers it
+cannot write back exactly. It also refuses symlinks at
 `.fusor`, `.fusor/settings.json` and the root `.gitignore`. If another
 editor changes a choice while you're reviewing it, run the command again
 to review the new choice. If the settings save succeeds but updating
@@ -410,9 +417,10 @@ level at launch.
 
 ## Reading `fusor config`
 
-Run `fusor config` or `fusor config report` to see the configured pair and
-settings for a new chat. You can pass the same settings file and model
-flags you plan to use at launch. Use `--no-delegate` to inspect a solo run.
+Run `fusor config` or `fusor config report` to see the models and settings
+for a new chat. You can pass the same settings file and model flags you
+plan to use at launch. If the lead would work alone, the sidekick row
+shows `none` and the reason. Use `--no-delegate` to inspect a solo run.
 
 ```sh
 fusor config
@@ -427,13 +435,21 @@ repository model, the report explains why and shows the model in use.
 The check runs offline. Only a live check at launch can confirm whether
 your ChatGPT plan lists a model. The effort rows show the requests before
 each provider applies its model limits. A provider's `cacheTtl` is an
-optional override. Each role's `cacheTtl` shows the resulting tier.
+optional override. Each role's `cacheTtl` shows the chat tier. The lead
+row notes when a solo `-p` run would use the short tier instead.
+
+Before an upgrade has carried your settings across, both `fusor config` and
+`fusor init` preview the same one-time import as the next unattended launch.
+For example, `pending import from ~/.claude/settings.json (model)` means
+the lead still comes from that file. Neither command saves personal
+settings or marks the import complete. After launch saves the choice,
+the report names the Fusor file that now supplies it.
 
 The report includes refused and unsupported keys, unreadable files and
 invalid rules. It lists unused Claude Code keys by file, showing names
-only, even for `env`. It hides credentials and imports nothing. Before you
-trust a folder, the report skips its settings, including a file inside
-the folder named by `--settings`.
+only, even for `env`. It hides credentials and omits pending imports from
+the unused list. Before you trust a folder, the report skips its settings,
+including a file inside the folder named by `--settings`.
 
 In JSON, `effective` uses dotted names as keys. For example,
 `effective["lead.model"]` has a `value`, a `source` and a `file` when a file

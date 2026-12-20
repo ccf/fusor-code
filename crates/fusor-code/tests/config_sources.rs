@@ -22,6 +22,152 @@ fn trust(env: &Env) {
 }
 
 #[test]
+fn both_config_forms_accept_all_their_flags() {
+    let env = Env::git(&[(
+        "extra.json",
+        r#"{"maxBudgetUsd":9,"autoCompactWindow":120000}"#,
+    )]);
+    trust(&env);
+    for command in [&["config"][..], &["config", "report"]] {
+        let output = env
+            .fusor()
+            .args(command)
+            .args([
+                "--json",
+                "--settings",
+                "extra.json",
+                "--model",
+                "sonnet",
+                "--sidekick-model",
+                "opus",
+                "--effort",
+                "high",
+                "--level",
+                "max",
+                "--max-budget-usd",
+                "7",
+                "--permission-mode",
+                "plan",
+                "--openai-auth",
+                "api-key",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        for (key, value, source) in [
+            (
+                "lead.model",
+                json!("anthropic:claude-sonnet-5-5"),
+                "--model",
+            ),
+            (
+                "sidekick.model",
+                json!("anthropic:claude-opus-5-5"),
+                "--sidekick-model",
+            ),
+            ("lead.effort", json!("high"), "--effort"),
+            ("profile.level", json!("max"), "--level"),
+            ("maxBudgetUsd", json!(7), "--max-budget-usd"),
+            (
+                "permissions.defaultMode",
+                json!("plan"),
+                "--permission-mode",
+            ),
+            ("providers.openai.auth", json!("apiKey"), "--openai-auth"),
+            ("autoCompactWindow", json!(120000), "--settings"),
+        ] {
+            assert_eq!(doc["effective"][key]["value"], value, "{key}");
+            assert_eq!(doc["effective"][key]["source"], source, "{key}");
+        }
+        let output = env
+            .fusor()
+            .args(command)
+            .args(["--no-delegate", "--permission-mode", "plan"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.lines()
+                .any(|l| l.contains("sidekick.model") && l.contains("--no-delegate")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn config_skips_the_sidekick_when_a_launch_cannot_delegate() {
+    let env = Env::new();
+    fs::remove_dir(env.repo_path().join(".git")).unwrap();
+    trust(&env);
+    env.write_fusor_settings(json!({"sidekick":{"model":"openai:unpriced"}}));
+    env.respond(end_turn("done", usage(10, 0, 0, 5)));
+    for reason in ["not a git repository", "no commits yet"] {
+        if reason == "no commits yet" {
+            env.git_cmd(&["init", "-q", "-b", "main"]);
+        }
+        let doc = report(&env, &[]);
+        let sidekick = &doc["effective"]["sidekick.model"];
+        assert_eq!(sidekick["value"], "none", "{sidekick}");
+        assert!(
+            sidekick["source"].as_str().unwrap().contains(reason),
+            "{sidekick}"
+        );
+        assert!(sidekick["error"].is_null());
+        assert!(doc["effective"].get("sidekick.cacheTtl").is_none());
+        let output = env
+            .fusor()
+            .args(["-p", "hello", "--land", "hold"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            output.status.success() && stderr.contains(reason),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn config_explains_the_short_solo_print_tier_only_when_it_differs_from_chat() {
+    let env = Env::new();
+    let lead = &report(&env, &[])["effective"]["lead.cacheTtl"];
+    assert_eq!(lead["value"], "1h");
+    let note = lead["note"].as_str().unwrap();
+    assert!(note.contains("solo -p") && note.contains("5m"), "{note}");
+    let text = env.fusor().arg("config").output().unwrap();
+    assert!(
+        String::from_utf8(text.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("lead.cacheTtl") && line.contains(note))
+    );
+    for (pin, tier) in [("short", "5m"), ("long", "1h")] {
+        env.write_fusor_settings(json!({"providers":{"anthropic":{"cacheTtl":pin}}}));
+        let lead = &report(&env, &[])["effective"]["lead.cacheTtl"];
+        assert_eq!(lead["value"], tier);
+        assert!(lead.get("note").is_none(), "{lead}");
+    }
+}
+
+#[test]
+fn a_skipped_sidekick_alone_is_reported_without_a_legacy_refusal() {
+    let env = Env::git(&[(
+        ".fusor/settings.json",
+        r#"{"sidekick":{"model":"openai:unpriced"}}"#,
+    )]);
+    trust(&env);
+    let doc = report(&env, &[]);
+    assert_eq!(doc["refused_repo_keys"], json!([]));
+    assert_eq!(doc["skipped_models"][0]["role"], "sidekick");
+    let output = env.fusor().arg("config").output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Skipped sidekick"), "{text}");
+    assert!(!text.contains("Nothing was skipped"), "{text}");
+}
+
+#[test]
 fn model_sources_and_requests_agree_with_launch_at_every_precedence_step() {
     let env = Env::git(&[]);
     trust(&env);
@@ -172,6 +318,9 @@ fn flags_rules_refusals_and_fallback_keep_their_own_sources() {
     assert_eq!(skipped[0]["using"], settings["lead.model"]);
     assert_eq!(skipped[1]["value"], "openai:unpriced");
     assert_eq!(skipped[1]["using"], settings["sidekick.model"]);
+    let refused = doc["refused_repo_keys"].as_array().unwrap();
+    assert!(refused.contains(&json!({"file":shared,"pointer":"/lead/model"})));
+    assert!(!refused.contains(&json!({"file":shared,"pointer":"/sidekick/model"})));
     let text = env.fusor().arg("config").output().unwrap();
     let text = String::from_utf8(text.stdout).unwrap();
     for phrase in [
