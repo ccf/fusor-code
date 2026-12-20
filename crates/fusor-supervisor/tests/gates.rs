@@ -459,10 +459,11 @@ async fn gate_escapee_is_killed_after_the_run() {
     let fx = Fx::new();
     let mut baseline = Baseline::new(fx.base.clone());
     let head = fx.commit(&fx.base, &[("a", Some("a\n"))]);
-    // A daemon in a session of its own at `/`; the command waits until it has left its group.
-    let script = "(cd / && exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' /bin/sleep 60) \
-                  >/dev/null 2>&1 </dev/null & p=$!; echo $p; \
-                  while [ \"$(ps -o pgid= -p $p | tr -d ' ')\" = \"$$\" ]; do sleep 0.01; done";
+    // The command substitution waits for EOF. The child closes its pipe only
+    // after leaving the group, so the test needs no process listing or polling.
+    let script = r#"pid=$(cd / && {
+        perl -MPOSIX -e 'POSIX::setsid() > 0 or die; print $$; close STDOUT; exec @ARGV' /bin/sleep 60 </dev/null 2>/dev/null &
+    }); echo "$pid""#;
     let gr = gate_run(&fx, 1, LogSink::TaskNotes(notes(&fx)));
     let r = run_vs_failing_base(&fx, &acceptance(&[script]), &head, &mut baseline, &gr).await;
     let text = &log_texts(&r)[0];

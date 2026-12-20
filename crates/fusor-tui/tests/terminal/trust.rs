@@ -1003,7 +1003,8 @@ fn a_resume_with_an_unknown_provider_exits_2_before_the_trust_question() {
     assert_eq!(rig.output.lines().count(), 1, "{}", rig.output);
 }
 
-const WITHOUT: &str = "Started without this folder's files. The lead works alone here.";
+const WITHOUT: &str =
+    "The lead works alone because this session started without the folder's files.";
 const NO_TRUST: &str = "trust: none (this folder's files are not loaded)";
 
 #[test]

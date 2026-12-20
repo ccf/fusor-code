@@ -549,6 +549,9 @@ fn status(app: &mut App) {
         (false, Some(reason)) => format!("delegation: off ({reason})"),
         (false, None) => "delegation: off".into(),
     });
+    if app.panel.scouts > 0 {
+        lines.push(format!("active scouts: {}", app.panel.scouts));
+    }
     lines.push(SANDBOX.into());
     lines.push(format!(
         "code goes to: {}",

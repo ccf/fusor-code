@@ -102,6 +102,10 @@ pub(crate) struct Task {
     /// next result: a Query's result carries only these, so an unchecked finding never
     /// reaches the lead (Task 14).
     pub checked: Option<(Vec<Finding>, usize, usize)>,
+    /// Only the current scout attempt can supply findings.
+    pub evidence: Option<Arc<fusor_tools::EvidenceBook>>,
+    pub observations: Vec<fusor_protocol::evidence::Observation>,
+    pub finding_count: usize,
     /// The sidekick's approvals now pending: while any is, the step clock stops (Ruling 44).
     pub asks_pending: u32,
     /// The reviewer's denials of the task's asks (Ruling 12).
@@ -149,6 +153,10 @@ pub(crate) struct Task {
 }
 
 impl Task {
+    pub fn scout(&self) -> bool {
+        self.envelope.base_sha.is_none()
+    }
+
     /// Child sessions arrive in creation order, including on resume.
     pub fn record_session(&mut self, session: SessionId, model: ModelRef) {
         self.sessions.push(session);
@@ -229,6 +237,7 @@ impl Inbox for TaskInbox {
     async fn before_call(&self) {
         if let Some(sup) = self.sup.upgrade() {
             sup.check_policy().await;
+            sup.refresh_scout(self.id);
         }
     }
 
@@ -249,7 +258,9 @@ pub(crate) fn render_brief(env: &TaskEnvelope, brief: &TaskBrief, attempt_note: 
     let _ = writeln!(
         s,
         "<task id=\"{}\" step=\"{}\" kind=\"{kind}\" base=\"{}\">",
-        env.task_id, env.plan_ref.step, env.base_sha
+        env.task_id,
+        env.plan_ref.step,
+        env.base_sha.as_ref().map_or("live", GitSha::as_str)
     );
     let _ = writeln!(s, "Goal: {}", brief.goal);
     if !brief.files.is_empty() {
@@ -276,7 +287,11 @@ pub(crate) fn render_brief(env: &TaskEnvelope, brief: &TaskBrief, attempt_note: 
     let _ = writeln!(
         s,
         "You may edit tests: {}",
-        if brief.may_edit_tests { "yes" } else { "no" }
+        if env.base_sha.is_some() && brief.may_edit_tests {
+            "yes"
+        } else {
+            "no"
+        }
     );
     if !brief.hints.is_empty() {
         let _ = writeln!(s, "Hints:");
@@ -294,7 +309,9 @@ pub(crate) fn render_brief(env: &TaskEnvelope, brief: &TaskBrief, attempt_note: 
     if !attempt_note.is_empty() {
         let _ = writeln!(s, "{attempt_note}");
     }
-    if brief.kind == TaskKind::Query {
+    if env.base_sha.is_none() {
+        s.push_str("You are scouting live in the user's working directory. Read and search only. In Report, use each observation id as the finding's path. Quote the exact complete lines without display numbers, with start_line and end_line as shown. Never quote across cuts. State any gaps or uncertainty.\n");
+    } else if brief.kind == TaskKind::Query {
         let _ = writeln!(
             s,
             "This is a query: answer with findings in your Report. Each cites a file of the \

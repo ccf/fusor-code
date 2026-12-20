@@ -65,12 +65,12 @@ fn open_creates_private_dirs_and_files() {
     }
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 4 }));
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(store_json, serde_json::json!({ "schema": 5 }));
+    assert_eq!(SCHEMA_VERSION, 5);
 }
 
 #[test]
-fn a_schema_2_store_migrates_to_4_and_its_log_reads_unchanged() {
+fn a_schema_2_store_migrates_to_5_and_its_log_reads_unchanged() {
     use fusor_protocol::ErrorClass::{Dropped, PlanLimit, SignInEnded};
     use fusor_protocol::journal::{JournalEntry, PlanAnswer, PlanCause};
     use fusor_protocol::plan::PlanEntry;
@@ -91,7 +91,7 @@ fn a_schema_2_store_migrates_to_4_and_its_log_reads_unchanged() {
     drop((store, lock));
     for _ in 0..2 {
         let store = SessionStore::open(tmp.path()).unwrap();
-        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":4}"#);
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":5}"#);
         assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
         assert_eq!(
             store.read_log(&id).unwrap()[0].event,
@@ -371,10 +371,10 @@ fn corrupt_middle_line_is_an_error() {
 #[test]
 fn newer_schema_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("store.json"), br#"{"schema":5}"#).unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":6}"#).unwrap();
     match SessionStore::open(tmp.path()) {
         Err(StoreError::NewerSchema { found, supported }) => {
-            assert_eq!((found, supported), (5, 4));
+            assert_eq!((found, supported), (6, 5));
         }
         other => panic!("expected NewerSchema, got {other:?}"),
     }
@@ -512,21 +512,21 @@ fn log_bytes(root: &Path, id: &fusor_store::SessionId) -> Vec<u8> {
 #[test]
 fn committed_newer_schema_line_is_refused_not_dropped() {
     let (tmp, id, lock, before) = session_with_committed_line(
-        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":5,"event":{"type":"future_thing","x":1}}"#,
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":6,"event":{"type":"future_thing","x":1}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(
         store.read_log(&id),
         Err(StoreError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert!(matches!(
         store.append(&lock, &ended(SessionOutcome::Completed)),
         Err(StoreError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert_eq!(log_bytes(tmp.path(), &id), before);
@@ -535,14 +535,14 @@ fn committed_newer_schema_line_is_refused_not_dropped() {
 #[test]
 fn a_decodable_future_line_is_also_refused_without_truncation() {
     let (tmp, id, lock, before) = session_with_committed_line(
-        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":5,"event":{"type":"session_ended","outcome":"completed"}}"#,
+        r#"{"seq":1,"ts":"2026-11-09T00:00:00Z","schema":6,"event":{"type":"session_ended","outcome":"completed"}}"#,
     );
     let store = SessionStore::open(tmp.path()).unwrap();
     assert!(matches!(
         store.read_log(&id),
         Err(StoreError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert!(matches!(
@@ -569,7 +569,7 @@ fn committed_unparseable_record_is_corrupt_not_dropped() {
 #[test]
 fn refused_store_is_left_unmodified() {
     let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("store.json"), br#"{"schema":5}"#).unwrap();
+    fs::write(tmp.path().join("store.json"), br#"{"schema":6}"#).unwrap();
     let before = fs::metadata(tmp.path()).unwrap().permissions().mode();
     assert!(matches!(
         SessionStore::open(tmp.path()),
@@ -582,7 +582,7 @@ fn refused_store_is_left_unmodified() {
     assert_eq!(names, vec!["store.json"]);
     assert_eq!(
         fs::read(tmp.path().join("store.json")).unwrap(),
-        br#"{"schema":5}"#
+        br#"{"schema":6}"#
     );
     assert_eq!(
         fs::metadata(tmp.path()).unwrap().permissions().mode(),

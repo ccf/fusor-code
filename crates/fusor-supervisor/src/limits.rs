@@ -62,6 +62,8 @@ pub struct Limits {
     /// The largest base file a Query's citation is checked against; a citation of a bigger
     /// file is dropped unread (Task 14).
     pub citation_file_bytes: u64,
+    /// The lead's configured output cap also bounds each live observation.
+    pub scout_cap_chars: usize,
     /// The most findings of one Query report that are checked; the rest are dropped
     /// (Task 14).
     pub query_findings_max: usize,
@@ -96,6 +98,7 @@ impl Default for Limits {
             min_free_bytes: 5 << 30,
             capture: Caps::default(),
             citation_file_bytes: 4 << 20,
+            scout_cap_chars: fusor_config::DEFAULT_CAP_CHARS,
             query_findings_max: 1_000,
             routing: RoutingRules::default(),
         }

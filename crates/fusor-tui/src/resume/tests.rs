@@ -417,12 +417,29 @@ async fn resume_without_a_supervisor_reports_tasks_left_parked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resume_lists_a_task_that_remains_parked_with_its_reason() {
-    use crate::panel::tests::{brief, delegate, delegating, delegating_at, fixture};
+    resume_interrupted_query(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_shows_an_interrupted_scout_as_withdrawn_without_a_new_request() {
+    resume_interrupted_query(false).await;
+}
+
+async fn resume_interrupted_query(private: bool) {
+    use crate::panel::tests::{brief, call, delegating, delegating_at, fixture};
     use fusor_protocol::task::{TaskKind, TaskState};
 
     let fx = fixture();
-    let mut script = delegate(&brief(TaskKind::Query, "read the docs", &[]));
-    script.push(end("looking"));
+    let query = brief(TaskKind::Query, "read the docs", &[]);
+    let script = vec![
+        call("p", "Plan", json!({"action":"add","text":"check docs"})),
+        call(
+            "d",
+            "Delegate",
+            json!({"action":"start","step":"s1","private":private,"brief":query}),
+        ),
+        end("looking"),
+    ];
     let lead = Arc::new(FakeProvider::new(script));
     let sidekick = Arc::new(fusor_agent::HeldProvider::new(vec![end("still looking")]));
     let (l, sup) = delegating(&fx, lead, sidekick, None).await;
@@ -443,15 +460,22 @@ async fn resume_lists_a_task_that_remains_parked_with_its_reason() {
     .unwrap();
 
     let fake = Arc::new(FakeProvider::default());
-    let (l, _) = delegating_at(&fx, fake.clone(), fake, None, Some(id)).await;
+    let (l, _) = delegating_at(&fx, fake.clone(), fake.clone(), None, Some(id)).await;
     let mut c = chat(l);
     c.draw().unwrap();
     assert!(c.live_region().contains("read the docs"), "{}", c.screen());
     c.poll_tasks();
     c.draw().unwrap();
     let lines = c.committed().join("\n");
-    assert!(lines.contains("t1 remains parked (run_limit)"), "{lines}");
-    assert_eq!(lines.matches("run_limit").count(), 1, "{lines}");
+    if private {
+        assert!(lines.contains("t1 remains parked (run_limit)"), "{lines}");
+        assert_eq!(lines.matches("run_limit").count(), 1, "{lines}");
+    } else {
+        assert!(lines.contains("Scout · t1 · result withdrawn"), "{lines}");
+        assert!(lines.contains("dropped"), "{lines}");
+        assert!(!c.app.status_line().contains("Scouts: 1"));
+        assert!(fake.requests().is_empty());
+    }
     c.quit().await;
 }
 

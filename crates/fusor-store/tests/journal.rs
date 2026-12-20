@@ -163,7 +163,7 @@ fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     let path = session_file(tmp.path(), &id, "journal.jsonl");
     let mut f = OpenOptions::new().append(true).open(&path).unwrap();
     f.write_all(
-        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":5,"entry":{"type":"future_thing"}}"#,
+        br#"{"seq":1,"ts":"2026-11-12T00:00:00Z","schema":6,"entry":{"type":"future_thing"}}"#,
     )
     .unwrap();
     f.write_all(b"\n").unwrap();
@@ -172,8 +172,8 @@ fn journal_committed_newer_schema_line_is_refused_not_dropped() {
     assert!(matches!(
         store.read_journal(&id),
         Err(StoreError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert!(matches!(
@@ -206,28 +206,28 @@ fn journal_record_with_unknown_fields_still_reads() {
 }
 
 #[test]
-fn v1_store_migrates_to_v4() {
+fn v1_store_migrates_to_v5() {
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("store.json"), br#"{"schema":1}"#).unwrap();
     SessionStore::open(tmp.path()).unwrap();
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(tmp.path().join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 4 }));
+    assert_eq!(store_json, serde_json::json!({ "schema": 5 }));
 }
 
 #[test]
-fn new_store_writes_v4_without_migrating() {
+fn new_store_writes_v5_without_migrating() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("home");
     SessionStore::open(&root).unwrap();
     let store_json: serde_json::Value =
         serde_json::from_slice(&fs::read(root.join("store.json")).unwrap()).unwrap();
-    assert_eq!(store_json, serde_json::json!({ "schema": 4 }));
+    assert_eq!(store_json, serde_json::json!({ "schema": 5 }));
     // Opening it again is a no-op.
     SessionStore::open(&root).unwrap();
     assert_eq!(
         fs::read(root.join("store.json")).unwrap(),
-        br#"{"schema":4}"#
+        br#"{"schema":5}"#
     );
 }
 
@@ -785,5 +785,41 @@ fn journal_cursor_reads_only_new_entries() {
     assert_eq!(
         last.iter().map(|r| r.entry.clone()).collect::<Vec<_>>(),
         [msg("d")]
+    );
+}
+
+#[test]
+fn live_and_legacy_claims_and_results_keep_their_minimum_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SessionStore::open(dir.path()).unwrap();
+    let (id, lock) = store.create_session(&meta(Timestamp::now())).unwrap();
+    let init = JournalEntry::ScoutInit {
+        root: "/work".into(),
+        policy_hashes: Default::default(),
+    };
+    store.journal_append(&lock, &init).unwrap();
+    let plan = serde_json::json!({"step":"s1","version":1});
+    for sha in [Some("a".repeat(40)), None] {
+        let claim = serde_json::json!({
+            "type":"task_claimed","task":"t1",
+            "envelope":{"task_id":"t1","base_sha":sha,"plan_ref":plan},
+            "brief":{"kind":"query","goal":"read","files":[],"constraints":[],"acceptance":[],
+                "may_edit_tests":false,"capabilities":{},"budget":{"usd_cents":2,"wall_clock_s":1}}
+        });
+        let result = serde_json::json!({
+            "type":"task_result","task":"t1","result":{"task_id":"t1","base_sha":sha,
+                "head_sha":null,"plan_ref":plan,"status":"done","checks":{},"flags":[],
+                "review":{"diffstat":[],"hunks":[],"omitted":[],"full":true,"sampled":false,"logs":{}},
+                "report":{"claimed_status":"done","findings":[],"open_questions":[],"notes":""}}
+        });
+        for raw in [claim, result] {
+            let entry = serde_json::from_value(raw).unwrap();
+            store.journal_append(&lock, &entry).unwrap();
+        }
+    }
+    let records = store.read_journal(&id).unwrap();
+    assert_eq!(
+        records.iter().map(|r| r.schema).collect::<Vec<_>>(),
+        [5, 2, 2, 5, 5]
     );
 }

@@ -18,7 +18,7 @@ Options:
   -p, --print [<PROMPT>]
           Run one prompt unattended and print the result. The prompt is read from stdin when it is not given and stdin is not a terminal
       --land <LAND>
-          Where delegated work lands in `-p` mode. After final gates, `in-place` writes it into the working tree and `hold` keeps it for `fusor land apply` [possible values: in-place, hold]
+          Where delegated edits land in `-p` mode. After final checks, `in-place` writes them into the working tree and `hold` (the default) keeps them for `fusor land apply` [possible values: in-place, hold]
       --no-delegate
           Run the lead alone. It edits the working tree directly and needs no `--land`
       --sidekick-model <ID>

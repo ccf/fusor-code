@@ -305,6 +305,10 @@ pub enum LogEvent {
         input: Value,
         decision: Decision,
     },
+    /// A live scout's private record. Its blob is not a ReadStored grant.
+    ScoutObservation {
+        observation: Box<crate::evidence::Observation>,
+    },
     ToolResult {
         id: String,
         content: String,

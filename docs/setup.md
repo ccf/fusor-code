@@ -302,8 +302,8 @@ lead and you use Haiku locally, the shared lead stays Astra. If the
 shared file leaves a field unset, `fusor init` proposes sharing your
 local choice for it. The preview and result explain both cases.
 
-Fusor resolves both roles even before the first commit, when a chat
-cannot yet delegate. Only an explicit solo choice saves `"none"` for the
+Fusor resolves both roles even before the first commit, when a sidekick
+can scout in the live folder. Only an explicit solo choice saves `"none"` for the
 sidekick. If you cannot run a shared model, `fusor init` leaves that role
 alone and explains why. Your personal fallback stays private. If both
 shared models are skipped and there is no explicit shared effort or level
@@ -431,6 +431,13 @@ Run `fusor config` or `fusor config report` to see the models and settings
 for a new chat. You can pass the same settings file and model flags you
 plan to use at launch. If the lead would work alone, the sidekick row
 shows `none` and the reason. Use `--no-delegate` to inspect a solo run.
+
+In a trusted folder, `delegation.scouting` tells you whether the sidekick
+can answer questions about live files. Check `delegation.privateQuery`
+for questions about proposed changes, `delegation.edits` for sidekick
+edits and `delegation.landing` for how those changes reach you. The report
+explains unavailable choices and marks checks that still need to run.
+It makes no private copy. The same rows appear in the JSON report.
 
 ```sh
 fusor config

@@ -100,6 +100,51 @@ pub(super) fn settings(
     out
 }
 
+/// A report may discover a repository only after the trust and model checks.
+pub(super) fn delegation(out: &mut Value, launch: &Launch, flags: &Options, roles: &Resolution) {
+    let unavailable = |role: &Result<Role, String>| match role {
+        Err(error) => Some(error.clone()),
+        Ok(role) => role
+            .unavailable
+            .map(str::to_owned)
+            .or_else(|| role.error.clone()),
+    };
+    let reason = if flags.no_delegate {
+        Some("--no-delegate".into())
+    } else if roles.settings.sandbox().enabled || roles.settings.sandbox().invalid {
+        Some("the sandbox is unavailable in this build".into())
+    } else {
+        unavailable(&roles.sidekick)
+            .or_else(|| unavailable(&roles.lead))
+            .or_else(|| {
+                roles
+                    .sidekick
+                    .as_ref()
+                    .is_ok_and(|s| s.model.is_none())
+                    .then(|| "sidekick.model is none".into())
+            })
+    };
+    let status = |reason: Option<&str>, note: &str, source: &str| {
+        let (value, note) = reason.map_or(("available", note), |why| ("unavailable", why));
+        json!({"value":value, "note":note, "source":source, "file":null})
+    };
+    out["delegation.scouting"] = status(
+        reason.as_deref(),
+        "live, read-only",
+        "folder trust and models",
+    );
+    let copy = reason.or_else(|| launch::private_repo(&launch.paths).err().map(str::to_owned));
+    let source = "folder, models and Git";
+    let pending = "private copy, free space and snapshot checks pending";
+    out["delegation.privateQuery"] = status(copy.as_deref(), pending, source);
+    let plan = out["permissions.defaultMode"]["value"] == PermissionMode::Plan.name();
+    let edits = copy
+        .as_deref()
+        .or(plan.then_some("plan mode disallows edits"));
+    out["delegation.edits"] = status(edits, pending, source);
+    out["delegation.landing"] = status(edits, "chat asks, -p holds unless --land in-place", source);
+}
+
 fn source(s: &MergedSettings, pointer: &str, flag: &'static str, set: bool) -> Source {
     let origin = from_file(s.sources.get(pointer));
     if set && !matches!(origin, Source::File(Scope::Managed, _)) {

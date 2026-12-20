@@ -499,7 +499,7 @@ fn a_launch_with_no_default_asks_and_enter_saves_both_models_on_a_real_terminal(
             .split_once(saved)
             .unwrap()
             .1
-            .contains("no commits yet")
+            .contains("This folder has no Git history")
     );
     rig.quit();
     let doc: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
@@ -716,8 +716,8 @@ fn missing_lead() -> Rig {
     assert!(screen.contains(
         "Your default lead is GPT-6 Luna (openai:gpt-6-luna), but no OpenAI key was found."
     ));
-    // This repository has no commit.
-    assert!(screen.contains("1. Use Opus 5.5 alone for this session"));
+    // The sidekick can scout before the first commit.
+    assert!(screen.contains("1. Use Opus 5.5 ✦ Haiku 5.5 for this session"));
     assert!(!screen.contains('❯'));
     rig
 }

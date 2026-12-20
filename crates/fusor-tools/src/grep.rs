@@ -106,19 +106,39 @@ impl Tool for Grep {
         } else {
             CAP_CHARS
         };
+        let source = ctx.evidence.as_ref().map(|book| {
+            (
+                book,
+                format!("Grep {} in {}", input.pattern, root.display()),
+            )
+        });
         let job = Job {
+            scanner: source.as_ref().map(|_| {
+                ctx.scanner()
+                    .cloned()
+                    .unwrap_or_else(fusor_secrets::Scanner::empty)
+            }),
             input,
+            ignored: ctx.search_exclusions("Grep", &root),
             root,
             home: ctx.home.clone(),
             fusor_dir: ctx.fusor_dir.clone(),
-            ignored: ctx.ignored().cloned(),
             cancel: ctx.cancel.clone(),
             cap,
         };
         // The walk and search block, so they run off the async workers.
         match tokio::task::spawn_blocking(move || grep(&job, HEAP_LIMIT)).await {
             Ok(Ok(found)) if enveloped => found.enveloped(ctx, cap),
-            Ok(Ok(found)) => ToolOutput::ok(found.plain()),
+            Ok(Ok(found)) => {
+                if let Some((book, source)) = source {
+                    let mut notes = error_note(&found.errors, found.note_room);
+                    if found.cut {
+                        notes.push_str("[search output cut]");
+                    }
+                    return book.search(ctx, source, found.matches, notes);
+                }
+                ToolOutput::ok(found.plain())
+            }
             Ok(Err(e)) => ToolOutput::error(format!("Grep: {e}")),
             Err(e) => ToolOutput::error(format!("Grep: the search failed: {e}")),
         }
@@ -127,6 +147,7 @@ impl Tool for Grep {
 
 /// One search, owning what it needs to run on a blocking thread.
 struct Job {
+    scanner: Option<fusor_secrets::Scanner>,
     input: Input,
     /// The canonical file or directory searched.
     root: PathBuf,
@@ -253,8 +274,14 @@ fn grep(job: &Job, heap_limit: usize) -> Result<Found, String> {
             continue;
         }
         let budget = job.cap - note_room - chars;
-        let (entry, full) = match search(&mut searcher, &matcher, &file, input.output_mode, budget)
-        {
+        let (entry, full) = match search(
+            &mut searcher,
+            &matcher,
+            &file,
+            input.output_mode,
+            budget,
+            job.scanner.as_ref(),
+        ) {
             Ok(Some(e)) => e,
             Ok(None) => continue,
             Err(e) => {
@@ -332,37 +359,42 @@ fn search(
     file: &Path,
     mode: Mode,
     budget: usize,
+    scanner: Option<&fusor_secrets::Scanner>,
 ) -> std::io::Result<Option<(String, bool)>> {
     let name = file.to_string_lossy();
     let mut lines = String::new();
     let mut used = 0;
     let mut full = true;
     let mut count = 0u64;
-    searcher.search_path(
-        matcher,
-        file,
-        Lossy(|n, text| {
-            count += 1;
-            match mode {
-                Mode::FilesWithMatches => return Ok(false),
-                Mode::Count => {}
-                Mode::Content => {
-                    for (i, line) in text.lines().enumerate() {
-                        let line = truncate_chars(line, MAX_LINE_CHARS);
-                        let entry = format!("{name}:{}:{line}\n", n + i as u64);
-                        let len = entry.chars().count();
-                        if used + len > budget {
-                            full = false;
-                            return Ok(false);
-                        }
-                        used += len;
-                        lines.push_str(&entry);
+    let sink = Lossy(|n, text: &str| {
+        count += 1;
+        match mode {
+            Mode::FilesWithMatches => return Ok(false),
+            Mode::Count => {}
+            Mode::Content => {
+                for (i, line) in text.lines().enumerate() {
+                    let line = truncate_chars(line, MAX_LINE_CHARS);
+                    let entry = format!("{name}:{}:{line}\n", n + i as u64);
+                    let len = entry.chars().count();
+                    if used + len > budget {
+                        full = false;
+                        return Ok(false);
                     }
+                    used += len;
+                    lines.push_str(&entry);
                 }
             }
-            Ok(true)
-        }),
-    )?;
+        }
+        Ok(true)
+    });
+    if let Some(scanner) = scanner {
+        // Scan from the beginning so a selected line in a multi-line secret
+        // cannot slip through with its header outside the search output.
+        let input = crate::read_stored::Redacting::new(std::fs::File::open(file)?, scanner);
+        searcher.search_reader(matcher, input, sink)?;
+    } else {
+        searcher.search_path(matcher, file, sink)?;
+    }
     if count == 0 {
         return Ok(None);
     }
@@ -383,6 +415,7 @@ mod tests {
 
     fn job(root: PathBuf, input: Value) -> Job {
         Job {
+            scanner: None,
             input: serde_json::from_value(input).unwrap(),
             home: root.join("home"),
             fusor_dir: root.join("fusor"),

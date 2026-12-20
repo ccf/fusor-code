@@ -57,6 +57,12 @@ impl ConfigPaths {
         }
     }
 
+    /// Check the proposed location without creating directories. A private task must
+    /// still recheck after creation, when the entire path can be resolved.
+    pub fn preview_tasks_dir(&self, user_repo: &Path) -> Result<PathBuf, TasksDirError> {
+        self.check_overlap(canonical_prefix(&self.tasks_dir), user_repo)
+    }
+
     /// Creates the tasks root (mode 0700 for every directory it creates) and returns its
     /// canonical path, for `TasksRoot::open`. Refuses a root that lies inside, or contains,
     /// `fusor_dir`, `claude_dir` or `user_repo`, each of which would deny or capture the
@@ -65,6 +71,7 @@ impl ConfigPaths {
     /// others by their longest existing prefix. Names are also compared case-folded, which
     /// can only refuse more.
     pub fn check_tasks_dir(&self, user_repo: &Path) -> Result<PathBuf, TasksDirError> {
+        self.preview_tasks_dir(user_repo)?;
         let create = |source| TasksDirError::Create {
             path: self.tasks_dir.clone(),
             source,
@@ -75,6 +82,10 @@ impl ConfigPaths {
             .create(&self.tasks_dir)
             .map_err(create)?;
         let root = std::fs::canonicalize(&self.tasks_dir).map_err(create)?;
+        self.check_overlap(root, user_repo)
+    }
+
+    fn check_overlap(&self, root: PathBuf, user_repo: &Path) -> Result<PathBuf, TasksDirError> {
         let others = [
             ("the Fusor directory", &self.fusor_dir),
             ("the Claude config directory", &self.claude_dir),

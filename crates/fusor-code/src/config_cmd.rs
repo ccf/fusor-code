@@ -159,7 +159,9 @@ pub fn run(mut flags: Options) -> u8 {
         flags.level.is_some(),
         choices.sidekick.as_ref().is_ok_and(|r| r.model.is_some()),
     );
-    let effective = effective::settings(&launch, settings, &flags, &choices, &policy.invalid_rules);
+    let mut effective =
+        effective::settings(&launch, settings, &flags, &choices, &policy.invalid_rules);
+    effective::delegation(&mut effective, &launch, &flags, &choices);
     let skipped_models = skipped_models(settings, &choices, &effective, &mut report);
     let lead_role = choices.lead.as_ref().ok();
     let lead = lead_role.and_then(|r| r.model.as_ref());

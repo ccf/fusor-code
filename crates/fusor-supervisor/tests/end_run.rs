@@ -905,7 +905,7 @@ async fn p_sync_conflict_is_skipped_once_and_delegation_proceeds() {
                     task: TaskId(2),
                     envelope,
                     ..
-                } => Some(envelope.base_sha.clone()),
+                } => envelope.base_sha.clone(),
                 _ => None,
             })
             .unwrap();

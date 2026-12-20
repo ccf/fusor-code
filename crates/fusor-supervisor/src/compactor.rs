@@ -91,8 +91,19 @@ impl Compactor for PlanCompactor {
             .read_journal(sup.lead.id())
             .map_err(|e| format!("reading the journal for task notes: {e}"))?;
         for r in journal {
-            if let JournalEntry::TaskResult { task, result } = r.entry {
-                notes.insert(task, result.report.notes);
+            match r.entry {
+                JournalEntry::TaskResult { task, result } => {
+                    notes.insert(task, result.report.notes);
+                }
+                // The step can remain active after its scout was withdrawn.
+                JournalEntry::ScoutChecked {
+                    task,
+                    withdrawn: true,
+                    ..
+                } => {
+                    notes.remove(&task);
+                }
+                _ => {}
             }
         }
         for (id, ..) in &tasks {

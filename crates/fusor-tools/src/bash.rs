@@ -528,7 +528,12 @@ impl Tool for Bash {
                     if !out.content.is_empty() && !out.content.ends_with('\n') {
                         out.content.push('\n');
                     }
-                    out.content.push_str(&note);
+                    if ctx.is_scout() && out.pointer.is_none() {
+                        let room = ctx.cap_chars.saturating_sub(out.content.chars().count());
+                        out.content.push_str(crate::truncate_chars(&note, room));
+                    } else {
+                        out.content.push_str(&note);
+                    }
                 }
                 out
             }
@@ -702,7 +707,29 @@ async fn run(
         }
     }
 
-    let mut out = if enveloped {
+    let mut out = if let Some(book) = &ctx.evidence {
+        captured.end_redaction()?;
+        let mut sample = crate::evidence::Sample::command(
+            command,
+            &cwd,
+            status.and_then(|s| s.code()),
+            captured.dropped(),
+        );
+        if end != End::Finished || left_running {
+            sample
+                .omissions
+                .push("command interrupted or processes stopped".into());
+        }
+        let out = crate::cap::cap_observed(
+            captured,
+            is_error,
+            crate::evidence::body_cap(ctx.cap_chars),
+            &ctx.store,
+            &ctx.lock,
+            Some(&mut sample),
+        );
+        book.record(ctx, sample, out)
+    } else if enveloped {
         crate::takeover::command_output(ctx, captured, is_error)
     } else {
         cap_output(captured, is_error, ctx.cap_chars, &ctx.store, &ctx.lock)

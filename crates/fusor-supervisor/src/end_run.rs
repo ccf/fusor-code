@@ -503,16 +503,16 @@ impl Supervisor {
             commit: tip.clone(),
         })
         .ok()?;
-        let gates_dir = self.session_dir.join(".gates");
+        let gates_dir = self.private().session_dir.join(".gates");
         if !gates_dir.is_dir() {
-            let _ = create_private_dir(&self.root, &self.session_dir, ".gates");
+            let _ = create_private_dir(&self.private().root, &self.private().session_dir, ".gates");
         }
         let run = GateRun {
             n,
             mark: format!("{}/g{n}", self.session),
             parent_env: self.parent_env.clone(),
             keep_remote: self.sidekick.keep_remote,
-            root: self.root.clone(),
+            root: self.private().root.clone(),
             run_dir: gates_dir.join(n.to_string()),
             pin: format!("refs/fusor/gate/{}/{n}", self.session),
             logs: LogSink::LeadBlobs(Arc::new(LeadLogs(Arc::downgrade(self)))),
@@ -527,8 +527,8 @@ impl Supervisor {
             set,
             tip,
             &mut baseline,
-            self.harness.clone(),
-            self.checkouts.clone(),
+            self.private().harness.clone(),
+            self.private().checkouts.clone(),
             self.exec.as_ref(),
             &run,
             Some(&|m: &fusor_tools::reap::TaskMark| self.journal_mark(m)),

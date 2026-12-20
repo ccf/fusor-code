@@ -97,35 +97,90 @@ fn both_config_forms_accept_all_their_flags() {
 }
 
 #[test]
-fn config_skips_the_sidekick_when_a_launch_cannot_delegate() {
-    let env = Env::new();
-    fs::remove_dir(env.repo_path().join(".git")).unwrap();
-    trust(&env);
-    env.write_fusor_settings(json!({"sidekick":{"model":"openai:unpriced"}}));
-    env.respond(end_turn("done", usage(10, 0, 0, 5)));
-    for reason in ["not a git repository", "no commits yet"] {
-        if reason == "no commits yet" {
-            env.git_cmd(&["init", "-q", "-b", "main"]);
-        }
+fn config_distinguishes_live_scouts_from_private_queries_and_edits_without_creating_them() {
+    for history in ["none", "unborn", "commit"] {
+        let env = if history == "commit" {
+            Env::git(&[])
+        } else {
+            let env = Env::new();
+            fs::remove_dir(env.repo_path().join(".git")).unwrap();
+            if history == "unborn" {
+                env.git_cmd(&["init", "-q", "-b", "main"]);
+            }
+            env
+        };
+        let unavailable = |flags: &[&str], why: &str| {
+            let doc = report(&env, flags);
+            for key in [
+                "delegation.scouting",
+                "delegation.privateQuery",
+                "delegation.edits",
+            ] {
+                let entry = &doc["effective"][key];
+                assert_eq!(entry["value"], "unavailable", "{entry}");
+                assert!(entry["note"].as_str().unwrap().contains(why), "{entry}");
+            }
+        };
+        unavailable(&[], "not trusted");
+        trust(&env);
+        unavailable(&["--no-delegate"], "--no-delegate");
+        unavailable(&["--sidekick-model", "none"], "none");
         let doc = report(&env, &[]);
-        let sidekick = &doc["effective"]["sidekick.model"];
-        assert_eq!(sidekick["value"], "none", "{sidekick}");
-        assert!(
-            sidekick["source"].as_str().unwrap().contains(reason),
-            "{sidekick}"
+        let choices = &doc["effective"];
+        assert_eq!(
+            choices["sidekick.model"]["value"],
+            "anthropic:claude-haiku-5-5"
         );
-        assert!(sidekick["error"].is_null());
-        assert!(doc["effective"].get("sidekick.cacheTtl").is_none());
-        let output = env
-            .fusor()
-            .args(["-p", "hello", "--land", "hold"])
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(
-            output.status.success() && stderr.contains(reason),
-            "{stderr}"
+        assert_eq!(choices["delegation.scouting"]["value"], "available");
+        for key in ["delegation.privateQuery", "delegation.edits"] {
+            let status = &choices[key];
+            if history == "commit" {
+                assert_eq!(status["value"], "available", "{status}");
+                assert!(status["note"].as_str().unwrap().contains("pending"));
+            } else {
+                assert_eq!(status["value"], "unavailable", "{status}");
+                assert!(
+                    status["note"].as_str().unwrap().contains("Git history"),
+                    "{status}"
+                );
+            }
+        }
+        if history == "commit" {
+            let plan = report(&env, &["--permission-mode", "plan"]);
+            let choices = &plan["effective"];
+            assert_eq!(choices["delegation.scouting"]["value"], "available");
+            assert_eq!(choices["delegation.privateQuery"]["value"], "available");
+            assert_eq!(choices["delegation.edits"]["value"], "unavailable");
+            assert!(
+                choices["delegation.edits"]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("plan mode")
+            );
+        }
+        let out = env.fusor().arg("config").output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        for key in [
+            "delegation.scouting",
+            "delegation.privateQuery",
+            "delegation.edits",
+            "delegation.landing",
+        ] {
+            assert!(text.contains(key), "{text}");
+        }
+        env.write_fusor_settings(json!({"sidekick":{"model":"openai:unpriced"}}));
+        let doc = report(&env, &[]);
+        assert!(doc["effective"]["sidekick.model"]["error"].is_string());
+        assert_eq!(
+            doc["effective"]["delegation.scouting"]["value"],
+            "unavailable"
         );
+        assert!(!env.fusor_dir().join("repos").exists());
+        assert!(!env.home.path().join(".local/state/fusor/tasks").exists());
+        if let Some(tasks) = &env.tasks {
+            assert!(tasks.path().read_dir().unwrap().next().is_none());
+        }
+        assert!(env.sessions().is_empty());
     }
 }
 

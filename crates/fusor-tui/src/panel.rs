@@ -40,6 +40,7 @@ struct Row {
 #[derive(Default)]
 pub struct Panel {
     rows: Vec<Row>,
+    pub scouts: usize,
     /// Ended tasks taken off after a prompt, never shown again.
     gone: BTreeSet<TaskId>,
 }
@@ -74,9 +75,17 @@ impl Panel {
     /// Prime the landing lookup and recover completion times. HumanMessage
     /// records when the supervisor received text, which can be much later
     /// than the keypress that dismissed the rows.
-    pub fn restore(&mut self, rows: Vec<TaskRow>, cursor: &mut JournalCursor, log: &[LogRecord]) {
+    pub fn restore(
+        &mut self,
+        rows: Vec<TaskRow>,
+        cursor: &mut JournalCursor,
+        log: &[LogRecord],
+    ) -> Vec<String> {
         let mut ended = BTreeMap::new();
-        for record in cursor.read() {
+        let records = cursor.read();
+        let queries = cursor.queries.restore(&records);
+        self.scouts = cursor.queries.active();
+        for record in records {
             cursor.note(&record.entry);
             if let JournalEntry::TaskMoved { task, to, .. } = record.entry
                 && to.is_terminal()
@@ -97,6 +106,7 @@ impl Panel {
                 row.ended = Some(elapsed(&row.task, at.into()));
             }
         }
+        queries
     }
 
     /// The live snapshot was taken just before handing off this prompt.
@@ -440,6 +450,7 @@ pub struct JournalCursor {
     offset: u64,
     /// Each landing's task, from its `LandingQueued`.
     landings: BTreeMap<LandingId, TaskId>,
+    pub queries: crate::QueryProgress,
 }
 
 impl JournalCursor {
@@ -449,6 +460,7 @@ impl JournalCursor {
             id,
             offset: 0,
             landings: BTreeMap::new(),
+            queries: crate::QueryProgress::default(),
         }
     }
 
@@ -463,10 +475,10 @@ impl JournalCursor {
 
     /// The labelled rows for the entries written since the last poll.
     pub fn poll(&mut self) -> Vec<String> {
-        self.read()
-            .into_iter()
-            .filter_map(|r| self.note(&r.entry))
-            .collect()
+        let records = self.read();
+        let mut notes = self.queries.lines(&records, false);
+        notes.extend(records.iter().filter_map(|r| self.note(&r.entry)));
+        notes
     }
 
     /// The labelled row for `e`, for the entries a person watches for.

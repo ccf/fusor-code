@@ -888,7 +888,8 @@ impl TrustAnswer {
             ),
             Self::Session => format!("Trusted {path} for this session."),
             Self::Without => {
-                "Started without this folder's files. The lead works alone here.".into()
+                "The lead works alone because this session started without the folder's files."
+                    .into()
             }
             Self::Quit => format!("Not started: {path} is not trusted."),
         }
@@ -1831,7 +1832,7 @@ No row is marked. Press ↑ ↓ or 1 to 4, then Enter."
         assert_eq!(answer, TrustAnswer::Without);
         assert_eq!(
             answer.line(root),
-            "Started without this folder's files. The lead works alone here."
+            "The lead works alone because this session started without the folder's files."
         );
         let folder = answer.finish(root, root, None, || panic!()).unwrap();
         assert!(matches!(folder, Folder::Without));

@@ -33,6 +33,11 @@ impl Record for JournalRecord {
 
     fn write_schema(body: &JournalEntry) -> u32 {
         match body {
+            JournalEntry::CopyUnavailable { .. }
+            | JournalEntry::ScoutInit { .. }
+            | JournalEntry::ScoutChecked { .. } => 5,
+            JournalEntry::TaskClaimed { envelope, .. } if envelope.base_sha.is_none() => 5,
+            JournalEntry::TaskResult { result, .. } if result.base_sha.is_none() => 5,
             JournalEntry::PlanAccessStopped { .. } | JournalEntry::PlanAccessAnswer { .. } => 3,
             _ => 2,
         }

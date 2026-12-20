@@ -85,6 +85,19 @@ fn overlap(r: Result<PathBuf, TasksDirError>) -> (PathBuf, String) {
 }
 
 #[test]
+fn preview_never_creates_a_tasks_root_even_when_misplaced() {
+    let t = Tree::new();
+    let paths = t.paths(&[]);
+    paths.preview_tasks_dir(&t.repo).unwrap();
+    assert!(!paths.tasks_dir.exists());
+    let inside = t.repo.join("sub/tasks");
+    let paths = t.paths(&[("FUSOR_TASKS_DIR", inside.to_str().unwrap())]);
+    overlap(paths.preview_tasks_dir(&t.repo));
+    overlap(paths.check_tasks_dir(&t.repo));
+    assert!(!t.repo.join("sub").exists());
+}
+
+#[test]
 fn check_tasks_dir_refuses_overlaps() {
     let t = Tree::new();
     let fusor = t.home.join(".fusor");

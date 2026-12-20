@@ -2,7 +2,8 @@
 
 use fusor_protocol::{ModelRef, ProviderId, ToolSpec};
 
-use crate::Tool;
+use std::sync::Arc;
+
 use crate::apply_patch::ApplyPatch;
 use crate::bash::Bash;
 use crate::edit::Edit;
@@ -11,10 +12,12 @@ use crate::grep::Grep;
 use crate::read::Read;
 use crate::read_stored::ReadStored;
 use crate::write::Write;
+use crate::{EvidenceBook, Tool};
 
 /// The registered tools. Specs are sent in registration order, which never changes, so the
 /// prompt cache prefix stays stable.
 pub struct ToolRegistry {
+    pub(crate) evidence: Option<Arc<EvidenceBook>>,
     tools: Vec<Box<dyn Tool>>,
 }
 
@@ -22,10 +25,25 @@ impl ToolRegistry {
     /// The M0 tools: Read, Write, Edit, Glob, Grep, Bash and ReadStored.
     pub fn m0_default() -> Self {
         Self {
+            evidence: None,
             tools: vec![
                 Box::new(Read),
                 Box::new(Write),
                 Box::new(Edit),
+                Box::new(Glob),
+                Box::new(Grep),
+                Box::new(Bash),
+                Box::new(ReadStored),
+            ],
+        }
+    }
+
+    /// A live scout. Only these tools and the supervisor's Report are exposed.
+    pub fn scout(book: Arc<EvidenceBook>) -> Self {
+        Self {
+            evidence: Some(book),
+            tools: vec![
+                Box::new(Read),
                 Box::new(Glob),
                 Box::new(Grep),
                 Box::new(Bash),
@@ -53,6 +71,7 @@ impl ToolRegistry {
             return Self::sidekick_default();
         }
         Self {
+            evidence: None,
             tools: vec![
                 Box::new(Read),
                 Box::new(ApplyPatch),

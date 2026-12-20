@@ -93,6 +93,74 @@ fn in_value(v: &Value, hit: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     }
 }
 
+/// A scout can quote evidence or put a secret in its command. Scrub the
+/// model output and tool call as structured data before logging, including
+/// strings that the JSON encoding escapes. The actual call is still evaluated
+/// exactly as requested, and the outbound request backstop sees it as written.
+pub(crate) fn redact_scout_log(
+    scanner: &Scanner,
+    event: &fusor_protocol::LogEvent,
+) -> fusor_protocol::LogEvent {
+    use fusor_protocol::{ContentBlock, Decision, LogEvent};
+
+    fn scrub(scanner: &Scanner, value: &mut Value) {
+        match value {
+            Value::String(s) => *s = scanner.redact(s).text,
+            Value::Array(a) => a.iter_mut().for_each(|v| scrub(scanner, v)),
+            Value::Object(m) => scrub_map(scanner, m),
+            _ => {}
+        }
+    }
+    fn scrub_map(scanner: &Scanner, m: &mut serde_json::Map<String, Value>) {
+        for (key, mut value) in std::mem::take(m) {
+            scrub(scanner, &mut value);
+            m.insert(scanner.redact(&key).text, value);
+        }
+    }
+
+    // Runtime field names, usage, and the request's blob address must survive
+    // even if a known value happens to coincide with a schema key.
+    let mut logged = event.clone();
+    match &mut logged {
+        LogEvent::ToolCall {
+            input, decision, ..
+        } => {
+            scrub(scanner, input);
+            if let Decision::Deny { reason } | Decision::Ask { reason, .. } = decision {
+                *reason = scanner.redact(reason).text;
+            }
+        }
+        LogEvent::ModelTurn { message, .. } => {
+            for block in &mut message.content {
+                match block {
+                    ContentBlock::ToolUse { input, extra, .. } => {
+                        scrub(scanner, input);
+                        scrub_map(scanner, extra);
+                    }
+                    ContentBlock::Text { text, extra }
+                    | ContentBlock::Thinking {
+                        thinking: text,
+                        extra,
+                        ..
+                    }
+                    | ContentBlock::RedactedThinking { data: text, extra }
+                    | ContentBlock::ToolResult {
+                        content: text,
+                        extra,
+                        ..
+                    } => {
+                        *text = scanner.redact(text).text;
+                        scrub_map(scanner, extra);
+                    }
+                    ContentBlock::Raw(value) => scrub(scanner, value),
+                }
+            }
+        }
+        _ => {}
+    }
+    logged
+}
+
 /// A message the user typed was refused because it holds the value of the variable `name`.
 /// It shows the name, never the value.
 #[derive(Debug, Clone, PartialEq, Eq)]

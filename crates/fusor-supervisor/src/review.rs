@@ -402,20 +402,25 @@ impl Supervisor {
         briefs: Vec<TaskBrief>,
         split: bool,
     ) -> Result<Reviewed, String> {
+        // Rebriefing a private proposal keeps the version under review.
+        let private = !self.is_scout(task);
         let name = if split { "split" } else { "rebrief" };
         self.plan_refusal(&lock(&self.state))
             .map_err(|e| format!("TaskReview {name} refused: {e}"))?;
         for (i, b) in briefs.iter().enumerate() {
-            self.admit_brief(step, b).await.map_err(|r| {
-                if split {
-                    format!("TaskReview split refused: brief {}: {r}", i + 1)
-                } else {
-                    format!("TaskReview rebrief refused: {r}")
-                }
-            })?;
+            self.admit_for(step, b, private || b.kind == TaskKind::Edit)
+                .await
+                .map_err(|r| {
+                    if split {
+                        format!("TaskReview split refused: brief {}: {r}", i + 1)
+                    } else {
+                        format!("TaskReview rebrief refused: {r}")
+                    }
+                })?;
         }
-        let note = self.snapshot_and_sync().await?;
-        let tip = self.tip()?;
+        let (note, tip) = self
+            .task_base(private || briefs.iter().any(|b| b.kind == TaskKind::Edit))
+            .await?;
         let ids = {
             let mut st = lock(&self.state);
             self.plan_refusal(&st)
@@ -441,7 +446,8 @@ impl Supervisor {
                     usd_cents: own,
                     wall_clock_s: secs,
                 };
-                ids.push(self.claim_locked(&mut st, step, b, tip.clone(), share)?);
+                let base = tip.clone().filter(|_| private || b.kind == TaskKind::Edit);
+                ids.push(self.claim_locked(&mut st, step, b, base, share)?);
             }
             ids
         };
@@ -491,11 +497,11 @@ impl Supervisor {
             .get(&task)
             .map(|t| t.brief.clone())
             .ok_or_else(|| format!("there is no task {task}"))?;
-        self.admit_brief(step, &brief)
+        let private = !self.is_scout(task);
+        self.admit_for(step, &brief, private)
             .await
             .map_err(|r| format!("TaskReview rebrief refused: {r}"))?;
-        let note = self.snapshot_and_sync().await?;
-        let tip = self.tip()?;
+        let (note, tip) = self.task_base(private).await?;
         // A merge of the task past its `MergeIntent` finishes first, and the task is then no
         // longer restartable; one before it stops once the task is cancelled (Task 17).
         let new = self
@@ -553,6 +559,9 @@ impl Supervisor {
             });
             return;
         }
+        if self.is_scout(id) {
+            return;
+        }
         self.reap_after_session(id).await;
         let Some((dir, mark)) = lock(&self.state)
             .tasks
@@ -561,7 +570,11 @@ impl Supervisor {
         else {
             return;
         };
-        let (h, pin, root) = (self.harness.clone(), self.base_pin(id), self.root.clone());
+        let (h, pin, root) = (
+            self.private().harness.clone(),
+            self.base_pin(id),
+            self.private().root.clone(),
+        );
         let captures = format!("refs/fusor/capture/{}/{id}", self.session);
         let errors = blocking(move || {
             let mut errors = Vec::new();
@@ -745,7 +758,7 @@ impl Supervisor {
                 t.dir.clone(),
                 t.mark.clone(),
                 t.claimed_at,
-                t.envelope.base_sha.clone(),
+                t.envelope.base_sha.clone()?,
                 t.counters.attempt,
                 t.partials,
             )
@@ -771,8 +784,8 @@ impl Supervisor {
             attempt + 1
         );
         let (h, user, work, caps) = (
-            self.harness.clone(),
-            self.user.clone(),
+            self.private().harness.clone(),
+            self.private().user.clone(),
             dir.join("work"),
             self.limits.capture,
         );
@@ -832,7 +845,7 @@ impl Supervisor {
             let Some(name) = p.file_name().map(PathBuf::from) else {
                 continue;
             };
-            let (root, dir, n) = (self.root.clone(), notes.clone(), name.clone());
+            let (root, dir, n) = (self.private().root.clone(), notes.clone(), name.clone());
             let scanner = self.scanner.clone();
             let tail = blocking(move || -> Option<String> {
                 use std::io::Read;
@@ -872,12 +885,15 @@ impl Supervisor {
         else {
             return String::new();
         };
+        if self.is_scout(id) {
+            return format!("Start a new live check. {failure}\n{}", hints.join("\n"));
+        }
         let notes = dir.join("notes");
         let transcript = match session {
             Some(sid) => {
                 let name = format!("transcript-{attempt}.jsonl");
                 let (root, d, n, src, scanner) = (
-                    self.root.clone(),
+                    self.private().root.clone(),
                     notes.clone(),
                     name.clone(),
                     self.store.log_path(&sid),
@@ -917,7 +933,12 @@ impl Supervisor {
             None => body.push_str("Its transcript could not be copied.\n"),
         }
         let file = format!("retry-{attempt}.md");
-        let (root, d, f, b) = (self.root.clone(), notes.clone(), file.clone(), body.clone());
+        let (root, d, f, b) = (
+            self.private().root.clone(),
+            notes.clone(),
+            file.clone(),
+            body.clone(),
+        );
         // A planted file refuses the write (Ruling 71); the note still reaches the sidekick
         // in its brief.
         let written = blocking(move || task_fs::write_new(&root, &d, Path::new(&f), b.as_bytes()))
@@ -963,6 +984,9 @@ impl Supervisor {
             .collect();
         let mut stop = Vec::new();
         for (id, from, kept) in on_step {
+            if retract && from == TaskState::Delivered && st.tasks[&id].scout() {
+                let _ = self.withdraw_scout(st, id);
+            }
             let ev = match from {
                 TaskState::Queued | TaskState::Running | TaskState::Gates | TaskState::Review => {
                     Event::Superseded

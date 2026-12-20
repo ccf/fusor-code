@@ -105,6 +105,17 @@ fn read(ctx: &ToolCtx, input: &Input) -> Result<ToolOutput, String> {
             return Err("`column` applies only to enveloped output".into());
         }
         check_whole_read(WholeRead::StoredOutput, r.len, input.offset, input.limit)?;
+        if let Some(book) = &ctx.evidence {
+            let mut sample = crate::evidence::Sample::new(input.pointer.clone());
+            let text = crate::read::numbered_page(
+                &mut reader,
+                input.offset,
+                input.limit,
+                ctx.cap_chars,
+                Some(&mut sample),
+            )?;
+            return Ok(book.record(ctx, sample, ToolOutput::ok(text)));
+        }
         return numbered_lines(&mut reader, input.offset, input.limit).map(ToolOutput::ok);
     };
     let of = r.to_string();
@@ -329,7 +340,7 @@ pub(crate) struct Redacting<R> {
 }
 
 impl<R> Redacting<R> {
-    fn new(inner: R, scanner: &fusor_secrets::Scanner) -> Self {
+    pub(crate) fn new(inner: R, scanner: &fusor_secrets::Scanner) -> Self {
         Redacting {
             inner,
             redactor: Some(scanner.stream_without_hits()),

@@ -61,10 +61,7 @@ fn no_terminal_prints_usage() {
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("needs a terminal"), "{stderr}");
-    assert!(
-        stderr.contains("fusor -p PROMPT --land in-place"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("fusor -p PROMPT`"), "{stderr}");
     assert!(out.stdout.is_empty());
     assert!(!home.path().join(".fusor").exists(), "nothing was set up");
 }
@@ -86,7 +83,7 @@ fn no_terminal_never_asks() {
     assert_eq!(
         String::from_utf8(out.stderr).unwrap(),
         "fusor: the interactive session needs a terminal. To run one prompt without one, \
-         use `fusor -p PROMPT --land in-place` (or `--land hold`).\n"
+         use `fusor -p PROMPT`. Delegated edits are held unless you add `--land in-place`.\n"
     );
     assert!(out.stdout.is_empty());
     for name in [

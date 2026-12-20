@@ -73,7 +73,7 @@ impl Tool for Glob {
             Ignores::None,
             &ctx.home,
             &ctx.fusor_dir,
-            ctx.ignored(),
+            ctx.search_exclusions("Glob", &root).as_ref(),
             &ctx.cancel,
         )
         .into_iter()
@@ -97,7 +97,7 @@ impl Tool for Glob {
         if ctx.searches_taken_over(&root) {
             return enveloped(ctx, &hits);
         }
-        if hits.is_empty() {
+        if hits.is_empty() && !ctx.is_scout() {
             return ToolOutput::ok("No files found");
         }
         let total = hits.len();
@@ -106,11 +106,18 @@ impl Tool for Glob {
             .take(MAX_RESULTS)
             .map(|(_, p)| format!("{p}\n"))
             .collect();
-        if total > MAX_RESULTS {
-            out.push_str(&format!(
+        let note = if total > MAX_RESULTS {
+            format!(
                 "(results truncated: {MAX_RESULTS} of {total} shown; narrow the pattern or path)\n"
-            ));
+            )
+        } else {
+            String::new()
+        };
+        if let Some(book) = &ctx.evidence {
+            let source = format!("Glob {} in {}", input.pattern, root.display());
+            return book.search(ctx, source, out, note);
         }
+        out.push_str(&note);
         ToolOutput::ok(out)
     }
 }

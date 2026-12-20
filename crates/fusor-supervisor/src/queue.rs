@@ -706,7 +706,7 @@ impl Supervisor {
         }
         let (from, head) = match &t.reviewed {
             Some((from, head)) => (from.clone(), Some(head.clone())),
-            None => (t.envelope.base_sha.clone(), t.head.clone()),
+            None => (t.envelope.base_sha.clone()?, t.head.clone()),
         };
         let overridden = match &t.overridden {
             Some((attempt, cmds)) if *attempt == t.counters.attempt => cmds.clone(),
@@ -780,7 +780,7 @@ impl Supervisor {
         if !self.merge_approval(id, &e, &head, &flags).await {
             return;
         }
-        let (h, from, hd) = (self.harness.clone(), e.from.clone(), head.clone());
+        let (h, from, hd) = (self.private().harness.clone(), e.from.clone(), head.clone());
         let reviewed = match blocking(move || diff::patch_id(&h, &from, &hd)).await {
             Some(Ok(p)) => p,
             other => {
@@ -815,7 +815,7 @@ impl Supervisor {
             };
             // Steps 1 and 2.
             let (h, from, t2, hd) = (
-                self.harness.clone(),
+                self.private().harness.clone(),
                 e.from.clone(),
                 tip.clone(),
                 head.clone(),
@@ -900,7 +900,7 @@ impl Supervisor {
             };
             // Step 5.
             let merges = lock(&self.state).queue.merges.clone();
-            let (h, from) = (self.harness.clone(), e.from.clone());
+            let (h, from) = (self.private().harness.clone(), e.from.clone());
             let built = match blocking(move || built_on(&h, &merges, &from)).await {
                 Some(Ok(b)) => b,
                 other => {
@@ -935,7 +935,7 @@ impl Supervisor {
                 h.await;
             }
             let (h, r, c, t2) = (
-                self.harness.clone(),
+                self.private().harness.clone(),
                 self.integration_ref().to_owned(),
                 commit.clone(),
                 tip.clone(),
@@ -1000,7 +1000,7 @@ impl Supervisor {
         if paths.is_empty() {
             return true;
         }
-        let (h, from, hd) = (self.harness.clone(), e.from.clone(), head.clone());
+        let (h, from, hd) = (self.private().harness.clone(), e.from.clone(), head.clone());
         let changes = match blocking(move || diff::changes(&h, &from, &hd)).await {
             Some(Ok(c)) => c,
             other => {
@@ -1056,7 +1056,7 @@ impl Supervisor {
                 "task": id.to_string(),
                 "paths": paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
             }),
-            cwd: self.user.root().to_path_buf(),
+            cwd: self.private().user.root().to_path_buf(),
             reason: format!(
                 "{id}'s change touches executable config ({} paths: build scripts, CI, agent \
                  config, git metadata or a program git runs); approve it before it merges",
@@ -1251,8 +1251,8 @@ impl Supervisor {
             return Err(e);
         }
         let (h, user, t, c, b, lim) = (
-            self.harness.clone(),
-            self.user.clone(),
+            self.private().harness.clone(),
+            self.private().user.clone(),
             tip.clone(),
             commit.clone(),
             brief.clone(),
@@ -1287,7 +1287,7 @@ impl Supervisor {
             t.rebased
         };
         let name = format!("refs/fusor/capture/{}/{id}/rebased-{k}", self.session);
-        let (h, c) = (self.harness.clone(), commit.clone());
+        let (h, c) = (self.private().harness.clone(), commit.clone());
         if !matches!(blocking(move || h.pin(&name, &c)).await, Some(Ok(()))) {
             self.merge_failed(
                 id,
@@ -1325,7 +1325,7 @@ impl Supervisor {
             t.checks.clone()
         };
         let (h, b, c, br, fl, lim, sc) = (
-            self.harness.clone(),
+            self.private().harness.clone(),
             tip.clone(),
             commit.clone(),
             e.brief.clone(),
@@ -1435,7 +1435,7 @@ impl Supervisor {
             return Gated::Stop;
         }
         let (h, t, c, may) = (
-            self.harness.clone(),
+            self.private().harness.clone(),
             tip.clone(),
             commit.clone(),
             e.brief.may_edit_tests,
@@ -1464,7 +1464,7 @@ impl Supervisor {
                 &e.token,
             )
             .await;
-        let h = self.harness.clone();
+        let h = self.private().harness.clone();
         if let Some(Err(e)) = blocking(move || gc.release(&h)).await {
             tracing::warn!(error = %e, "releasing a gate commit failed");
         }
@@ -1868,8 +1868,8 @@ impl Fold {
                 }
                 JournalEntry::TaskResult { task, result } => {
                     if let Some(t) = f.tasks.get_mut(&task) {
-                        if let Some(head) = result.head_sha {
-                            t.reviewed = Some((result.base_sha, head));
+                        if let Some(pair) = result.base_sha.zip(result.head_sha) {
+                            t.reviewed = Some(pair);
                         }
                         t.flags = result.flags;
                     }
@@ -2182,7 +2182,9 @@ impl Pending<'_> {
             let from = t
                 .reviewed
                 .as_ref()
-                .map_or(t.envelope.base_sha.clone(), |r| r.0.clone());
+                .map(|r| r.0.clone())
+                .or_else(|| t.envelope.base_sha.clone())
+                .ok_or("missing merge base")?;
             let built = built_on(&h, &self.fold.merges, &from).unwrap_or_default();
             let flags = final_flags(flags, &built, &self.fold.plan, &overridden);
             let logged = self.fold.merged.contains(&id);

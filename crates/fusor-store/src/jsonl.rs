@@ -297,8 +297,14 @@ mod tests {
                 }
             ));
         };
-        refused(crate::schema::check(root, 3).unwrap_err());
-        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":4}"#);
+        assert!(matches!(
+            crate::schema::check(root, 3),
+            Err(StoreError::NewerSchema {
+                found: SCHEMA_VERSION,
+                supported: 3
+            })
+        ));
+        assert_eq!(fs::read(&marker).unwrap(), br#"{"schema":5}"#);
 
         // Copy a committed line and a torn tail. Test both paths in the
         // scanner: a readable event with new fields and an unknown variant.

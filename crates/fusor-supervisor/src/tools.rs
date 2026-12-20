@@ -339,6 +339,7 @@ impl Tool for DelegateTool {
                     "action": {"type": "string", "enum": DELEGATE_ACTIONS},
                     "step": id_schema("s", "start: the plan step"),
                     "brief": brief_schema(),
+                    "private": {"type":"boolean","description":"For a query about a proposed change, use the private integration tip. Other queries scout live."},
                     "task": id_schema("t", "status, cancel: the task"),
                     "reason": {
                         "type": "string",
@@ -365,7 +366,7 @@ impl DelegateTool {
             "Delegate",
             input,
             &DELEGATE_ACTIONS,
-            &["step", "brief", "task", "reason"],
+            &["step", "brief", "task", "reason", "private"],
         )?;
         match action {
             "start" => {
@@ -397,17 +398,26 @@ impl DelegateTool {
                         Some((why, reason.to_owned()))
                     }
                 };
-                let (text, enveloped) =
-                    sup.delegate_start(step, brief, overriding)
-                        .await
-                        .map_err(|e| {
-                            let mut o = ToolOutput::error(format!("Delegate start refused: {e}"));
-                            // A git error from the sync arrives enveloped (Ruling 69's rule).
-                            if e.contains("<untrusted-data id=") {
-                                o.untrusted = Some("error".into());
-                            }
-                            o
-                        })?;
+                let private = match m.get("private") {
+                    Some(Value::Bool(v)) => *v,
+                    Some(_) => {
+                        return Err(ToolOutput::error(
+                            "Delegate start: private must be a boolean",
+                        ));
+                    }
+                    None => false,
+                } || brief.kind == TaskKind::Edit;
+                let (text, enveloped) = sup
+                    .delegate_start(step, brief, private, overriding)
+                    .await
+                    .map_err(|e| {
+                        let mut o = ToolOutput::error(format!("Delegate start refused: {e}"));
+                        // A git error from the sync arrives enveloped (Ruling 69's rule).
+                        if e.contains("<untrusted-data id=") {
+                            o.untrusted = Some("error".into());
+                        }
+                        o
+                    })?;
                 let mut out = ToolOutput::ok(text);
                 if enveloped {
                     out.untrusted = Some("paths".into());

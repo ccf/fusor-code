@@ -10,13 +10,13 @@ use crate::{StoreError, write_atomic};
 
 /// The store root's schema and the highest record version this build can read.
 /// Each log and journal line records the minimum version its body needs.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// One migration step over the store root. `steps[v]` migrates schema `v` to `v + 1`.
 pub type Migration = fn(&Path) -> io::Result<()>;
 
 /// The production migrations, indexed by source version.
-const MIGRATIONS: &[Migration] = &[no_store_has_v0, v1_to_v2, v2_to_v3, v3_to_v4];
+const MIGRATIONS: &[Migration] = &[no_store_has_v0, v1_to_v2, v2_to_v3, v3_to_v4, v4_to_v5];
 
 /// Index 0 is never run: a new store is written at the current schema directly, so no store
 /// is at schema 0. A `store.json` that says 0 was not written by Fusor.
@@ -42,6 +42,12 @@ fn v2_to_v3(_root: &Path) -> io::Result<()> {
 /// Earlier readers infer summary turns from message counts. Refuse them
 /// before linked compactions can be written. Existing records stay as-is.
 fn v3_to_v4(_root: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Older readers require a commit for every claim and result and cannot replay
+/// scout observations. Leave their records intact.
+fn v4_to_v5(_root: &Path) -> io::Result<()> {
     Ok(())
 }
 

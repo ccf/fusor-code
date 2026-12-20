@@ -180,7 +180,7 @@ pub fn parked_line(r: &RunReport) -> Option<String> {
         .collect();
     (!ids.is_empty()).then(|| {
         format!(
-            "parked for you: {}; their task directories are kept",
+            "parked for you: {} · any private copies are kept",
             ids.join(", ")
         )
     })

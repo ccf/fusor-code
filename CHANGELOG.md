@@ -7,6 +7,10 @@ Entries are written for people who use Fusor or script against it.
 
 ### Added
 
+- A sidekick can now scout in any trusted folder, even without Git or a first
+  commit. Chat and `-p` stderr show the question, sources, checked quotes and
+  omissions. Resume shows dated results without repeating commands. Use
+  `fusor config` to check whether scouting and delegated edits are available.
 - Run `fusor init` in a trusted repository to review and save the current
   models, explicit shared effort and level in `.fusor/settings.json`. It
   preserves shared models you cannot run and updates the root `.gitignore`
@@ -24,6 +28,14 @@ Entries are written for people who use Fusor or script against it.
   they came from. A Claude Code opt-out (`includeCoAuthoredBy: false` or an empty
   attribution field) carries over once. This changes the lead's and sidekicks'
   system prompts, so the first request after upgrading writes a new cache prefix.
+
+### Changed
+
+- `fusor -p` now accepts questions without `--land`. If the sidekick makes
+  changes, omitting `--land` holds the merged work for you and exits 7.
+  Use `--land in-place` to apply it. The lead still edits your files directly.
+- Opening the session store upgrades it to schema 5 for scout observations.
+  Fusor can read earlier sessions. Older versions will refuse the upgraded store.
 
 ## [0.5.0] - 2026-12-19
 

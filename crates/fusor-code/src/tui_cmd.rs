@@ -43,7 +43,7 @@ pub fn run(mut args: RunArgs, bare: bool) -> u8 {
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         eprintln!(
             "fusor: the interactive session needs a terminal. To run one prompt without one, \
-             use `fusor -p PROMPT --land in-place` (or `--land hold`)."
+             use `fusor -p PROMPT`. Delegated edits are held unless you add `--land in-place`."
         );
         return exit::USAGE;
     }

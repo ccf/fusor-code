@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use fusor_config::{MergedSettings, ReadFs, TrustState, folder_settings_not_plain};
-use fusor_git::{GitError, UserRepo};
 use fusor_policy::PermissionMode;
 use fusor_protocol::{AgentRole, ProviderId};
 use fusor_secrets::Scanner;
@@ -33,7 +32,7 @@ pub(crate) struct Options {
     sidekick_model: Option<String>,
     /// Resolve a solo launch.
     #[arg(long, global = true)]
-    no_delegate: bool,
+    pub no_delegate: bool,
     /// Override the lead effort request.
     #[arg(long, global = true, value_enum)]
     pub effort: Option<EffortArg>,
@@ -114,24 +113,19 @@ impl Resolution {
         scanner: &Scanner,
         purpose: Purpose,
     ) -> Self {
-        // Only a trusted report may run Git discovery. Init proposes the pair
-        // that a checkout will use when delegation is available.
+        // Scouting needs a trusted folder and readable policy files. Git can
+        // affect private work, but never determines which model we resolve.
         let (trust, unavailable) = match purpose {
             Purpose::Init => (TrustState::Trusted, None),
             Purpose::Report(trust) if flags.no_delegate => (trust, None),
             Purpose::Report(TrustState::Untrusted) => {
                 (TrustState::Untrusted, Some("folder not trusted"))
             }
-            Purpose::Report(TrustState::Trusted) => {
-                let reason = match UserRepo::discover(&launch.paths.project_root) {
-                    Err(GitError::NotAWorkTree(_)) => Some("not a git repository"),
-                    Err(GitError::NoCommits(_)) => Some("no commits yet"),
-                    Err(_) => Some("cannot use this Git repository"),
-                    Ok(_) => folder_settings_not_plain(&launch.paths, fs)
-                        .map(|_| "a folder settings file is not a regular file of at most 1 MiB"),
-                };
-                (TrustState::Trusted, reason)
-            }
+            Purpose::Report(TrustState::Trusted) => (
+                TrustState::Trusted,
+                folder_settings_not_plain(&launch.paths, fs)
+                    .map(|_| "a folder settings file is not a regular file of at most 1 MiB"),
+            ),
         };
         let selection = access::with_backend(
             &launch.paths,

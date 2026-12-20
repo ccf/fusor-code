@@ -20,6 +20,7 @@ pub mod clock;
 mod compactor;
 pub mod end_run;
 pub mod events;
+mod evidence;
 pub mod flags;
 pub mod gates;
 pub mod landing;

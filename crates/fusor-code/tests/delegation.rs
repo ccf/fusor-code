@@ -531,8 +531,12 @@ fn p_no_delegate_ignores_an_unpriced_sidekick_model() {
     );
 }
 
-const OUTSIDE_GIT: &str = "fusor: not a git repository, so the lead works alone (no sidekick). \
-                           git init and a first commit turn delegation on.";
+const OUTSIDE_GIT: &str =
+    "fusor: This folder has no Git history. Your sidekick can scout and the lead can make edits.";
+const GIT_UNAVAILABLE: &str =
+    "fusor: Git is unavailable. Your sidekick can scout and the lead can make edits.";
+const SCOUT_AND_EDIT: &str =
+    "fusor: Your sidekick scouts in this folder. Edits use a private copy.";
 
 fn count_lines(stderr: &str, prefix: &str) -> usize {
     stderr.lines().filter(|l| l.starts_with(prefix)).count()
@@ -545,68 +549,201 @@ fn outside_git() -> Env {
     env
 }
 
-#[test]
-fn p_in_non_git_dir_runs_without_delegation() {
-    let env = outside_git();
-    env.script(vec![(LEAD, vec![end("hello")])]);
-    let out = run(&env, "in-place", &[]);
-    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
-    let reqs = env.requests_for(LEAD);
-    assert_eq!(reqs[0]["cache_control"]["ttl"], "5m");
-    assert_eq!(tool_names(&reqs[0]), m0_tool_names());
-    assert_eq!(system_texts(&reqs[0]), m0_system());
-    let e = stderr(&out);
-    assert_eq!(e.matches(OUTSIDE_GIT).count(), 1, "{e}");
-    let v = json_out(&out.stdout);
-    let d = v["fusor"]["delegation"].as_str().unwrap();
-    assert!(d.starts_with("off: "), "{d}");
-    assert_ne!(d, "off: --no-delegate");
+fn scouting_only(env: &Env, out: &Output, line: &str) {
+    let e = stderr(out);
+    assert!(out.status.success(), "{}", trace(env, out));
+    assert_eq!(count_lines(&e, line), 1, "{e}");
+    assert!(!e.contains("delegation off:"), "{e}");
+    assert!(!e.contains("preparing a private copy"), "{e}");
+    assert_eq!(json_out(&out.stdout)["fusor"]["delegation"], "on");
+    let req = &env.requests_for(LEAD)[0];
+    assert_eq!(req["cache_control"]["ttl"], "1h");
+    assert!(tool_names(req).contains(&"Delegate".into()));
+    assert!(!env.fusor_dir().join("repos").exists());
+    let j = journal(env);
+    assert_eq!(entries(&j, "scout_init").len(), 1);
+    assert!(entries(&j, "session_init").is_empty());
+    assert!(entries(&j, "snapshot").is_empty());
 }
 
 #[test]
-fn outside_git_the_note_is_one_line() {
-    let env = outside_git();
-    env.script(vec![(LEAD, vec![end("hello")])]);
+fn p_scouts_without_a_landing_choice_or_a_copy_with_and_without_git_history() {
+    for history in ["none", "unborn", "commit"] {
+        let env = if history == "commit" {
+            fix_repo()
+        } else {
+            outside_git()
+        };
+        if history == "unborn" {
+            env.git_cmd(&["init", "-q"]);
+        }
+        fs::write(env.repo_path().join("live.txt"), "shipment on Tuesday\n").unwrap();
+        let mut query = brief(&["live.txt"], &[], false);
+        query["kind"] = json!("query");
+        query["goal"] = json!("When is shipment?");
+        let report = json!({
+            "claimed_status":"done", "open_questions":[], "notes":"date found",
+            "findings":[
+                {"path":"t1a1e1","start_line":1,"end_line":1,"quote":"shipment on Tuesday"},
+                {"path":"t1a1e1","start_line":1,"end_line":1,"quote":"never sent"}
+            ]
+        });
+        env.script(vec![
+            (
+                LEAD,
+                vec![
+                    plan_add("p", "Read dates"),
+                    delegate("d", "s1", &query),
+                    end("waiting"),
+                    end("Tuesday"),
+                ],
+            ),
+            (
+                SIDEKICK,
+                vec![
+                    tool_call("r", "Read", json!({"file_path":"live.txt"}), cheap()).into(),
+                    tool_call("rep", "Report", report, cheap()).into(),
+                ],
+            ),
+        ]);
+        let tasks = env.home.path().join("missing/tasks");
+        let out = env
+            .fusor()
+            .env("FUSOR_TASKS_DIR", &tasks)
+            .env("FUSOR_TEST_MIN_FREE_BYTES", u64::MAX.to_string())
+            .args(["-p", "Check shipment", "--trust", "--output-format", "json"])
+            .output()
+            .unwrap();
+        scouting_only(
+            &env,
+            &out,
+            if history == "commit" {
+                SCOUT_AND_EDIT
+            } else {
+                OUTSIDE_GIT
+            },
+        );
+        assert!(!tasks.exists());
+        let request = &env.requests_for(SIDEKICK)[0];
+        let tools = tool_names(request);
+        for allowed in ["Read", "Grep", "Glob", "Bash", "ReadStored", "Report"] {
+            assert!(tools.iter().any(|t| t == allowed), "{tools:?}");
+        }
+        assert_eq!(tools.len(), 6);
+        let messages = env.requests_for(LEAD).last().unwrap()["messages"].to_string();
+        assert!(
+            messages.contains("shipment on Tuesday") && !messages.contains("never sent"),
+            "{messages}"
+        );
+        let err = stderr(&out);
+        for expected in [
+            "Scout · t1",
+            "When is shipment?",
+            "live.txt",
+            "Checked",
+            "shipment on Tuesday",
+            "dropped",
+        ] {
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
+        assert!(!err.contains("never sent"));
+        let v = json_out(&out.stdout);
+        assert_eq!(v["fusor"]["held"], json!([]));
+        assert_eq!(v["fusor"]["landed"], json!([]));
+        let side_cost = logged_cost(&env.child_dirs()[0]);
+        assert!(side_cost > Decimal::ZERO);
+        let stats = env
+            .fusor()
+            .args(["stats", "last", "--json"])
+            .output()
+            .unwrap();
+        let stats = json_out(&stats.stdout);
+        assert_eq!(stats["delegation_share"], 1.0);
+        assert_eq!(decimal(&stats["sidekick_usd"]), side_cost);
+        assert_eq!(decimal(&stats["wasted_spend_usd"]), Decimal::ZERO);
+    }
+}
+
+#[test]
+fn a_failed_private_snapshot_does_not_block_the_next_live_question() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    fs::File::create(env.repo_path().join(".gitattributes"))
+        .unwrap()
+        .set_len((1 << 20) + 1)
+        .unwrap();
+    let mut query = brief(&["a.txt"], &[], false);
+    query["kind"] = json!("query");
+    query["goal"] = json!("What is the current text?");
+    env.script(vec![
+        (
+            LEAD,
+            vec![
+                plan_add("p", "Check then fix a.txt"),
+                delegate("edit", "s1", &brief(&["a.txt"], &[CHECK], false)),
+                delegate("live", "s1", &query),
+                end("waiting"),
+                end("broken"),
+            ],
+        ),
+        (
+            SIDEKICK,
+            vec![
+                tool_call("r", "Read", json!({"file_path":"a.txt"}), cheap()).into(),
+                tool_call(
+                    "rep",
+                    "Report",
+                    json!({
+                        "claimed_status":"done","open_questions":[], "notes":"live only",
+                        "findings":[{"path":"t1a1e1","start_line":1,"end_line":1,"quote":"broken"}]
+                    }),
+                    cheap(),
+                )
+                .into(),
+            ],
+        ),
+    ]);
     let out = run(&env, "hold", &[]);
-    let e = stderr(&out);
-    assert_eq!(out.status.code(), Some(0), "{e}");
-    assert_eq!(
-        e.lines().filter(|&line| line == OUTSIDE_GIT).count(),
-        1,
-        "{e}"
+    assert!(out.status.success(), "{}", trace(&env, &out));
+    assert!(
+        tool_results(&env)
+            .iter()
+            .any(|(id, failed, note)| { id == "edit" && *failed && note.contains("snapshot") }),
+        "{}",
+        trace(&env, &out)
     );
     assert!(
-        !e.contains("rev-parse") && !e.contains("delegation off:"),
-        "{e}"
+        stderr(&out).contains("The first snapshot failed."),
+        "{}",
+        trace(&env, &out)
     );
-    let v = json_out(&out.stdout);
-    let reason = v["fusor"]["delegation"].as_str().unwrap();
-    assert!(reason.starts_with(&format!(
-        "off: {} is not inside a git work tree: ",
-        env.repo_path().display()
-    )));
-    assert!(reason.contains("rev-parse"), "{reason}");
+    assert!(stderr(&out).contains("Checked 1 finding"));
+    let j = journal(&env);
+    assert_eq!(entries(&j, "task_claimed").len(), 1);
+    assert!(entries(&j, "snapshot").is_empty());
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
 }
 
 #[test]
-fn a_repository_with_no_commit_says_how_to_turn_delegation_on() {
-    let env = outside_git();
-    env.git_cmd(&["init", "-q"]);
-    env.script(vec![(LEAD, vec![end("hello")])]);
-    let out = run(&env, "hold", &[]);
-    let e = stderr(&out);
-    assert_eq!(out.status.code(), Some(0), "{e}");
-    let note = "fusor: this repository has no commits yet, so the lead works alone (no sidekick). \
-                Make a first commit to turn delegation on.";
-    assert_eq!(e.lines().filter(|&line| line == note).count(), 1, "{e}");
-    assert!(!e.contains("delegation off:"), "{e}");
-    assert_eq!(
-        json_out(&out.stdout)["fusor"]["delegation"],
-        format!(
-            "off: {} has no commits yet; delegation needs a commit to start from",
-            env.repo_path().display()
-        )
+fn p_without_a_landing_choice_holds_delegated_edits_and_says_how_to_apply_them() {
+    let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
+    env.script(vec![
+        (LEAD, lead_delegates(&brief(&["a.txt"], &[CHECK], false))),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let out = env
+        .fusor()
+        .args(["-p", PROMPT, "--trust"])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(7), "{err}");
+    assert!(
+        err.contains("--land in-place") && err.contains("fusor land apply"),
+        "{err}"
     );
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
 }
 
 fn mkfifo(path: &Path) {
@@ -657,24 +794,17 @@ fn a_pipe_as_a_folder_settings_file_turns_delegation_off_and_nothing_hangs() {
 }
 
 #[test]
-fn a_repository_git_refuses_keeps_the_delegation_off_line() {
+fn a_repository_git_refuses_keeps_scouting() {
     let env = Env::git(&[]);
     fs::remove_file(env.repo_path().join(".git/HEAD")).unwrap();
     env.script(vec![(LEAD, vec![end("hello")])]);
     let out = run(&env, "hold", &[]);
-    let e = stderr(&out);
-    assert_eq!(out.status.code(), Some(0), "{e}");
-    assert!(
-        e.lines().any(|l| l.starts_with("fusor: delegation off: ")
-            && l.contains("rev-parse")
-            && l.contains("fatal:")),
-        "{e}"
-    );
-    assert!(!e.contains("git init"), "{e}");
+    scouting_only(&env, &out, GIT_UNAVAILABLE);
+    assert!(!stderr(&out).contains("git init"));
 }
 
 #[test]
-fn a_repository_whose_head_commit_is_missing_keeps_the_delegation_off_line() {
+fn a_repository_whose_head_commit_is_missing_keeps_scouting() {
     let env = Env::git(&[]);
     let sha = env.git_cmd(&["rev-parse", "HEAD"]);
     let sha = sha.trim();
@@ -682,41 +812,22 @@ fn a_repository_whose_head_commit_is_missing_keeps_the_delegation_off_line() {
     fs::remove_file(object.join(&sha[2..])).unwrap();
     env.script(vec![(LEAD, vec![end("hello")])]);
     let out = run(&env, "hold", &[]);
-    let e = stderr(&out);
-    assert_eq!(out.status.code(), Some(0), "{e}");
-    let reason = format!(
-        "off: {} has no commits yet; delegation needs a commit to start from",
-        env.repo_path().display()
-    );
-    assert_eq!(
-        e.lines()
-            .filter(|&l| l == format!("fusor: delegation {reason}"))
-            .count(),
-        1,
-        "{e}"
-    );
-    assert!(!e.contains("Make a first commit"), "{e}");
-    assert_eq!(json_out(&out.stdout)["fusor"]["delegation"], reason);
+    scouting_only(&env, &out, GIT_UNAVAILABLE);
+    assert!(!stderr(&out).contains("git init"));
 }
 
 #[test]
-fn a_bare_repository_keeps_the_delegation_off_line() {
+fn a_bare_repository_keeps_scouting() {
     let env = outside_git();
     env.git_cmd(&["init", "-q", "--bare"]);
     env.script(vec![(LEAD, vec![end("hello")])]);
     let out = run(&env, "hold", &[]);
-    let e = stderr(&out);
-    assert_eq!(out.status.code(), Some(0), "{e}");
-    assert!(
-        e.lines()
-            .any(|l| l.starts_with("fusor: delegation off: ") && l.contains("rev-parse")),
-        "{e}"
-    );
-    assert!(!e.contains("git init"), "{e}");
+    scouting_only(&env, &out, GIT_UNAVAILABLE);
+    assert!(!stderr(&out).contains("git init"));
 }
 
 #[test]
-fn a_folder_under_a_dangling_git_link_keeps_the_delegation_off_line() {
+fn a_folder_under_a_dangling_git_link_keeps_scouting() {
     let env = outside_git();
     std::os::unix::fs::symlink("/nonexistent/x", env.repo_path().join(".git")).unwrap();
     let sub = env.repo_path().join("sub");
@@ -729,14 +840,12 @@ fn a_folder_under_a_dangling_git_link_keeps_the_delegation_off_line() {
         .args(["--output-format", "json"])
         .output()
         .unwrap();
-    let e = stderr(&out);
-    assert_eq!(out.status.code(), Some(0), "{e}");
-    assert_eq!(count_lines(&e, "fusor: delegation off: "), 1, "{e}");
-    assert!(!e.contains("git init"), "{e}");
+    scouting_only(&env, &out, GIT_UNAVAILABLE);
+    assert!(!stderr(&out).contains("git init"));
 }
 
 #[test]
-fn every_other_reason_keeps_its_line() {
+fn an_unusable_git_directory_cannot_inject_terminal_text() {
     let env = outside_git();
     let dir = env.repo_path().join("bad\n\x1b[31m\u{202e}name");
     fs::create_dir_all(dir.join(".git")).unwrap();
@@ -757,38 +866,23 @@ fn every_other_reason_keeps_its_line() {
         .unwrap();
     let e = stderr(&out);
     assert_eq!(out.status.code(), Some(0), "{e}");
-    let v = json_out(&out.stdout);
-    let raw = v["fusor"]["delegation"].as_str().unwrap();
-    assert!(raw.contains("bad\n\x1b[31m\u{202e}name"), "{raw:?}");
-    // A line break in the reason reads as a space, so git's reason is one sentence.
-    let safe = raw.replace('\n', " ").replace(['\x1b', '\u{202e}'], "?");
-    assert!(
-        e.lines().any(|l| l == format!("fusor: delegation {safe}")),
-        "{e:?}"
-    );
-    assert_eq!(count_lines(&e, "fusor: delegation off: "), 1, "{e:?}");
+    assert_eq!(count_lines(&e, GIT_UNAVAILABLE), 1);
+    assert!(!e.contains(['\x1b', '\u{202e}']));
 }
 
 #[test]
-fn p_in_autocrlf_repo_runs_without_delegation() {
+fn p_in_autocrlf_repo_keeps_scouting() {
     let env = fix_repo();
     env.git_cmd(&["config", "core.autocrlf", "true"]);
     env.script(vec![(LEAD, vec![end("hello")])]);
     let out = run(&env, "in-place", &[]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
-    let reqs = env.requests_for(LEAD);
-    assert_eq!(tool_names(&reqs[0]), m0_tool_names());
-    assert_eq!(system_texts(&reqs[0]), m0_system());
-    let e = stderr(&out);
-    assert_eq!(e.matches("fusor: delegation off: ").count(), 1, "{e}");
-    assert!(e.contains("autocrlf"), "{e}");
-    let v = json_out(&out.stdout);
-    let d = v["fusor"]["delegation"].as_str().unwrap();
-    assert!(d.starts_with("off: ") && d.contains("autocrlf"), "{d}");
+    scouting_only(&env, &out, GIT_UNAVAILABLE);
+    assert!(stderr(&out).contains("autocrlf"));
 }
 
 #[test]
-fn p_with_tasks_dir_in_repo_exits_2() {
+fn p_with_a_misplaced_tasks_dir_scouts_without_creating_it() {
     let env = fix_repo();
     env.script(vec![(LEAD, vec![end("hello")])]);
     let out = env
@@ -797,14 +891,15 @@ fn p_with_tasks_dir_in_repo_exits_2() {
         .args(["-p", PROMPT, "--land", "in-place", "--trust"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.status.success(), "{out:?}");
     assert!(
         stderr(&out).contains("FUSOR_TASKS_DIR"),
         "{}",
         trace(&env, &out)
     );
-    assert!(env.requests().is_empty());
-    assert!(env.sessions().is_empty(), "no session is created");
+    assert!(!env.repo_path().join("tasks").exists());
+    assert!(!env.fusor_dir().join("repos").exists());
+    assert!(tool_names(&env.requests_for(LEAD)[0]).contains(&"Delegate".into()));
 }
 
 // ---- the prompt and admission ----
@@ -1506,27 +1601,22 @@ fn check_lead_tier(env: &Env, flags: &[&str], ttl: &str) -> Output {
 fn a_headless_run_without_delegation_uses_the_short_tier() {
     check_lead_tier(&fix_repo(), &["--no-delegate"], "5m");
 
-    // The repo supports delegation, but the harness copy cannot be made.
-    let env = fix_repo();
-    fs::write(env.fusor_dir().join("repos"), "blocked").unwrap();
-    check_lead_tier(&env, &[], "5m");
+    check_lead_tier(&fix_repo(), &["--sidekick-model", "none"], "5m");
 }
 
 #[test]
-fn the_recorded_cache_tier_matches_the_requests_after_a_delegation_fallback() {
+fn scouting_keeps_the_long_tier_without_storage_or_a_snapshot() {
     let env = fix_repo();
-    // A root attributes file over the 1 MiB cap fails the first snapshot after
-    // the harness copy and lead session have been created.
+    fs::write(env.fusor_dir().join("repos"), "blocked").unwrap();
+    assert!(stderr(&check_lead_tier(&env, &[], "1h")).contains("Your sidekick can scout"));
+    let env = fix_repo();
     fs::File::create(env.repo_path().join(".gitattributes"))
         .unwrap()
         .set_len((1 << 20) + 1)
         .unwrap();
-    let err = stderr(&check_lead_tier(&env, &[], "5m"));
-    assert!(err.contains("the first snapshot failed"), "{err}");
-    assert!(
-        line_starting(&err, "fusor: Sidekick ").contains("None"),
-        "{err}"
-    );
+    let err = stderr(&check_lead_tier(&env, &[], "1h"));
+    assert!(err.contains(SCOUT_AND_EDIT), "{err}");
+    assert!(!env.fusor_dir().join("repos").exists());
     assert_eq!(
         line_starting(&err, "fusor: the sidekick is "),
         "fusor: the sidekick is claude-haiku-5-5, the same-vendor fallback"
@@ -1664,13 +1754,15 @@ fn a_delegating_print_run_keeps_its_stderr_line_order() {
     assert!(out.status.success(), "{err}");
     let destination = err.find("fusor: sending code to ").unwrap();
     let sidekick = err.find("fusor: the sidekick is ").unwrap();
-    let preparing = err.find("fusor: preparing a private copy").unwrap();
-    assert!(destination < sidekick && sidekick < preparing, "{err}");
+    let scout = err.find(SCOUT_AND_EDIT).unwrap();
+    assert!(destination < sidekick && sidekick < scout, "{err}");
+    assert!(!err.contains("preparing a private copy"));
 }
 
 #[test]
-fn a_failed_delegation_start_still_says_where_code_goes() {
+fn a_misplaced_tasks_directory_still_says_where_code_goes() {
     let env = fix_repo();
+    env.script(vec![(LEAD, vec![end("done")])]);
     let out = env
         .fusor()
         .env("FUSOR_TASKS_DIR", env.repo_path().join("tasks"))
@@ -1678,7 +1770,7 @@ fn a_failed_delegation_start_still_says_where_code_goes() {
         .output()
         .unwrap();
     let err = stderr(&out);
-    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(out.status.success(), "{err}");
     assert!(err.contains("FUSOR_TASKS_DIR"), "{err}");
     assert_eq!(
         line_starting(&err, "fusor: sending code to "),
@@ -2316,7 +2408,13 @@ fn a_key_run_keeps_its_bytes() {
     query["goal"] = json!("What is the greeting?");
     let replies = [
         plan_add("p1", "Read the greeting"),
-        delegate("d1", "s1", &query),
+        tool_call(
+            "d1",
+            "Delegate",
+            json!({"action":"start","step":"s1","brief":query,"private":true}),
+            cheap(),
+        )
+        .into(),
         end("waiting"),
         end("hello"),
     ];

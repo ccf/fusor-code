@@ -1642,6 +1642,9 @@ fn delegation_prompt_states_the_nonce_rule_and_holds_no_nonce() {
             || DELEGATION_PROMPT.contains("looks like a tag")
     );
     assert!(DELEGATION_PROMPT.contains("six"));
+    assert!(DELEGATION_PROMPT.contains("Ask a scout a question you can check."));
+    assert!(DELEGATION_PROMPT.contains("private"));
+    assert!(fusor_agent::SIDEKICK_PROMPT.contains("live scout"));
     assert!(DELEGATION_PROMPT.contains("ReadDiff"));
     assert!(DELEGATION_PROMPT.contains("retracted"));
     // No 32-character lowercase hex run, which could pass for a nonce.
@@ -3141,4 +3144,100 @@ async fn interrupt_during_a_rate_limit_wait_ends_the_wait_and_the_session_goes_o
     let reqs = fake.requests();
     assert_eq!(reqs.len(), 2);
     assert_eq!(rebuild_requests(&e.store, &id).unwrap(), reqs[1..]);
+}
+
+#[tokio::test]
+async fn live_observations_and_the_scouts_command_log_are_redacted() {
+    let e = env();
+    let value = known_value();
+    fs::write(e.root.join("live.log"), format!("secret {value}\nnext\n")).unwrap();
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![
+            tool_use("file", "Read", json!({"file_path":"live.log"})),
+            tool_use(
+                "cmd",
+                "Bash",
+                json!({"command":format!("grep {value} live.log")}),
+            ),
+        ]),
+        end("done"),
+    ]));
+    let scanner = known_scanner();
+    // Only free-form strings are redacted. A field name shared with a known
+    // value must not prevent the session from recording a valid event.
+    scanner.learn("TEST_NAME", "duration_ms");
+    let mut d = deps(&e, &fake, bypass(&e));
+    d.scanner = Some(scanner.clone());
+    d.provider = Arc::new(ScanningProvider {
+        inner: fake.clone(),
+        scanner,
+    });
+    let book = Arc::new(fusor_tools::EvidenceBook::new("t1a1".into(), 1 << 20, 10));
+    d.tools = ToolRegistry::scout(book.clone());
+    let mut s = Session::new(d, cfg()).unwrap();
+    // An invented secret in the conversation still triggers the request backstop.
+    assert_eq!(
+        s.run("go".into(), go()).await,
+        TurnOutcome::Failed {
+            class: fusor_protocol::ErrorClass::Invalid
+        }
+    );
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(
+        book.text("t1a1e1").unwrap(),
+        format!("secret {MARKER}\nnext\n")
+    );
+    assert_eq!(book.text("t1a1e2").unwrap(), format!("secret {MARKER}\n"));
+    assert!(files_holding(&e.base.join("fusor"), &value).is_empty());
+}
+
+#[tokio::test]
+async fn a_scout_search_skips_paths_that_need_another_permission() {
+    let e = env();
+    for file in ["readable", "denied", "private"] {
+        fs::write(e.root.join(file), format!("match {file}\n")).unwrap();
+    }
+    let mut policy = bypass(&e);
+    let rule = |name: &str| {
+        fusor_policy::parse_rule(
+            &format!("Read(./{name})"),
+            fusor_config::RuleOrigin {
+                scope: Scope::User,
+                base_dir: e.root.clone(),
+            },
+        )
+        .unwrap()
+    };
+    policy.deny.push(rule("denied"));
+    policy.ask.push(rule("private"));
+    let fake = Arc::new(FakeProvider::new(vec![
+        calls(vec![
+            tool_use("paths", "Glob", json!({"pattern":"*"})),
+            tool_use(
+                "lines",
+                "Grep",
+                json!({"pattern":"match", "output_mode":"content"}),
+            ),
+        ]),
+        end("done"),
+    ]));
+    let mut d = deps(&e, &fake, policy);
+    let book = Arc::new(fusor_tools::EvidenceBook::new("t1a1".into(), 1 << 20, 10));
+    d.tools = ToolRegistry::scout(book.clone());
+    let mut s = Session::new(d, cfg()).unwrap();
+    assert_eq!(s.run("go".into(), go()).await, completed("done"));
+    for id in ["t1a1e1", "t1a1e2"] {
+        let body = book.text(id).unwrap();
+        assert!(body.contains("/readable"), "{body}");
+        assert!(!body.contains("/denied"), "{body}");
+        assert!(
+            !body.contains("/private\n") && !body.contains("/private:"),
+            "{body}"
+        );
+    }
+    assert!(
+        book.observations()
+            .iter()
+            .all(|o| o.summary().contains("permission"))
+    );
 }

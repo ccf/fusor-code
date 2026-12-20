@@ -32,7 +32,7 @@ fn spend_cap_body() -> Value {
 }
 
 #[test]
-fn p_without_land_flag_exits_2() {
+fn p_without_land_flag_answers_a_question() {
     let env = Env::new();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
     let out = env
@@ -40,12 +40,9 @@ fn p_without_land_flag_exits_2() {
         .args(["-p", "say hello", "--trust"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim(),
-        "fusor: -p needs --land in-place or --land hold, or --no-delegate"
-    );
-    assert!(env.requests().is_empty());
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"hello\n");
+    assert_eq!(env.requests().len(), 1);
 }
 
 #[test]
@@ -1497,13 +1494,11 @@ fn no_delegate_lead_is_denied_fusorignored_reads() {
 }
 
 #[test]
-fn fallback_lead_is_denied_fusorignored_reads() {
-    // M0's fixture: an empty `.git`, so no repo is found and delegation falls back
-    // (Ruling 77); the project root's `.fusorignore` is read all the same.
+fn a_lead_with_scouting_only_is_denied_fusorignored_reads() {
     let env = Env::new();
     write_listed(&env.repo_path());
     let stderr = lead_reads_are_denied(&env, &["--trust"]);
-    assert!(stderr.contains("delegation off"), "{stderr}");
+    assert!(stderr.contains("Your sidekick can scout"), "{stderr}");
 }
 
 #[test]
@@ -1535,8 +1530,7 @@ fn default_and_opusplan_still_fall_back() {
 
 #[test]
 fn p_model_with_unbuilt_provider_exits_2() {
-    // Anthropic, OpenAI and OpenRouter are built; a local model is not. A sidekick is chosen
-    // only in a git repository, where the run may delegate.
+    // Anthropic, OpenAI and OpenRouter are built; a local model is not.
     let model = "local:llama-3";
     for flag in ["--model", "--sidekick-model"] {
         let env = Env::git(&[]);
@@ -2234,9 +2228,7 @@ fn the_1m_flag_survives_a_provider_prefix() {
 }
 
 #[test]
-fn p_outside_a_repo_needs_no_sidekick_key() {
-    // M0's fixture is no git repo, so the run cannot delegate: the sidekick's provider is
-    // neither named nor needs its key.
+fn p_outside_a_repo_still_checks_the_sidekick_key() {
     let env = Env::new();
     env.respond(end_turn("hello", usage(10, 0, 0, 5)));
     let out = env
@@ -2245,11 +2237,9 @@ fn p_outside_a_repo_needs_no_sidekick_key() {
         .args(["--trust", "--sidekick-model", "openai:gpt-6-luna"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(
-        line_starting(&stderr_of(&out), "fusor: sending code to "),
-        "fusor: sending code to anthropic (lead claude-opus-5-5)"
-    );
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(stderr_of(&out).contains("OPENAI_API_KEY"));
+    assert!(env.requests().is_empty() && env.sessions().is_empty());
 }
 
 #[test]

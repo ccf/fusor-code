@@ -105,10 +105,10 @@ pub struct SupervisorDeps {
     /// The lead's session, created in the store before the lead's `Session`; a clone of the
     /// `CreatedSession` the lead's `Session` is built with.
     pub lead: CreatedSession,
-    /// The harness repo for the user's repo. Its first creation is slow: print
-    /// [`PREPARING_COPY`] before `HarnessRepo::open_or_create`.
-    pub harness: Arc<HarnessRepo>,
-    pub user: UserRepo,
+    /// Supply an open copy for recovery or eager setup. Normally created on first use.
+    pub harness: Option<Arc<HarnessRepo>>,
+    /// A discovered repository may be used later for edits or private queries.
+    pub user: Option<UserRepo>,
     pub paths: ConfigPaths,
     /// A provider per `ProviderId`: each sidekick gets its model's.
     pub providers: Providers,
@@ -164,7 +164,7 @@ pub enum SupervisorError {
     UpFrontApprovalAttended,
     /// The tasks root is misplaced or cannot be created (Ruling 76).
     TasksDir(TasksDirError),
-    /// The first snapshot failed: `-p` falls back to no delegation (Ruling 77).
+    /// A private copy requires a successful first snapshot (Ruling 77).
     Snapshot(CaptureError),
     Io(io::Error),
     Git(GitError),
@@ -237,7 +237,7 @@ pub(crate) struct State {
     reminded: Option<Vec<TaskId>>,
     pub stopped: Option<String>,
     /// The last snapshot applied to the tip, and its tree.
-    pub(crate) synced: (GitSha, GitSha),
+    pub(crate) synced: Option<(GitSha, GitSha)>,
     /// Path sets already noted as conflicting (Ruling 86).
     noted_conflicts: HashSet<Vec<PathBuf>>,
     /// Takeovers per kind, for the circuit breaker (Task 15 counts them).
@@ -287,18 +287,26 @@ pub struct TaskRow {
     pub paused: Option<ErrorClass>,
 }
 
+/// Resources used exclusively by tasks pinned to a commit. Published together
+/// after the first snapshot and its journal entry have succeeded.
+pub(crate) struct PrivateCopy {
+    pub harness: Arc<HarnessRepo>,
+    pub user: UserRepo,
+    pub root: TasksRoot,
+    pub session_dir: PathBuf,
+    pub checkouts: Arc<dyn CheckoutFactory>,
+}
+
 /// The supervisor of one lead session.
 pub struct Supervisor {
     pub(crate) store: Arc<SessionStore>,
     pub(crate) lead: CreatedSession,
     /// The lead session's id, as harness refs and marks name it.
     pub(crate) session: String,
-    pub(crate) harness: Arc<HarnessRepo>,
-    pub(crate) user: UserRepo,
-    /// The config paths, with `tasks_dir` the canonical tasks root.
+    private: tokio::sync::OnceCell<PrivateCopy>,
+    repository: Option<UserRepo>,
+    land: LandMode,
     pub(crate) paths: ConfigPaths,
-    pub(crate) root: TasksRoot,
-    pub(crate) session_dir: PathBuf,
     /// Take this lock after state, never across an await.
     pub(crate) providers: Mutex<Providers>,
     pub(crate) prices: PriceTable,
@@ -313,7 +321,7 @@ pub struct Supervisor {
     /// Held by the one policy rebuild running.
     pub(crate) rebuilding: tokio::sync::Mutex<()>,
     pub(crate) exec: Arc<dyn Exec>,
-    pub(crate) checkouts: Arc<dyn CheckoutFactory>,
+    checkout_factory: Option<Arc<dyn CheckoutFactory>>,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) limits: Limits,
     pub(crate) attribution: Attribution,
@@ -480,60 +488,37 @@ impl Supervisor {
         deps.providers
             .get(deps.sidekick.model.provider)
             .map_err(SupervisorError::Provider)?;
-        let canonical = deps
-            .paths
-            .check_tasks_dir(deps.user.root())
-            .map_err(SupervisorError::TasksDir)?;
-        let root = TasksRoot::open(&canonical).map_err(SupervisorError::Io)?;
-        // Whether task processes can have cgroups here, probed once at start (Ruling S26).
-        // Without them every scan keeps plan 1's rule; the reason is recorded.
-        let probe = blocking(fusor_tools::cgroup::session).await;
-        match probe {
-            Some(Ok(cg)) => {
-                tracing::info!(cgroup = %cg.dir().display(), "task processes get cgroups")
-            }
-            Some(Err(reason)) => tracing::warn!(
-                %reason,
-                "task processes get no cgroup; leftover processes are found by their marks"
-            ),
-            None => tracing::warn!("the cgroup probe panicked; task processes get no cgroup"),
-        }
         let session = deps.lead.id().to_string();
-        let session_dir = root.path().join(&session);
-        if !session_dir.is_dir() {
-            create_private_dir(&root, root.path(), &session).map_err(SupervisorError::Io)?;
+        let integration_ref = format!("refs/fusor/integration/{session}");
+        let harness = deps.harness;
+        let restoring_copy = journal.is_some_and(|j| {
+            j.iter()
+                .any(|r| crate::landing::needs_private_copy(&r.entry))
+        });
+        if let Some(j) = journal {
+            let valid = j.iter().any(|r| match &r.entry {
+                JournalEntry::SessionInit { repo, .. } => {
+                    restoring_copy
+                        && (repo == &deps.paths.project_root
+                            || std::fs::canonicalize(&deps.paths.project_root)
+                                .is_ok_and(|path| path == *repo))
+                }
+                JournalEntry::ScoutInit { root, .. } => {
+                    !restoring_copy && root == &deps.paths.project_root
+                }
+                _ => false,
+            });
+            if !valid {
+                return Err(SupervisorError::Resume(
+                    "the journal has no session start for this folder".into(),
+                ));
+            }
         }
-        let (integration_ref, branch, base, tree) = if let Some(records) = journal {
-            resume::original(&deps, records)?
-        } else {
-            let lock_held = LandingLock::acquire(&deps.paths.fusor_dir, &deps.user, || {})
-                .await
-                .map_err(SupervisorError::Io)?;
-            let (h, user) = (deps.harness.clone(), deps.user.clone());
-            let caps = deps.limits.capture;
-            let to_ref = format!("refs/fusor/snapshot/{session}/1");
-            let ignore = deps.fusorignore.clone();
-            let snap = blocking(move || {
-                let s = snapshot::take(&h, &user, &lock_held, &to_ref, caps, &ignore);
-                drop(lock_held);
-                s
-            })
-            .await
-            .ok_or_else(|| SupervisorError::Io(io::Error::other("the snapshot task panicked")))?
-            .map_err(SupervisorError::Snapshot)?;
-            let integration_ref = format!("refs/fusor/integration/{session}");
-            deps.harness
-                .update_ref(&integration_ref, &snap.commit, None)
-                .map_err(SupervisorError::Git)?;
-            let branch = deps.user.branch().map_err(SupervisorError::Git)?;
-            (integration_ref, branch, snap.commit, snap.tree)
-        };
-        // The baseline is built here, from the files as they are now, not from the policy
-        // handed in, which an edit while start waited for the lock and the snapshot may have
-        // made stale; later checks compare against these hashes (Ruling 87).
+        // Start the lead and live tasks against one stable set of policy files.
+        // Later checks compare against these hashes (Ruling 87).
         let (base_policy, policy_hashes) = crate::approvals::stable_policy(
             &deps.paths,
-            deps.user.root(),
+            &deps.paths.project_root,
             deps.settings_flag.as_deref(),
             &deps.reload_policy,
             &deps.base_policy,
@@ -544,69 +529,34 @@ impl Supervisor {
         if base_policy != deps.base_policy {
             deps.lead_overlay.set_base(Some(base_policy.clone()));
         }
-        if journal.is_none() {
-            let init = JournalEntry::SessionInit {
-                repo: deps.user.root().to_path_buf(),
-                harness_repo: deps.harness.path().to_path_buf(),
-                integration_ref: integration_ref.clone(),
-                base: base.clone(),
-                branch: branch.clone(),
-                attended: deps.attended,
-                land: deps.land,
-                approve_exec_config: deps.approve_exec_config,
+        if journal.is_none() && harness.is_none() {
+            let init = JournalEntry::ScoutInit {
+                root: deps.paths.project_root.clone(),
                 policy_hashes: policy_hashes.clone(),
             };
             deps.store
                 .journal_append(deps.lead.lock(), &init)
                 .map_err(|e| SupervisorError::Journal(e.to_string()))?;
         }
-        let mut paths = deps.paths.clone();
-        paths.tasks_dir = root.path().to_path_buf();
-        // The lead's git in a task directory needs a person, whatever its own policy set
-        // (Ruling 79).
-        deps.lead_overlay
-            .set_tasks_dir(Some(root.path().to_path_buf()));
-        // That stripping honours keepRemoteCredentials, as for gate children (review D2).
         deps.lead_overlay
             .set_keep_remote_credentials(deps.sidekick.keep_remote);
-        // Every reader is denied what `.fusorignore` lists (Ruling S13): the lead keeps the
-        // matcher its caller set, and one over this tasks root is set when there is none.
-        // Sidekicks share the lead's, so a refresh at a snapshot reaches every reader.
+        // Keep the protections on existing task paths from the very first lead call.
+        // Validate without creating the directory or requiring a usable copy.
+        if let Ok(root) = deps.paths.preview_tasks_dir(&deps.paths.project_root) {
+            deps.lead_overlay.set_tasks_dir(Some(root));
+        }
         if deps.lead_overlay.ignored().is_none() {
             deps.lead_overlay.set_ignored(Some(Arc::new(
-                IgnoreMatcher::new(deps.fusorignore.clone()).with_tasks_root(root.path()),
+                IgnoreMatcher::new(deps.fusorignore.clone()).with_tasks_root(&deps.paths.tasks_dir),
             )));
         }
-        let checkouts = deps.checkouts.clone().unwrap_or_else(|| {
-            Arc::new(
-                BorrowerFactory::new(deps.harness.clone(), &root)
-                    .with_ignore(deps.fusorignore.clone()),
-            ) as Arc<dyn CheckoutFactory>
-        });
-        let landing_ctx = crate::landing::Ctx {
-            h: deps.harness.clone(),
-            user: deps.user.clone(),
-            fusor_dir: deps.paths.fusor_dir.clone(),
-            session: session.clone(),
-            tag: deps.lead.id().tag(),
-            integration_ref: integration_ref.clone(),
-            branch: branch.clone(),
-            caps: deps.limits.capture,
-            approve_exec_config: deps.approve_exec_config,
-            land: deps.land,
-            nonces: deps.nonces.clone(),
-            base: base.clone(),
-            cap: result_cap(),
-            fusorignore: deps.fusorignore.clone(),
-        };
         let sup = Arc::new_cyclic(|weak| Supervisor {
             store: deps.store,
             session,
-            harness: deps.harness,
-            user: deps.user,
-            paths,
-            root,
-            session_dir,
+            private: tokio::sync::OnceCell::new(),
+            repository: deps.user,
+            land: deps.land,
+            paths: deps.paths,
             // Every sidekick request is scanned, whoever built the provider: one that still
             // holds a known value is refused, never sent (Ruling S10). Headless has wrapped
             // them already; a second scan costs a pass over the request.
@@ -628,7 +578,7 @@ impl Supervisor {
             reviewer: deps.reviewer,
             rebuilding: tokio::sync::Mutex::new(()),
             exec: deps.exec,
-            checkouts,
+            checkout_factory: deps.checkouts,
             clock: deps.clock,
             limits: deps.limits,
             attribution: deps.attribution,
@@ -658,7 +608,7 @@ impl Supervisor {
                 human: Vec::new(),
                 reminded: None,
                 stopped: None,
-                synced: (base, tree),
+                synced: None,
                 noted_conflicts: HashSet::new(),
                 takeovers: BTreeMap::new(),
                 policy_hashes,
@@ -688,7 +638,7 @@ impl Supervisor {
             before_takeover_result: Mutex::new(None),
             merge_wait: Mutex::new(crate::queue::MERGE_WAIT),
             worker_fault: Mutex::new(None),
-            landings: crate::landing::Landings::live(weak.clone(), landing_ctx),
+            landings: crate::landing::Landings::live(weak.clone()),
             end_lock: tokio::sync::Mutex::new(()),
             after_final_gates: Mutex::new(None),
             reap_hook: Mutex::new(None),
@@ -698,6 +648,11 @@ impl Supervisor {
             after_limit_wait: Mutex::new(None),
             lead: deps.lead,
         });
+        if (restoring_copy && !sup.private_unavailable())
+            || (journal.is_none() && harness.is_some())
+        {
+            sup.prepare_copy(harness, journal).await?;
+        }
         if let Some(records) = journal {
             sup.restore(records)?;
         }
@@ -713,6 +668,146 @@ impl Supervisor {
         });
         let inbox: Arc<dyn Inbox> = Arc::new(LeadInbox(sup.clone()));
         Ok((sup, inbox))
+    }
+
+    /// No new private work can be attempted for this launch. Earlier private
+    /// tasks remain on record, without reopening or touching their checkouts.
+    pub fn private_unavailable(&self) -> bool {
+        self.repository.is_none()
+    }
+
+    /// Only commit-backed tasks reach the checkout, gate and integration paths.
+    pub(crate) fn private(&self) -> &PrivateCopy {
+        self.private.get().expect("a private task was admitted")
+    }
+
+    async fn prepare_copy(
+        &self,
+        harness: Option<Arc<HarnessRepo>>,
+        journal: Option<&[JournalRecord]>,
+    ) -> Result<&PrivateCopy, SupervisorError> {
+        self.private
+            .get_or_try_init(|| async {
+                let user = self.repository.clone().ok_or_else(|| {
+                    SupervisorError::Git(GitError::Refused(
+                        "no usable Git history in this folder".into(),
+                    ))
+                })?;
+                let canonical = self
+                    .paths
+                    .check_tasks_dir(user.root())
+                    .map_err(SupervisorError::TasksDir)?;
+                let root = TasksRoot::open(&canonical).map_err(SupervisorError::Io)?;
+                // Whether task processes can have cgroups here, probed once at start (Ruling S26).
+                // Without them every scan keeps plan 1's rule; the reason is recorded.
+                let probe = blocking(fusor_tools::cgroup::session).await;
+                match probe {
+                    Some(Ok(cg)) => {
+                        tracing::info!(cgroup = %cg.dir().display(), "task processes get cgroups")
+                    }
+                    Some(Err(reason)) => tracing::warn!(
+                        %reason,
+                        "task processes get no cgroup; leftover processes are found by their marks"
+                    ),
+                    None => {
+                        tracing::warn!("the cgroup probe panicked; task processes get no cgroup")
+                    }
+                }
+                let session_dir = root.path().join(&self.session);
+                if !session_dir.is_dir() {
+                    create_private_dir(&root, root.path(), &self.session)
+                        .map_err(SupervisorError::Io)?;
+                }
+                let harness = match harness {
+                    Some(h) => h,
+                    None => {
+                        let (dir, repo) = (self.paths.fusor_dir.clone(), user.clone());
+                        let h = blocking(move || HarnessRepo::open_or_create(&dir, &repo))
+                            .await
+                            .ok_or_else(|| {
+                                SupervisorError::Io(io::Error::other(
+                                    "opening the private copy panicked",
+                                ))
+                            })?
+                            .map_err(SupervisorError::Git)?;
+                        Arc::new(h)
+                    }
+                };
+                let (branch, base, tree) = if let Some(records) = journal {
+                    let (name, branch, base, tree) = resume::original(&harness, records)?;
+                    if name != self.integration_ref {
+                        return Err(SupervisorError::Resume("wrong integration branch".into()));
+                    }
+                    (branch, base, tree)
+                } else {
+                    let held = LandingLock::acquire(&self.paths.fusor_dir, &user, || {})
+                        .await
+                        .map_err(SupervisorError::Io)?;
+                    let (h, u) = (harness.clone(), user.clone());
+                    let caps = self.limits.capture;
+                    let to_ref = format!("refs/fusor/snapshot/{}/1", self.session);
+                    let ignore = self.fusorignore.clone();
+                    let snap =
+                        blocking(move || snapshot::take(&h, &u, &held, &to_ref, caps, &ignore))
+                            .await
+                            .ok_or_else(|| {
+                                SupervisorError::Io(io::Error::other("the snapshot task panicked"))
+                            })?
+                            .map_err(SupervisorError::Snapshot)?;
+                    let branch = user.branch().map_err(SupervisorError::Git)?;
+                    harness
+                        .update_ref(&self.integration_ref, &snap.commit, None)
+                        .map_err(SupervisorError::Git)?;
+                    let mut st = lock(&self.state);
+                    let init = JournalEntry::SessionInit {
+                        repo: user.root().to_path_buf(),
+                        harness_repo: harness.path().to_path_buf(),
+                        integration_ref: self.integration_ref.clone(),
+                        base: snap.commit.clone(),
+                        branch: branch.clone(),
+                        attended: self.attended,
+                        land: self.land,
+                        approve_exec_config: self.approve_exec_config,
+                        policy_hashes: st.policy_hashes.clone(),
+                    };
+                    self.append(&mut st, &init)
+                        .map_err(|e| SupervisorError::Journal(e.message()))?;
+                    (branch, snap.commit, snap.tree)
+                };
+                let checkouts = self.checkout_factory.clone().unwrap_or_else(|| {
+                    Arc::new(
+                        BorrowerFactory::new(harness.clone(), &root)
+                            .with_ignore(self.fusorignore.clone()),
+                    )
+                });
+                self.lead_overlay
+                    .set_tasks_dir(Some(root.path().to_path_buf()));
+                self.landings.attach(crate::landing::Ctx {
+                    h: harness.clone(),
+                    user: user.clone(),
+                    fusor_dir: self.paths.fusor_dir.clone(),
+                    session: self.session.clone(),
+                    tag: self.lead.id().tag(),
+                    integration_ref: self.integration_ref.clone(),
+                    branch,
+                    caps: self.limits.capture,
+                    approve_exec_config: self.approve_exec_config,
+                    land: self.land,
+                    nonces: self.nonces.clone(),
+                    base: base.clone(),
+                    cap: result_cap(),
+                    fusorignore: self.fusorignore.clone(),
+                });
+                lock(&self.state).synced = Some((base, tree));
+                Ok(PrivateCopy {
+                    harness,
+                    user,
+                    root,
+                    session_dir,
+                    checkouts,
+                })
+            })
+            .await
     }
 
     /// The lead's harness tools, in order: `Plan`, `Delegate`, `TaskReview`, `ReadDiff` and
@@ -733,19 +828,21 @@ impl Supervisor {
         &self.session
     }
 
-    /// The integration ref, `refs/fusor/integration/<session>`.
+    /// The name reserved for the integration ref if the session uses a copy.
     pub fn integration_ref(&self) -> &str {
         &self.integration_ref
     }
 
-    /// The canonical tasks root.
+    /// The configured tasks root, canonical once a private copy exists.
     pub fn tasks_root(&self) -> &Path {
-        self.root.path()
+        self.private
+            .get()
+            .map_or(&self.paths.tasks_dir, |p| p.root.path())
     }
 
     /// `<tasks root>/<session>/<task>`.
     pub fn task_dir(&self, task: TaskId) -> PathBuf {
-        self.session_dir.join(task.to_string())
+        self.tasks_root().join(&self.session).join(task.to_string())
     }
 
     /// The policy for admitting a new task: `Policy::for_worker` over the lead's base
@@ -755,15 +852,23 @@ impl Supervisor {
         task: TaskId,
         caps: &fusor_protocol::task::Capabilities,
     ) -> Result<Policy, fusor_policy::CapabilityRuleError> {
-        let dir = self.task_dir(task);
-        Policy::for_worker(
-            &lock(&self.base_policy),
-            &dir,
-            &dir.join("work"),
-            &self.paths,
-            self.user.root(),
-            caps,
-        )
+        self.private_policy(&lock(&self.base_policy), &self.task_dir(task), caps)
+    }
+
+    fn private_policy(
+        &self,
+        base: &Policy,
+        dir: &Path,
+        caps: &fusor_protocol::task::Capabilities,
+    ) -> Result<Policy, fusor_policy::CapabilityRuleError> {
+        // Keep the opened root protected even if the configured alias moves.
+        let mut paths = self.paths.clone();
+        paths.tasks_dir = self.tasks_root().to_owned();
+        let root = self
+            .repository
+            .as_ref()
+            .map_or(paths.project_root.as_path(), UserRepo::root);
+        Policy::for_worker(base, dir, &dir.join("work"), &paths, root, caps)
     }
 
     /// The state a parked or waiting task returns to (`Cx.saved`), for tests.
@@ -910,6 +1015,26 @@ impl Supervisor {
         Some(o.apply(&lock(&self.base_policy), Some(task)))
     }
 
+    /// Copy all of the lead's current settings. A scout has no worker roots.
+    /// The session intersects this policy with its plan-mode copy on every call.
+    pub(crate) fn scout_policy(&self, base: &Policy, brief: &TaskBrief) -> Result<Policy, String> {
+        let mut policy = self.lead_overlay.apply(base, None);
+        policy.worker = None;
+        let origin = fusor_config::RuleOrigin {
+            scope: fusor_config::Scope::Flag,
+            base_dir: policy.project_root.clone(),
+        };
+        for deny in &brief.capabilities.deny {
+            policy
+                .deny
+                .push(fusor_policy::parse_rule(deny, origin.clone()).map_err(|e| e.to_string())?);
+        }
+        policy
+            .allow
+            .push(fusor_policy::parse_rule("Report", origin).map_err(|e| e.to_string())?);
+        Ok(policy)
+    }
+
     /// A claimed task's sidekick policy, both at session start and on reload.
     pub(crate) fn worker_policy_on(
         &self,
@@ -921,15 +1046,12 @@ impl Supervisor {
         if t.session_live && *lock(&self.worker_fault) == Some(task) {
             return Err("test: the policy cannot be built".into());
         }
-        let mut policy = Policy::for_worker(
-            base,
-            &t.dir,
-            &t.dir.join("work"),
-            &self.paths,
-            self.user.root(),
-            &t.brief.capabilities,
-        )
-        .map_err(|e| e.to_string())?;
+        if t.scout() {
+            return self.scout_policy(base, &t.brief);
+        }
+        let mut policy = self
+            .private_policy(base, &t.dir, &t.brief.capabilities)
+            .map_err(|e| e.to_string())?;
         policy.mode = t.mode;
         Ok(policy)
     }
@@ -1137,6 +1259,9 @@ impl Supervisor {
             },
         };
         self.append(st, &e).map_err(MoveError::Stopped)?;
+        if matches!(s.to, TaskState::Cancelled | TaskState::Abandoned) && st.tasks[&task].scout() {
+            self.withdraw_scout(st, task).map_err(MoveError::Stopped)?;
+        }
         st.parked_reasons.remove(&task);
         let t = st.tasks.get_mut(&task).ok_or(MoveError::NoTask)?;
         t.state = s.to;
@@ -1255,6 +1380,7 @@ impl Supervisor {
         self: &Arc<Self>,
         step: StepId,
         brief: TaskBrief,
+        private: bool,
         overriding: Option<(String, String)>,
     ) -> Result<(String, bool), String> {
         {
@@ -1265,8 +1391,10 @@ impl Supervisor {
             self.plan_refusal(&st)?;
             Self::step_free(&st, step)?;
         }
-        self.admit_brief(step, &brief).await.map_err(|r| r.0)?;
-        let note = self.snapshot_and_sync().await?;
+        self.admit_for(step, &brief, private)
+            .await
+            .map_err(|r| r.0)?;
+        let (note, tip) = self.task_base(private).await?;
         let budget = Budget {
             usd_cents: brief
                 .budget
@@ -1276,7 +1404,6 @@ impl Supervisor {
         };
         let mut brief = brief;
         brief.budget = budget;
-        let tip = self.tip()?;
         let id = {
             let mut st = lock(&self.state);
             // Again under the claim's lock: another start may have claimed the step while
@@ -1333,9 +1460,44 @@ impl Supervisor {
         enveloped
     }
 
+    /// Live observations never take a snapshot or consult a Git ref.
+    pub(crate) async fn task_base(
+        &self,
+        private: bool,
+    ) -> Result<(Option<Vec<PathBuf>>, Option<GitSha>), String> {
+        if !private {
+            return Ok((None, None));
+        }
+        let note = if self.private.initialized() {
+            self.snapshot_and_sync().await.inspect_err(|_| {
+                self.copy_unavailable("The private copy could not sync with this folder.");
+            })?
+        } else {
+            // This first snapshot already captures the working tree. Do not walk it twice.
+            self.prepare_copy(None, None).await.map_err(|e| {
+                let why = match e {
+                    SupervisorError::Snapshot(_) => "The first snapshot failed.",
+                    SupervisorError::TasksDir(_) => "The tasks directory is unavailable.",
+                    _ => "Fusor could not prepare a private copy.",
+                };
+                self.copy_unavailable(why);
+                self.wrapped_error(
+                    &format!("{why} Ask a live question or make the edits yourself"),
+                    &e.to_string(),
+                )
+            })?;
+            self.ensure_policy().await?;
+            None
+        };
+        Ok((note, Some(self.tip()?)))
+    }
+
     /// The integration tip, which new tasks start from.
     pub(crate) fn tip(&self) -> Result<GitSha, String> {
-        self.harness
+        self.private
+            .get()
+            .ok_or("there is no private copy")?
+            .harness
             .resolve(&self.integration_ref)
             .ok()
             .flatten()
@@ -1351,7 +1513,7 @@ impl Supervisor {
         st: &mut State,
         step: StepId,
         brief: TaskBrief,
-        tip: GitSha,
+        tip: Option<GitSha>,
         share: Option<Decimal>,
     ) -> Result<TaskId, String> {
         self.plan_refusal(st)?;
@@ -1453,6 +1615,9 @@ impl Supervisor {
                 generation: 0,
                 delivered: false,
                 checked: None,
+                evidence: None,
+                observations: Vec::new(),
+                finding_count: 0,
                 asks_pending: 0,
                 denials: Default::default(),
                 user_channel: false,
@@ -1474,9 +1639,19 @@ impl Supervisor {
         );
     }
 
-    /// Creates claimed task `id`'s directory and starts its driver.
+    pub(crate) fn is_scout(&self, id: TaskId) -> bool {
+        lock(&self.state).tasks.get(&id).is_some_and(Task::scout)
+    }
+
+    /// Start the driver, creating a task directory only for commit-backed work.
     pub(crate) fn launch(self: &Arc<Self>, id: TaskId) -> Result<(), String> {
-        if let Err(e) = create_private_dir(&self.root, &self.session_dir, &id.to_string()) {
+        if !self.is_scout(id)
+            && let Err(e) = create_private_dir(
+                &self.private().root,
+                &self.private().session_dir,
+                &id.to_string(),
+            )
+        {
             {
                 let mut st = lock(&self.state);
                 let _ = self.move_locked(&mut st, id, Event::Cancel);
@@ -1549,7 +1724,7 @@ impl Supervisor {
     /// The pre-delegation snapshot and sync (Rulings 33, 85 and 86): `Ok(Some(paths))` when a
     /// `-p` sync conflicted on paths not noted before.
     pub(crate) async fn snapshot_and_sync(&self) -> Result<Option<Vec<PathBuf>>, String> {
-        let held = LandingLock::acquire(&self.paths.fusor_dir, &self.user, || {})
+        let held = LandingLock::acquire(&self.paths.fusor_dir, &self.private().user, || {})
             .await
             .map_err(|e| format!("the landing lock cannot be taken: {e}"))?;
         let n = {
@@ -1559,7 +1734,11 @@ impl Supervisor {
             n
         };
         let to_ref = format!("refs/fusor/snapshot/{}/{n}", self.session);
-        let (h, user, caps) = (self.harness.clone(), self.user.clone(), self.limits.capture);
+        let (h, user, caps) = (
+            self.private().harness.clone(),
+            self.private().user.clone(),
+            self.limits.capture,
+        );
         let ignore = self.fusorignore.clone();
         let (snap, held) = blocking(move || {
             let s = snapshot::take(&h, &user, &held, &to_ref, caps, &ignore);
@@ -1574,7 +1753,10 @@ impl Supervisor {
                 &e.to_string(),
             )
         })?;
-        let (synced_commit, synced_tree) = lock(&self.state).synced.clone();
+        let (synced_commit, synced_tree) = lock(&self.state)
+            .synced
+            .clone()
+            .ok_or("the copy has no snapshot")?;
         if snap.tree == synced_tree {
             self.journal(&JournalEntry::Snapshot {
                 commit: snap.commit,
@@ -1585,7 +1767,7 @@ impl Supervisor {
             drop(held);
             return Ok(None);
         }
-        let h = self.harness.clone();
+        let h = self.private().harness.clone();
         let tip = h
             .resolve(&self.integration_ref)
             .ok()
@@ -1614,7 +1796,7 @@ impl Supervisor {
                 merge::advance(&h, &self.integration_ref, &commit, &tip)
                     .map_err(|e| self.wrapped_error("the sync failed", &e.to_string()))?;
                 self.landings.note_commit(commit);
-                lock(&self.state).synced = (snap.commit, snap.tree);
+                lock(&self.state).synced = Some((snap.commit, snap.tree));
                 Ok(None)
             }
             MergeOutcome::Conflict { paths } if self.attended => {
@@ -1799,7 +1981,13 @@ impl Supervisor {
             let t = &st.tasks[&id];
             (t.dir.clone(), t.envelope.base_sha.clone(), t.mark.is_some())
         };
-        let (root, f) = (self.root.clone(), self.checkouts.clone());
+        let Some(base) = base else {
+            return Ok(());
+        };
+        let (root, f) = (
+            self.private().root.clone(),
+            self.private().checkouts.clone(),
+        );
         let pin = self.base_pin(id);
         let mark_text = format!("{}/{id}", self.session);
         // Setup again after a failed one (the lead's answer) keeps the directories and the
@@ -1889,15 +2077,22 @@ impl Supervisor {
                 t.step,
             )
         };
-        let mark = mark.ok_or("the task has no marker")?;
-        let work = dir.join("work");
+        let scout = envelope.base_sha.is_none();
+        let work = if scout {
+            self.paths.cwd.clone()
+        } else {
+            dir.join("work")
+        };
         // The session's policy is built, and its overlay registered, under the state lock, so
         // a rebuild either comes before and is built from, or comes after and reaches the
         // session through its overlay (Ruling 87, amended 2026-11-13).
         let overlay = Arc::new(PolicyOverlay::new());
         overlay.set_ignored(self.lead_overlay.ignored());
         // A grant for the whole session, the lead's or a task's, reaches this session too.
-        overlay.set_parent(Some(self.lead_overlay.clone()));
+        if !scout {
+            overlay.set_parent(Some(self.lead_overlay.clone()));
+        }
+        overlay.set_keep_remote_credentials(self.lead_overlay.keep_remote_credentials());
         let policy = {
             let mut st = lock(&self.state);
             let p = self.worker_policy_on(&st, &lock(&self.base_policy), id)?;
@@ -1907,22 +2102,54 @@ impl Supervisor {
             }
             p
         };
-        let (h, base, w) = (
-            self.harness.clone(),
-            envelope.base_sha.clone(),
-            work.clone(),
-        );
-        let base_fs = blocking(move || BaseTreeFs::new(h, &base, &w))
-            .await
-            .ok_or("listing the base tree panicked")?
-            .map_err(|e| e.to_string())?;
-        let base_fs = Arc::new(base_fs);
         let mut sk_paths = self.paths.clone();
-        sk_paths.cwd = work.clone();
-        sk_paths.project_root = work.clone();
-        let (instructions, _) =
-            load_launch_instructions(&sk_paths, base_fs.as_ref(), &|_| TrustState::Trusted);
-        let on_demand = OnDemand::for_trust(&sk_paths, &instructions, base_fs.as_ref(), true);
+        let (instructions, on_demand, base_fs, env, tools) =
+            if let Some(base) = envelope.base_sha.clone() {
+                let mark = mark.as_ref().ok_or("the task has no marker")?;
+                let (h, w) = (self.private().harness.clone(), work.clone());
+                let fs = blocking(move || BaseTreeFs::new(h, &base, &w))
+                    .await
+                    .ok_or("listing the base tree panicked")?
+                    .map_err(|e| e.to_string())?;
+                sk_paths.cwd = work.clone();
+                sk_paths.project_root = work.clone();
+                let (instructions, _) =
+                    load_launch_instructions(&sk_paths, &fs, &|_| TrustState::Trusted);
+                let on_demand = OnDemand::for_trust(&sk_paths, &instructions, &fs, true);
+                let env = sidekick_env(
+                    &self.parent_env,
+                    &dir,
+                    mark.mark(),
+                    self.sidekick.keep_remote,
+                );
+                let fs: Arc<dyn fusor_config::ReadFs + Send + Sync> = Arc::new(fs);
+                (
+                    instructions,
+                    Some(on_demand),
+                    Some(fs),
+                    env,
+                    ToolRegistry::sidekick_for(&self.sidekick.model),
+                )
+            } else {
+                // Do not import live files implicitly. Each scout read goes through
+                // the same permission and evidence path, including outside the root.
+                let mut st = lock(&self.state);
+                let t = st.tasks.get_mut(&id).ok_or("the scout is gone")?;
+                let book = Arc::new(fusor_tools::EvidenceBook::new(
+                    format!("{id}a{}", t.sessions.len() + 1),
+                    self.limits.citation_file_bytes,
+                    self.limits.query_findings_max,
+                ));
+                t.evidence = Some(book.clone());
+                t.observations.clear();
+                (
+                    Vec::new(),
+                    None,
+                    None,
+                    self.parent_env.clone(),
+                    ToolRegistry::scout(book),
+                )
+            };
         let system = sidekick_system_with_attribution(
             &self.plan().sidekick_prefix(),
             &instructions,
@@ -1941,7 +2168,11 @@ impl Supervisor {
                 max_wait: Duration::ZERO,
                 ..RetryPolicy::default()
             },
-            cap_chars: DEFAULT_CAP_CHARS,
+            cap_chars: if scout {
+                self.limits.scout_cap_chars
+            } else {
+                DEFAULT_CAP_CHARS
+            },
             final_tool: Some("Report"),
             role: AgentRole::Sidekick,
             delegation: false,
@@ -1951,7 +2182,7 @@ impl Supervisor {
         };
         let meta = cfg.meta(
             &work,
-            &work,
+            &sk_paths.project_root,
             policy.unattended,
             self.clock.utc_now(),
             AgentRole::Sidekick,
@@ -1975,26 +2206,19 @@ impl Supervisor {
             }
             provider
         };
-        let env = sidekick_env(
-            &self.parent_env,
-            &dir,
-            mark.mark(),
-            self.sidekick.keep_remote,
-        );
         let cap_clock = clock.clone();
         let deps = SessionDeps {
             provider,
-            tools: ToolRegistry::sidekick_for(&self.sidekick.model)
-                .with(Box::new(crate::tools::ReportTool)),
+            tools: tools.with(Box::new(crate::tools::ReportTool)),
             policy,
             store: self.store.clone(),
             prices: self.prices.clone(),
             instructions: Vec::new(),
-            on_demand: Some(on_demand),
+            on_demand,
             groups: Arc::new(ProcessGroups::guarded()),
             clock: self.clock.clone(),
             cwd: work.clone(),
-            project_root: work.clone(),
+            project_root: sk_paths.project_root,
             session: Some(created),
             // Each ask is pending on the task, and goes to the reviewer while it may.
             approver: Arc::new(SidekickApprover {
@@ -2014,8 +2238,8 @@ impl Supervisor {
             system: Some(system),
             stored: None,
             nonces: None,
-            on_demand_fs: Some(base_fs),
-            task_mark: Some(mark),
+            on_demand_fs: base_fs,
+            task_mark: mark,
             scanner: Some(self.scanner.clone()),
             // A sidekick's progress shows through the journal, not live (Ruling T9).
             live: None,
@@ -2198,9 +2422,18 @@ impl Supervisor {
         report: Option<SidekickReport>,
     ) -> (SidekickReport, Vec<Flag>) {
         let (report, truncated) = match report {
-            Some(r) => {
-                let (notes, cut) =
-                    cut_notes(&r.notes, self.limits.notes_words, self.limits.notes_chars);
+            Some(mut r) => {
+                // A large report field can become a ReadStored blob before the lead
+                // session sees it. Redact before either cutting or wrapping it.
+                let redacted = self.scanner.redact(&r.notes);
+                for question in &mut r.open_questions {
+                    *question = self.scanner.redact(question).text;
+                }
+                let (notes, cut) = cut_notes(
+                    &redacted.text,
+                    self.limits.notes_words,
+                    self.limits.notes_chars,
+                );
                 (SidekickReport { notes, ..r }, cut)
             }
             None => (empty_report(), false),
@@ -2220,6 +2453,12 @@ impl Supervisor {
             let t = &st.tasks[&id];
             (t.dir.clone(), t.mark.clone(), t.claimed_at, t.brief.kind)
         };
+        if self.is_scout(id) {
+            return match self.move_task(id, Event::ReportDone) {
+                Ok(TaskState::CitationCheck) => self.citation_check(id, report, flags).await,
+                _ => Next::Done,
+            };
+        }
         let Some(mark) = mark else { return Next::Done };
         // A reap that failed refuses the capture as a foreign process does (fail closed).
         let (reaped, check_failed) = match self.reap_own(&dir, &mark).await {
@@ -2294,7 +2533,12 @@ impl Supervisor {
         if let Some(h) = hook {
             h.await;
         }
-        let report = self.check_citations(id, report).await;
+        let scout = self.is_scout(id);
+        let report = if scout {
+            report
+        } else {
+            self.check_citations(id, report).await
+        };
         let Ok(state) = self.move_task(id, Event::CitationsChecked) else {
             if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
                 t.checked = None;
@@ -2305,12 +2549,20 @@ impl Supervisor {
         if let Some(h) = hook {
             h.await;
         }
+        // Compare live sources as late as possible, after any delay before delivery.
+        let report = if scout {
+            self.check_citations(id, report).await
+        } else {
+            report
+        };
         self.hand_back(id, state, Status::Done, report, flags, None, Extra::None);
-        self.retire(id).await;
+        if !scout {
+            self.retire(id).await;
+        }
         Next::Done
     }
 
-    /// A Query's findings checked at its base (Task 14): the report keeps only those whose
+    /// Check against the pinned base or live evidence. The report keeps only findings whose
     /// citation holds, and the task keeps them with the dropped count for its next result.
     /// An Edit's report is returned as it is.
     pub(crate) async fn check_citations(
@@ -2318,24 +2570,44 @@ impl Supervisor {
         id: TaskId,
         mut report: SidekickReport,
     ) -> SidekickReport {
-        let Some(base) = lock(&self.state)
+        let Some((base, book)) = lock(&self.state)
             .tasks
             .get(&id)
             .filter(|t| t.brief.kind == TaskKind::Query)
-            .map(|t| t.envelope.base_sha.clone())
+            .map(|t| (t.envelope.base_sha.clone(), t.evidence.clone()))
         else {
             return report;
         };
         let findings = std::mem::take(&mut report.findings);
         let n = findings.len();
         let unchecked = n.saturating_sub(self.limits.query_findings_max);
-        let (h, lim) = (self.harness.clone(), self.limits.clone());
-        let (kept, dropped) = blocking(move || citations::check(&h, &base, findings, &lim))
+        let lim = self.limits.clone();
+        let (kept, dropped, sources) = if let Some(base) = base {
+            let h = self.private().harness.clone();
+            blocking(move || {
+                let (kept, dropped) = citations::check(&h, &base, findings, &lim);
+                (kept, dropped, Vec::new())
+            })
             .await
-            .unwrap_or_else(|| (Vec::new(), n));
+        } else if let Some(book) = book {
+            // A new rule may prohibit reopening a source. The saved excerpt
+            // still describes what the scout was allowed to see at the time.
+            self.check_policy().await;
+            let policy = {
+                let st = lock(&self.state);
+                self.worker_policy_on(&st, &lock(&self.base_policy), id)
+                    .ok()
+            };
+            let cwd = self.paths.cwd.clone();
+            blocking(move || crate::evidence::check(&book, findings, &lim, policy, &cwd)).await
+        } else {
+            None
+        }
+        .unwrap_or_else(|| (Vec::new(), n, Vec::new()));
         report.findings = kept.clone();
         if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
             t.checked = Some((kept, dropped, unchecked));
+            t.observations = sources;
         }
         report
     }
@@ -2352,7 +2624,11 @@ impl Supervisor {
         else {
             return;
         };
-        let (h, pin, root) = (self.harness.clone(), self.base_pin(id), self.root.clone());
+        let (h, pin, root) = (
+            self.private().harness.clone(),
+            self.base_pin(id),
+            self.private().root.clone(),
+        );
         let errors = blocking(move || {
             let mut errors = Vec::new();
             if let Err(e) = task_fs::remove_tree_at(&root, &dir) {
@@ -2442,7 +2718,7 @@ impl Supervisor {
             let t = &st.tasks[&id];
             (
                 t.dir.clone(),
-                t.envelope.base_sha.clone(),
+                t.envelope.base_sha.clone().expect("edit base"),
                 t.brief.clone(),
                 t.counters.attempt,
             )
@@ -2464,8 +2740,8 @@ impl Supervisor {
                 )
             };
             let (h, user, work, b, caps) = (
-                self.harness.clone(),
-                self.user.clone(),
+                self.private().harness.clone(),
+                self.private().user.clone(),
                 dir.join("work"),
                 base.clone(),
                 self.limits.capture,
@@ -2588,8 +2864,8 @@ impl Supervisor {
             return Err(e);
         }
         let (h, user, b, hd, br, lim) = (
-            self.harness.clone(),
-            self.user.clone(),
+            self.private().harness.clone(),
+            self.private().user.clone(),
             base.clone(),
             head.clone(),
             brief.clone(),
@@ -2655,7 +2931,7 @@ impl Supervisor {
             drawn
         };
         let (h, b, hd, br, fl, lim, sc) = (
-            self.harness.clone(),
+            self.private().harness.clone(),
             base.clone(),
             head.clone(),
             brief.clone(),
@@ -2799,7 +3075,7 @@ impl Supervisor {
             .clone()
             .unwrap_or_else(|| Baseline::new(base.clone()));
         let (h, b, hd, may) = (
-            self.harness.clone(),
+            self.private().harness.clone(),
             base.clone(),
             head.clone(),
             brief.may_edit_tests,
@@ -2825,7 +3101,7 @@ impl Supervisor {
         let r = self
             .one_gate_run(id, set, &gc.sha, &mut baseline, GateMode::Compare)
             .await;
-        let h = self.harness.clone();
+        let h = self.private().harness.clone();
         if let Some(Err(e)) = blocking(move || gc.release(&h)).await {
             tracing::warn!(error = %e, "releasing a gate commit failed");
         }
@@ -2877,9 +3153,9 @@ impl Supervisor {
             commit: at.clone(),
         })
         .ok()?;
-        let gates_dir = self.session_dir.join(".gates");
+        let gates_dir = self.private().session_dir.join(".gates");
         if !gates_dir.is_dir() {
-            let _ = create_private_dir(&self.root, &self.session_dir, ".gates");
+            let _ = create_private_dir(&self.private().root, &self.private().session_dir, ".gates");
         }
         let mark = format!("{}/g{n}", self.session);
         let run = GateRun {
@@ -2887,7 +3163,7 @@ impl Supervisor {
             mark: mark.clone(),
             parent_env: self.parent_env.clone(),
             keep_remote: self.sidekick.keep_remote,
-            root: self.root.clone(),
+            root: self.private().root.clone(),
             run_dir: gates_dir.join(n.to_string()),
             pin: format!("refs/fusor/gate/{}/{n}", self.session),
             logs: LogSink::TaskNotes(self.task_dir(id).join("notes")),
@@ -2902,8 +3178,8 @@ impl Supervisor {
             set,
             at,
             baseline,
-            self.harness.clone(),
-            self.checkouts.clone(),
+            self.private().harness.clone(),
+            self.private().checkouts.clone(),
             self.exec.as_ref(),
             &run,
             Some(&|m: &TaskMark| self.journal_mark(m)),
@@ -2965,7 +3241,7 @@ impl Supervisor {
                 LogAt::Blob(r) => Some(r.clone()),
                 LogAt::File(p) => {
                     let (root, dir, name, cap) = (
-                        self.root.clone(),
+                        self.private().root.clone(),
                         notes.clone(),
                         p.file_name().map(PathBuf::from),
                         self.limits.gate_log_bytes,
@@ -3058,7 +3334,7 @@ impl Supervisor {
             base_sha: t
                 .reviewed
                 .as_ref()
-                .map_or_else(|| t.envelope.base_sha.clone(), |r| r.0.clone()),
+                .map_or_else(|| t.envelope.base_sha.clone(), |r| Some(r.0.clone())),
             head_sha: t.head.clone(),
             plan_ref: t.envelope.plan_ref,
             status,
@@ -3095,11 +3371,18 @@ impl Supervisor {
         // A Query's result carries only the findings its citation check kept: a report that
         // was not checked carries none, and a task that is gone gives no result (Task 14).
         let mut report = report;
-        let Some((query, checked, attempt)) = lock(&self.state).tasks.get_mut(&id).map(|t| {
-            let query = t.brief.kind == TaskKind::Query;
-            let checked = if query { t.checked.take() } else { None };
-            (query, checked, t.counters.attempt)
-        }) else {
+        let Some((query, checked, attempt, sources)) =
+            lock(&self.state).tasks.get_mut(&id).map(|t| {
+                let query = t.brief.kind == TaskKind::Query;
+                let checked = if query { t.checked.take() } else { None };
+                (
+                    query,
+                    checked,
+                    t.counters.attempt,
+                    std::mem::take(&mut t.observations),
+                )
+            })
+        else {
             return;
         };
         let dropped = match (query, checked) {
@@ -3161,7 +3444,13 @@ impl Supervisor {
                 }
             ));
         }
+        if query && let Some(base) = &result.base_sha {
+            header.push_str(&format!("private query at {base}\n"));
+        }
         let findings = match dropped {
+            Some((d, _)) if result.base_sha.is_none() => {
+                format!("{} checked live, {d} dropped", report.findings.len())
+            }
             Some((d, 0)) => format!("{} checked at base, {d} dropped", report.findings.len()),
             Some((d, u)) => format!(
                 "{} checked at base, {d} dropped ({u} unchecked past the cap)",
@@ -3195,6 +3484,18 @@ impl Supervisor {
         }
         header.push_str("</fusor_event>");
         let mut items = events::report_items(&report, self.limits.notes_chars, query);
+        if !sources.is_empty() {
+            items.push(Item {
+                source: "report",
+                field: "observations",
+                body: sources
+                    .iter()
+                    .map(|o| o.summary())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                limit: events::PATHS_CHARS,
+            });
+        }
         if let Some(p) = &packet {
             items.extend(events::diff_items(
                 p,
@@ -3227,19 +3528,65 @@ impl Supervisor {
             return;
         }
         // A withheld result leaves `busy` set until the driver goes idle, which clears it.
-        if query && Self::step_retracted(&st, id) {
+        if query && (Self::step_retracted(&st, id) || st.tasks[&id].state != state) {
             return;
         }
+        if result.base_sha.is_none() {
+            let entry = JournalEntry::ScoutChecked {
+                task: id,
+                sources,
+                dropped: dropped.map_or(0, |d| d.0),
+                withdrawn: false,
+            };
+            if self.append(&mut st, &entry).is_err() {
+                return;
+            }
+        }
+        let finding_count = result.report.findings.len();
         let e = JournalEntry::TaskResult { task: id, result };
         if self.append(&mut st, &e).is_err() {
             return;
         }
         if let Some(t) = st.tasks.get_mut(&id) {
             t.delivered = true;
+            t.finding_count = finding_count;
+            if state.is_terminal() {
+                t.evidence = None;
+            }
             t.busy = false;
             t.flags = flags;
         }
         self.queue(&mut st, LeadEvent::runtime(text));
+    }
+
+    /// Withhold a queued result as well as any later delivery, including after
+    /// recovery. Already observed text is superseded by an explicit notice.
+    pub(crate) fn withdraw_scout(&self, st: &mut State, id: TaskId) -> Result<(), Stopped> {
+        let prefix = format!("<fusor_event kind=\"task\" task=\"{id}\" ");
+        st.events.retain(|e| !e.text.starts_with(&prefix));
+        let t = st
+            .tasks
+            .get_mut(&id)
+            .ok_or_else(|| Stopped(format!("unknown scout {id}")))?;
+        t.evidence = None;
+        t.observations.clear();
+        let dropped = t
+            .checked
+            .take()
+            .map_or(t.finding_count, |(kept, d, _)| kept.len() + d);
+        self.append(
+            st,
+            &JournalEntry::ScoutChecked {
+                task: id,
+                sources: Vec::new(),
+                dropped,
+                withdrawn: true,
+            },
+        )?;
+        self.queue(st, LeadEvent::runtime(format!(
+            "<fusor_event kind=\"withdrawn\" task=\"{id}\">Scout result dropped. Disregard all earlier findings.</fusor_event>"
+        )));
+        Ok(())
     }
 
     /// Whether task `id`'s step is retracted.
@@ -3609,6 +3956,9 @@ impl Supervisor {
             .tasks
             .get(&task)
             .ok_or_else(|| format!("there is no task {task}"))?;
+        if self.private.get().is_none() {
+            return Err("the private copy is unavailable".into());
+        }
         if let Some((from, head)) = &t.reviewed {
             return Ok((from.clone(), head.clone(), t.head_flags.clone()));
         }
@@ -3616,16 +3966,41 @@ impl Supervisor {
             .head
             .clone()
             .ok_or_else(|| format!("{task} has no captured work yet"))?;
-        Ok((t.envelope.base_sha.clone(), head, t.head_flags.clone()))
+        Ok((
+            t.envelope
+                .base_sha
+                .clone()
+                .ok_or("a live scout has no diff")?,
+            head,
+            t.head_flags.clone(),
+        ))
     }
 
     pub(crate) fn harness(&self) -> &Arc<HarnessRepo> {
-        &self.harness
+        &self.private().harness
     }
 
-    /// Free bytes on the tasks root's filesystem.
-    pub(crate) fn free_bytes(&self) -> io::Result<u64> {
-        free_bytes(self.root.path())
+    pub(crate) fn copy_unavailable(&self, why: &str) {
+        let _ = self.journal(&JournalEntry::CopyUnavailable {
+            reason: format!("{why} Your sidekick can scout and the lead can make edits."),
+        });
+    }
+
+    /// Check disk before a slow first copy, but only on a private request.
+    pub(crate) fn free_bytes(&self) -> Result<u64, String> {
+        let user = self
+            .repository
+            .as_ref()
+            .ok_or("no usable Git history in this folder")?;
+        let root = match self.private.get() {
+            Some(copy) => copy.root.path().to_owned(),
+            None => self
+                .paths
+                .check_tasks_dir(user.root())
+                .map_err(|e| e.to_string())?,
+        };
+        free_bytes(&root)
+            .map_err(|e| format!("the free space on the tasks root cannot be read: {e}"))
     }
 }
 

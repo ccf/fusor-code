@@ -3,24 +3,25 @@
 How `fusor -p` runs one prompt with no one at the keyboard, what its flags do, and what its
 exit code and JSON result tell a script.
 
-`fusor -p PROMPT --land in-place` runs one prompt unattended. The lead model
-plans the work and hands tasks to a sidekick model. Each task runs in its own
-checkout outside your repo. Its acceptance commands must pass and the lead must
-accept its diff before it merges into a private integration branch. The lead's
-own edits go straight into your working tree, as in a lead-only run; the
-sidekicks' merged work reaches it only at the end of the run.
+`fusor -p PROMPT` runs one prompt unattended. The lead can ask a read-only
+scout to search live files in any trusted folder. Try
+`fusor -p "What delivery dates do the minutes promise? Quote the sources."`
+in a folder of notes. Questions need no landing choice. Standard error shows
+the scout's question, active count, dated sources, checked quotes and omissions.
+Standard output still carries the answer or JSON.
+
+For edits and questions about a proposed change, the sidekick needs a
+private copy of a supported Git checkout with a commit. Each edit's checks
+must pass and the lead must accept its diff before it merges into a private
+integration branch. The lead's own edits go straight into your working tree.
 
 - `--land in-place` runs the final gates on the merged work, then writes it
   into your working tree. `--land hold` runs the same gates and records the
-  result as a held landing for you to apply later. With `-p`, choose one of
-  these modes unless you pass `--no-delegate` or `--no-trust`.
+  result as a held landing for you to apply later. Omitting `--land` has the
+  same effect as `--land hold`. A held landing leaves the run at exit code 7.
 - `--no-delegate` runs the lead alone, with no delegation tools or prompt.
   The lead edits your working tree directly. If you also pass `--land`, Fusor
-  warns you and ignores it. The lead also runs alone outside a git repo, in a
-  repo with no commits, in a repo Fusor does not support yet (a partial clone,
-  a sparse checkout or `core.autocrlf=true`), or when the first snapshot of
-  your tree fails. Fusor prints one line saying why, and the JSON result
-  records it in `fusor.delegation`.
+  warns you and ignores it.
 - `--model ID` and `--sidekick-model ID` pick the lead and sidekick by
   [short name or full ID](setup.md#model-names). For example, pass
   `--model astra --no-delegate` to run GPT-6.3 Astra alone.
@@ -38,18 +39,17 @@ sidekicks' merged work reaches it only at the end of the run.
   gate still holds the final landing. It is for eval and CI runs only, needs
   `-p`, and is recorded in the session and in the JSON result.
 
-Task checkouts live under the tasks root: `$FUSOR_TASKS_DIR`, else
+Only tasks that use a private copy need a tasks root. Fusor uses `$FUSOR_TASKS_DIR`, else
 `$XDG_STATE_HOME/fusor/tasks`, else `~/.local/state/fusor/tasks`. Fusor refuses
-a tasks root inside or around your repo or its own directories, and exits 2
-naming the setting to change.
+a tasks root inside or around your repo or its own directories. The sidekick
+can still scout if the private copy is unavailable.
 
 **Check trusted repositories before running scripts.** A project can choose
 either model, even at a different provider, OpenRouter vendor or price,
 without another trust question. `.fusor/settings.local.json` overrides
 `.fusor/settings.json`. Both can set `lead.model` (also spelled `model`) and
 `sidekick.model`. If `sidekick.model` is `"none"`, the lead works alone even
-with `--land hold` or `--land in-place`. You still need to pass a landing
-mode unless you use `--no-delegate` or `--no-trust`.
+with `--land hold` or `--land in-place`.
 
 Run [`fusor config report --json`](setup.md#reading-fusor-config) before a
 script to inspect the effective settings and their sources offline. Pass
@@ -91,14 +91,13 @@ you get this message.
 fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.
 ```
 
-Outside a git repository or before its first commit, the run goes ahead
-without a sidekick. Fusor writes one of these notes to stderr and keeps
-the full reason in the JSON field `fusor.delegation`. A bare repository, or
-one git cannot read, keeps the `fusor: delegation off: <reason>` line.
+Outside a Git repository, or before its first commit, a pair starts with
+this note on standard error. Scouting shares the session budget with the lead
+and `fusor.delegation` stays `on`. Fusor checks the sidekick's access and price
+here too. If a script needs only the lead, pass `--no-delegate`.
 
 ```text
-fusor: not a git repository, so the lead works alone (no sidekick). git init and a first commit turn delegation on.
-fusor: this repository has no commits yet, so the lead works alone (no sidekick). Make a first commit to turn delegation on.
+fusor: This folder has no Git history. Your sidekick can scout and the lead can make edits.
 ```
 
 Other flags that matter for an unattended run:
