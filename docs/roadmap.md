@@ -32,6 +32,13 @@ The sidekick could answer read-only questions wherever the lead works, even outs
 
 Some tasks need a [background service][workflow] to stay up while the next command tests it.
 
+### Extensions
+
+Reuse [skills, commands, subagents, plugins and hooks][extensions] in Claude Code
+format. Connect local MCP servers first, then remote ones. Give the lead a short
+index and trim it for each sidekick's task. Load instructions, skill bodies and
+tool definitions on demand.
+
 ### Choosing models
 
 - **[Model picker][picker].** Choose the lead and sidekick side by side in
@@ -146,11 +153,6 @@ These are in priority order. Several ideas here draw on Perplexity's
 - **A small tool set (no design yet).** The lead has seven core tools today, twelve
   with delegation. Keep the set small and test each addition for regressions in
   task success and cost.
-- **Instructions and [skills][extensions] on demand.** Start with a small index
-  and fetch bodies as needed (no design yet for the combined index). Today the
-  model starts with managed, personal and trusted folder `CLAUDE.md` files and
-  unscoped rules. Fusor reads path-specific rules up front. They enter context
-  with nested instructions as tools touch relevant paths and survive compaction.
 - **[Stable conversation prefixes][prefix].** In a running session, only compaction
   rewrites earlier messages. Extend the test for this rule to new features so
   the provider can keep reusing earlier context.
@@ -182,8 +184,6 @@ These are in priority order. Several ideas here draw on Perplexity's
 - **[Project setup][projects].** Extend `fusor init` to approve checks and services.
   Give tasks separate services and support large files, submodules and
   [private registries][workflow].
-- **[Extensions][extensions].** Reuse skills, commands, subagents, hooks and plugins.
-  Connect local and then remote MCP servers and [find their tools on demand][workflow].
 - **[Search][projects].** Fetch pages and search the web with permission. Consider
   a [symbol index][index] if finding definitions takes repeated searches.
 - **[Terminal controls][terminal].** Search, fork and export chats, paste
@@ -263,7 +263,7 @@ These are in priority order. Several ideas here draw on Perplexity's
 [reviewer]: specs/2026-11-12-fusion-architecture.md#auto-reviewer
 [projects]: specs/2026-11-12-fusion-architecture.md#working-with-real-repos
 [workflow]: specs/2026-11-12-fusion-architecture.md#by-v1
-[extensions]: specs/2026-11-12-fusion-architecture.md#claude-code-format-support
+[extensions]: specs/2026-12-20-extensions.md
 [index]: specs/2026-11-09-index-spike.md#recommendation
 [terminal]: plans/2026-11-15-m1-tui.md#later
 [runs]: specs/2026-11-12-fusion-architecture.md#autonomous-runs
