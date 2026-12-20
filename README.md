@@ -4,9 +4,16 @@
   <img src="docs/assets/fusor-startup.svg" width="720" alt="A terminal: the command fusor is typed, one Enter trusts the folder, and Fusor draws its launch banner and opens a chat ready for a prompt.">
 </p>
 
-**Fusor** is an open-source coding agent for your terminal that pairs two models. A
-frontier lead model plans the work, reviews the results and talks to you. A cheaper
-sidekick model does the legwork: searching, editing and running the tests.
+**Fusor** is an open-source coding agent for your terminal.
+
+**Lead and sidekick.** A frontier lead model plans the work, reviews the results
+and talks to you. A cheaper sidekick searches the code, makes edits and runs
+tests. The aim is to lower the total cost per task while staying close to the
+pass rate of the lead working alone.
+
+**Lead, sidekick and critic.** <sup>soon</sup> A frontier model from another provider
+would review the work for mistakes the pair missed. The aim is to pass more tasks
+than the best single model on the same budget per task.
 
 > [!NOTE]
 > Fusor is at version 0.5.0, an early release for macOS and Linux. Lines marked

@@ -1,9 +1,14 @@
 # How it works
 
-Fusor pairs two models in one session. The lead is a frontier model: it talks to you,
-plans, decides and reviews. The sidekick is a cheaper model: it carries out steps of the
-plan that the lead hands it. This page explains why Fusor is built this way, what passes
-between the two models, what stays with you, and how cost is counted.
+**Lead and sidekick.** The frontier model you talk to plans the work, hands steps to
+a cheaper model and reviews what comes back. The aim is to solve about as many tasks
+as the lead could on its own while spending less per task. The cost includes review
+and any work the lead has to redo.
+
+**Lead, sidekick and critic (planned).** A frontier model from a different provider
+would read the goal and the redacted diff. It might spot a mistake both models
+missed, and the lead would decide what to fix. Here the aim is a higher pass rate
+than the best single model at the same budget per task, even if the review costs more.
 
 ## Why two models
 

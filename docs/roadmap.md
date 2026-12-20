@@ -1,7 +1,8 @@
 # Fusor roadmap
 
-The first priorities are to make it easier to sign in and choose models, and
-to measure when a sidekick helps. The order below is approximate.
+With a sidekick, Fusor aims to stay close to the lead's pass rate at lower cost
+per task, and with a critic it aims to beat the best single model at the same
+task budget. The order below is approximate.
 
 ## Now
 
@@ -17,6 +18,7 @@ to measure when a sidekick helps. The order below is approximate.
 - **[Model picker][picker].** Choose the lead and sidekick side by side in
   `/model` and set effort for both with one scale. New attempts use your pick.
   Running attempts keep their model. Fusor asks before sending code somewhere new.
+  The [Critic column][critic] depends on [B6][b6].
 - **[Named pairs][pairs].** Pick both models with `/model opus+luna` or
   [`/model astra+terra`][models]. Today the model flags already accept Astra,
   Sol and Terra for either role, and `/model` can switch the lead. For each
@@ -28,10 +30,19 @@ to measure when a sidekick helps. The order below is approximate.
 - **[Clearer handoffs][g4].** The lead would spell out each task's limits, take
   over repeated failures and wait for review and merge before calling an edit
   done. You'd hear which changes still need your approval.
+
+### Three-model fusion and its measurement
+
+- **[Critic (B6)][b6].** Off by default. When you opt in, Fusor would suggest
+  a frontier model from another provider if one is available. The critic
+  reviews the goal and redacted diff once. The lead decides what to fix.
+  Choosing a critic disables [the result check (B5)][b5].
 - **[Measure delegation (G1)][g1].** Fusor's evaluation tool runs the lead alone
-  today. Repeat the same tasks with and without a sidekick, including multi-step
-  work. Verify that delegation happened, count failed handoffs and compare pass
-  rate and cost per task.
+  today. Compare the pair's pass rate and cost per task with the lead alone,
+  including on multi-step work. Count handoffs and failures. Compare the three
+  models with the best single model at high effort on the same task budget.
+- **[Public benchmarks][benchmarks].** Test both patterns on Terminal-Bench 4.1
+  and check the pair's pass rate and cost per task on SWE-rebench.
 
 ## Next
 
@@ -88,9 +99,6 @@ to measure when a sidekick helps. The order below is approximate.
   one condition for accepting a routine edit in advance. Checks must pass and
   the sidekick model must confirm the condition from the report. Any doubt
   goes back to the lead.
-- **[Critic (B6)][b6].** Off by default until measured and always your choice.
-  A model you select reviews the goal and redacted diff once. The lead decides
-  what to fix. Choosing a critic disables B5.
 - **[Two sidekicks at once][b1].** Opt in to parallel work on independent tasks
   with separate file lists. Keep merges one at a time.
 - **[Instructions by model][g3].** Give a sidekick more freedom to choose an
@@ -100,33 +108,33 @@ to measure when a sidekick helps. The order below is approximate.
 
 ### Tools and context
 
-Several ideas here draw on Perplexity's
+These are in priority order. Several ideas here draw on Perplexity's
 [The emerging computer architecture of intelligence](https://www.perplexity.ai/hub/blog/intelligence-architecture).
 
-- **A code runtime for tools (no design yet).** Today a sidekick keeps intermediate
+- **A code runtime for tools (design next).** Today a sidekick keeps intermediate
   results out of the lead's context during normal review. Let either model write
   a short program that calls core tools repeatedly with loops and conditions.
   Only the final result would enter that model's context.
-- **A small tool set (no design yet).** The lead has seven core tools today, twelve
-  with delegation. Keep the set small and test each addition for regressions in
-  task success and cost.
 - **Full output for programs (no design yet).** Today Fusor shortens long command
   output and gives the model a `ReadStored` pointer to what fits in storage.
   Give programs the full output and limit only what the model reads.
+- **A small tool set (no design yet).** The lead has seven core tools today, twelve
+  with delegation. Keep the set small and test each addition for regressions in
+  task success and cost.
 - **Instructions and [skills][extensions] on demand.** Start with a small index
   and fetch bodies as needed (no design yet for the combined index). Today the
   model starts with managed, personal and trusted folder `CLAUDE.md` files and
   unscoped rules. Fusor reads path-specific rules up front. They enter context
   with nested instructions as tools touch relevant paths and survive compaction.
+- **[Stable conversation prefixes][prefix].** In a running session, only compaction
+  rewrites earlier messages. Extend the test for this rule to new features so
+  the provider can keep reusing earlier context.
 - **[Cache-aware waits][timing].** During long commands or sidekick tasks, wake
   in time to refresh the cached prefix. This matters most on the short tier, the
   default for solo `-p` where available. Today's [tiers][lifetimes] are 5 minutes
   or 1 hour for Anthropic and 30 minutes or 12 hours for supported OpenAI API
   models, including through OpenRouter. For other models and ChatGPT plan
   requests, the provider decides (`auto`).
-- **[Stable conversation prefixes][prefix].** In a running session, only compaction
-  rewrites earlier messages. Extend the test for this rule to new features so
-  the provider can keep reusing earlier context.
 - **Wake conditions (no design yet).** Extend [B5's question about one result][b5]
   to a whole unattended run. Let the lead write event handlers in advance to
   wake it if a check fails or an expected report never arrives.
@@ -198,6 +206,7 @@ Several ideas here draw on Perplexity's
 [device]: specs/2026-12-15-chatgpt-sign-in.md#11-the-device-code-sign-in-wanted-blocked-on-openai
 [scope]: specs/2026-12-15-chatgpt-sign-in.md#scope
 [picker]: specs/2026-12-19-model-picker.md
+[critic]: specs/2026-12-19-model-picker.md#critic
 [pairs]: specs/2026-12-15-live-model-pairing.md#2-fusions
 [save]: plans/2026-12-17-fusion-picker-step-3.md#for-step-4
 [limit]: specs/2026-12-15-live-model-pairing.md#9-the-sign-in-design
@@ -209,6 +218,7 @@ Several ideas here draw on Perplexity's
 [tiers]: specs/2026-12-14-provider-cache-tiers.md#7-what-a-person-sees
 [lifetimes]: specs/2026-12-14-provider-cache-tiers.md#what-the-providers-offer
 [g1]: specs/2026-12-17-delegation-next.md#g1-a-delegated-arm-for-the-eval-tool
+[benchmarks]: plans/2026-12-19-benchmarks.md
 [g2]: specs/2026-12-17-delegation-next.md#g2-what-a-sidekick-knows-of-earlier-steps
 [notes]: specs/2026-12-17-delegation-next.md#part-2-step-notes
 [thread]: specs/2026-12-17-delegation-next.md#the-thread-later
