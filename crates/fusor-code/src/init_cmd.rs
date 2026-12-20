@@ -104,6 +104,9 @@ fn share(
     confirm: impl FnOnce() -> Result<bool, String>,
 ) -> Result<u8, String> {
     let paths = &launch.paths;
+    for line in roles.import_lines() {
+        eprintln!("fusor: {}", safe(line, scanner));
+    }
     if let Some(error) = roles.import_error {
         return Err(error);
     }

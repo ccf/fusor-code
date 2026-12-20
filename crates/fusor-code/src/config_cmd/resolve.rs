@@ -85,6 +85,7 @@ pub(crate) struct Resolution {
     pub settings: MergedSettings,
     pub pending: carry::ImportSources,
     pub import_error: Option<String>,
+    pub import_diagnostics: carry::ImportDiagnostics,
     pub lead: Result<Role, String>,
     pub sidekick: Result<Role, String>,
     pub skipped: Skipped,
@@ -93,6 +94,17 @@ pub(crate) struct Resolution {
 }
 
 impl Resolution {
+    /// A blocked alias error can include its own warning. Keep both fields in
+    /// JSON, but only print the explanation once in a terminal.
+    pub fn import_lines(&self) -> impl Iterator<Item = &String> {
+        self.import_diagnostics.lines().filter(|line| {
+            !self
+                .import_error
+                .as_ref()
+                .is_some_and(|e| e.contains(line.as_str()))
+        })
+    }
+
     pub fn new(
         launch: &Launch,
         fs: &dyn ReadFs,
@@ -153,32 +165,34 @@ impl Resolution {
                 model: flags.model.is_some(),
                 effort: flags.effort.is_some(),
                 budget: flags.max_budget_usd.is_some(),
-                hide_inputs: matches!(purpose, Purpose::Report(_)),
+                preview_only: true,
             }),
             resuming: false,
         };
         let model_flags = (flags.model.as_deref(), flags.sidekick_model.as_deref());
         let proposal = import
-            .propose(&settings, &available, false, check)
+            .propose_with_diagnostics(&settings, &available, false, check)
             .and_then(|proposal| {
-                proposal.check_role_aliases(
+                if let Err(error) = proposal.check_role_aliases(
                     launch,
                     model_flags,
                     false,
                     !flags.no_delegate && unavailable.is_none(),
                     &available,
                     check,
-                )?;
+                ) {
+                    return Err((error, proposal.diagnostics));
+                }
                 Ok(proposal.into_preview())
             });
-        let (settings, pending, import_error) = match proposal {
-            Ok((trial, pending)) => (trial, pending, None),
-            Err(e) => {
+        let (settings, pending, import_diagnostics, import_error) = match proposal {
+            Ok((trial, pending, diagnostics)) => (trial, pending, diagnostics, None),
+            Err((e, diagnostics)) => {
                 // Without a completed trial merge, we cannot tell which
                 // Claude keys are still waiting to be imported.
                 let mut settings = settings;
                 settings.unused_claude_keys.clear();
-                (settings, Default::default(), Some(e))
+                (settings, Default::default(), diagnostics, Some(e))
             }
         };
         let choices = ModelChoices {
@@ -242,6 +256,7 @@ impl Resolution {
             settings,
             pending,
             import_error,
+            import_diagnostics,
             lead,
             sidekick,
             skipped,

@@ -212,6 +212,8 @@ pub fn run(mut flags: Options) -> u8 {
     if let Some(error) = &choices.import_error {
         doc["import_error"] = json!(error);
     }
+    doc["import_warnings"] = json!(choices.import_diagnostics.warnings);
+    doc["import_notices"] = json!(choices.import_diagnostics.notices);
     doc["effective"] = effective;
     doc["skipped_models"] = skipped_models;
     doc["unused_claude_keys"] = settings
@@ -259,6 +261,9 @@ pub fn run(mut flags: Options) -> u8 {
         println!("Trusted: {line}");
         if let Some(e) = trust_error {
             println!("Trust store: {}", safe(&e));
+        }
+        for line in choices.import_lines() {
+            println!("Settings import: {}", safe(line));
         }
         if let Some(error) = &choices.import_error {
             println!("Cannot preview a pending settings import. {}", safe(error));
@@ -317,6 +322,7 @@ pub fn run(mut flags: Options) -> u8 {
         if text.is_empty()
             && choices.skipped.reasons().next().is_none()
             && choices.import_error.is_none()
+            && choices.import_diagnostics.lines().next().is_none()
         {
             println!("Nothing was skipped.");
         } else {

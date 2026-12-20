@@ -47,10 +47,189 @@ fn init(env: &Env) -> Value {
 }
 
 #[test]
+fn an_unused_rejected_alias_is_explained_by_both_reports_and_init() {
+    let env = Env::git(&[]);
+    run(&env, &["trust"]);
+    let rejected = "never-print sonnet";
+    env.write_claude_settings(json!({"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":rejected}}));
+    let personal = env.fusor_dir().join("settings.json");
+    let before = fs::read(&personal).unwrap();
+    let text = run(&env, &["config"]);
+    let doc = config(&env, &[]);
+    let out = env.fusor().args(["init", "--yes"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let preview = String::from_utf8(out.stderr).unwrap();
+    let warning = "skipped env.ANTHROPIC_DEFAULT_SONNET_MODEL in ~/.claude/settings.json because it contains whitespace or control characters.";
+    for report in [&text, &doc.to_string(), &preview] {
+        assert!(!report.contains(rejected));
+        assert!(report.contains(warning), "{report}");
+    }
+    assert!(!text.contains("Nothing was skipped."));
+    assert_eq!(doc["model"], "claude-opus-5-5");
+    assert!(doc["import_error"].is_null());
+    assert_eq!(doc["unused_claude_keys"], json!([]));
+    assert_eq!(fs::read(personal).unwrap(), before);
+    assert!(!env.fusor_dir().join(STATE).exists());
+}
+
+#[test]
+fn a_rejected_fusor_override_does_not_hide_an_unused_claude_key() {
+    let env = Env::new();
+    env.write_fusor_settings(json!({"env":{"ANTHROPIC_DEFAULT_HAIKU_MODEL":"never-print value"}}));
+    env.write_claude_settings(json!({"env":{"OTHER":"never-print-other"}}));
+    let report = config(&env, &[]);
+    let messages = report["import_warnings"].to_string();
+    assert!(
+        messages.contains("env.ANTHROPIC_DEFAULT_HAIKU_MODEL in ~/.fusor/settings.json"),
+        "{report}"
+    );
+    assert!(!report.to_string().contains("never-print"));
+    assert_eq!(report["unused_claude_keys"][0]["keys"], json!(["env"]));
+}
+
+#[test]
+fn an_import_notice_explains_why_the_lead_stays_dynamic() {
+    for model in ["default", "opusplan"] {
+        let env = Env::git(&[]);
+        run(&env, &["trust"]);
+        env.write_claude_settings(json!({"model":model}));
+        let doc = config(&env, &[]);
+        let text = run(&env, &["config", "report"]);
+        let out = env.fusor().args(["init", "--yes"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let preview = String::from_utf8(out.stderr).unwrap();
+        for output in [doc["import_notices"].to_string(), text, preview] {
+            assert!(
+                output.contains("~/.claude/settings.json (model)")
+                    && output.contains("default pairing"),
+                "{output}"
+            );
+            assert!(!output.contains("Nothing was skipped."));
+        }
+        assert_eq!(doc["unused_claude_keys"], json!([]));
+        assert_eq!(doc["model"], "claude-opus-5-5");
+        assert!(!env.fusor_dir().join(STATE).exists());
+    }
+}
+
+#[test]
+fn unreadable_upgrade_records_reach_the_preview_without_their_contents() {
+    for name in ["meta.json", "journal.jsonl"] {
+        let env = upgrade();
+        let session = env.sessions().pop().unwrap();
+        let id = session.file_name().unwrap().to_str().unwrap();
+        fs::write(
+            session.join(name),
+            b"{\"private\":\"never-print-record\"}\n",
+        )
+        .unwrap();
+        let doc = config(&env, &[]);
+        let text = run(&env, &["config"]);
+        let out = env.fusor().args(["init", "--yes"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        for output in [
+            doc["import_warnings"].to_string(),
+            text,
+            String::from_utf8(out.stderr).unwrap(),
+        ] {
+            assert!(
+                output.contains(name)
+                    && output.contains(id)
+                    && output.contains("could not be read"),
+                "{output}"
+            );
+            assert!(
+                !output.contains("never-print-record") && !output.contains("Nothing was skipped.")
+            );
+        }
+        assert!(!env.fusor_dir().join(STATE).exists());
+    }
+}
+
+#[test]
+fn later_import_failures_keep_earlier_warnings_and_hide_rejected_values() {
+    for failure in ["budget", "alias", "saved alias"] {
+        let env = Env::git(&[]);
+        run(&env, &["trust"]);
+        let mut claude = json!({"env":{
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": common::TEST_KEY,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL":"never-print bad alias"
+        }});
+        match failure {
+            "budget" => {
+                claude["model"] = json!("default");
+                claude["maxBudgetUsd"] = json!("never-print-budget");
+            }
+            "alias" => claude["model"] = json!("sonnet"),
+            _ => env.write_fusor_settings(json!({"lead":{"model":"sonnet"}})),
+        }
+        env.write_claude_settings(claude);
+        let doc = config(&env, &[]);
+        let text = run(&env, &["config"]);
+        let out = env.fusor().args(["init", "--yes"]).output().unwrap();
+        assert!(!out.status.success());
+        assert!(doc["import_error"].is_string());
+        assert!(
+            doc["import_warnings"]
+                .to_string()
+                .contains("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+            "{doc}"
+        );
+        for output in [
+            text,
+            doc.to_string(),
+            String::from_utf8(out.stderr).unwrap(),
+        ] {
+            for needle in [
+                "env.ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "looks like a secret",
+                "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "whitespace",
+                "~/.claude/settings.json",
+            ] {
+                assert!(output.contains(needle), "{needle}: {output}");
+            }
+            if failure == "budget" {
+                assert!(
+                    output.contains("default pairing") && output.contains("invalid maxBudgetUsd"),
+                    "{output}"
+                );
+            }
+            assert!(
+                !output.contains("never-print") && !output.contains(common::TEST_KEY),
+                "{output}"
+            );
+        }
+        assert!(!env.fusor_dir().join(STATE).exists());
+        assert!(!env.repo_path().join(".fusor/settings.json").exists());
+    }
+}
+
+#[test]
+fn a_report_still_explains_an_override_already_warned_about_at_launch() {
+    let env = Env::git(&[]);
+    run(&env, &["trust"]);
+    env.write_claude_settings(json!({"env":{"ANTHROPIC_DEFAULT_SONNET_MODEL":"never-print this"}}));
+    env.respond(end_turn("done", usage(10, 0, 0, 5)));
+    launch(&env);
+    let state = env.fusor_dir().join(STATE);
+    let before = fs::read(&state).unwrap();
+    let report = config(&env, &[]);
+    assert!(
+        report["import_warnings"]
+            .to_string()
+            .contains("env.ANTHROPIC_DEFAULT_SONNET_MODEL")
+    );
+    assert!(!report.to_string().contains("never-print"));
+    assert_eq!(fs::read(state).unwrap(), before);
+}
+
+#[test]
 fn a_failed_import_preview_explains_the_problem_without_classifying_claude_keys() {
     for (failure, reason) in [
         ("store", "session store schema 999 is newer"),
         ("state", "settings-import.json is corrupt"),
+        ("secret model", "model setting contains a secret"),
         ("budget", "invalid maxBudgetUsd"),
         ("model", "invalid model setting"),
         ("alias", "contains whitespace"),
@@ -65,6 +244,7 @@ fn a_failed_import_preview_explains_the_problem_without_classifying_claude_keys(
             }
             "state" => fs::write(home.join(STATE), "{never-print-state").unwrap(),
             "budget" => claude["maxBudgetUsd"] = json!("never-print-budget"),
+            "secret model" => claude["model"] = json!(format!("claude-{}", common::TEST_KEY)),
             "model" => claude["model"] = json!("never-print-model"),
             "alias" => {
                 claude["env"] = json!({"ANTHROPIC_DEFAULT_SONNET_MODEL":"never-print alias"})
@@ -83,6 +263,15 @@ fn a_failed_import_preview_explains_the_problem_without_classifying_claude_keys(
             "{failure} {doc:#}"
         );
         assert!(text.contains(reason), "{failure} {text}");
+        if matches!(failure, "budget" | "secret model" | "alias" | "model") {
+            for output in [&text, &doc["import_error"].to_string()] {
+                assert!(
+                    output.contains("~/.claude/settings.json"),
+                    "{failure} {output}"
+                );
+                assert!(!output.contains(common::TEST_KEY));
+            }
+        }
         assert!(doc["model"].is_null());
         assert_eq!(doc["unused_claude_keys"], json!([]));
         assert!(!text.contains("Claude keys present but not used"));

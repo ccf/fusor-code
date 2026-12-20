@@ -457,6 +457,11 @@ the report names the Fusor file that now supplies it. If the preview
 fails, the report explains why (`import_error` in JSON) and leaves the
 unused Claude key list empty until it can tell which keys are needed.
 
+Both previews explain skipped imports, including invalid model overrides
+for aliases you aren't using. They name the key, file and reason without
+printing the rejected value. The JSON report includes `import_warnings`
+and `import_notices` even if a later setting stops the preview.
+
 The report includes refused and unsupported keys, unreadable files and
 invalid rules. It lists unused Claude Code keys by file, showing names
 only, even for `env`. It hides credentials and omits pending imports from
