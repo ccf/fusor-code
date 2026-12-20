@@ -68,14 +68,16 @@ def test_install_release_for_container_architecture(tmp_path, install, arch):
     sums.write_text(f"{digest}  another.tar.gz\n{'0' * 64}  {name}\n")
     result = install(arch)
     binary = tmp_path / "installed-agent/fusor"
+    stamp = tmp_path / "installed-agent/archive.sha256"
     assert result.returncode != 0 and "checksum" in result.stderr
-    assert not binary.exists()
+    assert not binary.exists() and not stamp.exists()
 
     sums.write_text(f"{'0' * 64}  another.tar.gz\n{digest}  {name}\n")
     result = install(arch)
     assert result.returncode == 0, result.stderr
     assert binary.read_text() == "test binary"
     assert os.access(binary, os.X_OK)
+    assert stamp.read_text().strip() == digest
 
 
 def test_unsupported_architecture(install):
@@ -85,7 +87,8 @@ def test_unsupported_architecture(install):
 
 def test_local_archive_needs_no_release(tmp_path, install):
     archive = tmp_path / "unreleased '$(false)' build.tar.gz"
-    make_archive(archive)
+    digest = make_archive(archive)
     result = install("x86_64", str(archive))
     assert result.returncode == 0, result.stderr
     assert (tmp_path / "installed-agent/fusor").read_text() == "test binary"
+    assert (tmp_path / "installed-agent/archive.sha256").read_text().strip() == digest

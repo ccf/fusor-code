@@ -106,6 +106,28 @@ def test_empty_job(tmp_path):
     assert summary == {"configurations": [], "skipped": 0}
 
 
+def test_build_identity_groups_repeats_and_separates_archives_and_commits(tmp_path):
+    first = dict(PAIR, archive_sha256="a" * 64, fusor_version="fusor 0.1.0 (123456789abc)")
+    # Even a shared short hash or identical --version output must not combine archives.
+    second = dict(first, archive_sha256="a" * 63 + "b")
+    different_commit = dict(first, fusor_version="fusor 0.1.0 (23456789abcd)")
+    trial(tmp_path, "first", 1, configuration=first)
+    trial(tmp_path, "repeat", 0, configuration=first)
+    trial(tmp_path, "second", 0, configuration=second)
+    trial(tmp_path, "other-commit", 1, configuration=different_commit)
+    trial(tmp_path, "legacy", 0)
+    summary, table = collect(tmp_path)
+    rows = summary["configurations"]
+    assert summary["skipped"] == 0 and len(rows) == 4
+    assert "Archive" in table.splitlines()[0]
+    for build in (first, second, different_commit):
+        (row,) = (r for r in rows if r["configuration"] == build)
+        assert row["attempted"] == (2 if build == first else 1)
+        assert row["passed"] == int(build != second)
+        assert build["archive_sha256"] in table
+        assert build["fusor_version"] in table
+
+
 def test_permissions_are_part_of_the_measurement(tmp_path):
     default = dict(
         PAIR,

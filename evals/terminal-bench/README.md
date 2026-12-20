@@ -76,6 +76,14 @@ checks the matching entry in `SHA256SUMS` and installs
 and add `--ak local_archive=/opt/build/fusor.tar.gz` to a command. This
 trusted archive must already exist **inside** the sandbox, with a top-level
 `fusor` executable. It skips the release download and checksum lookup.
+The installer hashes and extracts the same private copy of the local archive.
+For a release it saves the digest that passed verification.
+
+Both paths install `/installed-agent/archive.sha256` alongside the binary.
+If using `--ak skip_install=true`, keep these two files together from the
+same installation. Before starting the task, the adapter reads the digest
+and runs `/installed-agent/fusor --version` as the agent without provider
+keys. Missing or invalid build information stops the run before it spends.
 
 ## Smoke test
 
@@ -205,8 +213,17 @@ result and `fusor-stderr.txt` the redacted diagnostics. A missing result is
 input, cache-read and output tokens and USD cost in total and per model.
 Cache writes stay separate in the result.
 
-`fusor-run.json` records the configuration, starting commit, wall time around
-the Fusor command, process exit, subtype, outcome, cost and delegation.
+`fusor-run.json` records the configuration, wall time around the Fusor
+command, process exit, subtype, outcome, cost and delegation. The top-level
+`git_commit` identifies the task's starting commit. Look inside
+`configuration` to identify the Fusor build.
+
+| Field | Meaning |
+|---|---|
+| `version` | Requested version pin |
+| `archive_sha256` | Full SHA-256 of the installed `.tar.gz` archive |
+| `fusor_version` | Version line printed by the installed binary, including its commit when available |
+
 The `configuration` object includes `permission_mode`, `permission_profile`
 (relative to `evals/`) and `approve_exec_config`. The collector includes
 these fields in both its grouping and its output.
@@ -233,8 +250,15 @@ save the JSON summary from stdout, run
 python3 evals/terminal-bench/collect.py 'jobs/<job-name>' > summary.json
 ```
 
-The collector groups graded attempts by configuration, including failed
-attempts and repeats in cost and time. It reports skipped trials separately.
+The collector groups graded attempts by the full configuration, including
+both build fields. Different archives stay separate even when they report
+the same version and commit. The table's `Archive` column shows the first
+12 hex digits. The details below the table and each JSON `configuration`
+give the full digest and version line. Older trials without build information
+stay separate from identified builds and show `?` in the table.
+
+The collector includes failed attempts and repeats in cost and time.
+It reports skipped trials separately.
 If any graded cost is unknown, the group's total and mean cost are `null`.
 Check skipped attempts separately when accounting for stage spend.
 

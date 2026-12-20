@@ -97,6 +97,7 @@ def collect(job):
             run["wall_clock_s"] = amount(run["wall_clock_s"])
             if run["cost_usd"] is not None:
                 run["cost_usd"] = amount(run["cost_usd"])
+            # Keep the full archive digest and the binary's version in the key.
             groups[json.dumps(config, sort_keys=True, allow_nan=False)].append(run)
         except (OSError, KeyError, TypeError, ValueError, InvalidOperation):
             skipped += 1
@@ -123,9 +124,10 @@ def print_table(summary):
         "exit_codes": "Exits",
         "delegation_runs": "Delegation",
     }
-    rows = [["Config", *columns.values()]]
+    rows = [["Config", "Archive", *columns.values()]]
     for i, row in enumerate(summary["configurations"], 1):
-        rows.append([str(i), *(show(row[key]) for key in columns)])
+        digest = row["configuration"].get("archive_sha256")
+        rows.append([str(i), show(digest)[:12], *(show(row[key]) for key in columns)])
     widths = [max(map(len, column)) for column in zip(*rows)]
     for row in rows:
         print(
@@ -134,7 +136,14 @@ def print_table(summary):
         )
     for i, row in enumerate(summary["configurations"], 1):
         config = {k: v for k, v in row["configuration"].items() if v is not None}
-        for label, fields in [(f"Config {i}", config), ("  Counts", row["delegation_counts"])]:
+        version = config.pop("fusor_version", None)
+        digest = config.pop("archive_sha256", None)
+        for label, fields in [
+            (f"Config {i}", config),
+            ("  Build", version),
+            ("  SHA256", digest),
+            ("  Counts", row["delegation_counts"]),
+        ]:
             print(
                 fill(
                     f"{label}  {show(fields)}",

@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import shlex
 import time
 from dataclasses import dataclass
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from harbor.agents.installed.base import BaseInstalledAgent, with_prompt_template
 
-from install_fusor import install_command, pinned_version
+from install_fusor import ARCHIVE_SHA256, install_command, pinned_version
 
 BINARY = "/installed-agent/fusor"
 EVALS = Path(__file__).resolve().parents[1]
@@ -223,6 +224,19 @@ git rev-parse --verify -q 'HEAD^{{commit}}' 2>/dev/null || :
             "FUSOR_NO_UPDATE_CHECK": "1",
         }, commit or None
 
+    async def _build(self, environment, env):
+        # Read the installed image even when Harbor skipped installation.
+        # Run the binary as the agent, before providing any credentials.
+        reply = await self.exec_as_agent(
+            environment, command=f"cat {ARCHIVE_SHA256} && {BINARY} --version", env=env
+        )
+        digest, _, version = self._redact(reply.stdout or "").strip().partition("\n")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError("Missing or invalid Fusor archive SHA-256. Reinstall the agent.")
+        if not version.startswith("fusor ") or "\n" in version:
+            raise RuntimeError("Invalid output from fusor --version")
+        return {"archive_sha256": digest, "fusor_version": version}
+
     async def _stats(self, environment, env, session):
         # This home contains only this attempt. "last" selects the latest lead
         # when a failed run didn't give us a session id.
@@ -270,6 +284,7 @@ git rev-parse --verify -q 'HEAD^{{commit}}' 2>/dev/null || :
         command = run_command(args, instruction)
         self._check_command(command)
         env, commit = await self._prepare(environment)
+        build = await self._build(environment, env)
         start = time.monotonic()
         try:
             reply = await self.exec_as_agent(environment, command=command, env={**env, **keys})
@@ -297,7 +312,7 @@ git rev-parse --verify -q 'HEAD^{{commit}}' 2>/dev/null || :
         if isinstance(stats.get("delegation"), dict):
             counts.update(stats["delegation"])
         row = {
-            "configuration": config,
+            "configuration": {**config, **build},
             "git_commit": commit,
             "exit_code": code,
             "subtype": result.get("subtype"),

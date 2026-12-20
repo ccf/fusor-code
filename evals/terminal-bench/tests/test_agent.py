@@ -1,10 +1,12 @@
 """Exercise Harbor's raising exec helper with real Bash and a scripted Fusor."""
 
 import asyncio
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import tarfile
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +20,7 @@ CODE = Path(__file__).resolve().parents[3] / "crates/fusor-code"
 FIXTURE = (CODE / "tests/fixtures/key-json.txt").read_text().splitlines()[1]
 STATS = (CODE / "src/testdata/key_session_stats_json.txt").read_text()
 SESSION = "019f1249-592a-7522-8f05-01ca8dd70bf6"
+BUILD = "fusor 1.2.3 (0123456789ab)"
 OPUS = "anthropic/claude-opus-5-5"
 LUNA = "openai/gpt-6-luna"
 ASTRA = "openai/gpt-6.3-astra"
@@ -44,6 +47,7 @@ class Environment:
     def __init__(self, directory):
         self.dir = directory
         self.commands = []
+        self.build = BUILD
         self.exit_code = 0
         self.output = FIXTURE.replace("<<N>>", "12").replace("<<LEAD>>", SESSION)
         self.stats = STATS.replace("LEAD", SESSION)
@@ -58,7 +62,7 @@ class Environment:
         if keys:
             assert keys == self.expected_keys
         assert "UNRELATED" not in env
-        command = command.replace("/installed-agent/fusor", "./fusor")
+        command = command.replace("/installed-agent/", "./installed-agent/")
         command = command.replace("/tmp/", f"{self.dir}/")
         result = subprocess.run(
             ["bash", "-o", "pipefail", "-c", command],
@@ -70,6 +74,7 @@ class Environment:
                 "STATS": self.stats,
                 "EXIT": str(self.exit_code),
                 "HELP": "--critic-model <ID>" if self.critic else "--sidekick-model <ID>",
+                "BUILD": self.build,
                 "ECHO_KEYS": str(int(self.echo_keys)),
                 **env,
             },
@@ -92,13 +97,20 @@ class Environment:
 def env(tmp_path, monkeypatch):
     for name, value in KEYS.items():
         monkeypatch.setenv(name, value)
-    binary = tmp_path / "fusor"
+    installed = tmp_path / "installed-agent"
+    installed.mkdir()
+    (installed / "archive.sha256").write_text("a" * 64 + "\n")
+    binary = installed / "fusor"
     binary.write_text(
         f"#!{sys.executable}\n"
         + r"""
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+if args == ["--version"]:
+    assert not any(k.endswith("_API_KEY") for k in os.environ)
+    print(os.environ["BUILD"])
+    sys.exit()
 if args == ["--help"]:
     print(os.environ["HELP"])
     sys.exit()
@@ -168,6 +180,63 @@ def test_installed_agent_setup(env):
     assert "version=1.2.3" in env.install and "SHA256SUMS" in env.install
     asyncio.run(agent(env, local_archive="/opt/local.tar.gz").setup(env))
     assert "/opt/local.tar.gz" in env.install and "curl" not in env.install
+
+
+def test_local_builds_with_the_same_version_and_path_have_different_identities(env):
+    binary = env.dir / "installed-agent/fusor"
+    archive = env.dir / "build.tar.gz"
+    configs = []
+    for build in ("first", "second"):
+        # The executable reports the same version and commit for both archives.
+        with binary.open("a") as script:
+            script.write(f"\n# {build}\n")
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(binary, arcname="fusor")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        a = agent(env, local_archive=archive.name)
+        asyncio.run(a.setup(env))
+        # Run the root command captured by the stand-in in its scratch directory.
+        installed = asyncio.run(env.exec(env.install, {}, None))
+        assert installed.returncode == 0, installed.stderr
+        archive.unlink()
+        asyncio.run(a.run("fix it", env, AgentContext()))
+        config = record(env)["configuration"]
+        assert config["version"] == "1.2.3"
+        assert config["fusor_version"] == BUILD
+        assert config["archive_sha256"] == digest
+        configs.append(config)
+    assert configs[0] != configs[1]
+
+
+def test_preinstalled_build_records_the_container_version_on_failure(env):
+    env.build = "fusor 1.2.3"
+    env.exit_code = 1
+    a = agent(env, skip_install=True)
+    asyncio.run(a.setup(env))
+    with pytest.raises(RuntimeError, match="Fusor exited 1"):
+        asyncio.run(a.run("fix it", env, AgentContext()))
+    config = record(env)["configuration"]
+    assert config["fusor_version"] == env.build
+    assert config["archive_sha256"] == "a" * 64
+
+
+@pytest.mark.parametrize("stamp", [None, "invalid", "f" * 63])
+def test_missing_or_invalid_build_digest_stops_before_the_task(env, stamp):
+    path = env.dir / "installed-agent/archive.sha256"
+    if stamp is None:
+        path.unlink()
+    else:
+        path.write_text(stamp)
+    with pytest.raises(RuntimeError, match="archive"):
+        run(env, skip_install=True)
+    assert not env.calls
+
+
+def test_empty_version_stops_before_the_task(env):
+    env.build = ""
+    with pytest.raises(RuntimeError, match="version"):
+        run(env)
+    assert not env.calls
 
 
 @pytest.mark.parametrize(
