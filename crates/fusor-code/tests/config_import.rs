@@ -47,6 +47,102 @@ fn init(env: &Env) -> Value {
 }
 
 #[test]
+fn a_failed_import_preview_explains_the_problem_without_classifying_claude_keys() {
+    for (failure, reason) in [
+        ("store", "session store schema 999 is newer"),
+        ("state", "settings-import.json is corrupt"),
+        ("budget", "invalid maxBudgetUsd"),
+        ("model", "invalid model setting"),
+        ("alias", "contains whitespace"),
+    ] {
+        let env = Env::new();
+        let home = env.fusor_dir();
+        let mut claude = json!({"model":"sonnet", "hooks":{"example":"never-print-hook"}});
+        match failure {
+            "store" => {
+                fs::create_dir(home.join("sessions")).unwrap();
+                fs::write(home.join("store.json"), r#"{"schema":999}"#).unwrap();
+            }
+            "state" => fs::write(home.join(STATE), "{never-print-state").unwrap(),
+            "budget" => claude["maxBudgetUsd"] = json!("never-print-budget"),
+            "model" => claude["model"] = json!("never-print-model"),
+            "alias" => {
+                claude["env"] = json!({"ANTHROPIC_DEFAULT_SONNET_MODEL":"never-print alias"})
+            }
+            _ => unreachable!(),
+        }
+        env.write_claude_settings(claude);
+        let before = fs::read(home.join("settings.json")).unwrap();
+        let state = fs::read(home.join(STATE)).ok();
+        let doc = config(&env, &[]);
+        let text = run(&env, &["config"]);
+        assert!(
+            doc["import_error"]
+                .as_str()
+                .is_some_and(|s| s.contains(reason)),
+            "{failure} {doc:#}"
+        );
+        assert!(text.contains(reason), "{failure} {text}");
+        assert!(doc["model"].is_null());
+        assert_eq!(doc["unused_claude_keys"], json!([]));
+        assert!(!text.contains("Claude keys present but not used"));
+        assert!(!text.contains("never-print") && !doc.to_string().contains("never-print"));
+        assert_eq!(fs::read(home.join(STATE)).ok(), state);
+        assert_eq!(fs::read(home.join("settings.json")).unwrap(), before);
+    }
+}
+
+#[test]
+fn an_unreadable_fusor_directory_still_produces_both_reports() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let home = env.fusor_dir();
+    env.write_fusor_settings(json!({"lead":{"model":"sonnet"}}));
+    // With search permission alone, a file at a known path is still readable.
+    for mode in [0o000, 0o100] {
+        fs::set_permissions(&home, fs::Permissions::from_mode(mode)).unwrap();
+        let can_open = fs::File::open(&home).is_ok();
+        let json = env
+            .fusor()
+            .args(["config", "report", "--json"])
+            .output()
+            .unwrap();
+        let text = env.fusor().arg("config").output().unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        if can_open {
+            // Root can open a mode-000 directory.
+            continue;
+        }
+        assert!(
+            json.status.success() && text.status.success(),
+            "{json:?} {text:?}"
+        );
+        let doc: Value = serde_json::from_slice(&json.stdout).unwrap();
+        assert!(
+            doc["file_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["file"] == json!(home)
+                    && entry["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Permission denied")),
+            "{doc:#}"
+        );
+        assert!(
+            String::from_utf8(text.stdout)
+                .unwrap()
+                .contains("Permission denied")
+        );
+        if mode == 0o100 {
+            assert_eq!(doc["effective"]["lead.model"]["value"], SONNET);
+        }
+    }
+}
+
+#[test]
 fn config_predicts_the_upgrade_and_then_names_the_saved_file() {
     let env = upgrade();
     let personal = env.fusor_dir().join("settings.json");
@@ -180,6 +276,13 @@ fn a_blocked_pending_alias_cannot_silently_share_the_builtin_model() {
     let out = env.fusor().args(["init", "--yes"]).output().unwrap();
     assert!(report["model"].is_null(), "{report}");
     assert!(report["model_error"].is_string());
+    assert!(
+        report["import_error"]
+            .as_str()
+            .unwrap()
+            .contains("[redacted]")
+    );
+    assert_eq!(report["unused_claude_keys"], json!([]));
     assert!(!report.to_string().contains(common::TEST_KEY));
     assert!(!out.status.success());
     assert!(

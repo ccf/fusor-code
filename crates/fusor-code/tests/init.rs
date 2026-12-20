@@ -31,6 +31,163 @@ fn init(env: &Env, code: i32) -> String {
 }
 
 #[test]
+fn local_overrides_leave_each_existing_shared_setting_alone() {
+    let shared = r#"{"lead":{"model":"openai:gpt-6.3-astra"},"sidekick":{"model":"openai:gpt-6-luna"},"pairEffort":"high","profile":{"level":"max"}}"#;
+    let local = r#"{"model":"haiku","sidekick":{"model":"none"},"pairEffort":"low","profile":{"level":"standard"}}"#;
+    let env = trusted(&[(SHARED, shared), (LOCAL, local)]);
+    let text = init(&env, 0);
+    assert_eq!(
+        fs::read_to_string(env.repo_path().join(SHARED)).unwrap(),
+        shared
+    );
+    assert_eq!(
+        fs::read_to_string(env.repo_path().join(LOCAL)).unwrap(),
+        local
+    );
+    for (key, mine, theirs) in [
+        ("lead.model", "haiku", "openai:gpt-6.3-astra"),
+        ("sidekick.model", "none", "openai:gpt-6-luna"),
+        ("pairEffort", "low", "high"),
+        ("profile.level", "standard", "max"),
+    ] {
+        let count = text
+            .lines()
+            .filter(|line| {
+                line.contains(key)
+                    && line.contains(mine)
+                    && line.contains(theirs)
+                    && line.contains("stays local")
+            })
+            .count();
+        assert_eq!(
+            count, 2,
+            "{key} should be explained in the preview and the result: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_local_lead_protects_either_shared_spelling_when_the_sidekick_falls_back() {
+    for shared in [
+        r#"{"model":"openai:gpt-6.3-astra","sidekick":{"model":"openai:gpt-6-luna"}}"#,
+        r#"{"lead":{"model":"openai:gpt-6.3-astra"},"sidekick":{"model":"openai:gpt-6-luna"}}"#,
+    ] {
+        let env = trusted(&[(SHARED, shared), (LOCAL, r#"{"lead":{"model":"haiku"}}"#)]);
+        let text = init(&env, 0);
+        assert!(
+            text.contains("stays local")
+                && text.contains("openai:gpt-6.3-astra")
+                && text.contains("haiku")
+                && text.contains("no OpenAI API key"),
+            "{text}"
+        );
+        let saved: Value =
+            serde_json::from_slice(&fs::read(env.repo_path().join(SHARED)).unwrap()).unwrap();
+        let before: Value = serde_json::from_str(shared).unwrap();
+        for key in ["model", "lead", "sidekick"] {
+            assert_eq!(saved.get(key), before.get(key), "{key}");
+        }
+    }
+}
+
+#[test]
+fn local_values_can_fill_only_missing_shared_fields_and_the_preview_says_so() {
+    let env = trusted(&[
+        (
+            SHARED,
+            r#"{"lead":{"note":"preserve"},"profile":{"future":1}}"#,
+        ),
+        (
+            LOCAL,
+            r#"{"lead":{"model":"haiku"},"sidekick":{"model":"none"},"pairEffort":"low","profile":{"level":"max"}}"#,
+        ),
+    ]);
+    let text = init(&env, 0);
+    for (key, value) in [
+        ("lead.model", "anthropic:claude-haiku-5-5"),
+        ("sidekick.model", "none"),
+        ("pairEffort", "low"),
+        ("profile.level", "max"),
+    ] {
+        let count = text
+            .lines()
+            .filter(|line| {
+                line.contains(key)
+                    && line.contains(value)
+                    && line.contains("becomes the shared choice")
+            })
+            .count();
+        assert_eq!(count, 2, "{key}: {text}");
+    }
+    let file = env.repo_path().join(SHARED);
+    let saved = fs::read(&file).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved).unwrap(),
+        json!({
+            "lead":{"note":"preserve","model":"anthropic:claude-haiku-5-5"},
+            "sidekick":{"model":"none"},"pairEffort":"low","profile":{"future":1,"level":"max"}
+        })
+    );
+    assert!(init(&env, 0).contains("Nothing needed changing"));
+    assert_eq!(fs::read(file).unwrap(), saved);
+}
+
+#[test]
+fn local_choices_are_explained_even_when_only_the_settings_write_succeeds() {
+    let env = trusted(&[
+        (SHARED, r#"{"lead":{"model":"sonnet"}}"#),
+        (LOCAL, r#"{"lead":{"model":"haiku"},"pairEffort":"high"}"#),
+    ]);
+    let root = env.repo_path();
+    fs::create_dir(root.join(".gitignore")).unwrap();
+    let text = init(&env, 1);
+    let (_, result) = text.split_once("Saved .fusor/settings.json").unwrap();
+    for phrase in [
+        "Could not update .gitignore",
+        "stays local",
+        "sonnet",
+        "haiku",
+        "pairEffort",
+        "high",
+        "becomes the shared choice",
+    ] {
+        assert!(result.contains(phrase), "{phrase}: {text}");
+    }
+    let saved: Value = serde_json::from_slice(&fs::read(root.join(SHARED)).unwrap()).unwrap();
+    assert_eq!(saved["lead"]["model"], "sonnet");
+    assert_eq!(saved["pairEffort"], "high");
+}
+
+#[test]
+fn a_repeat_with_two_skipped_roles_and_a_shareable_setting_still_succeeds() {
+    let shared =
+        r#"{"lead":{"model":"openai:gpt-6.3-astra"},"sidekick":{"model":"openai:gpt-6-luna"}}"#;
+    for settings in [
+        json!({"pairEffort":"high"}),
+        json!({"profile":{"level":"standard"}}),
+    ] {
+        let env = trusted(&[(SHARED, shared)]);
+        env.write_fusor_settings(settings.clone());
+        let first = init(&env, 0);
+        assert!(first.contains("Saved"), "{first}");
+        let path = env.repo_path().join(SHARED);
+        let saved = fs::read(&path).unwrap();
+        let mut expected: Value = serde_json::from_str(shared).unwrap();
+        expected
+            .as_object_mut()
+            .unwrap()
+            .extend(settings.as_object().unwrap().clone());
+        assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), expected);
+        let second = init(&env, 0);
+        assert!(
+            second.contains("Nothing needed changing") && !second.contains("Saved"),
+            "{second}"
+        );
+        assert_eq!(fs::read(path).unwrap(), saved);
+    }
+}
+
+#[test]
 fn unavailable_shared_models_are_named_twice_and_never_replaced_with_personal_fallbacks() {
     let before =
         r#"{"lead":{"model":"openai:gpt-6.3-astra"},"sidekick":{"model":"openai:gpt-6-luna"}}"#;
@@ -274,7 +431,7 @@ fn update_preserves_order_siblings_and_modes_and_warns_about_tracked_local_choic
     assert_eq!(
         value,
         json!({
-            "z":0, "lead":{"note":"keep","model":"anthropic:claude-haiku-5-5"},
+            "z":0, "lead":{"note":"keep","model":"opus"},
             "a":1, "profile":{"future":true, "level":"standard"}, "sidekick":{"model":"none"}
         })
     );
@@ -521,4 +678,44 @@ fn malformed_shared_json_is_diagnosed_even_if_no_pair_is_available() {
         "{"
     );
     assert!(!env.repo_path().join(".gitignore").exists());
+}
+
+#[test]
+fn per_clone_excludes_still_need_a_shared_ignore_entry() {
+    for (source, rule) in [
+        (".git/info/exclude", ".fusor/settings.local.json\n"),
+        // A private excludes file can have a name that looks like a source
+        // and line number in the human-readable check-ignore output.
+        (".gitignore:1:private", "settings.local.json\n"),
+        // An excluded parent can keep winning even after init adds the line.
+        (".git/info/exclude", ".fusor/\n"),
+    ] {
+        let env = trusted(&[(".gitignore", "*.log\n")]);
+        let root = env.repo_path();
+        let exclude = root.join(source);
+        fs::write(&exclude, rule).unwrap();
+        if source != ".git/info/exclude" {
+            env.git_cmd(&["config", "--local", "core.excludesFile", source]);
+        }
+        env.git_cmd(&["check-ignore", "--quiet", "--no-index", LOCAL]);
+        for _ in 0..2 {
+            init(&env, 0);
+            assert_eq!(
+                fs::read_to_string(root.join(".gitignore")).unwrap(),
+                format!("*.log\n{IGNORE}\n"),
+                "{source} {rule:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), rule);
+        fs::remove_file(exclude).unwrap();
+        env.git_cmd(&["check-ignore", "--quiet", "--no-index", LOCAL]);
+    }
+}
+
+#[test]
+fn a_nested_worktree_gitignore_can_supply_the_local_rule() {
+    let env = trusted(&[(".fusor/.gitignore", "settings.local.json\n")]);
+    init(&env, 0);
+    assert!(!env.repo_path().join(".gitignore").exists());
+    env.git_cmd(&["check-ignore", "--quiet", "--no-index", LOCAL]);
 }

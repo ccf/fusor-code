@@ -293,15 +293,23 @@ Fusor writes full `provider:model` references for the current lead and
 sidekick, any explicit `pairEffort` and the current `profile.level` to
 `.fusor/settings.json` at the root. It leaves out your lead-only
 `effortLevel`, credentials, access choices, prices, dollar cap, aliases and
-personal preferences. Check the preview if you use local overrides. A
-model you chose locally can become the shared choice too.
+personal preferences.
+
+Fusor checks each role, the shared effort and the level separately. A
+choice in `.fusor/settings.local.json` stays local if the shared file
+already sets that field. For example, if the repository names Astra as
+lead and you use Haiku locally, the shared lead stays Astra. If the
+shared file leaves a field unset, `fusor init` proposes sharing your
+local choice for it. The preview and result explain both cases.
 
 Fusor resolves both roles even before the first commit, when a chat
 cannot yet delegate. Only an explicit solo choice saves `"none"` for the
 sidekick. If you cannot run a shared model, `fusor init` leaves that role
 alone and explains why. Your personal fallback stays private. If both
-shared models are skipped and no effort or level change remains, the
-command writes nothing and exits with a nonzero status.
+shared models are skipped and there is no explicit shared effort or level
+to save, the command writes nothing and exits with a nonzero status.
+If the settings and ignore rule are already in place, repeating a
+successful save also succeeds.
 
 Here is an example with comments. Fusor writes ordinary JSON without comments.
 The `critic` role is planned. Omit that line in this version, as `fusor init` does.
@@ -318,10 +326,12 @@ The `critic` role is planned. Omit that line in this version, as `fusor init` do
 
 Commit the shared file and any change to the root `.gitignore`. Fusor adds
 `/.fusor/settings.local.json` when needed and leaves the local file alone.
-It checks Git's rules and warns if the shared file is ignored or a negation
-leaves the local file visible. If Git already tracks the local file, the
-ignore entry cannot untrack it. To keep the file on disk and remove it from
-the index, run
+An existing rule in the checkout's `.gitignore` files counts. A rule in
+`.git/info/exclude` or a private excludes file applies only to this clone,
+so Fusor still adds the shared entry. It warns if the shared file is
+ignored or a negation leaves the local file visible. If Git already
+tracks the local file, the ignore entry cannot untrack it. To keep the
+file on disk and remove it from the index, run
 `git rm --cached -- .fusor/settings.local.json` and commit the removal.
 
 Fusor checks trust again when you confirm. It keeps unrelated settings,
@@ -443,7 +453,9 @@ Before an upgrade has carried your settings across, both `fusor config` and
 For example, `pending import from ~/.claude/settings.json (model)` means
 the lead still comes from that file. Neither command saves personal
 settings or marks the import complete. After launch saves the choice,
-the report names the Fusor file that now supplies it.
+the report names the Fusor file that now supplies it. If the preview
+fails, the report explains why (`import_error` in JSON) and leaves the
+unused Claude key list empty until it can tell which keys are needed.
 
 The report includes refused and unsupported keys, unreadable files and
 invalid rules. It lists unused Claude Code keys by file, showing names

@@ -453,6 +453,8 @@ fn init_shows_old_and_new_choices_and_merges_edits_made_while_confirming() {
         "lead.model",
         "sonnet",
         "anthropic:claude-opus-5-5",
+        "stays local",
+        "becomes the shared choice",
         "pairEffort",
         "low",
     ] {
@@ -469,7 +471,7 @@ fn init_shows_old_and_new_choices_and_merges_edits_made_while_confirming() {
     rig.wait_for_exit(0);
     let saved: Value = serde_json::from_slice(&fs::read(shared).unwrap()).unwrap();
     assert_eq!(saved["lead"]["note"], "keep");
-    assert_eq!(saved["lead"]["model"], "anthropic:claude-opus-5-5");
+    assert_eq!(saved["lead"]["model"], "sonnet");
     assert_eq!(saved["pairEffort"], "low");
     assert_eq!(saved["autoCompactEnabled"], false);
     assert!(project.join(".gitignore").is_file());

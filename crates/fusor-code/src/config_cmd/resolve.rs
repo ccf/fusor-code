@@ -153,6 +153,7 @@ impl Resolution {
                 model: flags.model.is_some(),
                 effort: flags.effort.is_some(),
                 budget: flags.max_budget_usd.is_some(),
+                hide_inputs: matches!(purpose, Purpose::Report(_)),
             }),
             resuming: false,
         };
@@ -172,7 +173,13 @@ impl Resolution {
             });
         let (settings, pending, import_error) = match proposal {
             Ok((trial, pending)) => (trial, pending, None),
-            Err(e) => (settings, Default::default(), Some(e)),
+            Err(e) => {
+                // Without a completed trial merge, we cannot tell which
+                // Claude keys are still waiting to be imported.
+                let mut settings = settings;
+                settings.unused_claude_keys.clear();
+                (settings, Default::default(), Some(e))
+            }
         };
         let choices = ModelChoices {
             resuming: false,
@@ -184,8 +191,7 @@ impl Resolution {
         let resolve = |role, skipped: &mut Vec<String>| {
             let selection = selection.as_ref().map_err(Clone::clone)?;
             if import_error.is_some() {
-                // Import errors can quote values from unused Claude settings.
-                return Err("Cannot preview a pending settings import. Launch will check it before the first request.".into());
+                return Err("the pending settings import could not be previewed".into());
             }
             let choice = choices
                 .choose_role(role, Some(&check), skipped)

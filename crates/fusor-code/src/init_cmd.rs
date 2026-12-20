@@ -138,8 +138,8 @@ fn share(
     let choices = repo_settings::Choices::new(
         settings,
         &roles.skipped,
-        roles.lead.map(|r| r.full()),
-        roles.sidekick.map(|r| r.full()),
+        roles.lead.map(|r| (r.full(), r.source)),
+        roles.sidekick.map(|r| (r.full(), r.source)),
         settings.sidekick_effort().map(|s| s.value),
         Some(
             settings

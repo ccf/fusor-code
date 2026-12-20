@@ -89,15 +89,18 @@ pub fn run(mut flags: Options) -> u8 {
     let paths = &launch.paths;
     let root = &paths.project_root;
     let store = first_run::load_store(paths);
-    let snapshot = match crate::carry::snapshot_fs(&launch) {
-        Ok((snapshot, _)) => snapshot,
-        Err(e) => {
-            eprintln!("fusor: {}", safe(&e));
-            return exit::FAILED;
-        }
-    };
+    // A report can still explain what it could read when the settings
+    // directory cannot be opened or locked. It never writes this snapshot.
+    let (snapshot, lock_error) = crate::carry::snapshot_fs(&launch)
+        .unwrap_or_else(|e| (crate::carry::read_snapshot(&launch), Some(e)));
     let (how, settings, mut report) =
         report_settings(paths, &snapshot, store.as_ref().ok(), &mut flags.settings);
+    if let Some(error) = lock_error {
+        report.file_errors.push((
+            paths.fusor_dir.clone(),
+            format!("Could not lock the settings directory. Read without the lock. {error}"),
+        ));
+    }
     let trust_error = store.err();
     let (key, line, view) = match how {
         Trust::Listed(v) => ("listed", "yes", Some(v)),
@@ -206,6 +209,9 @@ pub fn run(mut flags: Options) -> u8 {
         problem.rule = scanner.redact(&problem.rule).text;
     }
     let mut doc = report_json(&report, &policy.invalid_rules);
+    if let Some(error) = &choices.import_error {
+        doc["import_error"] = json!(error);
+    }
     doc["effective"] = effective;
     doc["skipped_models"] = skipped_models;
     doc["unused_claude_keys"] = settings
@@ -253,6 +259,9 @@ pub fn run(mut flags: Options) -> u8 {
         println!("Trusted: {line}");
         if let Some(e) = trust_error {
             println!("Trust store: {}", safe(&e));
+        }
+        if let Some(error) = &choices.import_error {
+            println!("Cannot preview a pending settings import. {}", safe(error));
         }
         match (&lead, &model_error) {
             (Some(lead), _) => {
@@ -305,7 +314,10 @@ pub fn run(mut flags: Options) -> u8 {
         let text = scanner
             .redact(&report_text(&report, &policy.invalid_rules))
             .text;
-        if text.is_empty() && choices.skipped.reasons().next().is_none() {
+        if text.is_empty()
+            && choices.skipped.reasons().next().is_none()
+            && choices.import_error.is_none()
+        {
             println!("Nothing was skipped.");
         } else {
             print!("{text}");

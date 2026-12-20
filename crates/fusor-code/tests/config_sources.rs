@@ -339,7 +339,10 @@ fn flags_rules_refusals_and_fallback_keep_their_own_sources() {
 fn claude_names_and_diagnostics_never_reveal_unused_values_or_credentials() {
     let env = Env::new();
     env.write_claude_settings(json!({"env":{"NAME":"never-print-env"},"model":"never-print-model","hooks":{"custom":"never-print-hook"}}));
+    // The personal lead keeps the Claude model unused. A failed import preview
+    // cannot classify that file's keys and is tested separately.
     env.write_fusor_settings(json!({
+        "lead":{"model":"sonnet"},
         "providers":{"anthropic":{"baseUrl":"https://user:never-print-password@example.org/v1?key=never-print-query#never-print-fragment","apiKey":"never-print-key"}},
         "permissions":{"deny":[format!("Bash(echo {TEST_KEY})")],"ask":[format!("BadTool({TEST_KEY})")]},
         "attribution":{"pr":TEST_KEY}, "env":{"PUBLIC":"never-print-other"}

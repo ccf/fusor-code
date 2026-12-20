@@ -3,6 +3,7 @@
 
 mod lossless;
 
+use std::collections::BTreeSet;
 use std::fs::{File, Permissions};
 use std::io::{self, BufReader, Read, Seek, Write};
 use std::os::unix::fs::MetadataExt;
@@ -19,7 +20,7 @@ use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, renameat, unlinka
 use rustix::io::Errno;
 use serde_json::{Map, Value, json};
 
-use crate::headless::Skipped;
+use crate::headless::{ModelSource, Skipped};
 
 const SETTINGS: &str = ".fusor/settings.json";
 pub(crate) const LOCAL: &str = ".fusor/settings.local.json";
@@ -30,6 +31,8 @@ pub(crate) struct Choices {
     lead: Option<String>,
     /// "none" only for deliberate solo use. Never save a forced solo run.
     sidekick: Option<String>,
+    /// Local values may fill a missing field but never replace a shared choice.
+    local: BTreeSet<&'static str>,
     /// A rejected shared choice stays in the checkout. Its fallback is personal.
     kept: Vec<String>,
     /// Leave unselected settings alone, including the level for a model-only save.
@@ -41,6 +44,7 @@ pub(crate) struct Preview {
     choices: Choices,
     previous: Vec<Change>,
     lines: Vec<String>,
+    sharing: Vec<String>,
 }
 
 #[derive(PartialEq)]
@@ -51,10 +55,16 @@ struct Change {
 }
 
 impl Change {
-    fn show(&self, scanner: &Scanner) -> String {
+    fn show(&self, scanner: &Scanner, local: bool) -> String {
         let key = self.key;
         let old = self.old.as_ref().map(|s| json!(scanner.redact(s).text));
         match (old, &self.new) {
+            (Some(old), Some(new)) if local => {
+                format!("{key}: local override {new} stays local. Shared choice {old} unchanged.")
+            }
+            (None, Some(new)) if local => {
+                format!("{key}: local value {new} becomes the shared choice.")
+            }
             (Some(old), None) => format!("{key}: {old} (replaced by lead.model)"),
             (Some(old), Some(new)) if old == *new => format!("{key}: {new} (unchanged)"),
             (Some(old), Some(new)) => format!("{key}: {old} -> {new}"),
@@ -143,40 +153,62 @@ pub(crate) fn check_settings(paths: &ConfigPaths) -> Result<(), String> {
 }
 
 impl Choices {
-    /// Only a rejection of the shared file protects a role. A rejected local
-    /// choice can still fall through to a working shared choice. Do this before
-    /// requiring a usable fallback, since it will never be published.
+    /// Keep the winning source for each role. A rejected local choice can
+    /// fall through to a working shared choice, but a rejected shared choice
+    /// must never be replaced with a personal fallback.
     pub fn new(
         settings: &MergedSettings,
         skipped: &Skipped,
-        lead: Result<String, String>,
-        sidekick: Result<String, String>,
+        lead: Result<(String, ModelSource), String>,
+        sidekick: Result<(String, ModelSource), String>,
         pair_effort: Option<Effort>,
         level: Option<LevelName>,
     ) -> Result<Self, String> {
         let mut kept = Vec::new();
-        let mut select = |role, reasons: &[String], selected: Result<String, String>| {
-            if let Some((choice, reason)) = settings
-                .model_choices(role)
-                .zip(reasons)
-                .find(|(s, _)| s.scope == Scope::FusorProject)
-            {
-                let key = choice.pointer.trim_start_matches('/').replace('/', ".");
-                kept.push(format!("{key} unchanged ({}). {reason}", choice.value));
-                Ok(None)
-            } else {
-                selected.map(Some)
-            }
-        };
+        let mut local = BTreeSet::new();
+        let mut select =
+            |role, reasons: &[String], selected: Result<(String, ModelSource), String>| {
+                if let Some((choice, reason)) = settings
+                    .model_choices(role)
+                    .zip(reasons)
+                    .find(|(s, _)| s.scope == Scope::FusorProject)
+                {
+                    let key = choice.pointer.trim_start_matches('/').replace('/', ".");
+                    kept.push(format!("{key} unchanged ({}). {reason}", choice.value));
+                    Ok(None)
+                } else {
+                    selected.map(|(model, source)| {
+                        if matches!(source, ModelSource::File(Scope::FusorLocal, _)) {
+                            local.insert(match role {
+                                AgentRole::Lead => "lead.model",
+                                AgentRole::Sidekick => "sidekick.model",
+                            });
+                        }
+                        Some(model)
+                    })
+                }
+            };
         let lead = select(AgentRole::Lead, &skipped.lead, lead)?;
         let sidekick = select(AgentRole::Sidekick, &skipped.sidekick, sidekick)?;
         // Don't turn the built-in level into the only change after both roles fell back.
         let level = level.filter(|&l| {
             l != LevelName::default() || kept.len() < 2 || settings.level_choice().is_some()
         });
+        if settings
+            .sidekick_effort()
+            .is_some_and(|s| s.scope == Scope::FusorLocal && pair_effort == Some(s.value))
+        {
+            local.insert("pairEffort");
+        }
+        if settings.level_choice().is_some_and(|s| {
+            s.scope == Scope::FusorLocal && level.map(LevelName::as_str) == Some(s.value)
+        }) {
+            local.insert("profile.level");
+        }
         Ok(Self {
             lead,
             sidekick,
+            local,
             kept,
             pair_effort,
             level,
@@ -198,16 +230,25 @@ impl Choices {
         for line in &mut self.kept {
             *line = scanner.redact(line).text;
         }
-        let lines = self
-            .kept
-            .iter()
-            .cloned()
-            .chain(previous.iter().map(|change| change.show(scanner)))
-            .collect();
+        let mut lines = self.kept.clone();
+        let mut sharing = Vec::new();
+        for change in &previous {
+            let local = self.local.contains(change.key);
+            let line = change.show(scanner, local);
+            if local {
+                if change.old.is_some() {
+                    self.kept.push(line.clone());
+                } else {
+                    sharing.push(line.clone());
+                }
+            }
+            lines.push(line);
+        }
         Ok(Preview {
             choices: self,
             previous,
             lines,
+            sharing,
         })
     }
 
@@ -228,6 +269,7 @@ impl Choices {
             Ok(())
         };
         if self.lead.is_some()
+            && !self.local.contains("lead.model")
             && let Some(model) = doc.shift_remove("model")
         {
             record("model", Some(model), None)?;
@@ -242,6 +284,22 @@ impl Choices {
             ),
         ] {
             let Some(value) = value else { continue };
+            // Check the current document both at preview and under the lock.
+            // A legacy model is an existing lead even without a lead object.
+            if self.local.contains(key) {
+                let shared = match key.split_once('.') {
+                    Some(("lead", "model")) => doc
+                        .get("lead")
+                        .and_then(|lead| lead.get("model"))
+                        .or_else(|| doc.get("model")),
+                    Some((parent, field)) => doc.get(parent).and_then(|obj| obj.get(field)),
+                    None => doc.get(key),
+                };
+                if let Some(existing) = shared {
+                    record(key, Some(existing.clone()), Some(value))?;
+                    continue;
+                }
+            }
             let (object, field) = if let Some((parent, field)) = key.split_once('.') {
                 let object = doc
                     .entry(parent)
@@ -271,13 +329,9 @@ impl Preview {
     }
 
     /// A fallback alone must never cause a write, including to .gitignore.
+    /// A selected field still counts when the previous run already saved it.
     pub fn check_changes(&self) -> Result<(), String> {
-        if self.choices.kept.len() == 2
-            && self
-                .previous
-                .iter()
-                .all(|field| field.old.as_deref() == field.new.as_ref().and_then(Value::as_str))
-        {
+        if self.previous.is_empty() {
             return Err(format!(
                 "Nothing was written. {}",
                 self.choices.kept.join(" ")
@@ -288,31 +342,35 @@ impl Preview {
 
     pub fn save(&self, paths: &ConfigPaths) -> Result<Vec<String>, String> {
         self.check_changes()?;
-        self.save_files(paths).map_err(|mut error| {
-            for line in &self.choices.kept {
+        let mut result = self.choices.kept.clone();
+        self.save_files(paths, &mut result).map_err(|mut error| {
+            for line in &result {
                 error.push(' ');
                 error.push_str(line);
             }
             error
-        })
+        })?;
+        Ok(result)
     }
 
-    fn save_files(&self, paths: &ConfigPaths) -> Result<Vec<String>, String> {
+    fn save_files(&self, paths: &ConfigPaths, result: &mut Vec<String>) -> Result<(), String> {
         let root = File::from(
             open(&paths.project_root, directory_flags(), Mode::empty()).map_err(failed)?,
         );
         lock_settings_exclusive(&root, &paths.project_root).map_err(failed)?;
         check_targets(paths)?;
         let saved = self.write_settings(&root).map_err(failed)?;
+        // These values are now shared even if updating .gitignore fails.
+        result.extend_from_slice(&self.sharing);
         let project = &paths.project_root;
         let status = if saved {
             format!("Saved {SETTINGS}.")
         } else {
             format!("{SETTINGS} unchanged.")
         };
-        // A matching rule includes deliberate negations. Don't add a duplicate
-        // line or override a negation. Verify what Git actually ignores below.
-        let updated = check_ignore(&root, project, LOCAL, "--verbose")
+        // Respect the checkout's rules (including negations). Excludes private
+        // to this clone won't protect the next person who checks it out.
+        let updated = check_ignore(&root, project, LOCAL, IgnoreQuery::WorktreeRule)
             .and_then(|matched| {
                 if matched {
                     Ok(false)
@@ -321,7 +379,6 @@ impl Preview {
                 }
             })
             .map_err(|e| format!("{status} Could not update .gitignore. {e}"))?;
-        let mut result = self.choices.kept.clone();
         result.push(match (saved, updated) {
             (_, true) => format!("{status} Updated .gitignore."),
             (true, false) => status,
@@ -341,7 +398,7 @@ impl Preview {
                 format!("Git ignores {SETTINGS}. Check your ignore rules before committing."),
             ),
         ] {
-            match check_ignore(&root, project, file, "--quiet") {
+            match check_ignore(&root, project, file, IgnoreQuery::Effective) {
                 Ok(ignored) if ignored == expected => {}
                 Ok(_) => result.push(format!("fusor: warning: {warning}")),
                 Err(error) => result.push(format!(
@@ -349,7 +406,7 @@ impl Preview {
                 )),
             }
         }
-        Ok(result)
+        Ok(())
     }
 
     fn write_settings(&self, root: &File) -> io::Result<bool> {
@@ -361,13 +418,15 @@ impl Preview {
         let (mut doc, mode) = settings(&dir)?;
         let previous = doc.clone();
         let changes = self.choices.merge(&mut doc)?;
-        if doc == previous {
-            return Ok(false);
-        }
+        // A newly added shared value can turn a proposed local addition
+        // into a no-op. Check the preview before reporting that outcome.
         if changes != self.previous {
             return Err(io::Error::other(
                 "A choice changed since the preview. Review it and try again.",
             ));
+        }
+        if doc == previous {
+            return Ok(false);
         }
         let mut bytes = serde_json::to_vec_pretty(&doc)?;
         bytes.push(b'\n');
@@ -442,22 +501,58 @@ pub(crate) fn tracked(root: &Path) -> Result<bool, String> {
     Err("fusor init requires a Git repository with a readable index.".into())
 }
 
+enum IgnoreQuery {
+    WorktreeRule,
+    Effective,
+}
+
 /// --no-index also checks a tracked path, so the ignore rules and the warning
 /// that a tracked file stays tracked are independent.
-fn check_ignore(root: &File, project: &Path, path: &str, flag: &str) -> io::Result<bool> {
+fn check_ignore(root: &File, project: &Path, path: &str, query: IgnoreQuery) -> io::Result<bool> {
+    use std::process::Stdio;
+
     // Git opens both ignore files itself and can block forever on a FIFO.
     // Check each path with NOFOLLOW and NONBLOCK before asking Git to read it.
     let dir = File::from(openat(root, ".fusor", directory_flags(), Mode::empty())?);
     existing_file(root, ".gitignore")?;
     existing_file(&dir, ".gitignore")
         .map_err(|e| io::Error::other(format!("Cannot read .fusor/.gitignore. {e}")))?;
-    let status = git(project)
-        .args(["check-ignore", "--no-index", flag, "--", path])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
+    let mut cmd = git(project);
+    cmd.args(["check-ignore", "--no-index"])
+        .stderr(Stdio::null());
+    let (status, matched) = match query {
+        IgnoreQuery::Effective => (
+            cmd.args(["--quiet", "--", path])
+                .stdout(Stdio::null())
+                .status()?,
+            true,
+        ),
+        IgnoreQuery::WorktreeRule => {
+            // -z separates the source from the line number unambiguously,
+            // even if the excludes file has colons or non-UTF-8 bytes.
+            let mut child = cmd
+                .args(["--verbose", "-z", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let sent = child
+                .stdin
+                .take()
+                .expect("piped stdin")
+                .write_all(format!("{path}\0").as_bytes());
+            let out = child.wait_with_output()?;
+            sent?;
+            // Git runs from the root. Only these two .gitignore files can
+            // match a path immediately below .fusor/.
+            let source = out.stdout.split(|&b| b == 0).next();
+            (
+                out.status,
+                matches!(source, Some(b".gitignore" | b".fusor/.gitignore")),
+            )
+        }
+    };
     match status.code() {
-        Some(0) => Ok(true),
+        Some(0) => Ok(matched),
         Some(1) => Ok(false),
         _ => Err(io::Error::other(format!(
             "git check-ignore failed for {path}."
@@ -471,12 +566,26 @@ fn update_ignore(root: &File) -> io::Result<bool> {
     let mut previous = None;
     let mut newline: &[u8] = b"\n";
     if let Some(file) = &mut original {
+        // A private exclude for the entire .fusor directory can hide even
+        // the exact line we added last time from Git's verbose report.
+        let mut remaining = Some(IGNORE);
         for byte in BufReader::new(&mut *file).bytes() {
             let byte = byte?;
-            if byte == b'\n' && previous == Some(b'\r') {
-                newline = b"\r\n";
+            if byte == b'\n' {
+                if matches!(remaining, Some([])) {
+                    return Ok(false);
+                }
+                if previous == Some(b'\r') {
+                    newline = b"\r\n";
+                }
+                remaining = Some(IGNORE);
+            } else if !matches!(remaining, Some([])) || !matches!(byte, b'\r' | b' ') {
+                remaining = remaining.and_then(|rest| rest.strip_prefix(&[byte]));
             }
             previous = Some(byte);
+        }
+        if matches!(remaining, Some([])) {
+            return Ok(false);
         }
         file.rewind()?;
     }
@@ -537,6 +646,7 @@ mod tests {
         Choices {
             lead: Some("anthropic:claude-opus-5-5[1m]".into()),
             sidekick: Some("none".into()),
+            local: BTreeSet::new(),
             kept: Vec::new(),
             pair_effort: Some(Effort::High),
             level: Some(LevelName::Max),
@@ -626,6 +736,25 @@ mod tests {
         assert!(doc.get("model").is_none());
         assert_eq!(doc["lead"]["model"], "anthropic:claude-opus-5-5[1m]");
         assert_eq!(doc["pairEffort"], "high");
+    }
+
+    #[test]
+    fn a_new_shared_lead_during_confirmation_is_not_mistaken_for_a_saved_local_choice() {
+        let (_dir, paths, _) = project();
+        let root = &paths.project_root;
+        let shared = root.join(SETTINGS);
+        fs::create_dir(root.join(".fusor")).unwrap();
+        let mut local = choices();
+        local.local.insert("lead.model");
+        let preview = local.preview(&paths, &Scanner::empty()).unwrap();
+        // Another editor supplies every field, but picks a different lead.
+        let concurrent = r#"{"model":"sonnet","sidekick":{"model":"none"},"pairEffort":"high","profile":{"level":"max"}}"#;
+        fs::write(&shared, concurrent).unwrap();
+        let error = preview
+            .write_settings(&File::open(root).unwrap())
+            .unwrap_err();
+        assert!(error.to_string().contains("changed since the preview"));
+        assert_eq!(fs::read_to_string(shared).unwrap(), concurrent);
     }
 
     #[test]
@@ -734,6 +863,31 @@ mod tests {
         // Bypass save's check_targets so only the directory open can stop the write.
         preview.write_settings(&root).unwrap_err();
         assert_eq!(fs::read_to_string(outside).unwrap(), "{}");
+    }
+
+    #[test]
+    fn the_file_opens_themselves_refuse_links_swapped_in_after_the_path_check() {
+        let (_dir, paths, _) = project();
+        let root = File::open(&paths.project_root).unwrap();
+        fs::create_dir(paths.project_root.join(".fusor")).unwrap();
+        let preview = choices().preview(&paths, &Scanner::empty()).unwrap();
+        let shared = paths.project_root.join(SETTINGS);
+        let ignore = paths.project_root.join(".gitignore");
+        let outside_json = paths.home.join("outside.json");
+        let outside_ignore = paths.home.join("outside.ignore");
+        fs::write(&outside_json, "{}").unwrap();
+        fs::write(&outside_ignore, "*.log\n").unwrap();
+        symlink(&outside_json, &shared).unwrap();
+        symlink(&outside_ignore, &ignore).unwrap();
+
+        // Bypass both check_targets and Git's ignore checks to exercise the opens.
+        let saved = preview.write_settings(&root);
+        let updated = update_ignore(&root);
+        assert!(saved.is_err() && updated.is_err(), "{saved:?}, {updated:?}");
+        assert_eq!(fs::read_link(shared).unwrap(), outside_json);
+        assert_eq!(fs::read_link(ignore).unwrap(), outside_ignore);
+        assert_eq!(fs::read_to_string(outside_json).unwrap(), "{}");
+        assert_eq!(fs::read_to_string(outside_ignore).unwrap(), "*.log\n");
     }
 
     #[test]

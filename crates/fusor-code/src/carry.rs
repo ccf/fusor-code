@@ -95,6 +95,12 @@ pub(crate) fn snapshot_fs(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
         Err(e) => return Err(failed(e)),
     };
+    Ok((read_snapshot(launch), busy))
+}
+
+/// Capture the settings together even when a diagnostic read cannot take the lock.
+pub(crate) fn read_snapshot(launch: &Launch) -> fusor_config::OnceFs<'_> {
+    let home = &launch.paths.fusor_dir;
     let snapshot = fusor_config::OnceFs::new(&launch.fs);
     // Even on timeout, read state first. A settings rename can then
     // leave us with a pending import and its saved value, never a new
@@ -102,7 +108,7 @@ pub(crate) fn snapshot_fs(
     // OnceFs caches errors as well. Let the normal loaders report them.
     let _ = snapshot.read(&home.join(STATE));
     let _ = snapshot.read(&home.join("settings.json"));
-    Ok((snapshot, busy))
+    snapshot
 }
 
 impl Pending {
@@ -320,6 +326,8 @@ pub(crate) struct ImportFlags<'a> {
     pub model: bool,
     pub effort: bool,
     pub budget: bool,
+    /// A config report may name an invalid Claude key, never quote its input.
+    pub hide_inputs: bool,
 }
 
 impl<'a> From<&'a RunArgs> for ImportFlags<'a> {
@@ -329,6 +337,7 @@ impl<'a> From<&'a RunArgs> for ImportFlags<'a> {
             model: args.model.is_some(),
             effort: args.effort.is_some(),
             budget: args.max_budget_usd.is_some(),
+            hide_inputs: false,
         }
     }
 }
@@ -368,6 +377,7 @@ impl Import<'_> {
         let root = &paths.project_root;
         let folder = self.trust == TrustState::Trusted && pending.folders.contains_key(root);
         let review = self.args.is_none() || (ask && history == History::New);
+        let hide_inputs = self.args.is_some_and(|flags| flags.hide_inputs);
         let mut proposal = Proposal {
             paths: paths.clone(),
             before: pending.clone(),
@@ -449,13 +459,15 @@ impl Import<'_> {
                     &paths.fusor_dir
                 };
                 let file = shown_path(&dir.join("settings.json"), &paths.home);
-                let (reason, value) = if secret {
-                    ("it looks like a secret", "[redacted]".to_owned())
+                let reason = if secret {
+                    "it looks like a secret"
                 } else {
-                    (
-                        "it contains whitespace or control characters",
-                        format!("anthropic:{id}"),
-                    )
+                    "it contains whitespace or control characters"
+                };
+                let value = if secret || hide_inputs {
+                    "[redacted]".to_owned()
+                } else {
+                    format!("anthropic:{id}")
                 };
                 let warning = format!("skipped env.{var} in {file} because {reason}.");
                 pending.personal.insert(alias.into());
@@ -669,6 +681,12 @@ impl Import<'_> {
                                 proposal.unavailable =
                                     Some(shown_safely(&scanner.redact(&reason).text));
                                 continue;
+                            }
+                            Err(_) if hide_inputs => {
+                                return Err(format!(
+                                    "invalid model setting in {}. Use a model alias or a full provider:model reference.",
+                                    change.file(paths)
+                                ));
                             }
                             Err(e) => return Err(scanner.redact(&e.to_string()).text),
                         };
