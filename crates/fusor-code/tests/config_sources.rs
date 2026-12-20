@@ -532,3 +532,18 @@ fn a_settings_argument_cannot_import_files_from_an_untrusted_checkout() {
         );
     }
 }
+
+#[test]
+fn landing_note_explains_automatic_chat_landings_and_unattended_holds() {
+    let env = Env::git(&[]);
+    trust(&env);
+    let doc = report(&env, &[]);
+    let note = doc["effective"]["delegation.landing"]["note"]
+        .as_str()
+        .unwrap();
+    assert!(
+        note.contains("automatically") && note.contains("unflagged") && note.contains("held"),
+        "{note}"
+    );
+    assert!(note.contains("-p holds unless --land in-place"), "{note}");
+}

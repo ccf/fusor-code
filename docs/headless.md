@@ -66,9 +66,9 @@ reason. It tries the next source for that role, checking the shared file
 after the local file, then your personal choice, then the default if you
 have no personal choice. It never switches from plan to key to run a model.
 An unavailable lead chosen in your settings, by flag or by policy stops the
-run. In a folder where the sidekick can only scout, an unavailable sidekick
-leaves the lead working alone. Fusor explains why on stderr and records the
-reason in `fusor.delegation`.
+run. If the lead can run but the sidekick chosen by settings or by default
+cannot, Fusor runs the lead alone. It explains why on stderr and records
+the reason in `fusor.delegation`. This also applies to `--settings` files.
 
 Fusor checks access before choosing models. With no key, no sign-in and no
 lead named, `-p` exits 2 and writes this line to stderr.
@@ -86,14 +86,11 @@ provider gets the line above.
 fusor: set OPENAI_API_KEY to an OpenAI API key, or run `fusor setup`
 ```
 
-In a supported Git checkout with history, a run with delegation enabled
-still exits 2 if the selected sidekick cannot run or the keys give no default
-sidekick. With only an OpenAI key and `--model openai:gpt-6-luna`, you get
-this message.
-
-```text
-fusor: openai:gpt-6-luna leads, but the keys present give no default sidekick. Name one with --sidekick-model, or pass --no-delegate to run the lead alone.
-```
+With just an OpenAI key and `--model openai:gpt-6-luna`, Luna works alone
+because there is no default pair. In a supported Git checkout with history,
+a sidekick named by `--sidekick-model` or managed policy is required. If
+that sidekick cannot run, `-p` exits 2. Where only scouting is available, the
+lead can still run alone.
 
 Outside a Git repository, or before its first commit, a pair starts with
 this note on standard error. Scouting shares the session budget with the lead
@@ -237,9 +234,9 @@ After sign-in, GPT-6 Luna replaces Haiku as the sidekick and code goes to
 OpenAI on the ChatGPT plan. Pass `--openai-auth api-key` or
 `--sidekick-model anthropic:claude-haiku-5-5` to keep the old pair.
 
-A blocked plan launch exits 2. This includes jobs that rely on the plan
-after the sign-in ends. `-p` never asks, signs in or switches to a backup
-key.
+A blocked plan stops a job with exit 2 if the lead or a required sidekick
+relies on it. If only an optional sidekick needs the plan, the lead can
+still run alone. `-p` never asks, signs in or switches to a backup key.
 
 Every `-p` run with a role on the ChatGPT plan writes a notice to stderr
 before work starts. Without a dollar budget, the notice is one line.

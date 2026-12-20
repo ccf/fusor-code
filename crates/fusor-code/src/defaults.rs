@@ -810,6 +810,7 @@ mod tests {
                 flags: self.flags,
                 prices: &self.prices,
                 may_delegate: self.delegate,
+                sidekick_refusal: None,
                 scout_only: false,
                 recorded: self.recorded.as_ref(),
                 draws: self.draws,

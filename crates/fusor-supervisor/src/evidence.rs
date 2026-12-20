@@ -64,7 +64,10 @@ pub(crate) fn check(
         };
         let lines = text.lines().collect::<Vec<_>>();
         for &i in citations {
-            keep[i] = matches_lines(&lines, source.start_line, &source.cut_after, &findings[i]);
+            let finding = &findings[i];
+            let span = finding.start_line..=finding.end_line;
+            keep[i] = !source.lossy_lines.iter().any(|line| span.contains(line))
+                && matches_lines(&lines, source.start_line, &source.cut_after, finding);
         }
     }
     let kept: Vec<_> = findings

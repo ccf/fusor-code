@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use fusor_protocol::journal::JournalEntry;
-use fusor_protocol::task::{TaskId, TaskKind, TaskState};
+use fusor_protocol::task::{Status, TaskId, TaskKind, TaskState};
 use fusor_store::JournalRecord;
 
 use crate::shown_safely;
@@ -12,22 +12,22 @@ use crate::shown_safely;
 /// Follows one session's journal in order.
 #[derive(Default)]
 pub struct QueryProgress {
-    live: BTreeMap<TaskId, TaskState>,
+    live: BTreeMap<TaskId, Scout>,
+}
+
+enum Scout {
+    Active,
+    Paused,
+    // A journal poll can end after TaskResult but before Delivered. Hold
+    // the sources and quotes until the move confirms delivery.
+    Checking(Vec<String>),
 }
 
 impl QueryProgress {
     pub(crate) fn active(&self) -> usize {
         self.live
             .values()
-            .filter(|s| {
-                matches!(
-                    s,
-                    TaskState::Queued
-                        | TaskState::Setup
-                        | TaskState::Running
-                        | TaskState::CitationCheck
-                )
-            })
+            .filter(|s| !matches!(s, Scout::Paused))
             .count()
     }
 
@@ -72,15 +72,32 @@ impl QueryProgress {
                     if let Some(base) = &envelope.base_sha {
                         out.push(format!("Private query · {task} · {base} · {goal}"));
                     } else {
-                        self.live.insert(*task, TaskState::Queued);
+                        self.live.insert(*task, Scout::Active);
                         out.push(format!("Scout · {task} · {goal}"));
                     }
                 }
-                JournalEntry::TaskMoved { task, to, .. } => {
+                JournalEntry::TaskMoved {
+                    task, to, event, ..
+                } => {
                     if to.is_terminal() {
-                        self.live.remove(task);
+                        if let Some(Scout::Checking(rows)) = self.live.remove(task)
+                            && *to == TaskState::Delivered
+                            && !withdrawn.contains(task)
+                        {
+                            out.extend(rows);
+                        }
                     } else if let Some(state) = self.live.get_mut(task) {
-                        *state = *to;
+                        // ProviderPause leaves the state unchanged. Reopening
+                        // plan access alone does not restart a paused scout.
+                        *state = match to {
+                            TaskState::CitationCheck => Scout::Checking(Vec::new()),
+                            TaskState::Queued | TaskState::Setup | TaskState::Running
+                                if event != "ProviderPause" =>
+                            {
+                                Scout::Active
+                            }
+                            _ => Scout::Paused,
+                        };
                     }
                 }
                 JournalEntry::ScoutChecked {
@@ -90,6 +107,7 @@ impl QueryProgress {
                     withdrawn: retracted,
                 } => {
                     if *retracted {
+                        self.live.remove(task);
                         let what = if *dropped == 0 {
                             "all findings".into()
                         } else {
@@ -99,6 +117,10 @@ impl QueryProgress {
                             "Scout · {task} · result withdrawn · {what} dropped"
                         ));
                     } else if !withdrawn.contains(task) {
+                        let out = match self.live.get_mut(task) {
+                            Some(Scout::Checking(rows)) => rows,
+                            _ => &mut out,
+                        };
                         for source in sources {
                             out.push(format!(
                                 "Source · {task} · {}",
@@ -113,6 +135,12 @@ impl QueryProgress {
                 JournalEntry::TaskResult { task, result }
                     if result.base_sha.is_none() && !withdrawn.contains(task) =>
                 {
+                    // Older journals moved to Delivered before TaskResult.
+                    // A blocked scout can report without ending its task.
+                    let out = match self.live.get_mut(task) {
+                        Some(Scout::Checking(rows)) if result.status == Status::Done => rows,
+                        _ => &mut out,
+                    };
                     let findings = &result.report.findings;
                     let count = findings.len();
                     let noun = if count == 1 { "finding" } else { "findings" };

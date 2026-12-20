@@ -161,7 +161,7 @@ impl EvidenceBook {
         let size = sample.text.len()
             + sample.source.len()
             + sample.command.as_ref().map_or(0, |c| c.directory.len())
-            + sample.cut_after.len() * size_of::<u32>();
+            + (sample.cut_after.len() + sample.lossy_lines.len()) * size_of::<u32>();
         if saved.observations.len() >= self.max_count
             || saved.bytes.saturating_add(size as u64) > self.max_bytes
         {
@@ -181,6 +181,7 @@ impl EvidenceBook {
             start_line: sample.start_line,
             end_line,
             cut_after: sample.cut_after,
+            lossy_lines: sample.lossy_lines,
             omissions: sample.omissions,
             stale: false,
             file: sample.file,
@@ -261,6 +262,7 @@ pub(crate) struct Sample {
     pub text: String,
     pub start_line: u32,
     pub cut_after: Vec<u32>,
+    pub lossy_lines: Vec<u32>,
     pub omissions: Vec<String>,
     pub file: Option<FileIdentity>,
     pub command: Option<Command>,
@@ -273,6 +275,7 @@ impl Sample {
             text: String::new(),
             start_line: 1,
             cut_after: Vec::new(),
+            lossy_lines: Vec::new(),
             omissions: Vec::new(),
             file: None,
             command: None,

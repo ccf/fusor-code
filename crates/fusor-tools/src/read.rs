@@ -271,7 +271,9 @@ fn observe(
     // Continue through the same file after the prefix, redacting across
     // the boundary before selecting any lines or truncating their display.
     let input_bytes = prefix.as_slice().chain(BufReader::new(file));
-    let mut reader = read_stored::redacted(ctx, Lossy::new(input_bytes));
+    // The redactor accepts bytes. Decode each displayed line afterwards so
+    // read-ahead and multiline redactions cannot misplace a decoding loss.
+    let mut reader = read_stored::redacted(ctx, input_bytes);
     numbered_page(
         &mut reader,
         input.offset,
@@ -391,6 +393,16 @@ pub(crate) fn numbered_page(
         if let Some(s) = sample.as_mut() {
             s.text.push_str(cut);
             s.text.push('\n');
+            // A literal U+FFFD is valid text. An invalid sequence beyond
+            // this line's display cut does not affect the visible prefix.
+            if std::str::from_utf8(&line).is_err_and(|e| e.valid_up_to() < cut.len()) {
+                if s.lossy_lines.is_empty() {
+                    s.omissions
+                        .push("invalid UTF-8 replaced, affected lines cannot be quoted".into());
+                }
+                s.lossy_lines
+                    .push(u32::try_from(n).map_err(|_| "line number is too large")?);
+            }
             if cut.len() < text.len() {
                 if s.cut_after.is_empty() {
                     s.omissions.push("long lines cut".into());

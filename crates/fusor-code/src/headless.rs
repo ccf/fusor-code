@@ -887,6 +887,13 @@ async fn recovery_queue(
         .preview_tasks_dir(user.root())
         .map_err(|e| e.to_string())?;
     let root = TasksRoot::open(&tasks).map_err(|e| e.to_string())?;
+    // A different, valid tasks root may exist without this session's private
+    // directory. Do not create a substitute or restart tasks against it.
+    if let Some(id) = d.resume
+        && fusor_git::task_fs::read_dir_names(&root, &root.path().join(id.to_string())).is_err()
+    {
+        return Ok(None);
+    }
     let (dir, repo) = (d.paths.fusor_dir.clone(), user.clone());
     let harness = tokio::task::spawn_blocking(move || HarnessRepo::open_or_create(&dir, &repo))
         .await
@@ -2665,6 +2672,73 @@ mod tests {
             1,
             "a resume keeps the original integration branch and snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn a_changed_tasks_directory_keeps_legacy_landings_visible_but_read_only() {
+        use fusor_protocol::journal::{LandingId, LandingKind};
+        use fusor_protocol::task::TaskId;
+        use fusor_supervisor::landing::{LandingError, LandingState, Resolution, Resolver};
+
+        for existing in [true, false] {
+            let fx = Fixture::new();
+            let mut input = fx.input();
+            let repo = UserRepo::discover_with(&fx.repo, UserEnv::isolated(&fx.home)).unwrap();
+            input.land = LandMode::Hold;
+            let id = legacy_session(&input, &repo);
+            let landing = LandingId(1);
+            let lock = input.store.lock_session(&id).unwrap().unwrap();
+            for entry in [
+                JournalEntry::LandingQueued {
+                    landing,
+                    kind: LandingKind::Final {
+                        tip: repo.head().unwrap(),
+                        tasks: vec![TaskId(1)],
+                    },
+                },
+                JournalEntry::LandingHeld {
+                    landing,
+                    reason: HoldReason::Requested,
+                    stage_kept: None,
+                },
+            ] {
+                input.store.journal_append(&lock, &entry).unwrap();
+            }
+            drop(lock);
+            input.resume = Some(id);
+            input.attended = true;
+            input.land = LandMode::Attended;
+            input.paths.tasks_dir = fx.paths.tasks_dir.with_file_name("different-tasks");
+            if existing {
+                std::fs::create_dir(&input.paths.tasks_dir).unwrap();
+            }
+            let run = start_delegation(&input, Some(repo), Limits::default())
+                .await
+                .unwrap();
+            let sup = run.on.unwrap().sup;
+            assert!(sup.private_unavailable());
+            assert_eq!(sup.run_report().held, [landing]);
+            assert!(sup.run_report().needs_you());
+            assert_eq!(
+                sup.landings().list()[0].state,
+                LandingState::Held(HoldReason::Requested)
+            );
+            let before = input.store.read_journal(&id).unwrap();
+            for (action, by) in [
+                (Resolution::Apply, Resolver::User),
+                (Resolution::Revert, Resolver::User),
+                (Resolution::Apply, Resolver::Lead),
+            ] {
+                let result = sup.landings().resolve(landing, action, by).await;
+                assert!(
+                    matches!(result, Err(LandingError::Refused(ref why)) if why.contains("private copy")),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(input.store.read_journal(&id).unwrap(), before);
+            assert_eq!(input.paths.tasks_dir.exists(), existing);
+            assert!(!input.paths.tasks_dir.join(id.to_string()).exists());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

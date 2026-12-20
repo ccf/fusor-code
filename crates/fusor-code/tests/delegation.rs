@@ -515,20 +515,19 @@ fn p_no_delegate_sends_m0_tools_only() {
 #[test]
 fn p_no_delegate_ignores_an_unpriced_sidekick_model() {
     // PR #57 G1: a lead-only run never uses the sidekick model, so it is neither resolved
-    // nor priced; a run that may delegate still refuses it before anything starts.
+    // nor priced. With delegation enabled the missing price is explained once.
     let env = fix_repo();
     env.write_fusor_settings(json!({"sidekick": {"model": "claude-unpriced-9"}}));
-    env.script(vec![(LEAD, vec![end("hello")])]);
+    env.script(vec![(LEAD, vec![end("hello"), end("hello")])]);
     let out = run(&env, "in-place", &["--no-delegate"]);
     assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
+    assert!(!stderr(&out).contains("no price"));
     let out = run(&env, "in-place", &[]);
-    assert_eq!(out.status.code(), Some(2), "{}", trace(&env, &out));
+    assert_eq!(out.status.code(), Some(0), "{}", trace(&env, &out));
     assert!(stderr(&out).contains("sidekick model"), "{}", stderr(&out));
-    assert_eq!(
-        env.requests_for(LEAD).len(),
-        1,
-        "only the lead-only run asked"
-    );
+    assert_eq!(stderr(&out).matches("the lead works alone").count(), 1);
+    assert_eq!(env.requests_for(LEAD).len(), 2);
+    assert!(env.requests_for(SIDEKICK).is_empty());
 }
 
 const OUTSIDE_GIT: &str =
@@ -547,6 +546,19 @@ fn outside_git() -> Env {
     // The empty .git in Env::new would look like a damaged repository.
     fs::remove_dir(env.repo_path().join(".git")).unwrap();
     env
+}
+
+#[test]
+fn unborn_repository_reports_the_actual_solo_choice() {
+    let env = outside_git();
+    env.git_cmd(&["init", "-q"]);
+    env.script(vec![(LEAD, vec![end("ok")])]);
+    let out = run(&env, "hold", &["--sidekick-model", "none"]);
+    assert!(out.status.success(), "{}", trace(&env, &out));
+    assert_eq!(
+        json_out(&out.stdout)["fusor"]["delegation"],
+        "off: --sidekick-model none"
+    );
 }
 
 fn scouting_only(env: &Env, out: &Output, line: &str) {

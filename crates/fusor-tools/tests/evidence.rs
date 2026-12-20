@@ -189,3 +189,40 @@ async fn small_output_caps_still_show_citable_text() {
         assert_eq!(book.text(id).unwrap(), "Ada said Friday\n");
     }
 }
+
+#[tokio::test]
+async fn invalid_utf8_records_a_decoding_omission_without_confusing_a_literal_replacement() {
+    let (f, book) = scout(1 << 20, 8);
+    fs::write(
+        f.root.join("events"),
+        b"ok\nnot \xff exact\nvalid \xef\xbf\xbd\n",
+    )
+    .unwrap();
+    let out = f
+        .call("Read", json!({"file_path":"events","offset":2}))
+        .await;
+    assert!(out.content.contains("not \u{fffd} exact"));
+    let observations = book.observations();
+    let loss = &observations[0];
+    assert_eq!(loss.lossy_lines, [2]);
+    assert!(
+        loss.omissions.iter().any(|o| o.contains("UTF-8")),
+        "{loss:?}"
+    );
+    assert!(out.content.contains("incomplete"));
+    let log = f.store.read_log(&f.id).unwrap();
+    assert!(
+        matches!(&log[0].event,LogEvent::ScoutObservation{observation} if observation.as_ref()==loss)
+    );
+
+    // A decoder can read ahead into a different line. Only the displayed page matters.
+    f.call("Read", json!({"file_path":"events","limit":1}))
+        .await;
+    f.call("Read", json!({"file_path":"events","offset":3}))
+        .await;
+    assert!(
+        book.observations()[1..]
+            .iter()
+            .all(|o| !o.summary().contains("UTF-8"))
+    );
+}

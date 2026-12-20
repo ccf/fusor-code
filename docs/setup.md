@@ -219,8 +219,12 @@ When a key in the environment lets Fusor start, the question about a model
 that cannot run offers no row to enter a key until the file is fixed. If the
 terminal cannot be opened to ask, Fusor says so and exits with code 2.
 
-If your named lead can run but your keys give no default sidekick, the lead
-works alone. Use `/status` to see why delegation is off.
+If the lead can run but your keys give no default sidekick, the lead
+works alone. The same applies if a sidekick selected by your settings
+or a `--settings` file lacks access or a price, or isn't on your plan.
+Fusor says why at launch and in `/status`. In a supported Git checkout
+with history, an unavailable sidekick named by `--sidekick-model` or
+managed policy prompts you to choose a replacement.
 
 In a trusted folder without Git history, Fusor can send files to the
 sidekick's provider for read-only scouting. Use `--no-delegate` or set
@@ -228,12 +232,12 @@ sidekick's provider for read-only scouting. Use `--no-delegate` or set
 available and the sidekick cannot run, chat opens with the lead and tells
 you why.
 
-If a personal model needs a missing key, has no price, or uses a provider this
-build doesn't support, Fusor normally asks what to run. Each option shows where your code
-goes and the input and output rates per million tokens. With only an OpenAI
-key and no named lead, you can choose GPT-6 Luna alone or enter an Anthropic
-key. No row starts marked. Use ↑ or ↓ or a number to mark a row, then
-press Enter. Esc and Ctrl+C here quit with code 2.
+If your personal lead needs a missing key, has no price, or uses a provider
+this build doesn't support, Fusor normally asks what to run. Each option
+shows where your code goes and the rates per million input and output tokens.
+With only an OpenAI key and no named lead, you can choose GPT-6 Luna alone
+or enter an Anthropic key. No row starts marked. Use ↑ or ↓ or a number to
+mark a row, then press Enter. Esc and Ctrl+C here quit with code 2.
 
 Choosing models here leaves your saved defaults unchanged. The choice lasts
 through `/clear` and `/resume`. A resumed session is offered only models at
@@ -435,8 +439,9 @@ level at launch.
 
 Run `fusor config` or `fusor config report` to see the models and settings
 for a new chat. You can pass the same settings file and model flags you
-plan to use at launch. If the lead would work alone, the sidekick row
-shows `none` and the reason. Use `--no-delegate` to inspect a solo run.
+plan to use at launch. The sidekick row shows the chosen model or `none`
+and explains any problem resolving that role. Use `--no-delegate` to
+inspect a solo run.
 
 In a trusted folder, `delegation.scouting` tells you whether the sidekick
 can answer questions about live files. Check `delegation.privateQuery`
@@ -514,8 +519,8 @@ when no pair can run, on resume, after `/clear` and in print mode (`-p`).
 It is asked only on a terminal that can draw it: not when the error output
 is redirected, and not when `TERM` is unset, empty or `dumb`. There the chat
 starts with the pair your keys give. On such a terminal the
-question about a model that cannot run is not asked either: Fusor prints the
-reason in one line and exits with code 2.
+question about a lead or required sidekick that cannot run is skipped too.
+Fusor prints the reason in one line and exits with code 2.
 
 With only an OpenAI key, Fusor has no default pair and skips this question.
 You can name both models yourself with `fusor --model astra --sidekick-model terra`.

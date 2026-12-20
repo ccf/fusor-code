@@ -54,43 +54,66 @@ fn colours() -> Palette {
     Palette::new(true, true, false, Color::Reset)
 }
 
-#[test]
-fn private_parked_and_interrupted_queries_are_not_running_scouts() {
-    use fusor_protocol::task::{GitSha, PlanRef, StepId, TaskEnvelope};
-    let record = |seq, entry| JournalRecord {
+fn query_record(seq: u64, entry: JournalEntry) -> JournalRecord {
+    JournalRecord {
         seq,
         ts: Timestamp::now(),
         schema: fusor_store::SCHEMA_VERSION,
         entry,
-    };
-    let claim = |seq, task, base_sha| {
-        record(
-            seq,
-            JournalEntry::TaskClaimed {
-                task,
-                brief: brief(TaskKind::Query, "When?\x1b[2J\nspoof", &[]),
-                envelope: TaskEnvelope {
-                    task_id: task,
-                    base_sha,
-                    plan_ref: PlanRef {
-                        step: StepId(1),
-                        version: 1,
-                    },
+    }
+}
+
+fn query_claim(
+    seq: u64,
+    task: TaskId,
+    base_sha: Option<fusor_protocol::task::GitSha>,
+) -> JournalRecord {
+    use fusor_protocol::task::{PlanRef, StepId, TaskEnvelope};
+    query_record(
+        seq,
+        JournalEntry::TaskClaimed {
+            task,
+            brief: brief(TaskKind::Query, "When?\x1b[2J\nspoof", &[]),
+            envelope: TaskEnvelope {
+                task_id: task,
+                base_sha,
+                plan_ref: PlanRef {
+                    step: StepId(1),
+                    version: 1,
                 },
             },
-        )
-    };
+        },
+    )
+}
+
+fn query_move(seq: u64, from: TaskState, to: TaskState, event: &str) -> JournalRecord {
+    query_record(
+        seq,
+        JournalEntry::TaskMoved {
+            task: TaskId(1),
+            from,
+            to,
+            event: event.into(),
+            attempt: 0,
+            elapsed: None,
+        },
+    )
+}
+
+#[test]
+fn private_parked_and_interrupted_queries_are_not_running_scouts() {
+    use fusor_protocol::task::GitSha;
     let base = GitSha::parse(&"a".repeat(40)).unwrap();
     let first = [
-        claim(1, TaskId(1), Some(base.clone())),
-        claim(2, TaskId(2), None),
+        query_claim(1, TaskId(1), Some(base.clone())),
+        query_claim(2, TaskId(2), None),
     ];
     let mut progress = crate::QueryProgress::default();
     let notes = progress.print_lines(&first);
     assert!(notes[0].contains("Private query") && notes[0].contains(base.as_str()));
     assert!(notes.iter().all(|line| !line.contains(char::is_control)));
     assert_eq!(progress.active(), 1);
-    let parked = record(
+    let parked = query_record(
         3,
         JournalEntry::TaskMoved {
             task: TaskId(2),
@@ -103,7 +126,7 @@ fn private_parked_and_interrupted_queries_are_not_running_scouts() {
     );
     assert_eq!(progress.print_lines(&[parked]), ["Scouts: 0"]);
     assert_eq!(progress.active(), 0);
-    let unavailable = record(
+    let unavailable = query_record(
         4,
         JournalEntry::CopyUnavailable {
             reason: "Insufficient space.\nThe sidekick can still scout.".into(),
@@ -117,6 +140,104 @@ fn private_parked_and_interrupted_queries_are_not_running_scouts() {
     let mut replay = crate::QueryProgress::default();
     replay.restore(&first);
     assert_eq!(replay.active(), 0);
+}
+
+#[test]
+fn provider_paused_scout_is_inactive_until_it_runs_again() {
+    use TaskState::{Parked, Queued, Running};
+    let claim = query_claim(1, TaskId(1), None);
+    let mut progress = crate::QueryProgress::default();
+    progress.print_lines(&[claim, query_move(2, Queued, Running, "SlotFree")]);
+    assert_eq!(progress.active(), 1);
+    assert_eq!(
+        progress.print_lines(&[query_move(3, Running, Running, "ProviderPause")]),
+        ["Scouts: 0"]
+    );
+    assert_eq!(progress.active(), 0);
+    assert!(
+        progress
+            .print_lines(&[query_move(4, Running, Parked, "RunLimit")])
+            .is_empty()
+    );
+    assert_eq!(
+        progress.print_lines(&[query_move(5, Parked, Running, "Restart")]),
+        ["Scouts: 1"]
+    );
+    assert_eq!(progress.active(), 1);
+}
+
+#[test]
+fn polling_a_scout_mid_delivery_waits_for_the_terminal_marker() {
+    use TaskState::{Cancelled, CitationCheck, Delivered, Running};
+    let task = TaskId(1);
+    let start = [
+        query_claim(1, task, None),
+        query_move(2, Running, CitationCheck, "ReportDone"),
+    ];
+    let report = |status: &str| {
+        let result = serde_json::from_value(json!({
+            "task_id": task, "base_sha": null, "plan_ref": {"step":"s1","version":1},
+            "status": status, "checks": {}, "flags": [],
+            "review": {"diffstat":[],"hunks":[],"omitted":[],"full":true,"sampled":false,"logs":{}},
+            "report": {"claimed_status":status,"open_questions":[],"notes":"","findings":[
+                {"path":"t1a1e1","start_line":1,"end_line":1,"quote":"verified quote"}
+            ]}
+        }))
+        .unwrap();
+        query_record(4, JournalEntry::TaskResult { task, result })
+    };
+    let checked = |withdrawn| {
+        query_record(
+            3,
+            JournalEntry::ScoutChecked {
+                task,
+                sources: vec![],
+                dropped: 1,
+                withdrawn,
+            },
+        )
+    };
+    let delivered = query_move(5, CitationCheck, Delivered, "CitationsChecked");
+    let mut progress = crate::QueryProgress::default();
+    progress.print_lines(&start);
+    let pending = [checked(false), report("done")];
+    assert!(progress.print_lines(&pending).is_empty());
+    let lines = progress
+        .print_lines(std::slice::from_ref(&delivered))
+        .join("\n");
+    assert!(
+        lines.contains("verified quote") && lines.contains("1 dropped"),
+        "{lines}"
+    );
+    for end in [
+        checked(true),
+        query_move(5, CitationCheck, Cancelled, "Cancel"),
+    ] {
+        let mut progress = crate::QueryProgress::default();
+        progress.print_lines(&start);
+        progress.print_lines(&pending);
+        let mut lines = progress.print_lines(&[end]);
+        lines.extend(progress.print_lines(std::slice::from_ref(&delivered)));
+        assert!(!lines.join("\n").contains("verified quote"), "{lines:?}");
+    }
+
+    // Older journals entered Delivered first. A blocked report can arrive at any time.
+    let mut old = crate::QueryProgress::default();
+    old.print_lines(&start);
+    old.print_lines(&[delivered]);
+    assert!(
+        old.print_lines(&pending)
+            .join("\n")
+            .contains("verified quote")
+    );
+    let mut blocked = crate::QueryProgress::default();
+    blocked.print_lines(&start[..1]);
+    assert!(
+        blocked
+            .print_lines(&[report("blocked")])
+            .join("\n")
+            .contains("verified quote")
+    );
 }
 
 pub(crate) fn row(id: u32, state: TaskState) -> TaskRow {
@@ -1068,7 +1189,7 @@ pub(crate) async fn delegating_at(
     delegating_with(fx, lead, sidekick, sup_scanner, resume, |_| {}).await
 }
 
-async fn delegating_with(
+pub(crate) async fn delegating_with(
     fx: &Fx,
     lead: Arc<dyn Provider>,
     sidekick: Arc<dyn Provider>,
@@ -1831,6 +1952,11 @@ async fn stopped_sidekick(
 async fn a_task_stopped_on_the_plan_raises_the_row_through_the_poll() {
     let fx = fixture();
     let (mut c, _sup, lead) = stopped_sidekick(&fx, false).await;
+    assert!(
+        !c.app.status_line().contains("Scouts: 1"),
+        "{}",
+        c.app.status_line()
+    );
     lead.release();
     lead.release();
     c.pump_until(|c| has(&c.committed(), "I can carry on."))

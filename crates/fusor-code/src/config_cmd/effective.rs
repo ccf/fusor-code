@@ -142,7 +142,13 @@ pub(super) fn delegation(out: &mut Value, launch: &Launch, flags: &Options, role
         .as_deref()
         .or(plan.then_some("plan mode disallows edits"));
     out["delegation.edits"] = status(edits, pending, source);
-    out["delegation.landing"] = status(edits, "chat asks, -p holds unless --land in-place", source);
+    out["delegation.landing"] = status(
+        edits,
+        "Chat lands accepted, unflagged merges automatically when the tree is safe to update. \
+         Protected changes, overridden checks and conflicts can be held. \
+         -p holds unless --land in-place is set and the final checks allow landing.",
+        source,
+    );
 }
 
 fn source(s: &MergedSettings, pointer: &str, flag: &'static str, set: bool) -> Source {

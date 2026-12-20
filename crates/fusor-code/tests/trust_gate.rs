@@ -662,7 +662,7 @@ fn a_folder_sidekick_can_supply_the_missing_role_or_explain_why_it_cannot() {
     let folder = r#"{"sidekick":{"model":"openai:gpt-6-luna"}}"#;
     let env = Env::git(&[(".fusor/settings.json", folder)]);
     let reply = common::openai_end_turn("hello", common::openai_usage(10, 0, 5, 0));
-    env.script_openai(vec![reply.into()]);
+    env.script_openai(vec![reply.clone().into(), reply.into()]);
     let run = || {
         env.fusor()
             .env_remove("ANTHROPIC_API_KEY")
@@ -690,15 +690,15 @@ fn a_folder_sidekick_can_supply_the_missing_role_or_explain_why_it_cannot() {
         json!({"model":"openai:gpt-unpriced"}),
     );
     let out = run();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
     let refused = "gpt-unpriced from .fusor/settings.json has no price";
     assert_eq!(stderr.matches(refused).count(), 1, "{stderr}");
     let error = stderr
-        .find("the keys present give no default sidekick. Name one with --sidekick-model")
-        .expect("the error");
+        .find("no default sidekick is available")
+        .expect("the lead works alone");
     assert!(stderr.find(refused).unwrap() < error, "{stderr}");
-    assert_eq!(env.openai_requests().len(), 1);
+    assert_eq!(env.openai_requests().len(), 2);
 }
 
 #[test]

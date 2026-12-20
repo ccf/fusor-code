@@ -149,10 +149,15 @@ impl Supervisor {
         journal: &[JournalRecord],
     ) -> Result<(), SupervisorError> {
         let mut st = lock(&self.state);
-        if let Some(copy) = self.private.get() {
+        if journal
+            .iter()
+            .any(|r| matches!(r.entry, J::SessionInit { .. }))
+        {
             self.landings
                 .restore(journal)
                 .map_err(|e| SupervisorError::Resume(e.to_string()))?;
+        }
+        if let Some(copy) = self.private.get() {
             // A snapshot may have been taken for a landing without a Snapshot record.
             st.next_snapshot = copy
                 .harness
@@ -165,17 +170,29 @@ impl Supervisor {
                 + 1;
         }
         let active = self.fold(&mut st, journal)?;
+        // Make the same repairs as a solo reopen. Fold each durable correction
+        // into the task panel and tell the lead before starting any drivers.
+        for entry in crate::reconcile::scout_repairs(journal) {
+            self.append(&mut st, &entry)
+                .map_err(|e| SupervisorError::Resume(e.message()))?;
+            match entry {
+                J::TaskMoved {
+                    task,
+                    from,
+                    to,
+                    event,
+                    attempt,
+                    ..
+                } => {
+                    moved(&mut st, task, from, to, &event, attempt);
+                }
+                J::ScoutChecked { task, .. } => self.notify_withdrawal(&mut st, task),
+                _ => unreachable!("only scout moves and withdrawals are repaired"),
+            }
+        }
         let mut drivers = Vec::new();
         let mut decisions = Vec::new();
         for id in active {
-            if st.tasks[&id].scout() {
-                self.move_locked(&mut st, id, Event::Cancel).map_err(|e| {
-                    SupervisorError::Resume(format!(
-                        "could not close interrupted scout {id}: {e:?}"
-                    ))
-                })?;
-                continue;
-            }
             // A Restart into MergeQueue already enqueues through move_locked.
             if st.tasks[&id].state == S::MergeQueue {
                 self.enqueue_locked(&mut st, id);
@@ -505,13 +522,8 @@ impl Supervisor {
         for (&id, task) in &mut st.tasks {
             // Only reconcile can settle an intent or confirm that an orphan's
             // processes are gone. Leave all other live states as it found them.
-            if task.state.is_terminal() {
-                continue;
-            }
-            // A live observation belongs to its original time. Never replay a
-            // command, including one interrupted while the session was parked.
-            if task.scout() {
-                active.push(id);
+            // Live commands are never replayed, even from a parked scout.
+            if task.state.is_terminal() || task.scout() {
                 continue;
             }
             if self.private.get().is_none() {

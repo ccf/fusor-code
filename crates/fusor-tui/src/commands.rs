@@ -598,10 +598,7 @@ fn resume(app: &mut App) {
 /// after it.
 pub(crate) fn stays_held(app: &mut App) {
     for id in app.landings.held_ids() {
-        app.transcript.aside_note(&format!(
-            "{id} stays held: once this session ends, `fusor land list` shows it and `fusor \
-             land apply` lands it"
-        ));
+        app.transcript.aside_note(&app.landings.held_on_exit(id));
     }
     // A session resumed without delegation: the landings its journal holds, which the
     // resume note said to land from the shell once the session has ended.

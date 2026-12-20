@@ -21,6 +21,10 @@ pub struct Observation {
     pub end_line: u32,
     /// Pairs of adjacent displayed lines that must never be joined in a quote.
     pub cut_after: Vec<u32>,
+    /// Displayed lines with replacement text for invalid UTF-8. An exact
+    /// citation cannot include even a single such line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lossy_lines: Vec<u32>,
     pub omissions: Vec<String>,
     pub stale: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

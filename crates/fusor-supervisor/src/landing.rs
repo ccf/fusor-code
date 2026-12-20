@@ -1120,7 +1120,16 @@ impl Landings<'static> {
     /// landings the live set already knows about.
     pub(crate) fn restore(&self, journal: &[JournalRecord]) -> Result<(), LandingError> {
         let mut fold = Fold::read_with(journal.iter().map(|r| &r.entry), true)?;
-        *lock_recs(&self.recs) = fold.records(self.ctx());
+        *lock_recs(&self.recs) = if let Some(ctx) = self.ctx.get() {
+            fold.records(ctx)
+        } else {
+            // The journal alone can describe earlier work. Preserve the
+            // recorded flags, but never schedule even a queued landing.
+            for rec in &mut fold.recs {
+                rec.ready = false;
+            }
+            fold.recs
+        };
         *lock(&self.known) = fold.known;
         *lock(&self.refused) = fold.refused;
         Ok(())
@@ -1847,6 +1856,11 @@ impl<'a> Landings<'a> {
         r: Resolution,
         by: Resolver,
     ) -> Result<LandingOutcome, LandingError> {
+        if self.ctx.get().is_none() {
+            return Err(LandingError::Refused(format!(
+                "reopen this session with its private copy before resolving {id}"
+            )));
+        }
         let _run = self.run.lock().await;
         if let Err(e) = self.refresh() {
             self.unreadable_event(&e);

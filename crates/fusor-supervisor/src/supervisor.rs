@@ -1056,8 +1056,8 @@ impl Supervisor {
         Ok(policy)
     }
 
-    /// Runs `hook` between a task's move and its result reaching the lead (a Query's move to
-    /// Delivered, an Edit's gates deciding), for tests.
+    /// Runs `hook` before final delivery, while a scout is still checking
+    /// citations and after the terminal move for a private query, for tests.
     #[doc(hidden)]
     pub fn set_before_delivery(&self, hook: IdleHook) {
         *lock(&self.before_delivery) = Some(hook);
@@ -2524,10 +2524,8 @@ impl Supervisor {
         }
     }
 
-    /// Citation check (Task 14): the findings are checked at the base, the task is
-    /// Delivered, the lead gets the result, and then its directory is deleted and its pin
-    /// dropped. A task that left Citation check meanwhile (a retract cancels it), or whose
-    /// step is retracted by the time its result is queued, delivers nothing.
+    /// A private query checks against its fixed base and retires the checkout.
+    /// A scout stays in CitationCheck until hand_back commits the live result.
     async fn citation_check(&self, id: TaskId, report: SidekickReport, flags: Vec<Flag>) -> Next {
         let hook = lock(&self.before_capture).as_ref().map(|h| h(id));
         if let Some(h) = hook {
@@ -2537,13 +2535,14 @@ impl Supervisor {
         let report = if scout {
             report
         } else {
-            self.check_citations(id, report).await
-        };
-        let Ok(state) = self.move_task(id, Event::CitationsChecked) else {
-            if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
-                t.checked = None;
+            let report = self.check_citations(id, report).await;
+            if self.move_task(id, Event::CitationsChecked).is_err() {
+                if let Some(t) = lock(&self.state).tasks.get_mut(&id) {
+                    t.checked = None;
+                }
+                return Next::Done;
             }
-            return Next::Done;
+            report
         };
         let hook = lock(&self.before_delivery).as_ref().map(|h| h(id));
         if let Some(h) = hook {
@@ -2551,11 +2550,22 @@ impl Supervisor {
         }
         // Compare live sources as late as possible, after any delay before delivery.
         let report = if scout {
+            if self.task_state(id) != Some(TaskState::CitationCheck) {
+                return Next::Done;
+            }
             self.check_citations(id, report).await
         } else {
             report
         };
-        self.hand_back(id, state, Status::Done, report, flags, None, Extra::None);
+        self.hand_back(
+            id,
+            TaskState::Delivered,
+            Status::Done,
+            report,
+            flags,
+            None,
+            Extra::None,
+        );
         if !scout {
             self.retire(id).await;
         }
@@ -3528,10 +3538,21 @@ impl Supervisor {
             return;
         }
         // A withheld result leaves `busy` set until the driver goes idle, which clears it.
-        if query && (Self::step_retracted(&st, id) || st.tasks[&id].state != state) {
+        let delivering_scout = result.base_sha.is_none() && state == TaskState::Delivered;
+        let expected = if delivering_scout {
+            TaskState::CitationCheck
+        } else {
+            state
+        };
+        if query && (Self::step_retracted(&st, id) || st.tasks[&id].state != expected) {
             return;
         }
         if result.base_sha.is_none() {
+            // Interrupt records its intent under this lock before cancelling
+            // individual tasks. No scout may publish in between.
+            if st.end.interrupt_journalled || st.tasks[&id].cancel.is_cancelled() {
+                return;
+            }
             let entry = JournalEntry::ScoutChecked {
                 task: id,
                 sources,
@@ -3545,6 +3566,15 @@ impl Supervisor {
         let finding_count = result.report.findings.len();
         let e = JournalEntry::TaskResult { task: id, result };
         if self.append(&mut st, &e).is_err() {
+            return;
+        }
+        // Delivered is the commit marker for a live result. Keep the state
+        // lock from the final cancellation check through the inbox enqueue.
+        if delivering_scout
+            && self
+                .move_locked(&mut st, id, Event::CitationsChecked)
+                .is_err()
+        {
             return;
         }
         if let Some(t) = st.tasks.get_mut(&id) {
@@ -3583,10 +3613,14 @@ impl Supervisor {
                 withdrawn: true,
             },
         )?;
+        self.notify_withdrawal(st, id);
+        Ok(())
+    }
+
+    fn notify_withdrawal(&self, st: &mut State, id: TaskId) {
         self.queue(st, LeadEvent::runtime(format!(
             "<fusor_event kind=\"withdrawn\" task=\"{id}\">Scout result dropped. Disregard all earlier findings.</fusor_event>"
         )));
-        Ok(())
     }
 
     /// Whether task `id`'s step is retracted.

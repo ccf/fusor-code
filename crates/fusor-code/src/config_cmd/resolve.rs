@@ -164,6 +164,7 @@ impl Resolution {
             resuming: false,
         };
         let model_flags = (flags.model.as_deref(), flags.sidekick_model.as_deref());
+        let mut sidekick_alias_error = None;
         let proposal = import
             .propose_with_diagnostics(&settings, &available, false, check)
             .and_then(|proposal| {
@@ -175,7 +176,12 @@ impl Resolution {
                     &available,
                     check,
                 ) {
-                    return Err((error, proposal.diagnostics));
+                    if error.role == AgentRole::Lead || matches!(purpose, Purpose::Init) {
+                        return Err((error.message, proposal.diagnostics));
+                    }
+                    // Only the sidekick depends on the refused override. Keep the
+                    // trial settings for the lead and the full warning in diagnostics.
+                    sidekick_alias_error = Some(format!("cannot use alias {}", error.alias));
                 }
                 Ok(proposal.into_preview())
             });
@@ -243,6 +249,8 @@ impl Resolution {
                 error: None,
                 unavailable,
             })
+        } else if let Some(reason) = sidekick_alias_error {
+            Err(reason)
         } else {
             resolve(AgentRole::Sidekick, &mut skipped.sidekick)
         };

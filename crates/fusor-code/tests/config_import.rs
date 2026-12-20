@@ -525,3 +525,66 @@ fn mapped_names_include_aliases_and_attribution_but_no_other_environment_values(
     assert!(!text.contains("never-show") && !report.to_string().contains("never-show"));
     assert!(!env.fusor_dir().join(STATE).exists());
 }
+
+#[test]
+fn sidekick_alias_refusal_keeps_the_reported_lead_and_is_said_once() {
+    for committed in [false, true] {
+        let env = if committed {
+            Env::git(&[])
+        } else {
+            let env = Env::new();
+            fs::remove_dir(env.repo_path().join(".git")).unwrap();
+            env
+        };
+        run(&env, &["trust"]);
+        env.write_claude_settings(json!({"env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"my fable"}}));
+        let flags = ["--model", "sonnet", "--sidekick-model", "fable"];
+        let report = config(&env, &flags);
+        env.respond(end_turn("done", usage(10, 0, 0, 5)));
+        let out = env
+            .fusor()
+            .args(["-p", "hello"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if committed { 2 } else { 0 }),
+            "{out:?}"
+        );
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(
+            err.matches("skipped env.ANTHROPIC_DEFAULT_FABLE_MODEL")
+                .count(),
+            1,
+            "{err}"
+        );
+        if !committed {
+            assert!(err.contains("the lead works alone"), "{err}");
+            assert_eq!(body(&env.requests()[0])["model"], "claude-sonnet-5-5");
+        }
+        assert_eq!(report["model"], "claude-sonnet-5-5", "{report}");
+        assert!(report["model_error"].is_null());
+        let rows = &report["effective"];
+        assert_eq!(rows["lead.model"]["value"], SONNET);
+        assert_eq!(rows["lead.model"]["source"], "--model");
+        assert!(rows["sidekick.model"]["value"].is_null());
+        assert!(
+            rows["sidekick.model"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("alias fable")
+        );
+        assert_eq!(rows["delegation.scouting"]["value"], "unavailable");
+        assert!(!report.to_string().contains("my fable"));
+        let command = env.fusor().arg("config").args(flags).output().unwrap();
+        let text = String::from_utf8(command.stdout).unwrap();
+        assert!(text.contains(SONNET), "{text}");
+        assert_eq!(
+            text.matches("skipped env.ANTHROPIC_DEFAULT_FABLE_MODEL")
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+}

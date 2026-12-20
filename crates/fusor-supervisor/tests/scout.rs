@@ -583,3 +583,105 @@ async fn private_worker_limits_keep_the_real_tasks_root_after_lazy_setup() {
     assert_eq!(policy.tasks_dir.as_ref(), Some(&h.repo.tasks));
     assert!(policy.worker.unwrap().never_write.contains(&h.repo.tasks));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_utf8_is_never_citable_but_valid_adjacent_lines_are() {
+    let h = H::new(Opts::default()).await;
+    fs::write(
+        h.repo.user.join("records"),
+        b"before\nword \xfe\nword \xef\xbf\xbd\nafter\n",
+    )
+    .unwrap();
+    let mut r = report();
+    r["findings"] = json!([
+        {"path":"t1a1e1","start_line":2,"end_line":2,"quote":"word \u{fffd}"},
+        {"path":"t1a1e1","start_line":1,"end_line":3,"quote":"before\nword \u{fffd}\nword \u{fffd}"},
+        {"path":"t1a1e1","start_line":3,"end_line":4,"quote":"word \u{fffd}\nafter"},
+    ]);
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("read", "Read", json!({"file_path":"records"})),
+            call("r", "Report", r),
+        ],
+    );
+    let step = h.add_step("Read the records").await;
+    assert!(!h.start(&step, &question()).await.is_error);
+    let events = h.next_events().await.unwrap();
+    let text = &events[0].text;
+    assert!(
+        text.contains("1 checked live, 2 dropped") && text.contains("UTF-8"),
+        "{text}"
+    );
+    assert!(h.journal().iter().any(|e|matches!(e,J::TaskResult{result,..} if result.report.findings.len()==1 && result.report.findings[0].start_line==3)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupt_before_live_delivery_cannot_publish_a_result() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    let h = H::new(Opts {
+        lazy_copy: true,
+        ..Opts::default()
+    })
+    .await;
+    fs::write(h.repo.user.join("minutes"), "Monday\nAda said Friday\n").unwrap();
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (at_gate, resume) = (ready.clone(), release.clone());
+    h.sup.set_before_delivery(Box::new(move |_| {
+        at_gate.notify_one();
+        Box::pin(resume.clone().notified_owned())
+    }));
+    h.router.sidekick(
+        "t1",
+        vec![
+            call("read", "Read", json!({"file_path":"minutes"})),
+            call("r", "Report", report()),
+        ],
+    );
+    let step = h.add_step("Check the minutes").await;
+    assert!(!h.start(&step, &question()).await.is_error);
+    tokio::time::timeout(Duration::from_secs(15), ready.notified())
+        .await
+        .unwrap();
+    let at_check = h.sup.task_state(TaskId(1));
+    h.sup.cancel_tasks().await;
+    release.notify_one();
+    h.sup.end_run(fusor_supervisor::RunEnd::Interrupted).await;
+    let journal = h.journal();
+    assert!(
+        !journal.iter().any(|e| matches!(
+            e,
+            J::TaskResult { .. }
+                | J::TaskMoved {
+                    to: TaskState::Delivered,
+                    ..
+                }
+                | J::ScoutChecked {
+                    withdrawn: false,
+                    ..
+                }
+        )),
+        "{journal:?}"
+    );
+    assert_eq!(at_check, Some(TaskState::CitationCheck));
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    assert!(journal.iter().any(|e| matches!(
+        e,
+        J::ScoutChecked {
+            withdrawn: true,
+            ..
+        }
+    )));
+    assert!(
+        h.inbox
+            .at_safe_point()
+            .await
+            .events
+            .iter()
+            .all(|e| !e.text.contains("Ada said Friday"))
+    );
+}

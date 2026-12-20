@@ -30,12 +30,27 @@ Entries are written for people who use Fusor or script against it.
 
 ### Changed
 
+- In a repository with history, an ordinary question now goes to a live
+  scout by default. It can see untracked files, changes made after the task
+  started, and permitted logs and command output. Previously, a private
+  query saw a snapshot. The lead can still set `private: true` to ask about
+  a proposed change in the private copy.
+- If a sidekick selected by your settings or by default cannot run, Fusor
+  explains why and starts the lead alone, including in repositories with
+  history. In a supported checkout, an unavailable sidekick required by
+  `--sidekick-model` or managed policy still needs a decision in chat and
+  stops an unattended run with exit code 2.
 - In a trusted folder without Git history, including one with no repository,
   Fusor now uses your configured or default sidekick for read-only scouting.
   Files previously sent only to the lead's provider can now also be sent to
   the sidekick's provider. To keep the lead alone, pass `--no-delegate` or
   set `sidekick.model` to `"none"`. If the sidekick cannot start, Fusor
   explains why and runs the lead alone.
+- Scripts matching the reason text in `fusor.delegation` in `-p` JSON
+  should expect the actual reason delegation is off. For example, before
+  the first commit, `--sidekick-model none` now gives
+  `off: --sidekick-model none` instead of
+  `off: <root> has no commits yet; delegation needs a commit to start from`.
 - An unattended run with delegation enabled used to stop with an error if
   you omitted `--land`. Now `fusor -p` holds merged sidekick edits for you
   and exits 7 if there is a held landing. Questions need no landing choice.
