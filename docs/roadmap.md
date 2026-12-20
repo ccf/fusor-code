@@ -2,9 +2,59 @@
 
 With a sidekick, Fusor aims to stay close to the lead's pass rate at lower cost
 per task, and with a critic it aims to beat the best single model at the same
-task budget. The order below is approximate.
+task budget. Every configuration, from a lead alone to a lead, sidekick and
+critic, is meant to work in any folder and on any kind of task.
+The order below is approximate.
 
 ## Now
+
+<a id="three-model-fusion-and-its-measurement"></a>
+<a id="the-critic-and-how-we-measure-fusion"></a>
+
+### The critic
+
+The [critic (B6)][b6] is off by default. When you opt in, Fusor would suggest
+a frontier model from another provider if one is available. The critic reviews
+the goal and redacted diff once, with or without a sidekick. The lead decides
+what to fix. Choosing a critic disables [the result check (B5)][b5].
+
+### The sidekick works everywhere
+
+#### Delegation without Git history
+
+A fresh project may need help before its first commit, and a data task may never need Git.
+
+#### The sidekick as a scout
+
+The sidekick could answer read-only questions wherever the lead works, even outside a repository.
+
+#### Keeping a process running across commands
+
+Some tasks need a [background service][workflow] to stay up while the next command tests it.
+
+### Choosing models
+
+- **[Model picker][picker].** Choose the lead and sidekick side by side in
+  `/model` and set effort for both with one scale. The [Critic column][critic]
+  depends on [B6][b6] and works with or without a sidekick. New attempts use
+  your pick. Running attempts keep their model. Fusor asks before sending code
+  somewhere new.
+- **[Named pairs][pairs].** Pick both models with `/model opus+luna` or
+  [`/model astra+terra`][models]. Today the model flags already accept Astra,
+  Sol and Terra for either role, and `/model` can switch the lead. For each
+  pair used this session, the [picker][picker] would show its blended list
+  rate and the sidekick's share of tokens.
+
+### Measuring both patterns on public benchmarks
+
+- **[Measure delegation (G1)][g1].** Fusor's evaluation tool runs the lead alone
+  today. Compare the pair's pass rate and cost per task with the lead alone,
+  including on multi-step work. Count handoffs and failures. Compare both
+  critic configurations with the best single model at the same task budget.
+- **[Public benchmarks][benchmarks].** Wait for a release with [the critic](#the-critic)
+  and [all three sidekick capabilities](#the-sidekick-works-everywhere).
+  Run all four configurations on Terminal-Bench 4.1 and SWE-rebench.
+  Compare pass rates and cost per task within each benchmark.
 
 ### Signing in with ChatGPT
 
@@ -13,36 +63,11 @@ task budget. The order below is approximate.
 2. **[Sign in from chat][chat].** Add `/login` and `/logout` so you can renew access
    and resume the same conversation on your plan.
 
-### Choosing models
-
-- **[Model picker][picker].** Choose the lead and sidekick side by side in
-  `/model` and set effort for both with one scale. New attempts use your pick.
-  Running attempts keep their model. Fusor asks before sending code somewhere new.
-  The [Critic column][critic] depends on [B6][b6].
-- **[Named pairs][pairs].** Pick both models with `/model opus+luna` or
-  [`/model astra+terra`][models]. Today the model flags already accept Astra,
-  Sol and Terra for either role, and `/model` can switch the lead. For each
-  pair used this session, the [picker][picker] would show its blended list
-  rate and the sidekick's share of tokens.
-
 ### Delegation
 
 - **[Clearer handoffs][g4].** The lead would spell out each task's limits, take
   over repeated failures and wait for review and merge before calling an edit
   done. You'd hear which changes still need your approval.
-
-### Three-model fusion and its measurement
-
-- **[Critic (B6)][b6].** Off by default. When you opt in, Fusor would suggest
-  a frontier model from another provider if one is available. The critic
-  reviews the goal and redacted diff once. The lead decides what to fix.
-  Choosing a critic disables [the result check (B5)][b5].
-- **[Measure delegation (G1)][g1].** Fusor's evaluation tool runs the lead alone
-  today. Compare the pair's pass rate and cost per task with the lead alone,
-  including on multi-step work. Count handoffs and failures. Compare the three
-  models with the best single model at high effort on the same task budget.
-- **[Public benchmarks][benchmarks].** Test both patterns on Terminal-Bench 4.1
-  and check the pair's pass rate and cost per task on SWE-rebench.
 
 ## Next
 
@@ -176,9 +201,10 @@ These are in priority order. Several ideas here draw on Perplexity's
 - **[Unattended goals][runs].** Approve a plan, budget and time limit for `/goal`.
   Get independent verification, resume after restarts and see pending approvals
   in `fusor runs`.
-- **[Background work][workflow].** List and stop background commands. Use
-  [`/loop`][runs] to watch for a change, [schedule runs][rollout] and get
-  notifications while you're away.
+- **[Background work][workflow].** List and stop
+  [background commands](#keeping-a-process-running-across-commands).
+  Use [`/loop`][runs] to watch for a change, [schedule runs][rollout] and
+  get notifications while you're away.
 - **[Providers][costs].** Add local models, cloud accounts, key storage helpers
   and fallback models you approve.
 - **[Cost reports][costs].** Total spending across sessions, explain cache misses
@@ -187,8 +213,8 @@ These are in priority order. Several ideas here draw on Perplexity's
   let the lead plan parallel steps with a model for each.
 - **[Streams][streams] (no design yet).** After [two sidekicks at once][b1],
   choose how many streams run independent parts of a job at the same time.
-  Each stream has a lead, sidekick and critic, its own worktree and a share
-  of the budget. Merge one result at a time.
+  Each stream has its own lead, worktree and share of the budget. A sidekick
+  and a critic are optional. Merge one result at a time.
 - **[Integrations][rollout].** Connect other applications through an SDK, export
   task logs by choice and share pairing profiles.
 - **[Further possibilities][later] (no design yet).** Work across repositories,
