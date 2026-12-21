@@ -15,6 +15,7 @@ use crate::runner::{self, GitError, HarnessGit};
 use crate::user_repo::{CONVERSION_ATTRS, ConversionChecker, UserRepo, converts};
 
 mod private;
+pub(crate) use private::Scratch;
 
 /// Headroom kept free on `fusor_dir`'s filesystem on top of the user's object size (Ruling 91).
 const CLONE_HEADROOM: u64 = 1 << 30;
@@ -413,6 +414,9 @@ impl HarnessRepo {
     /// Deletes the harness ref `name` (under `refs/fusor/`).
     pub fn unpin(&self, name: &str) -> Result<(), GitError> {
         check_ref_name(name)?;
+        if self.git.pinned.is_some() {
+            return self.private_ref(name, None, None);
+        }
         self.git.run_str(&["update-ref", "-d", name])?;
         Ok(())
     }
@@ -427,6 +431,9 @@ impl HarnessRepo {
         old: Option<&GitSha>,
     ) -> Result<(), GitError> {
         check_ref_name(name)?;
+        if self.git.pinned.is_some() {
+            return self.private_ref(name, Some(new), old);
+        }
         let absent = "0".repeat(new.as_str().len());
         let old = old.map_or(absent.as_str(), GitSha::as_str);
         self.git.run_str(&["update-ref", name, new.as_str(), old])?;
@@ -740,6 +747,15 @@ impl HarnessRepo {
     /// `done`. Unlike [`HarnessRepo::fast_import`], nothing checks the stream: the caller builds
     /// every line itself. A failed run's crash report is removed from the harness repo.
     pub(crate) fn fast_import_process(&self) -> Result<FastImport, GitError> {
+        self.start_import(std::process::Stdio::null())
+    }
+
+    /// Only for Stream::private_commit, which issues exactly one get-mark.
+    pub(crate) fn private_import(&self) -> Result<FastImport, GitError> {
+        self.start_import(std::process::Stdio::piped())
+    }
+
+    fn start_import(&self, stdout: std::process::Stdio) -> Result<FastImport, GitError> {
         let args = [
             "-c",
             "core.protectHFS=true",
@@ -751,7 +767,7 @@ impl HarnessRepo {
             "--done",
         ]
         .map(OsStr::new);
-        let mut child = self.git.spawn(&args)?;
+        let mut child = self.git.spawn(&args, stdout)?;
         let stdin = child.stdin.take().map(std::io::BufWriter::new);
         let stderr = child.stderr.take().map(|mut pipe| {
             std::thread::spawn(move || {
@@ -764,7 +780,7 @@ impl HarnessRepo {
             child: Some(child),
             stdin,
             stderr,
-            git_dir: self.path.clone(),
+            git: self.git.clone(),
             closed: NoInput,
         })
     }
@@ -869,7 +885,7 @@ pub(crate) struct FastImport {
     child: Option<std::process::Child>,
     stdin: Option<std::io::BufWriter<std::process::ChildStdin>>,
     stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
-    git_dir: PathBuf,
+    git: HarnessGit,
     closed: NoInput,
 }
 
@@ -881,6 +897,19 @@ impl FastImport {
             Some(w) => w,
             None => &mut self.closed,
         }
+    }
+
+    /// The single mark fits in the pipe even before we start reading.
+    pub(crate) fn finish_mark(mut self) -> Result<GitSha, GitError> {
+        let out = self
+            .child
+            .as_mut()
+            .and_then(|c| c.stdout.take())
+            .ok_or_else(|| GitError::Refused("missing import output".into()))?;
+        self.finish()?;
+        let id = io::read_to_string(out)?;
+        GitSha::parse(id.trim_end())
+            .map_err(|_| GitError::Refused("invalid private commit ID".into()))
     }
 
     /// Ends the input and waits. A non-zero exit is [`GitError::Failed`] with git's stderr,
@@ -933,10 +962,12 @@ impl FastImport {
             .and_then(|h| h.join().ok())
             .unwrap_or_default();
         // git names the report after the process, in the repo it was importing into.
-        let _ = fs::remove_file(
-            self.git_dir
-                .join(format!("fast_import_crash_{}", child.id())),
-        );
+        let report = format!("fast_import_crash_{}", child.id());
+        if let Some(dir) = &self.git.pinned {
+            let _ = rustix::fs::unlinkat(dir.fd(), report, rustix::fs::AtFlags::empty());
+        } else {
+            let _ = fs::remove_file(self.git.git_dir().join(report));
+        }
         Ok((status?, stderr))
     }
 }

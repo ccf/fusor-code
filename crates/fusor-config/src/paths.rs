@@ -67,17 +67,29 @@ impl ConfigPaths {
     /// aliases without creating anything. Use the returned paths for creation and
     /// repeat the check afterwards, before writing any history.
     pub fn snapshot_dirs(&self) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
-        let project = canonical_directory(&self.project_root)?;
-        let home = directory_prefix(&self.home)?;
+        let resolve = |what: &str, path: &Path, read: fn(&Path) -> io::Result<PathBuf>| {
+            read(path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot resolve {what} {}: {e}", path.display()),
+                )
+            })
+        };
+        let project = resolve("project folder", &self.project_root, canonical_directory)?;
+        let home = resolve("home directory", &self.home, directory_prefix)?;
         if crate::trust::too_broad(&project, &home) || contains_alias(&project, &home)? {
             return Err(io::Error::other(format!(
                 "refusing to snapshot {}: the root, home or an ancestor of home",
                 project.display()
             )));
         }
-        let storage = directory_prefix(&self.fusor_dir)?;
-        let tasks = directory_prefix(&self.tasks_dir)?;
-        let claude = directory_prefix(&self.claude_dir)?;
+        let storage = resolve("Fusor storage", &self.fusor_dir, directory_prefix)?;
+        let tasks = resolve("tasks directory", &self.tasks_dir, directory_prefix)?;
+        let claude = resolve(
+            "Claude config directory",
+            &self.claude_dir,
+            directory_prefix,
+        )?;
         for (a, b) in [
             (&project, &storage),
             (&project, &tasks),
@@ -163,10 +175,7 @@ fn directory_prefix(path: &Path) -> io::Result<PathBuf> {
 fn canonical_directory(path: &Path) -> io::Result<PathBuf> {
     let dir = path.canonicalize()?;
     if !dir.metadata()?.is_dir() {
-        return Err(io::Error::other(format!(
-            "{} is not a directory",
-            dir.display()
-        )));
+        return Err(io::ErrorKind::NotADirectory.into());
     }
     Ok(dir)
 }
@@ -180,7 +189,10 @@ fn contains_alias(dir: &Path, path: &Path) -> io::Result<bool> {
     let identity = |p: &Path| match p.metadata() {
         Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("cannot inspect directory {}: {e}", p.display()),
+        )),
     };
     if let Some(id) = identity(dir)? {
         for ancestor in path.ancestors() {

@@ -21,7 +21,7 @@ use crate::user_repo::UserRepo;
 use crate::walk::Dir;
 
 mod source;
-pub use source::{LiveSnapshot, Omission, Progress, SnapshotSource};
+pub use source::{LiveSnapshot, Omission, Progress, SnapshotChanges, SnapshotSource, Withheld};
 
 /// The landing stages at the top of the user's tree (Ruling 61), which no snapshot holds.
 /// Anchored at the root, where [`crate::land::stage_dir`] puts them.
@@ -73,7 +73,7 @@ pub fn take(
     caps: Caps,
     ignore: &SessionIgnore,
 ) -> Result<Snapshot, CaptureError> {
-    let c = take_capture(h, user, lock, to_ref, caps, ignore)?;
+    let c = take_capture(h, user, lock, to_ref, caps, ignore, &mut |_| true)?;
     Ok(Snapshot {
         commit: c.commit,
         tree: c.tree,
@@ -88,6 +88,7 @@ fn take_capture(
     to_ref: &str,
     caps: Caps,
     ignore: &SessionIgnore,
+    progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<crate::Capture, CaptureError> {
     lock.check(h, Some(user)).map_err(CaptureError::Io)?;
     ignore.refresh().map_err(|e| {
@@ -168,6 +169,7 @@ fn take_capture(
         },
         // The user's own tree: nothing in it lands through a snapshot, so it is not scanned.
         None,
+        progress,
     )
 }
 
@@ -268,5 +270,6 @@ pub fn capture_task(
             refuse: true,
         },
         Some(scanner),
+        &mut |_| true,
     )
 }

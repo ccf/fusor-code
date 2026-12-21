@@ -1,9 +1,7 @@
 //! The request-level snapshot source. No supervisor, task or integration ref is needed.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use fusor_config::{ConfigPaths, TrustState};
@@ -17,7 +15,7 @@ use crate::user_repo::{SourceRepo, classify};
 use crate::walk::Dir;
 use crate::{Caps, CaptureError, GitError, HarnessRepo, LandingLock, UserEnv, UserRepo};
 
-/// A path left out of private history still occupies its name in the live folder.
+/// A path left out of a comparison still occupies its name in the live folder.
 /// A directory entry stands for its entire subtree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Omission {
@@ -32,6 +30,56 @@ pub enum Omission {
     SecretName,
     SecretContent,
     Oversize,
+    CaptureRefused,
+    Changed,
+}
+
+// A committed capture may keep the base object in place of a live file.
+// Carry the kind only. A flag's free text can contain sensitive data.
+fn flag_omission(flag: &Flag) -> Option<(PathBuf, Omission)> {
+    let (path, reason) = match flag {
+        Flag::SecretName { path } => (path, Omission::SecretName),
+        Flag::SecretContent { path, .. } => (path, Omission::SecretContent),
+        Flag::Oversize { path } => (path, Omission::Oversize),
+        Flag::CrossDevice { path } => (path, Omission::Mount),
+        Flag::Symlink { path } => (path, Omission::Link),
+        Flag::EmbeddedRepo { path } | Flag::Submodule { path } => {
+            (path, Omission::NestedRepository)
+        }
+        Flag::Filtered { path, attr } if attr == crate::fusorignore::ATTR => {
+            (path, Omission::Ignored)
+        }
+        Flag::Filtered { path, .. } => (path, Omission::Converted),
+        Flag::CaptureRefused { path, .. } => (path, Omission::CaptureRefused),
+        _ => return None,
+    };
+    Some((path.clone(), reason))
+}
+
+/// Why a path cannot be compared on each side. A later exclusion can hide
+/// both sides of an earlier comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Withheld {
+    pub before: Option<Omission>,
+    pub after: Option<Omission>,
+}
+
+/// A request's visible changes and the limits of that comparison. The withheld
+/// paths include omissions even when the trees agree. Their presence alone
+/// cannot prove a change. Names may contain secrets and must stay local.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SnapshotChanges {
+    pub changes: Vec<FileChange>,
+    pub withheld: BTreeMap<PathBuf, Withheld>,
+}
+
+impl std::fmt::Debug for SnapshotChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SnapshotChanges")
+            .field("changes", &self.changes.len())
+            .field("withheld", &self.withheld.len())
+            .finish()
+    }
 }
 
 /// Counts only. A path may itself contain a secret.
@@ -69,12 +117,21 @@ impl std::fmt::Debug for LiveSnapshot {
 impl LiveSnapshot {
     /// Replacing this path could replace an omission, its parent or a child.
     pub fn protects(&self, path: &Path) -> bool {
-        path.ancestors().any(|p| self.omissions.contains_key(p))
-            || self
-                .omissions
-                .range(path.to_owned()..)
-                .next()
-                .is_some_and(|(p, _)| p.starts_with(path))
+        self.omission(path).is_some()
+    }
+
+    fn omission(&self, path: &Path) -> Option<Omission> {
+        use std::ops::Bound::{Included, Unbounded};
+
+        path.ancestors()
+            .find_map(|p| self.omissions.get(p).copied())
+            .or_else(|| {
+                self.omissions
+                    .range::<Path, _>((Included(path), Unbounded))
+                    .next()
+                    .filter(|(p, _)| p.starts_with(path))
+                    .map(|(_, reason)| *reason)
+            })
     }
 }
 
@@ -87,6 +144,15 @@ struct Location {
     env: UserEnv,
 }
 
+fn project_dir(path: &Path) -> io::Result<Dir> {
+    Dir::open_root(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("cannot open project folder {}: {e}", path.display()),
+        )
+    })
+}
+
 fn identity(root: &Dir, repo: &SourceRepo, storage: &Path, tasks: &Path) -> io::Result<Vec<u8>> {
     let stat = root.stat()?;
     let mut id = format!("{}:{}\n", stat.dev, stat.ino);
@@ -95,12 +161,19 @@ fn identity(root: &Dir, repo: &SourceRepo, storage: &Path, tasks: &Path) -> io::
             // A .git file may point to metadata outside the work tree.
             for output in [storage, tasks] {
                 if dir.starts_with(output) || output.starts_with(dir) {
-                    return Err(io::Error::other(
-                        "snapshot storage or tasks overlap Git metadata",
-                    ));
+                    return Err(io::Error::other(format!(
+                        "snapshot storage or tasks at {} overlap Git metadata at {}",
+                        output.display(),
+                        dir.display()
+                    )));
                 }
             }
-            let st = Dir::open_root(dir)?.stat()?;
+            let st = Dir::open_root(dir).and_then(|d| d.stat()).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot inspect Git directory {}: {e}", dir.display()),
+                )
+            })?;
             id.push_str(&format!("{}:{}\n", st.dev, st.ino));
         }
     }
@@ -121,25 +194,100 @@ fn check_repos(storage: &Path, user: &UserRepo) -> io::Result<()> {
     ] {
         match path.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(storage_error(path, e)),
             Ok(st) if st.is_dir() => {}
-            Ok(_) => return Err(io::Error::other("unsafe harness directory")),
+            Ok(_) => return Err(storage_error(path, "unsafe harness directory")),
         }
     }
     Ok(())
 }
 
-impl Location {
-    fn check(&self) -> Result<(Dir, SourceRepo), GitError> {
-        if self.paths.snapshot_dirs()? != self.dirs {
-            return Err(GitError::Refused("snapshot directories changed".into()));
+fn storage_error(path: &Path, e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("snapshot storage at {}: {e}", path.display()))
+}
+
+// Free space can disappear between the probe and writing the spool or pack.
+// Keep capture limits, cancellation and errors reading the project distinct.
+fn publication_error(path: &Path, error: CaptureError) -> CaptureError {
+    match error {
+        CaptureError::FastImport(e) => CaptureError::FastImport(storage_error(path, e).to_string()),
+        CaptureError::Git(e) => storage_error(path, e).into(),
+        CaptureError::Io(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::StorageFull
+                    | io::ErrorKind::QuotaExceeded
+                    | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            io::Error::new(e.kind(), storage_error(path, e)).into()
         }
-        let root = Dir::open_root(&self.dirs.0)?;
+        other => other,
+    }
+}
+
+// Directory names can contain credentials. Redact at the public boundary so
+// errors from path resolution and Git receive the same treatment as our own.
+fn redacted(scanner: &Scanner, error: CaptureError) -> CaptureError {
+    match error {
+        CaptureError::Io(e) => {
+            let message = scanner.redact(&e.to_string());
+            if message.hits.is_empty() {
+                e.into()
+            } else {
+                io::Error::new(e.kind(), message.text).into()
+            }
+        }
+        CaptureError::Git(e) => {
+            let message = scanner.redact(&e.to_string());
+            if message.hits.is_empty() {
+                e.into()
+            } else {
+                GitError::Refused(message.text).into()
+            }
+        }
+        CaptureError::FastImport(message) => {
+            CaptureError::FastImport(scanner.redact(&message).text)
+        }
+        CaptureError::TotalCap { path, cap }
+            if !scanner.scan(&path.to_string_lossy()).is_empty() =>
+        {
+            CaptureError::TotalCap {
+                path: "[sensitive path]".into(),
+                cap,
+            }
+        }
+        other => other,
+    }
+}
+
+impl Location {
+    fn check_dirs(&self) -> io::Result<()> {
+        let dirs = self.paths.snapshot_dirs()?;
+        for (what, expected, current) in [
+            ("project folder", &self.dirs.0, &dirs.0),
+            ("snapshot storage", &self.dirs.1, &dirs.1),
+            ("tasks directory", &self.dirs.2, &dirs.2),
+        ] {
+            if expected != current {
+                return Err(io::Error::other(format!(
+                    "{what} {} changed during the session",
+                    expected.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<(Dir, SourceRepo), GitError> {
+        self.check_dirs()?;
+        let root = project_dir(&self.dirs.0)?;
         let repo = classify(&self.dirs.0, self.env.clone())?;
         if identity(&root, &repo, &self.dirs.1, &self.dirs.2)? != self.identity {
-            return Err(GitError::Refused(
-                "the folder, Git directory or unborn branch changed during the session".into(),
-            ));
+            return Err(GitError::Refused(format!(
+                "the folder, Git directory or unborn branch changed during the session at {}",
+                self.dirs.0.display()
+            )));
         }
         Ok((root, repo))
     }
@@ -147,17 +295,26 @@ impl Location {
     // The task root may not exist, especially for a critic-only request. Check
     // its filesystem without creating a task directory.
     fn space(&self, probe: &mut dyn FnMut(&Path) -> io::Result<u64>) -> io::Result<()> {
-        for path in [&self.dirs.1, &self.dirs.2] {
+        for (what, path) in [
+            ("snapshot storage", &self.dirs.1),
+            ("tasks directory", &self.dirs.2),
+        ] {
+            let failed = |e: io::Error| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot check free space for {what} {}: {e}", path.display()),
+                )
+            };
             let mut dir = path.as_path();
-            while !dir.try_exists()? {
+            while !dir.try_exists().map_err(failed)? {
                 dir = dir
                     .parent()
                     .ok_or_else(|| io::Error::other("missing volume"))?;
             }
-            if probe(dir)? < Caps::default().total_streamed {
+            if probe(dir).map_err(failed)? < Caps::default().total_streamed {
                 return Err(io::Error::other(format!(
-                    "not enough free space on {} for private history (need 1 GiB)",
-                    dir.display()
+                    "not enough free space for {what} {} (need 1 GiB)",
+                    path.display()
                 )));
             }
         }
@@ -185,6 +342,7 @@ impl SnapshotSource {
         scanner: &Scanner,
     ) -> Result<Self, CaptureError> {
         Self::open(paths, trust, session, scanner, UserEnv::from_process())
+            .map_err(|e| redacted(scanner, e))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -195,7 +353,7 @@ impl SnapshotSource {
         scanner: &Scanner,
         env: UserEnv,
     ) -> Result<Self, CaptureError> {
-        Self::open(paths, trust, session, scanner, env)
+        Self::open(paths, trust, session, scanner, env).map_err(|e| redacted(scanner, e))
     }
 
     fn open(
@@ -210,7 +368,7 @@ impl SnapshotSource {
         }
         HarnessRepo::check_session(session)?;
         let dirs = paths.snapshot_dirs()?;
-        let root = Dir::open_root(&dirs.0)?;
+        let root = project_dir(&dirs.0)?;
         let repo = classify(&dirs.0, env.clone())?;
         let identity = identity(&root, &repo, &dirs.1, &dirs.2)?;
         let ignore = if matches!(repo, SourceRepo::Committed(_)) {
@@ -222,7 +380,7 @@ impl SnapshotSource {
                 None,
                 Some(session),
                 false,
-                private::exclusions(&root, &dirs.1)?,
+                private::exclusions(&root, &dirs.1, scanner)?,
             )
         };
         Ok(Self {
@@ -247,15 +405,16 @@ impl SnapshotSource {
     }
 
     /// Take a new snapshot without advancing any integration branch. Return
-    /// false from the callback to cancel. Private walks report counts while
-    /// listing and reading. Existing work-tree captures use [super::take]'s
-    /// locking and capture semantics.
+    /// false from the callback to cancel. Both walks report counts while
+    /// listing and reading. With Git history the callback also runs while
+    /// waiting for the landing lock.
     pub fn take(
         &mut self,
         caps: Caps,
         progress: impl FnMut(Progress) -> bool,
     ) -> Result<LiveSnapshot, CaptureError> {
         self.capture(caps, progress, crate::harness::free_bytes)
+            .map_err(|e| redacted(&self.scanner, e))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -266,6 +425,7 @@ impl SnapshotSource {
         space: impl FnMut(&Path) -> io::Result<u64>,
     ) -> Result<LiveSnapshot, CaptureError> {
         self.capture(caps, progress, space)
+            .map_err(|e| redacted(&self.scanner, e))
     }
 
     fn capture(
@@ -294,26 +454,32 @@ impl SnapshotSource {
         let mut omissions = BTreeMap::new();
         let (repo, captured) = if let SourceRepo::Committed(user) = &source {
             check_repos(storage, user)?;
-            let lock = LandingLock::blocking(storage, user)?;
+            let lock = LandingLock::blocking(storage, user, || progress(Progress::default()))
+                .map_err(|e| match e.raw_os_error() {
+                    Some(_) => storage_error(storage, e),
+                    None => e,
+                })?;
             check_repos(storage, user)?;
             let h = HarnessRepo::open_or_create(storage, user)?;
-            let c = super::take_capture(&h, user, &lock, &reference, caps, &self.ignore)?;
+            let c = super::take_capture(
+                &h,
+                user,
+                &lock,
+                &reference,
+                caps,
+                &self.ignore,
+                &mut progress,
+            )?;
             (h, c)
         } else {
-            let exclusions = private::exclusions(&root, storage)?;
+            let exclusions = private::exclusions(&root, storage, &self.scanner)?;
             self.ignore.remember(exclusions.clone());
             let (rules, attrs) = source.rules(project, &loc.env)?;
             loc.space(&mut space)?;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(storage)?;
-            if loc.paths.snapshot_dirs()? != loc.dirs {
-                return Err(
-                    io::Error::other("snapshot directories changed during creation").into(),
-                );
-            }
-            let (h, base) = HarnessRepo::private(storage, project, &self.session, &loc.identity)?;
+            HarnessRepo::prepare_storage(storage).map_err(|e| storage_error(storage, e))?;
+            loc.check_dirs()?;
+            let (h, base) = HarnessRepo::private(storage, project, &self.session, &loc.identity)
+                .map_err(|e| storage_error(storage, e))?;
             let mut walk = private::Request {
                 repo: &h,
                 root: project,
@@ -325,19 +491,25 @@ impl SnapshotSource {
                 omissions: &mut omissions,
                 caps,
             };
-            let c = self.history.capture(&mut walk, &root, &rules, &attrs, || {
+            let validate = || -> Result<(), CaptureError> {
                 let (_, current) = loc.check()?;
-                if exclusions != private::exclusions(&root, storage)?
+                if exclusions != private::exclusions(&root, storage, &self.scanner)?
                     || current.rules(project, &loc.env)? != (rules.clone(), attrs.clone())
                 {
                     return Err(io::Error::other("exclusions changed during snapshot").into());
                 }
                 loc.space(&mut space)?;
-                h.check_private_storage()?;
+                h.check_private_storage()
+                    .map_err(|e| storage_error(storage, e))?;
                 Ok(())
-            })?;
+            };
+            let c = self
+                .history
+                .capture(&mut walk, &root, &rules, &attrs, validate)
+                .map_err(|e| publication_error(storage, e))?;
             (h, c)
         };
+        omissions.extend(captured.flags.iter().filter_map(flag_omission));
         let snapshot = LiveSnapshot {
             commit: captured.commit,
             tree: captured.tree,
@@ -351,25 +523,50 @@ impl SnapshotSource {
         Ok(snapshot)
     }
 
-    /// Compare immutable trees, even if the branch has moved. A private omission
-    /// on either side is unknown, never evidence of creation or deletion.
+    /// Compare immutable trees, even if the branch has moved. Inspect
+    /// [SnapshotChanges::withheld] before inferring an addition or deletion.
     /// Callers still need to redact any blob content they send for review.
     pub fn changes(
         &self,
         before: &LiveSnapshot,
         after: &LiveSnapshot,
-    ) -> Result<Vec<FileChange>, GitError> {
+    ) -> Result<SnapshotChanges, GitError> {
         let h = self
             .repo()
             .filter(|h| h.path() == before.repo && h.path() == after.repo)
             .ok_or_else(|| GitError::Refused("snapshots belong to different histories".into()))?;
         let mut changes = crate::diff::changes(h, &before.tree, &after.tree)?;
+        let mut withheld = BTreeMap::new();
+        for path in before.omissions.keys().chain(after.omissions.keys()) {
+            withheld.entry(path.clone()).or_insert_with(|| Withheld {
+                before: before.omission(path),
+                after: after.omission(path),
+            });
+        }
+        // Git also reports paths below an omitted directory as deleted. A
+        // committed capture can store a link or gitlink directly in the tree.
+        let by_mode = |entry: &Option<(u32, String)>| match entry {
+            Some((0o120000, _)) => Some(Omission::Link),
+            Some((0o160000, _)) => Some(Omission::NestedRepository),
+            _ => None,
+        };
         changes.retain(|c| {
-            !before.protects(&c.path)
-                && !after.protects(&c.path)
-                && !self.history.excluded(&c.path)
-                && !self.ignore.matches_as_written(&c.path, false)
+            let mut reason = Withheld {
+                before: before.omission(&c.path).or_else(|| by_mode(&c.before)),
+                after: after.omission(&c.path).or_else(|| by_mode(&c.after)),
+            };
+            if reason.before.is_none() && reason.after.is_none() {
+                if !self.history.excluded(&c.path)
+                    && !self.ignore.matches_as_written(&c.path, false)
+                {
+                    return true;
+                }
+                reason.before = Some(Omission::Ignored);
+                reason.after = Some(Omission::Ignored);
+            }
+            withheld.insert(c.path.clone(), reason);
+            false
         });
-        Ok(changes)
+        Ok(SnapshotChanges { changes, withheld })
     }
 }

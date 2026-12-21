@@ -123,7 +123,9 @@ fn snapshots_compare_live_bytes_and_modes_with_or_without_a_commit() {
         let after = tree(&root);
         let b = take(&mut s);
         assert_eq!(tree(&root), after);
-        let changes = s.changes(&a, &b).unwrap();
+        let result = s.changes(&a, &b).unwrap();
+        assert!(result.withheld.is_empty());
+        let changes = result.changes;
         assert_eq!(
             changes.iter().map(|c| c.path.as_path()).collect::<Vec<_>>(),
             ["README.md", "chmod", "delete", "untracked"].map(Path::new)
@@ -227,14 +229,11 @@ fn every_walk_applies_rules_to_old_and_new_files_without_reviving_hidden_data() 
     fs::write(root.join(".fusorignore"), "hide\nfuture-*\n").unwrap();
     fs::write(root.join(".gitignore"), "also-hide\n").unwrap();
     let b = take(&mut s);
+    let result = s.changes(&a, &b).unwrap();
     for p in ["hide", "also-hide"] {
         assert!(!files(&s, &b).contains_key(Path::new(p)));
-        assert!(
-            !s.changes(&a, &b)
-                .unwrap()
-                .iter()
-                .any(|c| c.path == Path::new(p))
-        );
+        assert!(!result.changes.iter().any(|c| c.path == Path::new(p)));
+        assert_eq!(result.withheld[Path::new(p)].after, Some(Omission::Ignored));
     }
     fs::remove_file(root.join(".fusorignore")).unwrap();
     fs::remove_file(root.join(".gitignore")).unwrap();
@@ -341,7 +340,8 @@ fn thousands_of_files_report_progress_and_unchanged_blobs_are_reused() {
     let b = take(&mut s);
     assert_eq!(b.bytes_streamed, 0);
     assert_eq!(a.tree, b.tree);
-    assert!(s.changes(&a, &b).unwrap().is_empty());
+    let result = s.changes(&a, &b).unwrap();
+    assert!(result.changes.is_empty() && result.withheld.is_empty());
 }
 
 #[test]
@@ -502,7 +502,11 @@ fn older_git_rules_also_cover_new_names_and_earlier_comparisons() {
     let b = take(&mut s);
     fs::write(root.join("dir/.gitignore"), "data-*\n!data-public\n").unwrap();
     take(&mut s);
-    assert!(s.changes(&a, &b).unwrap().is_empty());
+    let result = s.changes(&a, &b).unwrap();
+    assert!(result.changes.is_empty());
+    let hidden = result.withheld[Path::new("dir/data-one")];
+    assert_eq!(hidden.before, Some(Omission::Ignored));
+    assert_eq!(hidden.after, Some(Omission::Ignored));
     fs::remove_file(root.join("dir/.gitignore")).unwrap();
     fs::write(root.join("dir/data-two"), "private").unwrap();
     fs::write(root.join("dir/data-public"), "public").unwrap();
@@ -557,7 +561,7 @@ fn moving_head_does_not_attribute_an_unchanged_local_edit_to_the_request() {
     let before = take(&mut s);
     fx.commit(&root, "other", "concurrent change");
     let after = take(&mut s);
-    let changes = s.changes(&before, &after).unwrap();
+    let changes = s.changes(&before, &after).unwrap().changes;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].path, Path::new("other"));
 }
@@ -584,12 +588,113 @@ fn refresh_rescans_bytes_before_reusing_an_object() {
     let after = take(&mut s);
     assert!(files(&s, &after).is_empty());
     assert_eq!(after.omissions[Path::new("note")], Omission::SecretContent);
-    assert!(s.changes(&before, &after).unwrap().is_empty());
+    let result = s.changes(&before, &after).unwrap();
+    assert!(result.changes.is_empty());
+    let hidden = result.withheld[Path::new("note")];
+    assert_eq!(hidden.before, None);
+    assert_eq!(hidden.after, Some(Omission::SecretContent));
     assert!(
         !s.repo()
             .unwrap()
             .is_ancestor(&before.commit, &after.commit)
             .unwrap()
+    );
+}
+
+#[test]
+fn comparison_reports_blind_spots_in_both_directions_even_when_git_sees_no_change() {
+    let fx = Fixture::new();
+    let root = fx.root.join("folder");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    for name in ["visible", "link", "large", "sub/child", "parent"] {
+        fs::write(root.join(name), "old").unwrap();
+    }
+    let scanner = Scanner::empty();
+    let secret = "sensitive-filename-in-comparison";
+    scanner.learn("fixture", secret);
+    fs::write(root.join(secret), "hidden").unwrap();
+    symlink("missing", root.join("both")).unwrap();
+    let mut s = SnapshotSource::new_with_env(
+        &paths(&fx, &root),
+        TrustState::Trusted,
+        "withheld",
+        &scanner,
+        UserEnv::isolated(&fx.home),
+    )
+    .unwrap();
+    let a = take(&mut s);
+    for name in ["link", "parent", "both"] {
+        fs::remove_file(root.join(name)).unwrap();
+    }
+    symlink("missing", root.join("link")).unwrap();
+    fs::create_dir(root.join("parent")).unwrap();
+    symlink("missing", root.join("parent/link")).unwrap();
+    fs::create_dir(root.join("sub/.git")).unwrap();
+    for name in ["large", "both"] {
+        fs::File::create(root.join(name))
+            .unwrap()
+            .set_len(Caps::default().per_file + 1)
+            .unwrap();
+    }
+    fs::write(root.join("visible"), "new").unwrap();
+    let b = take(&mut s);
+    let forward = s.changes(&a, &b).unwrap();
+    let reverse = s.changes(&b, &a).unwrap();
+    assert_eq!(forward.changes.len(), 1);
+    assert_eq!(forward.changes[0].path, Path::new("visible"));
+    for (name, reason) in [
+        ("link", Omission::Link),
+        ("parent", Omission::Link),
+        ("parent/link", Omission::Link),
+        ("sub", Omission::NestedRepository),
+        ("sub/child", Omission::NestedRepository),
+        ("large", Omission::Oversize),
+    ] {
+        let path = Path::new(name);
+        assert_eq!(forward.withheld[path].after, Some(reason), "{name}");
+        assert_eq!(reverse.withheld[path].before, Some(reason), "{name}");
+    }
+    let both = forward.withheld[Path::new("both")];
+    assert_eq!(both.before, Some(Omission::Link));
+    assert_eq!(both.after, Some(Omission::Oversize));
+    assert_eq!(
+        forward.withheld[Path::new(secret)].after,
+        Some(Omission::SecretName)
+    );
+    assert!(!format!("{forward:?}").contains(secret));
+}
+
+#[test]
+fn committed_capture_flags_report_withheld_changes_even_when_the_base_was_kept() {
+    let fx = Fixture::new();
+    let root = fx.user_repo("project");
+    let mut s = source(&fx, &root);
+    let a = take(&mut s);
+    fs::File::create(root.join("README.md"))
+        .unwrap()
+        .set_len(Caps::default().per_file + 1)
+        .unwrap();
+    let b = take(&mut s);
+    assert_eq!(a.tree, b.tree);
+    let result = s.changes(&a, &b).unwrap();
+    assert!(result.changes.is_empty());
+    let hidden = result.withheld[Path::new("README.md")];
+    assert_eq!(hidden.before, None);
+    assert_eq!(hidden.after, Some(Omission::Oversize));
+    fs::remove_file(root.join("README.md")).unwrap();
+    symlink("missing", root.join("README.md")).unwrap();
+    fs::create_dir(root.join("src/.git")).unwrap();
+    fs::write(root.join("src/lib.rs"), "nested change").unwrap();
+    let c = take(&mut s);
+    let result = s.changes(&a, &c).unwrap();
+    assert!(result.changes.is_empty());
+    assert_eq!(
+        result.withheld[Path::new("README.md")].after,
+        Some(Omission::Link)
+    );
+    assert_eq!(
+        result.withheld[Path::new("src/lib.rs")].after,
+        Some(Omission::NestedRepository)
     );
 }
 

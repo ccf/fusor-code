@@ -2,12 +2,15 @@
 //! directory is keyed by the bytes of the canonical path. Each session records
 //! the identity of the folder it actually opened, outside the Git object store.
 
+use crate::walk::{Dir, Kind, Stat};
+use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 
 use fusor_protocol::task::GitSha;
 use sha2::{Digest, Sha256};
@@ -40,38 +43,27 @@ impl HarnessRepo {
         identity: &[u8],
     ) -> Result<(Self, GitSha), GitError> {
         Self::check_session(session)?;
-        check_dir(fusor_dir, 0o022)?;
-        let folders = fusor_dir.join("folders");
-        create_private(&folders)?;
+        let home = open_chain(fusor_dir, true)?;
+        check_owner(&home, 0o022)?;
+        let folders = ensure(&home, "folders")?;
         let digest = Sha256::digest(root.as_os_str().as_bytes());
         let key: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let folder = folders.join(key);
-        create_private(&folder)?;
-        create_private(&folder.join(".home"))?;
-        let path = folder.join(format!("{session}.git"));
-        if matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-            let (tmp, _, _) = init(&folder)?;
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(tmp.path().join(IDENTITY))?
-                .write_all(identity)?;
-            match fs::rename(tmp.path(), &path) {
-                Ok(()) => drop(tmp.keep()),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::AlreadyExists
-                    ) => {}
-                Err(e) => return Err(e.into()),
+        let folder = Arc::new(ensure(&folders, &key)?);
+        ensure(&folder, ".home")?;
+        let path = fusor_dir.join("folders").join(&key);
+        let name = format!("{session}.git");
+        if matches!(folder.lstat(name.as_bytes()), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            let (mut tmp, repo, _) = init(&path, folder.clone(), false)?;
+            create(repo.private_dir()?, IDENTITY)?.write_all(identity)?;
+            match renameat(folder.fd(), tmp.name.as_str(), folder.fd(), name.as_str()) {
+                Ok(()) => tmp.published = true,
+                Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(io::Error::from(e).into()),
             }
         }
-        check_storage(&path)?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path.join(IDENTITY))?;
+        let dir = checked_child(&folder, &name)?;
+        check_storage(&dir)?;
+        let file = dir.open_file(IDENTITY.as_bytes())?;
         let stat = file.metadata()?;
         let mut saved = Vec::new();
         if stat.is_file() && stat.nlink() == 1 && stat.mode() & 0o077 == 0 {
@@ -83,7 +75,7 @@ impl HarnessRepo {
                 "the folder identity changed since private history was created".into(),
             ));
         }
-        let repo = Self::from_git(HarnessGit::in_directory(&folder, &path)?)?;
+        let repo = Self::from_git(HarnessGit::pinned(path.join(name), dir))?;
         let base = repo
             .resolve(BASE)?
             .ok_or_else(|| GitError::Refused("private history has no empty base".into()))?;
@@ -98,87 +90,272 @@ impl HarnessRepo {
         Ok((repo, base))
     }
 
+    fn private_dir(&self) -> io::Result<&Dir> {
+        self.git
+            .pinned
+            .as_deref()
+            .ok_or_else(|| io::Error::other("no pinned private repository"))
+    }
+
+    /// Private histories have only loose refs and no automatic maintenance.
+    /// Git can resolve the absolute name of a ref lock during commit. Keep
+    /// both creation and rename relative to the same verified parent instead.
+    pub(super) fn private_ref(
+        &self,
+        name: &str,
+        new: Option<&GitSha>,
+        old: Option<&GitSha>,
+    ) -> Result<(), GitError> {
+        crate::capture::check_capture_ref(name)?;
+        let mut parts = name.split('/');
+        let leaf = parts
+            .next_back()
+            .ok_or_else(|| io::Error::other("missing ref name"))?;
+        let mut dir = self.private_dir()?.open_dir(b".")?;
+        for part in parts {
+            dir = ensure(&dir, part)?;
+        }
+        let lock = format!("{leaf}.lock");
+        let mut file = create(&dir, &lock)?;
+        let result = (|| {
+            if let Some(new) = new {
+                let current = self.resolve(name)?;
+                if current.as_ref() != old {
+                    return Err(GitError::Refused(format!("private ref {name} changed")));
+                }
+                self.git.run_str(&["cat-file", "-e", new.as_str()])?;
+                writeln!(file, "{new}")?;
+                drop(file);
+                renameat(dir.fd(), lock.as_str(), dir.fd(), leaf).map_err(io::Error::from)?;
+            } else {
+                match unlinkat(dir.fd(), leaf, AtFlags::empty()) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => (),
+                    Err(e) => return Err(io::Error::from(e).into()),
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() || new.is_none() {
+            let _ = unlinkat(dir.fd(), lock.as_str(), AtFlags::empty());
+        }
+        result
+    }
+
+    /// An unlinked spool cannot be redirected by renaming a storage parent.
+    pub(crate) fn spool(&self) -> io::Result<File> {
+        let dir = self.private_dir()?;
+        let name = format!(".spool-{:032x}", fastrand::u128(..));
+        let file = create(dir, &name)?;
+        unlinkat(dir.fd(), name.as_str(), AtFlags::empty())?;
+        Ok(file)
+    }
+
     /// Keep Git's attribute data separate from the session's objects and refs.
-    /// Dropping the temporary directory discards the entire rules repository.
-    pub(crate) fn rules_scratch(&self) -> Result<(tempfile::TempDir, Self, GitSha), GitError> {
-        let folder = self
+    pub(crate) fn rules_scratch(
+        &self,
+        ignorecase: bool,
+    ) -> Result<(Scratch, Self, GitSha), GitError> {
+        let path = self
             .path()
             .parent()
-            .ok_or_else(|| GitError::Refused("missing private storage directory".into()))?;
-        check_dir(folder, 0o077)?;
-        check_dir(&folder.join(".home"), 0o077)?;
-        init(folder)
+            .ok_or_else(|| io::Error::other("missing private storage directory"))?;
+        let folder = open_chain(path, false)?;
+        check_owner(&folder, 0o077)?;
+        checked_child(&folder, ".home")?;
+        init(path, Arc::new(folder), ignorecase)
     }
 
-    /// Recheck after the walk, before Git opens any object or ref for writing.
+    pub(crate) fn write_attributes(&self, info: bool, bytes: &[u8]) -> io::Result<()> {
+        let dir = self.private_dir()?;
+        let sub;
+        let target = if info {
+            sub = ensure(dir, "info")?;
+            &sub
+        } else {
+            dir
+        };
+        create(target, "attributes")?.write_all(bytes)
+    }
+
+    /// Validate the name once more before publication. Git continues using the
+    /// held descriptor, never the checked pathname.
     pub(crate) fn check_private_storage(&self) -> Result<(), GitError> {
-        check_storage(self.path())
-    }
-}
-
-fn check_dir(path: &Path, forbidden: u32) -> Result<(), GitError> {
-    let stat = path.symlink_metadata()?;
-    // SAFETY: geteuid takes no arguments and has no preconditions.
-    if !stat.is_dir()
-        || stat.uid() != unsafe { libc::geteuid() }
-        || stat.mode() & forbidden != 0
-        || path.canonicalize()? != path
-    {
-        return Err(GitError::Refused(format!(
-            "unsafe private history directory {}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-fn create_private(path: &Path) -> Result<(), GitError> {
-    match fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
-    }
-    check_dir(path, 0o077)
-}
-
-/// Git will create pack files and ref locks inside existing directories. A link
-/// anywhere in this repository could redirect its writes into the project. This
-/// storage is never a linked worktree and never borrows another repo's objects.
-fn check_storage(path: &Path) -> Result<(), GitError> {
-    check_dir(path, 0o077)?;
-    let mut pending = vec![path.to_owned()];
-    while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if !kind.is_file() {
-                return Err(GitError::Refused(
-                    "unexpected link or special file in private history".into(),
-                ));
-            }
+        let dir = self.private_dir()?;
+        let current = open_chain(self.path(), false)?;
+        if !current.stat()?.same_file(&dir.stat()?) {
+            return Err(GitError::Refused(
+                "private repository changed during capture".into(),
+            ));
         }
+        check_storage(dir)
     }
-    if path.join("commondir").try_exists()? || path.join("objects/info/alternates").try_exists()? {
-        return Err(GitError::Refused(
-            "private history is no longer self-contained".into(),
+
+    pub(crate) fn prepare_storage(path: &Path) -> io::Result<()> {
+        check_owner(&open_chain(path, true)?, 0o022)
+    }
+}
+
+fn create(dir: &Dir, name: &str) -> io::Result<File> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(File::from(openat(
+        dir.fd(),
+        name,
+        flags,
+        Mode::from_raw_mode(0o600),
+    )?))
+}
+
+// Each component is a single name under an open parent. A link planted
+// anywhere in the canonical path must fail before any write below it.
+fn open_chain(path: &Path, make: bool) -> io::Result<Dir> {
+    let mut dir = Dir::open_root(Path::new("/"))?;
+    let relative = path.strip_prefix("/").map_err(io::Error::other)?;
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(io::Error::other("non-canonical private storage directory"));
+        };
+        let checked = match dir.lstat(name.as_bytes()) {
+            Err(e) if make && e.kind() == io::ErrorKind::NotFound => {
+                mkdirat(dir.fd(), name, Mode::from_raw_mode(0o700)).or_else(|e| {
+                    if e == rustix::io::Errno::EXIST {
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                })?;
+                dir.lstat(name.as_bytes())?
+            }
+            result => result?,
+        };
+        dir = open_checked(&dir, name.as_bytes(), &checked)?;
+    }
+    Ok(dir)
+}
+
+fn open_checked(parent: &Dir, name: &[u8], checked: &Stat) -> io::Result<Dir> {
+    let opened = parent.open_dir(name)?;
+    if !checked.same_file(&opened.stat()?) {
+        return Err(io::Error::other("private directory changed while opening"));
+    }
+    Ok(opened)
+}
+
+fn check_owner(dir: &Dir, forbidden: rustix::fs::RawMode) -> io::Result<()> {
+    let st = rustix::fs::fstat(dir.fd())?;
+    if st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & forbidden != 0 {
+        return Err(io::Error::other(
+            "unsafe private storage owner or permissions",
         ));
     }
     Ok(())
 }
 
-fn init(folder: &Path) -> Result<(tempfile::TempDir, HarnessRepo, GitSha), GitError> {
-    let tmp = tempfile::Builder::new()
-        .prefix(".tmp-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(folder)?;
-    let git = HarnessGit::in_directory(folder, tmp.path())?;
-    // Empty template disables even system templates. Explicit octal sharing
-    // keeps files 0600 and directories 0700, including subsequent pack writes.
-    git.run_str(&["init", "--bare", "--quiet", "--template=", "--shared=0600"])?;
-    git.run_str(&["config", "gc.auto", "0"])?;
-    git.run_str(&["config", "maintenance.auto", "false"])?;
+fn checked_child(parent: &Dir, name: &str) -> io::Result<Dir> {
+    let st = parent.lstat(name.as_bytes())?;
+    let dir = open_checked(parent, name.as_bytes(), &st)?;
+    check_owner(&dir, 0o077)?;
+    Ok(dir)
+}
+
+fn ensure(parent: &Dir, name: &str) -> io::Result<Dir> {
+    match mkdirat(parent.fd(), name, Mode::from_raw_mode(0o700)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => checked_child(parent, name),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Git writes pack files and ref locks in existing directories. Inspect the
+/// pinned tree without following links, including during the second check.
+fn check_storage(dir: &Dir) -> Result<(), GitError> {
+    fn inspect(dir: &Dir, depth: usize) -> Result<(), GitError> {
+        if depth > 128 {
+            return Err(GitError::Refused(
+                "private history is too deeply nested".into(),
+            ));
+        }
+        for name in dir.names(usize::MAX)? {
+            let st = dir.lstat(&name)?;
+            match st.kind {
+                Kind::Dir => inspect(&open_checked(dir, &name, &st)?, depth + 1)?,
+                Kind::File if st.nlink == 1 => (),
+                _ => {
+                    return Err(GitError::Refused(
+                        "unexpected link or special file in private history".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    check_owner(dir, 0o077)?;
+    inspect(dir, 0)?;
+    for name in [b"commondir".as_slice(), b"objects/info/alternates"] {
+        match dir.lstat(name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                return Err(GitError::Refused(
+                    "private history is no longer self-contained".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Temporary directories are also cleaned up relative to their original
+/// parent. Never remove a replacement if their names have been swapped.
+pub(crate) struct Scratch {
+    parent: Arc<Dir>,
+    name: String,
+    stat: Stat,
+    published: bool,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !self.published
+            && self
+                .parent
+                .lstat(self.name.as_bytes())
+                .is_ok_and(|st| st.same_file(&self.stat))
+        {
+            let _ = crate::task_fs::remove_scratch(self.parent.fd(), &self.name);
+        }
+    }
+}
+
+fn init(
+    path: &Path,
+    parent: Arc<Dir>,
+    ignorecase: bool,
+) -> Result<(Scratch, HarnessRepo, GitSha), GitError> {
+    let name = format!(".tmp-{:032x}", fastrand::u128(..));
+    mkdirat(parent.fd(), name.as_str(), Mode::from_raw_mode(0o700)).map_err(io::Error::from)?;
+    let stat = parent.lstat(name.as_bytes())?;
+    let tmp = Scratch {
+        parent,
+        name,
+        stat,
+        published: false,
+    };
+    let opened = open_checked(&tmp.parent, tmp.name.as_bytes(), &tmp.stat)?;
+    check_owner(&opened, 0o077)?;
+    // Even with --git-dir=., git init and git config can turn their lock
+    // paths back into absolute names. Make the documented bare layout
+    // (gitrepository-layout) through the held directory instead.
+    let objects = ensure(&opened, "objects")?;
+    ensure(&objects, "pack")?;
+    ensure(&objects, "info")?;
+    let refs = ensure(&opened, "refs")?;
+    ensure(&refs, "heads")?;
+    ensure(&refs, "tags")?;
+    create(&opened, "HEAD")?.write_all(b"ref: refs/heads/main\n")?;
+    writeln!(
+        create(&opened, "config")?,
+        "[core]\nrepositoryformatversion = 0\nbare = true\nsharedRepository = 0600\nignorecase = {ignorecase}\n[gc]\nauto = 0\n[maintenance]\nauto = false"
+    )?;
+    let git = HarnessGit::pinned(path.join(&tmp.name), opened);
     let repo = HarnessRepo::from_git(git)?;
     let empty = parse_sha(&repo.git.run(&[OsStr::new("mktree")], None)?, "mktree")?;
     let base = repo.commit_tree(&empty, &[], "fusor: empty folder base\n")?;
@@ -238,7 +415,7 @@ mod tests {
             HarnessRepo::private(&home, Path::new("/elsewhere"), "s1", b"dev-inode").unwrap();
         assert_ne!(other.path(), repo.path());
         check_permissions(&home.join("folders"));
-        let (guard, scratch, empty) = repo.rules_scratch().unwrap();
+        let (guard, scratch, empty) = repo.rules_scratch(false).unwrap();
         assert_ne!(scratch.path(), repo.path());
         assert!(scratch.ls_tree(&empty).unwrap().is_empty());
         drop(guard);

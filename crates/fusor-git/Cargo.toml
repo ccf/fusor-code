@@ -15,9 +15,9 @@ fusor-config.workspace = true
 fusor-protocol.workspace = true
 fusor-secrets.workspace = true
 libc.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 sha1.workspace = true
 sha2.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 unicode-normalization.workspace = true
 
@@ -30,6 +30,7 @@ unicode-normalization.workspace = true
 test-util = []
 
 [dev-dependencies]
+tempfile.workspace = true
 # Self-dependency so this crate's own integration tests get `test-util`.
 fusor-git = { path = ".", features = ["test-util"] }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

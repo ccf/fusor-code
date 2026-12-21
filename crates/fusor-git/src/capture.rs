@@ -41,6 +41,7 @@ use crate::gitname::{self, GitName};
 use crate::harness::{HARNESS_IDENT, HarnessRepo, ObjectFormat};
 use crate::runner::GitError;
 use crate::secret::is_secret_name;
+use crate::snapshot::Progress;
 use crate::user_repo::IgnoreSources;
 use crate::walk::{self, Dir, Kind, Stat};
 
@@ -227,6 +228,7 @@ pub fn capture(
         None,
         None,
         Some(scanner),
+        &mut |_| true,
     )
 }
 
@@ -269,6 +271,7 @@ pub fn capture_with_attrs(
         None,
         None,
         Some(scanner),
+        &mut |_| true,
     )
 }
 
@@ -316,6 +319,7 @@ pub(crate) fn capture_listed(
     redefined: &BTreeSet<String>,
     listed: &Listed<'_>,
     scanner: Option<&Scanner>,
+    progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Capture, CaptureError> {
     run(
         h,
@@ -332,6 +336,7 @@ pub(crate) fn capture_listed(
         None,
         Some(listed),
         scanner,
+        progress,
     )
 }
 
@@ -367,6 +372,7 @@ pub fn capture_with_hook(
         None,
         None,
         None,
+        &mut |_| true,
     )
 }
 
@@ -387,6 +393,7 @@ fn run(
     root_dev: Option<u64>,
     listed: Option<&Listed<'_>>,
     scanner: Option<&Scanner>,
+    progress: &mut dyn FnMut(Progress) -> bool,
 ) -> Result<Capture, CaptureError> {
     // Only a capture that checks new files' attributes guards against changed
     // `.gitattributes` too (the snapshot of the user's tree).
@@ -445,9 +452,9 @@ fn run(
         accounted: BTreeSet::new(),
         flags: Vec::new(),
         too_many_flags: false,
-        streamed: 0,
+        progress,
+        counts: Progress::default(),
         charged: 0,
-        entries_seen: 0,
         root_dev,
         hook,
         new_file,
@@ -475,13 +482,14 @@ fn run(
             Skip::Fatal(f) => f,
             Skip::Refuse(r) => Fatal::Capture(CaptureError::Io(io::Error::other(r))),
         })?;
+        w.report().map_err(|e| Fatal::Capture(e.into()))?;
         let files = std::mem::take(&mut w.files);
         w.stream
             .commit(to_ref, msg, base, &deletes, &files)
             .and_then(|()| w.stream.out.flush())
             .map_err(Fatal::Write)
     });
-    let (flags, streamed) = (std::mem::take(&mut w.flags), w.streamed);
+    let (flags, streamed) = (std::mem::take(&mut w.flags), w.counts.bytes_streamed);
     drop(w);
     match walked {
         Ok(()) => {}
@@ -525,7 +533,7 @@ fn fast_import_error(e: GitError) -> CaptureError {
 
 /// Refuses a ref outside `refs/fusor/` or one that is not a plain ref name, so it can go into
 /// the stream unquoted.
-fn check_capture_ref(name: &str) -> Result<(), GitError> {
+pub(crate) fn check_capture_ref(name: &str) -> Result<(), GitError> {
     let refuse = || GitError::Refused(format!("{name:?} is not a capture ref under refs/fusor/"));
     let Some(rest) = name.strip_prefix("refs/fusor/") else {
         return Err(refuse());
@@ -849,13 +857,35 @@ impl<'a> Stream<'a> {
         deletes: &[Vec<u8>],
         files: &[FileLine],
     ) -> io::Result<()> {
+        self.write_commit(to_ref, msg, base, deletes, files, false)
+    }
+
+    /// Get the commit ID without asking fast-import to publish a ref. Git
+    /// can absolutize a ref lock's path even with a descriptor-pinned cwd.
+    fn private_commit(&mut self, msg: &str, base: &GitSha, files: &[FileLine]) -> io::Result<()> {
+        self.write_commit("refs/fusor/import", msg, base, &[], files, true)
+    }
+
+    fn write_commit(
+        &mut self,
+        to_ref: &str,
+        msg: &str,
+        base: &GitSha,
+        deletes: &[Vec<u8>],
+        files: &[FileLine],
+        return_mark: bool,
+    ) -> io::Result<()> {
+        writeln!(self.out, "commit {to_ref}")?;
+        if return_mark {
+            writeln!(self.out, "mark :{}", self.next_mark)?;
+        }
         let (name, email) = HARNESS_IDENT;
         let when = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         write!(
             self.out,
-            "commit {to_ref}\ncommitter {name} <{email}> {when} +0000\ndata {}\n",
+            "committer {name} <{email}> {when} +0000\ndata {}\n",
             msg.len()
         )?;
         self.out.write_all(msg.as_bytes())?;
@@ -877,6 +907,9 @@ impl<'a> Stream<'a> {
             quote(&f.path, &mut line);
             line.push(b'\n');
             self.out.write_all(&line)?;
+        }
+        if return_mark {
+            write!(self.out, "\nget-mark :{}\nreset {to_ref}\n", self.next_mark)?;
         }
         // With `--done`, a stream that ends before this line commits nothing.
         self.out.write_all(b"\ndone\n")
@@ -965,11 +998,10 @@ struct Walker<'a, 'h> {
     flags: Vec<Flag>,
     /// A flag past [`MAX_FLAGS`] was raised.
     too_many_flags: bool,
-    /// Content bytes streamed.
-    streamed: u64,
+    progress: &'h mut dyn FnMut(Progress) -> bool,
+    counts: Progress,
     /// Bytes charged to the total cap: content plus each line's path and overhead.
     charged: u64,
-    entries_seen: u64,
     root_dev: u64,
     hook: &'h mut dyn FnMut(&Path),
     new_file: &'h mut NewFileAttrs<'h>,
@@ -1252,6 +1284,27 @@ fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 impl Walker<'_, '_> {
+    fn report(&mut self) -> io::Result<()> {
+        // reserve() charges the entire blob before the first chunk is sent.
+        let mut counts = self.counts;
+        counts.bytes_streamed -= self.stream.owed;
+        if !(self.progress)(counts) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "snapshot cancelled",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_chunk(&mut self, len: usize) -> Result<(), Fatal> {
+        self.counts.bytes_read += len as u64;
+        if len == CHUNK {
+            self.report().map_err(|e| Fatal::Capture(e.into()))?;
+        }
+        Ok(())
+    }
+
     /// Records a flag, charging its path and [`LINE_OVERHEAD`] to the total cap like a stream
     /// line. Past [`MAX_FLAGS`] it is not kept but marks the capture for refusal, which
     /// [`Walker::check_charged`] enforces with the total cap.
@@ -1374,12 +1427,22 @@ impl Walker<'_, '_> {
         if prefix.is_empty() {
             (self.hook)(Path::new(""));
         }
-        let budget = self.caps.entries.saturating_sub(self.entries_seen);
-        let names = match dir.names(usize::try_from(budget).unwrap_or(usize::MAX)) {
+        let budget = self.caps.entries.saturating_sub(self.counts.entries);
+        let names = dir.names_while(usize::try_from(budget).unwrap_or(usize::MAX), || {
+            self.counts.entries += 1;
+            if self.counts.entries % 256 == 1 {
+                self.report()?;
+            }
+            Ok(())
+        });
+        let names = match names {
             Ok(n) => n,
-            // The root unreadable, or descriptors exhausted: R4-1 cannot hold for what was not
-            // seen, so nothing is committed.
-            Err(e) if prefix.is_empty() || walk::exhausted(&e) => {
+            // Cancellation in a subdirectory must abort the whole capture too.
+            Err(e)
+                if prefix.is_empty()
+                    || walk::exhausted(&e)
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
                 return Err(Fatal::Capture(CaptureError::Io(e)));
             }
             Err(e) => {
@@ -1389,8 +1452,7 @@ impl Walker<'_, '_> {
                 return Ok(());
             }
         };
-        self.entries_seen += names.len() as u64;
-        if self.entries_seen > self.caps.entries {
+        if self.counts.entries > self.caps.entries {
             return Err(Fatal::Capture(CaptureError::EntryCap {
                 cap: self.caps.entries,
             }));
@@ -1469,7 +1531,10 @@ impl Walker<'_, '_> {
         depth: usize,
     ) -> Result<(), Fatal> {
         let mut embedded = false;
-        for name in names {
+        for (i, name) in names.iter().enumerate() {
+            if i % 256 == 0 {
+                self.report().map_err(|e| Fatal::Capture(e.into()))?;
+            }
             let path = join(prefix, name);
             match gitname::classify(name) {
                 GitName::Exact => {
@@ -1859,6 +1924,7 @@ impl Walker<'_, '_> {
             return Ok(None);
         }
         let target = dir.readlink(name)?;
+        self.counts.bytes_read += target.len() as u64;
         if target.len() as u64 > self.caps.per_file {
             self.oversize(path);
             return Ok(None);
@@ -1900,7 +1966,7 @@ impl Walker<'_, '_> {
                 cap: self.caps.total_streamed,
             })));
         }
-        self.streamed += len;
+        self.counts.bytes_streamed += len;
         self.charged = charged;
         Ok(())
     }
@@ -1943,7 +2009,7 @@ impl Walker<'_, '_> {
                 let mut h = Hasher::blob(format, len);
                 if !read_exact_len(&f, len, |b| {
                     h.update(b);
-                    Ok(())
+                    self.read_chunk(b.len())
                 })? {
                     return Err(Skip::Refuse("changed during capture".into()));
                 }
@@ -1980,14 +2046,18 @@ impl Walker<'_, '_> {
             .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
         let mut h = Hasher::blob(format, len);
         let mut scan = SecretScan::new(self.scanner);
-        let stream = &mut self.stream;
         let read = read_exact_len(&f, len, |b| {
             h.update(b);
             scan.push(b);
-            stream.payload(b).map_err(Fatal::Write)
+            self.stream.payload(b).map_err(Fatal::Write)?;
+            self.read_chunk(b.len())
         });
-        // Whatever happened, the payload is completed to its declared length.
-        stream
+        // A fatal error stops the importer. Otherwise keep its framing intact
+        // even if the file grew or shrank under us.
+        if let Err(Skip::Fatal(e)) = read {
+            return Err(Skip::Fatal(e));
+        }
+        self.stream
             .end_blob()
             .map_err(|e| Skip::Fatal(Fatal::Write(e)))?;
         let consistent = read? && first.is_none_or(|id| id == h.finish());
@@ -2118,6 +2188,7 @@ mod device_tests {
             Some(u64::MAX),
             None,
             None,
+            &mut |_| true,
         )
         .unwrap();
         let base_tree = h.resolve(&format!("{base}^{{tree}}")).unwrap().unwrap();
@@ -2152,6 +2223,7 @@ mod device_tests {
             None,
             None,
             None,
+            &mut |_| true,
         )
         .unwrap();
         assert!(c.flags.is_empty(), "{:?}", c.flags);
@@ -2195,6 +2267,7 @@ mod device_tests {
             Some(u64::MAX),
             None,
             None,
+            &mut |_| true,
         );
         std::fs::set_permissions(&rules, std::os::unix::fs::PermissionsExt::from_mode(0o644))
             .unwrap();

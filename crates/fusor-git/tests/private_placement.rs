@@ -174,3 +174,166 @@ fn neither_history_backend_can_write_inside_git_metadata_or_the_worktree() {
     refuses_snapshot(&paths);
     assert_eq!(fs::read_dir(root).unwrap().count(), 1);
 }
+
+fn copy_tree(src: &Path, dst: &Path) {
+    fs::create_dir(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let e = entry.unwrap();
+        let dest = dst.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &dest);
+        } else {
+            fs::copy(e.path(), dest).unwrap();
+        }
+    }
+}
+
+#[test]
+fn private_git_does_not_reopen_a_swapped_ancestor() {
+    let (fx, paths) = project();
+    let mut source = open(&paths, TrustState::Trusted).unwrap();
+    let snap = source.take(Caps::default(), |_| true).unwrap();
+    let h = source.repo().unwrap();
+    let folders = fx.fusor.join("folders");
+    let fake = paths
+        .project_root
+        .join(h.path().strip_prefix(&folders).unwrap());
+    fs::create_dir(fake.parent().unwrap()).unwrap();
+    copy_tree(h.path(), &fake);
+    fs::rename(&folders, fx.fusor.join("moved")).unwrap();
+    symlink(&paths.project_root, &folders).unwrap();
+    let refs = fx.refs(&fake);
+    let _ = h.pin("refs/fusor/swap", &snap.commit);
+    assert_eq!(fx.refs(&fake), refs);
+}
+
+#[test]
+fn unwritable_storage_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fx, paths) = project();
+    let mut s = open(&paths, TrustState::Trusted).unwrap();
+    let saved = fs::metadata(&fx.fusor).unwrap().permissions();
+    fs::set_permissions(&fx.fusor, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = s.take(Caps::default(), |_| true);
+    fs::set_permissions(&fx.fusor, saved).unwrap();
+    // Root can still create files in a read-only directory.
+    if !rustix::process::geteuid().is_root() {
+        let e = result.unwrap_err().to_string();
+        assert!(e.contains(fx.fusor.to_str().unwrap()), "{e}");
+    }
+}
+
+#[test]
+fn swapping_folders_during_sixty_captures_never_writes_into_the_project() {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    fn stamps(path: &Path) -> BTreeMap<std::path::PathBuf, std::time::SystemTime> {
+        let mut tree = BTreeMap::new();
+        let meta = path.symlink_metadata().unwrap();
+        tree.insert(path.to_owned(), meta.modified().unwrap());
+        if meta.is_dir() {
+            for child in fs::read_dir(path).unwrap() {
+                tree.extend(stamps(&child.unwrap().path()));
+            }
+        }
+        tree
+    }
+
+    let (fx, paths) = project();
+    let root = &paths.project_root;
+    fs::write(root.join("note"), "keep").unwrap();
+    let mut source = open(&paths, TrustState::Trusted).unwrap();
+    source.take(Caps::default(), |_| true).unwrap();
+    let folders = fx.fusor.join("folders");
+    let other = fx.fusor.join("switch");
+    let real = source.repo().unwrap().path().to_owned();
+    let fake = root.join(real.strip_prefix(&folders).unwrap());
+    fs::create_dir(fake.parent().unwrap()).unwrap();
+    copy_tree(&real, &fake);
+    symlink(root, &other).unwrap();
+    // Force rules scratch creation and a fresh object on each successful take.
+    fs::write(root.join(".gitattributes"), "*.secret filter=private\n").unwrap();
+    let mut before = stamps(root);
+    let mut results = Vec::new();
+    std::thread::scope(|scope| {
+        let (stop, receiver) = mpsc::channel::<()>();
+        let folders = &folders;
+        let other = &other;
+        let toggler = scope.spawn(move || {
+            let swap = || renameat_with(CWD, folders, CWD, other, RenameFlags::EXCHANGE).unwrap();
+            while matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                swap();
+                std::thread::sleep(Duration::from_micros(250));
+                swap();
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        });
+        for n in 0..60 {
+            let note = root.join("note");
+            fs::write(&note, format!("snapshot {n}")).unwrap();
+            before.insert(note.clone(), note.metadata().unwrap().modified().unwrap());
+            results.push(source.take(Caps::default(), |_| true));
+        }
+        drop(stop);
+        toggler.join().unwrap();
+    });
+    assert_eq!(stamps(root), before);
+    let refs = fx.refs(&real);
+    for result in results {
+        match result {
+            Ok(s) => assert!(refs.contains(&format!("{} {}", s.commit, s.reference))),
+            Err(e) => assert!(e.to_string().contains("storage"), "{e}"),
+        }
+    }
+}
+
+#[test]
+fn placement_errors_identify_the_directory_without_exposing_a_known_value() {
+    let (fx, mut paths) = project();
+    let known = "known-private-directory";
+    let scanner = Scanner::empty();
+    scanner.learn("fixture", known);
+    let new = |paths: &ConfigPaths| {
+        SnapshotSource::new_with_env(
+            paths,
+            TrustState::Trusted,
+            "redacted",
+            &scanner,
+            UserEnv::isolated(&fx.home),
+        )
+    };
+    let missing = fx.root.join(known);
+    paths.project_root = missing.clone();
+    let err = new(&paths).err().unwrap().to_string();
+    assert!(err.contains("project") && !err.contains(known), "{err}");
+    paths.project_root = paths.cwd.clone();
+    symlink("missing", &missing).unwrap();
+    paths.fusor_dir = missing;
+    let err = new(&paths).err().unwrap().to_string();
+    assert!(err.contains("storage") && !err.contains(known), "{err}");
+}
+
+#[test]
+fn failed_space_probes_name_the_unavailable_volume() {
+    let (_fx, paths) = project();
+    fs::create_dir(&paths.tasks_dir).unwrap();
+    let mut source = open(&paths, TrustState::Trusted).unwrap();
+    for volume in [&paths.fusor_dir, &paths.tasks_dir] {
+        let err = source
+            .take_with_space(
+                Caps::default(),
+                |_| true,
+                |dir| {
+                    if dir == volume {
+                        Err(std::io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(u64::MAX)
+                    }
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(volume.to_str().unwrap()), "{err}");
+    }
+}

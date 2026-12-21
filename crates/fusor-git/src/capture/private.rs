@@ -2,12 +2,10 @@
 //! using the last tree only to reuse objects. Unlike task capture we cannot stream
 //! a blob to Git and flag it afterwards: even an unreachable blob would leak it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::fs;
 use std::io::{self, Seek, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use fusor_protocol::task::GitSha;
@@ -55,7 +53,15 @@ impl Generation {
 pub(crate) struct History {
     generations: Vec<Generation>,
     converted: BTreeSet<PathBuf>,
-    previous: Option<GitSha>,
+    cache: HashMap<PathBuf, CachedFile>,
+}
+
+/// Only a successful import installs a new cache. None records a withheld
+/// secret, whose bytes and object ID we never keep.
+struct CachedFile {
+    stat: Stat,
+    generation: [u8; 32],
+    blob: Option<GitSha>,
 }
 
 pub(crate) struct Request<'a> {
@@ -92,11 +98,23 @@ impl History {
         check_capture_ref(request.reference)?;
         let cap = rules_cap(request.caps);
         let mut external_rules = BTreeMap::new();
+        let scanner = request.scanner;
+        let git_rules = |path: &Path| {
+            // Both info/exclude and info/attributes live in the common Git
+            // directory. Keep the no-link rule there, even in linked worktrees.
+            let source = if rules
+                .info_exclude
+                .iter()
+                .any(|p| p.parent() == path.parent())
+            {
+                RuleSource::GitInfo
+            } else {
+                RuleSource::PersonalGit
+            };
+            external(path, cap, scanner, source)
+        };
         let mut read = |path: &Path| {
-            if is_secret_name(path) || sensitive(request.scanner, path.as_os_str().as_bytes()) {
-                return Err(io::Error::other("a Git rules path is sensitive").into());
-            }
-            let data = external(path, cap)?;
+            let data = git_rules(path)?;
             external_rules.insert(path.to_owned(), data.clone());
             Ok(data)
         };
@@ -122,13 +140,35 @@ impl History {
             ignore,
             local: BTreeMap::new(),
         };
-        let previous = match &self.previous {
-            Some(tree) => h.ls_tree(tree)?.into_iter().map(|e| e.sha).collect(),
-            None => BTreeSet::new(),
-        };
+        let previous = self
+            .cache
+            .values()
+            .filter_map(|c| c.blob.as_ref())
+            .collect();
+        let scan_revision = scanner.revision();
+        let mut key = Sha256::new();
+        key.update(scan_revision.to_le_bytes());
+        key.update(request.ignore.generation_count().to_le_bytes());
+        key.update([rules.ignorecase as u8]);
+        for (path, digest) in &generation.digests {
+            key.update(path.as_os_str().as_bytes());
+            key.update([0]);
+            key.update(digest);
+        }
+        let mut cache = HashMap::with_capacity(self.cache.len());
         // An unlinked file is the transaction boundary. No Git writer or partial
         // pack survives a failed walk. Only already scanned bytes reach the file.
-        let mut spool = tempfile::tempfile_in(h.path())?;
+        let mut spool = h.spool().map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                scanner
+                    .redact(&format!(
+                        "cannot create snapshot spool in storage {}: {e}",
+                        h.path().display()
+                    ))
+                    .text,
+            )
+        })?;
         let mut out = io::BufWriter::new(&mut spool);
         let mut w = Walk {
             dev: root.stat()?.dev,
@@ -136,6 +176,10 @@ impl History {
             earlier: &self.generations,
             attributes,
             previous,
+            cached: &self.cache,
+            cache: &mut cache,
+            generation: key.finalize().into(),
+            marks: HashMap::new(),
             converted: &mut self.converted,
             counts: Progress::default(),
             charged: 0,
@@ -145,21 +189,23 @@ impl History {
         };
         w.directory(root, Path::new(""), 0)?;
         let bytes_streamed = w.counts.bytes_streamed;
-        w.stream.commit(
-            w.request.reference,
-            "fusor: folder snapshot\n",
-            w.request.base,
-            &[],
-            &w.files,
-        )?;
+        w.stream
+            .private_commit("fusor: folder snapshot\n", w.request.base, &w.files)?;
         drop(w);
         out.flush()?;
         drop(out);
         spool.rewind()?;
         validate()?;
+        if scanner.revision() != scan_revision {
+            return Err(io::Error::other("secret scan rules changed during snapshot").into());
+        }
         for (path, data) in external_rules {
-            if external(&path, cap)? != data {
-                return Err(io::Error::other("Git rules changed during snapshot").into());
+            if git_rules(&path)? != data {
+                return Err(io::Error::other(format!(
+                    "Git rules file {} changed during snapshot",
+                    path.display()
+                ))
+                .into());
             }
         }
         if !self
@@ -169,33 +215,20 @@ impl History {
         {
             self.generations.push(generation);
         }
-        if h.resolve(request.reference)?.is_some() {
-            return Err(GitError::Refused("a snapshot already uses this reference".into()).into());
-        }
-        let mut git = h.fast_import_process()?;
-        let copy = io::copy(&mut spool, git.input());
-        let finished = git.finish().map_err(fast_import_error);
-        let result = (|| {
-            finished?;
-            copy?;
-            let resolve = |rev: &str| {
-                h.resolve(rev)?
-                    .ok_or_else(|| GitError::Refused(format!("missing snapshot object {rev}")))
-            };
-            let commit = resolve(request.reference)?;
-            let tree = resolve(&format!("{commit}^{{tree}}"))?;
-            self.previous = Some(tree.clone());
-            Ok(Capture {
-                commit,
-                tree,
-                flags: Vec::new(),
-                bytes_streamed,
-            })
-        })();
-        if result.is_err() {
-            let _ = h.unpin(request.reference);
-        }
-        result
+        let mut git = h.private_import()?;
+        io::copy(&mut spool, git.input())?;
+        let commit = git.finish_mark().map_err(fast_import_error)?;
+        let tree = h
+            .resolve(&format!("{commit}^{{tree}}"))?
+            .ok_or_else(|| GitError::Refused("missing snapshot tree".into()))?;
+        h.pin(request.reference, &commit)?;
+        self.cache = cache;
+        Ok(Capture {
+            commit,
+            tree,
+            flags: Vec::new(),
+            bytes_streamed,
+        })
     }
 }
 
@@ -205,7 +238,11 @@ struct Walk<'a, 'b> {
     rules: &'a mut Generation,
     earlier: &'a [Generation],
     attributes: Option<Attributes>,
-    previous: BTreeSet<GitSha>,
+    previous: BTreeSet<&'a GitSha>,
+    cached: &'a HashMap<PathBuf, CachedFile>,
+    cache: &'a mut HashMap<PathBuf, CachedFile>,
+    generation: [u8; 32],
+    marks: HashMap<GitSha, u64>,
     converted: &'a mut BTreeSet<PathBuf>,
     counts: Progress,
     charged: u64,
@@ -242,7 +279,7 @@ impl Walk<'_, '_> {
                 io::Error::other("directory nesting limit reached, try a smaller folder").into(),
             );
         }
-        let start = dir.stat()?;
+        let parent_generation = self.generation;
         let cap = self.request.caps.entries;
         let left = cap.saturating_sub(self.counts.entries);
         let names = dir.names_while(usize::try_from(left).unwrap_or(usize::MAX), || {
@@ -272,22 +309,33 @@ impl Walk<'_, '_> {
                 ".gitattributes" => true,
                 _ => continue,
             };
-            let st = dir.lstat(name)?;
-            if dir.crosses_mount(name, self.dev, &st)? || st.kind != Kind::File || st.size > cap {
-                return Err(io::Error::other(format!(
-                    "unsafe or oversized rules file {}",
-                    path.join(OsStr::from_bytes(name)).display()
-                ))
-                .into());
-            }
             let rule_path = path.join(OsStr::from_bytes(name));
             if sensitive(self.request.scanner, rule_path.as_os_str().as_bytes()) {
                 return Err(io::Error::other("a rules path is sensitive").into());
             }
+            let context = |e: io::Error| {
+                io::Error::new(
+                    e.kind(),
+                    format!("Git rules file {}: {e}", rule_path.display()),
+                )
+            };
+            let st = dir.lstat(name).map_err(context)?;
+            if dir.crosses_mount(name, self.dev, &st)? || st.kind != Kind::File || st.size > cap {
+                return Err(context(io::Error::other("unsafe or oversized file")).into());
+            }
             if !attr && name != b".gitignore" {
                 aliases.charge(st.size).map_err(io::Error::other)?;
             }
-            let data = read_rule(dir, name, &st)?;
+            let data = read_rule(dir, name, &st).map_err(|e| context(io::Error::other(e)))?;
+            // Scopes nest. A rule change in one directory invalidates that
+            // subtree without evicting unrelated siblings.
+            self.generation = Sha256::new()
+                .chain_update(self.generation)
+                .chain_update(name)
+                .chain_update([0])
+                .chain_update(&data)
+                .finalize()
+                .into();
             rules.push((name, st));
             if attr {
                 if has_attrs {
@@ -333,14 +381,30 @@ impl Walk<'_, '_> {
         if depth == 0 {
             self.report()?;
         }
-        for (name, stat) in rules {
-            if !stat.unchanged(&dir.lstat(name)?) {
-                return Err(io::Error::other("rules changed during snapshot").into());
+        for (name, stat) in &rules {
+            if !dir.lstat(name).is_ok_and(|now| stat.unchanged(&now)) {
+                let file = path.join(OsStr::from_bytes(name));
+                return Err(io::Error::other(format!(
+                    "Git rules file {} changed during snapshot",
+                    file.display()
+                ))
+                .into());
             }
         }
-        if !start.unchanged(&dir.stat()?) {
-            return Err(io::Error::other("folder changed during snapshot").into());
+        // A newly installed rules file is different from an editor's temp
+        // file. Ignoring it could publish content that just became private.
+        for rule in [".gitignore", ".gitattributes"] {
+            if !rules.iter().any(|(n, _)| fold::rules_fold_bytes(n) == rule)
+                && !matches!(dir.lstat(rule.as_bytes()), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(io::Error::other(format!(
+                    "Git rules file {} changed during snapshot",
+                    path.join(rule).display()
+                ))
+                .into());
+            }
         }
+        self.generation = parent_generation;
         Ok(())
     }
 
@@ -361,7 +425,9 @@ impl Walk<'_, '_> {
         {
             return Ok(Some(Omission::SecretName));
         }
-        let st = dir.lstat(name)?;
+        let Some(st) = entry_io(dir.lstat(name), path)? else {
+            return Ok(Some(Omission::Changed));
+        };
         let is_dir = st.kind == Kind::Dir;
         if depth == 0 && is_dir && name.starts_with(b".fusor-") && name.ends_with(b".stage") {
             return Ok(Some(Omission::LandingStage));
@@ -373,21 +439,33 @@ impl Walk<'_, '_> {
         {
             return Ok(Some(Omission::Ignored));
         }
-        if dir.crosses_mount(name, self.dev, &st)? {
-            return Ok(Some(Omission::Mount));
+        match entry_io(dir.crosses_mount(name, self.dev, &st), path)? {
+            None => return Ok(Some(Omission::Changed)),
+            Some(true) => return Ok(Some(Omission::Mount)),
+            Some(false) => {}
         }
         match st.kind {
             Kind::Symlink => Ok(Some(Omission::Link)),
             Kind::Other => Ok(Some(Omission::SpecialFile)),
             Kind::Dir => {
-                let sub = dir.open_dir(name)?;
+                let Some(sub) = entry_io(dir.open_dir(name), path)? else {
+                    return Ok(Some(Omission::Changed));
+                };
                 if !st.same_file(&sub.stat()?) {
-                    return Err(io::Error::other("directory changed during snapshot").into());
+                    return Ok(Some(Omission::Changed));
                 }
                 if nested(&sub)? {
                     return Ok(Some(Omission::NestedRepository));
                 }
+                let start = self.files.len();
                 self.directory(&sub, path, depth + 1)?;
+                if !entry_io(dir.lstat(name), path)?.is_some_and(|now| st.same_file(&now))
+                    || nested(&sub)?
+                {
+                    self.files.truncate(start);
+                    self.cache.retain(|p, _| !p.starts_with(path));
+                    return Ok(Some(Omission::Changed));
+                }
                 Ok(None)
             }
             Kind::File if st.size > self.request.caps.per_file => Ok(Some(Omission::Oversize)),
@@ -410,9 +488,29 @@ impl Walk<'_, '_> {
         st: &Stat,
     ) -> Result<Option<Omission>, CaptureError> {
         use std::io::Read;
-        let mut f = dir.open_file(name)?;
+        if let Some(old) = self.cached.get(path)
+            && old.generation == self.generation
+            && st.unchanged(&old.stat)
+        {
+            self.cache.insert(
+                path.to_owned(),
+                CachedFile {
+                    stat: *st,
+                    generation: self.generation,
+                    blob: old.blob.clone(),
+                },
+            );
+            let Some(blob) = &old.blob else {
+                return Ok(Some(Omission::SecretContent));
+            };
+            self.add_file(path, st, DataRef::Object(blob.clone()));
+            return Ok(None);
+        }
+        let Some(mut f) = entry_io(dir.open_file(name), path)? else {
+            return Ok(Some(Omission::Changed));
+        };
         if !st.unchanged(&walk::fstat(&f)?) {
-            return Err(changed());
+            return Ok(Some(Omission::Changed));
         }
         // One bounded buffer, scanned and hashed as it fills. A second read
         // could send Git different bytes from the ones the scanner approved.
@@ -420,7 +518,9 @@ impl Walk<'_, '_> {
         let mut scan = SecretScan::new(Some(self.request.scanner));
         let mut hasher = Hasher::blob(self.request.repo.hash_object_format(), st.size);
         for chunk in bytes.chunks_mut(CHUNK) {
-            f.read_exact(chunk)?;
+            if entry_io(f.read_exact(chunk), path)?.is_none() {
+                return Ok(Some(Omission::Changed));
+            }
             scan.push(chunk);
             hasher.update(chunk);
             self.counts.bytes_read += chunk.len() as u64;
@@ -428,29 +528,74 @@ impl Walk<'_, '_> {
                 self.report()?;
             }
         }
-        if f.read(&mut [0])? != 0 || !st.unchanged(&walk::fstat(&f)?) {
-            return Err(changed());
+        if f.read(&mut [0])? != 0
+            || !st.unchanged(&walk::fstat(&f)?)
+            || !entry_io(dir.lstat(name), path)?.is_some_and(|now| st.unchanged(&now))
+        {
+            return Ok(Some(Omission::Changed));
         }
-        if scan.finish().is_some() {
+        let blob = if scan.finish().is_some() {
+            None
+        } else {
+            Some(GitSha::parse(&hasher.finish()).map_err(io::Error::other)?)
+        };
+        self.cache.insert(
+            path.to_owned(),
+            CachedFile {
+                stat: *st,
+                generation: self.generation,
+                blob: blob.clone(),
+            },
+        );
+        let Some(sha) = blob else {
             return Ok(Some(Omission::SecretContent));
-        }
-        let sha = GitSha::parse(&hasher.finish()).map_err(io::Error::other)?;
+        };
         let data = if self.previous.contains(&sha) {
             DataRef::Object(sha)
+        } else if let Some(mark) = self.marks.get(&sha) {
+            DataRef::Mark(*mark)
         } else {
             self.charge(path, st.size + LINE_OVERHEAD)?;
             let mark = self.stream.begin_blob(st.size)?;
             self.stream.payload(&bytes)?;
             self.stream.end_blob()?;
             self.counts.bytes_streamed += st.size;
+            self.marks.insert(sha, mark);
             DataRef::Mark(mark)
         };
+        self.add_file(path, st, data);
+        Ok(None)
+    }
+
+    fn add_file(&mut self, path: &Path, st: &Stat, data: DataRef) {
         self.files.push(FileLine {
             mode: if st.owner_exec { MODE_EXEC } else { MODE_FILE },
             data,
             path: path.as_os_str().as_bytes().to_owned(),
         });
-        Ok(None)
+    }
+}
+
+// Only the live entry may disappear. Storage failures, unsafe rules,
+// cancellation and descriptor exhaustion still abort the whole capture.
+fn entry_io<T>(result: io::Result<T>, path: &Path) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::IsADirectory
+            ) || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ESTALE)) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("cannot capture {}: {e}", path.display()),
+        )),
     }
 }
 
@@ -471,22 +616,34 @@ fn nested(dir: &Dir) -> io::Result<bool> {
 
 /// Read the folder's exclusions relative to the same open root as the walk.
 /// The caller compares the sources again before publishing the result.
-pub(crate) fn exclusions(root: &Dir, storage: &Path) -> Result<Sources, CaptureError> {
+pub(crate) fn exclusions(
+    root: &Dir,
+    storage: &Path,
+    scanner: &Scanner,
+) -> Result<Sources, CaptureError> {
     let cap = fusorignore::MAX_FILE_BYTES;
     let name = fusorignore::REPO_FILE.as_bytes();
-    let repo = match root.lstat(name) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-        Ok(st)
-            if st.kind == Kind::File
-                && st.size <= cap
-                && !root.crosses_mount(name, root.stat()?.dev, &st)? =>
-        {
-            Some(read_rule(root, name, &st)?)
-        }
-        Ok(_) => return Err(io::Error::other("unsafe or oversized .fusorignore").into()),
-    };
-    let user = external(&storage.join(fusorignore::USER_FILE), cap)?;
+    let repo = rules_file(
+        Path::new(fusorignore::REPO_FILE),
+        scanner,
+        "Fusor ignore file",
+        || {
+            let st = root.lstat(name)?;
+            if st.kind != Kind::File
+                || st.size > cap
+                || root.crosses_mount(name, root.stat()?.dev, &st)?
+            {
+                return Err(io::Error::other("unsafe or oversized file").into());
+            }
+            read_rule(root, name, &st)
+        },
+    )?;
+    let user = external(
+        &storage.join(fusorignore::USER_FILE),
+        cap,
+        scanner,
+        RuleSource::PersonalFusor,
+    )?;
     Ok(Sources { user, repo })
 }
 
@@ -512,37 +669,74 @@ fn read_rule(dir: &Dir, name: &[u8], stat: &Stat) -> Result<Vec<u8>, CaptureErro
     Ok(data)
 }
 
-/// A configured rules path is untrusted too. Refuse links in the entire
-/// chain and distinguish absence from an inaccessible or unsafe source.
-fn external(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, CaptureError> {
-    let file = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("invalid Git rules path"))?;
-    let mut dir = Dir::open_root(Path::new("/"))?;
-    let parent = path
-        .parent()
-        .and_then(|p| p.strip_prefix("/").ok())
-        .ok_or_else(|| io::Error::other("relative Git rules path"))?;
-    for name in parent.components() {
-        dir = match dir.open_dir(name.as_os_str().as_bytes()) {
-            Ok(d) => d,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
+/// Report the configured name, never the target of a personal link.
+fn rules_file(
+    path: &Path,
+    scanner: &Scanner,
+    label: &str,
+    read: impl FnOnce() -> Result<Vec<u8>, CaptureError>,
+) -> Result<Option<Vec<u8>>, CaptureError> {
+    if is_secret_name(path) || sensitive(scanner, path.as_os_str().as_bytes()) {
+        return Err(io::Error::other(format!("the {label} path is sensitive")).into());
     }
-    let st = match dir.lstat(file.as_bytes()) {
-        Ok(st) => st,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    match read() {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(CaptureError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(CaptureError::Io(e)) => Err(io::Error::new(
+            e.kind(),
+            format!("cannot read {label} {}: {e}", path.display()),
+        )
+        .into()),
+        Err(e) => Err(e),
+    }
+}
+
+enum RuleSource {
+    GitInfo,
+    PersonalGit,
+    PersonalFusor,
+}
+
+/// Personal dotfiles may be links. Resolve them once, then open each
+/// component without following links so a later swap cannot redirect a read.
+fn external(
+    path: &Path,
+    cap: u64,
+    scanner: &Scanner,
+    source: RuleSource,
+) -> Result<Option<Vec<u8>>, CaptureError> {
+    let label = match source {
+        RuleSource::PersonalFusor => "Fusor ignore file",
+        RuleSource::PersonalGit | RuleSource::GitInfo => "Git rules file",
     };
-    if st.kind != Kind::File || st.size > cap {
-        return Err(io::Error::other(format!(
-            "unsafe or oversized Git rules file {}",
-            path.display()
-        ))
-        .into());
-    }
-    Ok(Some(read_rule(&dir, file.as_bytes(), &st)?))
+    rules_file(path, scanner, label, || {
+        let resolved;
+        let path = if matches!(source, RuleSource::GitInfo) {
+            path
+        } else {
+            resolved = path.canonicalize()?;
+            if is_secret_name(&resolved) || sensitive(scanner, resolved.as_os_str().as_bytes()) {
+                return Err(io::Error::other("the target path is sensitive").into());
+            }
+            &resolved
+        };
+        let file = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid path"))?;
+        let parent = path
+            .parent()
+            .and_then(|p| p.strip_prefix("/").ok())
+            .ok_or_else(|| io::Error::other("relative path"))?;
+        let mut dir = Dir::open_root(Path::new("/"))?;
+        for name in parent.components() {
+            dir = dir.open_dir(name.as_os_str().as_bytes())?;
+        }
+        let st = dir.lstat(file.as_bytes())?;
+        if st.kind != Kind::File || st.size > cap {
+            return Err(io::Error::other("unsafe or oversized file").into());
+        }
+        read_rule(&dir, file.as_bytes(), &st)
+    })
 }
 
 /// Evaluate attributes as data with Git's own matcher, including macros,
@@ -552,7 +746,7 @@ struct Attributes {
     checker: Option<ConversionChecker>,
     repo: HarnessRepo,
     tip: GitSha,
-    _temp: tempfile::TempDir,
+    _temp: crate::harness::Scratch,
 }
 
 impl Attributes {
@@ -568,14 +762,7 @@ impl Attributes {
         if let Some(attrs) = slot {
             return Ok(attrs);
         }
-        let (temp, repo, tip) = req.repo.rules_scratch()?;
-        // `git init` probes the storage filesystem, which may fold names
-        // differently from the project.
-        repo.git().run_str(&[
-            "config",
-            "core.ignorecase",
-            if ignorecase { "true" } else { "false" },
-        ])?;
+        let (temp, repo, tip) = req.repo.rules_scratch(ignorecase)?;
         Ok(slot.insert(Self {
             checker: None,
             repo,
@@ -585,25 +772,12 @@ impl Attributes {
     }
 
     fn external(&self, info: bool, data: &[u8]) -> io::Result<()> {
-        let mut path = self.repo.path().to_owned();
-        if info {
-            path.push("info");
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .recursive(true)
-                .create(&path)?;
-        }
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path.join("attributes"))?
-            .write_all(data)
+        self.repo.write_attributes(info, data)
     }
 
     fn add(&mut self, path: &Path, bytes: &[u8]) -> Result<(), GitError> {
         self.checker = None;
-        let mut proc = self.repo.fast_import_process()?;
+        let mut proc = self.repo.private_import()?;
         let mut stream = Stream::new(proc.input());
         let mark = stream.begin_blob(bytes.len() as u64)?;
         stream.payload(bytes)?;
@@ -613,13 +787,8 @@ impl Attributes {
             data: DataRef::Mark(mark),
             path: path.as_os_str().as_bytes().to_vec(),
         };
-        let reference = "refs/fusor/rules";
-        stream.commit(reference, "attributes\n", &self.tip, &[], &[file])?;
-        proc.finish()?;
-        self.tip = self
-            .repo
-            .resolve(reference)?
-            .ok_or_else(|| GitError::Refused("missing attribute rules".into()))?;
+        stream.private_commit("attributes\n", &self.tip, &[file])?;
+        self.tip = proc.finish_mark()?;
         Ok(())
     }
 
@@ -630,7 +799,7 @@ impl Attributes {
                 attrs: self.repo.git().attr_checker(
                     &CONVERSION_ATTRS,
                     &self.tip,
-                    &self.repo.path().join("attributes"),
+                    Path::new("attributes"),
                 )?,
             }),
         };

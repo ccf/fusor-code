@@ -117,6 +117,10 @@ pub(crate) struct Dir {
 }
 
 impl Dir {
+    pub(crate) fn fd(&self) -> &OwnedFd {
+        &self.fd
+    }
+
     /// Opens the tree's root; its last component must not be a link.
     pub fn open_root(path: &Path) -> io::Result<Dir> {
         let c = cstr(path.as_os_str().as_bytes())?;

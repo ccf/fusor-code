@@ -307,6 +307,9 @@ pub(crate) fn stdout_line(out: &Output, what: &str) -> Result<String, GitError> 
 pub struct HarnessGit {
     git_dir: PathBuf,
     empty_home: PathBuf,
+    /// For a private history the path is for display only. All subprocesses
+    /// start in this verified directory, even after an ancestor is renamed.
+    pub(crate) pinned: Option<std::sync::Arc<crate::walk::Dir>>,
 }
 
 impl HarnessGit {
@@ -315,12 +318,6 @@ impl HarnessGit {
     /// harness repo's (`<hash>.git`) or a temp clone's (`.tmp-*`).
     pub fn new(fusor_dir: &Path, git_dir: &Path) -> Result<HarnessGit, GitError> {
         let repos = fusor_dir.join("repos").canonicalize()?;
-        Self::in_directory(&repos, git_dir)
-    }
-
-    /// The harness has checked `repos` as a canonical storage directory, shared by
-    /// ordinary harnesses or private to one folder.
-    pub(crate) fn in_directory(repos: &Path, git_dir: &Path) -> Result<HarnessGit, GitError> {
         let refuse = || {
             GitError::Refused(format!(
                 "{} is not a harness repo under {}",
@@ -331,14 +328,23 @@ impl HarnessGit {
         let canonical = git_dir.canonicalize().map_err(|_| refuse())?;
         let name = canonical.file_name().and_then(OsStr::to_str).unwrap_or("");
         let named = name.ends_with(".git") || name.starts_with(".tmp-");
-        if canonical.parent() != Some(repos) || !named || !canonical.is_dir() {
+        if canonical.parent() != Some(&repos) || !named || !canonical.is_dir() {
             return Err(refuse());
         }
-        let empty_home = home_in(repos)?;
+        let empty_home = home_in(&repos)?;
         Ok(HarnessGit {
             git_dir: canonical,
             empty_home,
+            pinned: None,
         })
+    }
+
+    pub(crate) fn pinned(path: PathBuf, dir: crate::walk::Dir) -> Self {
+        Self {
+            empty_home: path.with_file_name(".home"),
+            git_dir: path,
+            pinned: Some(std::sync::Arc::new(dir)),
+        }
     }
 
     pub fn git_dir(&self) -> &Path {
@@ -351,6 +357,26 @@ impl HarnessGit {
     }
 
     fn command(&self, args: &[&OsStr]) -> Command {
+        if let Some(dir) = self.pinned.clone() {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt;
+            let mut cmd = base_command(Path::new("/"));
+            isolate(&mut cmd, Path::new("../.home"));
+            // SAFETY: the closure owns the directory for the lifetime of
+            // Command. fchdir is async-signal-safe and the fd is CLOEXEC.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::fchdir(dir.as_raw_fd()) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            cmd.env("GIT_OBJECT_DIRECTORY", "objects")
+                .arg("--git-dir=.")
+                .args(args);
+            return cmd;
+        }
         let mut cmd = base_command(&self.git_dir);
         isolate(&mut cmd, &self.empty_home);
         cmd.arg(git_dir_arg(&self.git_dir)).args(args);
@@ -370,11 +396,15 @@ impl HarnessGit {
 
     /// Starts `git --git-dir=<git_dir> <args>` with stdin and stderr piped and stdout
     /// discarded, for a caller that streams its input. Crate-private, like `run`.
-    pub(crate) fn spawn(&self, args: &[&OsStr]) -> Result<std::process::Child, GitError> {
+    pub(crate) fn spawn(
+        &self,
+        args: &[&OsStr],
+        stdout: Stdio,
+    ) -> Result<std::process::Child, GitError> {
         let mut cmd = self.command(args);
         let argv = argv(&cmd);
         cmd.stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(stdout)
             .stderr(Stdio::piped());
         cmd.spawn()
             .map_err(|source| GitError::Spawn { argv, source })
@@ -534,7 +564,7 @@ fn config_get(mut cmd: Command, key: &str, ty: Option<&str>) -> Result<Option<St
     let argv = argv(&cmd);
     let mut out = output(cmd, None)?;
     match out.status.code() {
-        Some(0) if out.stderr.is_empty() && out.stdout.pop() == Some(0) => {
+        Some(0) if out.stdout.pop() == Some(0) => {
             String::from_utf8(out.stdout)
                 .map(Some)
                 .map_err(|_| GitError::Output {
@@ -542,7 +572,7 @@ fn config_get(mut cmd: Command, key: &str, ty: Option<&str>) -> Result<Option<St
                     detail: "not UTF-8".into(),
                 })
         }
-        Some(1) if out.stderr.is_empty() && out.stdout.is_empty() => Ok(None),
+        Some(1) if out.stdout.is_empty() => Ok(None),
         _ => Err(failed(argv, &out)),
     }
 }
@@ -629,8 +659,7 @@ impl UserGit {
             Some(129) => {
                 let mut verify = self.command("show-ref");
                 verify.args(["--verify", "--quiet", "--", &branch]);
-                let out = output(verify, None)?;
-                out.status.code() == Some(1) && out.stderr.is_empty()
+                output(verify, None)?.status.code() == Some(1)
             }
             _ => false,
         };
@@ -879,6 +908,20 @@ impl Drop for AttrChecker {
 #[cfg(test)]
 mod tests {
     use super::check_git_version;
+
+    #[test]
+    fn config_lookup_uses_status_and_nul_output_even_when_git_warns() {
+        let get = |response| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", response]);
+            super::config_get(cmd, "core.excludesFile", Some("path"))
+        };
+        let set = get("echo warning >&2; printf 'path\\0'").unwrap();
+        assert_eq!(set.as_deref(), Some("path"));
+        assert_eq!(get("echo warning >&2; exit 1").unwrap(), None);
+        assert!(get("echo error >&2; exit 128").is_err());
+        assert!(get("echo unframed").is_err());
+    }
 
     #[test]
     fn check_attr_never_fetches_lazily() {

@@ -167,6 +167,12 @@ impl Scanner {
         Arc::clone(&current)
     }
 
+    /// Cache key for a scan by this scanner or one of its clones. Learning
+    /// only adds values, so a change always increases this revision.
+    pub fn revision(&self) -> usize {
+        self.snapshot().known.entries.len()
+    }
+
     /// Add a named value for all clones and open streams, using the same trimming
     /// and minimum length as [`KnownSecrets::from_env`]. The first name wins.
     pub fn learn(&self, name: &str, value: &str) {

@@ -78,7 +78,12 @@ pub(crate) fn classify(root: &Path, env: UserEnv) -> Result<SourceRepo, GitError
             _ => return Err(refused()),
         }
     }
-    let source = UserRepo::probe(root, env)?;
+    let source = UserRepo::probe(root, env, |repo| {
+        format!(
+            "cannot verify HEAD as a commit or an unborn branch for a snapshot of {}",
+            repo.root.display()
+        )
+    })?;
     match source.user() {
         None if !marker => Ok(source),
         Some(user) if marker && user.root() == root => Ok(source),
@@ -164,7 +169,7 @@ impl UserRepo {
     }
 
     fn discover_in(project_root: &Path, env: UserEnv) -> Result<UserRepo, GitError> {
-        match Self::probe(project_root, env)? {
+        match Self::probe(project_root, env, Self::no_commits)? {
             SourceRepo::Committed(repo) => Ok(repo),
             SourceRepo::Unborn(repo, _) => Err(GitError::NoCommits(repo.no_commits())),
             SourceRepo::Plain => Err(GitError::NotAWorkTree(format!(
@@ -174,7 +179,11 @@ impl UserRepo {
         }
     }
 
-    fn probe(project_root: &Path, env: UserEnv) -> Result<SourceRepo, GitError> {
+    fn probe(
+        project_root: &Path,
+        env: UserEnv,
+        head_refusal: fn(&Self) -> String,
+    ) -> Result<SourceRepo, GitError> {
         // Before discovery, whose `rev-parse --path-format` needs git 2.31, so an old git
         // gets the version message rather than "not a work tree".
         runner::require_git_version()?;
@@ -221,18 +230,16 @@ impl UserRepo {
         repo.refuse_unsupported()?;
         match repo.git.rev_parse(&["--verify", "-q", "HEAD^{commit}"]) {
             Ok(id) if GitSha::parse(&id).is_ok() => Ok(SourceRepo::Committed(repo)),
-            Err(GitError::Failed {
-                code: Some(1),
-                stderr,
-                ..
-            }) if stderr.is_empty() => {
+            // Quiet verification can still emit config warnings. Exit 1 calls
+            // for checking the symbolic branch and its missing target.
+            Err(GitError::Failed { code: Some(1), .. }) => {
                 let branch = repo
                     .git
                     .unborn_branch(&repo.common_dir)
-                    .map_err(|_| GitError::Refused(repo.no_commits()))?;
+                    .map_err(|_| GitError::Refused(head_refusal(&repo)))?;
                 Ok(SourceRepo::Unborn(repo, branch))
             }
-            _ => Err(GitError::Refused(repo.no_commits())),
+            _ => Err(GitError::Refused(head_refusal(&repo))),
         }
     }
 
@@ -736,6 +743,67 @@ mod tests {
         assert_eq!(rules.excludes_file, Some(home.join("exclude\n")));
         fs::write(home.join(".gitconfig"), "[bad").unwrap();
         assert!(source.rules(&root, &env).is_err());
+    }
+
+    #[test]
+    fn deprecation_warnings_do_not_change_discovery_or_hide_an_unborn_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = UserEnv::isolated(&root);
+        git(&root, &["init", "-q", "-b", "main"]);
+        // Git can warn about this global setting even in rev-parse --quiet.
+        fs::write(root.join(".gitconfig"), "[core]\nfsyncObjectFiles = true\n").unwrap();
+        assert!(matches!(
+            classify(&root, env.clone()).unwrap(),
+            SourceRepo::Unborn(_, branch) if branch == "refs/heads/main"
+        ));
+        let expected = format!(
+            "{} has no commits yet; delegation needs a commit to start from",
+            root.display()
+        );
+        assert!(matches!(
+            UserRepo::discover_with(&root, env.clone()),
+            Err(GitError::NoCommits(msg)) if msg == expected
+        ));
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "first",
+            ],
+        );
+        let repo = UserRepo::discover_with(&root, env.clone()).unwrap();
+        let SourceRepo::Committed(source) = classify(&root, env).unwrap() else {
+            panic!("expected a committed checkout")
+        };
+        assert_eq!(repo.root(), root);
+        assert_eq!(repo.head().unwrap(), source.head().unwrap());
+    }
+
+    #[test]
+    fn snapshot_refusal_for_a_broken_head_does_not_recommend_a_first_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        fs::write(root.join(".git/refs/heads/main"), "a".repeat(40)).unwrap();
+        let error = classify(&root, UserEnv::isolated(&root))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("snapshot") && error.contains("HEAD"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("delegation") && !error.contains("no commits"),
+            "{error}"
+        );
     }
 
     #[test]

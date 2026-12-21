@@ -971,6 +971,7 @@ dependencies = [
  "fusor-secrets",
  "ignore",
  "libc",
+ "rustix",
  "sha1",
  "sha2 0.11.1",
  "tempfile",
