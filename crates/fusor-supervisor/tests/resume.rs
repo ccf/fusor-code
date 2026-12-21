@@ -42,6 +42,15 @@ mod resume {
         reconcile_first: bool,
         edit: impl FnOnce(&mut Vec<fusor_store::JournalRecord>),
     ) -> H {
+        resume_with_opts(h, reconcile_first, edit, Opts::default()).await
+    }
+
+    async fn resume_with_opts(
+        h: H,
+        reconcile_first: bool,
+        edit: impl FnOnce(&mut Vec<fusor_store::JournalRecord>),
+        mut opts: Opts,
+    ) -> H {
         let id = *h.lead.id();
         // Launch supplies the effective mode before the supervisor folds the
         // journal. These resumes have no flag or setting overriding the switch.
@@ -66,7 +75,8 @@ mod resume {
         let mut journal = repo.store.read_journal(&id).unwrap();
         edit(&mut journal);
         let (mut d, nonces, stored, meter, overlay, mut policy, cancel, clock) =
-            deps(&repo, &mut Opts::default(), &router, &approver, &lead);
+            deps(&repo, &mut opts, &router, &approver, &lead);
+        let lead = d.lead.clone();
         d.base_policy.mode = mode;
         policy.mode = mode;
         // Launch has already counted the lead and its children before resume.
@@ -93,6 +103,344 @@ mod resume {
 
     fn append(h: &H, entry: J) {
         h.repo.store.journal_append(h.lead.lock(), &entry).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_after_interrupting_a_critic_restores_the_packet_without_resending() {
+        use fusor_agent::HeldProvider;
+        use fusor_protocol::{LogEvent, ProviderId};
+
+        let held = Arc::new(HeldProvider::new(vec![end(DONE_ISSUE)]).with_id(ProviderId::OpenAi));
+        let h = H::new(Opts {
+            critic: Some(held.clone()),
+            ..Opts::default()
+        })
+        .await;
+        drop(h.lead_session());
+        h.router.sidekick("t1", writes_done("saved result"));
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        until(|| !held.requests().is_empty()).await;
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+        assert!(
+            h.journal()
+                .iter()
+                .any(|e| matches!(e, J::CriticPending { .. }))
+        );
+        assert!(
+            !h.journal()
+                .iter()
+                .any(|e| matches!(e, J::TaskResult { .. }))
+        );
+
+        let critic = critic_provider(&[DONE_ISSUE]);
+        let h = resume_with_opts(
+            h,
+            true,
+            |_| {},
+            Opts {
+                critic: Some(critic.clone()),
+                ..Opts::default()
+            },
+        )
+        .await;
+        let _lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        let events = h.next_events().await.unwrap();
+        let event = events
+            .iter()
+            .find(|e| e.text.contains("saved result"))
+            .unwrap_or_else(|| panic!("{events:?}"));
+        assert!(
+            event.text.contains("+done") && event.text.contains("1=pass"),
+            "{event:?}"
+        );
+        assert!(!event.text.contains("Missing timestamp"));
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Review));
+        let accepted = h
+            .tool("TaskReview", json!({"action":"accept","task":"t1"}))
+            .await;
+        assert!(!accepted.is_error, "{}", accepted.content);
+        h.until_state_within(1, S::Merged, 60).await;
+        assert!(critic.requests().is_empty());
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|r| matches!(r.event, LogEvent::CriticRequested { .. }))
+                .count(),
+            1
+        );
+    }
+
+    // The first attempt costs four cents at the fixture price. Its retry
+    // stalls in the provider until the test drops the driver or tool call.
+    fn critic_held_on_retry() -> Arc<fusor_agent::HeldProvider> {
+        let mut dropped = billed_pause(4).unwrap_err();
+        dropped.class = fusor_protocol::ErrorClass::Dropped;
+        dropped.status = None;
+        Arc::new(
+            fusor_agent::HeldProvider::new(vec![Err(dropped), end(DONE_ISSUE)])
+                .with_id(fusor_protocol::ProviderId::OpenAi),
+        )
+    }
+
+    async fn resume_crashed_review(h: H) -> (H, Arc<fusor_agent::FakeProvider>) {
+        use fusor_agent::{critic_costs, critic_receipts, unfinished_critic_requests};
+        use fusor_protocol::LogEvent;
+        use fusor_protocol::critic::{Outcome, Work};
+
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        let mut pending = unfinished_critic_requests(&log, false);
+        let (missing, retry) = pending.next().unwrap();
+        assert_eq!(retry.key.work, Work::Task(TaskId(1)));
+        assert_eq!(retry.attempt, 2);
+        assert!(pending.next().is_none());
+        let known = Decimal::new(4, 2);
+        let spent = h.meter.spent();
+        assert_eq!(spent, h.sup.task_share_spent(TaskId(1)) + known);
+        let check = |h: &H| {
+            let log = h.repo.store.read_log(h.lead.id()).unwrap();
+            assert_eq!(unfinished_critic_requests(&log, false).count(), 0);
+            assert_eq!(critic_costs(&log).collect::<Vec<_>>(), [known]);
+            assert_eq!(critic_receipts(&log).count(), 2);
+            // Count raw receipts too: deduplication must not mask a second write.
+            let mut receipts = log.iter().filter(|r| {
+                matches!(
+                    r.event, LogEvent::CriticFinished { request, .. } if request == missing
+                )
+            });
+            assert!(matches!(
+                &receipts.next().unwrap().event,
+                LogEvent::CriticFinished {
+                    usage: None, cost_usd: None, billing: None, closed: true,
+                    outcome: Outcome::Failure(reason), ..
+                } if reason == "interrupted"
+            ));
+            assert!(receipts.next().is_none());
+            assert_eq!(h.meter.spent(), spent);
+        };
+        let critic = critic_provider(&[DONE_ISSUE]);
+        let options = Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        };
+        let h = resume_with_opts(h, true, |_| {}, options).await;
+        check(&h); // Even if the lead never starts, the old claim is settled.
+        let lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        assert_eq!(lead.reviews().interrupted().len(), 1);
+        assert_eq!(lead.spend_usd(), known);
+        check(&h);
+        drop(lead);
+        assert!(critic.requests().is_empty());
+        (h, critic)
+    }
+
+    async fn reopen_settled_review(h: H, critic: Arc<fusor_agent::FakeProvider>) {
+        use fusor_protocol::LogEvent;
+        let spent = h.meter.spent();
+        let opts = Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        };
+        let h = resume_with_opts(h, true, |_| {}, opts).await;
+        let lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        assert!(lead.reviews().interrupted().is_empty());
+        assert_eq!(lead.spend_usd(), Decimal::new(4, 2));
+        assert_eq!(h.meter.spent(), spent);
+        assert!(critic.requests().is_empty());
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|r| matches!(r.event, LogEvent::CriticFinished { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn delegated_review_crash_recovers_the_pending_packet_without_resending() {
+        use fusor_protocol::LogEvent;
+
+        // Dropping the original runtime stops its driver at the provider
+        // await, without a quit, a task park or a receipt for the retry.
+        let h = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let held = critic_held_on_retry();
+            let h = H::new(Opts {
+                critic: Some(held.clone()),
+                ..Opts::default()
+            })
+            .await;
+            drop(h.lead_session());
+            h.router
+                .sidekick("t1", writes_done("captured before the crash"));
+            let step = h.add_step("write done.txt").await;
+            assert!(!h.start(&step, &done_brief()).await.is_error);
+            until(|| held.requests().len() == 2).await;
+            h
+        });
+        assert!(
+            h.journal()
+                .iter()
+                .any(|e| matches!(e, J::CriticPending { .. }))
+        );
+        assert!(
+            !h.journal()
+                .iter()
+                .any(|e| matches!(e, J::Parked { .. } | J::TaskResult { .. }))
+        );
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        assert!(matches!(
+            log.last().unwrap().event,
+            LogEvent::CriticRequested { .. }
+        ));
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let (h, critic) = resume_crashed_review(h).await;
+            let events = h.next_events().await.unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.text.contains("captured before the crash")
+                        && e.text.contains("+done")
+                        && e.text.contains("1=pass")
+                        && e.review.is_none()),
+                "{events:?}"
+            );
+            assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Review));
+            assert!(critic.requests().is_empty());
+            let log = h.repo.store.read_log(h.lead.id()).unwrap();
+            assert_eq!(
+                log.iter()
+                    .filter(|r| matches!(r.event, LogEvent::CriticRequested { .. }))
+                    .count(),
+                2
+            );
+            reopen_settled_review(h, critic).await;
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_rewraps_unseen_critic_findings_only_for_the_same_inputs() {
+        for changed in [false, true] {
+            let critic = critic_provider(&[DONE_ISSUE]);
+            let options = || Opts {
+                critic: Some(critic.clone()),
+                ..Opts::default()
+            };
+            let h = H::new(options()).await;
+            drop(h.lead_session());
+            h.router.sidekick("t1", writes_done("saved result"));
+            let step = h.add_step("write done.txt").await;
+            assert!(!h.start(&step, &done_brief()).await.is_error);
+            // Take the queued result just before the lead records it in history.
+            let old = h.next_events().await.unwrap().remove(0);
+            assert!(old.review.is_some() && old.text.contains("Missing timestamp"));
+            assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+            let h = resume_with_opts(
+                h,
+                true,
+                |journal| {
+                    if changed {
+                        for record in journal {
+                            if let J::TaskClaimed { brief, .. } = &mut record.entry {
+                                brief.goal = "a different goal".into();
+                            }
+                        }
+                    }
+                },
+                options(),
+            )
+            .await;
+            let _lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+            let event = h.next_events().await.unwrap().remove(0);
+            assert!(event.text.contains("+done"), "{event:?}");
+            assert_eq!(
+                event.text.contains("Missing timestamp"),
+                !changed,
+                "{event:?}"
+            );
+            assert_eq!(event.review, if changed { None } else { old.review });
+            for nonce in nonces_in(&old.text) {
+                assert!(!event.text.contains(&nonce));
+            }
+            assert_eq!(critic.requests().len(), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delegated_review_resume_does_not_repeat_a_complete_clean_result() {
+        use fusor_protocol::LogEvent;
+        let critic = critic_provider(&[NO_ISSUES]);
+        let options = || Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        };
+        let h = H::new(options()).await;
+        drop(h.lead_session());
+        h.router.sidekick("t1", writes_done("already delivered"));
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        let old = h.next_events().await.unwrap().remove(0);
+        assert!(old.text.contains("Critic found no issues."), "{old:?}");
+        assert!(old.review.is_none());
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+
+        let h = resume_with_opts(h, true, |_| {}, options()).await;
+        let _lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        // Only the ordinary reminder is due. A clean review has no missing
+        // advice, and an absent delivery marker does not mean inputs changed.
+        let events = h.next_events().await.unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].text.contains("kind=\"waiting\""), "{events:?}");
+        assert_eq!(
+            h.journal()
+                .iter()
+                .filter(|e| matches!(e, J::TaskResult { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(critic.requests().len(), 1);
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        assert!(
+            !log.iter()
+                .any(|r| matches!(r.event, LogEvent::CriticSkipped { .. }))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delegated_review_restores_partial_coverage_even_without_findings() {
+        let critic = critic_provider(&[NO_ISSUES]);
+        let options = || Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        };
+        let h = H::new(options()).await;
+        drop(h.lead_session());
+        h.router.sidekick("t1", writes_done("check both files"));
+        let path = h.task_dir(1).join("work/restricted.txt");
+        h.router
+            .before("t1", 2, move || fs::write(path, "withheld\n").unwrap());
+        let mut brief = done_brief();
+        brief.capabilities.deny.push("Read(/restricted.txt)".into());
+        let step = h.add_step("write both files").await;
+        assert!(!h.start(&step, &brief).await.is_error);
+        let old = h.next_events().await.unwrap().remove(0);
+        let review = old.review.expect("the incomplete review needs delivery");
+        assert!(old.text.contains("files or paths withheld."), "{old:?}");
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+
+        let h = resume_with_opts(h, true, |_| {}, options()).await;
+        let _lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        let event = h.next_events().await.unwrap().remove(0);
+        assert_eq!(event.review, Some(review), "{event:?}");
+        assert!(event.text.contains("+done"), "{event:?}");
+        let (_, body) = event.text.split_once("source=\"critic-feedback\"").unwrap();
+        assert!(body.contains("files or paths withheld."), "{body}");
+        assert!(!body.contains("restricted.txt"));
+        assert_eq!(event.critic_notice, old.critic_notice);
+        for nonce in nonces_in(&old.text) {
+            assert!(!event.text.contains(&nonce));
+        }
+        assert_eq!(critic.requests().len(), 1);
     }
 
     async fn read_after_resume(h: H, pointer: &str) -> ToolOutput {
@@ -791,6 +1139,28 @@ mod resume {
     }
 
     #[tokio::test]
+    async fn a_crash_during_takeover_review_excludes_the_wait_from_the_clock() {
+        let h = H::new(Opts::default()).await;
+        claim(&h, 1);
+        moved(&h, 1, S::LeadDecision, S::Takeover, "TakeOver");
+        append(
+            &h,
+            J::TakeoverReview {
+                step: StepId(1),
+                elapsed: Duration::from_secs(594),
+                paused: true,
+            },
+        );
+        let h = overnight(h, true).await;
+        h.clock.sleep(Duration::from_secs(5)).await;
+        h.inbox.at_safe_point().await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+        h.clock.sleep(Duration::from_secs(1)).await;
+        h.inbox.at_safe_point().await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Abandoned));
+    }
+
+    #[tokio::test]
     async fn an_open_clock_stops_at_the_last_session_record() {
         let h = H::new(Opts::default()).await;
         // Only t1 was parked. Its status exposes the step clock shared with
@@ -833,6 +1203,160 @@ mod resume {
         h.clock.sleep(Duration::from_secs(560)).await;
         h.inbox.at_safe_point().await;
         assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Abandoned));
+    }
+
+    async fn edited_takeover(h: &H) -> std::path::PathBuf {
+        h.router.sidekick("t1", vec![call("r", "Report", json!({
+            "claimed_status":"blocked", "findings":[], "open_questions":["when?"], "notes":"stuck"
+        }))]);
+        let step = h.add_step("write done.txt").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        h.next_events().await.unwrap();
+        let take = h
+            .tool("TaskReview", json!({"action":"take_over","task":"t1"}))
+            .await;
+        assert!(!take.is_error, "{}", take.content);
+        let file = h.task_dir(1).join("work/done.txt");
+        fs::write(&file, "done\n").unwrap();
+        file
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_never_resends_an_in_flight_takeover_critic_attempt() {
+        let held = critic_held_on_retry();
+        let h = H::new(Opts {
+            critic: Some(held.clone()),
+            ..Opts::default()
+        })
+        .await;
+        drop(h.lead_session());
+        edited_takeover(&h).await;
+        let finish = json!({"action":"finish_takeover","task":"t1"});
+        // Drop the live tool call before its retry receipt or a clean shutdown.
+        tokio::select! {
+            _ = held.wait_for(1) => (),
+            out = h.tool("TaskReview", finish.clone()) => panic!("unexpected finish: {out:?}"),
+        }
+        let (h, critic) = resume_crashed_review(h).await;
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+        assert_eq!(h.sup.takeover_spent(TaskId(1)), Some(Decimal::ZERO));
+        let out = h.tool("TaskReview", finish).await;
+        assert!(out.content.contains("takeover_gates"), "{out:?}");
+        h.until_state_within(1, S::Merged, 60).await;
+        assert!(critic.requests().is_empty());
+        reopen_settled_review(h, critic).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_rewraps_undelivered_takeover_critic_findings_only_for_the_same_capture() {
+        for changed in [false, true] {
+            let critic = critic_provider(&[DONE_ISSUE]);
+            let options = || Opts {
+                critic: Some(critic.clone()),
+                ..Opts::default()
+            };
+            let h = H::new(options()).await;
+            drop(h.lead_session());
+            let file = edited_takeover(&h).await;
+            let finish = json!({"action":"finish_takeover","task":"t1"});
+            // The tool produced feedback, but the lead never flushed it to history.
+            let original = h.tool("TaskReview", finish.clone()).await;
+            assert!(original.content.contains("Missing timestamp"));
+            let old = nonces_in(&original.content);
+            assert_eq!(old.len(), 1);
+            let h = resume_with_opts(h, true, |_| {}, options()).await;
+            let _lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+            if changed {
+                fs::write(file, "done at noon\n").unwrap();
+            }
+            let out = h.tool("TaskReview", finish).await;
+            assert!(!out.is_error, "{out:?}");
+            assert_eq!(critic.requests().len(), 1);
+            assert_eq!(
+                out.content.contains("Missing timestamp"),
+                !changed,
+                "{out:?}"
+            );
+            if changed {
+                assert!(out.content.contains("takeover_gates"), "{out:?}");
+                h.until_state_within(1, S::Merged, 60).await;
+            } else {
+                assert_eq!(out.untrusted.as_deref(), Some("critic-feedback"));
+                assert_eq!(nonces_in(&out.content).len(), 1);
+                assert!(!out.content.contains(&old[0]));
+                assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_keeps_a_delivered_takeover_review_and_allows_only_the_marked_fix() {
+        use fusor_protocol::{ContentBlock, LogEvent};
+
+        let critic = critic_provider(&[DONE_ISSUE, NO_ISSUES]);
+        let options = || Opts {
+            critic: Some(critic.clone()),
+            critic_rounds: 2,
+            ..Opts::default()
+        };
+        let finish = json!({"action":"finish_takeover","task":"t1"});
+        let h = H::new(Opts {
+            lead: vec![
+                call("finish", "TaskReview", finish.clone()),
+                end("I need to check this."),
+                end("Continue later."),
+            ],
+            ..options()
+        })
+        .await;
+        let mut lead = h.lead_session();
+        let file = edited_takeover(&h).await;
+        lead.run(
+            "finish the takeover".into(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(
+            lead.spend_usd(),
+            h.meter.spent() - h.sup.task_share_spent(TaskId(1))
+        );
+        drop(lead);
+        assert_eq!(critic.requests().len(), 1);
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+        let requests = h.router.lead.requests();
+        assert!(requests[1].messages.last().unwrap().content.iter().any(
+            |b| matches!(b, ContentBlock::ToolResult { tool_use_id, content, .. }
+                if tool_use_id == "finish" && content.contains("Missing timestamp"))
+        ));
+        assert_eq!(h.sup.end_run(RunEnd::Quit).await.parked, [TaskId(1)]);
+
+        let h = resume_with_opts(h, true, |_| {}, options()).await;
+        let _lead = Session::resume(h.lead_deps(None), lead_cfg()).unwrap();
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(S::Takeover));
+        assert_eq!(critic.requests().len(), 1);
+        fs::write(file, "done at noon\n").unwrap();
+        let fixed = h
+            .tool(
+                "TaskReview",
+                json!({"action":"fixed","task":"t1","findings":[1]}),
+            )
+            .await;
+        assert!(!fixed.is_error, "{}", fixed.content);
+        let out = h.tool("TaskReview", finish).await;
+        assert!(out.content.contains("takeover_gates"), "{}", out.content);
+        h.until_state_within(1, S::Merged, 60).await;
+        let requests = critic.requests();
+        assert_eq!(requests.len(), 2);
+        assert!(request_text(&requests[1]).contains("done at noon"));
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        let rounds: Vec<_> = log
+            .iter()
+            .filter_map(|record| match &record.event {
+                LogEvent::CriticRequested { request } => Some(request.key.round),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rounds, [1, 2]);
     }
 
     #[tokio::test]

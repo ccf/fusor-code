@@ -26,7 +26,9 @@ struct Queue {
     /// These messages need their own request even if a task or some earlier
     /// steering resumes the closing request first.
     next_request: Vec<String>,
-    closing: bool,
+    /// Set before TurnDone. The prefix already queued at that point
+    /// belongs to a previous capture, even if findings woke the lead.
+    closing: Option<usize>,
     /// The inbox resumed an ended turn with queued messages the app has not seen sent yet.
     resuming: bool,
 }
@@ -35,7 +37,7 @@ impl Steering {
     /// Queues a message for the lead.
     pub fn push(&self, text: String) {
         let mut q = self.lock();
-        if q.closing {
+        if q.closing.is_some() {
             q.next_request.push(text);
         } else {
             q.pending.push(text);
@@ -68,7 +70,18 @@ impl Steering {
         let mut q = self.lock();
         let mut texts = std::mem::take(&mut q.pending);
         texts.append(&mut q.next_request);
+        q.closing = None;
         texts
+    }
+
+    /// An event or the first line of steering resumed the lead without
+    /// a capture. Keep any lines that raced that delivery in this request.
+    fn continue_request(&self) {
+        let mut q = self.lock();
+        if let Some(keep) = q.closing.take() {
+            let tail = q.next_request.split_off(keep);
+            q.pending.extend(tail);
+        }
     }
 
     /// Takes the pending messages for the lead.
@@ -78,18 +91,25 @@ impl Steering {
 
     /// Takes the pending messages to resume an ended turn with, and notes the resume in the
     /// same step, so the app never sees an empty queue and no resume.
-    fn take_to_resume(&self) -> Option<(Vec<String>, bool)> {
+    fn take_to_resume(&self, before_review: bool) -> Option<(Vec<String>, bool)> {
         let mut q = self.lock();
         let steering = !q.pending.is_empty();
-        let taken = if steering {
-            std::mem::take(&mut q.pending)
-        } else if !q.next_request.is_empty() {
-            std::mem::take(&mut q.next_request)
-        } else {
+        let mut taken = std::mem::take(&mut q.pending);
+        if before_review {
+            // Until the supervisor settles, input queued since TurnDone
+            // is steering. Leave prior closing-capture input untouched.
+            if let Some(keep) = q.closing {
+                taken.extend(q.next_request.drain(keep..));
+            }
+        } else if !steering && !q.next_request.is_empty() {
+            taken = std::mem::take(&mut q.next_request);
+            q.closing = None;
+        }
+        if taken.is_empty() {
             return None;
-        };
+        }
         q.resuming = true;
-        Some((taken, steering))
+        Some((taken, steering || before_review))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queue> {
@@ -292,8 +312,16 @@ impl ChatInbox {
     /// The person's next messages: those queued while the lead worked, or else the next
     /// sent, whichever comes first. `None` on a quit, a closed channel or `cancel`.
     async fn next_or_queued(&self, cancel: &CancellationToken) -> Option<(Vec<String>, bool)> {
+        self.next_batch(cancel, false).await
+    }
+
+    async fn next_batch(
+        &self,
+        cancel: &CancellationToken,
+        before_review: bool,
+    ) -> Option<(Vec<String>, bool)> {
         loop {
-            if let Some(batch) = self.steer.take_to_resume() {
+            if let Some(batch) = self.steer.take_to_resume(before_review) {
                 return Some(batch);
             }
             let mut rx = self.user.lock().await;
@@ -301,8 +329,13 @@ impl ChatInbox {
                 biased;
                 _ = cancel.cancelled() => return None,
                 m = rx.recv() => return match m {
-                    Some(UserInput::Message(t)) => Some((vec![t], false)),
-                    Some(UserInput::Quit) | None => None,
+                    Some(UserInput::Message(t)) => Some((vec![t], before_review)),
+                    Some(UserInput::Quit) | None => {
+                        // A pre-review wait is followed by the ordinary wait.
+                        // Keep quit observable there too.
+                        if before_review { rx.close(); }
+                        None
+                    },
                 },
                 // Taken at the loop's top; a stale wake finds nothing and waits again.
                 _ = self.steer.added.notified() => {}
@@ -348,8 +381,52 @@ impl ChatInbox {
 
 #[async_trait]
 impl Inbox for ChatInbox {
+    fn landed_through(&self) -> Option<fusor_agent::changes::LandingMark> {
+        self.inner.as_deref().and_then(Inbox::landed_through)
+    }
+
+    fn reviewed_landings(
+        &self,
+        after: Option<fusor_agent::changes::LandingMark>,
+    ) -> Vec<fusor_agent::changes::ReviewedLanding> {
+        self.inner
+            .as_ref()
+            .map(|i| i.reviewed_landings(after))
+            .unwrap_or_default()
+    }
+
+    async fn before_review(&self, cancel: &CancellationToken) -> Vec<LeadEvent> {
+        let Some(inner) = &self.inner else {
+            return Vec::new();
+        };
+        let events = loop {
+            let batch = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Vec::new(),
+                batch = self.next_batch(cancel, true) => batch,
+                events = inner.before_review(cancel) => break events,
+            };
+            let Some(batch) = batch else {
+                // Quit stops the armed lead turn before it can start a
+                // review. The chat still decides how to park its tasks.
+                cancel.cancel();
+                return Vec::new();
+            };
+            match self.resume_end(batch, cancel).await {
+                // A refused message must not end the wait for the task.
+                Some(events) if events.is_empty() => continue,
+                events => break events.unwrap_or_default(),
+            }
+        };
+        if !events.is_empty() {
+            self.steer.continue_request();
+        }
+        events
+    }
+
     fn set_request_closing(&self, closing: bool) {
-        self.steer.lock().closing = closing;
+        let mut queue = self.steer.lock();
+        queue.closing = closing.then_some(queue.next_request.len());
     }
 
     async fn at_safe_point(&self) -> SafePoint {
@@ -368,6 +445,9 @@ impl Inbox for ChatInbox {
             point
                 .events
                 .extend(queued.into_iter().map(LeadEvent::human));
+        }
+        if !point.events.is_empty() {
+            self.steer.continue_request();
         }
         point
     }
@@ -577,6 +657,323 @@ mod tests {
         assert_eq!(key.requests().len(), 1);
         assert_eq!(first.requests()[0].messages, key.requests()[0].messages);
         assert!(session.spend_usd() > Default::default());
+    }
+
+    struct WaitingSidekick;
+
+    #[async_trait]
+    impl Inbox for WaitingSidekick {
+        async fn at_safe_point(&self) -> SafePoint {
+            SafePoint::default()
+        }
+
+        async fn before_review(&self, _: &CancellationToken) -> Vec<LeadEvent> {
+            std::future::pending().await
+        }
+
+        async fn wait(&self, _: Pause, _: &CancellationToken) -> Option<Vec<LeadEvent>> {
+            std::future::pending().await
+        }
+
+        fn landed_through(&self) -> Option<fusor_agent::changes::LandingMark> {
+            Some((fusor_protocol::journal::LandingId(2), 3))
+        }
+
+        fn reviewed_landings(
+            &self,
+            after: Option<fusor_agent::changes::LandingMark>,
+        ) -> Vec<fusor_agent::changes::ReviewedLanding> {
+            use fusor_protocol::task::GitSha;
+            assert_eq!(after, self.landed_through());
+            vec![fusor_agent::changes::ReviewedLanding {
+                base: GitSha::parse(&"a".repeat(40)).unwrap(),
+                head: GitSha::parse(&"b".repeat(40)).unwrap(),
+                written: vec![],
+            }]
+        }
+    }
+
+    #[test]
+    fn chat_forwards_the_landing_cursor_and_the_reviewed_range() {
+        let (solo, _) = ChatInbox::new(None, None);
+        assert_eq!(solo.landed_through(), None);
+        assert!(solo.reviewed_landings(None).is_empty());
+        let (chat, _) = ChatInbox::new(Some(Arc::new(WaitingSidekick)), None);
+        let mark = chat.landed_through();
+        assert_eq!(mark, Some((fusor_protocol::journal::LandingId(2), 3)));
+        let landings = chat.reviewed_landings(mark);
+        assert_eq!(landings.len(), 1);
+        assert_eq!(landings[0].base.to_string(), "a".repeat(40));
+        assert_eq!(landings[0].head.to_string(), "b".repeat(40));
+    }
+
+    #[tokio::test]
+    async fn before_review_takes_steering_even_after_turn_done() {
+        let (chat, tx) = ChatInbox::new(Some(Arc::new(WaitingSidekick)), None);
+        let cancel = CancellationToken::new();
+        let steer = chat.steering();
+        steer.push("pending".into());
+        chat.set_request_closing(true);
+        assert_eq!(
+            chat.before_review(&cancel).now_or_never(),
+            Some(vec![LeadEvent::steering("pending")])
+        );
+        chat.set_request_closing(true);
+        let mut waiting = chat.before_review(&cancel);
+        assert!((&mut waiting).now_or_never().is_none());
+        steer.push("after turn".into());
+        assert_eq!(
+            waiting.now_or_never(),
+            Some(vec![LeadEvent::steering("after turn")])
+        );
+        tx.send(UserInput::Message("sent".into())).unwrap();
+        assert_eq!(
+            chat.before_review(&cancel).now_or_never(),
+            Some(vec![LeadEvent::steering("sent")])
+        );
+        assert!(steer.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn before_review_does_not_take_input_from_an_earlier_closing_capture() {
+        let (chat, _tx) = ChatInbox::new(Some(Arc::new(WaitingSidekick)), None);
+        let cancel = CancellationToken::new();
+        let steer = chat.steering();
+        chat.set_request_closing(true);
+        steer.push("fresh".into());
+        // Findings wake the lead for a fix, then it waits for a sidekick.
+        chat.set_request_closing(false);
+        chat.set_request_closing(true);
+        let mut waiting = chat.before_review(&cancel);
+        assert!((&mut waiting).now_or_never().is_none());
+        steer.push("steering".into());
+        assert_eq!(
+            waiting.now_or_never(),
+            Some(vec![LeadEvent::steering("steering")])
+        );
+        assert_eq!(
+            chat.wait(Pause::EndTurn, &cancel).await,
+            Some(vec![LeadEvent::human("fresh")])
+        );
+    }
+
+    #[tokio::test]
+    async fn taking_back_deferred_input_while_waiting_does_not_hide_new_steering() {
+        let (chat, _tx) = ChatInbox::new(Some(Arc::new(WaitingSidekick)), None);
+        let cancel = CancellationToken::new();
+        let steer = chat.steering();
+        chat.set_request_closing(true);
+        steer.push("fresh".into());
+        chat.set_request_closing(false);
+        chat.set_request_closing(true);
+        let mut waiting = chat.before_review(&cancel);
+        assert!((&mut waiting).now_or_never().is_none());
+        assert_eq!(steer.take_back(), ["fresh"]);
+        steer.push("instead".into());
+        assert_eq!(
+            waiting.now_or_never(),
+            Some(vec![LeadEvent::steering("instead")])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_quit_during_the_task_wait_still_ends_the_chat() {
+        let (chat, tx) = ChatInbox::new(Some(Arc::new(WaitingSidekick)), None);
+        let cancel = CancellationToken::new();
+        let mut waiting = chat.before_review(&cancel);
+        assert!((&mut waiting).now_or_never().is_none());
+        tx.send(UserInput::Quit).unwrap();
+        assert_eq!(waiting.now_or_never(), Some(vec![]));
+        assert_eq!(
+            chat.wait(Pause::EndTurn, &cancel).now_or_never(),
+            Some(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_racing_a_task_event_reaches_the_next_safe_point() {
+        let (chat, _tx) = ChatInbox::new(Some(Arc::new(WaitingSidekick)), None);
+        let steer = chat.steering();
+        chat.set_request_closing(true);
+        steer.push("during capture".into());
+        chat.set_request_closing(false);
+        steer.push("before the turn ended".into());
+        chat.set_request_closing(true);
+        steer.push("during the last safe point".into());
+        // A nonempty safe point resumes the lead without a closing capture.
+        assert_eq!(
+            chat.at_safe_point().await.events,
+            [LeadEvent::human("before the turn ended")]
+        );
+        chat.set_request_closing(false);
+        assert_eq!(
+            chat.at_safe_point().await.events,
+            [LeadEvent::human("during the last safe point")]
+        );
+        assert_eq!(steer.pending(), ["during capture"]);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum ReviewState {
+        Open,
+        Skipped,
+        Closed,
+        Quit,
+    }
+
+    async fn chat_while_a_sidekick_runs(state: ReviewState) {
+        use crate::panel::tests::{
+            brief, call, delegate, delegating_with, fixture, journal, report,
+        };
+        use crate::tests::{chat, end};
+        use fusor_agent::{FakeProvider, HeldProvider};
+        use fusor_protocol::journal::JournalEntry;
+        use fusor_protocol::task::TaskKind;
+        use serde_json::json;
+
+        let fx = fixture();
+        let mut script = vec![];
+        let mut replies = vec![];
+        match state {
+            ReviewState::Open => (),
+            ReviewState::Quit => script.push(call(
+                "first",
+                "Write",
+                json!({"file_path":"first.txt","content":"initial\n"}),
+            )),
+            ReviewState::Skipped => {
+                script.push(call("skip", "TaskReview", json!({"action":"skip_critic"})))
+            }
+            ReviewState::Closed => {
+                script.push(call(
+                    "first",
+                    "Write",
+                    json!({"file_path":"first.txt","content":"initial\n"}),
+                ));
+                script.push(end("private draft"));
+                replies.push(end(r#"{"findings":[{"path":"first.txt","line":1,"severity":"minor","problem":"Check this."}]}"#));
+            }
+        }
+        script.extend(delegate(&brief(TaskKind::Query, "read the greeting", &[])));
+        script.push(end("Checking the greeting."));
+        let prompt_turn = script.len();
+        script.push(end("I saw the message."));
+        script.push(call(
+            "later",
+            "Write",
+            json!({"file_path":"later.txt","content":"after the task\n"}),
+        ));
+        script.push(end("Updated the note."));
+        replies.push(end(r#"{"findings":[]}"#));
+        let lead = Arc::new(FakeProvider::new(script));
+        let critic = Arc::new(FakeProvider::new(replies));
+        let side = Arc::new(HeldProvider::new(vec![call(
+            "s",
+            "Report",
+            report("found it"),
+        )]));
+        let mut created = None;
+        let (mut launch, sup) = delegating_with(&fx, lead.clone(), side.clone(), None, None, |d| {
+            d.lead = d
+                .lead
+                .clone()
+                .with_snapshots(d.paths.clone(), fusor_config::TrustState::Trusted, true)
+                .with_critic(fusor_agent::critic::Client {
+                    provider: critic.clone(),
+                    model: d.sidekick.model.clone(),
+                    ignore: d.fusorignore.clone(),
+                    context_percent: 75,
+                    limits: Default::default(),
+                });
+            created = Some(d.lead.clone());
+        })
+        .await;
+        launch.deps.session = created;
+        launch.deps.policy.mode = fusor_policy::PermissionMode::BypassPermissions;
+        let mut c = chat(launch);
+        c.send("find the greeting");
+        c.pump_until(|_| !side.requests().is_empty() && lead.requests().len() == prompt_turn)
+            .await;
+        if matches!(state, ReviewState::Open | ReviewState::Quit) {
+            // The draft has ended. A queued line must wake this wait, and
+            // not be held for the closing capture or the end of the task.
+            c.pump_until(|c| {
+                fx.store.read_log(&c.id).unwrap().iter().any(|r| {
+                    matches!(
+                        r.event,
+                        fusor_protocol::LogEvent::ModelTurn { draft: Some(_), .. }
+                    )
+                })
+            })
+            .await;
+            assert!(c.app.busy);
+            if state == ReviewState::Quit {
+                let ended = c.quit().await;
+                assert_eq!(
+                    ended.report.unwrap().parked,
+                    [fusor_protocol::task::TaskId(1)]
+                );
+                assert!(critic.requests().is_empty());
+                return;
+            }
+        } else {
+            timeout(LIMIT, c.idle())
+                .await
+                .expect("no review is due, show the answer immediately");
+            assert!(c.screen().contains("Checking the greeting."));
+        }
+        c.send("also update the note");
+        timeout(
+            LIMIT,
+            c.pump_until(|c| {
+                lead.requests().len() > prompt_turn && c.screen().contains("Checking the greeting.")
+            }),
+        )
+        .await
+        .expect("the lead must hear the person before the sidekick returns");
+        let sent = lead.requests();
+        let message = serde_json::to_string(sent[prompt_turn].messages.last().unwrap()).unwrap();
+        assert!(message.contains("also update the note"), "{message}");
+        assert_eq!(journal(&fx, &sup).iter().filter(|e| matches!(e, JournalEntry::HumanMessage { text } if text == "also update the note")).count(), 1);
+        assert_eq!(
+            critic.requests().len(),
+            usize::from(state == ReviewState::Closed)
+        );
+        side.release();
+        c.idle().await;
+        assert!(c.screen().contains("Updated the note."), "{}", c.screen());
+        let reviews = critic.requests();
+        assert_eq!(reviews.len(), 1 + usize::from(state == ReviewState::Closed));
+        let reviewed = serde_json::to_string(&reviews.last().unwrap().messages).unwrap();
+        assert!(
+            reviewed.contains("later.txt") && reviewed.contains("also update the note"),
+            "{reviewed}"
+        );
+        assert_eq!(
+            reviewed.contains("find the greeting"),
+            state == ReviewState::Open
+        );
+        c.quit().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_before_review_is_reachable_while_the_sidekick_runs() {
+        chat_while_a_sidekick_runs(ReviewState::Open).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn park_and_quit_before_review_does_not_start_a_critic_call() {
+        chat_while_a_sidekick_runs(ReviewState::Quit).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_after_skip_does_not_wait_for_the_sidekick_to_show_the_answer() {
+        chat_while_a_sidekick_runs(ReviewState::Skipped).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_after_a_closed_round_does_not_wait_for_the_sidekick_to_show_the_answer() {
+        chat_while_a_sidekick_runs(ReviewState::Closed).await;
     }
 
     #[tokio::test]

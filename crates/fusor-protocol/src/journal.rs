@@ -338,6 +338,24 @@ pub enum JournalEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         elapsed: Option<Duration>,
     },
+    /// Passing edit withheld from the lead until review settles. A later
+    /// TaskResult commits delivery, even if review failed or was interrupted.
+    CriticPending {
+        task: TaskId,
+        attempt: u8,
+        result: TaskResult,
+        has_packet: bool,
+        checks: String,
+        notes: Vec<String>,
+        error: Option<String>,
+    },
+    /// Measured clock at either boundary of an interruptible takeover
+    /// review. A crash can leave only the pause on disk.
+    TakeoverReview {
+        step: StepId,
+        elapsed: Duration,
+        paused: bool,
+    },
     TaskResult {
         task: TaskId,
         result: TaskResult,

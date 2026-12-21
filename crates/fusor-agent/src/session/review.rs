@@ -1,4 +1,4 @@
-//! Solo review happens at the last interruptible point before an answer
+//! Review of the lead’s own work happens at the last interruptible point before an answer
 //! becomes public. Only the lead can continue the conversation or edit files.
 
 use super::*;
@@ -10,6 +10,13 @@ use tokio::time::Instant;
 
 const BUDGET: &str =
     "The budget leaves no lead turn to check the review. Keeping the lead’s answer.";
+
+enum AnswerReview {
+    Release,
+    Check,
+    /// The first edit could still come from fixing a failed final gate.
+    Empty(Work, String),
+}
 
 impl Session {
     pub(super) fn show_message(&self, message: &Message) {
@@ -93,29 +100,53 @@ impl Session {
         turn: u64,
         message: &Message,
     ) -> Result<bool, StoreError> {
-        // The inbox boundary was set before TurnDone. Only steering already
-        // queued for this request can arrive here. Later input starts a new one.
+        // Waiting for a sidekick can still bring steering or task events
+        // belonging to this request. Once review is closed, let chat show
+        // the answer and enter its ordinary interruptible wait immediately.
+        let review = self
+            .changes
+            .as_ref()
+            .and_then(Tracker::work)
+            .zip(self.critic.clone())
+            .filter(|(work, _)| self.reviews.disabled().is_none() && self.reviews.eligible(*work));
         let mut progress = false;
         if let Some(inbox) = self.inbox.clone() {
-            let point = tokio::select! {
+            let events = tokio::select! {
                 biased;
                 _ = self.turn.cancelled() => {
                     self.review_interrupted();
                     return Ok(true);
                 },
-                point = inbox.at_safe_point() => point,
+                events = async {
+                    let point = inbox.at_safe_point().await;
+                    if point.events.is_empty() && review.is_some() {
+                        inbox.before_review(&self.turn).await
+                    } else {
+                        point.events
+                    }
+                } => events,
             };
-            progress = !point.events.is_empty();
-            self.queue_events(point.events);
+            progress = !events.is_empty();
+            self.queue_events(events);
         }
-        let mut check = false;
+        let mut decision = AnswerReview::Release;
         if !progress
-            && let Some(client) = self.critic.clone()
-            && let Some(work) = self.changes.as_ref().and_then(Tracker::work)
-            && self.reviews.eligible(work)
+            && !self.turn.is_cancelled()
+            && let Some((work, client)) = review
+            && self.reviews.disabled().is_none()
         {
             let deadline = client.deadline();
-            check = self.check_proposal(work, client, deadline).await;
+            decision = self.check_proposal(work, client, deadline).await;
+        }
+        let mut check = matches!(decision, AnswerReview::Check);
+        if !progress
+            && !check
+            && !self.turn.is_cancelled()
+            && let Some(inbox) = &self.inbox
+        {
+            let events = inbox.finish_answer().await;
+            check = !events.is_empty();
+            self.queue_events(events);
         }
         if self.turn.is_cancelled() {
             self.review_interrupted();
@@ -124,6 +155,10 @@ impl Session {
         if check {
             self.held_answer = Some((turn, message_text(message)));
         } else {
+            if let AnswerReview::Empty(work, notes) = decision {
+                let _ = self.reviews.skip(work, notes);
+                self.notice("Critic review skipped. No safe changes to review.");
+            }
             self.log(&LogEvent::ReplyReleased {
                 turn,
                 text: message_text(message),
@@ -139,25 +174,33 @@ impl Session {
             return Ok(true);
         }
         self.release_request().await;
-        if self.critic.is_none() {
+        if self.reviews.disabled().is_some() {
+            self.critic = None;
             self.changes = None;
             if let Some(inbox) = &self.inbox {
                 inbox.set_request_closing(false);
             }
-            self.specs.retain(|t| t.name != "TaskReview");
-            self.prefix_len = size::prefix_len(&self.system, &self.specs);
+            if !self.cfg.delegation {
+                self.specs.retain(|t| t.name != "TaskReview");
+                self.prefix_len = size::prefix_len(&self.system, &self.specs);
+            }
         }
         Ok(false)
     }
 
-    async fn check_proposal(&mut self, work: Work, client: Arc<Client>, deadline: Instant) -> bool {
+    async fn check_proposal(
+        &mut self,
+        work: Work,
+        client: Arc<Client>,
+        deadline: Instant,
+    ) -> AnswerReview {
         if same_model(&client.model, &self.cfg.model) {
             self.skip_review(work, "The lead cannot review its own work.");
-            return false;
+            return AnswerReview::Release;
         }
         if self.meter.exhausted() {
             self.skip_review(work, BUDGET);
-            return false;
+            return AnswerReview::Release;
         }
         // The callback runs on the snapshot worker. It cannot claim a round
         // or send anything, even if it finishes after timeout or cancellation.
@@ -180,28 +223,39 @@ impl Session {
                 scanner: proposal.scanner,
                 nonces: &nonces,
             }
-            .prepare(proposal.goal, proposal.revision, Context::default());
+            .prepare_excluding(
+                proposal.goal,
+                proposal.revision,
+                Context::default(),
+                proposal.landed,
+            );
             (revision, input)
         };
         let policy = self.overlay.apply(&self.policy, self.task);
         let Some(changes) = &mut self.changes else {
-            return false;
+            return AnswerReview::Release;
         };
         let prepared = changes
-            .propose(&self.ctx, policy, Some(deadline), pack)
+            .propose(
+                &self.ctx,
+                policy,
+                self.inbox.as_deref(),
+                Some(deadline),
+                pack,
+            )
             .await;
         if self.turn.is_cancelled() {
             let _ = self.reviews.skip(work, "interrupted");
-            return false;
+            return AnswerReview::Release;
         }
         if Instant::now() >= deadline {
             let _ = self.reviews.skip(work, "timed out");
             self.notice(timeout(client.limits.timeout_seconds));
-            return false;
+            return AnswerReview::Release;
         }
         let Some((warn, (revision, input))) = prepared else {
             self.skip_review(work, "Could not prepare the review.");
-            return false;
+            return AnswerReview::Release;
         };
         if warn {
             let notice = changes.fallback();
@@ -212,14 +266,17 @@ impl Session {
             Ok(input) => input,
             Err(reason) => {
                 self.skip_review(work, reason);
-                return false;
+                return AnswerReview::Release;
             }
         };
+        if self.cfg.delegation && input.message.is_none() && input.files == 0 && !input.partial {
+            return AnswerReview::Empty(work, input.notes);
+        }
         if self.reviews.unchanged_fix(work, &input) {
             self.skip_review(work, "The reviewed evidence is unchanged.");
-            return false;
+            return AnswerReview::Release;
         }
-        let meter = SpendMeter::new(None, Some(self.meter.clone()));
+        let meter = self.reviews.meter(&self.meter);
         let result = Runner {
             provider: client.provider.as_ref(),
             prices: &self.switch.prices,
@@ -231,17 +288,16 @@ impl Session {
         }
         .run(work, revision, &input)
         .await;
-        self.spend += meter.spent();
         self.show(LiveEvent::SpendChanged);
         if self.turn.is_cancelled() {
-            return false;
+            return AnswerReview::Release;
         }
         if matches!(result, Ok(Report::Reviewed { .. } | Report::Skipped))
             && Instant::now() >= deadline
         {
             let _ = self.reviews.skip(work, "timed out");
             self.notice(timeout(client.limits.timeout_seconds));
-            return false;
+            return AnswerReview::Release;
         }
         match result {
             Ok(Report::TimedOut) => self.notice(timeout(client.limits.timeout_seconds)),
@@ -254,7 +310,6 @@ impl Session {
                 let line = format!("Critic off for the rest of this run ({reason}).");
                 self.notice(&line);
                 self.queue_events(vec![LeadEvent::runtime(line)]);
-                self.critic = None;
             }
             Ok(Report::Skipped) if input.message.is_none() => {
                 self.notice("Critic review skipped. No safe changes to review.");
@@ -264,12 +319,14 @@ impl Session {
             }
             Ok(report @ (Report::Reviewed { .. } | Report::Skipped)) => {
                 // A skipped claim can still have undelivered advice on resume.
-                return self.check_findings(work, &input, report);
+                if self.check_findings(work, &input, report) {
+                    return AnswerReview::Check;
+                }
             }
             Err(_) => self
                 .notice("Could not record critic review. The lead will finish without a review."),
         }
-        false
+        AnswerReview::Release
     }
 
     fn skip_review(&self, work: Work, reason: &'static str) {
@@ -310,22 +367,8 @@ impl Session {
                 } else if input.partial {
                     self.notice("Critic review covered only part of the changes. The lead will check the rest.");
                 }
-                if let Report::Reviewed { major, minor } = report
-                    && major + minor > 0
-                {
-                    let kinds = match (major, minor) {
-                        (0, n) => format!("{n} minor"),
-                        (n, 0) => format!("{n} major"),
-                        (m, n) => format!("{m} major and {n} minor"),
-                    };
-                    let (issues, pronoun) = if major + minor == 1 {
-                        ("issue", "it")
-                    } else {
-                        ("issues", "them")
-                    };
-                    self.notice(format!(
-                        "Critic found {kinds} {issues}. The lead will check {pronoun}."
-                    ));
+                if let Some(line) = report.findings_notice() {
+                    self.notice(line);
                 }
                 true
             }

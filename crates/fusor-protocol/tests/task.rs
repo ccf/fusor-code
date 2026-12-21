@@ -528,3 +528,27 @@ fn capabilities_schema_descriptions_carry_no_storage_notes() {
     assert!(description.contains("never widens"), "{description}");
     assert!(!caps.to_string().contains("journal"), "{caps:#}");
 }
+
+#[test]
+fn skip_critic_is_an_optional_boolean_on_the_brief() {
+    let mut raw = valid_brief();
+    let old = parse_model_input::<TaskBrief>(raw.clone()).unwrap();
+    assert!(
+        serde_json::to_value(old)
+            .unwrap()
+            .get("skip_critic")
+            .is_none()
+    );
+    assert_eq!(
+        brief_schema()["properties"]["skip_critic"]["type"],
+        "boolean"
+    );
+    raw["skip_critic"] = json!(true);
+    let opted_out = parse_model_input::<TaskBrief>(raw.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(opted_out).unwrap()["skip_critic"],
+        true
+    );
+    raw["skip_critic"] = json!("yes");
+    assert!(parse_model_input::<TaskBrief>(raw).is_err());
+}

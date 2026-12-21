@@ -39,8 +39,15 @@ pub struct Client {
     pub limits: fusor_protocol::critic::Limits,
 }
 
+/// Shared by task drivers, using the lead's log and live round claims.
+pub struct TaskCritic {
+    pub client: Arc<Client>,
+    pub rounds: Arc<Rounds>,
+    pub allowance: u8,
+}
+
 impl Client {
-    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+    pub fn deadline(&self) -> tokio::time::Instant {
         crate::changes::deadline(self.limits.timeout_seconds)
     }
 }
@@ -99,6 +106,16 @@ impl Review<'_> {
         revision: Revision<'_>,
         context: Context<'_>,
     ) -> Result<Prepared, &'static str> {
+        self.prepare_excluding(goal, revision, context, &Default::default())
+    }
+
+    pub(crate) fn prepare_excluding(
+        &self,
+        goal: &str,
+        revision: Revision<'_>,
+        context: Context<'_>,
+        landed: &std::collections::BTreeSet<std::path::PathBuf>,
+    ) -> Result<Prepared, &'static str> {
         if !(1..=99).contains(&self.context_percent) {
             return Err("invalid critic input percentage");
         }
@@ -112,7 +129,10 @@ impl Review<'_> {
             _ => None,
         };
         let access = access::Access::new(self.policy, task, self.ignore);
-        let files = files::collect(self, revision, &access)?;
+        let mut files = files::collect(self, revision, &access)?;
+        files
+            .items
+            .retain(|file| !landed.contains(std::path::Path::new(&file.path)));
         let mut input = input::pack(self, window, goal, label, files, context, &access)?;
         input.partial |= matches!(revision, Revision::Recorded { .. });
         Ok(input)
@@ -176,6 +196,14 @@ impl Prepared {
         limits: ReplyLimits,
         nonces: &Nonces,
     ) -> Result<String, &'static str> {
+        wrap(
+            nonces,
+            "critic-feedback",
+            &self.feedback_body(reply, limits)?,
+        )
+    }
+
+    fn feedback_body(&self, reply: &str, limits: ReplyLimits) -> Result<String, &'static str> {
         let findings = self.findings(reply, limits)?;
         let body = format!(
             "{}\n{}",
@@ -185,7 +213,7 @@ impl Prepared {
         if !self.scanner.scan(&body).is_empty() {
             return Err("sensitive critic feedback");
         }
-        wrap(nonces, "critic-feedback", &body)
+        Ok(body)
     }
 }
 

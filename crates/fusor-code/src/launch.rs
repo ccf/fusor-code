@@ -1372,21 +1372,14 @@ async fn assemble(
         }
         stop(reason)
     })?;
-    if critic.selected.is_some() {
-        let mut reasons = Vec::new();
-        if critic.controls.depth == crate::headless::CriticDepth::Context {
-            reasons.push("Context review is not available yet. Use --critic-depth diff.");
-        }
-        if models.sidekick.is_some() {
-            reasons.push("Delegated review is not available yet. Use --no-delegate.");
-        }
-        if !reasons.is_empty() {
-            show_roles(
-                &role_lines(&models, Some(&critic), paths, &selection, &scanner),
-                print,
-            );
-            return Err(stop(reasons.join(" ")));
-        }
+    if critic.selected.is_some() && critic.controls.depth == crate::headless::CriticDepth::Context {
+        show_roles(
+            &role_lines(&models, Some(&critic), paths, &selection, &scanner),
+            print,
+        );
+        return Err(stop(
+            "Context review is not available yet. Use --critic-depth diff.".into(),
+        ));
     }
     // Resolve the two effort requests separately. Provider builders apply each model's clamp.
     let (profile, level_name) = run_profile(
@@ -1690,6 +1683,23 @@ async fn assemble(
         );
     }
     let attribution = settings.attribution();
+    let critic_client = if let Some(model) = critic.model() {
+        Some(Arc::new(fusor_agent::critic::Client {
+            provider: providers
+                .get(model.provider)
+                .map_err(|e| stop(e.to_string()))?,
+            model: model.clone(),
+            ignore: fusorignore.clone(),
+            context_percent: critic.controls.context_percent,
+            limits: fusor_protocol::critic::Limits {
+                timeout_seconds: critic.controls.timeout.as_secs(),
+                reply: critic.controls.reply,
+                max_tokens: None,
+            },
+        }))
+    } else {
+        None
+    };
     let mut delegation = match sidekick {
         _ if !loaded => Delegation::off("this folder's files are not loaded", None),
         Some(sidekick) => {
@@ -1724,6 +1734,9 @@ async fn assemble(
                 fusorignore: fusorignore.clone(),
                 resume,
                 recorded_critic: recorded_critic.clone(),
+                critic: critic_client
+                    .clone()
+                    .map(|c| (c, critic.controls.rounds, state)),
                 accepted: accepted.clone(),
             };
             let mut limits = level.apply(run_limits(&launch.env));
@@ -1904,22 +1917,9 @@ async fn assemble(
         first_run::Folder::Without => None,
     };
     let lead_session = critic::snapshots::bind(lead_session, paths, state, &critic);
-    let lead_session = if let Some(model) = critic.model() {
-        lead_session.with_critic(fusor_agent::critic::Client {
-            provider: providers
-                .get(model.provider)
-                .map_err(|e| stop(e.to_string()))?,
-            model: model.clone(),
-            ignore: fusorignore,
-            context_percent: critic.controls.context_percent,
-            limits: fusor_protocol::critic::Limits {
-                timeout_seconds: critic.controls.timeout.as_secs(),
-                reply: critic.controls.reply,
-                max_tokens: None,
-            },
-        })
-    } else {
-        lead_session
+    let lead_session = match critic_client {
+        Some(client) => lead_session.with_critic(client),
+        None => lead_session,
     };
     let lead_session = match critic.event(paths, &scanner) {
         Some(event) => lead_session.with_critic_choice(event),

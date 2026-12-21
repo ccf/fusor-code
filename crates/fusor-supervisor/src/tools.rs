@@ -42,6 +42,17 @@ pub(crate) fn lead_tools(sup: &Arc<Supervisor>) -> Vec<Box<dyn Tool>> {
     ]
 }
 
+fn task_schema(sup: &Supervisor) -> Value {
+    let mut schema = brief_schema();
+    if sup.critic.is_none()
+        && let Some(fields) = schema["properties"].as_object_mut()
+    {
+        // Preserve every other field's position in the cached prefix.
+        fields.shift_remove("skip_critic");
+    }
+    schema
+}
+
 /// The input's fields, refusing unknown ones and a missing or unknown `action`.
 fn fields<'a>(
     tool: &str,
@@ -338,7 +349,7 @@ impl Tool for DelegateTool {
                 "properties": {
                     "action": {"type": "string", "enum": DELEGATE_ACTIONS},
                     "step": id_schema("s", "start: the plan step"),
-                    "brief": brief_schema(),
+                    "brief": task_schema(&self.0),
                     "private": {"type":"boolean","description":"For a query about a proposed change, use the private integration tip. Other queries scout live."},
                     "task": id_schema("t", "status, cancel: the task"),
                     "reason": {
@@ -546,8 +557,8 @@ impl Tool for TaskReviewTool {
                     "task": id_schema("t", "the task"),
                     "hints": {"type": "array", "items": {"type": "string"}, "description": "reject: what to fix"},
                     "text": {"type": "string", "description": "answer: the answer"},
-                    "brief": brief_schema(),
-                    "briefs": {"type": "array", "items": brief_schema(), "description": "split: the new briefs"},
+                    "brief": task_schema(&self.0),
+                    "briefs": {"type": "array", "items": task_schema(&self.0), "description": "split: the new briefs"},
                     "reason": {"type": "string", "description": "override_gate: why"}
                 },
                 "required": ["action", "task"],
@@ -566,6 +577,26 @@ impl Tool for TaskReviewTool {
 impl TaskReviewTool {
     async fn run(&self, input: &Value) -> Result<ToolOutput, ToolOutput> {
         let sup = &self.0;
+        if input["action"] == "fixed"
+            && let Some(critic) = &sup.critic
+        {
+            let (_, m) = fields("TaskReview", input, &["fixed"], &["task", "findings"])?;
+            let id = task_id("TaskReview", need_str("TaskReview", "fixed", m, "task")?)?;
+            let findings: Vec<usize> =
+                serde_json::from_value(need("TaskReview", "fixed", m, "findings")?.clone())
+                    .map_err(|_| ToolOutput::error("Invalid finding numbers."))?;
+            if sup.task_state(id) == Some(TaskState::Takeover)
+                && let Some(request) = critic
+                    .rounds
+                    .delivered(fusor_protocol::critic::Work::Task(id))
+                && critic.rounds.fixed(request, &findings).unwrap_or(false)
+            {
+                return Ok(ToolOutput::ok("Fixes recorded."));
+            }
+            return Err(ToolOutput::error(
+                "Review is closed or the finding numbers are invalid.",
+            ));
+        }
         let actions: Vec<&str> = REVIEW_ACTIONS.iter().map(|(n, _)| *n).collect();
         let (action, m) = fields(
             "TaskReview",
@@ -639,7 +670,14 @@ impl TaskReviewTool {
             Ok((text, enveloped)) => {
                 let mut out = ToolOutput::ok(text);
                 if enveloped {
-                    out.untrusted = Some("paths".into());
+                    out.untrusted = Some(
+                        if action == "finish_takeover" {
+                            "critic-feedback"
+                        } else {
+                            "paths"
+                        }
+                        .into(),
+                    );
                 }
                 Ok(out)
             }

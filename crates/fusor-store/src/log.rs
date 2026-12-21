@@ -99,8 +99,13 @@ impl SessionStore {
     /// Offset immediately after the last committed record. A resumed
     /// stream starts here, even when the next append repairs a torn line.
     pub fn log_end(&self, id: &SessionId) -> Result<u64, StoreError> {
-        jsonl::read_from::<LogRecord>(&self.log_path(id), &self.session_dir(id), 0)
-            .map(|(_, offset)| offset)
+        self.read_log_with_end(id).map(|(_, offset)| offset)
+    }
+
+    /// Capture the exact stream boundary in the same read as the records
+    /// used for recovery, before any recovery writes repair a torn tail.
+    pub fn read_log_with_end(&self, id: &SessionId) -> Result<(Vec<LogRecord>, u64), StoreError> {
+        jsonl::read_from(&self.log_path(id), &self.session_dir(id), 0)
     }
 
     /// Reads the session's log. A torn final line is dropped; any other bad line is an error.

@@ -2851,14 +2851,17 @@ fn a_carried_lead_effort_never_reaches_the_sidekick() {
     );
 }
 
-#[test]
-fn trusted_astra_with_a_sidekick_discloses_all_roles_without_a_request() {
+fn trusted_critic() -> Env {
     let env = fix_repo();
+    env.permissions(&[&format!("Bash({CHECK})")], &[]);
     let dir = env.repo_path().join(".fusor");
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("settings.json"), r#"{"critic":{"model":"astra"}}"#).unwrap();
-    let out = env
-        .fusor()
+    env
+}
+
+fn reviewed_edit(env: &Env, extra: &[&str]) -> Output {
+    env.fusor()
         .env("OPENAI_API_KEY", common::OPENAI_TEST_KEY)
         .args([
             "-p",
@@ -2868,20 +2871,247 @@ fn trusted_astra_with_a_sidekick_discloses_all_roles_without_a_request() {
             "opus",
             "--sidekick-model",
             "haiku",
-            "--critic-depth",
-            "diff",
+            "--land",
+            "in-place",
         ])
+        .args(extra)
         .output()
-        .unwrap();
-    let err = stderr(&out);
-    assert!(err.contains("fusor: Lead      Opus 5.5       --model               Anthropic API key
+        .unwrap()
+}
+
+const REVIEW_ROLES: &str = "fusor: Lead      Opus 5.5       --model               Anthropic API key
 fusor: Sidekick  Haiku 5.5      --sidekick-model      Anthropic API key
 fusor: Critic    GPT-6.3 Astra  .fusor/settings.json  OpenAI API key
-fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)"),"{err}");
-    assert!(err.contains("Delegated review is not available yet. Use --no-delegate."));
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty() && env.sessions().is_empty());
-    assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+fusor: sending code to anthropic (lead claude-opus-5-5, sidekick claude-haiku-5-5), openai (critic gpt-6.3-astra from .fusor/settings.json, API key)";
+
+#[test]
+fn trusted_astra_with_a_sidekick_still_refuses_context_before_any_request() {
+    let env = trusted_critic();
+    for flags in [&[][..], &["--critic-depth", "context"]] {
+        let out = reviewed_edit(&env, flags);
+        let err = stderr(&out);
+        assert!(err.contains(REVIEW_ROLES), "{err}");
+        assert!(err.contains("Context review is not available yet. Use --critic-depth diff."));
+        assert!(!err.contains("Delegated review is not available"));
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty() && env.sessions().is_empty());
+        assert!(env.requests().is_empty() && env.openai_requests().is_empty());
+    }
+}
+
+#[test]
+fn p_delivers_delegated_advice_before_explicit_acceptance_and_prints_one_answer() {
+    check_delegated_advice(trusted_critic(), "text");
+    let env = trusted_critic();
+    fs::remove_dir_all(env.repo_path().join(".git")).unwrap();
+    check_delegated_advice(env, "json");
+}
+
+fn check_delegated_advice(env: Env, format: &str) {
+    let mut lead = lead_delegates(&brief(&["a.txt"], &[CHECK], false));
+    lead.insert(
+        4,
+        tool_call(
+            "skip",
+            "TaskReview",
+            json!({"action":"skip_critic"}),
+            cheap(),
+        )
+        .into(),
+    );
+    env.script(vec![
+        (LEAD, lead),
+        (SIDEKICK, sidekick(&[("a.txt", "fixed\n")], &[])),
+    ]);
+    let finding = r#"{"findings":[{"path":"a.txt","line":1,"severity":"major","problem":"Check the replacement."}]}"#;
+    env.script_openai(vec![
+        common::openai_end_turn(finding, openai_usage(5000, 0, 0, 0)).into(),
+    ]);
+    let out = reviewed_edit(&env, &["--critic-depth", "diff", "--output-format", format]);
+    assert!(out.status.success(), "{}", trace(&env, &out));
+    if format == "text" {
+        assert_eq!(out.stdout, b"done\n");
+    } else {
+        let output = json_out(&out.stdout);
+        assert_eq!(output["result"], "done");
+        let critic = &output["fusor"]["critic"];
+        assert_eq!(critic["attempts"], 1);
+        assert_eq!(critic["findings"], 1);
+        assert_eq!(critic["cost_usd"], "0.04");
+    }
+    let err = stderr(&out);
+    let notice = "fusor: t1 · Critic found 1 major issue. The lead will check it.";
+    assert_eq!(err.matches(notice).count(), 1, "{err}");
+    assert!(err.find(REVIEW_ROLES).unwrap() < err.find(notice).unwrap());
+    assert!(
+        err.contains("The lead skipped critic review for this request."),
+        "{err}"
+    );
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    let requests = env.openai_requests();
+    assert_eq!(requests.len(), 1);
+    let request = body(&requests[0]);
+    assert_eq!(request["model"], "gpt-6.3-astra");
+    let input = request["input"].to_string();
+    assert!(
+        input.contains("make the change") && input.contains("+fixed"),
+        "{input}"
+    );
+    assert!(!input.contains(PROMPT) && !input.contains(CHECK));
+    let requests = env.requests_for(LEAD);
+    assert_eq!(
+        tool_names(&requests[0])
+            .iter()
+            .filter(|t| *t == "TaskReview")
+            .count(),
+        1
+    );
+    let advice = requests[3]["messages"].to_string();
+    assert!(
+        advice.contains("critic-feedback") && advice.contains("Check the replacement."),
+        "{advice}"
+    );
+    for id in ["a1", "skip"] {
+        assert!(
+            tool_results(&env)
+                .iter()
+                .any(|(tool, err, _)| tool == id && !err)
+        );
+    }
+    let log = read_log(&env.lead_dir());
+    assert_eq!(events(&log, "critic_requested").len(), 1);
+    assert_eq!(
+        events(&log, "history_message")
+            .iter()
+            .filter(|e| e["review"].is_u64())
+            .count(),
+        1
+    );
+    assert_eq!(
+        events(&log, "reply_released")
+            .iter()
+            .filter(|e| e["progress"] != true)
+            .count(),
+        1
+    );
+    assert_eq!(entries(&journal(&env), "landed").len(), 1);
+}
+
+#[test]
+fn p_returns_takeover_advice_before_gates_and_lands_only_after_the_lead_finishes_again() {
+    let env = trusted_critic();
+    // The sidekick has edited the file but cannot decide whether to keep it.
+    // Its blocked report leaves the task's critic round for the takeover.
+    let mut worker = sidekick(&[("a.txt", "fixed\n")], &[]);
+    *worker.last_mut().unwrap() = tool_call(
+        "blocked",
+        "Report",
+        json!({
+            "claimed_status": "blocked", "findings": [],
+            "open_questions": ["Keep the edit?"], "notes": "ask the lead"
+        }),
+        cheap(),
+    )
+    .into();
+    let review = |id: &str, action: &str| {
+        tool_call(
+            id,
+            "TaskReview",
+            json!({"action":action,"task":"t1"}),
+            cheap(),
+        )
+        .into()
+    };
+    let lead = vec![
+        plan_add("plan", "repair the file"),
+        delegate("start", "s1", &brief(&["a.txt"], &[CHECK], false)),
+        end("waiting"),
+        review("take", "take_over"),
+        review("preview", "finish_takeover"),
+        review("finish", "finish_takeover"),
+        end("The edit is correct."),
+    ];
+    env.script(vec![(LEAD, lead), (SIDEKICK, worker)]);
+    let finding = r#"{"findings":[{"path":"a.txt","line":1,"severity":"minor","problem":"Check the wording."}]}"#;
+    env.script_openai(vec![
+        common::openai_end_turn(finding, openai_usage(5000, 0, 0, 0)).into(),
+    ]);
+    let out = reviewed_edit(&env, &["--critic-depth", "diff"]);
+    assert!(out.status.success(), "{}", trace(&env, &out));
+    assert_eq!(out.stdout, b"The edit is correct.\n");
+    let requests = env.openai_requests();
+    assert_eq!(requests.len(), 1);
+    let input = body(&requests[0])["input"].to_string();
+    assert!(
+        input.contains("make the change") && input.contains("+fixed"),
+        "{input}"
+    );
+    assert!(!input.contains("Keep the edit?") && !input.contains(PROMPT));
+    let results = tool_results(&env);
+    let result = |id: &str| {
+        results
+            .iter()
+            .find(|(tool, error, _)| tool == id && !error)
+            .unwrap_or_else(|| panic!("missing {id}: {results:?}"))
+            .2
+            .as_str()
+    };
+    assert!(result("preview").contains("critic-feedback"));
+    assert!(result("preview").contains("Check the wording."));
+    assert!(!result("preview").contains("takeover_gates"));
+    assert!(result("finish").contains("takeover_gates"));
+    let j = journal(&env);
+    let first_gate = j.iter().position(|e| e["type"] == "gate_run").unwrap();
+    let reviews = entries(&j[..first_gate], "takeover_review");
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[0]["paused"], true);
+    assert_eq!(reviews[1]["paused"], false);
+    assert_eq!(moves_to(&j, 1, "takeover_gates").len(), 1);
+    assert_eq!(entries(&j, "landed").len(), 1);
+    assert_eq!(user_file(&env, "a.txt").as_deref(), Some("fixed\n"));
+    let log = read_log(&env.lead_dir());
+    let calls = events(&log, "critic_requested");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["work"], json!({"task":"t1"}));
+    assert_eq!(calls[0]["round"], 1);
+    let deliveries: Vec<_> = events(&log, "history_message")
+        .into_iter()
+        .filter(|e| e["review"].is_u64())
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert!(
+        deliveries[0]["message"]
+            .to_string()
+            .contains("Check the wording.")
+    );
+}
+
+#[test]
+fn a_clean_or_skipped_critic_never_checks_or_accepts_a_result_for_the_lead() {
+    for skip in [false, true] {
+        let env = trusted_critic();
+        let mut b = brief(&["a.txt"], &[CHECK], false);
+        b["skip_critic"] = json!(skip);
+        let mut lead = lead_delegates(&b);
+        lead.remove(3); // Leave the result for a person, even after the reminder.
+        let worker = sidekick(&[("a.txt", "fixed\n")], &[]);
+        let turns = worker.len();
+        env.script(vec![(LEAD, lead), (SIDEKICK, worker)]);
+        env.script_openai(vec![
+            common::openai_end_turn(r#"{"findings":[]}"#, openai_usage(10, 0, 0, 0)).into(),
+        ]);
+        let out = reviewed_edit(&env, &["--critic-depth", "diff"]);
+        assert_eq!(out.status.code(), Some(7), "{}", trace(&env, &out));
+        assert_eq!(env.openai_requests().len(), usize::from(!skip));
+        let clean = "fusor: t1 · Critic found no issues. Waiting for the lead’s review.";
+        assert_eq!(stderr(&out).matches(clean).count(), usize::from(!skip));
+        assert_eq!(env.requests_for(SIDEKICK).len(), turns, "no result check");
+        let j = journal(&env);
+        assert_eq!(moves_to(&j, 1, "parked").len(), 1);
+        assert!(moves_to(&j, 1, "merge_queue").is_empty());
+        assert!(entries(&j, "merged").is_empty());
+        assert_eq!(user_file(&env, "a.txt").as_deref(), Some("broken\n"));
+    }
 }
 
 #[test]

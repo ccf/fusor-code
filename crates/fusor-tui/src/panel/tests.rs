@@ -1146,6 +1146,7 @@ pub(crate) fn brief(kind: TaskKind, goal: &str, acceptance: &[&str]) -> TaskBrie
             })
             .collect(),
         may_edit_tests: false,
+        skip_critic: false,
         capabilities: Capabilities::default(),
         budget: Budget {
             usd_cents: 100,

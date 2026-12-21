@@ -275,11 +275,57 @@ impl CreatedSession {
     }
 
     /// Attach the checked review client to a lead with request snapshots.
-    pub fn with_critic(mut self, client: crate::critic::Client) -> Self {
+    pub fn with_critic(mut self, client: impl Into<Arc<crate::critic::Client>>) -> Self {
         if self.snapshots.is_some() {
-            self.critic = Some(Arc::new(client));
+            self.critic = Some(client.into());
         }
         self
+    }
+
+    /// Use the model selected for this run, which can differ from the
+    /// session's original model. Supervisor startup shares the same lock.
+    pub fn set_resume_model(&self, model: &ModelRef) {
+        guard(&self.reviews).lead = Some(model.clone());
+    }
+
+    /// Record count and byte offset before the supervisor opened this run.
+    /// Chat replays only earlier records. A stream includes the recovery writes.
+    pub fn preloaded_log_start(&self) -> Option<(usize, u64)> {
+        guard(&self.reviews).preloaded_start()
+    }
+
+    /// Restore claims before a supervisor restarts tasks. The conversation
+    /// itself is restored later, using this same live lock and book.
+    pub fn task_critic(
+        &self,
+        store: Arc<SessionStore>,
+        nonces: Arc<Nonces>,
+        resuming: bool,
+    ) -> Result<Option<crate::critic::TaskCritic>, StoreError> {
+        if resuming {
+            guard(&self.reviews).preload(
+                &store,
+                &self.lock,
+                &self.meta.model,
+                self.critic.is_some(),
+            )?;
+        }
+        let Some(client) = &self.critic else {
+            return Ok(None);
+        };
+        let rounds = Arc::new(crate::critic::Rounds::new(
+            store,
+            self.lock.clone(),
+            self.reviews.clone(),
+            self.meta.role,
+            nonces,
+            vec![],
+        ));
+        Ok(Some(crate::critic::TaskCritic {
+            client: client.clone(),
+            rounds,
+            allowance: self.rounds,
+        }))
     }
 
     /// Log the resolved choice immediately after opening the lead log.
@@ -854,7 +900,9 @@ impl Session {
         let (resumed, mut replay) = (resumed.is_some(), resumed.unwrap_or_default());
         let interrupted = {
             let mut book = guard(&reviews);
-            deps.store.append(&lock, &start)?;
+            if !resumed || book.preloaded_start().is_none() {
+                deps.store.append(&lock, &start)?;
+            }
             let interrupted = if resumed {
                 book.resume(std::mem::take(&mut replay.reviews), &deps.store, &lock)?
             } else {
@@ -871,7 +919,11 @@ impl Session {
             .unwrap_or_else(|| lead_system_prompt(&deps.instructions, cfg.delegation));
         let mut specs = deps.tools.specs();
         if critic.is_some() {
-            specs.push(crate::prompt::review_tool(rounds));
+            if let Some(tool) = specs.iter_mut().find(|s| s.name == "TaskReview") {
+                crate::prompt::extend_review_tool(tool, rounds);
+            } else {
+                specs.push(crate::prompt::review_tool(rounds));
+            }
         }
         if let Some(skills) = &skills {
             skills.append_prefix(&mut system, &mut specs);
@@ -1285,6 +1337,9 @@ impl Session {
         undone: Option<ErrorClass>,
     ) -> Result<(), StoreError> {
         let from = std::mem::replace(&mut self.cfg.model, request.model);
+        if self.critic.is_some() {
+            self.reviews.set_lead(&self.cfg.model);
+        }
         self.background.destination += 1;
         let old_provider = self.switch_provider(request.provider);
         self.discard_stale()?;
@@ -1329,7 +1384,7 @@ impl Session {
     /// This session's own spend so far in USD: the sum of every billed attempt's cost. Its
     /// meter may also count spend charged below it.
     pub fn spend_usd(&self) -> Decimal {
-        self.spend
+        self.spend + self.reviews.spent()
     }
 
     /// Runs `prompt` until the model ends its turn or a limit, error or `cancel` stops it.
@@ -1455,6 +1510,7 @@ impl Session {
                     &mut self.ctx,
                     &self.store,
                     &self.lock,
+                    self.inbox.as_deref(),
                     self.critic.as_ref().map(|c| c.deadline()),
                 )
                 .await
@@ -1898,7 +1954,7 @@ impl Session {
                     } else if let Some(changes) = &mut self.changes {
                         let policy = self.overlay.apply(&self.policy, self.task);
                         let warn = changes
-                            .propose(&self.ctx, policy, None, |_| ())
+                            .propose(&self.ctx, policy, self.inbox.as_deref(), None, |_| ())
                             .await
                             .is_some_and(|(warn, ())| warn);
                         if self.turn.is_cancelled() {
@@ -2068,17 +2124,32 @@ impl Session {
             None => cancel.child_token(),
         };
         self.ctx.cancel = self.turn.clone();
+        if self.critic.is_some() {
+            self.reviews.set_turn(self.turn.clone());
+            self.reviews.set_lead(&self.cfg.model);
+        }
     }
 
     /// Adds `events` to the next user message, after its tool results.
     fn queue_events(&mut self, events: Vec<LeadEvent>) {
+        for event in &events {
+            if let Some(line) = &event.critic_notice {
+                self.show(LiveEvent::CriticNotice(line.clone()));
+                self.show(LiveEvent::SpendChanged);
+            }
+        }
         self.events.extend(events);
     }
 
     /// Sends the next user message to history, if it has anything, then the pending system
     /// messages. Called only as a request is built, so queued events are delivered.
     fn flush(&mut self) -> Result<(), StoreError> {
-        self.flush_with_review(None)
+        let deliveries: Vec<_> = self.events.iter().filter_map(|e| e.review).collect();
+        self.flush_with_review(None)?;
+        for id in deliveries {
+            self.reviews.sent(id);
+        }
+        Ok(())
     }
 
     fn flush_with_review(&mut self, review: Option<u64>) -> Result<(), StoreError> {
@@ -2088,7 +2159,17 @@ impl Session {
         // carries any envelope it needs. Only a human message goes unredacted.
         let mut typed = Vec::new();
         let mut human = Vec::new();
-        for ev in self.events.drain(..) {
+        let mut review = review;
+        for ev in std::mem::take(&mut self.events) {
+            if let Some(id) = ev.review {
+                // One history entry per delivery marker, even if two tasks
+                // reached the same safe point. Send them in the same request.
+                if review.is_some() {
+                    self.push_answers_with_review(std::mem::take(&mut content), &typed, review)?;
+                    typed.clear();
+                }
+                review = Some(id);
+            }
             if ev.human {
                 typed.push(content.len());
                 human.push(ev.text.clone());
@@ -2492,7 +2573,11 @@ impl Session {
             };
             return Ok(Some(self.finish_tool(name, out, false)?));
         }
-        if name == "TaskReview" && self.critic.is_some() {
+        if name == "TaskReview"
+            && self.critic.is_some()
+            && input.get("task").is_none()
+            && matches!(input["action"].as_str(), Some("skip_critic" | "fixed"))
+        {
             let out = self.review_action(input);
             return Ok(Some(self.finish_tool(name, out, false)?));
         }
@@ -2536,10 +2621,31 @@ impl Session {
             self.ctx
                 .record_bash(self.overlay.apply(&self.policy, self.task));
         }
-        let out = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            out = tool.call(input.clone(), &self.ctx) => Some(out),
+        let takeover =
+            self.critic.is_some() && name == "TaskReview" && input["action"] == "finish_takeover";
+        let out = if takeover {
+            // The runner must settle a cancelled attempt, including any
+            // terminal usage ready in the same poll, before we drop it.
+            let out = tool.call(input.clone(), &self.ctx).await;
+            let event = self.reviews.take_action();
+            if cancel.is_cancelled() {
+                if let Some(seq) = event.and_then(|e| e.review) {
+                    self.reviews.discard_feedback(seq);
+                }
+                self.held_answer = None;
+                None
+            } else {
+                if let Some(event) = event {
+                    self.queue_events(vec![event]);
+                }
+                Some(out)
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => None,
+                out = tool.call(input.clone(), &self.ctx) => Some(out),
+            }
         };
         let recorded = self.ctx.take_bash();
         let Some(out) = out else { return Ok(None) };

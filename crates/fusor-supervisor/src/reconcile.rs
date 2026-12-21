@@ -358,7 +358,8 @@ pub(crate) async fn retired_copies<'a>(
                     pending.insert(*task, (base.clone(), None));
                 }
             }
-            JournalEntry::TaskResult { task, result } => {
+            JournalEntry::CriticPending { task, result, .. }
+            | JournalEntry::TaskResult { task, result } => {
                 if let Some((_, head)) = pending.get_mut(task) {
                     head.clone_from(&result.head_sha);
                 }

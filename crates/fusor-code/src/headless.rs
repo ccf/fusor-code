@@ -559,7 +559,7 @@ pub(crate) struct CriticArgs<const GLOBAL: bool = false> {
     /// Choose a critic by alias, provider:model, auto or none (default).
     #[arg(long, global = GLOBAL, value_name = "ID")]
     critic_model: Option<String>,
-    /// Use diff for a solo review of the goal and redacted diff. The default context depth is not available yet.
+    /// Use diff to review the goal and redacted diff. The default context depth is not available yet.
     #[arg(long, global = GLOBAL, value_enum)]
     critic_depth: Option<CriticDepth>,
     /// Seconds per round, including any retry.
@@ -969,6 +969,8 @@ pub(crate) struct DelegationIn {
     pub(crate) resume: Option<SessionId>,
     /// The session choice whose access launch checked before recovery.
     pub(crate) recorded_critic: Option<String>,
+    /// Bind the same checked client before restoring any task driver.
+    pub(crate) critic: Option<(Arc<fusor_agent::critic::Client>, u8, TrustState)>,
     /// The rules the launch holds the folder to, for the guard's line and to mark the
     /// session started. `None` where `LoadOptions.accepted` is.
     pub(crate) accepted: Option<Arc<first_run::Accepted>>,
@@ -1115,6 +1117,7 @@ pub(crate) async fn start_delegation(
                 &d.meter,
                 d.recorded_critic.as_deref(),
             )?;
+            lead.set_resume_model(&d.meta.model);
             if let Some(error) = reconciled.session_error(&id.to_string()) {
                 return Ok(Delegation {
                     reconciled: Some(reconciled),
@@ -1181,6 +1184,13 @@ pub(crate) async fn start_delegation(
     limits.session_ceiling_cents = d
         .budget
         .and_then(|b| (b * Decimal::ONE_HUNDRED).floor().to_u32());
+    let lead = match &d.critic {
+        Some((client, rounds, trust)) => lead
+            .with_snapshots(d.paths.clone(), *trust, true)
+            .with_critic_rounds(*rounds)
+            .with_critic(client.clone()),
+        None => lead,
+    };
     let deps = SupervisorDeps {
         store: d.store.clone(),
         lead: lead.clone(),
@@ -1399,7 +1409,11 @@ pub(crate) async fn drive(launch: Launch, format: OutputFormat) -> u8 {
     let offsets = if resumed && let Some(created) = &deps.session {
         let offsets = || -> Result<_, StoreError> {
             let id = created.id();
-            let log = if stream { store.log_end(id)? } else { 0 };
+            let log = match (stream, created.preloaded_log_start()) {
+                (false, _) => 0,
+                (true, Some((_, offset))) => offset,
+                (true, None) => store.log_end(id)?,
+            };
             let journal = if sup.is_some() {
                 store.read_journal_from(id, 0)?.1
             } else {
@@ -2891,6 +2905,7 @@ mod tests {
                 ),
                 resume: None,
                 recorded_critic: None,
+                critic: None,
                 accepted: None,
             }
         }

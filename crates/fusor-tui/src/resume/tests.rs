@@ -395,6 +395,47 @@ async fn resume_says_when_the_conversation_goes_back_to_another_destination() {
 }
 
 #[tokio::test]
+async fn a_preloaded_critic_does_not_hide_the_previous_lead_destination() {
+    use fusor_config::{ConfigPaths, StdFs, TrustState};
+    use fusor_git::fusorignore::SessionIgnore;
+
+    let e = env();
+    let id = one_exchange(&e, "done").await;
+    let lock = e.store.lock_session(&id).unwrap().unwrap();
+    e.store
+        .append(&lock, &switch(AgentRole::Lead, LUNA))
+        .unwrap();
+    drop(lock);
+
+    let mut l = resumed(&e, &id, Arc::default(), None);
+    let vars = [("HOME".to_owned(), e.base.join("home").display().to_string())].into();
+    let paths = ConfigPaths::from_env(&vars, &e.root, &StdFs::new(&vars));
+    let ignore = SessionIgnore::load(&e.root, &paths.fusor_dir, None, None).unwrap();
+    let created = l
+        .deps
+        .session
+        .take()
+        .unwrap()
+        .with_snapshots(paths, TrustState::Trusted, true)
+        .with_critic(fusor_agent::critic::Client {
+            provider: Arc::new(FakeProvider::default().with_id(ProviderId::OpenAi)),
+            model: fusor_provider::models::parse_model_ref(LUNA, &|_| None).unwrap(),
+            ignore: Arc::new(ignore),
+            context_percent: 75,
+            limits: Default::default(),
+        });
+    created
+        .task_critic(e.store.clone(), Arc::default(), true)
+        .unwrap();
+    l.deps.session = Some(created);
+    let mut c = crate::tests::chat_sized(l, 240, 30);
+    c.draw().unwrap();
+    let screen = c.committed().join("\n");
+    assert_eq!(screen.matches(MOVED).count(), 1, "{screen}");
+    c.quit().await;
+}
+
+#[tokio::test]
 async fn resume_shows_the_changed_working_directory() {
     let e = env();
     let id = one_exchange(&e, "done").await;

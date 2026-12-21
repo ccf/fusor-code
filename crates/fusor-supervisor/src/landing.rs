@@ -3663,6 +3663,41 @@ impl Supervisor {
         &self.landings
     }
 
+    pub(crate) fn landed_through(&self) -> Option<fusor_agent::changes::LandingMark> {
+        lock_recs(&self.landings.recs)
+            .iter()
+            .rfind(|r| !r.landed.is_empty())
+            .map(|r| (r.id, r.landed.len()))
+    }
+
+    /// The same writes as landed_sync, including the part of a held
+    /// landing that reached the live folder. Use the journal-backed records
+    /// so a resume, retry or revert doesn't turn intent into a write. Each
+    /// merge has already passed lead review, even on a critic skip. A Final
+    /// runs only after the lead's own review.
+    pub(crate) fn reviewed_landings(
+        &self,
+        after: Option<fusor_agent::changes::LandingMark>,
+    ) -> Vec<fusor_agent::changes::ReviewedLanding> {
+        lock_recs(&self.landings.recs)
+            .iter()
+            .filter(|r| {
+                matches!(r.kind, LandingKind::Merge { .. })
+                    && !r.landed.is_empty()
+                    && matches!(r.state, LandingState::Landed | LandingState::Held(_))
+                    && after.is_none_or(|mark| (r.id, r.landed.len()) > mark)
+            })
+            .map(|r| {
+                let start = after.filter(|(id, _)| *id == r.id).map_or(0, |(_, n)| n);
+                fusor_agent::changes::ReviewedLanding {
+                    base: r.base.clone(),
+                    head: r.theirs.clone(),
+                    written: r.landed[start..].to_vec(),
+                }
+            })
+            .collect()
+    }
+
     /// Enqueues the `-p` run's one `Final` landing of the integration tip, over every merge
     /// no landing covers yet (Ruling 34; Task 19 calls it once nothing is runnable). It runs
     /// at the lead's next safe point or wait, or through [`Landings::run_pending`].
@@ -4467,6 +4502,7 @@ fn empty_brief() -> TaskBrief {
         constraints: Vec::new(),
         acceptance: Vec::new(),
         may_edit_tests: false,
+        skip_critic: false,
         capabilities: Default::default(),
         budget: fusor_protocol::task::Budget {
             usd_cents: 0,

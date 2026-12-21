@@ -8,10 +8,11 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use common::sup::*;
-use fusor_agent::TurnOutcome;
+use fusor_agent::{HeldProvider, TurnOutcome};
+use fusor_protocol::critic::{Depth, Work};
 use fusor_protocol::journal::JournalEntry;
-use fusor_protocol::task::{CheckOutcome, Status, TaskId, TaskState};
-use fusor_protocol::{ContentBlock, Role, StopReason, Usage};
+use fusor_protocol::task::{CheckOutcome, Status, TaskId, TaskKind, TaskState};
+use fusor_protocol::{ContentBlock, LogEvent, ProviderId, Role, StopReason, Usage};
 use fusor_supervisor::{Limits, QUOTES_A_NONCE};
 use fusor_tools::envelope::Nonces;
 use rust_decimal::Decimal;
@@ -99,6 +100,500 @@ fn flaky_command(h: &H) -> String {
         "if [ -e {0} ]; then rm {0}; else touch {0}; exit 1; fi",
         f.display()
     )
+}
+
+// ---- critic review of delegated edits ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_review_after_esc_does_not_inherit_the_interrupted_turn() {
+    let critic = critic_provider(&[DONE_ISSUE]);
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        lead: vec![end("interrupted")],
+        ..Opts::default()
+    })
+    .await;
+    let interrupt = Arc::new(fusor_agent::TurnInterrupt::new());
+    let mut deps = h.lead_deps(None);
+    deps.interrupt = Some(interrupt.clone());
+    let mut lead = fusor_agent::Session::new(deps, lead_cfg()).unwrap();
+    h.router.before("lead", 1, move || interrupt.fire());
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let wait = release.clone();
+    h.sup
+        .set_before_capture(Box::new(move |_| Box::pin(wait.clone().notified_owned())));
+    h.router.sidekick("t1", writes_done("saved work"));
+    let step = h.add_step("write done.txt").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    h.until_state_within(1, TaskState::Gates, 60).await;
+    assert_eq!(
+        lead.run(
+            "check progress".into(),
+            tokio_util::sync::CancellationToken::new()
+        )
+        .await,
+        TurnOutcome::Interrupted
+    );
+    // No new lead turn has armed a fresh token. The task is still live.
+    release.notify_one();
+    let event = one_event(&h).await;
+    assert!(
+        event.contains("1=pass") && event.contains("+done"),
+        "{event}"
+    );
+    assert_eq!(critic.requests().len(), 1, "{event}");
+    assert!(event.contains("Missing timestamp"), "{event}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_review_timeout_drops_the_stream_and_delivers_the_packet() {
+    let held =
+        Arc::new(HeldProvider::indexed(vec![end(DONE_ISSUE)], vec![]).with_id(ProviderId::OpenAi));
+    let h = H::new(Opts {
+        critic: Some(held.clone()),
+        critic_limits: fusor_protocol::critic::Limits {
+            timeout_seconds: 3,
+            ..Default::default()
+        },
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("check the receipt"));
+    let step = h.add_step("write done.txt").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    until("the critic request", || !held.requests().is_empty()).await;
+    let event = one_event(&h).await;
+    assert!(
+        event.contains("1=pass") && event.contains("+done") && event.contains("timed out"),
+        "{event}"
+    );
+    assert!(!event.contains("Missing timestamp"));
+    tokio::time::timeout(Duration::from_secs(5), held.wait_dropped(0))
+        .await
+        .unwrap();
+    assert_eq!(held.requests().len(), 1);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+    let log = h.repo.store.read_log(h.lead.id()).unwrap();
+    let receipts: Vec<_> = fusor_agent::critic_receipts(&log).collect();
+    assert_eq!(receipts.len(), 1);
+    assert!(matches!(
+        &receipts[0].event,
+        LogEvent::CriticFinished {
+            outcome: fusor_protocol::critic::Outcome::Failure(reason),
+            closed: true,
+            ..
+        } if reason == "timed out"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegated_review_skips_the_send_if_the_session_budget_is_spent_after_gates() {
+    let critic = critic_provider(&[DONE_ISSUE]);
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        session_budget: Some(Decimal::ONE),
+        ..Opts::default()
+    })
+    .await;
+    let meter = h.meter.clone();
+    h.sup.set_before_delivery(Box::new(move |_| {
+        meter.charge(Decimal::ONE - meter.spent());
+        Box::pin(async {})
+    }));
+    h.router.sidekick("t1", writes_done("ready"));
+    let step = h.add_step("write done.txt").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    let event = one_event(&h).await;
+    assert!(
+        event.contains("1=pass") && event.contains("+done") && event.contains("budget"),
+        "{event}"
+    );
+    assert!(critic.requests().is_empty());
+    assert_eq!(h.meter.spent(), Decimal::ONE);
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+    let log = h.repo.store.read_log(h.lead.id()).unwrap();
+    assert!(log.iter().any(|r| matches!(
+        &r.event,
+        LogEvent::CriticSkipped {
+            work: Work::Task(TaskId(1)), reason
+        } if reason.contains("budget")
+    )));
+    assert!(
+        !log.iter()
+            .any(|r| matches!(r.event, LogEvent::CriticRequested { .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn critic_sees_only_the_first_passing_edit_and_the_lead_decides() {
+    for plain_folder in [false, true] {
+        let critic = critic_provider(&[DONE_ISSUE]);
+        let opts = Opts {
+            critic: Some(critic.clone()),
+            limits: Limits {
+                max_attempts: 3,
+                ..Limits::default()
+            },
+            ..Opts::production()
+        };
+        let h = if plain_folder {
+            H::folder(opts, false).await
+        } else {
+            H::new(opts).await
+        };
+        drop(h.lead_session());
+        let mut script = vec![call("r0", "Report", report("fails its gate"))];
+        script.extend(writes_done("sidekick notes"));
+        script.extend([
+            call("r2", "Read", json!({"file_path":"done.txt"})),
+            call(
+                "w2",
+                "Write",
+                json!({"file_path":"done.txt", "content":"done at noon\n"}),
+            ),
+            call("r3", "Report", report("revised")),
+        ]);
+        h.router.sidekick("t1", script);
+        // A command can also leave changes outside the brief. Retain the flag
+        // for the lead while applying the task's own read denial to the critic.
+        let other = h.task_dir(1).join("work/restricted.txt");
+        h.router.before("t1", 3, move || {
+            std::fs::write(other, "not for this model\n").unwrap();
+        });
+        let step = h.add_step("plan text").await;
+        let mut brief = done_brief();
+        brief.goal = "leave a receipt".into();
+        brief.capabilities.deny.push("Read(/restricted.txt)".into());
+        let started = h.start(&step, &brief).await;
+        assert!(!started.is_error, "{}", started.content);
+        let event = one_event(&h).await;
+        assert_eq!(critic.requests().len(), 1, "{event}");
+        let req = &critic.requests()[0];
+        assert!(req.tools.is_empty() && req.session_key.is_none());
+        assert_eq!(req.messages.len(), 1);
+        let sent = request_text(req);
+        assert!(
+            sent.contains("leave a receipt") && sent.contains("done.txt"),
+            "{sent}"
+        );
+        assert!(!sent.contains("plan text") && !sent.contains("sidekick notes"));
+        assert!(!sent.contains("restricted.txt") && !sent.contains("not for this model"));
+        assert!(
+            header(&event).contains("state=\"review\" status=\"done\" attempt=\"2\""),
+            "{event}"
+        );
+        assert!(
+            event.contains("sidekick notes") && event.contains("+done"),
+            "{event}"
+        );
+        assert!(header(&event).contains("outside_brief"), "{event}");
+        assert!(!header(&event).contains("Missing timestamp"));
+        let (_, feedback) = event.split_once("source=\"critic-feedback\"").unwrap();
+        assert!(feedback.contains("Missing timestamp"), "{feedback}");
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+        let reject = review(&h, "reject", "t1", json!({"hints":["include the time"]})).await;
+        assert!(!reject.is_error, "{}", reject.content);
+        let revised = one_event(&h).await;
+        assert!(
+            revised.contains("+done at noon") && !revised.contains("Missing timestamp"),
+            "{revised}"
+        );
+        let accept = review(&h, "accept", "t1", json!({})).await;
+        assert!(!accept.is_error, "{}", accept.content);
+        h.until_state_within(1, TaskState::Merged, 60).await;
+        assert_eq!(critic.requests().len(), 1);
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        let pending = h
+            .journal()
+            .into_iter()
+            .find_map(|entry| match entry {
+                JournalEntry::CriticPending { result, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(pending.status, Status::Done);
+        assert!(pending.base_sha.is_some() && pending.head_sha.is_some());
+        assert!(log.iter().any(|r| matches!(&r.event,
+            LogEvent::CriticRequested {request} if request.key.work == Work::Task(TaskId(1))
+                && request.depth == Depth::Diff && request.revision == pending.head_sha)));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn critic_does_not_review_queries_failed_gates_or_an_opted_out_edit() {
+    let critic = critic_provider(&[]);
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        limits: Limits {
+            max_attempts: 1,
+            ..Limits::default()
+        },
+        ..Opts::default()
+    })
+    .await;
+    drop(h.lead_session());
+    h.router
+        .sidekick("t1", vec![call("r", "Report", report("found it"))]);
+    let mut query = common::brief(&[], &[], false);
+    query.kind = TaskKind::Query;
+    let step = h.add_step("ask").await;
+    assert!(!h.private_query(&step, &query).await.is_error);
+    assert!(one_event(&h).await.contains("state=\"delivered\""));
+
+    h.router.sidekick("t2", writes_done("opted out"));
+    let mut skipped = done_brief();
+    skipped.skip_critic = true;
+    let step = h.add_step("not for the critic").await;
+    assert!(!h.start(&step, &skipped).await.is_error);
+    let event = one_event(&h).await;
+    assert!(
+        event.contains("state=\"review\"") && event.contains("+done"),
+        "{event}"
+    );
+
+    h.router.sidekick("t3", writes_done("wrong content"));
+    let step = h.add_step("fail").await;
+    let failed = common::brief(&["done.txt"], &["grep -q timestamp done.txt"], false);
+    assert!(!h.start(&step, &failed).await.is_error);
+    let event = one_event(&h).await;
+    assert!(
+        event.contains("status=\"failed\"") && event.contains("1=fail"),
+        "{event}"
+    );
+    assert!(critic.requests().is_empty());
+    let log = h.repo.store.read_log(h.lead.id()).unwrap();
+    assert!(log.iter().any(|r| matches!(
+        r.event,
+        LogEvent::CriticSkipped {
+            work: Work::Task(TaskId(2)),
+            ..
+        }
+    )));
+    assert!(
+        !log.iter()
+            .any(|r| matches!(r.event, LogEvent::CriticRequested { .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn critic_reviews_the_pinned_range_even_when_the_packet_is_too_large() {
+    for content in ["done\n".repeat(3001), "done ".repeat(210_000)] {
+        let critic = critic_provider(&[DONE_ISSUE]);
+        let h = H::new(Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        })
+        .await;
+        h.router.sidekick(
+            "t1",
+            vec![
+                call(
+                    "w",
+                    "Write",
+                    json!({"file_path":"done.txt", "content":content}),
+                ),
+                call("r", "Report", report("large")),
+            ],
+        );
+        let step = h.add_step("large diff").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        let event = one_event(&h).await;
+        assert!(
+            event.contains("the diff is too large") && event.contains("Missing timestamp"),
+            "{event}"
+        );
+        assert_eq!(critic.requests().len(), 1);
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+        assert!(review(&h, "accept", "t1", json!({})).await.is_error);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn critic_failure_or_empty_findings_leave_the_packet_for_the_lead() {
+    for reply in [NO_ISSUES, "bad reply"] {
+        let critic = critic_provider(&[reply]);
+        let h = H::new(Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        })
+        .await;
+        h.router.sidekick("t1", writes_done("ready"));
+        let step = h.add_step("check").await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        let event = one_event(&h).await;
+        assert!(
+            event.contains("ready") && event.contains("+done"),
+            "{event}"
+        );
+        assert!(!event.contains("bad reply"));
+        assert_eq!(critic.requests().len(), 1);
+        // The two sidekick turns count against the step. One additional
+        // attempt counts against the session even if the reply was invalid.
+        assert_eq!(h.sup.task_share_spent(TaskId(1)), Decimal::new(150, 5));
+        assert_eq!(h.meter.spent(), Decimal::new(225, 5));
+        assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Review));
+        assert!(!review(&h, "accept", "t1", json!({})).await.is_error);
+        h.until_state_within(1, TaskState::Merged, 60).await;
+    }
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_stop_on_an_edit_disables_the_critic_for_tasks_and_the_lead() {
+    let critic = Arc::new(
+        fusor_agent::FakeProvider::new(vec![Err(fusor_provider::ProviderError {
+            class: fusor_protocol::ErrorClass::PlanLimit,
+            status: Some(429),
+            message: "provider details".into(),
+            usage: None,
+        })])
+        .with_id(ProviderId::OpenAi)
+        .on_plan(),
+    );
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        lead: vec![
+            call(
+                "w",
+                "Write",
+                json!({"file_path":"direct.txt", "content":"direct edit\n"}),
+            ),
+            end("finished"),
+        ],
+        ..Opts::default()
+    })
+    .await;
+    let mut lead = h.lead_session();
+    for task in ["t1", "t2"] {
+        h.router.sidekick(task, writes_done("work"));
+        let step = h.add_step(task).await;
+        assert!(!h.start(&step, &done_brief()).await.is_error);
+        let events = h.next_events().await.unwrap();
+        assert!(
+            events.iter().any(|e| e.text.contains("+done")),
+            "{events:?}"
+        );
+        if task == "t1" {
+            assert!(
+                events.iter().any(|e| e.text.contains("plan limit")),
+                "{events:?}"
+            );
+        }
+        let cancel = h
+            .tool(
+                "Delegate",
+                json!({"action":"cancel","task":task,"reason":"done"}),
+            )
+            .await;
+        assert!(!cancel.is_error, "{}", cancel.content);
+    }
+    let outcome = lead
+        .run(
+            "finish it here".into(),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "{outcome:?}"
+    );
+    assert!(h.repo.user.join("direct.txt").is_file());
+    assert_eq!(critic.requests().len(), 1);
+    assert_eq!(h.sup.plan_stops(), Default::default());
+}
+
+async fn held_critic_review() -> (H, Arc<HeldProvider>, String) {
+    let critic =
+        Arc::new(HeldProvider::indexed(vec![end(DONE_ISSUE)], vec![]).with_id(ProviderId::OpenAi));
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        ..Opts::default()
+    })
+    .await;
+    h.router.sidekick("t1", writes_done("pending"));
+    let step = h.add_step("check").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    until("critic waiting", || !critic.requests().is_empty()).await;
+    let journal = h.journal();
+    assert!(
+        journal
+            .iter()
+            .any(|e| matches!(e, JournalEntry::CriticPending { .. }))
+    );
+    assert!(
+        !journal
+            .iter()
+            .any(|e| matches!(e, JournalEntry::TaskResult { .. }))
+    );
+    assert!(h.inbox.at_safe_point().await.events.is_empty());
+    assert!(review(&h, "accept", "t1", json!({})).await.is_error);
+    (h, critic, step)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn superseding_during_critic_review_keeps_the_packet_but_discards_late_advice() {
+    let (h, critic, step) = held_critic_review().await;
+    let out = h
+        .tool(
+            "Plan",
+            json!({"action":"supersede", "step":step, "reason":"change course"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    critic.release_at(0);
+    until("the superseded result", || {
+        h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::TaskResult { .. }))
+    })
+    .await;
+    let events = h.inbox.at_safe_point().await.events;
+    assert!(
+        events.iter().any(
+            |e| e.text.contains("+done") && header(&e.text).contains("state=\"lead_decision\"")
+        ),
+        "{events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.review.is_none() && !e.text.contains("Missing timestamp")),
+        "{events:?}"
+    );
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::LeadDecision));
+    // The discarded advice cannot be delivered on a later resume or
+    // keep the superseded result waiting for a history marker.
+    let log = h.repo.store.read_log(h.lead.id()).unwrap();
+    assert!(log.iter().any(|r| matches!(
+        r.event,
+        LogEvent::CriticSkipped {
+            work: Work::Task(TaskId(1)),
+            ..
+        }
+    )));
+    assert!(!review(&h, "give_up", "t1", json!({})).await.is_error);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_during_critic_review_discards_the_result() {
+    let (h, critic, _) = held_critic_review().await;
+    let out = h
+        .tool(
+            "Delegate",
+            json!({"action":"cancel","task":"t1","reason":"stop"}),
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    tokio::time::timeout(Duration::from_secs(10), critic.wait_dropped(0))
+        .await
+        .unwrap();
+    assert_eq!(h.sup.task_state(TaskId(1)), Some(TaskState::Cancelled));
+    assert!(
+        !h.journal()
+            .iter()
+            .any(|e| matches!(e, JournalEntry::TaskResult { .. }))
+    );
 }
 
 // ---- retries ----
@@ -1530,4 +2025,39 @@ async fn a_run_paused_by_its_provider_spends_no_step_time() {
     fusor_provider::retry::Clock::sleep(h.clock.as_ref(), Duration::from_secs(100)).await;
     let after = status(&h, "t1").await["elapsed_s"].as_u64().unwrap();
     assert_eq!(after, before, "the step clock ran while the run was paused");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn critic_omits_an_exact_copy_of_an_unchanged_protected_base_file() {
+    let critic = critic_provider(&[NO_ISSUES]);
+    let h = H::try_new(
+        Repo::with(&[("tests/original.py", "private fixture contents\n")]),
+        Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut script = writes_done("ready");
+    script.insert(
+        0,
+        call(
+            "copy",
+            "Write",
+            json!({
+                "file_path":"copy.txt", "content":"private fixture contents\n"
+            }),
+        ),
+    );
+    h.router.sidekick("t1", script);
+    let step = h.add_step("copy and finish").await;
+    assert!(!h.start(&step, &done_brief()).await.is_error);
+    assert!(one_event(&h).await.contains("+done"));
+    let sent = request_text(&critic.requests()[0]);
+    assert!(sent.contains("done.txt"));
+    assert!(
+        !sent.contains("copy.txt") && !sent.contains("private fixture contents"),
+        "{sent}"
+    );
 }

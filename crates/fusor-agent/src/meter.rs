@@ -17,6 +17,7 @@ pub struct SpendMeter {
 #[derive(Debug)]
 struct State {
     spent: Decimal,
+    direct: Decimal,
     limit: Option<Decimal>,
     has_plan: bool,
     usage: Usage,
@@ -27,6 +28,7 @@ impl SpendMeter {
         Self {
             state: Mutex::new(State {
                 spent: Decimal::ZERO,
+                direct: Decimal::ZERO,
                 limit,
                 has_plan: false,
                 usage: Usage::default(),
@@ -43,15 +45,22 @@ impl SpendMeter {
     /// Count reported tokens along the same chain as dollars, even for a zero
     /// charge. A checkpoint with only a dollar amount supplies no token count.
     pub fn charge_with_usage(&self, usd: Decimal, usage: Option<&Usage>) {
+        self.add(usd, usage, true);
+    }
+
+    fn add(&self, usd: Decimal, usage: Option<&Usage>, direct: bool) {
         {
             let mut state = self.lock();
+            if direct {
+                state.direct += usd;
+            }
             state.spent += usd;
             if let Some(usage) = usage {
                 state.usage.add(usage);
             }
         }
         if let Some(p) = &self.parent {
-            p.charge_with_usage(usd, usage);
+            p.add(usd, usage, false);
         }
     }
 
@@ -80,6 +89,12 @@ impl SpendMeter {
     /// Everything charged to this meter, through it or through a meter below it.
     pub fn spent(&self) -> Decimal {
         self.lock().spent
+    }
+
+    /// Charges made here, excluding every child meter. One reading avoids
+    /// observing a concurrent child charge halfway through propagation.
+    pub fn direct_spend(&self) -> Decimal {
+        self.lock().direct
     }
 
     /// The meter above this one, if any.
@@ -174,6 +189,8 @@ mod tests {
         assert!(!attempt.exhausted());
         // The session's ceiling, not the step's own limit, is reached first.
         session.charge(d("0.40"));
+        assert_eq!(session.direct_spend(), d("0.40"));
+        assert_eq!(attempt.direct_spend(), d("0.60"));
         assert!(session.exhausted());
         assert!(step.exhausted());
         assert!(attempt.exhausted());

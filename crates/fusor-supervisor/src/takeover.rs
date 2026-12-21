@@ -58,17 +58,17 @@ fn in_takeover(st: &State, step: StepId) -> bool {
 }
 
 impl Supervisor {
-    /// The lead's own spend: the session meter less every step's sidekick spend (Ruling 17's
-    /// chain, where the lead charges the session meter directly).
-    pub(crate) fn lead_spent(&self, st: &State) -> Decimal {
-        let sidekicks: Decimal = st.steps.values().map(|s| s.meter.spent()).sum();
-        (self.session_meter.spent() - sidekicks).max(Decimal::ZERO)
+    /// Only the lead charges the session directly. Both sidekick and
+    /// critic charges propagate from child meters. Resume restores the
+    /// earlier intervals separately and takes a fresh reading here.
+    pub(crate) fn lead_spent(&self) -> Decimal {
+        self.session_meter.direct_spend()
     }
 
     /// Charges the lead's usage since the last charge to every step now in Takeover or
     /// Takeover gates, each in full: two takeovers at once both pay (review M1).
     pub(crate) fn charge_takeovers(&self, st: &mut State) {
-        let now = self.lead_spent(st);
+        let now = self.lead_spent();
         let live: Vec<StepId> = st
             .steps
             .iter()
@@ -105,7 +105,7 @@ impl Supervisor {
     pub(crate) fn sync_takeover(&self, st: &mut State, step: StepId) {
         let live = in_takeover(st, step);
         let asking = st.lead_asks > 0;
-        let now = self.lead_spent(st);
+        let now = self.lead_spent();
         let Some(s) = st.steps.get_mut(&step) else {
             return;
         };
@@ -276,7 +276,10 @@ impl Supervisor {
     /// directory (it would refuse the capture, Rulings 73 and 87); otherwise the task moves
     /// to Takeover gates, which drops the write root, and a new driver captures `work/` and
     /// runs the gates.
-    pub(crate) async fn finish_takeover(self: &Arc<Self>, task: TaskId) -> Result<String, String> {
+    pub(crate) async fn finish_takeover(
+        self: &Arc<Self>,
+        task: TaskId,
+    ) -> Result<crate::review::Reviewed, String> {
         let (dir, mark, claimed_at) = lock(&self.state)
             .tasks
             .get(&task)
@@ -321,6 +324,9 @@ impl Supervisor {
                 ));
             }
         }
+        if let Some(feedback) = self.preview_takeover(task).await? {
+            return Ok((feedback, true));
+        }
         let generation = {
             let mut st = lock(&self.state);
             self.move_locked(&mut st, task, Event::TakeoverDone)
@@ -337,9 +343,12 @@ impl Supervisor {
         self.spawn_driver(task, generation, async move {
             sup.takeover_gates(task).await;
         });
-        Ok(format!(
-            "{{\"task\":\"{task}\",\"state\":\"{}\"}}",
-            events::state_name(TaskState::TakeoverGates)
+        Ok((
+            format!(
+                "{{\"task\":\"{task}\",\"state\":\"{}\"}}",
+                events::state_name(TaskState::TakeoverGates)
+            ),
+            false,
         ))
     }
 

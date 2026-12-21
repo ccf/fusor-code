@@ -36,6 +36,15 @@ pub struct Item {
     pub limit: usize,
 }
 
+pub(crate) fn critic_item(body: String) -> Item {
+    Item {
+        source: "critic-feedback",
+        field: "findings",
+        body,
+        limit: PATHS_CHARS,
+    }
+}
+
 /// Stores an item's body as a blob labelled with its source, for the lead's `ReadStored`.
 pub trait BlobSink {
     fn store(&self, body: &str, source: &str) -> Option<BlobRef>;

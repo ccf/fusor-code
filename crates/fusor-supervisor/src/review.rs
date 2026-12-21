@@ -88,7 +88,7 @@ impl Decision {
 }
 
 /// What a decision returns to the lead: the text, and whether it carries a `paths`
-/// envelope (a `-p` sync conflict, Ruling 86).
+/// envelope (a `-p` sync conflict, Ruling 86) or takeover feedback.
 pub(crate) type Reviewed = (String, bool);
 
 impl Supervisor {
@@ -110,6 +110,13 @@ impl Supervisor {
                 "TaskReview rebrief: a restart (rebrief with no brief) is attended only".into(),
             );
         }
+        if self
+            .critic
+            .as_ref()
+            .is_some_and(|c| c.rounds.queued(fusor_protocol::critic::Work::Task(task)))
+        {
+            return Err("Wait for the critic feedback before deciding on this task.".into());
+        }
         let step = self.check_valid(task, &d)?;
         let restartable = {
             let st = lock(&self.state);
@@ -118,7 +125,7 @@ impl Supervisor {
                 .is_some_and(|t| self.restartable(&st, t))
         };
         match d {
-            Decision::FinishTakeover => self.finish_takeover(task).await.map(|t| (t, false)),
+            Decision::FinishTakeover => self.finish_takeover(task).await,
             // Only a restart, of a task claimed before a policy change, takes no brief
             // (Ruling 87, amended 2026-11-13).
             Decision::Restart if restartable => self.restart(task, step).await,

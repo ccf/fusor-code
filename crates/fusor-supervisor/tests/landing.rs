@@ -544,6 +544,191 @@ async fn folder_conflict_and_read_only_destinations_leave_the_change_held() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn critic_does_not_get_a_landing_again_or_undo_a_brief_skip() {
+    for skip in [false, true] {
+        let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+        let h = H::new(Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        })
+        .await;
+        let mut brief = done_brief();
+        brief.skip_critic = skip;
+        merge_with(&h, "t1", &[("done.txt", "done\n")], &[], &brief).await;
+        h.router.lead_script(vec![
+            call("one", "Delegate", json!({"action":"status"})),
+            end("done"),
+        ]);
+        h.run_lead("Wait for the edit").await;
+        assert_eq!(state(&h, 1), LandingState::Landed);
+        assert_eq!(critic.requests().len(), usize::from(!skip));
+        let log = h.repo.store.read_log(h.lead.id()).unwrap();
+        assert!(log.iter().any(|r| matches!(
+            r.event,
+            fusor_protocol::LogEvent::CriticSkipped {
+                work: fusor_protocol::critic::Work::Request { .. },
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_recreating_a_past_landing_is_still_reviewed() {
+    let critic = critic_provider(&[NO_ISSUES]);
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        ..Opts::default()
+    })
+    .await;
+    let mut brief = done_brief();
+    brief.skip_critic = true;
+    merge_with(&h, "t1", &[("done.txt", "done\n")], &[], &brief).await;
+    safe_point(&h).await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    fs::remove_file(h.repo.user.join("done.txt")).unwrap();
+    h.router.lead_script(vec![
+        call("one", "Bash", json!({"command":"echo done > done.txt"})),
+        end("done"),
+    ]);
+    h.run_lead("Restore it").await;
+    let calls = critic.requests();
+    assert_eq!(calls.len(), 1);
+    let own = serde_json::to_string(&calls[0].messages).unwrap();
+    assert!(
+        own.contains("Restore it") && own.contains("File done.txt"),
+        "{own}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn critic_separates_the_landed_part_from_local_changes() {
+    let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+    let h = H::new(Opts {
+        critic: Some(critic.clone()),
+        ..Opts::default()
+    })
+    .await;
+    merge(&h, "t1", &[("a.txt", "delegated\n"), ("b.txt", "later\n")]).await;
+    h.sup
+        .landings()
+        .set_write_fault_for_tests(Some(WriteFault::Rename("b.txt".into())));
+    // A command creates the same bytes the failed rename would have
+    // written. No direct write record distinguishes b.txt from a.txt.
+    h.router.lead_script(vec![
+        call(
+            "one",
+            "Write",
+            json!({"file_path":"local.txt","content":"local\n"}),
+        ),
+        call("two", "Bash", json!({"command":"echo later > b.txt"})),
+        end("done"),
+    ]);
+    h.run_lead("Finish my local changes").await;
+    assert!(matches!(held(&h, 1), HoldReason::WriteFailed { .. }));
+    assert_eq!(user_file(&h, "a.txt").as_deref(), Some("delegated\n"));
+    assert_eq!(user_file(&h, "b.txt").as_deref(), Some("later\n"));
+    let calls = critic.requests();
+    assert_eq!(calls.len(), 2);
+    let task = serde_json::to_string(&calls[0].messages).unwrap();
+    let own = serde_json::to_string(&calls[1].messages).unwrap();
+    assert!(
+        task.contains("File a.txt") && task.contains("File b.txt"),
+        "{task}"
+    );
+    assert!(!task.contains("local.txt") && !task.contains("Finish my local changes"));
+    assert!(
+        own.contains("Finish my local changes") && own.contains("File local.txt"),
+        "{own}"
+    );
+    assert!(
+        own.contains("File b.txt") && !own.contains("File a.txt"),
+        "{own}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn critic_keeps_a_user_edit_merged_into_a_landed_file() {
+    let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+    let h = with_lines(Opts {
+        critic: Some(critic.clone()),
+        ..Opts::default()
+    })
+    .await;
+    merge(&h, "t1", &[("f.txt", &lines_with(2, "delegated"))]).await;
+    let path = h.repo.user.join("f.txt");
+    h.router.before("lead", 1, move || {
+        fs::write(path, lines_with(5, "unrelated")).unwrap();
+    });
+    h.router.lead_script(vec![
+        call("one", "Delegate", json!({"action":"status"})),
+        end("done"),
+    ]);
+    h.run_lead("Check the work").await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    let calls = critic.requests();
+    assert_eq!(calls.len(), 2);
+    let task = serde_json::to_string(&calls[0].messages).unwrap();
+    let own = serde_json::to_string(&calls[1].messages).unwrap();
+    assert!(!task.contains("unrelated"), "{task}");
+    assert!(own.contains(fusor_agent::changes::REQUEST_LABEL), "{own}");
+    assert!(
+        own.contains("delegated") && own.contains("unrelated"),
+        "{own}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn critic_keeps_a_same_file_lead_fix_in_a_plain_folder() {
+    let critic = critic_provider(&[NO_ISSUES, NO_ISSUES]);
+    let h = H::folder(
+        Opts {
+            critic: Some(critic.clone()),
+            ..Opts::default()
+        },
+        false,
+    )
+    .await;
+    merge(
+        &h,
+        "t1",
+        &[("a.txt", "original\n"), ("b.txt", "delegated\n")],
+    )
+    .await;
+    h.router.lead_script(vec![
+        call("one", "Delegate", json!({"action":"status"})),
+        call("two", "Read", json!({"file_path":"a.txt"})),
+        call(
+            "three",
+            "Write",
+            json!({"file_path":"a.txt","content":"corrected\n"}),
+        ),
+        end("done"),
+    ]);
+    h.run_lead("Correct the first file").await;
+    assert_eq!(state(&h, 1), LandingState::Landed);
+    assert_eq!(user_file(&h, "a.txt").as_deref(), Some("corrected\n"));
+    assert_eq!(user_file(&h, "b.txt").as_deref(), Some("delegated\n"));
+    let calls = critic.requests();
+    assert_eq!(calls.len(), 2);
+    let task = serde_json::to_string(&calls[0].messages).unwrap();
+    let own = serde_json::to_string(&calls[1].messages).unwrap();
+    assert!(
+        task.contains("original") && task.contains("delegated"),
+        "{task}"
+    );
+    assert!(own.contains(fusor_agent::changes::REQUEST_LABEL), "{own}");
+    assert!(
+        own.contains("File a.txt") && own.contains("corrected"),
+        "{own}"
+    );
+    assert!(
+        !own.contains("File b.txt") && !own.contains("delegated"),
+        "{own}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn attended_clean_merge_lands_between_lead_tool_calls() {
     let h = H::new(Opts::default()).await;
     merge(&h, "t1", &[("a.txt", "a\n")]).await;

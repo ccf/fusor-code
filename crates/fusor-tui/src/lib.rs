@@ -799,10 +799,15 @@ impl<B: Backend + Clone> Chat<B> {
         };
         if let (Some(r), Some(created)) = (resume, &deps.session) {
             let id = *created.id();
-            let log = deps
+            let mut log = deps
                 .store
                 .read_log(&id)
                 .map_err(|e| (1, format!("session {id}: {e}")))?;
+            if let Some((records, _)) = created.preloaded_log_start() {
+                // Compare the destination against the last run, not the
+                // resume marker already written by the supervisor.
+                log.truncate(records);
+            }
             let scanner = deps
                 .scanner
                 .as_deref()
