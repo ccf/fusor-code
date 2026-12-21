@@ -173,7 +173,7 @@ impl SnapshotSource {
         h: &HarnessRepo,
         paths: impl IntoIterator<Item = PathBuf>,
         remember: bool,
-    ) -> Result<bool, GitError> {
+    ) -> Result<Option<private::CheckedRules>, GitError> {
         if h.path() != self.private_path() {
             return Err(GitError::Refused("wrong history for this session".into()));
         }
@@ -190,21 +190,21 @@ impl SnapshotSource {
                 blocked = true;
             }
         }
-        live.validate().map_err(unavailable)?;
+        let checked = live.checked().map_err(unavailable)?;
         if remember && !newly_excluded.is_empty() {
             h.remember_omissions(&newly_excluded)?;
             if let Some(repo) = self.repo() {
                 repo.refresh_omissions()?;
             }
         }
-        Ok(blocked)
+        Ok((!blocked).then_some(checked))
     }
 
     pub(crate) fn check_base(&self, h: &HarnessRepo, base: &GitSha) -> Result<(), GitError> {
         h.check_private_storage()?;
         // A gate can start after a rule changes but before the next sync.
         let paths = h.ls_tree(base)?.into_iter().map(|e| e.path);
-        if self.check_paths(h, paths, true)? {
+        if self.check_paths(h, paths, true)?.is_none() {
             return Err(GitError::Refused(
                 "a path in this copy is no longer safe to share".into(),
             ));
@@ -212,28 +212,20 @@ impl SnapshotSource {
         Ok(())
     }
 
-    pub(crate) fn check_write(
-        &mut self,
-        path: &Path,
-        landing: Option<&HarnessRepo>,
-    ) -> Result<(), GitError> {
-        let h = match landing {
-            Some(h) => h,
-            None => {
-                let loc = &self.location;
-                if self.repo.is_none() {
-                    self.repo = Some(HarnessRepo::read_folder(
-                        &loc.dirs.1,
-                        &loc.dirs.0,
-                        &self.session,
-                        &loc.identity,
-                    )?);
-                }
-                self.repo()
-                    .ok_or_else(|| io::Error::other("missing private history"))?
-            }
-        };
-        if self.check_paths(h, [path.to_owned()], landing.is_some())? {
+    pub(crate) fn check_write(&mut self, path: &Path) -> Result<(), GitError> {
+        let loc = &self.location;
+        if self.repo.is_none() {
+            self.repo = Some(HarnessRepo::read_folder(
+                &loc.dirs.1,
+                &loc.dirs.0,
+                &self.session,
+                &loc.identity,
+            )?);
+        }
+        let h = self
+            .repo()
+            .ok_or_else(|| io::Error::other("missing private history"))?;
+        if self.check_paths(h, [path.to_owned()], false)?.is_none() {
             return Err(GitError::Refused(
                 "a destination overlaps an excluded path".into(),
             ));

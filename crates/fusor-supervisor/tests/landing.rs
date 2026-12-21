@@ -2016,8 +2016,7 @@ async fn fallback_writes_are_journalled() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn crash_after_stage_cleanup_credits_the_deletion_and_undo_restores_it() {
+async fn queued_deletion_and_addition() -> H {
     let h = H::try_new(Repo::with(&[("old.txt", "original\n")]), Opts::production())
         .await
         .unwrap();
@@ -2029,6 +2028,58 @@ async fn crash_after_stage_cleanup_credits_the_deletion_and_undo_restores_it() {
         &common::brief(&["old.txt", "new.txt"], &["test -f new.txt"], false),
     )
     .await;
+    h
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_before_stage_creation_does_not_credit_the_persons_deletion() {
+    let h = queued_deletion_and_addition().await;
+    h.sup
+        .landings()
+        .set_after_intent_for_tests(Some(Box::new(|| panic!("crash before mkdir"))));
+    safe_point(&h).await;
+    assert!(h.journal().iter().any(|e| matches!(
+        e,
+        JournalEntry::LandingIntent { stage, .. } if !stage.try_exists().unwrap()
+    )));
+    assert_eq!(reopen(&h)[0].state, LandingState::Interrupted);
+    assert_eq!(user_file(&h, "old.txt").as_deref(), Some("original\n"));
+    assert_eq!(user_file(&h, "new.txt"), None);
+    fs::remove_file(h.repo.user.join("old.txt")).unwrap();
+
+    let opened = fusor_supervisor::landing::Landings::open(
+        h.repo.store.clone(),
+        h.lead.lock(),
+        h.repo.harness.clone(),
+        h.repo.repo.clone(),
+        h.lead.id(),
+    )
+    .unwrap();
+    let settled = opened.settle_interrupted().await;
+    assert_eq!(settled.len(), 1);
+    assert_eq!(
+        settled[0].as_ref().unwrap().state,
+        LandingState::Held(HoldReason::TreeMoved {
+            paths: vec!["old.txt".into()],
+            landed_paths: vec![],
+        })
+    );
+    assert!(reopen(&h)[0].landed.is_empty());
+    assert_eq!(user_file(&h, "new.txt"), None);
+    let undo = opened
+        .resolve(LandingId(1), Resolution::Revert, Resolver::User)
+        .await
+        .unwrap();
+    assert!(matches!(
+        undo,
+        LandingOutcome::Reverted(RevertOutcome::Reverted { restored, .. }) if restored.is_empty()
+    ));
+    assert_eq!(user_file(&h, "old.txt"), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_after_stage_cleanup_credits_the_deletion_and_undo_restores_it() {
+    let h = queued_deletion_and_addition().await;
     h.sup
         .landings()
         .set_write_fault_for_tests(Some(WriteFault::CrashAfterCleanup));

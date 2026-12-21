@@ -1,7 +1,6 @@
 //! A destination can be new, even beneath a directory absent from the
-//! snapshot. Check the live rules along the path. A task uses one checker
-//! and replays the rule reads at publication. An atomic landing starts
-//! afresh every time.
+//! snapshot. Tasks and landings share one checker per plan. Replay the
+//! rule reads at publication and retain the identities for a landing.
 use super::*;
 
 fn refused() -> io::Error {
@@ -51,6 +50,8 @@ impl<'a> Destinations<'a> {
         scanner: &'a Scanner,
         committed: Option<&'a crate::UserRepo>,
     ) -> Result<Self, CaptureError> {
+        #[cfg(any(test, feature = "test-util"))]
+        crate::land::CHECKERS.with(|n| n.set(n.get() + 1));
         let mut external = BTreeMap::new();
         let mut read = |p: &Path| {
             let data = git_rule(p, rules, scanner, committed.is_some())?;
@@ -85,6 +86,8 @@ impl<'a> Destinations<'a> {
     }
 
     fn load(&mut self, dir: &Dir, parent: &Path, depth: usize) -> Result<(), CaptureError> {
+        #[cfg(any(test, feature = "test-util"))]
+        crate::land::RULE_DIRECTORIES.with(|n| n.set(n.get() + 1));
         let names = dir.names(self.remaining)?;
         self.remaining = self
             .remaining
@@ -226,27 +229,91 @@ impl<'a> Destinations<'a> {
             }
         }
         // Path order puts each directory immediately before its subtree.
-        let checks: Vec<_> = std::mem::take(&mut self.checks).into_values().collect();
         super::super::rules::validate(
             &Dir::open_root(self.root)?,
-            &checks,
+            self.checks.values(),
             Caps::default(),
             &mut || Ok(()),
         )
     }
+
+    pub(crate) fn checked(mut self) -> Result<CheckedRules, CaptureError> {
+        let mut checked = CheckedRules::default();
+        for file in self.external.keys() {
+            checked.watch(file.clone())?;
+        }
+        self.validate()?;
+        checked.directories = self.checks;
+        Ok(checked)
+    }
 }
 
-pub(crate) fn check_write(
-    repo: &HarnessRepo,
-    root: &Path,
-    path: &Path,
-    rules: &IgnoreSources,
-    attrs: &[PathBuf],
-    scanner: &Scanner,
-    committed: Option<&crate::UserRepo>,
-) -> Result<(), CaptureError> {
-    if Destinations::new(repo, root, rules, attrs, scanner, committed)?.excludes(path)? {
-        return Err(refused().into());
+/// Inputs to the plan's decisions. Only changes here require rebuilding
+/// the destination checker. File bytes and parent identities are still
+/// checked at every actual write.
+#[derive(Default)]
+pub(crate) struct CheckedRules {
+    directories: BTreeMap<PathBuf, DirectoryRules>,
+    pub(crate) external: Vec<(PathBuf, Option<std::fs::Metadata>)>,
+}
+
+fn metadata(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match path.metadata() {
+        Ok(info) => Ok(Some(info)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    Ok(())
+}
+
+impl CheckedRules {
+    pub(crate) fn watch(&mut self, path: PathBuf) -> io::Result<()> {
+        let info = metadata(&path)?;
+        self.external.push((path, info));
+        Ok(())
+    }
+
+    pub(crate) fn unchanged(&self) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        for (path, original) in &self.external {
+            match (original, metadata(path)?) {
+                (None, None) => {}
+                (Some(a), Some(b))
+                    if a.dev() == b.dev()
+                        && a.ino() == b.ino()
+                        && a.ctime() == b.ctime()
+                        && a.ctime_nsec() == b.ctime_nsec()
+                        && a.mtime() == b.mtime()
+                        && a.mtime_nsec() == b.mtime_nsec()
+                        && a.len() == b.len() => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn parent_unchanged(&self, dir: &Dir, path: &Path) -> io::Result<bool> {
+        if !path.as_os_str().is_empty() && nested(dir)? {
+            return Err(refused());
+        }
+        if let Some(check) = self.directories.get(path) {
+            return check.unchanged(dir);
+        }
+        // A newly appeared parent might introduce its own rules.
+        Ok(false)
+    }
+
+    pub(crate) fn wrote(&mut self, dir: &Dir, parent: &Path, name: &[u8]) -> io::Result<()> {
+        if let Some(check) = self.directories.get_mut(parent) {
+            check.wrote(dir, name)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn created(&mut self, dir: &Dir, path: PathBuf) -> io::Result<()> {
+        let check = DirectoryRules::new(dir, &path, path.components().count(), &[])?;
+        if dir.names(0)?.is_empty() {
+            self.directories.insert(path, check);
+        }
+        Ok(())
+    }
 }

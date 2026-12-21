@@ -78,6 +78,16 @@ impl UserRepo {
         matches!(self.history, History::Private { unborn: None, .. })
     }
 
+    pub(crate) fn unborn_ref(&self) -> Option<std::path::PathBuf> {
+        match &self.history {
+            History::Private {
+                unborn: Some(branch),
+                ..
+            } => Some(self.common_dir.join(branch)),
+            _ => None,
+        }
+    }
+
     /// The exact bytes recorded in a private history. Keep the symbolic
     /// unborn name after the identities of the two metadata directories.
     pub(super) fn directory_identity(&self) -> io::Result<String> {
@@ -103,16 +113,28 @@ impl UserRepo {
     /// A checkout's branch is checked separately. For an unborn branch,
     /// proving that its direct target is still absent is part of identity.
     pub fn check_identity(&self) -> Result<(), GitError> {
-        if self.directory_identity()? == self.identity
-            && self.root.canonicalize()? == self.root
-            && Self::edits(&self.root, self.git.env().clone())?.identity == self.identity
-        {
+        self.check_directories()?;
+        if Self::edits(&self.root, self.git.env().clone())?.identity == self.identity {
             Ok(())
         } else {
             Err(GitError::Refused(
                 "the folder, Git directory or unborn branch changed during the session".into(),
             ))
         }
+    }
+
+    /// Between writes, compare the saved directories directly. A plain
+    /// folder must still be outside any repository, including an ancestor.
+    pub(crate) fn check_directories(&self) -> Result<(), GitError> {
+        if self.directory_identity()? != self.identity
+            || self.root.canonicalize()? != self.root
+            || (self.is_plain() && !self.root.ancestors().all(super::no_git_metadata))
+        {
+            return Err(GitError::Refused(
+                "the folder, Git directory or unborn branch changed during the session".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn identity(&self) -> Result<String, GitError> {
@@ -186,7 +208,7 @@ impl UserRepo {
     /// and the harness to distinguish tracked entries.
     pub fn check_write(&self, path: &Path) -> Result<(), GitError> {
         if self.is_private() {
-            self.source()?.check_write(path, None)
+            self.source()?.check_write(path)
         } else {
             Err(GitError::Refused(
                 "a checkout requires a landing lock".into(),

@@ -40,6 +40,88 @@ fn user(fx: &Fixture, paths: &ConfigPaths) -> UserRepo {
 }
 
 #[test]
+fn landing_loads_rules_once_for_many_files_in_the_same_directory() {
+    use fusor_git::land::{self, Stage};
+    use fusor_protocol::journal::{FileChange, LandingId};
+
+    let mut counts = Vec::new();
+    for kind in ["plain", "unborn", "committed"] {
+        let (fx, root, paths) = fixture();
+        fs::create_dir(root.join("notes")).unwrap();
+        fs::write(root.join("notes/.gitignore"), "*.tmp\n").unwrap();
+        fs::write(root.join(".fusorignore"), "*.private\n").unwrap();
+        if kind != "plain" {
+            fx.git(&root, &["init", "-q", "-b", "main"]);
+            if kind == "committed" {
+                fx.git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+            }
+        }
+        let user = user(&fx, &paths);
+        let branch = user.branch().unwrap();
+        let lock = LandingLock::for_tests(&fx.fusor, &user).unwrap();
+        let h = HarnessRepo::open_or_create(&fx.fusor, &user).unwrap();
+        let id = h.hash_blob(b"ready\n").unwrap().to_string();
+        let files: Vec<_> = (0..16)
+            .map(|n| FileChange {
+                path: format!("notes/{n}.md").into(),
+                before: None,
+                after: Some((0o100644, id.clone())),
+            })
+            .collect();
+        let stage = Stage {
+            path: land::stage_dir(&root, "session", LandingId(1)),
+            nonce: "landing".into(),
+        };
+        land::take_destination_counts_for_tests();
+        land::apply(&user, &h, &lock, &files, &stage, &branch).unwrap();
+        counts.push((kind, land::take_destination_counts_for_tests()));
+        for file in &files {
+            assert_eq!(fs::read(root.join(&file.path)).unwrap(), b"ready\n");
+        }
+    }
+    for (_, (discoveries, checkers, directories)) in &counts {
+        assert!(*discoveries <= 4, "{counts:?}");
+        assert_eq!((*checkers, *directories), (1, 2), "{counts:?}");
+    }
+}
+
+#[test]
+fn changing_a_rule_with_the_first_write_refreshes_the_remaining_plan_once() {
+    use fusor_git::land::{self, Stage};
+    use fusor_protocol::journal::{FileChange, LandingId};
+
+    for delete in [false, true] {
+        let (fx, root, paths) = fixture();
+        if delete {
+            fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+        }
+        let user = user(&fx, &paths);
+        let lock = LandingLock::for_tests(&fx.fusor, &user).unwrap();
+        let h = HarnessRepo::open_or_create(&fx.fusor, &user).unwrap();
+        let id = h.hash_blob(b"*.tmp\n").unwrap().to_string();
+        let files: Vec<_> = std::iter::once(".gitignore".to_owned())
+            .chain((0..8).map(|n| format!("{n}.md")))
+            .map(|path| {
+                let remove = delete && path == ".gitignore";
+                FileChange {
+                    path: path.into(),
+                    before: remove.then(|| (0o100644, id.clone())),
+                    after: (!remove).then(|| (0o100644, id.clone())),
+                }
+            })
+            .collect();
+        let stage = Stage {
+            path: land::stage_dir(&root, "session", LandingId(1)),
+            nonce: "landing".into(),
+        };
+        land::take_destination_counts_for_tests();
+        land::apply(&user, &h, &lock, &files, &stage, &user.branch().unwrap()).unwrap();
+        let (_, checkers, dirs) = land::take_destination_counts_for_tests();
+        assert_eq!((checkers, dirs), (2, 2));
+    }
+}
+
+#[test]
 fn capture_and_reopen_without_touching_the_index_or_live_file() {
     for kind in ["plain", "unborn", "committed"] {
         let (fx, root, paths) = fixture();

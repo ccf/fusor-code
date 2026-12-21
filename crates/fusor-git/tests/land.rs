@@ -832,9 +832,69 @@ fn crash_after_the_temps_settles_pending_and_rolls_forward() {
     assert_eq!(env.settle(&files).state, Settle::AllAfter);
 }
 
+fn with_landing_session(mut env: Env) -> Env {
+    let sessions = env.fx.fusor.join("sessions");
+    for dir in [&sessions, &sessions.join("s1")] {
+        fs::create_dir(dir).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    env.lock = env.lock.with_session("s1").unwrap();
+    env
+}
+
+#[test]
+fn recording_deletions_clears_both_names_of_a_hard_link() {
+    let env = with_landing_session(setup(&[("first", FILE, b"one")]));
+    fs::hard_link(env.dir.join("first"), env.dir.join("second")).unwrap();
+    let files = [
+        env.change("first", Some((FILE, b"one")), None),
+        env.change("second", Some((FILE, b"one")), None),
+    ];
+    assert_eq!(env.apply(&files).unwrap().stage, StageStatus::Removed);
+}
+
+#[test]
+fn failed_deletion_record_keeps_the_original_in_the_owned_stage() {
+    let env = with_landing_session(setup(&[("old", FILE, b"original")]));
+    let files = [env.change("old", Some((FILE, b"original")), None)];
+    let stage = env.stage();
+    let key = land::slot_name(Path::new(&stage.nonce));
+    let blocked = env
+        .fx
+        .fusor
+        .join(format!("sessions/s1/landing-{key}.deletions"));
+    fs::create_dir(&blocked).unwrap();
+    let landed = env.apply(&files).unwrap();
+    assert!(matches!(landed.stage, StageStatus::NotRemoved { .. }));
+    assert_eq!(
+        fs::read(stage.path.join(land::slot_name(Path::new("old")))).unwrap(),
+        b"original"
+    );
+    fs::remove_dir(&blocked).unwrap();
+    let recover = || {
+        land::settle_interrupted(
+            &env.dir,
+            &env.h,
+            &env.lock,
+            &files,
+            &stage,
+            &env.branch(),
+            &[],
+        )
+    };
+    // Recovery must not replace a record it could not read with just the
+    // subset of originals still present after an earlier cleanup attempt.
+    fs::write(&blocked, b"truncated").unwrap();
+    assert!(matches!(recover().stage, StageStatus::NotRemoved { .. }));
+    assert_eq!(fs::read(&blocked).unwrap(), b"truncated");
+    fs::remove_file(&blocked).unwrap();
+    assert_eq!(recover().stage, StageStatus::Removed);
+    assert_eq!(recover().state, Settle::AllAfter);
+}
+
 #[test]
 fn only_a_deletion_renamed_into_the_owned_stage_counts_after_a_crash() {
-    let env = setup(&[("first", FILE, b"one"), ("second", FILE, b"two")]);
+    let env = with_landing_session(setup(&[("first", FILE, b"one"), ("second", FILE, b"two")]));
     let files = vec![
         env.change("first", Some((FILE, b"one")), None),
         env.change("second", Some((FILE, b"two")), None),
@@ -867,6 +927,29 @@ fn only_a_deletion_renamed_into_the_owned_stage_counts_after_a_crash() {
         }
     );
     assert_eq!(settled.stage, StageStatus::Removed);
+    // A second crash before the terminal record must not turn the missing
+    // stage into evidence for the person's deletion.
+    let recover = |stage: &Stage| {
+        land::settle_interrupted(
+            &env.dir,
+            &env.h,
+            &env.lock,
+            &files,
+            stage,
+            &env.branch(),
+            &[],
+        )
+    };
+    assert_eq!(recover(&env.stage()).state, settled.state);
+    let mut other = env.stage();
+    other.nonce = "different-intent".into();
+    assert_eq!(
+        recover(&other).state,
+        Settle::Moved {
+            moved: paths(&["first", "second"]),
+            landed: vec![]
+        }
+    );
 }
 
 #[test]
@@ -1125,6 +1208,7 @@ fn a_new_exclusion_stops_an_addition_even_when_its_path_is_absent() {
         (".fusorignore", "src/\n"),
         (".gitignore", "src/\n"),
         ("src/.gitattributes", "note filter=private\n"),
+        ("src/.GITIGNORE", "note\n"),
     ] {
         let env = setup(&[]);
         let files = vec![env.change("src/note", None, Some((FILE, b"ours")))];

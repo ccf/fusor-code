@@ -267,6 +267,13 @@ impl HarnessRepo {
     pub(crate) fn prepare_storage(path: &Path) -> io::Result<()> {
         check_owner(&open_chain(path, true)?, 0o022)
     }
+
+    /// Pin an existing private session directory for landing recovery.
+    pub(crate) fn session_dir(storage: &Path, session: &str) -> io::Result<Dir> {
+        Self::check_session(session).map_err(io::Error::other)?;
+        let home = open_chain(storage, false)?;
+        checked_child(&checked_child(&home, "sessions")?, session)
+    }
 }
 
 fn create(dir: &Dir, name: &str) -> io::Result<File> {

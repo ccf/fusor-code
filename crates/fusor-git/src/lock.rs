@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::capture::private::{CheckedRules, Destinations};
 use crate::harness::HarnessRepo;
 use crate::{GitError, UserRepo};
 
@@ -17,9 +18,17 @@ pub struct LandingLock {
     files: Vec<File>,
     user: UserRepo,
     storage: PathBuf,
+    pub(crate) session: Option<crate::walk::Dir>,
 }
 
 impl LandingLock {
+    /// Journalled landings and reverts keep evidence of completed deletions
+    /// in their session, including when the work tree has no Git directory.
+    pub fn with_session(mut self, session: &str) -> io::Result<Self> {
+        self.session = Some(HarnessRepo::session_dir(&self.storage, session)?);
+        Ok(self)
+    }
+
     /// The common repository lock, or the root lock in a plain folder.
     pub fn path(fusor_dir: &Path, user: &UserRepo) -> PathBuf {
         if user.is_plain() {
@@ -40,31 +49,92 @@ impl LandingLock {
     }
 
     pub(crate) fn check_write(&self, path: &Path, h: &HarnessRepo) -> Result<(), GitError> {
+        self.check_writes(h, [path], true).map(drop)
+    }
+
+    pub(crate) fn check_writes<'a>(
+        &self,
+        h: &HarnessRepo,
+        paths: impl IntoIterator<Item = &'a Path>,
+        remember: bool,
+    ) -> Result<CheckedRules, GitError> {
+        // Observe changing inputs before reading the plan's rules, so a
+        // concurrent change can invalidate the decision, even on first use.
+        let mut inputs = CheckedRules::default();
+        inputs.watch(self.storage.join(crate::fusorignore::USER_FILE))?;
+        inputs.watch(self.user.root().join(crate::fusorignore::REPO_FILE))?;
+        let env = self.user.git().env();
+        if let Some(home) = env.home() {
+            inputs.watch(home.join(".gitconfig"))?;
+            inputs.watch(
+                env.xdg_config_home()
+                    .map(Path::to_owned)
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("git/config"),
+            )?;
+        }
+        if !self.user.is_plain() {
+            let git = self.user.git().git_dir();
+            inputs.watch(self.user.root().join(".git"))?;
+            for name in ["HEAD", "commondir", "config.worktree"] {
+                inputs.watch(git.join(name))?;
+            }
+            for name in ["config", "packed-refs", "reftable/tables.list"] {
+                inputs.watch(self.user.common_dir().join(name))?;
+            }
+            if let Some(target) = self.user.unborn_ref() {
+                inputs.watch(target)?;
+            }
+        }
+        let mut checked = self.check_rules(h, paths, remember)?;
+        checked.external.extend(inputs.external);
+        Ok(checked)
+    }
+
+    fn check_rules<'a>(
+        &self,
+        h: &HarnessRepo,
+        paths: impl IntoIterator<Item = &'a Path>,
+        remember: bool,
+    ) -> Result<CheckedRules, GitError> {
         if self.user.is_private() {
-            return self.user.source()?.check_write(path, Some(h));
+            return self
+                .user
+                .source()?
+                .check_paths(h, paths.into_iter().map(Path::to_owned), remember)?
+                .ok_or_else(|| {
+                    GitError::Refused("a destination overlaps an excluded path".into())
+                });
         }
         let user = &self.user;
         user.check_identity()?;
         let ignore =
             crate::fusorignore::SessionIgnore::load(user.root(), &self.storage, None, None)
                 .map_err(io::Error::other)?;
-        if ignore.matches(path, false) {
-            return Err(GitError::Refused(
-                "a destination is excluded by .fusorignore".into(),
-            ));
-        }
-        crate::capture::private::check_write(
+        let scanner = fusor_secrets::Scanner::empty();
+        let refused = |_| {
+            GitError::Refused("a destination is excluded or its rules cannot be verified".into())
+        };
+        let mut live = Destinations::new(
             h,
             user.root(),
-            path,
             &user.ignore_sources()?,
             &user.attribute_files()?,
-            &fusor_secrets::Scanner::empty(),
+            &scanner,
             Some(user),
         )
-        .map_err(|_| {
-            GitError::Refused("a destination is excluded or its rules cannot be verified".into())
-        })
+        .map_err(refused)?;
+        for path in paths {
+            if ignore.matches(path, false) {
+                return Err(GitError::Refused(
+                    "a destination is excluded by .fusorignore".into(),
+                ));
+            }
+            if live.excludes(path).map_err(refused)? {
+                return Err(GitError::Refused("a destination is excluded".into()));
+            }
+        }
+        live.checked().map_err(refused)
     }
 
     fn new(fusor_dir: &Path, user: &UserRepo) -> io::Result<Self> {
@@ -79,6 +149,7 @@ impl LandingLock {
             files: Vec::new(),
             user: user.clone(),
             storage: fusor_dir.canonicalize()?,
+            session: None,
         })
     }
 

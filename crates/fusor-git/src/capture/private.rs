@@ -16,7 +16,7 @@ use ignore::gitignore::Gitignore;
 use sha2::{Digest, Sha256};
 
 mod destination;
-pub(crate) use destination::{Destinations, check_write};
+pub(crate) use destination::{CheckedRules, Destinations};
 
 use super::{
     AliasBudget, CHUNK, Capture, CaptureError, DataRef, DirectoryRules, FileLine, Hasher, Ignore,

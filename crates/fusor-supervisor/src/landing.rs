@@ -2026,6 +2026,7 @@ impl<'a> Landings<'a> {
             }
         })
         .await
+        .and_then(|lock| lock.with_session(&self.ctx().session))
         .map_err(|e| format!("the landing lock cannot be taken: {e}"))
     }
 

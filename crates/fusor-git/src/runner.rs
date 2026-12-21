@@ -617,6 +617,8 @@ impl UserGit {
 
     /// The command used before the git dir is known: `rev-parse` discovery from `cwd`.
     pub(crate) fn discovery(env: &UserEnv, cwd: &Path, args: &[&str]) -> Result<String, GitError> {
+        #[cfg(any(test, feature = "test-util"))]
+        crate::land::DISCOVERIES.with(|n| n.set(n.get() + 1));
         let mut cmd = base_command(cwd);
         env.apply(&mut cmd);
         cmd.arg("rev-parse").args(args);

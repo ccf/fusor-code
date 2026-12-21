@@ -57,7 +57,7 @@ impl RuleFile {
 pub(super) struct DirectoryRules {
     depth: usize,
     name: OsString,
-    id: (u64, u64),
+    directory: Stat,
     names: Vec<Vec<u8>>,
     files: Vec<RuleFile>,
 }
@@ -68,7 +68,7 @@ impl DirectoryRules {
         Ok(Self {
             depth,
             name: path.file_name().unwrap_or_default().to_owned(),
-            id: (stat.dev, stat.ino),
+            directory: stat,
             names: names.iter().filter(|n| is_rule(n)).cloned().collect(),
             files: Vec::new(),
         })
@@ -82,6 +82,44 @@ impl DirectoryRules {
         });
     }
 
+    /// Account for an expected directory edit. A write of a rule (including
+    /// an alias) must still invalidate the checks for subsequent writes.
+    pub(super) fn wrote(&mut self, dir: &Dir, name: &[u8]) -> io::Result<()> {
+        if !is_rule(name) {
+            self.directory = dir.stat()?;
+        }
+        Ok(())
+    }
+
+    /// The landing has already checked all the names, including aliases.
+    /// Re-stat just the directory and rule files between writes.
+    pub(super) fn unchanged(&self, dir: &Dir) -> io::Result<bool> {
+        let now = dir.stat()?;
+        if !now.same_file(&self.directory) {
+            return Err(io::Error::other("directory replaced"));
+        }
+        if !now.unchanged(&self.directory) {
+            return Ok(false);
+        }
+        for file in &self.files {
+            match dir.lstat(&file.name) {
+                Ok(st) if file.stat.unchanged(&st) => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        for name in [b".gitignore".as_slice(), b".gitattributes"] {
+            match dir.lstat(name) {
+                Ok(st) if self.files.iter().any(|f| f.stat.same_file(&st)) => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
     fn verify(
         &self,
         dir: &Dir,
@@ -90,7 +128,7 @@ impl DirectoryRules {
         poll: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
         let current = dir.stat()?;
-        if (current.dev, current.ino) != self.id {
+        if !current.same_file(&self.directory) {
             return Err(io::Error::other("directory replaced"));
         }
         let mut listed = 0usize;
@@ -140,9 +178,9 @@ impl DirectoryRules {
 /// The walk records directories in preorder. Replay that order from the
 /// original root with no-follow opens and at most the original depth of fds.
 /// Re-list only visited directories, under the same total entry limit.
-pub(super) fn validate(
+pub(super) fn validate<'a>(
     root: &Dir,
-    checks: &[DirectoryRules],
+    checks: impl IntoIterator<Item = &'a DirectoryRules>,
     caps: Caps,
     poll: &mut dyn FnMut() -> io::Result<()>,
 ) -> Result<(), CaptureError> {
@@ -168,7 +206,7 @@ pub(super) fn validate(
             let stat = parent.lstat(name).map_err(context)?;
             if stat.kind != Kind::Dir
                 || parent
-                    .crosses_mount(name, check.id.0, &stat)
+                    .crosses_mount(name, check.directory.dev, &stat)
                     .map_err(context)?
             {
                 return Err(context(io::Error::other("directory replaced")).into());
