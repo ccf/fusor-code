@@ -63,15 +63,9 @@ impl LandingLock {
         let mut inputs = CheckedRules::default();
         inputs.watch(self.storage.join(crate::fusorignore::USER_FILE))?;
         inputs.watch(self.user.root().join(crate::fusorignore::REPO_FILE))?;
-        let env = self.user.git().env();
-        if let Some(home) = env.home() {
-            inputs.watch(home.join(".gitconfig"))?;
-            inputs.watch(
-                env.xdg_config_home()
-                    .map(Path::to_owned)
-                    .unwrap_or_else(|| home.join(".config"))
-                    .join("git/config"),
-            )?;
+        if self.user.is_private() {
+            inputs.watch(h.omissions_path())?;
+            h.refresh_omissions()?;
         }
         if !self.user.is_plain() {
             let git = self.user.git().git_dir();
@@ -84,10 +78,36 @@ impl LandingLock {
             }
             if let Some(target) = self.user.unborn_ref() {
                 inputs.watch(target)?;
+            } else {
+                // Ignore decisions for tracked files depend on the commit,
+                // which can move without changing HEAD or packed-refs.
+                let mut name = String::from("HEAD");
+                let mut seen = std::collections::HashSet::new();
+                while let Some(target) = self.user.git().symbolic_ref(&name, false)? {
+                    if !seen.insert(target.clone()) {
+                        return Err(GitError::Refused("cyclic symbolic ref".into()));
+                    }
+                    inputs.watch(self.user.common_dir().join(&target))?;
+                    if git != self.user.common_dir() {
+                        inputs.watch(git.join(&target))?;
+                    }
+                    name = target;
+                }
             }
         }
+        let config = self.user.git().config_files()?;
+        for path in &config {
+            inputs.watch(path.clone())?;
+        }
         let mut checked = self.check_rules(h, paths, remember)?;
-        checked.external.extend(inputs.external);
+        // An include could have changed between Git reporting the origins
+        // and us taking their first stamps. Never publish a partial watch list.
+        if self.user.git().config_files()? != config {
+            return Err(GitError::Refused(
+                "Git config sources changed during verification".into(),
+            ));
+        }
+        checked.include_inputs(inputs);
         Ok(checked)
     }
 

@@ -355,7 +355,8 @@ impl UserRepo {
         }
         let excludes_file = match self.git.config_get("core.excludesFile", Some("path"))? {
             Some(v) => Some(self.root.join(v)),
-            None => default_rules(self.git.env(), "ignore").filter(|p| p.is_file()),
+            // A missing default can appear while a landing is in progress.
+            None => default_rules(self.git.env(), "ignore"),
         };
         let ignorecase = self
             .git

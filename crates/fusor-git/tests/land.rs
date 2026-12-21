@@ -1088,6 +1088,150 @@ fn settle_never_removes_from_an_unowned_stage() {
 }
 
 #[test]
+fn a_global_config_override_can_exclude_the_second_write() {
+    change_config_override(
+        "a_global_config_override_can_exclude_the_second_write",
+        "GIT_CONFIG_GLOBAL",
+    );
+}
+
+#[test]
+fn a_system_config_override_can_exclude_the_second_write() {
+    change_config_override(
+        "a_system_config_override_can_exclude_the_second_write",
+        "GIT_CONFIG_SYSTEM",
+    );
+}
+
+fn change_config_override(test: &str, variable: &str) {
+    if !common::is_child() {
+        let fx = Fixture::new();
+        common::rerun_in_child(
+            test,
+            &[
+                ("HOME", fx.home.clone().into()),
+                ("XDG_CONFIG_HOME", fx.home.join(".config").into()),
+                ("GIT_CONFIG_GLOBAL", fx.home.join("custom-global").into()),
+                ("GIT_CONFIG_SYSTEM", fx.home.join("custom-system").into()),
+                ("GIT_CONFIG_NOSYSTEM", "0".into()),
+                ("GIT_CONFIG_COUNT", "0".into()),
+                ("GIT_CONFIG_PARAMETERS", "".into()),
+            ],
+        );
+        return;
+    }
+    let config = PathBuf::from(std::env::var_os(variable).unwrap());
+    fs::write(&config, "").unwrap();
+    let mut env = setup(&[]);
+    drop(env.lock);
+    env.user = UserRepo::discover(&env.dir).unwrap();
+    env.lock = LandingLock::for_tests(&env.fx.fusor, &env.user).unwrap();
+    change_selected_rule(&env, &config, "excludesFile");
+}
+
+#[test]
+fn a_repository_config_change_can_exclude_the_second_write() {
+    let env = setup(&[]);
+    change_selected_rule(&env, &env.dir.join(".git/config"), "excludesFile");
+}
+
+#[test]
+fn a_worktree_config_change_can_exclude_the_second_write() {
+    let env = setup(&[]);
+    env.fx
+        .git(&env.dir, &["config", "extensions.worktreeConfig", "true"]);
+    let config = env.dir.join(".git/config.worktree");
+    fs::write(&config, "").unwrap();
+    change_selected_rule(&env, &config, "excludesFile");
+}
+
+#[test]
+fn an_unresolvable_inactive_include_does_not_block_a_landing() {
+    let env = setup(&[]);
+    symlink("loop", env.fx.home.join("loop")).unwrap();
+    env.fx.global_config(
+        "[includeIf \"onbranch:unrelated\"]\n path = ~fusor-nonexistent-fixture/config\n path = /dev/null/config\n path = loop\n",
+    );
+    let files = [env.change("one", None, Some((FILE, b"first")))];
+    env.apply(&files).unwrap();
+    assert_eq!(env.read("one"), b"first");
+}
+
+#[test]
+fn an_included_config_can_apply_attributes_to_the_second_write() {
+    let env = setup(&[]);
+    env.fx
+        .global_config("[includeIf \"onbranch:main\"]\n path = conditional\n");
+    fs::write(
+        env.fx.home.join("conditional"),
+        "[include]\n path = settings\n",
+    )
+    .unwrap();
+    let config = env.fx.home.join("settings");
+    fs::write(&config, "").unwrap();
+    change_selected_rule(&env, &config, "attributesFile");
+}
+
+/// Leave both rule files alone throughout the landing. Only their selector
+/// changes, in place, so the config directory itself does not change.
+fn change_selected_rule(env: &Env, config: &Path, key: &str) {
+    let original = fs::read_to_string(config).unwrap();
+    let set = |rules: &Path| {
+        fs::write(
+            config,
+            format!("{original}\n[core]\n {key} = \"{}\"\n", rules.display()),
+        )
+    };
+    let initial = env.fx.home.join("initial");
+    let changed = env.fx.home.join("changed");
+    fs::write(&initial, "").unwrap();
+    let rule = if key == "attributesFile" {
+        "two filter=private\n"
+    } else {
+        "two\n"
+    };
+    fs::write(&changed, rule).unwrap();
+    set(&initial).unwrap();
+    exclude_second_write(env, || set(&changed).unwrap());
+}
+
+#[test]
+fn a_new_default_git_ignore_can_exclude_the_second_write() {
+    let env = setup(&[]);
+    let config = env.fx.home.join(".config/git");
+    fs::create_dir_all(&config).unwrap();
+    exclude_second_write(&env, || fs::write(config.join("ignore"), "two\n").unwrap());
+}
+
+fn exclude_second_write(env: &Env, change: impl Fn()) {
+    let files = [
+        env.change("one", None, Some((FILE, b"first"))),
+        env.change("two", None, Some((FILE, b"second"))),
+    ];
+    let result = env.apply_hooked(
+        &files,
+        &LandHooks {
+            at_write: Some(Box::new(|path| {
+                if path == Path::new("two") {
+                    assert_eq!(env.read("one"), b"first");
+                    change();
+                }
+                Ok(())
+            })),
+            ..LandHooks::default()
+        },
+    );
+    assert!(
+        matches!(&result, Err(LandError::Partial { renamed, error })
+            if *renamed == paths(&["one"]) && error.to_string().contains("excluded")),
+        "{result:?}"
+    );
+    assert_eq!(env.read("one"), b"first");
+    assert!(!env.exists("two"));
+    assert!(!env.stage_exists());
+}
+
+#[test]
 fn a_branch_change_at_the_second_write_leaves_a_partial_landing() {
     let env = setup(&[]);
     let files = vec![

@@ -69,6 +69,10 @@ impl Omissions {
 }
 
 impl HarnessRepo {
+    pub(crate) fn omissions_path(&self) -> std::path::PathBuf {
+        self.path().join(NAME)
+    }
+
     pub(crate) fn refresh_omissions(&self) -> io::Result<()> {
         *self
             .omissions

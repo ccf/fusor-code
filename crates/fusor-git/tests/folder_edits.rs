@@ -86,6 +86,139 @@ fn landing_loads_rules_once_for_many_files_in_the_same_directory() {
 }
 
 #[test]
+fn landing_rechecks_ignored_files_when_the_same_branch_stops_tracking_them() {
+    let (fx, root, paths) = fixture();
+    fx.git(&root, &["init", "-q", "-b", "main"]);
+    fx.git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+    let base = fx.head(&root);
+    fx.commit(&root, "second", "original\n");
+    fs::write(root.join(".gitignore"), "second\n").unwrap();
+    refuse_second_write(&fx, &paths, |_, _| {
+        // Only the loose ref moves. HEAD and the index stay untouched.
+        fs::write(root.join(".git/refs/heads/main"), format!("{base}\n")).unwrap();
+        assert_eq!(fx.head(&root), base);
+    });
+}
+
+#[test]
+fn landing_rechecks_a_missing_global_include_in_a_plain_folder() {
+    let (fx, root, paths) = fixture();
+    fs::write(root.join("second"), "original\n").unwrap();
+    fx.global_config("[include]\n path = additional-config\n");
+    fs::write(fx.home.join("exclude"), "second\n").unwrap();
+    refuse_second_write(&fx, &paths, |_, _| {
+        fs::write(
+            fx.home.join("additional-config"),
+            "[core]\n excludesFile = ~/exclude\n",
+        )
+        .unwrap();
+    });
+}
+
+#[test]
+fn landing_rechecks_a_new_dangling_personal_ignore_link() {
+    let (fx, root, paths) = fixture();
+    fs::write(root.join("second"), "original\n").unwrap();
+    refuse_second_write(&fx, &paths, |_, _| {
+        std::os::unix::fs::symlink("missing", fx.fusor.join("fusorignore")).unwrap();
+    });
+}
+
+#[test]
+fn landing_rechecks_the_target_of_a_personal_ignore_link() {
+    let (fx, root, paths) = fixture();
+    fs::write(root.join("second"), "original\n").unwrap();
+    let target = fx.home.join("ignore");
+    fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, fx.fusor.join("fusorignore")).unwrap();
+    refuse_second_write(&fx, &paths, |_, _| {
+        fs::write(&target, "second\n").unwrap();
+    });
+}
+
+#[test]
+fn landing_rechecks_omissions_saved_by_another_reader_of_the_private_copy() {
+    let (fx, root, paths) = fixture();
+    fs::write(root.join("second"), "original\n").unwrap();
+    refuse_second_write(&fx, &paths, |h, base| {
+        // A second reader remembers an omission. The live rules return to
+        // their earlier state before the next destination is written.
+        let other = user(&fx, &paths);
+        let history = HarnessRepo::open_saved(
+            &fx.fusor,
+            &root,
+            "session",
+            &other.branch().unwrap(),
+            h.path(),
+        )
+        .unwrap();
+        let rules = fx.fusor.join("fusorignore");
+        fs::write(&rules, "second\n").unwrap();
+        assert!(other.check_base(&history, base).is_err());
+        fs::remove_file(rules).unwrap();
+        assert!(history.excluded(Path::new("second")).unwrap());
+    });
+}
+
+fn refuse_second_write(
+    fx: &Fixture,
+    paths: &ConfigPaths,
+    change: impl Fn(&HarnessRepo, &fusor_protocol::task::GitSha),
+) {
+    use fusor_git::land::{self, LandError, LandHooks, Stage};
+    use fusor_protocol::journal::{FileChange, LandingId};
+
+    let root = &paths.project_root;
+    let user = user(fx, paths);
+    let lock = LandingLock::for_tests(&fx.fusor, &user).unwrap();
+    let h = HarnessRepo::open_or_create(&fx.fusor, &user).unwrap();
+    let ignore = SessionIgnore::load(root, &fx.fusor, None, None).unwrap();
+    let base = snapshot::take(
+        &h,
+        &user,
+        &lock,
+        "refs/fusor/snapshot/session/1",
+        Caps::default(),
+        &ignore,
+    )
+    .unwrap()
+    .commit;
+    let files = ["first", "second"].map(|path| FileChange {
+        path: path.into(),
+        before: (path == "second")
+            .then(|| (0o100644, h.hash_blob(b"original\n").unwrap().to_string())),
+        after: Some((0o100644, h.hash_blob(b"landed\n").unwrap().to_string())),
+    });
+    let stage = Stage {
+        path: land::stage_dir(root, "session", LandingId(1)),
+        nonce: "landing".into(),
+    };
+    let hooks = LandHooks {
+        wrote: Some(Box::new(|path, _| {
+            if path == Path::new("first") {
+                change(&h, &base);
+            }
+        })),
+        ..LandHooks::default()
+    };
+    let result = land::apply_with_hooks(
+        &user,
+        &h,
+        &lock,
+        &files,
+        &stage,
+        &user.branch().unwrap(),
+        &hooks,
+    );
+    assert!(
+        matches!(&result, Err(LandError::Partial { renamed, .. }) if renamed == &[PathBuf::from("first")]),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(root.join("first")).unwrap(), b"landed\n");
+    assert_eq!(fs::read(root.join("second")).unwrap(), b"original\n");
+}
+
+#[test]
 fn changing_a_rule_with_the_first_write_refreshes_the_remaining_plan_once() {
     use fusor_git::land::{self, Stage};
     use fusor_protocol::journal::{FileChange, LandingId};

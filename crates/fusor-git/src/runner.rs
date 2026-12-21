@@ -22,6 +22,8 @@ use std::process::{Command, Output, Stdio};
 
 use fusor_protocol::task::GitSha;
 
+mod config;
+
 /// `-c` hardening every runner passes before the subcommand.
 pub(crate) const HARDENING: [&str; 4] = [
     "-c",
@@ -650,8 +652,20 @@ impl UserGit {
 
     /// `git symbolic-ref -q HEAD`: `None` when `HEAD` is detached.
     pub fn symbolic_head(&self) -> Result<Option<String>, GitError> {
+        self.symbolic_ref("HEAD", true)
+    }
+
+    pub(crate) fn symbolic_ref(
+        &self,
+        name: &str,
+        recursive: bool,
+    ) -> Result<Option<String>, GitError> {
         let mut cmd = self.command("symbolic-ref");
-        cmd.args(["-q", "HEAD"]);
+        cmd.arg("-q");
+        if !recursive {
+            cmd.arg("--no-recurse");
+        }
+        cmd.args(["--", name]);
         let argv = argv(&cmd);
         let out = output(cmd, None)?;
         match out.status.code() {

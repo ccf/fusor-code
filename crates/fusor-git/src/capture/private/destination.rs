@@ -254,38 +254,79 @@ impl<'a> Destinations<'a> {
 #[derive(Default)]
 pub(crate) struct CheckedRules {
     directories: BTreeMap<PathBuf, DirectoryRules>,
-    pub(crate) external: Vec<(PathBuf, Option<std::fs::Metadata>)>,
+    external: BTreeMap<PathBuf, Option<WatchedFile>>,
 }
 
-fn metadata(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
-    match path.metadata() {
-        Ok(info) => Ok(Some(info)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+#[derive(PartialEq)]
+struct WatchedFile {
+    entry: Stamp,
+    target: Option<Stamp>,
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    ctime: (i64, i64),
+    mtime: (i64, i64),
+    len: u64,
+}
+
+impl From<std::fs::Metadata> for Stamp {
+    fn from(info: std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: info.dev(),
+            ino: info.ino(),
+            ctime: (info.ctime(), info.ctime_nsec()),
+            mtime: (info.mtime(), info.mtime_nsec()),
+            len: info.len(),
+        }
     }
+}
+
+/// A new dangling link must invalidate an absent source. For a live link
+/// watch edits to the file it selects as well as replacement of the link.
+fn metadata(path: &Path) -> io::Result<Option<WatchedFile>> {
+    let entry = match path.symlink_metadata() {
+        Ok(info) => info,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let target = if entry.is_symlink() {
+        match path.metadata() {
+            Ok(info) => Some(info.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
+    };
+    Ok(Some(WatchedFile {
+        entry: entry.into(),
+        target,
+    }))
 }
 
 impl CheckedRules {
     pub(crate) fn watch(&mut self, path: PathBuf) -> io::Result<()> {
-        let info = metadata(&path)?;
-        self.external.push((path, info));
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.external.entry(path) {
+            let stamp = metadata(entry.key())?;
+            entry.insert(stamp);
+        }
         Ok(())
     }
 
+    /// For a file used as both config and rules, keep the stamp from
+    /// before either read. Check each distinct path once per write.
+    pub(crate) fn include_inputs(&mut self, earlier: Self) {
+        self.external.extend(earlier.external);
+    }
+
     pub(crate) fn unchanged(&self) -> io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
         for (path, original) in &self.external {
-            match (original, metadata(path)?) {
-                (None, None) => {}
-                (Some(a), Some(b))
-                    if a.dev() == b.dev()
-                        && a.ino() == b.ino()
-                        && a.ctime() == b.ctime()
-                        && a.ctime_nsec() == b.ctime_nsec()
-                        && a.mtime() == b.mtime()
-                        && a.mtime_nsec() == b.mtime_nsec()
-                        && a.len() == b.len() => {}
-                _ => return Ok(false),
+            if *original != metadata(path)? {
+                return Ok(false);
             }
         }
         Ok(true)
